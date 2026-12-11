@@ -180,6 +180,7 @@ const SURFACE_COPIES: &[&str] = &[
     "XMLHttpRequest",
     "BroadcastChannel",
     "DOMException",
+    "QuotaExceededError",
     "Event",
     "CustomEvent",
     "MessageEvent",

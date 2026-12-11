@@ -56,7 +56,7 @@ pub(crate) use ecdsa::{
 };
 pub(crate) use ed25519::{
     op_subtle_ed25519_check, op_subtle_ed25519_public, op_subtle_ed25519_sign,
-    op_subtle_ed25519_verify,
+    op_subtle_ed25519_verify, op_subtle_x25519_derive, op_subtle_x25519_public,
 };
 mod mlkem;
 pub(crate) use mlkem::{
@@ -223,6 +223,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         op_subtle_ed25519_public(),
         op_subtle_ed25519_sign(),
         op_subtle_ed25519_verify(),
+        op_subtle_x25519_public(),
+        op_subtle_x25519_derive(),
         op_subtle_mlkem_generate(),
         op_subtle_mlkem_public(),
         op_subtle_mlkem_encap(),

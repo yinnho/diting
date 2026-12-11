@@ -663,14 +663,14 @@ pub(super) fn canon_algo_name(upper: &str) -> Option<&'static str> {
         "RSA-OAEP" => Some("RSA-OAEP"),
         "ECDSA" => Some("ECDSA"),
         "ECDH" => Some("ECDH"),
+        "ED25519" => Some("Ed25519"),
+        "X25519" => Some("X25519"),
         _ => None,
     }
 }
 
 pub(super) fn known_algo_name(upper: &str) -> Option<&'static str> {
     canon_algo_name(upper).or(match upper {
-        "ED25519" => Some("Ed25519"),
-        "X25519" => Some("X25519"),
         "SHA-1" => Some("SHA-1"),
         "SHA-256" => Some("SHA-256"),
         "SHA-384" => Some("SHA-384"),
@@ -681,11 +681,11 @@ pub(super) fn known_algo_name(upper: &str) -> Option<&'static str> {
 
 pub(super) fn normalize_algo<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     algorithm: Local<'_, v8::Value>,
 ) -> Result<(String, Local<'s, v8::Object>), Local<'s, v8::Value>> {
-    let out = v8::Object::new(scope);
     if algorithm.is_string() {
+        let out = v8::Object::new(scope);
         let raw = algorithm.to_rust_string_lossy(scope);
         let upper = raw.to_ascii_uppercase();
         let name = canon_algo_name(&upper)
@@ -694,24 +694,45 @@ pub(super) fn normalize_algo<'s>(
         set_str(scope, out, "name", &name);
         return Ok((name, out));
     }
-    if !algorithm.is_null_or_undefined() {
-        if let Ok(ao) = Local::<v8::Object>::try_from(algorithm) {
-            if let Some(oc) = get_prop(scope, global, "Object")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = call_method(scope, oc, "assign", &[out.into(), ao.into()]);
+    if algorithm.is_null_or_undefined() || (!algorithm.is_object() && !algorithm.is_function()) {
+        return Err(sc_type_err(scope, "Algorithm: Not an object"));
+    }
+    let Ok(ao) = Local::<v8::Object>::try_from(algorithm) else {
+        return Err(sc_type_err(scope, "Algorithm: Not an object"));
+    };
+    let k_name = v8_str(scope, "name");
+    let nv = {
+        v8::tc_scope!(let tc, scope);
+        match ao.get(tc, k_name.into()) {
+            Some(v) if !tc.has_caught() => Ok(v),
+            _ => {
+                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                tc.reset();
+                Err(ex)
             }
         }
+    }?;
+    if nv.is_undefined() {
+        return Err(sc_type_err(
+            scope,
+            "Algorithm: name: Missing or not a string",
+        ));
     }
-    let raw_n = match get_prop(scope, out, "name") {
-        Some(v) if v.boolean_value(scope) => val_to_str(scope, v)?,
-        _ => String::new(),
-    };
+    if nv.is_symbol() {
+        return Err(sc_type_err(
+            scope,
+            "Cannot convert a Symbol value to a string",
+        ));
+    }
+    let raw_n = val_to_str(scope, nv)?;
     let upper = raw_n.to_ascii_uppercase();
     let name = canon_algo_name(&upper)
         .map(|s| s.to_string())
         .unwrap_or(upper);
-    set_str(scope, out, "name", &name);
+    let out = v8::Object::new(scope);
+    let _ = out.set_prototype(scope, ao.into());
+    let norm_v = v8_str(scope, &name);
+    let _ = out.create_data_property(scope, k_name.into(), norm_v.into());
     Ok((name, out))
 }
 
@@ -903,12 +924,12 @@ pub(super) fn require_buffer_member<'s>(
     Ok(to_bytes_vec(scope, v))
 }
 
-pub(super) fn require_buf_arg<'s>(
+pub(super) fn check_buf_arg_type<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     v: Local<'_, v8::Value>,
     method: &str,
     idx: usize,
-) -> Result<Vec<u8>, Local<'s, v8::Value>> {
+) -> Result<(), Local<'s, v8::Value>> {
     if !v.is_array_buffer() && !v.is_array_buffer_view() {
         return Err(sc_type_err(
             scope,
@@ -917,6 +938,16 @@ pub(super) fn require_buf_arg<'s>(
             ),
         ));
     }
+    Ok(())
+}
+
+pub(super) fn require_buf_arg<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    v: Local<'_, v8::Value>,
+    method: &str,
+    idx: usize,
+) -> Result<Vec<u8>, Local<'s, v8::Value>> {
+    check_buf_arg_type(scope, v, method, idx)?;
     if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(v) {
         if ab.was_detached() {
             return Err(sc_type_err(

@@ -10,11 +10,11 @@ use super::crypto_asym_d1p::{
 };
 use super::crypto_cipher_kdf_d1p::is_kdf;
 use super::crypto_keys_d1p::{
-    bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_key_usages, check_usage_strings,
-    enforce_int_member, jwk_member_bytes, jwk_require, jwk_validate_common, key_material, make_key,
-    normalize_algo, normalize_for, normalize_hash, read_usages_arg, require_crypto_key,
-    require_format, require_hash_param, sc_dom_err, sc_reject, sc_resolve, set_bool, set_str,
-    to_bytes_vec, val_to_str, IMPORT_ALGS, ULONG,
+    bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_buf_arg_type, check_key_usages,
+    check_usage_strings, enforce_int_member, jwk_member_bytes, jwk_require, jwk_validate_common,
+    key_material, make_key, normalize_algo, normalize_for, normalize_hash, read_usages_arg,
+    require_buf_arg, require_crypto_key, require_format, require_hash_param, sc_dom_err, sc_reject,
+    sc_resolve, sc_type_err, set_bool, set_str, val_to_str, IMPORT_ALGS, ULONG,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 
@@ -137,25 +137,6 @@ fn ec_import_priv_mat<'s>(
     ))
 }
 
-fn check_ec_usages<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    usages: &[String],
-    allowed: &[&str],
-) -> Result<(), Local<'s, v8::Value>> {
-    for u in usages {
-        if !allowed.contains(&u.as_str()) {
-            return Err(sc_dom_err(
-                scope,
-                global,
-                "Cannot create a key using the specified key usages.",
-                "SyntaxError",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn ec_jwk_coord<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -203,21 +184,9 @@ pub(super) unsafe extern "C" fn cb_sc_digest(info: *const FunctionCallbackInfo) 
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
-        let alg = args.get(0);
-        let raw = if alg.is_string() {
-            alg.to_rust_string_lossy(scope)
-        } else if !alg.is_null_or_undefined() {
-            Local::<v8::Object>::try_from(alg)
-                .ok()
-                .and_then(|o| get_prop(scope, o, "name"))
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| val_to_str(scope, v))
-                .transpose()?
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let name = raw.to_ascii_uppercase().replacen('_', "-", 1);
+        check_buf_arg_type(scope, args.get(1), "digest", 2)?;
+        let (name, _) = normalize_algo(scope, global, args.get(0))?;
+        let in_b = require_buf_arg(scope, args.get(1), "digest", 2)?;
         if !matches!(
             name.as_str(),
             "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512" | "SHA-512/224" | "SHA-512/256"
@@ -230,7 +199,6 @@ pub(super) unsafe extern "C" fn cb_sc_digest(info: *const FunctionCallbackInfo) 
             ));
         }
         let nv = v8_str(scope, &name);
-        let in_b = to_bytes_vec(scope, args.get(1));
         let db = vec_to_u8_array(scope, &in_b);
         let out = call_op_raw(scope, global, "op_subtle_digest", &[nv.into(), db.into()])?;
         let rb = read_bytes_from_val(scope, out);
@@ -252,9 +220,24 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         let format = require_format(scope, args.get(0), "importKey")?;
         let key_data = args.get(1);
+        if format == "jwk" {
+            if key_data.is_null_or_undefined()
+                || (!key_data.is_object() && !key_data.is_function())
+                || key_data.is_array_buffer()
+                || key_data.is_array_buffer_view()
+            {
+                return Err(sc_type_err(
+                    scope,
+                    "Failed to execute 'importKey' on 'SubtleCrypto': Invalid JWK argument",
+                ));
+            }
+        } else {
+            check_buf_arg_type(scope, key_data, "importKey", 2)?;
+        }
         let algorithm = args.get(2);
         let extractable = args.get(3).boolean_value(scope);
         let usages = read_usages_arg(scope, args.get(4))?;
+        check_usage_strings(scope, "importKey", &usages)?;
 
         let (maybe_kem, _) = normalize_algo(scope, global, algorithm)?;
         if kem_pub_len(&maybe_kem).is_some() {
@@ -272,10 +255,14 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
 
         let (alg_name, alg) = normalize_for(scope, global, algorithm, "importKey", &IMPORT_ALGS)?;
         if alg_name == "ECDSA" || alg_name == "ECDH" {
-            let crv = match get_prop(scope, alg, "namedCurve").filter(|v| v.boolean_value(scope)) {
-                Some(v) => val_to_str(scope, v)?,
-                None => String::new(),
+            let Some(crv_val) = get_prop(scope, alg, "namedCurve").filter(|v| !v.is_undefined())
+            else {
+                return Err(sc_type_err(
+                    scope,
+                    "Failed to execute 'importKey' on 'SubtleCrypto': EcKeyImportParams: namedCurve: Missing required property",
+                ));
             };
+            let crv = val_to_str(scope, crv_val)?;
             let Some(coord_len) = ecdsa_coord_len(&crv) else {
                 return Err(sc_dom_err(
                     scope,
@@ -286,23 +273,31 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
             };
             let (ktype, m) = match format.as_str() {
                 "raw" | "spki" => {
-                    let kb = to_bytes_vec(scope, key_data);
+                    let kb = require_buf_arg(scope, key_data, "importKey", 2)?;
+                    check_key_usages(
+                        scope,
+                        global,
+                        &usages,
+                        ec_usages_for(&alg_name, "public"),
+                        true,
+                    )?;
                     let mat = ec_import_pub_mat(scope, global, &crv, &kb)?;
-                    check_ec_usages(scope, global, &usages, ec_usages_for(&alg_name, "public"))?;
                     ("public", mat)
                 }
                 "pkcs8" => {
-                    let kb = to_bytes_vec(scope, key_data);
+                    let kb = require_buf_arg(scope, key_data, "importKey", 2)?;
+                    check_key_usages(
+                        scope,
+                        global,
+                        &usages,
+                        ec_usages_for(&alg_name, "private"),
+                        false,
+                    )?;
                     let mat = ec_import_priv_mat(scope, global, &crv, false, &kb, &[])?;
-                    check_ec_usages(scope, global, &usages, ec_usages_for(&alg_name, "private"))?;
                     ("private", mat)
                 }
                 "jwk" => {
-                    let Ok(jwk) = Local::<v8::Object>::try_from(key_data)
-                        .ok()
-                        .filter(|_| !key_data.is_null_or_undefined())
-                        .ok_or(())
-                    else {
+                    let Ok(jwk) = Local::<v8::Object>::try_from(key_data) else {
                         return Err(sc_dom_err(
                             scope,
                             global,
@@ -321,6 +316,13 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
                         ));
                     }
                     let is_priv = get_prop(scope, jwk, "d").is_some_and(|v| !v.is_undefined());
+                    check_key_usages(
+                        scope,
+                        global,
+                        &usages,
+                        ec_usages_for(&alg_name, if is_priv { "private" } else { "public" }),
+                        !is_priv,
+                    )?;
                     let exp_alg = if alg_name == "ECDSA" {
                         ecdsa_jwk_alg(&crv)
                     } else {
@@ -354,21 +356,9 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
                         let d = ec_jwk_coord(scope, global, jwk, "d", coord_len)?;
                         let _ = ec_import_pub_mat(scope, global, &crv, &point)?;
                         let mat = ec_import_priv_mat(scope, global, &crv, true, &d, &point)?;
-                        check_ec_usages(
-                            scope,
-                            global,
-                            &usages,
-                            ec_usages_for(&alg_name, "private"),
-                        )?;
                         ("private", mat)
                     } else {
                         let mat = ec_import_pub_mat(scope, global, &crv, &point)?;
-                        check_ec_usages(
-                            scope,
-                            global,
-                            &usages,
-                            ec_usages_for(&alg_name, "public"),
-                        )?;
                         ("public", mat)
                     }
                 }
@@ -414,7 +404,6 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
             return Ok(k.into());
         }
 
-        check_usage_strings(scope, "importKey", &usages)?;
         if is_kdf(&alg_name) {
             if format != "raw" {
                 return Err(sc_dom_err(
@@ -424,6 +413,7 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
                     "NotSupportedError",
                 ));
             }
+            let kb = require_buf_arg(scope, key_data, "importKey", 2)?;
             if usages.iter().any(|u| u != "deriveKey" && u != "deriveBits") {
                 return Err(sc_dom_err(
                     scope,
@@ -450,7 +440,6 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
             }
             let alg_o = v8::Object::new(scope);
             set_str(scope, alg_o, "name", &alg_name);
-            let kb = to_bytes_vec(scope, key_data);
             let mat = vec_to_u8_array(scope, &kb);
             let k = make_key(
                 scope,
@@ -466,13 +455,9 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
         }
 
         let (bytes, jwk_opt) = match format.as_str() {
-            "raw" => (to_bytes_vec(scope, key_data), None),
+            "raw" => (require_buf_arg(scope, key_data, "importKey", 2)?, None),
             "jwk" => {
-                let Ok(jwk) = Local::<v8::Object>::try_from(key_data)
-                    .ok()
-                    .filter(|_| !key_data.is_null_or_undefined())
-                    .ok_or(())
-                else {
+                let Ok(jwk) = Local::<v8::Object>::try_from(key_data) else {
                     return Err(sc_dom_err(
                         scope,
                         global,

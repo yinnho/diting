@@ -10,9 +10,10 @@ pub(super) use super::crypto_import_export_d1p::{
     cb_sc_digest, cb_sc_export_key, cb_sc_import_key,
 };
 use super::crypto_keys_d1p::{
-    bytes_to_ab, call_op_raw, enforce_int_member, err_msg_string, is_dom_exception, key_raw_bytes,
-    normalize_for, off_thread_promise, require_base_key, require_buffer_member, require_hash_param,
-    sc_dom_err, sc_resolve, sc_type_err, to_bytes_vec, CIPHER_ALGS, OCTET, ULONG, WRAP_ALGS,
+    bytes_to_ab, call_op_raw, enforce_int_member, err_msg_string, is_crypto_key, is_dom_exception,
+    key_material, key_raw_bytes, normalize_for, off_thread_promise, require_base_key,
+    require_buf_arg, require_buffer_member, require_hash_param, sc_dom_err, sc_resolve,
+    sc_type_err, to_bytes_vec, CIPHER_ALGS, OCTET, ULONG, WRAP_ALGS,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::RawCb;
@@ -192,6 +193,84 @@ pub(super) fn kdf_derive_bits<'s>(
     )))
 }
 
+fn read_derive_public<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    alg_obj: Local<'_, v8::Object>,
+    op_name: &str,
+) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
+    let k_pub = v8_str(scope, "public");
+    let pub_val = {
+        v8::tc_scope!(let tc, scope);
+        match alg_obj.get(tc, k_pub.into()) {
+            Some(v) if !tc.has_caught() => Ok(v),
+            _ => {
+                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                tc.reset();
+                Err(ex)
+            }
+        }
+    }?;
+    if !is_crypto_key(scope, global, pub_val) {
+        return Err(sc_type_err(
+            scope,
+            &format!(
+                "Failed to execute '{op_name}' on 'SubtleCrypto': EcdhKeyDeriveParams: public: Must be a CryptoKey"
+            ),
+        ));
+    }
+    Local::<v8::Object>::try_from(pub_val).map_err(|_| sc_type_err(scope, "Invalid CryptoKey"))
+}
+
+fn truncate_derived_bits<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    secret: &[u8],
+    length_opt: Option<Local<'_, v8::Value>>,
+) -> Result<Local<'s, v8::ArrayBuffer>, Local<'s, v8::Value>> {
+    let Some(lv) = length_opt.filter(|v| !v.is_null_or_undefined()) else {
+        return Ok(bytes_to_ab(scope, secret));
+    };
+    let len_num = {
+        v8::tc_scope!(let tc, scope);
+        match lv.number_value(tc) {
+            Some(n) => Ok(n),
+            None => {
+                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                tc.reset();
+                Err(ex)
+            }
+        }
+    }?;
+    if !len_num.is_finite() || len_num < 0.0 {
+        return Err(sc_dom_err(
+            scope,
+            global,
+            "Invalid deriveBits length",
+            "OperationError",
+        ));
+    }
+    let bit_len = len_num.trunc() as usize;
+    if bit_len == 0 {
+        return Ok(bytes_to_ab(scope, &[]));
+    }
+    if bit_len > secret.len() * 8 {
+        return Err(sc_dom_err(
+            scope,
+            global,
+            "The length provided is too large.",
+            "OperationError",
+        ));
+    }
+    let byte_len = bit_len.div_ceil(8);
+    let mut out = secret[..byte_len].to_vec();
+    let rem = bit_len % 8;
+    if rem != 0 {
+        out[byte_len - 1] &= 0xFFu8 << (8 - rem);
+    }
+    Ok(bytes_to_ab(scope, &out))
+}
+
 pub(super) fn ecdh_derive_bits<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -200,6 +279,7 @@ pub(super) fn ecdh_derive_bits<'s>(
     length_opt: Option<Local<'_, v8::Value>>,
     usage: &str,
 ) -> Result<Local<'s, v8::ArrayBuffer>, Local<'s, v8::Value>> {
+    let pub_o = read_derive_public(scope, global, alg_obj, usage)?;
     require_base_key(scope, global, base_key, "ECDH", usage)?;
     let m = ec_material(scope, global, base_key.into())?;
     if !get_prop(scope, base_key, "type")
@@ -212,16 +292,12 @@ pub(super) fn ecdh_derive_bits<'s>(
             "InvalidAccessError",
         ));
     }
-    let pub_val = get_prop(scope, alg_obj, "public").unwrap_or_else(|| v8::undefined(scope).into());
-    let pm = ec_material(scope, global, pub_val)?;
-    let Ok(pub_o) = Local::<v8::Object>::try_from(pub_val) else {
-        return Err(sc_dom_err(
-            scope,
-            global,
-            "The ECDH 'public' key is of the wrong type or curve",
-            "InvalidAccessError",
-        ));
-    };
+    let pm = ec_material(scope, global, pub_o.into())?;
+    let pub_alg = get_prop(scope, pub_o, "algorithm")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|a| get_prop(scope, a, "name"))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
     let pub_type = get_prop(scope, pub_o, "type")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -231,7 +307,7 @@ pub(super) fn ecdh_derive_bits<'s>(
     let pm_crv = get_prop(scope, pm, "curve")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if pub_type != "public" || pm_crv != m_crv {
+    if pub_alg != "ECDH" || pub_type != "public" || pm_crv != m_crv {
         return Err(sc_dom_err(
             scope,
             global,
@@ -249,33 +325,58 @@ pub(super) fn ecdh_derive_bits<'s>(
         &[crv_v.into(), scalar_v, sec1_v],
     )?;
     let secret = read_bytes_from_val(scope, sec_res);
-    let Some(lv) = length_opt.filter(|v| !v.is_null_or_undefined()) else {
-        return Ok(bytes_to_ab(scope, &secret));
-    };
-    let len_num = {
-        v8::tc_scope!(let tc, scope);
-        match lv.number_value(tc) {
-            Some(n) => Ok(n),
-            None => {
-                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
-                Err(ex)
-            }
-        }
-    }?;
-    if !len_num.is_finite()
-        || len_num <= 0.0
-        || len_num % 8.0 != 0.0
-        || (len_num / 8.0) > secret.len() as f64
+    truncate_derived_bits(scope, global, &secret, length_opt)
+}
+
+pub(super) fn x25519_derive_bits<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    alg_obj: Local<'_, v8::Object>,
+    base_key: Local<'_, v8::Object>,
+    length_opt: Option<Local<'_, v8::Value>>,
+    usage: &str,
+) -> Result<Local<'s, v8::ArrayBuffer>, Local<'s, v8::Value>> {
+    let pub_o = read_derive_public(scope, global, alg_obj, usage)?;
+    require_base_key(scope, global, base_key, "X25519", usage)?;
+    if !get_prop(scope, base_key, "type")
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == "private")
     {
         return Err(sc_dom_err(
             scope,
             global,
-            "Invalid ECDH deriveBits length",
-            "OperationError",
+            "The key is not of the expected type",
+            "InvalidAccessError",
         ));
     }
-    Ok(bytes_to_ab(scope, &secret[..(len_num as usize / 8)]))
+    let pub_alg = get_prop(scope, pub_o, "algorithm")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|a| get_prop(scope, a, "name"))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let pub_type = get_prop(scope, pub_o, "type")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if pub_alg != "X25519" || pub_type != "public" {
+        return Err(sc_dom_err(
+            scope,
+            global,
+            "The X25519 'public' key is of the wrong type",
+            "InvalidAccessError",
+        ));
+    }
+    let bm = key_material(scope, global, base_key.into()).and_then(|v| {
+        Local::<v8::Object>::try_from(v)
+            .map_err(|_| sc_dom_err(scope, global, "", "InvalidAccessError"))
+    })?;
+    let pm = key_material(scope, global, pub_o.into()).and_then(|v| {
+        Local::<v8::Object>::try_from(v)
+            .map_err(|_| sc_dom_err(scope, global, "", "InvalidAccessError"))
+    })?;
+    let seed_v = get_prop(scope, bm, "seed").unwrap_or_else(|| v8::undefined(scope).into());
+    let peer_v = get_prop(scope, pm, "pub").unwrap_or_else(|| v8::undefined(scope).into());
+    let sec_res = call_op_raw(scope, global, "op_subtle_x25519_derive", &[seed_v, peer_v])?;
+    let secret = read_bytes_from_val(scope, sec_res);
+    truncate_derived_bits(scope, global, &secret, length_opt)
 }
 
 fn require_cipher_buf<'s>(
@@ -304,13 +405,31 @@ fn require_cipher_buf<'s>(
     Ok(to_bytes_vec(scope, val))
 }
 
+pub(super) enum CipherInput<'a, 's> {
+    Val(Local<'s, v8::Value>),
+    Bytes(&'a [u8]),
+}
+
+impl<'a, 's> CipherInput<'a, 's> {
+    fn resolve(
+        self,
+        scope: &mut v8::PinScope<'s, '_>,
+        cipher_op: &str,
+    ) -> Result<Vec<u8>, Local<'s, v8::Value>> {
+        match self {
+            Self::Bytes(b) => Ok(b.to_vec()),
+            Self::Val(v) => require_buf_arg(scope, v, cipher_op, 3),
+        }
+    }
+}
+
 pub(super) fn subtle_cipher<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     encrypt: bool,
     algorithm: Local<'_, v8::Value>,
     key: Local<'_, v8::Object>,
-    input: &[u8],
+    input_src: CipherInput<'_, 's>,
     via_wrap: bool,
 ) -> Result<SyncOrAsync<'s>, Local<'s, v8::Value>> {
     let cipher_op = if via_wrap {
@@ -326,9 +445,14 @@ pub(super) fn subtle_cipher<'s>(
     };
     let supported: &[&str] = if via_wrap { &WRAP_ALGS } else { &CIPHER_ALGS };
     let (alg_name, alg) = normalize_for(scope, global, algorithm, cipher_op, supported)?;
-    require_base_key(scope, global, key, &alg_name, cipher_op)?;
 
     if alg_name == "RSA-OAEP" {
+        let label = get_prop(scope, alg, "label")
+            .filter(|v| !v.is_null_or_undefined())
+            .map(|v| to_bytes_vec(scope, v))
+            .unwrap_or_default();
+        let input = input_src.resolve(scope, cipher_op)?;
+        require_base_key(scope, global, key, &alg_name, cipher_op)?;
         let m = rsa_material(scope, global, key.into())?;
         let ktype = get_prop(scope, key, "type")
             .map(|v| v.to_rust_string_lossy(scope))
@@ -341,10 +465,6 @@ pub(super) fn subtle_cipher<'s>(
                 "InvalidAccessError",
             ));
         }
-        let label = get_prop(scope, alg, "label")
-            .filter(|v| !v.is_null_or_undefined())
-            .map(|v| to_bytes_vec(scope, v))
-            .unwrap_or_default();
         let hash = get_prop(scope, key, "algorithm")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|a| get_prop(scope, a, "hash"))
@@ -383,13 +503,15 @@ pub(super) fn subtle_cipher<'s>(
             &hash,
             if encrypt { 1.0 } else { 0.0 },
             0.0,
-            &[&label, &n, &e, &d, &p, &q, input],
+            &[&label, &n, &e, &d, &p, &q, &input],
             None,
             false,
         )));
     }
 
     if alg_name == "AES-KW" {
+        let input = input_src.resolve(scope, cipher_op)?;
+        require_base_key(scope, global, key, &alg_name, cipher_op)?;
         let bytes = key_raw_bytes(scope, global, key.into())?;
         if input.len() < if encrypt { 16 } else { 24 } {
             return Err(sc_dom_err(
@@ -409,7 +531,7 @@ pub(super) fn subtle_cipher<'s>(
         }
         let eb = v8::Boolean::new(scope, encrypt);
         let kb = vec_to_u8_array(scope, &bytes);
-        let ib = vec_to_u8_array(scope, input);
+        let ib = vec_to_u8_array(scope, &input);
         let res = call_op_raw(
             scope,
             global,
@@ -420,7 +542,6 @@ pub(super) fn subtle_cipher<'s>(
         return Ok(SyncOrAsync::Sync(bytes_to_ab(scope, &rb)));
     }
 
-    let bytes = key_raw_bytes(scope, global, key.into())?;
     if alg_name == "AES-GCM" {
         let iv = require_cipher_buf(scope, alg, "iv", cipher_op, "AeadParams")?;
         let aad = get_prop(scope, alg, "additionalData")
@@ -437,6 +558,9 @@ pub(super) fn subtle_cipher<'s>(
             true,
         )?
         .unwrap_or(128);
+        let input = input_src.resolve(scope, cipher_op)?;
+        require_base_key(scope, global, key, &alg_name, cipher_op)?;
+        let bytes = key_raw_bytes(scope, global, key.into())?;
         if ![32, 64, 96, 104, 112, 120, 128].contains(&tag_length) {
             return Err(sc_dom_err(
                 scope,
@@ -457,7 +581,7 @@ pub(super) fn subtle_cipher<'s>(
         let kb = vec_to_u8_array(scope, &bytes);
         let ivb = vec_to_u8_array(scope, &iv);
         let aadb = vec_to_u8_array(scope, &aad);
-        let inb = vec_to_u8_array(scope, input);
+        let inb = vec_to_u8_array(scope, &input);
         let tlb = v8::Integer::new_from_unsigned(scope, (tag_length / 8) as u32);
         let res = call_op_raw(
             scope,
@@ -478,6 +602,9 @@ pub(super) fn subtle_cipher<'s>(
 
     if alg_name == "AES-CBC" {
         let iv = require_cipher_buf(scope, alg, "iv", cipher_op, "AesCbcParams")?;
+        let input = input_src.resolve(scope, cipher_op)?;
+        require_base_key(scope, global, key, &alg_name, cipher_op)?;
+        let bytes = key_raw_bytes(scope, global, key.into())?;
         if iv.len() != 16 {
             return Err(sc_dom_err(
                 scope,
@@ -489,7 +616,7 @@ pub(super) fn subtle_cipher<'s>(
         let eb = v8::Boolean::new(scope, encrypt);
         let kb = vec_to_u8_array(scope, &bytes);
         let ivb = vec_to_u8_array(scope, &iv);
-        let inb = vec_to_u8_array(scope, input);
+        let inb = vec_to_u8_array(scope, &input);
         let res = call_op_raw(
             scope,
             global,
@@ -502,14 +629,6 @@ pub(super) fn subtle_cipher<'s>(
 
     // AES-CTR
     let counter = require_cipher_buf(scope, alg, "counter", cipher_op, "AesCtrParams")?;
-    if counter.len() != 16 {
-        return Err(sc_dom_err(
-            scope,
-            global,
-            "The \"counter\" has an unexpected length -- must be 16 bytes",
-            "OperationError",
-        ));
-    }
     let length = enforce_int_member(
         scope,
         alg,
@@ -520,6 +639,17 @@ pub(super) fn subtle_cipher<'s>(
         false,
     )?
     .unwrap_or(0);
+    let input = input_src.resolve(scope, cipher_op)?;
+    require_base_key(scope, global, key, &alg_name, cipher_op)?;
+    let bytes = key_raw_bytes(scope, global, key.into())?;
+    if counter.len() != 16 {
+        return Err(sc_dom_err(
+            scope,
+            global,
+            "The \"counter\" has an unexpected length -- must be 16 bytes",
+            "OperationError",
+        ));
+    }
     if !(1..=128).contains(&length) {
         return Err(sc_dom_err(
             scope,
@@ -534,7 +664,7 @@ pub(super) fn subtle_cipher<'s>(
     let kb = vec_to_u8_array(scope, &bytes);
     let cb = vec_to_u8_array(scope, &counter);
     let lb = v8::Integer::new_from_unsigned(scope, length as u32);
-    let inb = vec_to_u8_array(scope, input);
+    let inb = vec_to_u8_array(scope, &input);
     let op_res = {
         v8::tc_scope!(let tc, scope);
         match call_method(

@@ -61,6 +61,18 @@ pub fn new_dom_exception<'s>(
     if let Some(ctor_v) = global.get(scope, key.into()) {
         if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
             if let Some(obj) = ctor.new_instance(scope, &[msg_v, name_v]) {
+                if name == "QuotaExceededError" {
+                    let qk = v8::String::new(scope, "QuotaExceededError").unwrap();
+                    let pk = v8::String::new(scope, "prototype").unwrap();
+                    if let Some(q_proto) = global
+                        .get(scope, qk.into())
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|qc| qc.get(scope, pk.into()))
+                        .filter(|p| p.is_object())
+                    {
+                        let _ = obj.set_prototype(scope, q_proto);
+                    }
+                }
                 return obj.into();
             }
         }

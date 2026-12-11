@@ -846,6 +846,7 @@ dependencies = [
  "base64 0.23.1",
  "btls-sys",
  "cbc",
+ "curve25519-dalek",
  "deno_error",
  "diting_css",
  "diting_dom",

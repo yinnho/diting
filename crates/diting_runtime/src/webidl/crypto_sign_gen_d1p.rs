@@ -7,12 +7,13 @@ use super::crypto_asym_d1p::{
     ec_material, ec_usages_for, ecdsa_coord_len, ecdsa_unflat, kem_pub_len, make_ec_mat,
     rsa_generate_key, rsa_material,
 };
-use super::crypto_cipher_kdf_d1p::{hash_block_size, is_kdf, subtle_cipher};
+use super::crypto_cipher_kdf_d1p::{hash_block_size, is_kdf, subtle_cipher, CipherInput};
 use super::crypto_keys_d1p::{
-    bytes_to_ab, call_op_raw, check_key_usages, check_usage_strings, enforce_int_member,
-    key_raw_bytes, key_usages_vec, make_key, normalize_algo, normalize_hash, off_thread_promise,
-    read_usages_arg, require_base_key, require_buf_arg, require_crypto_key, require_hash_param,
-    sc_dom_err, sc_reject, sc_resolve, set_str, set_u8a, val_to_str, ULONG, USHORT,
+    bytes_to_ab, call_op_raw, check_buf_arg_type, check_key_usages, check_usage_strings,
+    enforce_int_member, key_raw_bytes, key_usages_vec, make_key, normalize_algo, normalize_hash,
+    off_thread_promise, read_usages_arg, require_base_key, require_buf_arg, require_crypto_key,
+    require_hash_param, sc_dom_err, sc_reject, sc_resolve, sc_type_err, set_str, set_u8a,
+    val_to_str, ULONG, USHORT,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::RawCb;
@@ -190,6 +191,30 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
                 false,
             )?
             .unwrap_or(0);
+            let allowed: &[&str] = if alg_name == "AES-KW" {
+                &["wrapKey", "unwrapKey"]
+            } else {
+                &["encrypt", "decrypt", "wrapKey", "unwrapKey"]
+            };
+            for u in &usages {
+                if !allowed.contains(&u.as_str()) {
+                    return Err(sc_dom_err(
+                        scope,
+                        global,
+                        "Cannot create a key using the specified key usages.",
+                        "SyntaxError",
+                    ));
+                }
+            }
+            if !matches!(len_bits, 128 | 192 | 256) {
+                return Err(sc_dom_err(
+                    scope,
+                    global,
+                    "AES key length must be 128 or 256 bits",
+                    "OperationError",
+                ));
+            }
+            check_key_usages(scope, global, &usages, allowed, false)?;
             if len_bits == 192 {
                 return Err(sc_dom_err(
                     scope,
@@ -198,20 +223,6 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
                     "OperationError",
                 ));
             }
-            if len_bits != 128 && len_bits != 256 {
-                return Err(sc_dom_err(
-                    scope,
-                    global,
-                    "AES key length must be 128 or 256 bits",
-                    "OperationError",
-                ));
-            }
-            let allowed: &[&str] = if alg_name == "AES-KW" {
-                &["wrapKey", "unwrapKey"]
-            } else {
-                &["encrypt", "decrypt", "wrapKey", "unwrapKey"]
-            };
-            check_key_usages(scope, global, &usages, allowed, false)?;
             let lv = v8::Integer::new_from_unsigned(scope, (len_bits / 8) as u32);
             let bv = call_op_raw(scope, global, "op_random_bytes", &[lv.into()])?;
             let ka = v8::Object::new(scope);
@@ -224,10 +235,28 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
         }
 
         if alg_name == "ECDSA" || alg_name == "ECDH" {
-            let crv = match get_prop(scope, alg, "namedCurve").filter(|v| v.boolean_value(scope)) {
-                Some(v) => val_to_str(scope, v)?,
-                None => String::new(),
+            check_usage_strings(scope, "generateKey", &usages)?;
+            let Some(crv_val) = get_prop(scope, alg, "namedCurve").filter(|v| !v.is_undefined())
+            else {
+                return Err(sc_type_err(
+                    scope,
+                    "Failed to execute 'generateKey' on 'SubtleCrypto': EcKeyGenParams: namedCurve: Missing required property",
+                ));
             };
+            let crv = val_to_str(scope, crv_val)?;
+            let all_allowed: &[&str] = if alg_name == "ECDSA" {
+                &["sign", "verify"]
+            } else {
+                &["deriveKey", "deriveBits"]
+            };
+            if usages.iter().any(|u| !all_allowed.contains(&u.as_str())) {
+                return Err(sc_dom_err(
+                    scope,
+                    global,
+                    "Cannot create a key using the specified key usages.",
+                    "SyntaxError",
+                ));
+            }
             if ecdsa_coord_len(&crv).is_none() {
                 return Err(sc_dom_err(
                     scope,
@@ -236,40 +265,30 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
                     "NotSupportedError",
                 ));
             }
-            if alg_name == "ECDSA" {
-                if usages.iter().any(|u| u != "sign" && u != "verify")
-                    || (!usages.iter().any(|u| u == "sign")
-                        && !usages.iter().any(|u| u == "verify"))
-                {
-                    return Err(sc_dom_err(
-                        scope,
-                        global,
-                        "The key usages must contain 'sign' or 'verify'",
-                        "SyntaxError",
-                    ));
-                }
-            } else if usages.iter().any(|u| u != "deriveKey" && u != "deriveBits")
-                || usages.is_empty()
-            {
-                return Err(sc_dom_err(
-                    scope,
-                    global,
-                    "The key usages must contain 'deriveKey' or 'deriveBits'",
-                    "SyntaxError",
-                ));
-            }
-            let cv = v8_str(scope, &crv);
-            let flat_v = call_op_raw(scope, global, "op_subtle_ecdsa_generate", &[cv.into()])?;
-            let p = ecdsa_unflat(&read_bytes_from_val(scope, flat_v));
-            let m = make_ec_mat(scope, &crv, Some(&p[0]), &p[1], Some(&p[2]), &p[3]);
             let pub_allowed = ec_usages_for(&alg_name, "public");
             let priv_allowed = ec_usages_for(&alg_name, "private");
-            let pub_u: Vec<String> = pub_allowed.iter().map(|s| (*s).to_string()).collect();
             let priv_u: Vec<String> = usages
                 .iter()
                 .filter(|u| priv_allowed.contains(&u.as_str()))
                 .cloned()
                 .collect();
+            if priv_u.is_empty() {
+                return Err(sc_dom_err(
+                    scope,
+                    global,
+                    "Usages cannot be empty when creating a key.",
+                    "SyntaxError",
+                ));
+            }
+            let pub_u: Vec<String> = usages
+                .iter()
+                .filter(|u| pub_allowed.contains(&u.as_str()))
+                .cloned()
+                .collect();
+            let cv = v8_str(scope, &crv);
+            let flat_v = call_op_raw(scope, global, "op_subtle_ecdsa_generate", &[cv.into()])?;
+            let p = ecdsa_unflat(&read_bytes_from_val(scope, flat_v));
+            let m = make_ec_mat(scope, &crv, Some(&p[0]), &p[1], Some(&p[2]), &p[3]);
             let alg_pub = v8::Object::new(scope);
             set_str(scope, alg_pub, "name", &alg_name);
             set_prop(scope, alg_pub, "namedCurve", cv.into());
@@ -654,8 +673,16 @@ pub(super) unsafe extern "C" fn cb_sc_encrypt(info: *const FunctionCallbackInfo)
     let global = scope.get_current_context().global(scope);
     let res = (|| {
         let key = require_crypto_key(scope, global, args.get(1), "encrypt", 2)?;
-        let input = require_buf_arg(scope, args.get(2), "encrypt", 3)?;
-        subtle_cipher(scope, global, true, args.get(0), key, &input, false)
+        check_buf_arg_type(scope, args.get(2), "encrypt", 3)?;
+        subtle_cipher(
+            scope,
+            global,
+            true,
+            args.get(0),
+            key,
+            CipherInput::Val(args.get(2)),
+            false,
+        )
     })();
     match res {
         Ok(sa) => rv.set(sa.into_promise(scope)),
@@ -672,8 +699,16 @@ pub(super) unsafe extern "C" fn cb_sc_decrypt(info: *const FunctionCallbackInfo)
     let global = scope.get_current_context().global(scope);
     let res = (|| {
         let key = require_crypto_key(scope, global, args.get(1), "decrypt", 2)?;
-        let input = require_buf_arg(scope, args.get(2), "decrypt", 3)?;
-        subtle_cipher(scope, global, false, args.get(0), key, &input, false)
+        check_buf_arg_type(scope, args.get(2), "decrypt", 3)?;
+        subtle_cipher(
+            scope,
+            global,
+            false,
+            args.get(0),
+            key,
+            CipherInput::Val(args.get(2)),
+            false,
+        )
     })();
     match res {
         Ok(sa) => rv.set(sa.into_promise(scope)),

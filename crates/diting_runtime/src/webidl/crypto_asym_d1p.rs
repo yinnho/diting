@@ -10,8 +10,8 @@ use super::crypto_keys_d1p::{
     bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_key_usages, check_usage_strings,
     enforce_int_member, err_msg_string, is_dom_exception, jwk_member_bytes, jwk_require,
     jwk_validate_common, key_material, key_usages_vec, make_key, off_thread_promise,
-    read_usages_arg, require_hash_param, sc_dom_err, sc_type_err, set_str, set_u8a, to_bytes_vec,
-    val_to_str, ULONG,
+    read_usages_arg, require_buf_arg, require_hash_param, sc_dom_err, sc_type_err, set_str,
+    set_u8a, to_bytes_vec, val_to_str, ULONG,
 };
 use super::dom_shims_d1c::install_hidden_val;
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
@@ -368,8 +368,8 @@ pub(super) fn rsa_import_key<'s>(
     let (pub_u, priv_u, alg_fn) = rsa_face(alg_name);
     let (m, ktype) = match format {
         "spki" => {
+            let kb = require_buf_arg(scope, key_data, "importKey", 2)?;
             check_key_usages(scope, global, usages, pub_u, true)?;
-            let kb = to_bytes_vec(scope, key_data);
             let kd = vec_to_u8_array(scope, &kb);
             let flat = call_rsa_import_op(
                 scope,
@@ -381,8 +381,8 @@ pub(super) fn rsa_import_key<'s>(
             (rsa_unflat_obj(scope, &flat), "public")
         }
         "pkcs8" => {
+            let kb = require_buf_arg(scope, key_data, "importKey", 2)?;
             check_key_usages(scope, global, usages, priv_u, false)?;
-            let kb = to_bytes_vec(scope, key_data);
             let kd = vec_to_u8_array(scope, &kb);
             let flat = call_rsa_import_op(
                 scope,
@@ -612,17 +612,6 @@ pub(super) fn rsa_generate_key<'s>(
     usages: &[String],
 ) -> Result<Local<'s, v8::Value>, Local<'s, v8::Value>> {
     check_usage_strings(scope, "generateKey", usages)?;
-    let hash = require_hash_param(
-        scope,
-        global,
-        alg_obj,
-        "generateKey",
-        "RsaHashedKeyGenParams",
-    )?;
-    let (pub_u, priv_u, _) = rsa_face(alg_name);
-    let mut combined: Vec<&str> = pub_u.to_vec();
-    combined.extend_from_slice(priv_u);
-    check_key_usages(scope, global, usages, &combined, false)?;
     let bits = enforce_int_member(
         scope,
         alg_obj,
@@ -633,6 +622,39 @@ pub(super) fn rsa_generate_key<'s>(
         false,
     )?
     .unwrap_or(0);
+    let Some(e_val) = get_prop(scope, alg_obj, "publicExponent").filter(|v| !v.is_undefined())
+    else {
+        return Err(sc_type_err(
+            scope,
+            "Failed to execute 'generateKey' on 'SubtleCrypto': RsaKeyGenParams: publicExponent: Missing required property",
+        ));
+    };
+    if !e_val.is_uint8_array() {
+        return Err(sc_type_err(
+            scope,
+            "Failed to execute 'generateKey' on 'SubtleCrypto': RsaKeyGenParams: publicExponent: Must be a Uint8Array",
+        ));
+    }
+    let hash = require_hash_param(
+        scope,
+        global,
+        alg_obj,
+        "generateKey",
+        "RsaHashedKeyGenParams",
+    )?;
+    let (pub_u, priv_u, _) = rsa_face(alg_name);
+    let mut combined: Vec<&str> = pub_u.to_vec();
+    combined.extend_from_slice(priv_u);
+    for u in usages {
+        if !combined.contains(&u.as_str()) {
+            return Err(sc_dom_err(
+                scope,
+                global,
+                "Cannot create a key using the specified key usages.",
+                "SyntaxError",
+            ));
+        }
+    }
     if !(256..=8192).contains(&bits) || bits % 8 != 0 {
         return Err(sc_dom_err(
             scope,
@@ -641,8 +663,6 @@ pub(super) fn rsa_generate_key<'s>(
             "OperationError",
         ));
     }
-    let e_val =
-        get_prop(scope, alg_obj, "publicExponent").unwrap_or_else(|| v8::undefined(scope).into());
     let e_bytes = to_bytes_vec(scope, e_val);
     let mut ev: u128 = 0;
     for &b in &e_bytes {
@@ -657,6 +677,17 @@ pub(super) fn rsa_generate_key<'s>(
         ));
     }
     let made = (bits / 128) * 128;
+    if made < 512 {
+        return Err(sc_dom_err(scope, global, "", "OperationError"));
+    }
+    if !usages.iter().any(|u| priv_u.contains(&u.as_str())) {
+        return Err(sc_dom_err(
+            scope,
+            global,
+            "Usages cannot be empty when creating a key.",
+            "SyntaxError",
+        ));
+    }
     let ctx = v8::Array::new(scope, 5);
     let av = v8_str(scope, alg_name);
     ctx.set_index(scope, 0, av.into());
@@ -772,7 +803,7 @@ pub(super) fn kem_import<'s>(
             ));
         }
         "spki" => {
-            let bytes = to_bytes_vec(scope, key_data);
+            let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
             let hdr = &kem_spki(name, &vec![0u8; pub_len])[..22];
             if bytes.len() != 22 + pub_len || &bytes[..22] != hdr {
                 return Err(sc_dom_err(scope, global, "", "DataError"));
@@ -780,7 +811,7 @@ pub(super) fn kem_import<'s>(
             (bytes[22..].to_vec(), None, "public")
         }
         "pkcs8" => {
-            let bytes = to_bytes_vec(scope, key_data);
+            let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
             let hdr = &kem_pkcs8(name, &[0u8; 64])[..22];
             if bytes.len() != 86 || &bytes[..22] != hdr {
                 return Err(sc_dom_err(scope, global, "", "DataError"));

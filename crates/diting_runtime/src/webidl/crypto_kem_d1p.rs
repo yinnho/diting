@@ -552,9 +552,29 @@ pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallba
             ec_usages_for(&name, "public")
         } else if matches!(name.as_str(), "RSA-OAEP" | "RSASSA-PKCS1-v1_5" | "RSA-PSS") {
             rsa_face(&name).0
-        } else {
+        } else if name == "Ed25519" {
+            &["verify"]
+        } else if name == "X25519" {
             &[]
+        } else {
+            return Err(sc_dom_err(
+                scope,
+                global,
+                &format!(
+                    "Failed to execute 'getPublicKey' on 'SubtleCrypto': {name}: Unsupported operation: getPublicKey"
+                ),
+                "NotSupportedError",
+            ));
         };
+        if !get_prop(scope, key, "type").is_some_and(|v| v.to_rust_string_lossy(scope) == "private")
+        {
+            return Err(sc_dom_err(
+                scope,
+                global,
+                "Failed to execute 'getPublicKey' on 'SubtleCrypto': getPublicKey can only be called with a private key",
+                "InvalidAccessError",
+            ));
+        }
         for u in &seq {
             if !allowed.contains(&u.as_str()) {
                 return Err(sc_dom_err(
@@ -565,21 +585,14 @@ pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallba
                 ));
             }
         }
-        if !get_prop(scope, key, "type").is_some_and(|v| v.to_rust_string_lossy(scope) == "private")
-        {
-            return Err(sc_dom_err(
-                scope,
-                global,
-                "Failed to execute 'getPublicKey' on 'SubtleCrypto': getPublicKey can only be called with a private key",
-                "InvalidAccessError",
-            ));
-        }
-        if kem_pub_len(&name).is_some() {
+        if kem_pub_len(&name).is_some() || name == "Ed25519" || name == "X25519" {
             let mat = key_material(scope, global, key.into())?;
             let mo = Local::<v8::Object>::try_from(mat)
                 .map_err(|_| sc_dom_err(scope, global, "", "InvalidAccessError"))?;
             let pub_v = get_prop(scope, mo, "pub").unwrap_or_else(|| v8::undefined(scope).into());
             let m_pub = v8::Object::new(scope);
+            let nul: Local<v8::Value> = v8::null(scope).into();
+            set_prop(scope, m_pub, "seed", nul);
             set_prop(scope, m_pub, "pub", pub_v);
             let alg_o = v8::Object::new(scope);
             set_str(scope, alg_o, "name", &name);

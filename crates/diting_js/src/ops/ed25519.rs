@@ -2,8 +2,9 @@
 // the JS shim does the PKCS#8 / SPKI / JWK wrapping and draws seeds from
 // `op_random_bytes`.
 
+use curve25519_dalek::montgomery::MontgomeryPoint;
 use diting_ops::diting_op;
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 
 use super::crypto_secret::crypto_err;
 
@@ -43,7 +44,8 @@ pub(crate) fn op_subtle_ed25519_sign(
     Ok(seed_of(seed)?.sign(data).to_bytes().to_vec())
 }
 
-/// Verify; malformed keys or signatures are `false`, not errors.
+/// Verify strictly (rejecting small-order public keys and R points per WebCrypto
+/// CFRG / BoringSSL); malformed keys or signatures return `false`, not errors.
 #[diting_op]
 pub(crate) fn op_subtle_ed25519_verify(
     #[buffer] public: &[u8],
@@ -59,5 +61,38 @@ pub(crate) fn op_subtle_ed25519_verify(
     let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else {
         return Ok(false);
     };
-    Ok(vk.verify(data, &sig).is_ok())
+    Ok(vk.verify_strict(data, &sig).is_ok())
+}
+
+/// X25519 public key (32 bytes) derived from a 32-byte private key (RFC 7748).
+#[diting_op]
+#[buffer]
+pub(crate) fn op_subtle_x25519_public(
+    #[buffer] secret: &[u8],
+) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let sk: [u8; 32] = secret
+        .try_into()
+        .map_err(|_| crypto_err("X25519 secret must be 32 bytes"))?;
+    Ok(MontgomeryPoint::mul_base_clamped(sk).to_bytes().to_vec())
+}
+
+/// X25519 shared secret (32 bytes) per RFC 7748 §6.1 / WebCrypto §27.5;
+/// rejects all-zero output (small-order peer public points) with an error.
+#[diting_op]
+#[buffer]
+pub(crate) fn op_subtle_x25519_derive(
+    #[buffer] secret: &[u8],
+    #[buffer] peer_public: &[u8],
+) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let sk: [u8; 32] = secret
+        .try_into()
+        .map_err(|_| crypto_err("X25519 secret must be 32 bytes"))?;
+    let pk: [u8; 32] = peer_public
+        .try_into()
+        .map_err(|_| crypto_err("X25519 public key must be 32 bytes"))?;
+    let shared = MontgomeryPoint(pk).mul_clamped(sk).to_bytes();
+    if shared.iter().all(|&b| b == 0) {
+        return Err(crypto_err("The X25519 shared secret is all zeros"));
+    }
+    Ok(shared.to_vec())
 }

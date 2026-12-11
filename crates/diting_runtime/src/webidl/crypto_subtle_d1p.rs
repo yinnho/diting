@@ -7,17 +7,17 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_asym_d1p::install_crypto_key_and_hooks;
 use super::crypto_cipher_kdf_d1p::{
     cb_sc_digest, cb_sc_export_key, cb_sc_import_key, ecdh_derive_bits, hash_block_size, is_kdf,
-    kdf_derive_bits, kdf_params, subtle_cipher, SyncOrAsync,
+    kdf_derive_bits, kdf_params, subtle_cipher, x25519_derive_bits, CipherInput, SyncOrAsync,
 };
 use super::crypto_kem_d1p::{
     cb_encap_key_cont, cb_sc_decapsulate_bits, cb_sc_decapsulate_key, cb_sc_encapsulate_bits,
     cb_sc_encapsulate_key, cb_sc_get_public_key, cb_secret_shared_err,
 };
 use super::crypto_keys_d1p::{
-    as_resolver, canon_algo_name, check_usage_strings, enforce_int_member, key_material,
-    known_algo_name, normalize_algo, normalize_for, normalize_hash, read_usages_arg,
-    require_base_key, require_crypto_key, require_format, sc_dom_err, sc_reject, sc_type_err,
-    to_bytes_vec, IMPORT_ALGS, ULONG, USHORT, WRAP_ALGS,
+    as_resolver, canon_algo_name, check_buf_arg_type, check_usage_strings, enforce_int_member,
+    is_crypto_key, key_material, known_algo_name, normalize_algo, normalize_for, normalize_hash,
+    read_usages_arg, require_base_key, require_buf_arg, require_crypto_key, require_format,
+    sc_dom_err, sc_reject, sc_type_err, to_bytes_vec, IMPORT_ALGS, ULONG, USHORT, WRAP_ALGS,
 };
 use super::crypto_sign_gen_d1p::{
     cb_sc_decrypt, cb_sc_encrypt, cb_sc_generate_key, cb_sc_sign, cb_sc_verify,
@@ -171,6 +171,10 @@ pub(super) unsafe extern "C" fn cb_sc_derive_bits(info: *const FunctionCallbackI
         }
         if alg_name == "ECDH" {
             let ab = ecdh_derive_bits(scope, global, alg, base_key, len_opt, "deriveBits")?;
+            return Ok(SyncOrAsync::Sync(ab));
+        }
+        if alg_name == "X25519" {
+            let ab = x25519_derive_bits(scope, global, alg, base_key, len_opt, "deriveBits")?;
             return Ok(SyncOrAsync::Sync(ab));
         }
         let _ = key_material(scope, global, base_key.into())?;
@@ -329,6 +333,15 @@ pub(super) unsafe extern "C" fn cb_sc_derive_key(info: *const FunctionCallbackIn
                 bits_opt,
                 "deriveKey",
             )?)
+        } else if p_name == "X25519" {
+            SyncOrAsync::Sync(x25519_derive_bits(
+                scope,
+                global,
+                p_alg,
+                base_key,
+                bits_opt,
+                "deriveKey",
+            )?)
         } else {
             let _ = key_material(scope, global, base_key.into())?;
             return Err(sc_dom_err(
@@ -405,7 +418,15 @@ unsafe extern "C" fn cb_wrap_key_cont(info: *const FunctionCallbackInfo) {
     } else {
         to_bytes_vec(scope, exported)
     };
-    match subtle_cipher(scope, global, true, alg, wkey, &bytes, true) {
+    match subtle_cipher(
+        scope,
+        global,
+        true,
+        alg,
+        wkey,
+        CipherInput::Bytes(&bytes),
+        true,
+    ) {
         Ok(sa) => {
             let pv = sa.into_promise(scope);
             pipe_into_resolver(scope, resolver, pv);
@@ -580,19 +601,20 @@ pub(super) unsafe extern "C" fn cb_sc_unwrap_key(info: *const FunctionCallbackIn
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         let unwrapping_key = require_crypto_key(scope, global, args.get(2), "unwrapKey", 3)?;
         let format = require_format(scope, args.get(0), "unwrapKey")?;
+        check_buf_arg_type(scope, args.get(1), "unwrapKey", 2)?;
         let (alg_name, alg) = normalize_for(scope, global, args.get(3), "unwrapKey", &WRAP_ALGS)?;
         let _ = normalize_for(scope, global, args.get(4), "unwrapKey", &IMPORT_ALGS)?;
         let usages = read_usages_arg(scope, args.get(6))?;
         check_usage_strings(scope, "unwrapKey", &usages)?;
         require_base_key(scope, global, unwrapping_key, &alg_name, "unwrapKey")?;
-        let wrapped = to_bytes_vec(scope, args.get(1));
+        let wrapped = require_buf_arg(scope, args.get(1), "unwrapKey", 2)?;
         let sa = subtle_cipher(
             scope,
             global,
             false,
             alg.into(),
             unwrapping_key,
-            &wrapped,
+            CipherInput::Bytes(&wrapped),
             true,
         )?;
         let self_obj = args.this();
@@ -703,6 +725,116 @@ fn supports_list(op: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+fn sup_is_buf(v: Local<'_, v8::Value>) -> bool {
+    v.is_array_buffer() || v.is_array_buffer_view()
+}
+
+fn sup_buf_len(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> Option<usize> {
+    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(v) {
+        (!ab.was_detached()).then(|| ab.byte_length())
+    } else if let Ok(vw) = Local::<v8::ArrayBufferView>::try_from(v) {
+        (!vw.buffer(scope).is_some_and(|b| b.was_detached())).then(|| vw.byte_length())
+    } else {
+        None
+    }
+}
+
+fn sup_valid_hash(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) -> bool {
+    let Some(hv) = get_prop(scope, d, "hash").filter(|v| !v.is_null_or_undefined()) else {
+        return false;
+    };
+    let raw = if hv.is_string() {
+        hv.to_rust_string_lossy(scope)
+    } else if hv.is_object() && !hv.is_function() {
+        Local::<v8::Object>::try_from(hv)
+            .ok()
+            .and_then(|o| get_prop(scope, o, "name"))
+            .filter(|v| !v.is_undefined() && !v.is_symbol())
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default()
+    } else {
+        return false;
+    };
+    matches!(
+        raw.to_ascii_uppercase().as_str(),
+        "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512"
+    )
+}
+
+fn sup_valid_curve(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) -> bool {
+    get_prop(scope, d, "namedCurve")
+        .filter(|v| !v.is_undefined() && !v.is_symbol())
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| {
+            matches!(
+                s.to_rust_string_lossy(scope).as_str(),
+                "P-256" | "P-384" | "P-521"
+            )
+        })
+}
+
+fn sup_num(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>, prop: &str) -> Option<f64> {
+    let v = get_prop(scope, d, prop).filter(|v| !v.is_undefined() && !v.is_symbol())?;
+    v.number_value(scope).filter(|n| n.is_finite())
+}
+
+fn sup_parse_alg<'a>(
+    scope: &mut v8::PinScope<'_, '_>,
+    alg: Local<'a, v8::Value>,
+) -> Option<(String, Option<Local<'a, v8::Object>>)> {
+    let dict_opt = if !alg.is_null_or_undefined() && (alg.is_object() || alg.is_function()) {
+        Local::<v8::Object>::try_from(alg).ok()
+    } else {
+        None
+    };
+    let raw = if alg.is_string() {
+        alg.to_rust_string_lossy(scope)
+    } else {
+        let d = dict_opt?;
+        let nv = get_prop(scope, d, "name").filter(|v| !v.is_undefined() && !v.is_symbol())?;
+        nv.to_string(scope)?.to_rust_string_lossy(scope)
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let upper = raw.to_ascii_uppercase();
+    let name = known_algo_name(&upper)
+        .map(|s| s.to_string())
+        .unwrap_or(upper);
+    Some((name, dict_opt))
+}
+
+fn sup_valid_derived_key(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
+    let Some((dname, dopt)) = sup_parse_alg(scope, val) else {
+        return false;
+    };
+    if is_kdf(&dname) {
+        return true;
+    }
+    let Some(dd) = dopt else {
+        return false;
+    };
+    if matches!(dname.as_str(), "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW") {
+        sup_num(scope, dd, "length").is_some_and(|n| {
+            let t = n.trunc();
+            t == 128.0 || t == 256.0
+        })
+    } else if dname == "HMAC" {
+        sup_valid_hash(scope, dd)
+            && get_prop(scope, dd, "length")
+                .filter(|v| !v.is_undefined())
+                .is_none_or(|v| {
+                    !v.is_symbol()
+                        && v.number_value(scope).is_some_and(|n| {
+                            n.is_finite() && n.trunc() > 0.0 && n.trunc() <= ULONG as f64
+                        })
+                })
+    } else {
+        false
+    }
+}
+
 unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -720,67 +852,202 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
         scope.throw_exception(e);
         return;
     }
+    if args.get(0).is_symbol() {
+        let e = sc_type_err(scope, "Cannot convert a Symbol value to a string");
+        scope.throw_exception(e);
+        return;
+    }
     let op = match args.get(0).to_string(scope) {
         Some(s) => s.to_rust_string_lossy(scope),
         None => return,
     };
-    let Some(ok_list) = supports_list(&op) else {
+    let global = scope.get_current_context().global(scope);
+    let Some((name, dict_opt)) = sup_parse_alg(scope, args.get(1)) else {
         rv.set_bool(false);
         return;
     };
-    let alg = args.get(1);
-    let dict_opt = if !alg.is_null_or_undefined() && alg.is_object() && !alg.is_function() {
-        Local::<v8::Object>::try_from(alg).ok()
-    } else {
-        None
-    };
-    let raw = if alg.is_string() {
-        alg.to_rust_string_lossy(scope)
-    } else if let Some(d) = dict_opt {
-        match get_prop(scope, d, "name").filter(|v| v.is_string()) {
-            Some(nv) => nv.to_rust_string_lossy(scope),
-            None => String::new(),
+    if let Some(ok_list) = supports_list(&op) {
+        if ok_list.contains(&name.as_str()) {
+            if (op == "encrypt" || op == "decrypt" || op == "wrapKey" || op == "unwrapKey")
+                && name == "RSA-OAEP"
+            {
+                let label_ok = dict_opt
+                    .and_then(|d| get_prop(scope, d, "label"))
+                    .filter(|v| !v.is_undefined())
+                    .is_none_or(sup_is_buf);
+                rv.set_bool(label_ok);
+                return;
+            }
+            rv.set_bool(true);
+            return;
         }
-    } else {
-        String::new()
-    };
-    if raw.is_empty() {
-        rv.set_bool(false);
-        return;
-    }
-    let upper = raw.to_ascii_uppercase();
-    let name = known_algo_name(&upper)
-        .map(|s| s.to_string())
-        .unwrap_or(upper);
-    if ok_list.contains(&name.as_str()) {
-        rv.set_bool(true);
-        return;
     }
     let Some(d) = dict_opt else {
         rv.set_bool(false);
         return;
     };
-    let truthy = |s: &mut v8::PinScope<'_, '_>, prop: &str| {
-        get_prop(s, d, prop).is_some_and(|v| v.boolean_value(s))
-    };
-    let ok = if op == "generateKey" && name.starts_with("AES-") {
-        get_prop(scope, d, "length")
-            .and_then(|v| v.is_number().then(|| v.number_value(scope)).flatten())
-            .is_some_and(|n| n == 128.0 || n == 256.0)
-    } else if op == "generateKey" && name == "HMAC" {
-        get_prop(scope, d, "hash").is_some_and(|v| !v.is_null_or_undefined())
-    } else if op == "generateKey" && (name == "ECDSA" || name == "ECDH") {
-        truthy(scope, "namedCurve")
-    } else if op == "generateKey"
-        && matches!(name.as_str(), "RSA-OAEP" | "RSA-PSS" | "RSASSA-PKCS1-v1_5")
-    {
-        truthy(scope, "modulusLength") && truthy(scope, "publicExponent") && truthy(scope, "hash")
-    } else if (op == "sign" || op == "verify") && name == "ECDSA" {
-        truthy(scope, "hash")
-    } else if op == "importKey" && (name == "ECDSA" || name == "ECDH") {
-        truthy(scope, "namedCurve")
-    } else {
-        false
+    let ok = match op.as_str() {
+        "generateKey" => match name.as_str() {
+            "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW" => sup_num(scope, d, "length")
+                .is_some_and(|n| {
+                    let t = n.trunc();
+                    t == 128.0 || t == 256.0
+                }),
+            "HMAC" => {
+                sup_valid_hash(scope, d)
+                    && get_prop(scope, d, "length")
+                        .filter(|v| !v.is_undefined())
+                        .is_none_or(|v| {
+                            !v.is_symbol()
+                                && v.number_value(scope).is_some_and(|n| {
+                                    n.is_finite() && n.trunc() > 0.0 && n.trunc() <= ULONG as f64
+                                })
+                        })
+            }
+            "ECDSA" | "ECDH" => sup_valid_curve(scope, d),
+            "RSA-OAEP" | "RSA-PSS" | "RSASSA-PKCS1-v1_5" => {
+                sup_num(scope, d, "modulusLength").is_some_and(|n| {
+                    let t = n.trunc();
+                    (0.0..=ULONG as f64).contains(&t)
+                }) && get_prop(scope, d, "publicExponent").is_some_and(|v| v.is_uint8_array())
+                    && sup_valid_hash(scope, d)
+            }
+            _ => false,
+        },
+        "encrypt" | "decrypt" | "wrapKey" | "unwrapKey" => {
+            if (op == "encrypt" || op == "decrypt") && name == "AES-KW" {
+                false
+            } else {
+                match name.as_str() {
+                    "AES-GCM" => {
+                        get_prop(scope, d, "iv").is_some_and(|v| sup_buf_len(scope, v).is_some())
+                            && get_prop(scope, d, "additionalData")
+                                .filter(|v| !v.is_undefined())
+                                .is_none_or(|v| sup_buf_len(scope, v).is_some())
+                            && get_prop(scope, d, "tagLength")
+                                .filter(|v| !v.is_undefined())
+                                .is_none_or(|v| {
+                                    !v.is_symbol()
+                                        && v.number_value(scope).is_some_and(|n| {
+                                            n.is_finite()
+                                                && [32.0, 64.0, 96.0, 104.0, 112.0, 120.0, 128.0]
+                                                    .contains(&n.trunc())
+                                        })
+                                })
+                    }
+                    "AES-CBC" => get_prop(scope, d, "iv")
+                        .and_then(|v| sup_buf_len(scope, v))
+                        .is_some_and(|l| l == 16),
+                    "AES-CTR" => {
+                        get_prop(scope, d, "counter")
+                            .and_then(|v| sup_buf_len(scope, v))
+                            .is_some_and(|l| l == 16)
+                            && sup_num(scope, d, "length").is_some_and(|n| {
+                                let t = n.trunc();
+                                (1.0..=128.0).contains(&t)
+                            })
+                    }
+                    _ => false,
+                }
+            }
+        }
+        "sign" | "verify" => match name.as_str() {
+            "ECDSA" => sup_valid_hash(scope, d),
+            "RSA-PSS" => sup_num(scope, d, "saltLength")
+                .is_some_and(|n| (0.0..=ULONG as f64).contains(&n.trunc())),
+            _ => false,
+        },
+        "importKey" => match name.as_str() {
+            "ECDSA" | "ECDH" => sup_valid_curve(scope, d),
+            "HMAC" => {
+                sup_valid_hash(scope, d)
+                    && get_prop(scope, d, "length")
+                        .filter(|v| !v.is_undefined())
+                        .is_none_or(|v| {
+                            !v.is_symbol()
+                                && v.number_value(scope).is_some_and(|n| {
+                                    n.is_finite() && (0.0..=ULONG as f64).contains(&n.trunc())
+                                })
+                        })
+            }
+            "RSA-OAEP" | "RSA-PSS" | "RSASSA-PKCS1-v1_5" => sup_valid_hash(scope, d),
+            _ => false,
+        },
+        "deriveBits" => {
+            let has_len = args.length() >= 3 && !args.get(2).is_null_or_undefined();
+            let len_num = if has_len && !args.get(2).is_symbol() {
+                args.get(2).number_value(scope).filter(|n| n.is_finite())
+            } else {
+                None
+            };
+            match name.as_str() {
+                "ECDH" | "X25519" => {
+                    let pub_ok = get_prop(scope, d, "public")
+                        .is_some_and(|v| is_crypto_key(scope, global, v));
+                    let len_ok = if args.length() < 3 || args.get(2).is_null_or_undefined() {
+                        true
+                    } else {
+                        len_num.is_some_and(|n| (0.0..=ULONG as f64).contains(&n.trunc()))
+                    };
+                    pub_ok && len_ok
+                }
+                "HKDF" => {
+                    has_len
+                        && len_num.is_some_and(|n| {
+                            let t = n.trunc();
+                            (0.0..=ULONG as f64).contains(&t) && (t as u64).is_multiple_of(8)
+                        })
+                        && sup_valid_hash(scope, d)
+                        && get_prop(scope, d, "salt")
+                            .is_some_and(|v| sup_buf_len(scope, v).is_some())
+                        && get_prop(scope, d, "info")
+                            .is_some_and(|v| sup_buf_len(scope, v).is_some())
+                }
+                "PBKDF2" => {
+                    has_len
+                        && len_num.is_some_and(|n| {
+                            let t = n.trunc();
+                            (0.0..=ULONG as f64).contains(&t) && (t as u64).is_multiple_of(8)
+                        })
+                        && sup_valid_hash(scope, d)
+                        && get_prop(scope, d, "salt")
+                            .is_some_and(|v| sup_buf_len(scope, v).is_some())
+                        && sup_num(scope, d, "iterations").is_some_and(|n| {
+                            let t = n.trunc();
+                            t > 0.0 && t <= ULONG as f64
+                        })
+                }
+                _ => false,
+            }
+        }
+        "deriveKey" => {
+            if args.length() < 3 || !sup_valid_derived_key(scope, args.get(2)) {
+                false
+            } else {
+                match name.as_str() {
+                    "ECDH" | "X25519" => get_prop(scope, d, "public")
+                        .is_some_and(|v| is_crypto_key(scope, global, v)),
+                    "HKDF" => {
+                        sup_valid_hash(scope, d)
+                            && get_prop(scope, d, "salt")
+                                .is_some_and(|v| sup_buf_len(scope, v).is_some())
+                            && get_prop(scope, d, "info")
+                                .is_some_and(|v| sup_buf_len(scope, v).is_some())
+                    }
+                    "PBKDF2" => {
+                        sup_valid_hash(scope, d)
+                            && get_prop(scope, d, "salt")
+                                .is_some_and(|v| sup_buf_len(scope, v).is_some())
+                            && sup_num(scope, d, "iterations").is_some_and(|n| {
+                                let t = n.trunc();
+                                t > 0.0 && t <= ULONG as f64
+                            })
+                    }
+                    _ => false,
+                }
+            }
+        }
+        _ => false,
     };
     rv.set_bool(ok);
 }
