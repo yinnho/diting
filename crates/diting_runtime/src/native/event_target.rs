@@ -763,9 +763,12 @@ fn invoke<'a>(
         None => Vec::new(),
     };
     ev.set_phase(scope, phase, target.into());
-    // `error` keeps the legacy hook path: `window.onerror(message, source, line,
-    // col, error)` argument spreading and its no-re-entry guard live in the hook.
-    let legacy_on_handler = ty.to_rust_string_lossy(scope) == "error";
+    // `window.onerror` keeps the legacy hook path: 5-argument spreading
+    // `(message, source, line, col, error)` and its no-re-entry guard live in
+    // the hook. Other targets (e.g. Worker.onerror) use registration-order
+    // synced IDL listeners.
+    let legacy_on_handler = ty.to_rust_string_lossy(scope) == "error"
+        && target.strict_equals(scope.get_current_context().global(scope).into());
     let has_synced_on_prop = !legacy_on_handler
         && snapshot
             .iter()
