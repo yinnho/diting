@@ -415,6 +415,10 @@ impl Page {
                 nav_deadline,
             )
             .await?;
+            if self.parked_nav.is_some() {
+                // Committed at a blocking script: the actor resumes the rest.
+                return Ok(());
+            }
             visited_client_urls.insert(self.url_string());
             let mut next_hop = self.take_pending_navigation_with_mode();
             if next_hop.is_none() && wait_until != crate::lifecycle::WaitUntil::DomContentLoaded {
@@ -529,6 +533,7 @@ impl Page {
         self.navigation_epoch += 1;
         self.lifecycle = LifecycleState::Loading;
         self.pending_parser_media.clear();
+        self.parked_nav = None;
 
         if url.scheme() == "about" {
             self.redirect_chain.clear();
@@ -1273,7 +1278,6 @@ impl Page {
             inline_expanded_opts.into_iter().flatten().collect();
 
         let css_ms = t_css.elapsed().as_micros();
-        let t_scripts = std::time::Instant::now();
 
         if let Some(js) = &mut self.js {
             let mut sheets: std::collections::HashMap<String, String> =
@@ -1308,126 +1312,22 @@ impl Page {
                 let _ = js.execute_script("<css>", &code);
             }
         }
-        if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<iframe-load>",
-                "(function() { var rq = [document], seen = new Set(), frames = []; while (rq.length && seen.size < 128) { var r = rq.shift(); if (!r || !r.querySelectorAll || seen.has(r)) continue; seen.add(r); var fs = r.querySelectorAll('iframe[src],iframe[srcdoc],frame[src]'); for (var i = 0; i < fs.length; i++) frames.push(fs[i]); var all = r.querySelectorAll('*'); for (var j = 0; j < all.length && j < 4000; j++) { var sr = all[j]._shadowRoot || all[j].shadowRoot; if (sr && !seen.has(sr)) rq.push(sr); } } for (var k = 0; k < frames.length; k++) { var f = frames[k]; if (f.tagName === 'IFRAME' && f.hasAttribute('srcdoc')) { globalThis.__diting_loadIframeSrc(f, 'about:srcdoc'); continue; } var src = f.getAttribute('src'); if (src && src !== 'about:blank') globalThis.__diting_loadIframeSrc(f, src); } })()",
-            );
-        }
-
-        if self.fetch_parser_media {
-            if let Some(items) = self.with_dom(|dom_ref| {
-                super::load::collect_parser_media_resources(
-                    dom_ref,
-                    &sheet_base,
-                    &doc_url_for_css,
-                    &self.blocked_urls,
-                )
-            }) {
-                self.pending_parser_media = items;
-            }
-        }
-
-        // Spec: DOMContentLoaded fires AFTER parser-blocking scripts run,
-        // not before. Skipping execute_scripts() on the DCL path meant
-        // every inline <script> in the page was silently dropped: form
-        // listeners never registered, frameworks never bootstrapped,
-        // page.click() handlers were no-ops. Now scripts run regardless
-        // of waitUntil and DCL means "DOM parsed AND scripts executed".
-        self.execute_scripts(nav_deadline).await;
-        let scripts_ms = t_scripts.elapsed().as_micros();
-
-        // One structured line per navigation (DITING_NAV_TIMING). The
-        // settled/lifecycle split lives inside `scripts` — the dynamic
-        // settle loops run as part of execute_scripts.
-        let log_nav_timing = |netidle_ms: u128| {
-            if diting_env::env_knobs::nav_timing() {
-                tracing::info!(
-                    "nav timing [{url_str}]: fetch {}us parse {}us css {}us realm {}us \
-                     scripts {}us netidle {}us total {}us",
-                    fetch_ms,
-                    parse_ms,
-                    css_ms,
-                    realm_ms,
-                    scripts_ms,
-                    netidle_ms,
-                    t_nav.elapsed().as_micros(),
-                );
-            }
-        };
-
-        self.lifecycle = LifecycleState::DomContentLoaded;
-
-        if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
-            log_nav_timing(0);
-            return Ok(());
-        }
-
-        if let Some(js) = &mut self.js {
-            if let Ok(new_title) = js.evaluate("document.title") {
-                if let Some(t) = new_title.as_str() {
-                    self.document.set_title(t);
-                }
-            }
-        }
-
-        self.lifecycle = LifecycleState::Loaded;
-
-        let t_netidle = std::time::Instant::now();
-        if matches!(
+        let tail = super::parser_park::NavTail {
+            url_str: url_str.to_string(),
             wait_until,
-            crate::lifecycle::WaitUntil::NetworkIdle0 | crate::lifecycle::WaitUntil::NetworkIdle2
-        ) {
-            let threshold = match wait_until {
-                crate::lifecycle::WaitUntil::NetworkIdle0 => 0,
-                crate::lifecycle::WaitUntil::NetworkIdle2 => 2,
-                _ => 0,
-            };
-
-            // Same hazard as the post-script settle: a synchronous commit can
-            // pin the thread past the 5s network-idle deadline. Each pump is
-            // bounded per task rather than against the whole idle window, so a
-            // slow legitimate commit finishes while one true spin remains cut.
-            let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-            let mut idle_since: Option<tokio::time::Instant> = None;
-
-            loop {
-                let active = self.http_client.active_requests();
-                let now = tokio::time::Instant::now();
-
-                if active <= threshold {
-                    if idle_since.is_none() {
-                        idle_since = Some(now);
-                    }
-                    if now.duration_since(idle_since.unwrap())
-                        >= tokio::time::Duration::from_millis(500)
-                    {
-                        break;
-                    }
-                } else {
-                    idle_since = None;
-                }
-
-                if now >= deadline {
-                    tracing::debug!(
-                        "Network idle timeout reached with {} active requests",
-                        active
-                    );
-                    break;
-                }
-
-                if let Some(js) = &mut self.js {
-                    let _ = js.run_event_loop_until_idle(50).await;
-                } else {
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                }
-            }
-
-            self.lifecycle = LifecycleState::NetworkIdle;
+            nav_deadline,
+            t_nav,
+            fetch_ms,
+            parse_ms,
+            css_ms,
+            realm_ms,
+            sheet_base,
+            doc_url: doc_url_for_css,
+        };
+        match self.park_if_parser_blocked(tail) {
+            Ok(()) => Ok(()),
+            Err(tail) => self.finish_navigation(tail).await,
         }
-
-        log_nav_timing(t_netidle.elapsed().as_micros());
-        Ok(())
     }
 
     pub fn navigate_blank(&mut self) {

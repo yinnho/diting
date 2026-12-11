@@ -100,6 +100,14 @@ pub enum SessionEvent {
     /// `document.write` rewrote the document: its DOMContentLoaded and
     /// load fire again, as a browser's do.
     WriteNav,
+    /// A navigation answered at commit (`SessionNavResponse::parser_parked`)
+    /// has since grafted its parser tail, run its scripts and reached
+    /// DOMContentLoaded.
+    ParserTailSettled {
+        title: String,
+        has_inflight_iframes: bool,
+        pending_parser_media: Vec<(String, String)>,
+    },
     /// A navigation response captured as a file download (`Content-Disposition:
     /// attachment` or `<a download>`).
     Download(Box<diting::diting_browser::page::PageDownload>),
@@ -305,6 +313,10 @@ pub enum SessionCommand {
     /// again.
     NavigateCdp {
         url: String,
+        /// The face answers at commit and takes the rest of the load as
+        /// [`SessionEvent::ParserTailSettled`] when a parser-blocking head
+        /// script is still downloading.
+        park: bool,
         reply: NavigateCdpReply,
     },
     /// [`SessionCommand::NavigateCdp`] for a step inside the session
@@ -719,6 +731,11 @@ pub struct SessionNavResponse {
     /// immediately and `Page.stopLoading` can cancel them cleanly.
     #[serde(skip)]
     pub pending_parser_media: Vec<(String, String)>,
+    /// The navigation committed at a parser-blocking head script that is
+    /// still downloading: the answer goes out now, the rest of the load
+    /// follows as [`SessionEvent::ParserTailSettled`].
+    #[serde(skip)]
+    pub parser_parked: bool,
 }
 
 #[derive(Debug, Serialize)]

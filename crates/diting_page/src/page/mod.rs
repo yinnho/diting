@@ -25,6 +25,7 @@ mod markdown_disclosures;
 mod markdown_live_dom;
 mod markdown_visibility;
 mod navigate;
+mod parser_park;
 mod net;
 mod preload;
 mod pump;
@@ -33,6 +34,7 @@ mod realm;
 mod settle;
 pub use export::ExportedDom;
 pub use history::HistoryJump;
+pub use parser_park::ParserGate;
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
 pub use readiness::collapse_rendered_whitespace;
 
@@ -309,6 +311,10 @@ pub struct Page {
     /// navigation-time loads on this bridge (see `domains::fetch` docs).
     pub blocked_urls: Vec<String>,
     pub fetch_parser_media: bool,
+    /// Commit a navigation at its parser-blocking head script (CDP face).
+    parser_commit: bool,
+    /// A navigation committed at its blocking script, tail held back.
+    parked_nav: Option<parser_park::ParkedNav>,
     /// Parser-discovered media/image/track subresources deferred to CDP's
     /// background loader so `DOMContentLoaded` is not blocked by paused or
     /// slow subresources.
@@ -483,6 +489,8 @@ impl Page {
             response_body_bytes: 0,
             blocked_urls: Vec::new(),
             fetch_parser_media: false,
+            parser_commit: false,
+            parked_nav: None,
             pending_parser_media: Vec::new(),
             proxy_url: None,
             bypass_service_worker: false,

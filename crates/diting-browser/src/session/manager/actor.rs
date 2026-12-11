@@ -367,11 +367,24 @@ pub(super) fn session_thread(
                         } else {
                             200
                         };
+                        let parser_gate = actor.page.inner.parser_gate();
                         let cmd = tokio::select! {
                         biased;
                         cmd = cmd_rx.recv() => match cmd {
                             Some(c) => c,
                             None => break,
+                        },
+                        _ = async {
+                            match parser_gate {
+                                Some(gate) => gate.ready().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            // The blocking head script of a parser-parked
+                            // navigation arrived.
+                            actor.resume_parked_navigation().await;
+                            drain_budget = drain_budget.max(200);
+                            continue;
                         },
                         _ = actor.page.pump_event_loop_slice(slice_ms) => {
                             let v8_now = actor.page.inner.v8_active_ns();
@@ -449,7 +462,7 @@ pub(super) fn session_thread(
                     match cmd {
                         SessionCommand::Navigate { url, reply } => actor.on_navigate(url, reply, &mut cmd_rx).await,
                         SessionCommand::InitialNavigation { reply } => actor.on_initial_navigation(reply).await,
-                        SessionCommand::NavigateCdp { url, reply } => actor.on_navigate_cdp(url, reply, &mut cmd_rx).await,
+                        SessionCommand::NavigateCdp { url, park, reply } => actor.on_navigate_cdp(url, park, reply, &mut cmd_rx).await,
                         SessionCommand::NavigateHistoryCdp { index, reply } => actor.on_navigate_history_cdp(index, reply).await,
                         SessionCommand::NavigationHistory { reply } => actor.on_navigation_history(reply),
                         SessionCommand::SetPreload { scripts, reply } => actor.on_set_preload(scripts, reply).await,
@@ -648,6 +661,7 @@ impl SessionActor {
             post_load_same_doc: None,
             has_inflight_iframes: false,
             pending_parser_media: Vec::new(),
+            parser_parked: false,
         }));
     }
 
@@ -786,6 +800,7 @@ impl SessionActor {
                             post_load_same_doc: None,
                             has_inflight_iframes: false,
                             pending_parser_media: Vec::new(),
+                            parser_parked: false,
                         })
                     }
                     Err(e) => {

@@ -151,6 +151,7 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
                 var recs = dom.reg.obs.takeRecords();\
                 if (recs && recs.length) _process(recs);\
             }};\
+            dom.reg.processRecords = _process;\
             dom.reg.obs = new MutationObserver(_process);\
             try {{\
                 dom.reg.obs.observe(document, {{ attributes: true, attributeOldValue: true, childList: true, characterData: true, characterDataOldValue: true, subtree: true }});\

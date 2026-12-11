@@ -45,12 +45,15 @@ impl SessionActor {
     pub(super) async fn on_navigate_cdp(
         &mut self,
         url: String,
+        park: bool,
         reply: NavigateCdpReply,
         cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
     ) {
         let (tx, rx) = oneshot::channel();
         self.last_nav_failure = None;
+        self.page.inner.set_parser_commit(park);
         self.on_navigate(url, tx, cmd_rx).await;
+        self.page.inner.set_parser_commit(false);
         let mut nav = rx
             .await
             .unwrap_or_else(|_| Err("navigation dropped".to_string()));
@@ -74,6 +77,7 @@ impl SessionActor {
                 .into_iter()
                 .map(|(u, rt)| (u, rt.as_str().to_string()))
                 .collect();
+            resp.parser_parked = self.page.inner.has_parked_navigation();
         }
         let rows = self.page.inner.network_events_since(self.net_seen);
         if let Some(last) = rows.last() {
@@ -83,6 +87,43 @@ impl SessionActor {
         let calls =
             super::super::super::state::drain_console(&mut self.page, &mut self.console_ring);
         let _ = reply.send(Ok((nav, rows, failure, calls)));
+    }
+
+    /// The blocking head script of a parser-parked navigation is in: graft
+    /// the held-back tail, run the document's scripts, publish what the load
+    /// filed, then tell the subscribers the document reached DOMContentLoaded.
+    pub(super) async fn resume_parked_navigation(&mut self) {
+        if !self.page.inner.resume_parked_navigation().await {
+            return;
+        }
+        let has_inflight_iframes = self
+            .page
+            .evaluate("(globalThis.__diting_inflightIframes || 0) > 0")
+            .as_bool()
+            .unwrap_or(false);
+        let pending_parser_media: Vec<(String, String)> = std::mem::take(&mut self.page.inner.pending_parser_media)
+            .into_iter()
+            .map(|(u, rt)| (u, rt.as_str().to_string()))
+            .collect();
+        let title = self.page.inner.title();
+        super::super::super::state::publish_network(
+            &mut self.page,
+            &mut self.net_seen,
+            &mut self.console_subs,
+        );
+        super::super::super::state::drain_console_publish(
+            &mut self.page,
+            &mut self.console_ring,
+            &mut self.console_subs,
+        );
+        self.console_subs.retain(|sub| {
+            sub.send(SessionEvent::ParserTailSettled {
+                title: title.clone(),
+                has_inflight_iframes,
+                pending_parser_media: pending_parser_media.clone(),
+            })
+            .is_ok()
+        });
     }
 
     /// `SessionCommand::NavigateHistoryCdp`: jump the cursor and navigate,
@@ -100,6 +141,7 @@ impl SessionActor {
                 post_load_same_doc: None,
                 has_inflight_iframes: false,
                 pending_parser_media: Vec::new(),
+                parser_parked: false,
             }),
             Err(e) => {
                 self.last_nav_failure = Some(e.failure());

@@ -117,6 +117,7 @@ async fn load(
     let (nav, rows, failure, calls) =
         match send_command(&engine, |reply| SessionCommand::NavigateCdp {
             url: url.to_string(),
+            park: true,
             reply,
         })
         .await
@@ -206,6 +207,7 @@ async fn load(
         page.loader += 1;
         if committed_new_doc {
             page.deferred_load_loader = None;
+            page.parser_tail_loader = None;
         }
         if let Ok(resp) = &nav {
             if !is_download {
@@ -221,6 +223,10 @@ async fn load(
                 page.resumed_notify.notify_waiters();
                 if resp.has_inflight_iframes || !resp.pending_parser_media.is_empty() {
                     page.deferred_load_loader = Some(page.loader);
+                }
+                if resp.parser_parked {
+                    page.deferred_load_loader = Some(page.loader);
+                    page.parser_tail_loader = Some(page.loader);
                 }
             }
         } else if let Some((ref unreachable, ref err_text)) = err_doc_info {
@@ -275,7 +281,11 @@ async fn load(
             })
         }
         Ok(resp) => {
-            nav_events(&hub, page_of(&hub, session)?, local, &mut out);
+            if resp.parser_parked {
+                nav_commit_events(&hub, page_of(&hub, session)?, local, &mut out);
+            } else {
+                nav_events(&hub, page_of(&hub, session)?, local, &mut out);
+            }
             super::page_side::navigation_console_frames(
                 &mut hub, local, &target_id, &calls, &mut out,
             );
@@ -554,6 +564,14 @@ pub(super) fn same_document_events(
 /// clients take the event as "none are left", so twice says no more than
 /// once.
 pub(super) fn nav_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) {
+    nav_commit_events(hub, page, local, out);
+    nav_dcl_events(hub, page, local, out);
+}
+
+/// The commit half of [`nav_events`]: everything up to the new document's
+/// execution contexts. A navigation answered at a parser-blocking script
+/// stops here; [`nav_dcl_events`] follow when the parser tail is in.
+pub(super) fn nav_commit_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) {
     let frame_id = page.target_id.as_str();
     let loader = loader_of(page);
     let now = now_secs();
@@ -648,6 +666,16 @@ pub(super) fn nav_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) 
             || context_of(page, world),
         );
     }
+}
+
+/// The DOMContentLoaded half of [`nav_events`] (and `load`, unless deferred).
+pub(super) fn nav_dcl_events(hub: &Hub, page: &PageSlot, local: u64, out: &mut Out) {
+    let frame_id = page.target_id.as_str();
+    let loader = loader_of(page);
+    let now = now_secs();
+    let page_on = |slot: &SessionSlot| slot.page_on;
+    let lifecycle_on = |slot: &SessionSlot| slot.page_on && slot.lifecycle_on;
+    let lifecycle_of = |name: &str| lifecycle(frame_id, &loader, name, now);
     to_sessions(
         hub,
         out,
@@ -856,7 +884,9 @@ pub(super) fn emit_deferred_load(hub: &mut Hub, target_id: &str, local: u64, out
         let Some(page) = hub.pages.get_mut(target_id) else {
             return;
         };
-        if page.deferred_load_loader != Some(page.loader) {
+        if page.deferred_load_loader != Some(page.loader)
+            || page.parser_tail_loader == Some(page.loader)
+        {
             return;
         }
         page.deferred_load_loader = None;
@@ -910,6 +940,7 @@ pub(super) async fn navigate_target_bg(hub: SharedHub, target_id: String, url: S
     let (nav, rows, _failure, calls) =
         match send_command(&engine, |reply| SessionCommand::NavigateCdp {
             url: url.clone(),
+            park: false,
             reply,
         })
         .await

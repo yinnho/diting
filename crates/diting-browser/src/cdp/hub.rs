@@ -498,6 +498,10 @@ pub(super) struct PageSlot {
     /// `Page.frameStoppedLoading` for this loader were deferred because a child
     /// iframe fetch was still in flight when the main document parsed.
     pub(super) deferred_load_loader: Option<u64>,
+    /// The loader whose navigation was answered at commit, parser tail still
+    /// held back: its DOMContentLoaded / load come with
+    /// `SessionEvent::ParserTailSettled`, never from a subframe finishing.
+    pub(super) parser_tail_loader: Option<u64>,
     pub(super) pause_kind: std::sync::Arc<std::sync::Mutex<Option<PauseKind>>>,
     pub(super) paused_notify: std::sync::Arc<tokio::sync::Notify>,
     pub(super) resumed_notify: std::sync::Arc<tokio::sync::Notify>,

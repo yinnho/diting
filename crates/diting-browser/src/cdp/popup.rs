@@ -776,6 +776,7 @@ async fn open_popup_target(
         push_tx: None,
         mime_type: "text/html".to_string(),
         deferred_load_loader: None,
+        parser_tail_loader: None,
         pause_kind: std::sync::Arc::new(std::sync::Mutex::new(None)),
         paused_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         resumed_notify: std::sync::Arc::new(tokio::sync::Notify::new()),

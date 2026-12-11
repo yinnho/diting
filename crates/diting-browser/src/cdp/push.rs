@@ -32,6 +32,24 @@ pub(super) async fn follow(
     }
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
+            let event = match event {
+                SessionEvent::ParserTailSettled {
+                    title,
+                    has_inflight_iframes,
+                    pending_parser_media,
+                } => {
+                    parser_tail_settled(
+                        &hub,
+                        &target,
+                        title,
+                        has_inflight_iframes,
+                        pending_parser_media,
+                    )
+                    .await;
+                    continue;
+                }
+                other => other,
+            };
             let mut out = Out::default();
             let mut write_nav_engine: Option<String> = None;
             {
@@ -208,6 +226,7 @@ pub(super) async fn follow(
                             &mut out,
                         );
                     }
+                    SessionEvent::ParserTailSettled { .. } => {}
                     SessionEvent::Barrier(slot) => {
                         if let Ok(mut g) = slot.lock() {
                             if let Some(tx) = g.take() {
@@ -226,4 +245,111 @@ pub(super) async fn follow(
         }
     });
     Some(sink)
+}
+
+/// Frontend DOM nodes the parser tail brought in, told as the mutation
+/// observer would have told them had the tail been parsed into the document.
+const PARSER_TAIL_PUBLISH_JS: &str = "(function(){\
+    var dom = globalThis.__diting_cdp_dom;\
+    if (!dom || !dom.reg || !dom.reg.processRecords || !dom.reg.frontIds) return 0;\
+    var n = 0;\
+    var parents = [document.documentElement, document.head];\
+    for (var pi = 0; pi < parents.length; pi++) {\
+        var p = parents[pi];\
+        if (!p) continue;\
+        var kids = Array.prototype.slice.call(p.childNodes);\
+        for (var i = 0; i < kids.length; i++) {\
+            var c = kids[i];\
+            if (dom.reg.frontIds.get(c)) continue;\
+            if (c.nodeType === 3 && dom.isWhitespaceText && dom.isWhitespaceText(c)) continue;\
+            dom.reg.processRecords([{ type: 'childList', target: p, addedNodes: [c], removedNodes: [] }]);\
+            n++;\
+        }\
+    }\
+    return n;\
+})()";
+
+/// A navigation answered at commit has its parser tail in and its scripts
+/// run: tell the frontend about the grafted nodes, drop the node ids it was
+/// handed for the partial document, and fire DOMContentLoaded (then `load`
+/// once nothing is still loading) — in that order.
+async fn parser_tail_settled(
+    hub: &SharedHub,
+    target: &str,
+    title: String,
+    has_inflight_iframes: bool,
+    pending_parser_media: Vec<(String, String)>,
+) {
+    let engine = {
+        let guard = hub.lock().await;
+        match guard.pages.get(target) {
+            Some(page) if page.parser_tail_loader == Some(page.loader) => {
+                page.engine_session.clone()
+            }
+            _ => return,
+        }
+    };
+    let calls = match send_command(&engine, |reply| SessionCommand::EvalRemote {
+        script: PARSER_TAIL_PUBLISH_JS.to_string(),
+        await_promise: false,
+        return_by_value: true,
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    {
+        Ok((_, _, calls, _)) => calls,
+        Err(_) => Vec::new(),
+    };
+    super::reset_dom_registry_on_write_nav(&engine).await;
+    let mut out = Out::default();
+    let (loader, load_now) = {
+        let mut guard = hub.lock().await;
+        let Some(page) = guard.pages.get_mut(target) else {
+            return;
+        };
+        if page.parser_tail_loader != Some(page.loader) {
+            return;
+        }
+        page.parser_tail_loader = None;
+        page.title = title;
+        let loader = page.loader;
+        let load_now = !has_inflight_iframes && pending_parser_media.is_empty();
+        if let Some(side) = runtime::side_value(calls, false, &json!({})) {
+            page_side::page_side_frames(&mut guard, 0, target, &side, &mut out);
+        }
+        for slot in guard.sessions.values_mut() {
+            if slot.on(target) {
+                slot.dom_doc_published = false;
+                slot.dom_gen += 1;
+                slot.dom_breakpoints.clear();
+            }
+        }
+        super::to_sessions(
+            &guard,
+            &mut out,
+            0,
+            target,
+            |slot| slot.dom_on,
+            "DOM.documentUpdated",
+            || json!({}),
+        );
+        if let Some(page) = guard.pages.get(target) {
+            super::navigation::nav_dcl_events(&guard, page, 0, &mut out);
+        }
+        if load_now {
+            super::navigation::emit_deferred_load(&mut guard, target, 0, &mut out);
+        }
+        (loader, load_now)
+    };
+    let _ = load_now;
+    for (outbox, frame) in out.spill {
+        let _ = outbox.send(frame);
+    }
+    super::media_load::spawn_parser_media_loads(
+        hub.clone(),
+        target.to_string(),
+        loader,
+        pending_parser_media,
+    );
 }

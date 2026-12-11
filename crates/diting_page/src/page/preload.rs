@@ -559,6 +559,12 @@ pub(super) struct PreloadedScript {
 }
 
 impl PreloadedScript {
+    pub(super) fn watch_rx(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<diting_js::ops::DocumentPreloadOutcome>> {
+        self.rx.clone()
+    }
+
     pub(super) fn started_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.started.clone()
     }
