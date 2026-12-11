@@ -1420,9 +1420,17 @@ async fn window_own_property_face_matches_chrome_truth() {
         .as_array_mut()
         .unwrap()
         .retain(|n| !MISSING.contains(&n.as_str().unwrap()));
-    let order_e = engine["order"].as_array().unwrap();
+    // WebMCP interfaces the engine ships ahead of the Chrome 157 capture.
+    const AHEAD: &[&str] = &["ModelContext", "ToolActivatedEvent", "ToolCancelEvent"];
+    let order_e: Vec<_> = engine["order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| !AHEAD.contains(&n.as_str().unwrap()))
+        .cloned()
+        .collect();
     let order_c = truth["order"].as_array().unwrap();
-    if let Some(i) = order_c.iter().zip(order_e).position(|(c, e)| c != e) {
+    if let Some(i) = order_c.iter().zip(&order_e).position(|(c, e)| c != e) {
         panic!(
             "own-name order departs at {i}: engine {:?} chrome {:?}",
             &order_e[i..(i + 3).min(order_e.len())],

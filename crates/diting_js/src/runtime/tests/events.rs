@@ -1093,8 +1093,10 @@ fn eventtarget_chains_match_chrome_truth_except_known_gaps() {
                         bad.push(format!("chains.{n}: engine {gchain} chrome {wchain}"));
                     }
                 }
+                // WebMCP: shipped by the engine ahead of the Chrome 157 capture.
+                const WEBMCP_AHEAD: &[&str] = &["ModelContext"];
                 for n in got.as_object().unwrap().keys() {
-                    if want.get(n).is_none() {
+                    if want.get(n).is_none() && !WEBMCP_AHEAD.contains(&n.as_str()) {
                         bad.push(format!(
                             "chains.{n}: engine-only chain (not in Chrome truth)"
                         ));
