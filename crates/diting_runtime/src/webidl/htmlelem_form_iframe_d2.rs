@@ -236,8 +236,8 @@ fn find_named_iframe_element<'s>(
     global: Local<'_, v8::Object>,
     want: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let doc = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let doc =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let sel = v8_str(scope, "iframe");
     let frames = call_method(scope, doc, "querySelectorAll", &[sel.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
