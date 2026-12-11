@@ -3,7 +3,9 @@
 //! `FileSystemDirectoryReader`) backing `DataTransfer.prototype.items` and
 //! `DataTransferItem.prototype.webkitGetAsEntry`.
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{
+    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue,
+};
 
 use super::blob_form_d1e::{
     call_global, call_method, def_named_accessor, define_to_string_tag_getter, get_prop, set_prop,
@@ -237,8 +239,8 @@ unsafe extern "C" fn cb_dti_get_as_file(info: *const FunctionCallbackInfo) {
             let is_file = get_prop(scope, backing, "kind")
                 .and_then(|v| v.to_string(scope))
                 .is_some_and(|s| s.to_rust_string_lossy(scope) == "file");
-            let is_dir = get_prop(scope, backing, "isDirectory")
-                .is_some_and(|v| v.boolean_value(scope));
+            let is_dir =
+                get_prop(scope, backing, "isDirectory").is_some_and(|v| v.boolean_value(scope));
             if is_file && !is_dir {
                 if let Some(f) = get_prop(scope, backing, "file") {
                     if !f.is_null_or_undefined() {
@@ -668,7 +670,13 @@ pub(super) fn make_dt_items_view<'s>(
 
     let handler = v8::Object::new(scope);
     let get_fn = make_native_fn(scope, cb_dtil_proxy_get, "get", 3, None)?;
-    let gopd_fn = make_native_fn(scope, cb_dtil_proxy_gopd, "getOwnPropertyDescriptor", 2, None)?;
+    let gopd_fn = make_native_fn(
+        scope,
+        cb_dtil_proxy_gopd,
+        "getOwnPropertyDescriptor",
+        2,
+        None,
+    )?;
     set_prop(scope, handler, "get", get_fn.into());
     set_prop(scope, handler, "getOwnPropertyDescriptor", gopd_fn.into());
     super::dispatch::new_platform_proxy(scope, target, handler).map(Into::into)
@@ -750,9 +758,7 @@ fn materialize_dir_entry<'s>(
                         .unwrap_or_else(|| format!("{full_path}/{cname}"));
                     let file_obj = get_prop(scope, child_spec, "file")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .unwrap_or_else(|| {
-                            make_file_from_spec(scope, global, child_spec, &cname)
-                        });
+                        .unwrap_or_else(|| make_file_from_spec(scope, global, child_spec, &cname));
                     make_fs_file_entry(scope, global, &cname, &cpath, file_obj)
                 };
                 let _ = children_arr.set_index(scope, out_idx, child_entry.into());
@@ -802,10 +808,11 @@ fn make_file_from_spec<'s>(
     if let Some(lm) = get_prop(scope, spec, "lastModified").filter(|v| !v.is_null_or_undefined()) {
         set_prop(scope, opts, "lastModified", lm);
     }
-    if let Some(file_ctor) = get_prop(scope, global, "File")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    if let Some(file_ctor) =
+        get_prop(scope, global, "File").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        if let Some(f) = file_ctor.new_instance(scope, &[parts.into(), name_v.into(), opts.into()]) {
+        if let Some(f) = file_ctor.new_instance(scope, &[parts.into(), name_v.into(), opts.into()])
+        {
             return f;
         }
     }
@@ -1042,9 +1049,12 @@ pub fn install_datatransfer_fs(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         }
     }
     if !get_prop(scope, global, "FileSystemFileEntry").is_some_and(|v| v.boolean_value(scope)) {
-        if let Some(fsfe_proto) =
-            install_fs_iface(scope, global, "FileSystemFileEntry", Some("FileSystemEntry"))
-        {
+        if let Some(fsfe_proto) = install_fs_iface(
+            scope,
+            global,
+            "FileSystemFileEntry",
+            Some("FileSystemEntry"),
+        ) {
             define_method_on(scope, fsfe_proto, "file", cb_fsfe_file, 1, None);
         }
     }
@@ -1066,8 +1076,7 @@ pub fn install_datatransfer_fs(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             );
         }
     }
-    if !get_prop(scope, global, "FileSystemDirectoryReader")
-        .is_some_and(|v| v.boolean_value(scope))
+    if !get_prop(scope, global, "FileSystemDirectoryReader").is_some_and(|v| v.boolean_value(scope))
     {
         if let Some(fsdr_proto) = install_fs_iface(scope, global, "FileSystemDirectoryReader", None)
         {

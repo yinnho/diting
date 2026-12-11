@@ -794,19 +794,21 @@ unsafe extern "C" fn cb_fr_read_as(info: *const FunctionCallbackInfo) {
     if !blob_arg.is_object() || !is_instance_of_global(scope, global, blob_arg, "Blob") {
         throw_type_error(
             scope,
-            &format!("Failed to execute '{meth}' on 'FileReader': parameter 1 is not of type 'Blob'."),
+            &format!(
+                "Failed to execute '{meth}' on 'FileReader': parameter 1 is not of type 'Blob'."
+            ),
         );
         return;
     }
-    let enc_arg: Local<v8::Value> = if kind == 0 && args.length() >= 2 && !args.get(1).is_undefined()
-    {
-        let Some(s) = args.get(1).to_string(scope) else {
-            return;
+    let enc_arg: Local<v8::Value> =
+        if kind == 0 && args.length() >= 2 && !args.get(1).is_undefined() {
+            let Some(s) = args.get(1).to_string(scope) else {
+                return;
+            };
+            s.into()
+        } else {
+            v8::undefined(scope).into()
         };
-        s.into()
-    } else {
-        v8::undefined(scope).into()
-    };
     let rsk = v8::String::new(scope, "readyState").unwrap();
     if this
         .get(scope, rsk.into())

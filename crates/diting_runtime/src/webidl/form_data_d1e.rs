@@ -37,7 +37,9 @@ fn form_data_coerce_val<'s>(
     if has_filename && !is_blob {
         throw_type_error(
             scope,
-            &format!("Failed to execute '{meth}' on 'FormData': parameter 2 is not of type 'Blob'."),
+            &format!(
+                "Failed to execute '{meth}' on 'FormData': parameter 2 is not of type 'Blob'."
+            ),
         );
         return None;
     }
@@ -297,8 +299,8 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                 call_event_state_trusted(scope, global, ev.into());
                 let _ = call_method(scope, form_obj, "dispatchEvent", &[ev.into()]);
             }
-            if let Some(ev_d) = get_prop(scope, ev_fd, "_d")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            if let Some(ev_d) =
+                get_prop(scope, ev_fd, "_d").and_then(|v| Local::<v8::Array>::try_from(v).ok())
             {
                 let final_d = clone_fd_pairs(scope, ev_d);
                 set_prop(scope, this, "_d", final_d.into());

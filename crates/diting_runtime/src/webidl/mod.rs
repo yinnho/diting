@@ -58,12 +58,12 @@ pub mod css_decl_d1h;
 pub mod css_dom_d1e;
 pub mod css_rects_d1f;
 pub mod css_rules_d1m;
-pub mod datatransfer_fs;
 pub mod css_rules_parse_d1m;
 pub mod css_rules_sheet_d1m;
 pub mod cssom_sheets_d1h;
 pub mod custom_elements_core_d1n;
 pub mod custom_elements_d1n;
+pub mod datatransfer_fs;
 pub mod desc;
 pub mod dispatch;
 pub mod docmisc_api;
@@ -294,6 +294,7 @@ pub use css_rects_d1f::{install_client_rects, install_css_register};
 pub use css_rules_sheet_d1m::install_css_rules;
 pub use cssom_sheets_d1h::{install_adopted_sheets, install_cssom_sheets};
 pub use custom_elements_d1n::install_custom_elements;
+pub use datatransfer_fs::install_datatransfer_fs;
 pub use desc::{
     attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
     MemberKey, MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
@@ -319,7 +320,6 @@ pub use dom_wrap_sel_d1h::{install_domwrap, install_input_selection};
 pub use domcore_sub_d2::install_domcore;
 pub use domhit_prep_d1j::{install_domhit, install_insertion_prep};
 pub use domparser_d1k::install_domparser;
-pub use datatransfer_fs::install_datatransfer_fs;
 pub use domsmall_api::install_domsmall_api;
 pub use ed25519_d1j::install_ed25519;
 pub use editctx_api::install_editctx_api;
