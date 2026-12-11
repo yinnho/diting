@@ -467,8 +467,9 @@ fn render_and_blit_iframes(base: &mut DecodedImage, iframes: &[IframeComposite],
             diting::diting_css::CssMediaType::Screen,
         );
         let styles = diting::diting_layout::compute_styles(&tree, &rules, (cw, ch));
-        let (_rects, items) =
-            diting::diting_layout::layout_dom_with_paint(&tree, &styles, &fonts, cw, ch);
+        let (_rects, items) = diting::diting_layout::without_classic_scrollbars(|| {
+            diting::diting_layout::layout_dom_with_paint(&tree, &styles, &fonts, cw, ch)
+        });
         let mut canvas =
             diting::diting_layout::paint::Canvas::new_filled(dev_w, dev_h, [0, 0, 0, 0]);
         if (eff_scale - 1.0).abs() > f32::EPSILON {

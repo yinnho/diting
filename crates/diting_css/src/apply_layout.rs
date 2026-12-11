@@ -35,6 +35,9 @@ pub(crate) fn apply_effects(
     v: &str,
     fonts: &FontCtx,
 ) -> Option<bool> {
+    if let Some(done) = crate::scrollbar::apply_scrollbar(style, name, v) {
+        return Some(done);
+    }
     Some(match name {
         "container-type" => {
             style.container_type = match v {

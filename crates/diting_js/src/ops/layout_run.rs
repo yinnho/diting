@@ -505,6 +505,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             if reuse {
                 let guard = gs.geometry_cache.borrow();
                 let (_, solved, _) = guard.as_ref().expect("freshness checked above");
+                solved.annotate_styles(&mut styles_map);
                 let canvases = gs.canvas_images.borrow();
                 diting_layout::layout_collect_with_images(
                     dom,
@@ -537,6 +538,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                 };
                 drop(bytes_map);
                 gs.solves.set(gs.solves.get() + 1);
+                solved.annotate_styles(&mut styles_map);
                 let canvases = gs.canvas_images.borrow();
                 let run = diting_layout::layout_collect_with_images(
                     dom,
@@ -818,7 +820,7 @@ pub(crate) fn iframe_layout_run(
     diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
     let (rules, keyframes) =
         diting_css::parse_stylesheet_timed_with(&css, (vw, vh), gs.media_type, &gs.media_overrides);
-    let styles_map = diting_layout::compute_styles_timed_within(
+    let mut styles_map = diting_layout::compute_styles_timed_within(
         dom,
         &rules,
         &keyframes,
@@ -843,6 +845,7 @@ pub(crate) fn iframe_layout_run(
                 None,
                 Some(root),
             );
+            solved.annotate_styles(&mut styles_map);
             let canvases = gs.canvas_images.borrow();
             let res = diting_layout::layout_collect_with_images(
                 dom,

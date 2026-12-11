@@ -259,7 +259,13 @@ impl MemoRun {
                         let dir_auto = n
                             .get_attribute("dir")
                             .is_some_and(|d| d.trim().eq_ignore_ascii_case("auto"));
-                        (n.attrs().map(<[_]>::to_vec).unwrap_or_default(), !dir_auto)
+                        // A popover's UA display flips with its open state, which
+                        // is tree state outside the attribute list the memo keys on.
+                        let popover = n.get_attribute("popover").is_some();
+                        (
+                            n.attrs().map(<[_]>::to_vec).unwrap_or_default(),
+                            !dir_auto && !popover,
+                        )
                     })
                     .unwrap_or_default();
                 let face_copy = (face.animation.is_some() && *face != raw).then(|| face.clone());

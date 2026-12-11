@@ -957,6 +957,7 @@ fn build_element_inner(
     fix_flex_basis_carry(taffy_tree, &style, styles, node_map, &direct);
 
     let mut taffy_style = to_taffy_style(&style, pct_height_resolves(tree, styles, id));
+    crate::scrollbars::apply(tree, styles, id, &style, &mut taffy_style);
     // #313: the wrap path keeps the host a plain block container — taffy
     // floats only exist in its block algorithm, and the flex-column promote
     // would demote them to misaligned flex items. Line alignment moves into

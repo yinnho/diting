@@ -122,6 +122,8 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "container-name",
     "white-space",
     "text-overflow",
+    "scrollbar-width",
+    "scrollbar-gutter",
     "line-clamp",
     "-webkit-line-clamp",
     "color",
@@ -636,6 +638,22 @@ fn computed_text(
             match s.text_overflow {
                 Some(diting_css::TextOverflow::Ellipsis) => "ellipsis",
                 _ => "clip",
+            }
+            .into(),
+        ),
+        "scrollbar-width" => Some(
+            match s.scrollbar_width_kw() {
+                diting_css::ScrollbarWidth::Auto => "auto",
+                diting_css::ScrollbarWidth::Thin => "thin",
+                diting_css::ScrollbarWidth::None => "none",
+            }
+            .into(),
+        ),
+        "scrollbar-gutter" => Some(
+            match s.scrollbar_gutter_kw() {
+                g if g.stable && g.both_edges => "stable both-edges",
+                g if g.stable => "stable",
+                _ => "auto",
             }
             .into(),
         ),

@@ -205,6 +205,8 @@ pub fn cascade_element(
         // direction inherits the same way (#188-3): an ancestor's rtl
         // flows down until an element declares its own.
         style.direction = style.direction.or(parent.direction);
+        // scrollbar-color inherits (css-scrollbars-1).
+        style.scrollbar_color = style.scrollbar_color.or(parent.scrollbar_color);
         // text-align-last inherits (css-text-3); no UA sheet declares it,
         // so a plain `.or` is the whole rule (#214).
         style.text_align_last = style.text_align_last.or(parent.text_align_last);
