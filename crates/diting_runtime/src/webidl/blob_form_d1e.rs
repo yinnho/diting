@@ -207,20 +207,32 @@ pub(super) fn collect_iterable<'s>(
     let obj = val.to_object(scope)?;
     let sym = v8::Symbol::get_iterator(scope);
     let iter_fn_v = obj.get(scope, sym.into())?;
-    let iter_fn = Local::<v8::Function>::try_from(iter_fn_v).ok()?;
+    let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_fn_v) else {
+        throw_type_error(scope, "The provided value is not iterable");
+        return None;
+    };
     let iter_v = iter_fn.call(scope, val, &[])?;
-    let iter_obj = Local::<v8::Object>::try_from(iter_v).ok()?;
+    let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
+        throw_type_error(scope, "Result of the Symbol.iterator method is not an object");
+        return None;
+    };
     let next_v = get_prop(scope, iter_obj, "next")?;
-    let next_fn = Local::<v8::Function>::try_from(next_v).ok()?;
+    let Ok(next_fn) = Local::<v8::Function>::try_from(next_v) else {
+        throw_type_error(scope, "The iterator's 'next' property is not callable.");
+        return None;
+    };
     let mut items = Vec::new();
     loop {
         let step_v = next_fn.call(scope, iter_obj.into(), &[])?;
-        let step = Local::<v8::Object>::try_from(step_v).ok()?;
+        let Ok(step) = Local::<v8::Object>::try_from(step_v) else {
+            throw_type_error(scope, "Iterator result is not an object");
+            return None;
+        };
         let done = get_prop(scope, step, "done")?.boolean_value(scope);
         if done {
             break;
         }
-        let item = get_prop(scope, step, "value").unwrap_or_else(|| v8::undefined(scope).into());
+        let item = get_prop(scope, step, "value")?;
         items.push(item);
     }
     Some(items)

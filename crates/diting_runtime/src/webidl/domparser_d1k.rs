@@ -521,57 +521,25 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
         }
         // 2: querySelector(s)
         2 => {
-            let Some(r) = root else {
-                rv.set(v8::null(scope).into());
-                return;
-            };
-            let sel = args.get(0);
-            if call_method(scope, r, "matches", &[sel]).is_some_and(|v| v.boolean_value(scope)) {
-                rv.set(r.into());
-                return;
+            if let Some(v) = super::domcore_elem_query_d2::frag_query_selector(
+                scope,
+                global,
+                root,
+                args.get(0),
+            ) {
+                rv.set(v);
             }
-            if let Some(res) = call_method(scope, r, "querySelector", &[sel]) {
-                if res.boolean_value(scope) {
-                    rv.set(res);
-                    return;
-                }
-            }
-            rv.set(v8::null(scope).into());
         }
         // 3: querySelectorAll(s)
         3 => {
-            let Some(r) = root else {
-                let empty = v8::Array::new(scope, 0);
-                let nl = call_global(scope, global, "__diting_mkNodeList", &[empty.into()])
-                    .unwrap_or(empty.into());
-                rv.set(nl);
-                return;
-            };
-            let sel = args.get(0);
-            let root_hit =
-                call_method(scope, r, "matches", &[sel]).is_some_and(|v| v.boolean_value(scope));
-            let Some(res) = call_method(scope, r, "querySelectorAll", &[sel]) else {
-                return;
-            };
-            if !root_hit {
-                rv.set(res);
-                return;
+            if let Some(v) = super::domcore_elem_query_d2::frag_query_selector_all(
+                scope,
+                global,
+                root,
+                args.get(0),
+            ) {
+                rv.set(v);
             }
-            let out = v8::Array::new(scope, 0);
-            out.set_index(scope, 0, r.into());
-            if let Ok(ro) = Local::<v8::Object>::try_from(res) {
-                let len = get_prop(scope, ro, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    if let Some(el) = ro.get_index(scope, i) {
-                        out.set_index(scope, i + 1, el);
-                    }
-                }
-            }
-            let nl = call_global(scope, global, "__diting_mkNodeList", &[out.into()])
-                .unwrap_or(out.into());
-            rv.set(nl);
         }
         // 4: getElementsByTagName(t)
         4 => {

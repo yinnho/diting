@@ -65,18 +65,12 @@ fn mark_native(
 // 1. url_face.js
 // ============================================================================
 
-fn url_parse_op<'s>(
+fn url_parse_from_strs<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    url: Local<'_, v8::Value>,
-    base: Local<'_, v8::Value>,
+    url_s: Local<'_, v8::String>,
+    base_s: Local<'_, v8::String>,
 ) -> Option<Local<'s, v8::Object>> {
-    let url_s = url.to_string(scope)?;
-    let base_s = if base.is_undefined() {
-        v8_str(scope, "")
-    } else {
-        base.to_string(scope)?
-    };
     v8::tc_scope!(let tc, scope);
     let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let raw = call_method(tc, ops, "op_url_parse", &[url_s.into(), base_s.into()]);
@@ -98,6 +92,23 @@ fn url_parse_op<'s>(
     }
 }
 
+fn url_parse_op<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    url: Local<'_, v8::Value>,
+    base: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let url_s = url.to_string(scope)?;
+    let url_usv = v8_str(scope, &url_s.to_rust_string_lossy(scope));
+    let base_usv = if base.is_undefined() {
+        v8_str(scope, "")
+    } else {
+        let bs = base.to_string(scope)?;
+        v8_str(scope, &bs.to_rust_string_lossy(scope))
+    };
+    url_parse_from_strs(scope, global, url_usv, base_usv)
+}
+
 fn url_set_op<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -108,13 +119,14 @@ fn url_set_op<'s>(
     let href_s = href.to_string(scope)?;
     let part_s = v8_str(scope, part);
     let val_s = value.to_string(scope)?;
+    let val_usv = v8_str(scope, &val_s.to_rust_string_lossy(scope));
     v8::tc_scope!(let tc, scope);
     let ops = get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let raw = call_method(
         tc,
         ops,
         "op_url_set",
-        &[href_s.into(), part_s.into(), val_s.into()],
+        &[href_s.into(), part_s.into(), val_usv.into()],
     );
     if tc.has_caught() {
         tc.reset();
@@ -289,18 +301,28 @@ unsafe extern "C" fn cb_url_ctor(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     let url_arg = args.get(0);
+    let Some(url_str) = super::convert::usv_string(scope, url_arg, "Failed to construct 'URL'")
+    else {
+        return;
+    };
+    let url_v = v8_str(scope, &url_str);
     let base_arg = args.get(1);
-    if !base_arg.is_null_or_undefined() {
-        let Some(base_s) = base_arg.to_string(scope) else {
+    let base_v = if base_arg.is_undefined() {
+        v8_str(scope, "")
+    } else {
+        let Some(bs) = super::convert::usv_string(scope, base_arg, "Failed to construct 'URL'")
+        else {
             return;
         };
-        let u = v8::undefined(scope);
-        if url_parse_op(scope, global, base_s.into(), u.into()).is_none() {
+        let bv = v8_str(scope, &bs);
+        let emp = v8_str(scope, "");
+        if url_parse_from_strs(scope, global, bv, emp).is_none() {
             throw_type_error(scope, "Failed to construct 'URL': Invalid base URL");
             return;
         }
-    }
-    let Some(c) = url_parse_op(scope, global, url_arg, base_arg) else {
+        bv
+    };
+    let Some(c) = url_parse_from_strs(scope, global, url_v, base_v) else {
         throw_type_error(scope, "Failed to construct 'URL': Invalid URL");
         return;
     };
@@ -337,8 +359,16 @@ unsafe extern "C" fn cb_url_href_set(info: *const FunctionCallbackInfo) {
     let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
         return;
     };
-    let u = v8::undefined(scope);
-    let Some(new_c) = url_parse_op(scope, global, args.get(0), u.into()) else {
+    let Some(href_str) = super::convert::usv_string(
+        scope,
+        args.get(0),
+        "Failed to set the 'href' property on 'URL'",
+    ) else {
+        return;
+    };
+    let href_v = v8_str(scope, &href_str);
+    let emp = v8_str(scope, "");
+    let Some(new_c) = url_parse_from_strs(scope, global, href_v, emp) else {
         throw_type_error(
             scope,
             "Failed to set the 'href' property on 'URL': Invalid URL",

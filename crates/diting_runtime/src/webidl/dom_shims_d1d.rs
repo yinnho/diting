@@ -518,14 +518,12 @@ unsafe extern "C" fn cb_attr_value_set(info: *const FunctionCallbackInfo) {
         let nm = this
             .get(scope, nk.into())
             .unwrap_or_else(|| v8::undefined(scope).into());
-        if !ns_v.is_null_or_undefined() {
-            let sansk = v8::String::new(scope, "setAttributeNS").unwrap();
-            if let Some(sf) = owner
-                .get(scope, sansk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                let _ = sf.call(scope, owner.into(), &[ns_v, nm, sv.into()]);
-            }
+        let sansk = v8::String::new(scope, "setAttributeNS").unwrap();
+        if let Some(sf) = owner
+            .get(scope, sansk.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let _ = sf.call(scope, owner.into(), &[ns_v, nm, sv.into()]);
         } else {
             let sak = v8::String::new(scope, "setAttribute").unwrap();
             if let Some(sf) = owner

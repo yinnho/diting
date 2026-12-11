@@ -263,10 +263,13 @@ fn query_selector_typed_path_semantics() {
                 // :scope stays bound to the receiver on the typed path.
                 r.scopeHit = host.querySelector(':scope > .x') !== null;
                 r.scopeDoc = document.querySelector(':scope') === document.documentElement;
-                // Legacy verdict on unparsable selectors: null/empty, no throw.
-                r.invalidOne = document.querySelector('###') === null;
-                r.invalidAll = document.querySelectorAll('###').length;
-                r.invalidScoped = host.querySelector('###') === null;
+                // Invalid selectors throw DOMException SyntaxError per DOM §4.2.6.1.
+                const throwsSyntax = (fn) => {
+                    try { fn(); return false; } catch (e) { return e && e.name === 'SyntaxError'; }
+                };
+                r.invalidOne = throwsSyntax(() => document.querySelector('###'));
+                r.invalidAll = throwsSyntax(() => document.querySelectorAll('###'));
+                r.invalidScoped = throwsSyntax(() => host.querySelector('###'));
                 // No-match is null, and the document face does not match the
                 // document element for element-only descendant walks.
                 r.miss = document.querySelector('.zzz') === null;
@@ -290,7 +293,7 @@ fn query_selector_typed_path_semantics() {
             "scopeHit": true,
             "scopeDoc": true,
             "invalidOne": true,
-            "invalidAll": 0,
+            "invalidAll": true,
             "invalidScoped": true,
             "miss": true,
         })
@@ -1171,7 +1174,14 @@ fn test_matches_and_closest() {
                     target.closest('div.outer > .inner') === document.querySelector('.inner'),
                     target.closest(':has(> :scope)') === document.querySelector('.inner'),
                     target.closest(':popover-open') === outer,
-                    target.closest('['),
+                    (() => {
+                        try {
+                            target.closest('[');
+                            return false;
+                        } catch (e) {
+                            return e instanceof DOMException && e.name === 'SyntaxError';
+                        }
+                    })(),
                 ];
             })()
         "#,
@@ -1179,7 +1189,7 @@ fn test_matches_and_closest() {
         .unwrap();
     assert_eq!(
         semantics,
-        serde_json::json!([true, true, true, true, true, null])
+        serde_json::json!([true, true, true, true, true, true])
     );
 }
 

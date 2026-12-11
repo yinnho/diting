@@ -6,7 +6,8 @@ use super::convert::{throw_dom_exception, throw_type_error};
 use super::css_rules_d1m::{
     alloc_slot, as_rule_list, build_rule, call_method, cb_rule_get, cb_rule_method, cb_rule_set,
     detach_rule_tree, get_rec, get_wm, mk_fn, notify_sheet_changed, pack_data, parse_rule_list,
-    set_sheet_rules, unpack_op, unpack_slot, wm_get, ST_MEDIALIST_WM, ST_RULELIST_WM, ST_RULES_WM,
+    set_sheet_rules, sync_rule_list_wrapper, unpack_op, unpack_slot, wm_get, ST_MEDIALIST_WM,
+    ST_RULELIST_REV_WM, ST_RULELIST_WM, ST_RULES_WM,
 };
 use super::css_rules_parse_d1m::{cs_validate_descriptor, is_cs_ident, scan_css, split_top};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
@@ -22,6 +23,7 @@ const CHAIN_PAIRS: &[(&str, &str)] = &[
     ("CSSScopeRule", "CSSGroupingRule"),
     ("CSSStartingStyleRule", "CSSGroupingRule"),
     ("CSSPageRule", "CSSGroupingRule"),
+    ("CSSMarginRule", "CSSRule"),
     ("CSSKeyframesRule", "CSSRule"),
     ("CSSKeyframeRule", "CSSRule"),
     ("CSSFontFaceRule", "CSSRule"),
@@ -74,6 +76,11 @@ pub(super) unsafe extern "C" fn cb_cs_get(info: *const FunctionCallbackInfo) {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
+    if !get_prop(scope, d, "kind").is_some_and(|v| v.to_rust_string_lossy(scope) == "counter-style")
+    {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     if op == 0 {
         if let Some(v) = get_prop(scope, d, "prelude") {
             rv.set(v);
@@ -110,6 +117,11 @@ pub(super) unsafe extern "C" fn cb_cs_set(info: *const FunctionCallbackInfo) {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
+    if !get_prop(scope, d, "kind").is_some_and(|v| v.to_rust_string_lossy(scope) == "counter-style")
+    {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     if op == 1 {
         return;
     }
@@ -311,6 +323,7 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 "splice",
                 &[iv.into(), zv.into(), rule.into()],
             );
+            sync_rule_list_wrapper(scope, global, slot, rules);
             let tr = v8::Boolean::new(scope, true);
             super::dom_shims_d1c::install_hidden_val(scope, this, "_cssomEdited", tr.into());
             let _ = call_method(scope, this, "_cssomChanged", &[]);
@@ -352,6 +365,7 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
             if let Some(r) = removed {
                 detach_rule_tree(scope, global, slot, r, 0);
             }
+            sync_rule_list_wrapper(scope, global, slot, rules);
             let tr = v8::Boolean::new(scope, true);
             super::dom_shims_d1c::install_hidden_val(scope, this, "_cssomEdited", tr.into());
             let _ = call_method(scope, this, "_cssomChanged", &[]);
@@ -467,7 +481,16 @@ pub(super) unsafe extern "C" fn cb_list_op(info: *const FunctionCallbackInfo) {
     let this = args.this();
 
     if op == 0 {
-        let idx = args.get(0).uint32_value(scope).unwrap_or(u32::MAX);
+        if args.length() < 1 {
+            throw_type_error(
+                scope,
+                "Failed to execute 'item' on 'CSSRuleList': 1 argument required, but only 0 present.",
+            );
+            return;
+        }
+        let Some(idx) = args.get(0).uint32_value(scope) else {
+            return;
+        };
         if let Ok(arr) = Local::<v8::Array>::try_from(Local::<v8::Value>::from(this)) {
             if idx < arr.length() {
                 if let Some(v) = arr.get_index(scope, idx) {
@@ -487,17 +510,22 @@ pub(super) unsafe extern "C" fn cb_list_op(info: *const FunctionCallbackInfo) {
     let Some(arr) = wm_get(scope, wm, this.into())
         .and_then(|o| Local::<v8::Array>::try_from(Local::<v8::Value>::from(o)).ok())
     else {
-        if op == 1 {
-            rv.set(v8::Integer::new(scope, 0).into());
-        } else {
-            rv.set(v8::null(scope).into());
-        }
+        throw_type_error(scope, "Illegal invocation");
         return;
     };
     if op == 1 {
         rv.set(v8::Integer::new_from_unsigned(scope, arr.length()).into());
     } else {
-        let k = args.get(0).uint32_value(scope).unwrap_or(u32::MAX);
+        if args.length() < 1 {
+            throw_type_error(
+                scope,
+                "Failed to execute 'item' on 'CSSRuleList': 1 argument required, but only 0 present.",
+            );
+            return;
+        }
+        let Some(k) = args.get(0).uint32_value(scope) else {
+            return;
+        };
         if k < arr.length() {
             if let Some(v) = arr.get_index(scope, k) {
                 rv.set(v);
@@ -671,17 +699,19 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     else {
         return;
     };
-    let (Some(d_wm), Some(rl_wm), Some(ml_wm)) = (
+    let (Some(d_wm), Some(rl_wm), Some(ml_wm), Some(rl_rev_wm)) = (
+        wm_ctor.new_instance(scope, &[]),
         wm_ctor.new_instance(scope, &[]),
         wm_ctor.new_instance(scope, &[]),
         wm_ctor.new_instance(scope, &[]),
     ) else {
         return;
     };
-    let st = v8::Array::new(scope, 3);
+    let st = v8::Array::new(scope, 4);
     st.set_index(scope, ST_RULES_WM, d_wm.into());
     st.set_index(scope, ST_RULELIST_WM, rl_wm.into());
     st.set_index(scope, ST_MEDIALIST_WM, ml_wm.into());
+    st.set_index(scope, ST_RULELIST_REV_WM, rl_rev_wm.into());
     let slot = alloc_slot(scope, global, st.into());
 
     // 1. Prototype inheritance chain
@@ -756,9 +786,10 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         Some(1),
     );
     def_acc(scope, global, "CSSStyleRule", "style", slot, 6, None);
-    for cls in ["CSSFontFaceRule", "CSSPageRule", "CSSKeyframeRule"] {
+    for cls in ["CSSFontFaceRule", "CSSPageRule", "CSSKeyframeRule", "CSSMarginRule"] {
         def_acc(scope, global, cls, "style", slot, 6, None);
     }
+    def_acc(scope, global, "CSSMarginRule", "name", slot, 9, None);
     def_acc(scope, global, "CSSPageRule", "selectorText", slot, 7, None);
     def_acc(
         scope,
@@ -896,6 +927,66 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
             desc.set_enumerable(true);
             desc.set_configurable(true);
             let _ = csr_proto.define_property(scope, k.into(), &desc);
+        }
+    }
+
+    // 4b. CSSRuleList.prototype + MediaList.prototype
+    if let Some(rl_proto) = get_prop(scope, global, "CSSRuleList")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let g_len = mk_fn(scope, cb_list_op, "get length", 0, pack_data(slot, 1));
+        let lk = v8_str(scope, "length");
+        let mut d_len =
+            v8::PropertyDescriptor::new_from_get_set(g_len.into(), v8::undefined(scope).into());
+        d_len.set_enumerable(true);
+        d_len.set_configurable(true);
+        let _ = rl_proto.define_property(scope, lk.into(), &d_len);
+        let f_item = mk_fn(scope, cb_list_op, "item", 1, pack_data(slot, 2));
+        def_proto_fn(scope, rl_proto, "item", f_item);
+    }
+    if let Some(ml_proto) = get_prop(scope, global, "MediaList")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let g_len = mk_fn(scope, cb_media_list_op, "get length", 0, pack_data(slot, 0));
+        let lk = v8_str(scope, "length");
+        let mut dl =
+            v8::PropertyDescriptor::new_from_get_set(g_len.into(), v8::undefined(scope).into());
+        dl.set_enumerable(true);
+        dl.set_configurable(true);
+        let _ = ml_proto.define_property(scope, lk.into(), &dl);
+
+        let g_mt = mk_fn(
+            scope,
+            cb_media_list_op,
+            "get mediaText",
+            0,
+            pack_data(slot, 2),
+        );
+        let s_mt = mk_fn(
+            scope,
+            cb_media_list_op,
+            "set mediaText",
+            1,
+            pack_data(slot, 3),
+        );
+        let mtk = v8_str(scope, "mediaText");
+        let mut dmt = v8::PropertyDescriptor::new_from_get_set(g_mt.into(), s_mt.into());
+        dmt.set_enumerable(true);
+        dmt.set_configurable(true);
+        let _ = ml_proto.define_property(scope, mtk.into(), &dmt);
+
+        for (name, arity, op) in [
+            ("item", 1, 1),
+            ("appendMedium", 1, 4),
+            ("deleteMedium", 1, 5),
+            ("toString", 0, 2),
+        ] {
+            let f = mk_fn(scope, cb_media_list_op, name, arity, pack_data(slot, op));
+            def_proto_fn(scope, ml_proto, name, f);
         }
     }
 

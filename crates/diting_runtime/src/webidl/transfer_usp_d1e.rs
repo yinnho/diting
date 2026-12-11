@@ -7,16 +7,15 @@
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{
-    call_global, call_method, cb_call_entries, collect_iterable, def_named_accessor,
-    define_to_string_tag_getter, form_data_push_pair, get_prop, has_symbol_iterator,
-    make_pair_iterator, set_prop, v8_str,
+    call_global, call_method, def_named_accessor, define_to_string_tag_getter, form_data_push_pair,
+    get_prop, make_pair_iterator, set_prop, v8_str,
 };
-use super::convert::throw_type_error;
+use super::convert::{throw_type_error, usv_string};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::define_method_on;
-use super::value_families::is_instance_of_global;
+use std::collections::HashMap;
 
 pub(crate) fn transfer_usp_d1e_external_refs() -> [RawCb; 28] {
     [
@@ -357,8 +356,129 @@ fn get_usp_pairs<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let v = get_prop(scope, this, "_p")?;
+    let pk = v8_str(scope, "_p");
+    if this.has_own_property(scope, pk.into()) != Some(true) {
+        return None;
+    }
+    let v = this.get(scope, pk.into())?;
     Local::<v8::Array>::try_from(v).ok()
+}
+
+fn get_usp_pairs_checked<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    if let Some(p) = get_usp_pairs(scope, this) {
+        return Some(p);
+    }
+    throw_type_error(scope, "Illegal invocation");
+    None
+}
+
+fn usp_init_from_iterable(
+    scope: &mut v8::PinScope<'_, '_>,
+    p: Local<'_, v8::Array>,
+    init: Local<'_, v8::Value>,
+    iter_fn_v: Local<'_, v8::Value>,
+) -> bool {
+    let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_fn_v) else {
+        throw_type_error(
+            scope,
+            "Failed to construct 'URLSearchParams': The object must have a callable @@iterator property.",
+        );
+        return false;
+    };
+    let Some(iter_v) = iter_fn.call(scope, init, &[]) else {
+        return false;
+    };
+    let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
+        throw_type_error(scope, "Result of the Symbol.iterator method is not an object");
+        return false;
+    };
+    let Some(next_v) = get_prop(scope, iter_obj, "next") else {
+        return false;
+    };
+    let Ok(next_fn) = Local::<v8::Function>::try_from(next_v) else {
+        throw_type_error(scope, "The iterator's 'next' property is not callable.");
+        return false;
+    };
+    let pre = "Failed to construct 'URLSearchParams'";
+    loop {
+        let Some(step_v) = next_fn.call(scope, iter_obj.into(), &[]) else {
+            return false;
+        };
+        let Ok(step) = Local::<v8::Object>::try_from(step_v) else {
+            throw_type_error(scope, "Iterator result is not an object");
+            return false;
+        };
+        let Some(done_v) = get_prop(scope, step, "done") else {
+            return false;
+        };
+        if done_v.boolean_value(scope) {
+            return true;
+        }
+        let Some(entry) = get_prop(scope, step, "value") else {
+            return false;
+        };
+        let Some(pair_items) = super::convert::sequence(scope, entry, pre) else {
+            return false;
+        };
+        if pair_items.len() != 2 {
+            throw_type_error(
+                scope,
+                "Failed to construct 'URLSearchParams': Each query pair must be an iterable [name, value] tuple",
+            );
+            return false;
+        }
+        let Some(k_s) = usv_string(scope, pair_items[0], pre) else {
+            return false;
+        };
+        let Some(v_s) = usv_string(scope, pair_items[1], pre) else {
+            return false;
+        };
+        let k_v = v8_str(scope, &k_s);
+        let v_v = v8_str(scope, &v_s);
+        form_data_push_pair(scope, p, k_v.into(), v_v.into());
+    }
+}
+
+fn usp_init_from_record(
+    scope: &mut v8::PinScope<'_, '_>,
+    p: Local<'_, v8::Array>,
+    init_obj: Local<'_, v8::Object>,
+) -> bool {
+    let Some(keys) = init_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+    else {
+        return false;
+    };
+    let pre = "Failed to construct 'URLSearchParams'";
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(keys.length() as usize);
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+    for i in 0..keys.length() {
+        if let Some(k) = keys.get_index(scope, i) {
+            let Some(k_s) = usv_string(scope, k, pre) else {
+                return false;
+            };
+            let Some(v) = init_obj.get(scope, k) else {
+                return false;
+            };
+            let Some(v_s) = usv_string(scope, v, pre) else {
+                return false;
+            };
+            if let Some(&idx) = index_by_key.get(&k_s) {
+                pairs[idx].1 = v_s;
+            } else {
+                index_by_key.insert(k_s.clone(), pairs.len());
+                pairs.push((k_s, v_s));
+            }
+        }
+    }
+    for (k_s, v_s) in pairs {
+        let k_v = v8_str(scope, &k_s);
+        let v_v = v8_str(scope, &v_s);
+        form_data_push_pair(scope, p, k_v.into(), v_v.into());
+    }
+    true
 }
 
 fn usp_parse_string_into(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>, raw: &str) {
@@ -446,83 +566,23 @@ unsafe extern "C" fn cb_usp_ctor(info: *const FunctionCallbackInfo) {
 
     let init = args.get(0);
     if !init.is_undefined() {
-        if init.is_object() && is_instance_of_global(scope, global, init, "URLSearchParams") {
-            if let Ok(other) = Local::<v8::Object>::try_from(init) {
-                if let Some(op) = get_usp_pairs(scope, other) {
-                    for i in 0..op.length() {
-                        if let Some(pair_v) = op.get_index(scope, i) {
-                            if let Ok(pair) = Local::<v8::Object>::try_from(pair_v) {
-                                let k = pair
-                                    .get_index(scope, 0)
-                                    .unwrap_or_else(|| v8_str(scope, "").into());
-                                let v = pair
-                                    .get_index(scope, 1)
-                                    .unwrap_or_else(|| v8_str(scope, "").into());
-                                form_data_push_pair(scope, p, k, v);
-                            }
-                        }
-                    }
-                }
-            }
-        } else if !init.is_object() {
-            let Some(is) = init.to_string(scope) else {
+        if let Ok(init_obj) = Local::<v8::Object>::try_from(init) {
+            let sym = v8::Symbol::get_iterator(scope);
+            let Some(iter_prop) = init_obj.get(scope, sym.into()) else {
                 return;
             };
-            let s = is.to_rust_string_lossy(scope);
+            if !iter_prop.is_null_or_undefined() {
+                if !usp_init_from_iterable(scope, p, init, iter_prop) {
+                    return;
+                }
+            } else if !usp_init_from_record(scope, p, init_obj) {
+                return;
+            }
+        } else {
+            let Some(s) = usv_string(scope, init, "Failed to construct 'URLSearchParams'") else {
+                return;
+            };
             usp_parse_string_into(scope, this, &s);
-        } else if init.boolean_value(scope) && has_symbol_iterator(scope, init) {
-            let Some(entries) = collect_iterable(scope, init) else {
-                return;
-            };
-            let arr_ctor_v = get_prop(scope, global, "Array");
-            let arr_from = arr_ctor_v
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|o| get_prop(scope, o, "from"))
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-            for entry in entries {
-                let Some(af) = arr_from else {
-                    return;
-                };
-                let Some(a_v) = af.call(scope, arr_ctor_v.unwrap(), &[entry]) else {
-                    return;
-                };
-                let Ok(a) = Local::<v8::Array>::try_from(a_v) else {
-                    return;
-                };
-                if a.length() != 2 {
-                    throw_type_error(
-                        scope,
-                        "Failed to construct 'URLSearchParams': Each query pair must be an iterable [name, value] tuple",
-                    );
-                    return;
-                }
-                let Some(k) = a.get_index(scope, 0).and_then(|v| v.to_string(scope)) else {
-                    return;
-                };
-                let Some(v) = a.get_index(scope, 1).and_then(|v| v.to_string(scope)) else {
-                    return;
-                };
-                form_data_push_pair(scope, p, k.into(), v.into());
-            }
-        } else if let Ok(init_obj) = Local::<v8::Object>::try_from(init) {
-            if let Some(keys) =
-                init_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-            {
-                for i in 0..keys.length() {
-                    if let Some(k) = keys.get_index(scope, i) {
-                        let Some(v) = init_obj.get(scope, k) else {
-                            return;
-                        };
-                        let Some(ks) = k.to_string(scope) else {
-                            return;
-                        };
-                        let Some(vs) = v.to_string(scope) else {
-                            return;
-                        };
-                        form_data_push_pair(scope, p, ks.into(), vs.into());
-                    }
-                }
-            }
         }
     }
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
@@ -560,8 +620,11 @@ unsafe extern "C" fn cb_usp_set_from_string(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let empty = v8::Array::new(scope, 0);
-    set_prop(scope, this, "_p", empty.into());
+    let Some(p) = get_usp_pairs(scope, this) else {
+        return;
+    };
+    let z = v8::Integer::new(scope, 0);
+    set_prop(scope, p.into(), "length", z.into());
     let Some(s) = args.get(0).to_string(scope) else {
         return;
     };
@@ -583,15 +646,18 @@ unsafe extern "C" fn cb_usp_append(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let Some(p) = get_usp_pairs(scope, this) else {
+    let Some(p) = get_usp_pairs_checked(scope, this) else {
         return;
     };
-    let Some(k) = args.get(0).to_string(scope) else {
+    let pre = "Failed to execute 'append' on 'URLSearchParams'";
+    let Some(ks) = usv_string(scope, args.get(0), pre) else {
         return;
     };
-    let Some(v) = args.get(1).to_string(scope) else {
+    let Some(vs) = usv_string(scope, args.get(1), pre) else {
         return;
     };
+    let k = v8_str(scope, &ks);
+    let v = v8_str(scope, &vs);
     form_data_push_pair(scope, p, k.into(), v.into());
     usp_notify(scope, this);
 }
@@ -602,13 +668,17 @@ unsafe extern "C" fn cb_usp_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(p) = get_usp_pairs(scope, args.this()) else {
-        rv.set_null();
+    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
         return;
     };
-    let Some(k) = args.get(0).to_string(scope) else {
+    let Some(ks) = usv_string(
+        scope,
+        args.get(0),
+        "Failed to execute 'get' on 'URLSearchParams'",
+    ) else {
         return;
     };
+    let k = v8_str(scope, &ks);
     for i in 0..p.length() {
         if let Some(pair_v) = p.get_index(scope, i) {
             if let Ok(pair) = Local::<v8::Object>::try_from(pair_v) {
@@ -632,13 +702,17 @@ unsafe extern "C" fn cb_usp_get_all(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(p) = get_usp_pairs(scope, args.this()) else {
-        rv.set(v8::Array::new(scope, 0).into());
+    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
         return;
     };
-    let Some(k) = args.get(0).to_string(scope) else {
+    let Some(ks) = usv_string(
+        scope,
+        args.get(0),
+        "Failed to execute 'getAll' on 'URLSearchParams'",
+    ) else {
         return;
     };
+    let k = v8_str(scope, &ks);
     let mut out = Vec::new();
     for i in 0..p.length() {
         if let Some(pair_v) = p.get_index(scope, i) {
@@ -662,15 +736,18 @@ unsafe extern "C" fn cb_usp_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let Some(p) = get_usp_pairs(scope, this) else {
+    let Some(p) = get_usp_pairs_checked(scope, this) else {
         return;
     };
-    let Some(k) = args.get(0).to_string(scope) else {
+    let pre = "Failed to execute 'set' on 'URLSearchParams'";
+    let Some(ks) = usv_string(scope, args.get(0), pre) else {
         return;
     };
-    let Some(v) = args.get(1).to_string(scope) else {
+    let Some(vs) = usv_string(scope, args.get(1), pre) else {
         return;
     };
+    let k = v8_str(scope, &ks);
+    let v = v8_str(scope, &vs);
     let mut done = false;
     let mut out: Vec<Local<'_, v8::Value>> = Vec::new();
     for i in 0..p.length() {
@@ -708,19 +785,21 @@ unsafe extern "C" fn cb_usp_delete(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let Some(p) = get_usp_pairs(scope, this) else {
+    let Some(p) = get_usp_pairs_checked(scope, this) else {
         return;
     };
-    let Some(k) = args.get(0).to_string(scope) else {
+    let pre = "Failed to execute 'delete' on 'URLSearchParams'";
+    let Some(ks) = usv_string(scope, args.get(0), pre) else {
         return;
     };
+    let k = v8_str(scope, &ks);
     let v_arg = args.get(1);
     let hv = !v_arg.is_undefined();
     let v_str = if hv {
-        let Some(vs) = v_arg.to_string(scope) else {
+        let Some(vs) = usv_string(scope, v_arg, pre) else {
             return;
         };
-        Some(vs)
+        Some(v8_str(scope, &vs))
     } else {
         None
     };
@@ -758,20 +837,21 @@ unsafe extern "C" fn cb_usp_has(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let Some(p) = get_usp_pairs(scope, args.this()) else {
-        rv.set_bool(false);
+    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
         return;
     };
-    let Some(k) = args.get(0).to_string(scope) else {
+    let pre = "Failed to execute 'has' on 'URLSearchParams'";
+    let Some(ks) = usv_string(scope, args.get(0), pre) else {
         return;
     };
+    let k = v8_str(scope, &ks);
     let v_arg = args.get(1);
     let hv = !v_arg.is_undefined();
     let v_str = if hv {
-        let Some(vs) = v_arg.to_string(scope) else {
+        let Some(vs) = usv_string(scope, v_arg, pre) else {
             return;
         };
-        Some(vs)
+        Some(v8_str(scope, &vs))
     } else {
         None
     };
@@ -804,7 +884,7 @@ unsafe extern "C" fn cb_usp_sort(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let Some(p) = get_usp_pairs(scope, this) else {
+    let Some(p) = get_usp_pairs_checked(scope, this) else {
         return;
     };
     let len = p.length();
@@ -834,10 +914,10 @@ unsafe extern "C" fn cb_usp_size_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let n = get_usp_pairs(scope, args.this())
-        .map(|p| p.length())
-        .unwrap_or(0);
-    rv.set_uint32(n);
+    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+        return;
+    };
+    rv.set_uint32(p.length());
 }
 
 unsafe extern "C" fn cb_usp_to_string(info: *const FunctionCallbackInfo) {
@@ -846,6 +926,9 @@ unsafe extern "C" fn cb_usp_to_string(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if get_usp_pairs_checked(scope, args.this()).is_none() {
+        return;
+    }
     let s = usp_serialize(scope, args.this());
     rv.set(v8_str(scope, &s).into());
 }
@@ -856,6 +939,9 @@ unsafe extern "C" fn cb_usp_for_each(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
+    if get_usp_pairs_checked(scope, this).is_none() {
+        return;
+    }
     let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) else {
         throw_type_error(scope, "callback is not a function");
         return;
@@ -892,8 +978,10 @@ unsafe extern "C" fn cb_usp_entries(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let p = get_prop(scope, args.this(), "_p").unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    rv.set(make_pair_iterator(scope, p, 3).into());
+    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+        return;
+    };
+    rv.set(make_pair_iterator(scope, p.into(), 3).into());
 }
 
 unsafe extern "C" fn cb_usp_keys(info: *const FunctionCallbackInfo) {
@@ -902,8 +990,10 @@ unsafe extern "C" fn cb_usp_keys(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let p = get_prop(scope, args.this(), "_p").unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    rv.set(make_pair_iterator(scope, p, 1).into());
+    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+        return;
+    };
+    rv.set(make_pair_iterator(scope, p.into(), 1).into());
 }
 
 unsafe extern "C" fn cb_usp_values(info: *const FunctionCallbackInfo) {
@@ -912,8 +1002,10 @@ unsafe extern "C" fn cb_usp_values(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
-    let p = get_prop(scope, args.this(), "_p").unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    rv.set(make_pair_iterator(scope, p, 2).into());
+    let Some(p) = get_usp_pairs_checked(scope, args.this()) else {
+        return;
+    };
+    rv.set(make_pair_iterator(scope, p.into(), 2).into());
 }
 
 pub fn install_url_search_params(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -955,9 +1047,9 @@ pub fn install_url_search_params(scope: &mut v8::PinScope<'_, '_>, global: Local
     define_method_on(scope, proto, "keys", cb_usp_keys, 0, None);
     define_method_on(scope, proto, "values", cb_usp_values, 0, None);
 
-    if let Some(iter_fn) = make_native_fn(scope, cb_call_entries, "[Symbol.iterator]", 0, None) {
+    if let Some(entries_fn) = get_prop(scope, proto, "entries") {
         let sym = v8::Symbol::get_iterator(scope);
-        let mut desc = v8::PropertyDescriptor::new_from_value_writable(iter_fn.into(), true);
+        let mut desc = v8::PropertyDescriptor::new_from_value_writable(entries_fn, true);
         desc.set_enumerable(false);
         desc.set_configurable(true);
         let _ = proto.define_property(scope, sym.into(), &desc);

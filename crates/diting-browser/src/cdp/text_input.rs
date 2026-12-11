@@ -232,6 +232,8 @@ function __tiRunTextInsert(text, fromInsertText, isEnter) {
       var e0 = el.selectionEnd == null ? s0 : el.selectionEnd;
       var next0 = el.value.slice(0, s0) + '\n' + el.value.slice(e0);
       __tiSetControlVal(el, nat, next0);
+      var markFn0 = win.__diting_markUserEdit || globalThis.__diting_markUserEdit;
+      if (typeof markFn0 === 'function') { try { markFn0(el, next0); } catch (err) {} }
       try { el.setSelectionRange(s0 + 1, s0 + 1); } catch (err) {}
     } else {
       try { doc.execCommand('insertParagraph', false, null); } catch (err) { el.textContent = (el.textContent || '') + '\n'; }
@@ -294,10 +296,19 @@ function __tiRunTextInsert(text, fromInsertText, isEnter) {
     var ins = text;
     if (typeof editEl.maxLength === 'number' && editEl.maxLength >= 0) {
       var avail = Math.max(0, editEl.maxLength - (curVal.length - (e - s)));
+      if (avail < ins.length && avail > 0) {
+        var hi = ins.charCodeAt(avail - 1);
+        var lo = ins.charCodeAt(avail);
+        if (hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF) {
+          avail -= 1;
+        }
+      }
       ins = ins.slice(0, avail);
     }
     var next = curVal.slice(0, s) + ins + curVal.slice(e);
     __tiSetControlVal(editEl, editNat, next);
+    var markFn = editWin.__diting_markUserEdit || globalThis.__diting_markUserEdit;
+    if (typeof markFn === 'function') { try { markFn(editEl, next); } catch (err) {} }
     var caret = (fromInsertText && selChangedInTi) ? s : (s + ins.length);
     try { editEl.setSelectionRange(caret, caret); } catch (err) {}
     if (editEl === el && editDoc.activeElement !== editEl) {
@@ -400,6 +411,8 @@ pub(super) fn key_event_script(params: &Value) -> Result<Option<String>, Failure
         if(!__tiDispatch(el,bi,nat))return;\
         var next=el.value.slice(0,s)+el.value.slice(e);\
         __tiSetControlVal(el,nat,next);\
+        var markB=ctx.win.__diting_markUserEdit||globalThis.__diting_markUserEdit;\
+        if(typeof markB==='function'){try{markB(el,next);}catch(err){}}\
         try{el.setSelectionRange(s,s);}catch(err){}\
         __tiDispatch(el,__tiMakeInputEvent(nat,'input','deleteContentBackward',null,false),nat);\
     })();";
@@ -415,6 +428,8 @@ pub(super) fn key_event_script(params: &Value) -> Result<Option<String>, Failure
         if(!__tiDispatch(el,bi,nat))return;\
         var next=el.value.slice(0,s)+el.value.slice(e);\
         __tiSetControlVal(el,nat,next);\
+        var markF=ctx.win.__diting_markUserEdit||globalThis.__diting_markUserEdit;\
+        if(typeof markF==='function'){try{markF(el,next);}catch(err){}}\
         try{el.setSelectionRange(s,s);}catch(err){}\
         __tiDispatch(el,__tiMakeInputEvent(nat,'input','deleteContentForward',null,false),nat);\
     })();";

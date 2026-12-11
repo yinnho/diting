@@ -39,6 +39,108 @@ pub(crate) fn domcore_elem_query_external_refs() -> [RawCb; 19] {
 
 // ---------- Selector & collection queries -----------------------------------
 
+fn call_selector_op<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ops: Local<'_, v8::Object>,
+    op_name: &str,
+    args: &[Local<'_, v8::Value>],
+) -> Option<Local<'s, v8::Value>> {
+    let mut syntax_msg: Option<String> = None;
+    let mut other_ex: Option<Local<'s, v8::Value>> = None;
+    {
+        v8::tc_scope!(let tc, scope);
+        let res = call_method(tc, ops, op_name, args);
+        if !tc.has_caught() {
+            return res;
+        }
+        let ex = tc.exception();
+        tc.reset();
+        if let Some(eo) = ex.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+            let name = get_prop(tc, eo, "name")
+                .map(|v| v.to_rust_string_lossy(tc))
+                .unwrap_or_default();
+            if name == "SyntaxError" {
+                syntax_msg = Some(
+                    get_prop(tc, eo, "message")
+                        .map(|v| v.to_rust_string_lossy(tc))
+                        .unwrap_or_else(|| "Invalid selector".to_string()),
+                );
+            } else {
+                other_ex = ex;
+            }
+        } else {
+            other_ex = ex;
+        }
+    }
+    if let Some(msg) = syntax_msg {
+        svg_throw_dom(scope, &msg, "SyntaxError");
+    } else if let Some(e) = other_ex {
+        scope.throw_exception(e);
+    }
+    None
+}
+
+pub(crate) fn frag_query_selector<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    root: Option<Local<'s, v8::Object>>,
+    sel: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let Some(r) = root else {
+        let sel_s = sel.to_string(scope)?;
+        let neg = v8::Integer::new(scope, -1);
+        query_selector_on(scope, global, global, neg.into(), sel_s.into())?;
+        return Some(v8::null(scope).into());
+    };
+    let hit = call_method(scope, r, "matches", &[sel])?;
+    if hit.boolean_value(scope) {
+        return Some(r.into());
+    }
+    if let Some(res) = call_method(scope, r, "querySelector", &[sel]) {
+        if res.boolean_value(scope) {
+            return Some(res);
+        }
+    }
+    Some(v8::null(scope).into())
+}
+
+pub(crate) fn frag_query_selector_all<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    root: Option<Local<'s, v8::Object>>,
+    sel: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let Some(r) = root else {
+        let sel_s = sel.to_string(scope)?;
+        let neg = v8::Integer::new(scope, -1);
+        query_selector_all_on(scope, global, neg.into(), sel_s.into())?;
+        let empty = v8::Array::new(scope, 0);
+        return Some(
+            call_global(scope, global, "__diting_mkNodeList", &[empty.into()])
+                .unwrap_or(empty.into()),
+        );
+    };
+    let hit_v = call_method(scope, r, "matches", &[sel])?;
+    let root_hit = hit_v.boolean_value(scope);
+    let res = call_method(scope, r, "querySelectorAll", &[sel])?;
+    if !root_hit {
+        return Some(res);
+    }
+    let out = v8::Array::new(scope, 0);
+    out.set_index(scope, 0, r.into());
+    if let Ok(ro) = Local::<v8::Object>::try_from(res) {
+        let len = get_prop(scope, ro, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            if let Some(el) = ro.get_index(scope, i) {
+                out.set_index(scope, i + 1, el);
+            }
+        }
+    }
+    Some(call_global(scope, global, "__diting_mkNodeList", &[out.into()]).unwrap_or(out.into()))
+}
+
 pub(crate) fn query_selector_on<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -46,12 +148,13 @@ pub(crate) fn query_selector_on<'s>(
     root_nid: Local<'s, v8::Value>,
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    let sel_s = sel.to_string(scope)?;
     let ops = ops_obj(scope, global)?;
-    let id = call_method(scope, ops, "op_query_selector", &[root_nid, sel])?;
+    let id = call_selector_op(scope, ops, "op_query_selector", &[root_nid, sel_s.into()])?;
     if call_global(scope, global, "_parserScriptHidden", &[id])
         .is_some_and(|v| v.boolean_value(scope))
     {
-        let nl = call_method(scope, this, "querySelectorAll", &[sel])
+        let nl = call_method(scope, this, "querySelectorAll", &[sel_s.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
         return Some(
             nl.get_index(scope, 0)
@@ -68,8 +171,14 @@ pub(crate) fn query_selector_all_on<'s>(
     root_nid: Local<'s, v8::Value>,
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    let sel_s = sel.to_string(scope)?;
     let ops = ops_obj(scope, global)?;
-    let raw_ids = call_method(scope, ops, "op_query_selector_all", &[root_nid, sel])?;
+    let raw_ids = call_selector_op(
+        scope,
+        ops,
+        "op_query_selector_all",
+        &[root_nid, sel_s.into()],
+    )?;
     let raw_arr: Local<v8::Value> = if raw_ids.boolean_value(scope) {
         raw_ids
     } else {
@@ -267,10 +376,15 @@ unsafe extern "C" fn cb_el_matches(info: *const FunctionCallbackInfo) {
             return;
         }
     }
+    let Some(s_coerced) = s_arg.to_string(scope) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let nid = nid_val(scope, this);
     if let Some(ops) = ops_obj(scope, global) {
-        if let Some(res) = call_method(scope, ops, "op_matches_selector", &[nid, s_arg]) {
+        if let Some(res) =
+            call_selector_op(scope, ops, "op_matches_selector", &[nid, s_coerced.into()])
+        {
             rv.set_bool(res.boolean_value(scope));
         }
     }
@@ -319,7 +433,8 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
         rv.set_null();
         return;
     };
-    let Some(res) = call_method(scope, ops, "op_closest_selector", &[nid, s_coerced.into()]) else {
+    let Some(res) = call_selector_op(scope, ops, "op_closest_selector", &[nid, s_coerced.into()])
+    else {
         return;
     };
     if res.int32_value(scope).unwrap_or(-1) >= 0 {

@@ -1033,6 +1033,57 @@ unsafe extern "C" fn cb_os_create_index(info: *const FunctionCallbackInfo) {
     let Some(n) = js_to_string(scope, args.get(0)) else {
         return;
     };
+    let raw_kp = args.get(1);
+    let sym_it = v8::Symbol::get_iterator(scope);
+    let is_iter = Local::<v8::Object>::try_from(raw_kp)
+        .ok()
+        .and_then(|o| o.get(scope, sym_it.into()))
+        .is_some_and(|v| v.is_function());
+    let kp: Local<v8::Value> = if raw_kp.is_string() {
+        raw_kp
+    } else if raw_kp.is_array() || is_iter {
+        let Some(items) = super::convert::sequence(
+            scope,
+            raw_kp,
+            "Failed to execute 'createIndex' on 'IDBObjectStore'",
+        ) else {
+            return;
+        };
+        let out = v8::Array::new(scope, items.len() as i32);
+        for (i, el) in items.into_iter().enumerate() {
+            let Some(es) = js_to_string(scope, el) else {
+                return;
+            };
+            let ev = v8_str(scope, &es);
+            out.set_index(scope, i as u32, ev.into());
+        }
+        out.into()
+    } else {
+        let Some(ks) = js_to_string(scope, raw_kp) else {
+            return;
+        };
+        v8_str(scope, &ks).into()
+    };
+    let raw_opts = args.get(2);
+    let (multi, unique) = if raw_opts.is_null_or_undefined() {
+        (false, false)
+    } else {
+        let Ok(oo) = Local::<v8::Object>::try_from(raw_opts) else {
+            super::convert::fail(
+                scope,
+                "parameter 3 ('options') is not an object.",
+                Some("Failed to execute 'createIndex' on 'IDBObjectStore'"),
+            );
+            return;
+        };
+        let Some(mv) = get_prop(scope, oo, "multiEntry") else {
+            return;
+        };
+        let Some(uv) = get_prop(scope, oo, "unique") else {
+            return;
+        };
+        (mv.boolean_value(scope), uv.boolean_value(scope))
+    };
     let Some(ixs) = get_prop(scope, s, "srec")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|sr| get_prop(scope, sr, "indexes"))
@@ -1052,26 +1103,6 @@ unsafe extern "C" fn cb_os_create_index(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let raw_kp = args.get(1);
-    let kp: Local<v8::Value> = if let Ok(arr) = Local::<v8::Array>::try_from(raw_kp) {
-        let out = v8::Array::new(scope, arr.length() as i32);
-        for i in 0..arr.length() {
-            let el = arr
-                .get_index(scope, i)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let Some(es) = js_to_string(scope, el) else {
-                return;
-            };
-            let ev = v8_str(scope, &es);
-            out.set_index(scope, i, ev.into());
-        }
-        out.into()
-    } else {
-        let Some(ks) = js_to_string(scope, raw_kp) else {
-            return;
-        };
-        v8_str(scope, &ks).into()
-    };
     if !idb_valid_path(scope, global, kp) {
         throw_idb_ex(
             scope,
@@ -1083,13 +1114,6 @@ unsafe extern "C" fn cb_os_create_index(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let opts = Local::<v8::Object>::try_from(args.get(2)).ok();
-    let multi = opts
-        .and_then(|o| get_prop(scope, o, "multiEntry"))
-        .is_some_and(|v| v.boolean_value(scope));
-    let unique = opts
-        .and_then(|o| get_prop(scope, o, "unique"))
-        .is_some_and(|v| v.boolean_value(scope));
     if kp.is_array() && multi {
         throw_idb_ex(
             scope,

@@ -166,44 +166,63 @@ unsafe extern "C" fn cb_db_create_store(info: *const FunctionCallbackInfo) {
     let mut ai = false;
     let opts = args.get(1);
     if !opts.is_null_or_undefined() {
-        if let Ok(oo) = Local::<v8::Object>::try_from(opts) {
-            if let Some(raw_kp) =
-                get_prop(scope, oo, "keyPath").filter(|v| !v.is_null_or_undefined())
-            {
-                kp = if raw_kp.is_string() {
-                    raw_kp
-                } else if let Ok(arr) = Local::<v8::Array>::try_from(raw_kp) {
-                    let out = v8::Array::new(scope, arr.length() as i32);
-                    for i in 0..arr.length() {
-                        let el = arr
-                            .get_index(scope, i)
-                            .unwrap_or_else(|| v8::undefined(scope).into());
-                        let Some(s) = js_to_string(scope, el) else {
-                            return;
-                        };
-                        let sv = v8_str(scope, &s);
-                        out.set_index(scope, i, sv.into());
-                    }
-                    out.into()
-                } else {
-                    let Some(s) = js_to_string(scope, raw_kp) else {
+        let Ok(oo) = Local::<v8::Object>::try_from(opts) else {
+            super::convert::fail(
+                scope,
+                "parameter 2 ('options') is not an object.",
+                Some("Failed to execute 'createObjectStore' on 'IDBDatabase'"),
+            );
+            return;
+        };
+        let Some(aiv) = get_prop(scope, oo, "autoIncrement") else {
+            return;
+        };
+        ai = aiv.boolean_value(scope);
+        let Some(raw_kp) = get_prop(scope, oo, "keyPath") else {
+            return;
+        };
+        if !raw_kp.is_null_or_undefined() {
+            let sym_it = v8::Symbol::get_iterator(scope);
+            let is_iter = Local::<v8::Object>::try_from(raw_kp)
+                .ok()
+                .and_then(|o| o.get(scope, sym_it.into()))
+                .is_some_and(|v| v.is_function());
+            kp = if raw_kp.is_string() {
+                raw_kp
+            } else if raw_kp.is_array() || is_iter {
+                let Some(items) = super::convert::sequence(
+                    scope,
+                    raw_kp,
+                    "Failed to execute 'createObjectStore' on 'IDBDatabase'",
+                ) else {
+                    return;
+                };
+                let out = v8::Array::new(scope, items.len() as i32);
+                for (i, el) in items.into_iter().enumerate() {
+                    let Some(s) = js_to_string(scope, el) else {
                         return;
                     };
-                    v8_str(scope, &s).into()
-                };
-                if !idb_valid_path(scope, global, kp) {
-                    throw_idb_ex(
-                        scope,
-                        global,
-                        "SyntaxError",
-                        "createObjectStore",
-                        "IDBDatabase",
-                        "The keyPath option is not a valid key path.",
-                    );
-                    return;
+                    let sv = v8_str(scope, &s);
+                    out.set_index(scope, i as u32, sv.into());
                 }
+                out.into()
+            } else {
+                let Some(s) = js_to_string(scope, raw_kp) else {
+                    return;
+                };
+                v8_str(scope, &s).into()
+            };
+            if !idb_valid_path(scope, global, kp) {
+                throw_idb_ex(
+                    scope,
+                    global,
+                    "SyntaxError",
+                    "createObjectStore",
+                    "IDBDatabase",
+                    "The keyPath option is not a valid key path.",
+                );
+                return;
             }
-            ai = get_prop(scope, oo, "autoIncrement").is_some_and(|v| v.boolean_value(scope));
         }
     }
     if ai && (kp.is_array() || (kp.is_string() && kp.to_rust_string_lossy(scope).is_empty())) {
