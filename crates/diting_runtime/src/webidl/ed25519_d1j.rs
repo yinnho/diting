@@ -751,23 +751,22 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                     get_prop(scope, m, "seed").unwrap_or_else(|| v8::undefined(scope).into());
                 let db = vec_to_u8_array(scope, &data);
                 let sig_v = if alg_name == "Ed448" {
-                    let ctx_b = match get_prop(scope, alg_obj, "context")
-                        .filter(|v| !v.is_undefined())
-                    {
-                        Some(cv) => {
-                            let b = require_buf_arg(scope, cv, "sign", 1)?;
-                            if b.len() > 255 {
-                                return Err(sc_dom_err(
-                                    scope,
-                                    global,
-                                    "Ed448 context length must be at most 255 bytes",
-                                    "OperationError",
-                                ));
+                    let ctx_b =
+                        match get_prop(scope, alg_obj, "context").filter(|v| !v.is_undefined()) {
+                            Some(cv) => {
+                                let b = require_buf_arg(scope, cv, "sign", 1)?;
+                                if b.len() > 255 {
+                                    return Err(sc_dom_err(
+                                        scope,
+                                        global,
+                                        "Ed448 context length must be at most 255 bytes",
+                                        "OperationError",
+                                    ));
+                                }
+                                b
                             }
-                            b
-                        }
-                        None => Vec::new(),
-                    };
+                            None => Vec::new(),
+                        };
                     let cb = vec_to_u8_array(scope, &ctx_b);
                     call_op_raw(
                         scope,
@@ -866,23 +865,22 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                 let sb = vec_to_u8_array(scope, &sig);
                 let db = vec_to_u8_array(scope, &data);
                 if alg_name == "Ed448" {
-                    let ctx_b = match get_prop(scope, alg_obj, "context")
-                        .filter(|v| !v.is_undefined())
-                    {
-                        Some(cv) => {
-                            let b = require_buf_arg(scope, cv, "verify", 1)?;
-                            if b.len() > 255 {
-                                return Err(sc_dom_err(
-                                    scope,
-                                    global,
-                                    "Ed448 context length must be at most 255 bytes",
-                                    "OperationError",
-                                ));
+                    let ctx_b =
+                        match get_prop(scope, alg_obj, "context").filter(|v| !v.is_undefined()) {
+                            Some(cv) => {
+                                let b = require_buf_arg(scope, cv, "verify", 1)?;
+                                if b.len() > 255 {
+                                    return Err(sc_dom_err(
+                                        scope,
+                                        global,
+                                        "Ed448 context length must be at most 255 bytes",
+                                        "OperationError",
+                                    ));
+                                }
+                                b
                             }
-                            b
-                        }
-                        None => Vec::new(),
-                    };
+                            None => Vec::new(),
+                        };
                     let cb = vec_to_u8_array(scope, &ctx_b);
                     call_op_raw(
                         scope,

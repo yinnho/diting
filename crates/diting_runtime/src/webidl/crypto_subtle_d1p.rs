@@ -684,7 +684,14 @@ unsafe extern "C" fn cb_sc_illegal_ctor(info: *const FunctionCallbackInfo) {
 fn supports_list(op: &str) -> Option<&'static [&'static str]> {
     match op {
         "digest" => Some(&["SHA-1", "SHA-256", "SHA-384", "SHA-512"]),
-        "generateKey" => Some(&["Ed25519", "Ed448", "X25519", "X448", "ML-KEM-768", "ML-KEM-1024"]),
+        "generateKey" => Some(&[
+            "Ed25519",
+            "Ed448",
+            "X25519",
+            "X448",
+            "ML-KEM-768",
+            "ML-KEM-1024",
+        ]),
         "sign" | "verify" => Some(&["Ed25519", "Ed448", "HMAC", "RSASSA-PKCS1-v1_5"]),
         "encrypt" | "decrypt" => Some(&["RSA-OAEP"]),
         "wrapKey" | "unwrapKey" => Some(&["AES-KW", "RSA-OAEP"]),
