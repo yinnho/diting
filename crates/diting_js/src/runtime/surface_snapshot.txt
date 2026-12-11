@@ -1774,7 +1774,7 @@ P MediaStreamTrackProcessor :: constructor,discardedFrames,readable,totalFrames
 P MediaStreamTrackVideoStats :: constructor,deliveredFrames,discardedFrames,toJSON,totalFrames
 P MessageChannel :: constructor,port1,port2
 P MessageEvent :: constructor,data,initMessageEvent,lastEventId,origin,ports,source,userActivation
-P MessagePort :: close,constructor,onmessage,onmessageerror,postMessage,start
+P MessagePort :: close,constructor,onclose,onmessage,onmessageerror,postMessage,start
 P MimeType :: constructor,description,enabledPlugin,suffixes,type
 P MimeTypeArray :: constructor,item,length,namedItem
 P MouseEvent :: altKey,button,buttons,clientX,clientY,constructor,ctrlKey,fromElement,getModifierState,initMouseEvent,layerX,layerY,metaKey,movementX,movementY,offsetX,offsetY,pageX,pageY,relatedTarget,screenX,screenY,shiftKey,toElement,x,y
