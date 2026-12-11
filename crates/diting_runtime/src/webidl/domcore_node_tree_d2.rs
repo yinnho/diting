@@ -10,7 +10,7 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::domcore_node_d2::{
-    dom_checked, has_proto_fast, is_native_shadow_root, nid_val, sr_slot_arr, wrap_node,
+    dom_checked, has_proto_fast, is_native_shadow_root, nid_val, ops_obj, sr_slot_arr, wrap_node,
 };
 use super::domcore_scan_d2::{
     post_insert_scan_reactions_ex, post_remove_scan_reactions_ex, scan_bits_of,
@@ -79,20 +79,31 @@ fn check_can_have_children(
 
 fn check_is_child(
     scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
     parent: Local<'_, v8::Object>,
     child: Local<'_, v8::Object>,
     mth: &str,
 ) -> bool {
-    let same = match get_prop(scope, child, "parentNode") {
-        Some(p) if p.is_object() => {
-            p.strict_equals(parent.into())
-                || Local::<v8::Object>::try_from(p).ok().is_some_and(|po| {
-                    let pn = nid_val(scope, parent);
-                    let cn = nid_val(scope, po);
-                    pn.is_number() && cn.is_number() && pn.strict_equals(cn)
-                })
+    let pnid = nid_val(scope, parent);
+    let cnid = nid_val(scope, child);
+    let same = if pnid.is_int32() && cnid.is_int32() {
+        let p_i = pnid.int32_value(scope).unwrap_or(-1);
+        p_i >= 0
+            && ops_obj(scope, global)
+                .and_then(|ops| call_method(scope, ops, "op_parent_node", &[cnid]))
+                .and_then(|v| v.int32_value(scope))
+                == Some(p_i)
+    } else {
+        match get_prop(scope, child, "parentNode") {
+            Some(p) if p.is_object() => {
+                p.strict_equals(parent.into())
+                    || Local::<v8::Object>::try_from(p).ok().is_some_and(|po| {
+                        let cn = nid_val(scope, po);
+                        pnid.is_number() && cn.is_number() && pnid.strict_equals(cn)
+                    })
+            }
+            _ => false,
         }
-        _ => false,
     };
     if !same {
         svg_throw_dom(
@@ -295,10 +306,10 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         rv.set(c_v);
         return;
     };
-    if !check_is_child(scope, args.this(), c, "removeChild") {
+    let global = scope.get_current_context().global(scope);
+    if !check_is_child(scope, global, args.this(), c, "removeChild") {
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let sr_arr = sr_slot_arr(scope, global);
     let c_is_elem = sr_arr
         .and_then(|a| a.get_index(scope, 3))
@@ -373,7 +384,7 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
     if !check_can_have_children(scope, this, this_is_elem, "replaceChild") {
         return;
     }
-    if !check_is_child(scope, this, old_c, "replaceChild") {
+    if !check_is_child(scope, global, this, old_c, "replaceChild") {
         return;
     }
     if new_c.strict_equals(old_c.into()) {
@@ -504,7 +515,7 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
     if !check_can_have_children(scope, this, this_is_elem, "insertBefore") {
         return;
     }
-    if !check_is_child(scope, this, ref_o, "insertBefore") {
+    if !check_is_child(scope, global, this, ref_o, "insertBefore") {
         return;
     }
     let n_is_elem = ep.is_some_and(|p| has_proto_fast(scope, n_o, p));
