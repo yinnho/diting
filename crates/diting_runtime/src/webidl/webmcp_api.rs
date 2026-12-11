@@ -307,8 +307,8 @@ pub(super) fn on_iframe_doc_unload(
     is_detach: bool,
 ) {
     v8::tc_scope!(let tc, scope);
-    let Some(wm) = get_prop(tc, global, "__diting_webmcp")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let Some(wm) =
+        get_prop(tc, global, "__diting_webmcp").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
