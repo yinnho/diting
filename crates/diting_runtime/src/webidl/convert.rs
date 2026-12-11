@@ -265,6 +265,28 @@ pub fn unsigned_long(
     Some(to_uint_mod(n, 4294967296.0))
 }
 
+/// WebIDL `[EnforceRange] unsigned long` (u32, rejects non-finite and out-of-range).
+pub fn enforce_range_unsigned_long(
+    scope: &mut v8::PinScope<'_, '_>,
+    v: Local<v8::Value>,
+    prefix: &str,
+) -> Option<u32> {
+    if symbol_guard(scope, v, "number", prefix) {
+        return None;
+    }
+    let n = v.number_value(scope)?;
+    let t = n.trunc();
+    if !n.is_finite() || t < 0.0 || t > f64::from(u32::MAX) {
+        fail(
+            scope,
+            "Value is outside the 'unsigned long' value range.",
+            Some(prefix),
+        );
+        return None;
+    }
+    Some(t as u32)
+}
+
 /// WebIDL `long long` (i64, modular).
 pub fn long_long(
     scope: &mut v8::PinScope<'_, '_>,

@@ -267,6 +267,133 @@ pub(super) fn find_named_iframe_element<'s>(
     None
 }
 
+enum SubmitEntry<'s> {
+    Text(String, String),
+    File(String, Local<'s, v8::Object>),
+}
+
+fn collect_submit_entries<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    sub_obj: Option<Local<'_, v8::Object>>,
+) -> Vec<SubmitEntry<'s>> {
+    if let Some(fd_ctor) =
+        get_prop(scope, global, "FormData").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if super::value_families::is_instance_of_global(scope, global, el.into(), "HTMLFormElement")
+        {
+            let mut argv: Vec<Local<v8::Value>> = vec![el.into()];
+            if let Some(so) = sub_obj {
+                argv.push(so.into());
+            }
+            v8::tc_scope!(let tc, scope);
+            if let Some(fd_obj) = fd_ctor.new_instance(tc, &argv) {
+                let mut entries = Vec::new();
+                if let Some(pairs) =
+                    get_prop(tc, fd_obj, "_d").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    let len = pairs.length();
+                    for i in 0..len {
+                        let Some(pair) = pairs
+                            .get_index(tc, i)
+                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        else {
+                            continue;
+                        };
+                        let Some(k_s) = pair
+                            .get_index(tc, 0)
+                            .and_then(|v| v.to_string(tc))
+                            .map(|s| s.to_rust_string_lossy(tc))
+                        else {
+                            continue;
+                        };
+                        let val_v = pair
+                            .get_index(tc, 1)
+                            .unwrap_or_else(|| v8_str(tc, "").into());
+                        if super::value_families::is_instance_of_global(tc, global, val_v, "File") {
+                            if let Ok(fo) = Local::<v8::Object>::try_from(val_v) {
+                                entries.push(SubmitEntry::File(k_s, fo));
+                                continue;
+                            }
+                        }
+                        let val_s = val_v
+                            .to_string(tc)
+                            .map(|s| s.to_rust_string_lossy(tc))
+                            .unwrap_or_default();
+                        entries.push(SubmitEntry::Text(k_s, val_s));
+                    }
+                }
+                return entries;
+            } else {
+                tc.reset();
+            }
+        }
+    }
+    let fields: Local<v8::Object> =
+        collect_form_associated_controls(scope, global, el, "input, select, textarea, button")
+            .into();
+    let flen = get_prop(scope, fields, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let mut entries = Vec::new();
+    for i in 0..flen {
+        let Some(f) = fields
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(name) = el_get_attr(scope, f, "name").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if el_get_attr(scope, f, "disabled").is_some() {
+            continue;
+        }
+        let tag = get_prop(scope, f, "localName")
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let ftype = el_get_attr(scope, f, "type")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if (ftype == "checkbox" || ftype == "radio")
+            && !get_prop(scope, f, "checked").is_some_and(|v| v.boolean_value(scope))
+        {
+            continue;
+        }
+        if matches!(ftype.as_str(), "reset" | "button") {
+            continue;
+        }
+        if (ftype == "submit" || tag == "button")
+            && !sub_obj.is_some_and(|so| Local::<v8::Value>::from(f).strict_equals(so.into()))
+        {
+            continue;
+        }
+        if ftype == "file" {
+            if let Some(fo) =
+                get_prop(scope, f, "files").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let file_n = get_prop(scope, fo, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for j in 0..file_n {
+                    if let Some(file) = fo
+                        .get_index(scope, j)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        entries.push(SubmitEntry::File(name.clone(), file));
+                    }
+                }
+            }
+            continue;
+        }
+        let val = read_control_val(scope, f, &tag);
+        entries.push(SubmitEntry::Text(name, val));
+    }
+    entries
+}
+
 fn navigate_form_submit(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -311,14 +438,28 @@ fn navigate_form_submit(
     let action = sub_attr(scope, "formaction")
         .or_else(|| el_get_attr(scope, el, "action"))
         .unwrap_or_default();
-    let method = sub_attr(scope, "formmethod")
-        .or_else(|| el_get_attr(scope, el, "method").filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "GET".to_string())
-        .to_ascii_uppercase();
-    let enctype = sub_attr(scope, "formenctype")
-        .or_else(|| el_get_attr(scope, el, "enctype"))
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let raw_method = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formmethod")) {
+        el_get_attr(scope, so, "formmethod").unwrap_or_default()
+    } else {
+        el_get_attr(scope, el, "method").unwrap_or_default()
+    }
+    .to_ascii_uppercase();
+    let method = match raw_method.as_str() {
+        "POST" => "POST",
+        "DIALOG" => return,
+        _ => "GET",
+    };
+    let raw_enctype = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formenctype"))
+    {
+        el_get_attr(scope, so, "formenctype").unwrap_or_default()
+    } else {
+        el_get_attr(scope, el, "enctype").unwrap_or_default()
+    }
+    .to_ascii_lowercase();
+    let enctype = match raw_enctype.as_str() {
+        "multipart/form-data" | "text/plain" => raw_enctype.as_str(),
+        _ => "application/x-www-form-urlencoded",
+    };
     let doc_obj = get_prop(scope, el, "ownerDocument")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .or_else(|| {
@@ -347,127 +488,76 @@ fn navigate_form_submit(
         resolve_url_against(scope, global, &action, &base_url).unwrap_or_else(|| action.clone())
     };
 
-    let fields: Local<v8::Object> =
-        collect_form_associated_controls(scope, global, el, "input, select, textarea, button")
-            .into();
-    let flen = get_prop(scope, fields, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
     let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
+    let entries = collect_submit_entries(scope, global, el, sub_obj);
 
-    // A named-iframe target can only be driven through `src` (GET); other
-    // methods would need a request body the frame loader cannot carry.
-    if iframe_target.is_some() && method != "GET" {
-        return;
-    }
     if method == "POST" && enctype == "multipart/form-data" {
         let boundary = "----DitingFormBoundary7ee7f336d2";
         let mut body: Vec<u8> = Vec::new();
-        for i in 0..flen {
-            let Some(f) = fields
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                continue;
-            };
-            let Some(name) = el_get_attr(scope, f, "name").filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if el_get_attr(scope, f, "disabled").is_some() {
-                continue;
-            }
-            let tag = get_prop(scope, f, "localName")
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let ftype = el_get_attr(scope, f, "type")
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if (ftype == "checkbox" || ftype == "radio")
-                && !get_prop(scope, f, "checked").is_some_and(|v| v.boolean_value(scope))
-            {
-                continue;
-            }
-            if ftype == "reset" || ftype == "button" {
-                continue;
-            }
-            if ftype == "submit" || tag == "button" {
-                let is_sub = sub_obj.is_some_and(|so| {
-                    let fv: Local<v8::Value> = f.into();
-                    fv.strict_equals(so.into())
-                });
-                if !is_sub {
-                    continue;
-                }
-            }
-            if ftype == "file" {
-                let fl =
-                    get_prop(scope, f, "files").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                let file_n = fl
-                    .and_then(|fo| get_prop(scope, fo, "length"))
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                if let (Some(fo), true) = (fl, file_n > 0) {
-                    for j in 0..file_n {
-                        let Some(file) = fo
-                            .get_index(scope, j)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        else {
-                            continue;
-                        };
-                        let fname = get_prop(scope, file, "name")
-                            .and_then(|v| v.to_string(scope))
-                            .map(|s| esc_mp_attr(&s.to_rust_string_lossy(scope)))
-                            .unwrap_or_default();
-                        let ctype = get_prop(scope, file, "type")
-                            .filter(|v| v.boolean_value(scope))
-                            .and_then(|v| v.to_string(scope))
-                            .map(|s| s.to_rust_string_lossy(scope))
-                            .unwrap_or_else(|| "application/octet-stream".to_string());
-                        body.extend_from_slice(
-                            format!(
-                                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{fname}\"\r\nContent-Type: {ctype}\r\n\r\n",
-                                esc_mp_attr(&name)
-                            )
-                            .as_bytes(),
-                        );
-                        if let Some(u8a) = get_prop(scope, file, "_bytes")
-                            .and_then(|v| Local::<v8::Uint8Array>::try_from(v).ok())
-                        {
-                            let mut buf = vec![0u8; u8a.byte_length()];
-                            u8a.copy_contents(&mut buf);
-                            body.extend_from_slice(&buf);
-                        }
-                        body.extend_from_slice(b"\r\n");
-                    }
-                } else {
+        for entry in entries {
+            match entry {
+                SubmitEntry::File(name, file) => {
+                    let fname = get_prop(scope, file, "name")
+                        .and_then(|v| v.to_string(scope))
+                        .map(|s| esc_mp_attr(&s.to_rust_string_lossy(scope)))
+                        .unwrap_or_default();
+                    let ctype = get_prop(scope, file, "type")
+                        .filter(|v| v.boolean_value(scope))
+                        .and_then(|v| v.to_string(scope))
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_else(|| "application/octet-stream".to_string());
                     body.extend_from_slice(
                         format!(
-                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n",
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{fname}\"\r\nContent-Type: {ctype}\r\n\r\n",
+                            esc_mp_attr(&name)
+                        )
+                        .as_bytes(),
+                    );
+                    if let Some(u8a) = get_prop(scope, file, "_bytes")
+                        .and_then(|v| Local::<v8::Uint8Array>::try_from(v).ok())
+                    {
+                        let mut buf = vec![0u8; u8a.byte_length()];
+                        u8a.copy_contents(&mut buf);
+                        body.extend_from_slice(&buf);
+                    }
+                    body.extend_from_slice(b"\r\n");
+                }
+                SubmitEntry::Text(name, val) => {
+                    body.extend_from_slice(
+                        format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{val}\r\n",
                             esc_mp_attr(&name)
                         )
                         .as_bytes(),
                     );
                 }
-                continue;
             }
-            let val = read_control_val(scope, f, &tag);
-            body.extend_from_slice(
-                format!(
-                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{val}\r\n",
-                    esc_mp_attr(&name)
-                )
-                .as_bytes(),
-            );
         }
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let b64_str = base64_encode(&body);
+        if let Some(fe) = iframe_target {
+            let hdrs = format!(
+                "{{\"Content-Type\":\"multipart/form-data; boundary={boundary}\",\"__diting_body_b64\":\"1\"}}"
+            );
+            super::htmlelem_iframe_d2::load_iframe_request_impl(
+                scope,
+                global,
+                fe,
+                &target_url,
+                "POST",
+                &hdrs,
+                &b64_str,
+                true,
+            );
+            return;
+        }
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, &format!("POST_MULTIPART:{boundary}"));
-        let b64 = v8_str(scope, &base64_encode(&body));
+        let b64 = v8_str(scope, &b64_str);
         let _ = call_method(
             scope,
             ops,
@@ -477,47 +567,19 @@ fn navigate_form_submit(
         return;
     }
 
-    let mut raw_pairs: Vec<(String, String)> = Vec::new();
-    for i in 0..flen {
-        let Some(f) = fields
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            continue;
-        };
-        let Some(name) = el_get_attr(scope, f, "name").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if el_get_attr(scope, f, "disabled").is_some() {
-            continue;
-        }
-        let tag = get_prop(scope, f, "localName")
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let ftype = el_get_attr(scope, f, "type")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if (ftype == "checkbox" || ftype == "radio")
-            && !get_prop(scope, f, "checked").is_some_and(|v| v.boolean_value(scope))
-        {
-            continue;
-        }
-        if matches!(ftype.as_str(), "file" | "reset" | "button") {
-            continue;
-        }
-        if ftype == "submit" || tag == "button" {
-            let is_sub = sub_obj.is_some_and(|so| {
-                let fv: Local<v8::Value> = f.into();
-                fv.strict_equals(so.into())
-            });
-            if !is_sub {
-                continue;
+    let raw_pairs: Vec<(String, String)> = entries
+        .into_iter()
+        .map(|entry| match entry {
+            SubmitEntry::Text(k, v) => (k, v),
+            SubmitEntry::File(k, f) => {
+                let fname = get_prop(scope, f, "name")
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                (k, fname)
             }
-        }
-        let val = read_control_val(scope, f, &tag);
-        raw_pairs.push((name, val));
-    }
+        })
+        .collect();
     if method == "POST" && enctype == "text/plain" {
         let normalize_crlf = |s: &str| -> String {
             let mut out = String::with_capacity(s.len());
@@ -549,6 +611,19 @@ fn navigate_form_submit(
             plain_body.push_str(&normalize_crlf(val));
             plain_body.push_str("\r\n");
         }
+        if let Some(fe) = iframe_target {
+            super::htmlelem_iframe_d2::load_iframe_request_impl(
+                scope,
+                global,
+                fe,
+                &target_url,
+                "POST",
+                "{\"Content-Type\":\"text/plain\"}",
+                &plain_body,
+                true,
+            );
+            return;
+        }
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, "POST_TEXT_PLAIN");
         let bd = v8_str(scope, &plain_body);
@@ -566,6 +641,19 @@ fn navigate_form_submit(
         .collect::<Vec<_>>()
         .join("&");
     if method == "POST" {
+        if let Some(fe) = iframe_target {
+            super::htmlelem_iframe_d2::load_iframe_request_impl(
+                scope,
+                global,
+                fe,
+                &target_url,
+                "POST",
+                "{\"Content-Type\":\"application/x-www-form-urlencoded\"}",
+                &encoded,
+                true,
+            );
+            return;
+        }
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, "POST");
         let bd = v8_str(scope, &encoded);

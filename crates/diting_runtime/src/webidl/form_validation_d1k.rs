@@ -644,6 +644,10 @@ fn compute_validity<'s>(
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
         out.value_missing = is_mutable && elem_has(scope, el, "required") && val.is_empty();
+        (out.too_short, out.too_long, _) =
+            super::html_input_sanitize_d1n::apply_user_edit_length_and_bad_input(
+                scope, global, el, "textarea", "textarea", &val, is_mutable,
+            );
         return out;
     }
     if n != "input" {
@@ -654,6 +658,10 @@ fn compute_validity<'s>(
         .filter(|x| !x.is_null_or_undefined())
         .map(|x| x.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    (out.too_short, out.too_long, out.bad_input) =
+        super::html_input_sanitize_d1n::apply_user_edit_length_and_bad_input(
+            scope, global, el, "input", &t, &v, is_mutable,
+        );
     if t == "checkbox" {
         if elem_has(scope, el, "required") {
             out.value_missing =
@@ -939,6 +947,14 @@ fn validation_message<'s>(
         } else {
             "Please match the requested format.".into()
         };
+    }
+    if let Some(m) = super::html_input_sanitize_d1n::length_bad_input_message(
+        f.bad_input,
+        f.too_short,
+        f.too_long,
+        zh,
+    ) {
+        return m;
     }
     let numeric = t == "number" || t == "range";
     if f.range_underflow {

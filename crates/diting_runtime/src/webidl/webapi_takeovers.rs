@@ -476,26 +476,37 @@ unsafe extern "C" fn cb_idb_ev_ctor(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
+    let init_arg = args.get(1);
+    if !init_arg.is_null_or_undefined() && !init_arg.is_object() {
+        fail(
+            scope,
+            "parameter 2 ('eventInitDict') is not an object.",
+            Some(pre),
+        );
+        return;
+    }
     let mut old_v = 0.0f64;
     let mut new_v: Option<f64> = None;
-    if let Ok(init) = Local::<v8::Object>::try_from(args.get(1)) {
-        let ok = v8::String::new(scope, "oldVersion").unwrap();
-        if let Some(v) = init.get(scope, ok.into()) {
-            if !v.is_undefined() {
-                let Some(n) = idb_u64(scope, v, "oldVersion") else {
-                    return;
-                };
-                old_v = n;
-            }
-        }
+    if let Ok(init) = Local::<v8::Object>::try_from(init_arg) {
         let nk = v8::String::new(scope, "newVersion").unwrap();
-        if let Some(v) = init.get(scope, nk.into()) {
-            if !v.is_null_or_undefined() {
-                let Some(n) = idb_u64(scope, v, "newVersion") else {
-                    return;
-                };
-                new_v = Some(n);
-            }
+        let Some(v) = init.get(scope, nk.into()) else {
+            return;
+        };
+        if !v.is_null_or_undefined() {
+            let Some(n) = idb_u64(scope, v, "newVersion") else {
+                return;
+            };
+            new_v = Some(n);
+        }
+        let ok = v8::String::new(scope, "oldVersion").unwrap();
+        let Some(v) = init.get(scope, ok.into()) else {
+            return;
+        };
+        if !v.is_undefined() {
+            let Some(n) = idb_u64(scope, v, "oldVersion") else {
+                return;
+            };
+            old_v = n;
         }
     }
     let slot = v8::Object::new(scope);

@@ -201,37 +201,54 @@ pub(crate) fn load_iframe_src_impl(
     url: &str,
     force: bool,
 ) {
+    load_iframe_request_impl(scope, global, el, url, "GET", "{}", "", force);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_iframe_request_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    url: &str,
+    method: &str,
+    headers_json: &str,
+    body: &str,
+    force: bool,
+) {
+    let is_get = method.eq_ignore_ascii_case("GET");
     let srcdoc = el_get_attr(scope, el, "srcdoc");
-    if let (Some(sd), false) = (srcdoc, force) {
-        let cur_u = get_prop(scope, el, "_iframeLoadUrl")
-            .filter(|v| !v.is_null_or_undefined())
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let cur_seq = get_prop(scope, el, "_iframeLoadSeq")
-            .filter(|v| v.is_number())
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
-        if cur_u == "about:srcdoc" && cur_seq > 0.0 {
+    if is_get {
+        if let (Some(sd), false) = (srcdoc, force) {
+            let cur_u = get_prop(scope, el, "_iframeLoadUrl")
+                .filter(|v| !v.is_null_or_undefined())
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let cur_seq = get_prop(scope, el, "_iframeLoadSeq")
+                .filter(|v| v.is_number())
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| !n.is_nan())
+                .unwrap_or(0.0);
+            if cur_u == "about:srcdoc" && cur_seq > 0.0 {
+                return;
+            }
+            let seq = cur_seq + 1.0;
+            let seq_num = v8::Number::new(scope, seq);
+            let sd_url = v8_str(scope, "about:srcdoc");
+            def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
+            def_own_hidden(scope, el, "_iframeLoadUrl", sd_url.into());
+            v8::tc_scope!(let tc, scope);
+            build_iframe_doc_win(tc, global, el, &sd, "about:srcdoc", false);
+            let pwin = get_prop(tc, el, "_parentWin").unwrap_or_else(|| v8::undefined(tc).into());
+            let _ = call_global(tc, global, "_registerIframe", &[el.into(), pwin]);
+            let seq_v = v8::Number::new(tc, seq);
+            let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
+            if let Some(ex) = tc.exception() {
+                tc.reset();
+                let _ = call_global(tc, global, "__diting_reportUncaughtError", &[ex]);
+            }
             return;
         }
-        let seq = cur_seq + 1.0;
-        let seq_num = v8::Number::new(scope, seq);
-        let sd_url = v8_str(scope, "about:srcdoc");
-        def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
-        def_own_hidden(scope, el, "_iframeLoadUrl", sd_url.into());
-        v8::tc_scope!(let tc, scope);
-        build_iframe_doc_win(tc, global, el, &sd, "about:srcdoc", false);
-        let pwin = get_prop(tc, el, "_parentWin").unwrap_or_else(|| v8::undefined(tc).into());
-        let _ = call_global(tc, global, "_registerIframe", &[el.into(), pwin]);
-        let seq_v = v8::Number::new(tc, seq);
-        let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
-        if let Some(ex) = tc.exception() {
-            tc.reset();
-            let _ = call_global(tc, global, "__diting_reportUncaughtError", &[ex]);
-        }
-        return;
     }
 
     // Resolve via WHATWG `new URL(url, base)` for all fetchable schemes —
@@ -302,14 +319,15 @@ pub(crate) fn load_iframe_src_impl(
     let _ = call_global(scope, global, "_registerIframe", &[el.into(), pwin]);
 
     let trimmed_url = full_url.trim_start();
-    if trimmed_url.is_empty() || trimmed_url.eq_ignore_ascii_case("about:blank") {
+    if is_get && (trimmed_url.is_empty() || trimmed_url.eq_ignore_ascii_case("about:blank")) {
         finish_empty_iframe_load(scope, global, el, "about:blank");
         return;
     }
-    if trimmed_url
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+    if is_get
+        && trimmed_url
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
     {
         match super::script_prep_d1l::decode_data_text_url_rust(trimmed_url) {
             Ok(html) => {
@@ -331,7 +349,7 @@ pub(crate) fn load_iframe_src_impl(
 
     let page_origin = page_origin_str(scope, global);
 
-    let ctx = v8::Array::new(scope, 4);
+    let ctx = v8::Array::new(scope, 7);
     ctx.set_index(scope, 0, el.into());
     let sv = v8::Number::new(scope, seq);
     ctx.set_index(scope, 1, sv.into());
@@ -339,6 +357,12 @@ pub(crate) fn load_iframe_src_impl(
     ctx.set_index(scope, 2, fuv.into());
     let pov = v8_str(scope, &page_origin);
     ctx.set_index(scope, 3, pov.into());
+    let mv = v8_str(scope, method);
+    ctx.set_index(scope, 4, mv.into());
+    let hv = v8_str(scope, headers_json);
+    ctx.set_index(scope, 5, hv.into());
+    let bv = v8_str(scope, body);
+    ctx.set_index(scope, 6, bv.into());
 
     let Some(res0) = v8::PromiseResolver::new(scope) else {
         return;
@@ -394,9 +418,15 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_start(info: *const FunctionCallb
     else {
         return;
     };
-    let get_s = v8_str(scope, "GET");
-    let hdr_s = v8_str(scope, "{}");
-    let empty_s = v8_str(scope, "");
+    let method_v = ctx
+        .get_index(scope, 4)
+        .unwrap_or_else(|| v8_str(scope, "GET").into());
+    let hdr_s = ctx
+        .get_index(scope, 5)
+        .unwrap_or_else(|| v8_str(scope, "{}").into());
+    let body_v = ctx
+        .get_index(scope, 6)
+        .unwrap_or_else(|| v8_str(scope, "").into());
     let mode_s = v8_str(scope, "navigate");
     let cred_s = v8_str(scope, "include");
     let ref_s = v8_str(scope, "\0about:client");
@@ -406,9 +436,9 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_start(info: *const FunctionCallb
         "op_fetch_url",
         &[
             full_url,
-            get_s.into(),
-            hdr_s.into(),
-            empty_s.into(),
+            method_v,
+            hdr_s,
+            body_v,
             page_origin,
             mode_s.into(),
             cred_s.into(),

@@ -270,6 +270,65 @@ pub(crate) fn norm_selector(s: &str) -> String {
         .join(", ")
 }
 
+pub(crate) fn is_valid_selector_text(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let arms = split_top(trimmed, ',');
+    for arm in arms {
+        let a = arm.trim();
+        if a.is_empty() {
+            return false;
+        }
+        let mut brack = 0i32;
+        let mut paren = 0i32;
+        let mut q = '\0';
+        let mut esc = false;
+        let mut last_non_ws = '\0';
+        for ch in a.chars() {
+            if q != '\0' {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == q {
+                    q = '\0';
+                }
+                last_non_ws = ch;
+                continue;
+            }
+            if ch == '"' || ch == '\'' {
+                q = ch;
+            } else if ch == '[' {
+                brack += 1;
+            } else if ch == ']' {
+                if brack == 0 || last_non_ws == '=' || last_non_ws == '[' {
+                    return false;
+                }
+                brack -= 1;
+            } else if ch == '(' {
+                paren += 1;
+            } else if ch == ')' {
+                if paren == 0 {
+                    return false;
+                }
+                paren -= 1;
+            }
+            if !ch.is_whitespace() {
+                last_non_ws = ch;
+            }
+        }
+        if q != '\0' || esc || brack != 0 || paren != 0 {
+            return false;
+        }
+        if matches!(last_non_ws, '>' | '+' | '~' | ':' | '.' | '#') {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn norm_condition(s: &str) -> String {
     let base = collapse_ws(s.trim());
     // Replace `(\s*([\w-]+)\s*:\s*` -> `($1: `

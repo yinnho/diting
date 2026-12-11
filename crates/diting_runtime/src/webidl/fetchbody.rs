@@ -214,7 +214,8 @@ fn form_from_bytes<'s>(
     if lo.starts_with("application/x-www-form-urlencoded") {
         let upk = v8::String::new(scope, "URLSearchParams").unwrap();
         let up_ctor = Local::<v8::Function>::try_from(global.get(scope, upk.into())?).ok()?;
-        let dec = decode_utf8(bytes);
+        // WHATWG urlencoded parser decodes UTF-8 without stripping BOM.
+        let dec = String::from_utf8_lossy(bytes);
         let dec_js: Local<v8::Value> = v8::String::new(scope, &dec).unwrap().into();
         let usp = up_ctor.new_instance(scope, &[dec_js])?;
         let iter = Local::<v8::Object>::try_from(call_method(scope, usp, "entries", &[])?).ok()?;

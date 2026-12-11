@@ -74,28 +74,22 @@ pub(super) fn op_ancestor_local_name(state: &OpState, nid: i32, #[string] local:
 /// rebounding per ancestor as the emulation did. Parse/unsupported-selector
 /// errors keep the legacy op_dom face's verdict: no match.
 #[diting_op]
-pub(super) fn op_closest_selector(state: &OpState, nid: i32, #[string] selector: String) -> i32 {
+pub(super) fn op_closest_selector(
+    state: &OpState,
+    nid: i32,
+    #[string] selector: String,
+) -> Result<i32, deno_error::JsErrorBox> {
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     let dom = match &gs.dom {
         Some(d) => d,
-        None => return -1,
+        None => return Ok(-1),
     };
     dom.closest_selector(NodeId::new(nid.max(0) as u32), &selector)
-        .ok()
-        .flatten()
-        .map(|id| id.raw() as i32)
-        .unwrap_or(-1)
+        .map(|opt| opt.map(|id| id.raw() as i32).unwrap_or(-1))
+        .map_err(|e| deno_error::JsErrorBox::new("SyntaxError", e))
 }
 
-/// querySelector/querySelectorAll in one typed crossing each (Phase 5
-/// continuation): the tree already owns the whole walk — the string op only
-/// ever serialized the root nid + selector in and the id list out (JSON for
-/// the -all shape, reparsed in JS). A negative root nid means the document
-/// root, which is exactly what the legacy unscoped `query_selector` command
-/// did; element/fragment receivers pass their own nid for the scoped walk.
-/// Parse/unsupported-selector errors keep the legacy face's verdict: no
-/// match / empty list.
 fn query_root(dom: &DomTree, nid: i32) -> NodeId {
     if nid < 0 {
         dom.document()
@@ -104,34 +98,37 @@ fn query_root(dom: &DomTree, nid: i32) -> NodeId {
     }
 }
 
-/// Element.matches() in one crossing: same family as closest/querySelector.
-/// The tree binds `:scope` to the tested element itself; parse errors keep
-/// the legacy string op's verdict (no match).
 #[diting_op]
-pub(super) fn op_matches_selector(state: &OpState, nid: i32, #[string] selector: String) -> bool {
+pub(super) fn op_matches_selector(
+    state: &OpState,
+    nid: i32,
+    #[string] selector: String,
+) -> Result<bool, deno_error::JsErrorBox> {
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     let dom = match &gs.dom {
         Some(d) => d,
-        None => return false,
+        None => return Ok(false),
     };
     dom.matches_selector(NodeId::new(nid.max(0) as u32), &selector)
-        .unwrap_or(false)
+        .map_err(|e| deno_error::JsErrorBox::new("SyntaxError", e))
 }
 
 #[diting_op]
-pub(super) fn op_query_selector(state: &OpState, nid: i32, #[string] selector: String) -> i32 {
+pub(super) fn op_query_selector(
+    state: &OpState,
+    nid: i32,
+    #[string] selector: String,
+) -> Result<i32, deno_error::JsErrorBox> {
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     let dom = match &gs.dom {
         Some(d) => d,
-        None => return -1,
+        None => return Ok(-1),
     };
     dom.query_selector_from(query_root(dom, nid), &selector)
-        .ok()
-        .flatten()
-        .map(|id| id.raw() as i32)
-        .unwrap_or(-1)
+        .map(|opt| opt.map(|id| id.raw() as i32).unwrap_or(-1))
+        .map_err(|e| deno_error::JsErrorBox::new("SyntaxError", e))
 }
 
 #[diting_op]
@@ -147,13 +144,10 @@ pub(super) fn op_query_selector_all(
         Some(d) => d,
         None => return Ok(NodeIdList(Vec::new())),
     };
-    Ok(NodeIdList(
-        dom.query_selector_all_from(query_root(dom, nid), &selector)
-            .unwrap_or_default()
-            .iter()
-            .map(|id| id.raw() as i32)
-            .collect(),
-    ))
+    let ids = dom
+        .query_selector_all_from(query_root(dom, nid), &selector)
+        .map_err(|e| deno_error::JsErrorBox::new("SyntaxError", e))?;
+    Ok(NodeIdList(ids.iter().map(|id| id.raw() as i32).collect()))
 }
 
 /// Phase 5 刀17: free a detached component's arena slots. The JS-side

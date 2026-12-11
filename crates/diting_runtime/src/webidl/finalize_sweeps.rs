@@ -6,20 +6,21 @@
 
 use super::finalize::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
 use super::finalize_window::{
-    alloc_patch_slot, cb_const_getter, define_accessor, make_native_fn, read_patch_slot, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set, RawCb,
 };
 use std::collections::HashSet;
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
 };
 
-pub(crate) fn sweep_external_refs() -> [RawCb; 8] {
+pub(crate) fn sweep_external_refs() -> [RawCb; 9] {
     [
         cb_detached_et_wrap,
         cb_win_slot_get,
         cb_win_slot_set,
         cb_win_doc_get,
         cb_install_all,
+        cb_doc_all_get,
         cb_all_length_get,
         cb_all_item,
         cb_all_named_item,
@@ -421,12 +422,34 @@ unsafe extern "C" fn cb_win_doc_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-fn get_all_elements<'s>(
+fn all_doc_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Value>,
+    data: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
+    if let Some(arr) =
+        read_patch_slot(scope, data).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        if let Some(wm) = arr
+            .get_index(scope, 2)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(doc) =
+                wm_get(scope, wm, this).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                return Some(doc);
+            }
+        }
+    }
     let dk = v8::String::new(scope, "document").unwrap();
-    let doc = Local::<v8::Object>::try_from(global.get(scope, dk.into())?).ok()?;
+    Local::<v8::Object>::try_from(global.get(scope, dk.into())?).ok()
+}
+
+fn get_all_elements<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
     let gk = v8::String::new(scope, "getElementsByTagName").unwrap();
     let gfn = Local::<v8::Function>::try_from(doc.get(scope, gk.into())?).ok()?;
     let star = v8::String::new(scope, "*").unwrap();
@@ -434,16 +457,122 @@ fn get_all_elements<'s>(
     Local::<v8::Object>::try_from(res).ok()
 }
 
-unsafe extern "C" fn cb_all_length_get(info: *const FunctionCallbackInfo) {
+fn all_named_lookup<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'_, v8::Object>,
+    name_str: Local<'_, v8::String>,
+) -> Option<Local<'s, v8::Value>> {
+    let id_k = v8::String::new(scope, "getElementById").unwrap();
+    if let Some(id_fn) = doc
+        .get(scope, id_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let Some(v) = id_fn.call(scope, doc.into(), &[name_str.into()]) {
+            if !v.is_null_or_undefined() {
+                return Some(v);
+            }
+        }
+    }
+    let nm_k = v8::String::new(scope, "getElementsByName").unwrap();
+    if let Some(nm_fn) = doc
+        .get(scope, nm_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let Some(list) = nm_fn
+            .call(scope, doc.into(), &[name_str.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(v) = list.get_index(scope, 0) {
+                if !v.is_undefined() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_array_index_prop_name(s: &str) -> Option<u32> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&n| n < u32::MAX)
+}
+
+unsafe extern "C" fn cb_doc_all_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    if let Some(list) = get_all_elements(scope, global) {
-        let lk = v8::String::new(scope, "length").unwrap();
-        if let Some(val) = list.get(scope, lk.into()) {
-            rv.set(val);
+    let Some(st) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let this = args.this();
+    let dk = v8::String::new(scope, "document").unwrap();
+    if global
+        .get(scope, dk.into())
+        .is_some_and(|d| d.strict_equals(this.into()))
+    {
+        if let Some(u_obj) = st.get_index(scope, 0) {
+            rv.set(u_obj);
+        }
+        return;
+    }
+    if let Some(doc_all_wm) = st
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(cached) = wm_get(scope, doc_all_wm, this.into()).filter(|v| !v.is_undefined()) {
+            rv.set(cached);
             return;
+        }
+        if let Some(factory) = st
+            .get_index(scope, 1)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            if let Some(new_all) = factory
+                .call(scope, global.into(), &[])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(proto) = st.get_index(scope, 4) {
+                    let _ = new_all.set_prototype(scope, proto);
+                }
+                wm_set(scope, doc_all_wm, this.into(), new_all.into());
+                if let Some(all_doc_wm) = st
+                    .get_index(scope, 2)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    wm_set(scope, all_doc_wm, new_all.into(), this.into());
+                }
+                rv.set(new_all.into());
+                return;
+            }
+        }
+    }
+    if let Some(u_obj) = st.get_index(scope, 0) {
+        rv.set(u_obj);
+    }
+}
+
+unsafe extern "C" fn cb_all_length_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    if let Some(doc) = all_doc_of(scope, global, args.this().into(), args.data()) {
+        if let Some(list) = get_all_elements(scope, doc) {
+            let lk = v8::String::new(scope, "length").unwrap();
+            if let Some(val) = list.get(scope, lk.into()) {
+                rv.set(val);
+                return;
+            }
         }
     }
     rv.set(v8::Integer::new(scope, 0).into());
@@ -455,14 +584,31 @@ unsafe extern "C" fn cb_all_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let idx = args.get(0).uint32_value(scope).unwrap_or(0);
+    if args.length() < 1 || args.get(0).is_undefined() {
+        rv.set_null();
+        return;
+    }
+    let Some(name_s) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let s = name_s.to_rust_string_lossy(scope);
     let global = scope.get_current_context().global(scope);
-    if let Some(list) = get_all_elements(scope, global) {
-        if let Some(val) = list.get_index(scope, idx) {
-            if !val.is_undefined() {
-                rv.set(val);
-                return;
+    if let Some(doc) = all_doc_of(scope, global, args.this().into(), args.data()) {
+        if let Some(idx) = parse_array_index_prop_name(&s) {
+            if let Some(list) = get_all_elements(scope, doc) {
+                if let Some(val) = list.get_index(scope, idx) {
+                    if !val.is_undefined() {
+                        rv.set(val);
+                        return;
+                    }
+                }
             }
+            rv.set_null();
+            return;
+        }
+        if let Some(hit) = all_named_lookup(scope, doc, name_s) {
+            rv.set(hit);
+            return;
         }
     }
     rv.set_null();
@@ -474,43 +620,22 @@ unsafe extern "C" fn cb_all_named_item(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.length() < 1 {
+        super::convert::fail(
+            scope,
+            "1 argument required, but only 0 present.",
+            Some("Failed to execute 'namedItem' on 'HTMLAllCollection'"),
+        );
+        return;
+    }
     let Some(n_str) = args.get(0).to_string(scope) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let dk = v8::String::new(scope, "document").unwrap();
-    if let Some(doc) = global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let id_k = v8::String::new(scope, "getElementById").unwrap();
-        if let Some(id_fn) = doc
-            .get(scope, id_k.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            if let Some(v) = id_fn.call(scope, doc.into(), &[n_str.into()]) {
-                if !v.is_null_or_undefined() {
-                    rv.set(v);
-                    return;
-                }
-            }
-        }
-        let nm_k = v8::String::new(scope, "getElementsByName").unwrap();
-        if let Some(nm_fn) = doc
-            .get(scope, nm_k.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            if let Some(list) = nm_fn
-                .call(scope, doc.into(), &[n_str.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(v) = list.get_index(scope, 0) {
-                    if !v.is_undefined() {
-                        rv.set(v);
-                        return;
-                    }
-                }
-            }
+    if let Some(doc) = all_doc_of(scope, global, args.this().into(), args.data()) {
+        if let Some(hit) = all_named_lookup(scope, doc, n_str) {
+            rv.set(hit);
+            return;
         }
     }
     rv.set_null();
@@ -531,16 +656,34 @@ unsafe extern "C" fn cb_install_all(info: *const FunctionCallbackInfo) {
     let Ok(u_obj) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
+    let st = v8::Array::new(scope, 5);
+    st.set_index(scope, 0, u_obj.into());
+    st.set_index(scope, 1, args.get(1));
+    let wk = v8::String::new(scope, "WeakMap").unwrap();
+    if let Some(wm_ctor) = global
+        .get(scope, wk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let (Some(all_doc_wm), Some(doc_all_wm)) = (
+            wm_ctor.new_instance(scope, &[]),
+            wm_ctor.new_instance(scope, &[]),
+        ) {
+            st.set_index(scope, 2, all_doc_wm.into());
+            st.set_index(scope, 3, doc_all_wm.into());
+        }
+    }
+    st.set_index(scope, 4, p.into());
+    let slot_idx = alloc_patch_slot(scope, global, st.into());
 
-    if let Some(lg) = make_native_fn(scope, cb_all_length_get, "get length", 0, None) {
+    if let Some(lg) = make_native_fn(scope, cb_all_length_get, "get length", 0, Some(slot_idx)) {
         let lk: Local<Name> = v8::String::new(scope, "length").unwrap().into();
         define_accessor(scope, &h, p, lk, Some(lg), None, true, true);
     }
-    if let Some(item_fn) = make_native_fn(scope, cb_all_item, "item", 0, None) {
+    if let Some(item_fn) = make_native_fn(scope, cb_all_item, "item", 0, Some(slot_idx)) {
         let ik: Local<Name> = v8::String::new(scope, "item").unwrap().into();
         let _ = p.define_own_property(scope, ik, item_fn.into(), PropertyAttribute::NONE);
     }
-    if let Some(ni_fn) = make_native_fn(scope, cb_all_named_item, "namedItem", 1, None) {
+    if let Some(ni_fn) = make_native_fn(scope, cb_all_named_item, "namedItem", 1, Some(slot_idx)) {
         let nk: Local<Name> = v8::String::new(scope, "namedItem").unwrap().into();
         let _ = p.define_own_property(scope, nk, ni_fn.into(), PropertyAttribute::NONE);
     }
@@ -559,8 +702,7 @@ unsafe extern "C" fn cb_install_all(info: *const FunctionCallbackInfo) {
 
     let _ = u_obj.set_prototype(scope, p.into());
     if let Some((_, doc_p)) = get_proto(scope, global, "Document") {
-        let slot_idx = alloc_patch_slot(scope, global, u_obj.into());
-        if let Some(ag) = make_native_fn(scope, cb_const_getter, "get all", 0, Some(slot_idx)) {
+        if let Some(ag) = make_native_fn(scope, cb_doc_all_get, "get all", 0, Some(slot_idx)) {
             let ak: Local<Name> = v8::String::new(scope, "all").unwrap().into();
             define_accessor(scope, &h, doc_p, ak, Some(ag), None, true, true);
             let nm = own_prop_names(scope, &h, doc_p);

@@ -393,7 +393,7 @@ impl JsRuntime {
             v8::V8::set_flags_from_string("--allow-natives-syntax");
             let minted = runtime.execute_script(
                 "<anonymous>",
-                "globalThis.__diting_install_all(%GetUndetectable()); delete globalThis.__diting_install_all;",
+                "(function(){ const mk = () => %GetUndetectable(); globalThis.__diting_install_all(mk(), mk); })(); delete globalThis.__diting_install_all;",
             );
             v8::V8::set_flags_from_string("--no-allow-natives-syntax");
             if let Err(e) = minted {

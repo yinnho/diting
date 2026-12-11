@@ -105,8 +105,23 @@ pub(super) fn url_set_inner(href: &str, part: &str, value: &str) -> Option<serde
             // Null only when the ORIGINAL value is the empty string; a bare
             // "?" sets an empty query that still serializes its delimiter
             // (href ends in "?").
+            let opaque_trailing_space =
+                if u.cannot_be_a_base() && value.is_empty() && u.path().ends_with(' ') {
+                    Some(u.path().to_string())
+                } else {
+                    None
+                };
             let q = value.strip_prefix('?').unwrap_or(value);
             u.set_query(if value.is_empty() { None } else { Some(q) });
+            if let Some(p) = opaque_trailing_space {
+                if let Some(prefix) = p.strip_suffix(' ') {
+                    let frag = u.fragment().map(|f| format!("#{f}")).unwrap_or_default();
+                    let rebuilt = format!("{}:{prefix}%20{frag}", u.scheme());
+                    if let Ok(nu) = url::Url::parse(&rebuilt) {
+                        u = nu;
+                    }
+                }
+            }
         }
         "hash" => {
             let f = value.strip_prefix('#').unwrap_or(value);
@@ -146,8 +161,10 @@ pub(super) fn set_host_port(u: &mut url::Url, value: &str) {
             let rest = &value[close + 1..];
             if u.set_host(Some(host)).is_ok() {
                 if let Some(p) = rest.strip_prefix(':') {
-                    if let Ok(pn) = p.parse::<u16>() {
-                        let _ = u.set_port(Some(pn));
+                    if !p.is_empty() {
+                        if let Ok(pn) = p.parse::<u16>() {
+                            let _ = u.set_port(Some(pn));
+                        }
                     }
                 }
             }
@@ -157,10 +174,8 @@ pub(super) fn set_host_port(u: &mut url::Url, value: &str) {
     if let Some(idx) = value.rfind(':') {
         let (h, p) = (&value[..idx], &value[idx + 1..]);
         if p.is_empty() || p.chars().all(|c| c.is_ascii_digit()) {
-            if u.set_host(Some(h)).is_ok() {
-                if p.is_empty() {
-                    let _ = u.set_port(None);
-                } else if let Ok(pn) = p.parse::<u16>() {
+            if u.set_host(Some(h)).is_ok() && !p.is_empty() {
+                if let Ok(pn) = p.parse::<u16>() {
                     let _ = u.set_port(Some(pn));
                 }
             }

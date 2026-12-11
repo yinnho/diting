@@ -266,8 +266,9 @@ pub(super) fn idb_query_args<'s>(
     meth: &str,
     iface: &str,
 ) -> Option<(Option<Local<'s, v8::Object>>, usize, String)> {
+    let prefix = format!("Failed to execute '{meth}' on '{iface}'");
     let mut query = a0;
-    let mut count = a1;
+    let mut n_opt: Option<u32> = None;
     let mut dir = "next".to_string();
 
     let is_kr = Local::<v8::Object>::try_from(a0)
@@ -275,32 +276,38 @@ pub(super) fn idb_query_args<'s>(
         .and_then(|o| idb_wm(scope, global, WM_KR).and_then(|wm| wm_get(scope, wm, o.into())))
         .is_some_and(|v| !v.is_undefined());
     let mut seen = Vec::new();
-    if !a0.is_null_or_undefined()
+    let is_opts = a1.is_undefined()
+        && !a0.is_null_or_undefined()
         && (a0.is_object() || a0.is_function())
         && !is_kr
-        && !idb_valid_key(scope, a0, &mut seen)
-    {
-        if let Ok(opts) = Local::<v8::Object>::try_from(a0) {
-            query = get_prop(scope, opts, "query").unwrap_or_else(|| v8::undefined(scope).into());
-            count = get_prop(scope, opts, "count").unwrap_or_else(|| v8::undefined(scope).into());
-            if let Some(dv) = get_prop(scope, opts, "direction").filter(|v| !v.is_undefined()) {
-                let ctx = format!(
-                    "Failed to execute '{meth}' on '{iface}': Failed to read the 'direction' property from 'IDBGetAllOptions': "
-                );
-                dir = idb_enum(scope, dv, &IDB_DIRS, "IDBCursorDirection", &ctx)?;
-            }
+        && !idb_valid_key(scope, a0, &mut seen);
+
+    if is_opts {
+        let opts = Local::<v8::Object>::try_from(a0).ok()?;
+        let cv = get_prop(scope, opts, "count")?;
+        if !cv.is_undefined() {
+            n_opt = Some(super::convert::enforce_range_unsigned_long(
+                scope, cv, &prefix,
+            )?);
         }
+        let dv = get_prop(scope, opts, "direction")?;
+        if !dv.is_undefined() {
+            let ctx = format!(
+                "{prefix}: Failed to read the 'direction' property from 'IDBGetAllOptions': "
+            );
+            dir = idb_enum(scope, dv, &IDB_DIRS, "IDBCursorDirection", &ctx)?;
+        }
+        query = get_prop(scope, opts, "query")?;
+    } else if !a1.is_undefined() {
+        n_opt = Some(super::convert::enforce_range_unsigned_long(
+            scope, a1, &prefix,
+        )?);
     }
+
     let range = idb_to_range(scope, global, query, meth, iface, false).ok()?;
-    let n = if count.is_null_or_undefined() {
-        usize::MAX
-    } else {
-        let u = count.uint32_value(scope)?;
-        if u == 0 {
-            usize::MAX
-        } else {
-            u as usize
-        }
+    let n = match n_opt {
+        None | Some(0) => usize::MAX,
+        Some(u) => u as usize,
     };
     Some((range, n, dir))
 }
@@ -694,7 +701,11 @@ unsafe extern "C" fn cb_cu_advance(info: *const FunctionCallbackInfo) {
     let Some((cs, _)) = idb_cursor_gate(scope, global, args.this().into(), "advance") else {
         return;
     };
-    let Some(n) = args.get(0).uint32_value(scope) else {
+    let Some(n) = super::convert::enforce_range_unsigned_long(
+        scope,
+        args.get(0),
+        "Failed to execute 'advance' on 'IDBCursor'",
+    ) else {
         return;
     };
     if n == 0 {
@@ -802,6 +813,19 @@ unsafe extern "C" fn cb_cu_continue_pk(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    let key = args.get(0);
+    let mut seen_k = Vec::new();
+    if !idb_valid_key(scope, key, &mut seen_k) {
+        throw_idb_ex(
+            scope,
+            global,
+            "DataError",
+            "continuePrimaryKey",
+            "IDBCursor",
+            IDB_KEYERR,
+        );
+        return;
+    }
     let pk = args.get(1);
     let mut seen = Vec::new();
     if !idb_valid_key(scope, pk, &mut seen) {
@@ -815,7 +839,7 @@ unsafe extern "C" fn cb_cu_continue_pk(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Some(next) = idb_forward(scope, global, cs, args.get(0), pk, "continuePrimaryKey") else {
+    let Some(next) = idb_forward(scope, global, cs, key, pk, "continuePrimaryKey") else {
         return;
     };
     idb_cursor_step(scope, global, cs, next);

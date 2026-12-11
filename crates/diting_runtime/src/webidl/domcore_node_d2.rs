@@ -486,6 +486,40 @@ unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
+    let detached_doc =
+        if get_prop(tc, args.this(), "_detachedDoc").is_some_and(|v| v.boolean_value(tc)) {
+            Some(args.this())
+        } else {
+            resolve_foreign_owner_doc(tc, global, args.this())
+                .filter(|od| get_prop(tc, *od, "_detachedDoc").is_some_and(|v| v.boolean_value(tc)))
+        };
+    if let Some(dd) = detached_doc {
+        let bk = v8_str(tc, "base[href]");
+        let base_href = call_method(tc, dd, "querySelector", &[bk.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|b| {
+                let hk = v8_str(tc, "href");
+                call_method(tc, b, "getAttribute", &[hk.into()])
+            })
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(tc))
+            .filter(|s| !s.is_empty());
+        let doc_url = get_prop(tc, dd, "URL")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(tc))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "about:blank".to_string());
+        if let Some(href) = base_href {
+            if let Some(resolved) =
+                super::htmlelem_form_iframe_d2::resolve_url_against(tc, global, &href, &doc_url)
+            {
+                rv.set(v8_str(tc, &resolved).into());
+                return;
+            }
+        }
+        rv.set(v8_str(tc, &doc_url).into());
+        return;
+    }
     if let Some(od) = resolve_foreign_owner_doc(tc, global, args.this()) {
         if get_prop(tc, od, "_iframeEl").is_some_and(|v| !v.is_undefined()) {
             if let Some(bu) = get_prop(tc, od, "baseURI").filter(|v| v.is_string()) {

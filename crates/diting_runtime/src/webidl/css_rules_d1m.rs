@@ -16,9 +16,10 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::css_rules_parse_d1m::{
-    collapse_ws, cs_valid_decl_head, norm_condition, norm_key_text, norm_selector, parse_at_head,
-    parse_container_conditions, parse_import_href, parse_import_layer_name,
-    parse_import_media_text, parse_namespace, quote_urls, scan_css, split_top, CssItem, CS_ORDER,
+    collapse_ws, cs_valid_decl_head, is_valid_selector_text, norm_condition, norm_key_text,
+    norm_selector, parse_at_head, parse_container_conditions, parse_import_href,
+    parse_import_layer_name, parse_import_media_text, parse_namespace, quote_urls, scan_css,
+    split_top, CssItem, CS_ORDER,
 };
 use super::css_rules_sheet_d1m::{
     cb_cs_get, cb_cs_set, cb_global_helper, cb_list_op, cb_media_list_op, cb_sheet_method,
@@ -60,9 +61,11 @@ pub(super) fn mk_fn<'s>(
 // 0: WeakMap D (rule -> internal record object)
 // 1: WeakMap RL (CSSRuleList wrapper -> backing rules Array)
 // 2: WeakMap ML (MediaList object -> backing items Array)
+// 3: WeakMap RL_REV (backing rules Array -> CSSRuleList wrapper)
 pub(super) const ST_RULES_WM: u32 = 0;
 pub(super) const ST_RULELIST_WM: u32 = 1;
 pub(super) const ST_MEDIALIST_WM: u32 = 2;
+pub(super) const ST_RULELIST_REV_WM: u32 = 3;
 
 // Pack (slot, op) into a 30-bit Smi: (slot << 7) | (op & 0x7F)
 #[inline]
@@ -196,12 +199,52 @@ fn attach_list_item<'s>(
     arr
 }
 
+fn sync_rule_list_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    o: Local<'_, v8::Object>,
+    rules: Local<'_, v8::Array>,
+) {
+    let new_len = rules.length();
+    let old_len = get_prop(scope, rules.into(), "_rlSyncedLen")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..new_len {
+        if let Some(el) = rules.get_index(scope, i) {
+            let _ = o.set_index(scope, i, el);
+        }
+    }
+    for j in new_len..old_len {
+        let _ = o.delete_index(scope, j);
+    }
+    let lv = v8::Integer::new_from_unsigned(scope, new_len);
+    super::dom_shims_d1c::install_hidden_val(scope, rules.into(), "_rlSyncedLen", lv.into());
+}
+
+pub(super) fn sync_rule_list_wrapper(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    rules: Local<'_, v8::Array>,
+) {
+    if let Some(rev_wm) = get_wm(scope, global, slot, ST_RULELIST_REV_WM) {
+        if let Some(o) = wm_get(scope, rev_wm, rules.into()) {
+            sync_rule_list_obj(scope, o, rules);
+        }
+    }
+}
+
 pub(super) fn as_rule_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     slot: i32,
     rules: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Value> {
+    if let Some(rev_wm) = get_wm(scope, global, slot, ST_RULELIST_REV_WM) {
+        if let Some(existing) = wm_get(scope, rev_wm, rules.into()) {
+            sync_rule_list_obj(scope, existing, rules);
+            return existing.into();
+        }
+    }
     let Some(proto) = get_prop(scope, global, "CSSRuleList")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|c| get_prop(scope, c, "prototype"))
@@ -210,28 +253,13 @@ pub(super) fn as_rule_list<'s>(
         return rules.into();
     };
     let o = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
-    for i in 0..rules.length() {
-        if let Some(el) = rules.get_index(scope, i) {
-            o.set_index(scope, i, el);
-        }
-    }
     if let Some(rl_wm) = get_wm(scope, global, slot, ST_RULELIST_WM) {
         wm_set(scope, rl_wm, o.into(), rules.into());
     }
-    let g_len = mk_fn(scope, cb_list_op, "get length", 0, pack_data(slot, 1));
-    let lk = v8_str(scope, "length");
-    let mut d_len =
-        v8::PropertyDescriptor::new_from_get_set(g_len.into(), v8::undefined(scope).into());
-    d_len.set_enumerable(false);
-    d_len.set_configurable(true);
-    let _ = o.define_property(scope, lk.into(), &d_len);
-
-    let f_item = mk_fn(scope, cb_list_op, "item", 1, pack_data(slot, 2));
-    let ik = v8_str(scope, "item");
-    let mut d_item = v8::PropertyDescriptor::new_from_value_writable(f_item.into(), true);
-    d_item.set_enumerable(false);
-    d_item.set_configurable(true);
-    let _ = o.define_property(scope, ik.into(), &d_item);
+    if let Some(rev_wm) = get_wm(scope, global, slot, ST_RULELIST_REV_WM) {
+        wm_set(scope, rev_wm, rules.into(), o.into());
+    }
+    sync_rule_list_obj(scope, o, rules);
     o.into()
 }
 
@@ -399,10 +427,61 @@ pub(super) fn build_rule<'s>(
         return Some(r);
     }
 
+    if name == "page" {
+        let inner = scan_css(&item.body);
+        let decl_str = inner
+            .iter()
+            .filter(|x| !x.block)
+            .map(|x| x.head.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let kids = attach_list_item(scope, v8::Array::new(scope, 0), slot);
+        let data = v8::Object::new(scope);
+        let kv = v8_str(scope, "page");
+        let pv = v8_str(scope, &rest);
+        set_prop(scope, data, "kind", kv.into());
+        set_prop(scope, data, "prelude", pv.into());
+        set_prop(scope, data, "parent", parent);
+        set_prop(scope, data, "sheet", sheet);
+        set_prop(scope, data, "children", kids.into());
+        let r = mk_rule(scope, global, slot, "CSSPageRule", data)?;
+        if let Some(st) = make_decl(scope, global, &decl_str, r) {
+            set_prop(scope, data, "style", st.into());
+        }
+        let mut idx = 0u32;
+        for x in &inner {
+            if !x.block || !x.head.starts_with('@') {
+                continue;
+            }
+            if let Some((m_name, _)) = parse_at_head(&x.head) {
+                let m_data = v8::Object::new(scope);
+                let mkv = v8_str(scope, "margin");
+                let mnv = v8_str(scope, &m_name);
+                set_prop(scope, m_data, "kind", mkv.into());
+                set_prop(scope, m_data, "name", mnv.into());
+                set_prop(scope, m_data, "parent", r.into());
+                set_prop(scope, m_data, "sheet", sheet);
+                if let Some(mr) = mk_rule(scope, global, slot, "CSSMarginRule", m_data) {
+                    let m_decl_str = scan_css(&x.body)
+                        .into_iter()
+                        .filter(|y| !y.block)
+                        .map(|y| y.head)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    if let Some(mst) = make_decl(scope, global, &m_decl_str, mr) {
+                        set_prop(scope, m_data, "style", mst.into());
+                    }
+                    kids.set_index(scope, idx, mr.into());
+                    idx += 1;
+                }
+            }
+        }
+        return Some(r);
+    }
+
     if matches!(
         name.as_str(),
         "font-face"
-            | "page"
             | "property"
             | "counter-style"
             | "font-feature-values"
@@ -412,7 +491,6 @@ pub(super) fn build_rule<'s>(
     ) {
         let cls = match name.as_str() {
             "font-face" => "CSSFontFaceRule",
-            "page" => "CSSPageRule",
             "property" => "CSSPropertyRule",
             "counter-style" => "CSSCounterStyleRule",
             "position-try" => "CSSPositionTryRule",
@@ -662,6 +740,46 @@ fn serialize_rule(
                 format!("@counter-style {prelude} {{ {} }}", parts.join(" "))
             }
         }
+        "margin" => {
+            let name = get_prop(scope, d, "name")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let st = get_prop(scope, d, "style")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .map(|s| decl_text(scope, s))
+                .unwrap_or_default();
+            if st.is_empty() {
+                format!("@{name} {{ }}")
+            } else {
+                format!("@{name} {{ {st} }}")
+            }
+        }
+        "page" => {
+            let prelude = get_prop(scope, d, "prelude")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let st = get_prop(scope, d, "style")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .map(|s| decl_text(scope, s))
+                .unwrap_or_default();
+            let (klen, kids) = ser_kids(scope, global, slot, d);
+            let head = if prelude.is_empty() {
+                "@page".to_string()
+            } else {
+                format!("@page {prelude}")
+            };
+            if klen == 0 {
+                if st.is_empty() {
+                    format!("{head} {{ }}")
+                } else {
+                    format!("{head} {{ {st} }}")
+                }
+            } else if st.is_empty() {
+                format!("{head} {{\n{kids}\n}}")
+            } else {
+                format!("{head} {{\n{}\n{kids}\n}}", indent_lines(&st))
+            }
+        }
         _ => {
             let prelude = get_prop(scope, d, "prelude")
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -705,58 +823,18 @@ fn make_media_list<'s>(
         let sv = v8_str(scope, s);
         arr.set_index(scope, i as u32, sv.into());
     }
-    let obj = v8::Object::new(scope);
+    let ml_proto = get_prop(scope, global, "MediaList")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .filter(|v| v.is_object());
+    let obj = if let Some(proto) = ml_proto {
+        v8::Object::with_prototype_and_properties(scope, proto, &[], &[])
+    } else {
+        v8::Object::new(scope)
+    };
     if let Some(ml_wm) = get_wm(scope, global, slot, ST_MEDIALIST_WM) {
         wm_set(scope, ml_wm, obj.into(), arr.into());
     }
-    let g_len = mk_fn(scope, cb_media_list_op, "get length", 0, pack_data(slot, 0));
-    let lk = v8_str(scope, "length");
-    let mut dl =
-        v8::PropertyDescriptor::new_from_get_set(g_len.into(), v8::undefined(scope).into());
-    dl.set_enumerable(true);
-    dl.set_configurable(true);
-    let _ = obj.define_property(scope, lk.into(), &dl);
-
-    let g_mt = mk_fn(
-        scope,
-        cb_media_list_op,
-        "get mediaText",
-        0,
-        pack_data(slot, 2),
-    );
-    let s_mt = mk_fn(
-        scope,
-        cb_media_list_op,
-        "set mediaText",
-        1,
-        pack_data(slot, 3),
-    );
-    let mtk = v8_str(scope, "mediaText");
-    let mut dmt = v8::PropertyDescriptor::new_from_get_set(g_mt.into(), s_mt.into());
-    dmt.set_enumerable(true);
-    dmt.set_configurable(true);
-    let _ = obj.define_property(scope, mtk.into(), &dmt);
-
-    let f_item = mk_fn(scope, cb_media_list_op, "item", 1, pack_data(slot, 1));
-    let f_add = mk_fn(
-        scope,
-        cb_media_list_op,
-        "appendMedium",
-        1,
-        pack_data(slot, 4),
-    );
-    let f_del = mk_fn(
-        scope,
-        cb_media_list_op,
-        "deleteMedium",
-        1,
-        pack_data(slot, 5),
-    );
-    let f_str = mk_fn(scope, cb_media_list_op, "toString", 0, pack_data(slot, 2));
-    set_prop(scope, obj, "item", f_item.into());
-    set_prop(scope, obj, "appendMedium", f_add.into());
-    set_prop(scope, obj, "deleteMedium", f_del.into());
-    set_prop(scope, obj, "toString", f_str.into());
     obj
 }
 
@@ -843,6 +921,7 @@ pub(super) fn set_sheet_rules(
         dst.set_index(scope, i, r);
     }
     attach_list_item(scope, dst, slot);
+    sync_rule_list_wrapper(scope, global, slot, dst);
 }
 
 fn owner_ctor_name(scope: &mut v8::PinScope<'_, '_>, owner: Local<v8::Object>) -> String {
@@ -892,13 +971,35 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
 
-    if op == 18 {
-        rv.set(v8::null(scope).into());
-        return;
-    }
     let Some(d) = get_rec(scope, global, slot, this.into()) else {
         return;
     };
+
+    if op == 18 {
+        if let Some(cached) = get_prop(scope, d, "importSheet") {
+            if cached.is_object() {
+                rv.set(cached);
+                return;
+            }
+        }
+        if let Some(ctor) = get_prop(scope, global, "CSSStyleSheet")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            if let Some(imp_sheet) = ctor.new_instance(scope, &[]) {
+                if let Some(cs) =
+                    call_global(scope, global, "__diting_liftSlot", &[imp_sheet.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    set_prop(scope, cs, "ownerRule", this.into());
+                }
+                set_prop(scope, d, "importSheet", imp_sheet.into());
+                rv.set(imp_sheet.into());
+                return;
+            }
+        }
+        rv.set(v8::null(scope).into());
+        return;
+    }
 
     match op {
         0 => {
@@ -914,6 +1015,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
                 "page" => 6,
                 "keyframes" => 7,
                 "keyframe" => 8,
+                "margin" => 9,
                 "namespace" => 10,
                 "counter-style" => 11,
                 "supports" => 12,
@@ -1128,9 +1230,11 @@ pub(super) unsafe extern "C" fn cb_rule_set(info: *const FunctionCallbackInfo) {
     let raw = args.get(0).to_rust_string_lossy(scope);
     match op {
         1 => {
-            let sv = v8_str(scope, &norm_selector(&raw));
-            set_prop(scope, d, "selector", sv.into());
-            notify_sheet_changed(scope, d);
+            if is_valid_selector_text(&raw) {
+                let sv = v8_str(scope, &norm_selector(&raw));
+                set_prop(scope, d, "selector", sv.into());
+                notify_sheet_changed(scope, d);
+            }
         }
         2 => {
             let kv = v8_str(scope, &norm_key_text(&raw));
@@ -1263,6 +1367,7 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
                 "splice",
                 &[iv.into(), zv.into(), r.into()],
             );
+            sync_rule_list_wrapper(scope, global, slot, kids);
             notify_sheet_changed(scope, d);
             rv.set(iv.into());
         }
@@ -1299,6 +1404,7 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
             if let Some(r) = removed {
                 detach_rule_tree(scope, global, slot, r, 0);
             }
+            sync_rule_list_wrapper(scope, global, slot, kids);
             notify_sheet_changed(scope, d);
         }
         2 => {
@@ -1312,6 +1418,7 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
                     {
                         let len = kids.length();
                         kids.set_index(scope, len, k.into());
+                        sync_rule_list_wrapper(scope, global, slot, kids);
                         notify_sheet_changed(scope, d);
                     }
                 }
@@ -1338,6 +1445,7 @@ pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo
                     let iv = v8::Integer::new_from_unsigned(scope, i);
                     let one = v8::Integer::new(scope, 1);
                     let _ = call_method(scope, kids.into(), "splice", &[iv.into(), one.into()]);
+                    sync_rule_list_wrapper(scope, global, slot, kids);
                     notify_sheet_changed(scope, d);
                 }
             } else if let Some((_, k)) = found {

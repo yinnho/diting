@@ -142,6 +142,32 @@ fn normalize_html_attr_name<'s>(
     Some((n_v, n_str))
 }
 
+#[inline]
+fn normalized_input_type(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<String> {
+    if get_prop(scope, el, "localName")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .as_deref()
+        != Some("input")
+    {
+        return None;
+    }
+    let tk = v8_str(scope, "type");
+    let raw = call_method(scope, el, "getAttribute", &[tk.into()])
+        .filter(|v| !v.is_null_or_undefined())
+        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_else(|| "text".to_string());
+    let norm = match raw.as_str() {
+        "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "date" | "month"
+        | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox"
+        | "radio" | "file" | "submit" | "image" | "reset" | "button" => raw,
+        _ => "text".to_string(),
+    };
+    Some(norm)
+}
+
 pub(crate) fn set_element_attr_native(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -155,6 +181,11 @@ pub(crate) fn set_element_attr_native(
     };
     let Some(val_s) = val_arg.to_string(scope) else {
         return;
+    };
+    let old_input_type = if n_str == "type" {
+        normalized_input_type(scope, this)
+    } else {
+        None
     };
     let popover_prev = if n_str == "popover" {
         get_prop(scope, this, "popover")
@@ -245,6 +276,12 @@ pub(crate) fn set_element_attr_native(
             {
                 let _ = call_global(scope, global, "_fireBlurFamily", &[foc]);
             }
+        }
+    } else if let Some(old_t) = old_input_type {
+        if let Some(new_t) = normalized_input_type(scope, this) {
+            super::html_input_sanitize_d1n::sanitize_input_on_type_change(
+                scope, global, this, &old_t, &new_t,
+            );
         }
     }
     super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
@@ -340,6 +377,11 @@ pub(crate) fn remove_element_attr_native(
     } else {
         None
     };
+    let old_input_type = if n_str == "type" {
+        normalized_input_type(scope, this)
+    } else {
+        None
+    };
     if n_str == "open" {
         let _ = call_global(scope, global, "__detailsAttr", &[this.into()]);
     }
@@ -384,6 +426,12 @@ pub(crate) fn remove_element_attr_native(
         super::html_controls_sel_d1n::sync_option_selected_attr(scope, global, this, false);
     } else if n_str == "multiple" {
         super::html_controls_sel_d1n::sync_select_multiple_removed(scope, global, this);
+    } else if let Some(old_t) = old_input_type {
+        if let Some(new_t) = normalized_input_type(scope, this) {
+            super::html_input_sanitize_d1n::sanitize_input_on_type_change(
+                scope, global, this, &old_t, &new_t,
+            );
+        }
     }
     super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
 }

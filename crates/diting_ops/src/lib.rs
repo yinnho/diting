@@ -99,6 +99,8 @@ enum RetKind {
     ResultBuffer,
     /// `Result<bool, JsErrorBox>`
     ResultBool,
+    /// `Result<i32, JsErrorBox>`
+    ResultI32,
     /// `Result<T, JsErrorBox>` with `#[object]`
     ResultObject,
 }
@@ -229,6 +231,7 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 | RetKind::ResultStr
                 | RetKind::ResultBuffer
                 | RetKind::ResultBool
+                | RetKind::ResultI32
                 | RetKind::ResultObject
         );
     let has_state = kinds
@@ -509,7 +512,7 @@ fn return_encode(kind: RetKind) -> proc_macro2::TokenStream {
             };
             result_match(inner)
         }
-        RetKind::ResultBool => {
+        RetKind::ResultBool | RetKind::ResultI32 => {
             let inner = quote! {
                 ::diting_runtime::op_glue::RustToV8RetVal::to_v8_rv(result, &mut rv);
             };
@@ -714,6 +717,9 @@ fn classify_return(
     }
     if !ret_string && !ret_buffer && is_ident_type(ok, "bool") {
         return Some(RetKind::ResultBool);
+    }
+    if !ret_string && !ret_buffer && is_ident_type(ok, "i32") {
+        return Some(RetKind::ResultI32);
     }
     None
 }

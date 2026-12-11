@@ -182,10 +182,14 @@ unsafe extern "C" fn cb_dtl_proxy_get(info: *const FunctionCallbackInfo) {
     if key.is_string() {
         let ks = key.to_string(scope).unwrap().to_rust_string_lossy(scope);
         if !ks.is_empty() && ks.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(idx) = ks.parse::<i32>() {
-                let iv = v8::Integer::new(scope, idx);
+            if let Ok(idx) = ks.parse::<u32>() {
+                let iv = v8::Integer::new_from_unsigned(scope, idx);
                 if let Some(res) = call_method(scope, target, "item", &[iv.into()]) {
-                    rv.set(res);
+                    if res.is_null() {
+                        rv.set_undefined();
+                    } else {
+                        rv.set(res);
+                    }
                 }
                 return;
             }

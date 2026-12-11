@@ -519,7 +519,7 @@ pub(super) unsafe extern "C" fn cb_input_format_number(info: *const FunctionCall
             format!("{:04}-W{:02}", ty_y.unsigned_abs(), w.unsigned_abs())
         }
         "time" => {
-            let mut rem = ms_i.rem_euclid(86_400_000);
+            let mut rem = n.trunc().rem_euclid(86_400_000.0) as i64;
             let ms = rem % 1000;
             rem /= 1000;
             let s = rem % 60;
@@ -538,7 +538,7 @@ pub(super) unsafe extern "C" fn cb_input_format_number(info: *const FunctionCall
         "datetime-local" => {
             let days = ms_i.div_euclid(86_400_000);
             let (y, mo, d) = civil_from_days(days);
-            let mut rem = ms_i.rem_euclid(86_400_000);
+            let mut rem = n.trunc().rem_euclid(86_400_000.0) as i64;
             let ms = rem % 1000;
             rem /= 1000;
             let s = rem % 60;
