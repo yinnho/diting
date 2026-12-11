@@ -1492,10 +1492,10 @@ async fn worker_scope_exposes_real_cache_storage() {
                 const body = `
                     (async () => {
                         const c = await self.caches.open('ngsw-v1');
-                        await c.put('/api/state.json', new Response('{"ok":true}', {
+                        await c.put('https://example.test/api/state.json', new Response('{"ok":true}', {
                             headers: { 'content-type': 'application/json' },
                         }));
-                        const hit = await c.match('/api/state.json');
+                        const hit = await c.match('https://example.test/api/state.json');
                         const text = hit ? await hit.text() : null;
                         const has = await self.caches.has('ngsw-v1');
                         const keys = await self.caches.keys();

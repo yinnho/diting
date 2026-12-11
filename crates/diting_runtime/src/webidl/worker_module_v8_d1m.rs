@@ -876,7 +876,9 @@ fn populate_worker_context(
                 continue;
             }
             let ks = k.to_rust_string_lossy(scope);
-            if REALM_INTRINSICS.contains(&ks.as_str()) {
+            if REALM_INTRINSICS.contains(&ks.as_str())
+                || matches!(ks.as_str(), "window" | "document" | "top" | "parent" | "frames")
+            {
                 continue;
             }
             if let Some(v) = wself_raw.get(scope, k) {
@@ -910,6 +912,12 @@ fn populate_worker_context(
             set_prop(wscope, wg, "importScripts", imp_fn.into());
         }
         define_readonly_self(wscope, wg, wg);
+        // A worker realm has no `window` / `document` / frame tree; make sure no
+        // main-thread alias leaked in through the context's own bootstrap.
+        for hidden in ["window", "document", "top", "parent", "frames"] {
+            let hk = v8_str(wscope, hidden);
+            let _ = wg.delete(wscope, hk.into());
+        }
         v8::Global::new(wscope, wg)
     };
     Some((wctx_g, wglobal_g))
