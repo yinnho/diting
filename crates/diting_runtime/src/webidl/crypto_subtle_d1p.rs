@@ -173,8 +173,16 @@ pub(super) unsafe extern "C" fn cb_sc_derive_bits(info: *const FunctionCallbackI
             let ab = ecdh_derive_bits(scope, global, alg, base_key, len_opt, "deriveBits")?;
             return Ok(SyncOrAsync::Sync(ab));
         }
-        if alg_name == "X25519" {
-            let ab = x25519_derive_bits(scope, global, alg, base_key, len_opt, "deriveBits")?;
+        if alg_name == "X25519" || alg_name == "X448" {
+            let ab = x25519_derive_bits(
+                scope,
+                global,
+                &alg_name,
+                alg,
+                base_key,
+                len_opt,
+                "deriveBits",
+            )?;
             return Ok(SyncOrAsync::Sync(ab));
         }
         let _ = key_material(scope, global, base_key.into())?;
@@ -333,10 +341,11 @@ pub(super) unsafe extern "C" fn cb_sc_derive_key(info: *const FunctionCallbackIn
                 bits_opt,
                 "deriveKey",
             )?)
-        } else if p_name == "X25519" {
+        } else if p_name == "X25519" || p_name == "X448" {
             SyncOrAsync::Sync(x25519_derive_bits(
                 scope,
                 global,
+                &p_name,
                 p_alg,
                 base_key,
                 bits_opt,
@@ -675,8 +684,8 @@ unsafe extern "C" fn cb_sc_illegal_ctor(info: *const FunctionCallbackInfo) {
 fn supports_list(op: &str) -> Option<&'static [&'static str]> {
     match op {
         "digest" => Some(&["SHA-1", "SHA-256", "SHA-384", "SHA-512"]),
-        "generateKey" => Some(&["Ed25519", "X25519", "ML-KEM-768", "ML-KEM-1024"]),
-        "sign" | "verify" => Some(&["Ed25519", "HMAC", "RSASSA-PKCS1-v1_5"]),
+        "generateKey" => Some(&["Ed25519", "Ed448", "X25519", "X448", "ML-KEM-768", "ML-KEM-1024"]),
+        "sign" | "verify" => Some(&["Ed25519", "Ed448", "HMAC", "RSASSA-PKCS1-v1_5"]),
         "encrypt" | "decrypt" => Some(&["RSA-OAEP"]),
         "wrapKey" | "unwrapKey" => Some(&["AES-KW", "RSA-OAEP"]),
         "importKey" => Some(&[
@@ -685,11 +694,13 @@ fn supports_list(op: &str) -> Option<&'static [&'static str]> {
             "AES-GCM",
             "AES-KW",
             "Ed25519",
+            "Ed448",
             "HKDF",
             "ML-KEM-768",
             "ML-KEM-1024",
             "PBKDF2",
             "X25519",
+            "X448",
         ]),
         "exportKey" => Some(&[
             "AES-CBC",
@@ -699,6 +710,7 @@ fn supports_list(op: &str) -> Option<&'static [&'static str]> {
             "ECDH",
             "ECDSA",
             "Ed25519",
+            "Ed448",
             "HMAC",
             "ML-KEM-768",
             "ML-KEM-1024",
@@ -706,17 +718,20 @@ fn supports_list(op: &str) -> Option<&'static [&'static str]> {
             "RSA-PSS",
             "RSASSA-PKCS1-v1_5",
             "X25519",
+            "X448",
         ]),
         "getPublicKey" => Some(&[
             "ECDH",
             "ECDSA",
             "Ed25519",
+            "Ed448",
             "ML-KEM-768",
             "ML-KEM-1024",
             "RSA-OAEP",
             "RSA-PSS",
             "RSASSA-PKCS1-v1_5",
             "X25519",
+            "X448",
         ]),
         "encapsulateBits" | "encapsulateKey" | "decapsulateBits" | "decapsulateKey" => {
             Some(&["ML-KEM-768", "ML-KEM-1024"])
@@ -981,7 +996,7 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
                 None
             };
             match name.as_str() {
-                "ECDH" | "X25519" => {
+                "ECDH" | "X25519" | "X448" => {
                     let pub_ok = get_prop(scope, d, "public")
                         .is_some_and(|v| is_crypto_key(scope, global, v));
                     let len_ok = if args.length() < 3 || args.get(2).is_null_or_undefined() {
@@ -1025,7 +1040,7 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
                 false
             } else {
                 match name.as_str() {
-                    "ECDH" | "X25519" => get_prop(scope, d, "public")
+                    "ECDH" | "X25519" | "X448" => get_prop(scope, d, "public")
                         .is_some_and(|v| is_crypto_key(scope, global, v)),
                     "HKDF" => {
                         sup_valid_hash(scope, d)

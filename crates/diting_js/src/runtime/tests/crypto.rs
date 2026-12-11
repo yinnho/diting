@@ -355,7 +355,7 @@ async fn test_webcrypto_ed25519_vector_and_roundtrips() {
         serde_json::json!([
             true,
             true,
-            "crv,d,ext,key_ops,kty,x",
+            "alg,crv,d,ext,key_ops,kty,x",
             "OKP/Ed25519",
             true,
             true,

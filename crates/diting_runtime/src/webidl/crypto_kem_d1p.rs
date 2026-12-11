@@ -552,9 +552,9 @@ pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallba
             ec_usages_for(&name, "public")
         } else if matches!(name.as_str(), "RSA-OAEP" | "RSASSA-PKCS1-v1_5" | "RSA-PSS") {
             rsa_face(&name).0
-        } else if name == "Ed25519" {
+        } else if name == "Ed25519" || name == "Ed448" {
             &["verify"]
-        } else if name == "X25519" {
+        } else if name == "X25519" || name == "X448" {
             &[]
         } else {
             return Err(sc_dom_err(
@@ -585,7 +585,9 @@ pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallba
                 ));
             }
         }
-        if kem_pub_len(&name).is_some() || name == "Ed25519" || name == "X25519" {
+        if kem_pub_len(&name).is_some()
+            || matches!(name.as_str(), "Ed25519" | "Ed448" | "X25519" | "X448")
+        {
             let mat = key_material(scope, global, key.into())?;
             let mo = Local::<v8::Object>::try_from(mat)
                 .map_err(|_| sc_dom_err(scope, global, "", "InvalidAccessError"))?;
