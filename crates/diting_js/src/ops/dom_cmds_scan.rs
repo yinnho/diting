@@ -121,6 +121,23 @@ fn nid_array<'a, 'i>(
 /// the full 14-field object expected by `innerHTML`/`outerHTML` consumers.
 pub(crate) struct CompactScanPayload(pub(crate) ScanPayload);
 
+/// Result of `op_scan_remove`: `None` signals the child is not currently a
+/// direct child of `expected_parent` (encoded as `-1` so `removeChild` throws
+/// `NotFoundError` without an extra `op_parent_node` bridge crossing).
+pub(crate) struct RemoveScanPayload(pub(crate) Option<ScanPayload>);
+
+impl ToV8Object for RemoveScanPayload {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        match self.0 {
+            Some(p) => CompactScanPayload(p).to_v8_object(scope),
+            None => Ok(v8::Integer::new(scope, -1).into()),
+        }
+    }
+}
+
 impl ToV8Object for CompactScanPayload {
     fn to_v8_object<'a, 'i>(
         self,
@@ -601,21 +618,33 @@ pub(super) fn op_scan_insert_before(
 pub(super) fn op_scan_remove(
     state: &OpState,
     child: i32,
+    expected_parent: i32,
     batch: bool,
-) -> Result<CompactScanPayload, deno_error::JsErrorBox> {
-    Ok(CompactScanPayload(scan_guard(
-        std::panic::AssertUnwindSafe(|| {
-            scan_op_state!(state, shared, gs, dom);
-            let child_id = NodeId::new(child.max(0) as u32);
-            #[cfg(feature = "screenshot")]
-            if dom.is_connected(child_id) {
-                gs.drop_layout();
-            } else {
-                gs.drop_iframe_layout();
+) -> Result<RemoveScanPayload, deno_error::JsErrorBox> {
+    let mut not_child = false;
+    let payload = scan_guard(std::panic::AssertUnwindSafe(|| {
+        scan_op_state!(state, shared, gs, dom);
+        let child_id = NodeId::new(child.max(0) as u32);
+        if expected_parent >= 0 {
+            let actual_p = dom.with_node(child_id, |n| n.parent).flatten();
+            if actual_p != Some(NodeId::new(expected_parent as u32)) {
+                not_child = true;
+                return ScanPayload::default();
             }
-            remove_scan_impl(&gs, dom, child_id, batch)
-        }),
-    )))
+        }
+        #[cfg(feature = "screenshot")]
+        if dom.is_connected(child_id) {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
+        }
+        remove_scan_impl(&gs, dom, child_id, batch)
+    }));
+    Ok(RemoveScanPayload(if not_child {
+        None
+    } else {
+        Some(payload)
+    }))
 }
 
 /// Standalone subtree scan for insertion paths whose mutation is not a

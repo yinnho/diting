@@ -1179,11 +1179,14 @@ pub(crate) fn run_scan_op<'s>(
         }
         2 => {
             let b = v8::Boolean::new(scope, batch);
-            op_fn.call(scope, ops.into(), &[a0, b.into()])?
+            op_fn.call(scope, ops.into(), &[a0, a1, b.into()])?
         }
         3 => op_fn.call(scope, ops.into(), &[a0])?,
         _ => return None,
     };
+    if kind == 2 && scan_val.is_int32() && scan_val.int32_value(scope) == Some(-1) {
+        return Some(scan_val);
+    }
     if kind != 3 {
         super::bootstrap_d2::bump_mutation_epoch(scope, global);
     }

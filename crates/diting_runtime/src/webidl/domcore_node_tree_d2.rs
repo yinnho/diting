@@ -307,23 +307,43 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         return;
     };
     let global = scope.get_current_context().global(scope);
-    if !check_is_child(scope, global, args.this(), c, "removeChild") {
-        return;
-    }
-    let sr_arr = sr_slot_arr(scope, global);
-    let c_is_elem = sr_arr
-        .and_then(|a| a.get_index(scope, 3))
-        .filter(|v| v.is_object())
-        .is_some_and(|p| has_proto_fast(scope, c, p));
+    let this = args.this();
+    let pnid = nid_val(scope, this);
     let cnid = nid_val(scope, c);
-    super::treewalker_api::pre_remove_node_iterators(scope, global, c);
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let has_iters = get_prop(scope, global, "__diting_activeNodeIters")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .is_some_and(|a| a.length() > 0);
+    let expected_parent: Local<v8::Value> = if pnid.is_int32() && cnid.is_int32() && !has_iters {
+        pnid
+    } else {
+        if !check_is_child(scope, global, this, c, "removeChild") {
+            return;
+        }
+        if has_iters {
+            super::treewalker_api::pre_remove_node_iterators(scope, global, c);
+        }
+        v8::Integer::new(scope, -1).into()
+    };
     let is_batch = args.get(1).boolean_value(scope);
-    let Some(scan_v) =
-        super::dom_tokens_life_d1g::run_scan_op(scope, global, 2, cnid, undef, is_batch, None)
-    else {
+    let Some(scan_v) = super::dom_tokens_life_d1g::run_scan_op(
+        scope,
+        global,
+        2,
+        cnid,
+        expected_parent,
+        is_batch,
+        None,
+    ) else {
         return;
     };
+    if scan_v.is_int32() && scan_v.int32_value(scope) == Some(-1) {
+        svg_throw_dom(
+            scope,
+            "Failed to execute 'removeChild' on 'Node': The node is not a child of this node.",
+            "NotFoundError",
+        );
+        return;
+    }
     if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
         if get_prop(scope, global, "customElements")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -338,6 +358,11 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         rv.set(c_v);
         return;
     }
+    let sr_arr = sr_slot_arr(scope, global);
+    let c_is_elem = sr_arr
+        .and_then(|a| a.get_index(scope, 3))
+        .filter(|v| v.is_object())
+        .is_some_and(|p| has_proto_fast(scope, c, p));
     let mut bits = 0i32;
     let scan_ok = Local::<v8::Object>::try_from(scan_v).ok().filter(|o| {
         if let Some(b) = scan_bits_of(scope, *o) {
@@ -417,9 +442,9 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
     else {
         return;
     };
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let skip_p: Local<v8::Value> = v8::Integer::new(scope, -1).into();
     let Some(out_scan) =
-        super::dom_tokens_life_d1g::run_scan_op(scope, global, 2, onid, undef, true, None)
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, 2, onid, skip_p, true, None)
     else {
         return;
     };
