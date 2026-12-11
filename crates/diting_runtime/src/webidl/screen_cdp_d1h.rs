@@ -14,8 +14,8 @@ pub(crate) fn screen_cdp_d1h_external_refs() -> [RawCb; 16] {
     [
         cb_illegal_ctor,
         cb_scr_getter,
-        cb_scr_orient_noop,
-        cb_scr_orient_dispatch,
+        cb_scr_orient_type_get,
+        cb_scr_orient_angle_get,
         cb_scr_onchange_get,
         cb_scr_onchange_set,
         cb_screen_apply,
@@ -124,18 +124,64 @@ unsafe extern "C" fn cb_scr_getter(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn cb_scr_orient_noop(_info: *const FunctionCallbackInfo) {}
-unsafe extern "C" fn cb_scr_orient_dispatch(info: *const FunctionCallbackInfo) {
+unsafe extern "C" fn cb_scr_orient_type_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, true).into());
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let val = read_slot_obj(scope, global, slot)
+        .and_then(|st| get_prop(scope, st, "store"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|store| get_prop(scope, store, "orientType"))
+        .unwrap_or_else(|| v8_str(scope, "landscape-primary").into());
+    ReturnValue::from_function_callback_info(info).set(val);
 }
+
+unsafe extern "C" fn cb_scr_orient_angle_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let val = read_slot_obj(scope, global, slot)
+        .and_then(|st| get_prop(scope, st, "store"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|store| get_prop(scope, store, "orientAngle"))
+        .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
+    ReturnValue::from_function_callback_info(info).set(val);
+}
+
 unsafe extern "C" fn cb_scr_onchange_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+    let v = get_prop(scope, args.this(), "_onchange")
+        .filter(|v| v.is_function())
+        .unwrap_or_else(|| v8::null(scope).into());
+    ReturnValue::from_function_callback_info(info).set(v);
 }
-unsafe extern "C" fn cb_scr_onchange_set(_info: *const FunctionCallbackInfo) {}
+
+unsafe extern "C" fn cb_scr_onchange_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let val = args.get(0);
+    let coerced: Local<v8::Value> = if val.is_function() {
+        val
+    } else {
+        v8::null(scope).into()
+    };
+    let k = v8_str(scope, "_onchange");
+    let _ = args
+        .this()
+        .define_own_property(scope, k.into(), coerced, v8::PropertyAttribute::DONT_ENUM);
+    crate::native::event_target::sync_on_handler_listener(scope, args.this(), "change", coerced);
+}
 
 fn scr_set_panel(
     scope: &mut v8::PinScope<'_, '_>,
@@ -180,13 +226,9 @@ unsafe extern "C" fn cb_screen_apply(info: *const FunctionCallbackInfo) {
         "portrait-primary"
     };
     let ov = v8_str(scope, orient_s);
-    if let Some(orient) =
-        get_prop(scope, store, "orientation").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        set_prop(scope, orient, "type", ov.into());
-        let z = v8::Integer::new(scope, 0);
-        set_prop(scope, orient, "angle", z.into());
-    }
+    set_prop(scope, store, "orientType", ov.into());
+    let z = v8::Integer::new(scope, 0);
+    set_prop(scope, store, "orientAngle", z.into());
     set_prop(scope, st, "ownOrient", ov.into());
     let own = v8::Array::new(scope, 2);
     let sw_v = v8::Number::new(scope, sw);
@@ -230,28 +272,23 @@ unsafe extern "C" fn cb_screen_override(info: *const FunctionCallbackInfo) {
     }
     let t_arg = args.get(2);
     let has_t = !t_arg.is_null_or_undefined() && t_arg.boolean_value(scope);
-    if let Some(orient) =
-        get_prop(scope, store, "orientation").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let t_val = if has_t {
-            t_arg
-        } else {
-            get_prop(scope, st, "ownOrient")
-                .unwrap_or_else(|| v8_str(scope, "landscape-primary").into())
-        };
-        set_prop(scope, orient, "type", t_val);
-        let ang = if has_t {
-            let a = args.get(3);
-            if !a.is_null_or_undefined() && a.boolean_value(scope) {
-                a
-            } else {
-                v8::Integer::new(scope, 0).into()
-            }
+    let t_val = if has_t {
+        t_arg
+    } else {
+        get_prop(scope, st, "ownOrient").unwrap_or_else(|| v8_str(scope, "landscape-primary").into())
+    };
+    set_prop(scope, store, "orientType", t_val);
+    let ang = if has_t {
+        let a = args.get(3);
+        if !a.is_null_or_undefined() && a.boolean_value(scope) {
+            a
         } else {
             v8::Integer::new(scope, 0).into()
-        };
-        set_prop(scope, orient, "angle", ang);
-    }
+        }
+    } else {
+        v8::Integer::new(scope, 0).into()
+    };
+    set_prop(scope, store, "orientAngle", ang);
 }
 
 unsafe extern "C" fn cb_vv_slot_get(info: *const FunctionCallbackInfo) {
@@ -395,14 +432,6 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let orient = v8::Object::new(scope);
     let lp = v8_str(scope, "landscape-primary");
     let z = v8::Integer::new(scope, 0);
-    let f_add = mk_fn(scope, cb_scr_orient_noop, "addEventListener", 0, undef);
-    let f_rem = mk_fn(scope, cb_scr_orient_noop, "removeEventListener", 0, undef);
-    let f_disp = mk_fn(scope, cb_scr_orient_dispatch, "dispatchEvent", 0, undef);
-    set_prop(scope, orient, "type", lp.into());
-    set_prop(scope, orient, "angle", z.into());
-    set_prop(scope, orient, "addEventListener", f_add.into());
-    set_prop(scope, orient, "removeEventListener", f_rem.into());
-    set_prop(scope, orient, "dispatchEvent", f_disp.into());
 
     let store = v8::Object::new(scope);
     let n1920 = v8::Integer::new(scope, 1920);
@@ -420,6 +449,8 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     set_prop(scope, store, "availLeft", z.into());
     set_prop(scope, store, "isExtended", fl.into());
     set_prop(scope, store, "orientation", orient.into());
+    set_prop(scope, store, "orientType", lp.into());
+    set_prop(scope, store, "orientAngle", z.into());
 
     let scr_state = v8::Object::new(scope);
     let null_v = v8::null(scope);
@@ -428,6 +459,38 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     set_prop(scope, scr_state, "ownOrient", lp.into());
     let scr_slot = alloc_patch_slot(scope, global, scr_state.into());
     let scr_slot_v: Local<v8::Value> = v8::Integer::new(scope, scr_slot).into();
+
+    let so_ctor = mk_ctor(scope, cb_illegal_ctor, "ScreenOrientation", 0, undef);
+    if let Some(sop) = get_prop(scope, so_ctor.into(), "prototype")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        def_acc_data(
+            scope,
+            sop,
+            "type",
+            cb_scr_orient_type_get,
+            None,
+            Some(scr_slot_v),
+        );
+        def_acc_data(
+            scope,
+            sop,
+            "angle",
+            cb_scr_orient_angle_get,
+            None,
+            Some(scr_slot_v),
+        );
+        def_acc_data(
+            scope,
+            sop,
+            "onchange",
+            cb_scr_onchange_get,
+            Some(cb_scr_onchange_set),
+            None,
+        );
+        let _ = orient.set_prototype(scope, sop.into());
+    }
+    set_prop(scope, global, "ScreenOrientation", so_ctor.into());
 
     let scr_ctor = mk_ctor(scope, cb_illegal_ctor, "Screen", 0, undef);
     let scr_proto = get_prop(scope, scr_ctor.into(), "prototype")

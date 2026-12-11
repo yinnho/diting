@@ -159,6 +159,11 @@ unsafe extern "C" fn cb_nodelist_len(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if let Some(len) = super::live_collections::live_nodelist_len(scope, args.this()) {
+        ReturnValue::from_function_callback_info(info)
+            .set(v8::Integer::new_from_unsigned(scope, len).into());
+        return;
+    }
     let k = v8::String::new(scope, "_len").unwrap();
     if let Some(v) = args.this().get(scope, k.into()) {
         ReturnValue::from_function_callback_info(info).set(v);
@@ -170,12 +175,14 @@ unsafe extern "C" fn cb_nodelist_item(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let n = args.get(0).number_value(scope).unwrap_or(0.0);
-    let idx = if n.is_finite() {
-        (n.trunc() as i64) as u32
-    } else {
-        0
+    let pre = "Failed to execute 'item' on 'NodeList'";
+    if !super::value_families::require_args(scope, args.length(), 1, pre) {
+        return;
+    }
+    let Some(idx_f) = super::convert::unsigned_long(scope, args.get(0), pre) else {
+        return;
     };
+    let idx = idx_f as u32;
     let mut rv = ReturnValue::from_function_callback_info(info);
     if let Some(v) = args.this().get_index(scope, idx) {
         if !v.is_null_or_undefined() {
@@ -297,33 +304,34 @@ pub fn install_nodelist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
                 PropertyAttribute::DONT_ENUM,
             );
         }
-        if let Some(fef) = make_native_fn(scope, cb_nodelist_for_each, "forEach", 1, None) {
-            let k = v8::String::new(scope, "forEach").unwrap();
-            let _ = proto.define_own_property(
-                scope,
-                k.into(),
-                fef.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
-        }
-        for (kind, name) in [(0, "entries"), (1, "keys"), (2, "values")] {
-            let d = v8::Integer::new(scope, kind);
-            if let Some(f) = make_native_fn(scope, cb_nodelist_iter, name, 0, Some(d.into())) {
+        let arr_proto = {
+            let ak = v8::String::new(scope, "Array").unwrap();
+            let ap = v8::String::new(scope, "prototype").unwrap();
+            global
+                .get(scope, ak.into())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|a| a.get(scope, ap.into()))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        };
+        if let Some(ap) = arr_proto {
+            for name in ["forEach", "entries", "keys", "values"] {
                 let k = v8::String::new(scope, name).unwrap();
-                let _ = proto.define_own_property(
-                    scope,
-                    k.into(),
-                    f.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                if kind == 2 {
-                    let sym = v8::Symbol::get_iterator(scope);
+                if let Some(f) = ap.get(scope, k.into()) {
                     let _ = proto.define_own_property(
                         scope,
-                        sym.into(),
-                        f.into(),
+                        k.into(),
+                        f,
                         PropertyAttribute::DONT_ENUM,
                     );
+                    if name == "values" {
+                        let sym = v8::Symbol::get_iterator(scope);
+                        let _ = proto.define_own_property(
+                            scope,
+                            sym.into(),
+                            f,
+                            PropertyAttribute::DONT_ENUM,
+                        );
+                    }
                 }
             }
         }
@@ -334,6 +342,7 @@ pub fn install_nodelist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
             define_accessor(scope, proto, sym, Some(tg), None);
         }
     }
+    super::live_collections::install_live_nodelist_handler(scope, global);
     if let Some(mk_fn) = make_native_fn(scope, cb_nodelist_make, "_nodeList", 1, None) {
         install_hidden_val(scope, global, "_nodeList", mk_fn.into());
         let gmk = v8::String::new(scope, "__diting_mkNodeList").unwrap();
@@ -446,18 +455,39 @@ unsafe extern "C" fn cb_attr_value_get(info: *const FunctionCallbackInfo) {
         .get(scope, ok.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        let gak = v8::String::new(scope, "getAttribute").unwrap();
+        let nsk = v8::String::new(scope, "namespaceURI").unwrap();
+        let lk = v8::String::new(scope, "localName").unwrap();
+        let ns_v = this
+            .get(scope, nsk.into())
+            .unwrap_or_else(|| v8::null(scope).into());
+        let ln_v = this
+            .get(scope, lk.into())
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        let gnsk = v8::String::new(scope, "getAttributeNS").unwrap();
         if let Some(gf) = owner
-            .get(scope, gak.into())
+            .get(scope, gnsk.into())
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
-            let nm = this
-                .get(scope, nk.into())
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            if let Some(v) = gf.call(scope, owner.into(), &[nm]) {
+            if let Some(v) = gf.call(scope, owner.into(), &[ns_v, ln_v]) {
                 if !v.is_null() {
                     rv.set(v);
                     return;
+                }
+            }
+        } else {
+            let gak = v8::String::new(scope, "getAttribute").unwrap();
+            if let Some(gf) = owner
+                .get(scope, gak.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let nm = this
+                    .get(scope, nk.into())
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                if let Some(v) = gf.call(scope, owner.into(), &[nm]) {
+                    if !v.is_null() {
+                        rv.set(v);
+                        return;
+                    }
                 }
             }
         }
@@ -484,16 +514,30 @@ unsafe extern "C" fn cb_attr_value_set(info: *const FunctionCallbackInfo) {
         .get(scope, ok.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        let sak = v8::String::new(scope, "setAttribute").unwrap();
+        let nsk = v8::String::new(scope, "namespaceURI").unwrap();
+        let ns_v = this
+            .get(scope, nsk.into())
+            .unwrap_or_else(|| v8::null(scope).into());
         let nk = v8::String::new(scope, "name").unwrap();
-        if let Some(sf) = owner
-            .get(scope, sak.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            let nm = this
-                .get(scope, nk.into())
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let _ = sf.call(scope, owner.into(), &[nm, sv.into()]);
+        let nm = this
+            .get(scope, nk.into())
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        if !ns_v.is_null_or_undefined() {
+            let sansk = v8::String::new(scope, "setAttributeNS").unwrap();
+            if let Some(sf) = owner
+                .get(scope, sansk.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let _ = sf.call(scope, owner.into(), &[ns_v, nm, sv.into()]);
+            }
+        } else {
+            let sak = v8::String::new(scope, "setAttribute").unwrap();
+            if let Some(sf) = owner
+                .get(scope, sak.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let _ = sf.call(scope, owner.into(), &[nm, sv.into()]);
+            }
         }
     }
 }
@@ -545,11 +589,46 @@ unsafe extern "C" fn cb_attr_child_nodes(info: *const FunctionCallbackInfo) {
 
 unsafe extern "C" fn cb_attr_owner_doc(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let ok = v8::String::new(scope, "ownerElement").unwrap();
+    if let Some(owner) = this
+        .get(scope, ok.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let odk = v8::String::new(scope, "ownerDocument").unwrap();
+        if let Some(doc) = owner.get(scope, odk.into()) {
+            if !doc.is_null_or_undefined() {
+                rv.set(doc);
+                return;
+            }
+        }
+    }
+    let map_k = v8::String::new(scope, "__diting_ownerDocs").unwrap();
+    if let Some(od) = global
+        .get(scope, map_k.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let gk = v8::String::new(scope, "get").unwrap();
+        if let Some(gf) = od
+            .get(scope, gk.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            if let Some(doc) = gf.call(scope, od.into(), &[this.into()]) {
+                if !doc.is_null_or_undefined() {
+                    rv.set(doc);
+                    return;
+                }
+            }
+        }
+    }
     let dk = v8::String::new(scope, "document").unwrap();
     if let Some(v) = global.get(scope, dk.into()) {
-        ReturnValue::from_function_callback_info(info).set(v);
+        rv.set(v);
     }
 }
 
@@ -559,7 +638,7 @@ unsafe extern "C" fn cb_attr_text_content_set(info: *const FunctionCallbackInfo)
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let v = args.get(0);
-    let sv = if v.is_null() {
+    let sv = if v.is_null_or_undefined() {
         v8::String::empty(scope)
     } else {
         match v.to_string(scope) {
@@ -611,7 +690,7 @@ pub fn install_domattr(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
         scope,
         "nodeValue",
         cb_attr_value_get,
-        Some(cb_attr_value_set),
+        Some(cb_attr_text_content_set),
     );
     def_acc(scope, "nodeType", cb_attr_node_type, None);
     for n in [

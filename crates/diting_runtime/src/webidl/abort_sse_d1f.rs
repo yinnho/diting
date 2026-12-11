@@ -150,10 +150,16 @@ unsafe extern "C" fn cb_as_onabort_set(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let val: Local<'_, v8::Value> = if args.get(0).is_function() {
+        args.get(0)
+    } else {
+        v8::null(scope).into()
+    };
     let k = v8_str(scope, "_onabort");
-    let _ =
-        args.this()
-            .define_own_property(scope, k.into(), args.get(0), PropertyAttribute::DONT_ENUM);
+    let _ = args
+        .this()
+        .define_own_property(scope, k.into(), val, PropertyAttribute::DONT_ENUM);
+    crate::native::event_target::sync_on_handler_listener(scope, args.this(), "abort", val);
 }
 
 unsafe extern "C" fn cb_as_throw_if_aborted(info: *const FunctionCallbackInfo) {

@@ -427,6 +427,17 @@ pub(crate) fn adopt_node_impl<'s>(
     let Ok(no) = Local::<v8::Object>::try_from(n_v) else {
         return n_v;
     };
+    let ntype = get_prop(scope, no, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if ntype == 9 {
+        super::convert::throw_dom_exception(
+            scope,
+            "Failed to execute 'adoptNode' on 'Document': The node provided is of type 'DOCUMENT_NODE', which may not be adopted.",
+            "NotSupportedError",
+        );
+        return v8::undefined(scope).into();
+    }
     let old_doc = get_prop(scope, no, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| get_prop(scope, global, "document"));
@@ -434,15 +445,35 @@ pub(crate) fn adopt_node_impl<'s>(
     if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        let _ = call_method(scope, od, "set", &[n_v, new_doc.into()]);
-        for &el in &nodes {
-            let _ = call_method(scope, od, "set", &[el.into(), new_doc.into()]);
+        // Update ownerDocument for the node and all its descendants (including Text/Comment/PI).
+        let mut stack = vec![no];
+        while let Some(cur) = stack.pop() {
+            let _ = call_method(scope, od, "set", &[cur.into(), new_doc.into()]);
+            if let Some(cn) = get_prop(scope, cur, "childNodes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let len = get_prop(scope, cn, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..len {
+                    if let Some(ch) = cn
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        stack.push(ch);
+                    }
+                }
+            }
         }
     }
     if let Some(p) =
         get_prop(scope, no, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let _ = call_method(scope, p, "removeChild", &[n_v]);
+    } else if let Some(od_obj) = old_doc.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+        if get_prop(scope, od_obj, "documentElement").is_some_and(|de| de.strict_equals(n_v)) {
+            let _ = call_method(scope, od_obj, "removeChild", &[n_v]);
+        }
     }
     if let Some(old_d) = old_doc {
         if !old_d.strict_equals(new_doc.into()) {

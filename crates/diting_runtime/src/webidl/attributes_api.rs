@@ -119,41 +119,72 @@ fn canon_name(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, name: &st
     }
 }
 
-fn attr_names(
-    scope: &mut v8::PinScope<'_, '_>,
-    ctx: Local<v8::Array>,
-    el: Local<v8::Object>,
-) -> Vec<String> {
-    let Some(f) = ctx_fn(scope, ctx, 11) else {
-        return Vec::new();
-    };
-    let Some(arr) = f
-        .call(scope, el.into(), &[])
+struct AttrRow {
+    ns: Option<String>,
+    prefix: Option<String>,
+    local: String,
+    qname: String,
+    value: String,
+}
+
+fn attr_rows(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> Vec<AttrRow> {
+    let nid_k = v8::String::new(scope, "_nid").unwrap();
+    let nid = el
+        .get(scope, nid_k.into())
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let op_k: Local<v8::Value> = v8::String::new(scope, "attributes_info").unwrap().into();
+    let Some(arr) = call_global_fn(scope, "_domParse", &[op_k, nid])
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
         return Vec::new();
     };
-    (0..arr.length())
-        .filter_map(|i| {
-            arr.get_index(scope, i)
-                .map(|v| v.to_rust_string_lossy(scope))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(arr.length() as usize);
+    for i in 0..arr.length() {
+        let Some(row) = arr
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let ns = row
+            .get_index(scope, 0)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty());
+        let prefix = row
+            .get_index(scope, 1)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty());
+        let local = row
+            .get_index(scope, 2)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let qname = row
+            .get_index(scope, 3)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let value = row
+            .get_index(scope, 4)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        out.push(AttrRow {
+            ns,
+            prefix,
+            local,
+            qname,
+            value,
+        });
+    }
+    out
 }
 
-fn has_attr(
-    scope: &mut v8::PinScope<'_, '_>,
-    ctx: Local<v8::Array>,
-    el: Local<v8::Object>,
-    name: &str,
-) -> bool {
-    let Some(f) = ctx_fn(scope, ctx, 10) else {
-        return false;
-    };
-    let k: Local<v8::Value> = v8::String::new(scope, name).unwrap().into();
-    f.call(scope, el.into(), &[k])
-        .map(|v| !v.is_null())
-        .unwrap_or(false)
+fn row_key(ns: Option<&str>, local: &str) -> String {
+    format!("{}\0{local}", ns.unwrap_or(""))
+}
+
+fn is_named_prop(html: bool, qname: &str) -> bool {
+    !html || !qname.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 fn attr_cache<'s>(
@@ -172,15 +203,16 @@ fn attr_cache<'s>(
     Some(m)
 }
 
-fn attr_of<'s>(
+fn attr_of_row<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: Local<'_, v8::Array>,
     el: Local<'_, v8::Object>,
-    q: &str,
+    row: &AttrRow,
 ) -> Option<Local<'s, v8::Value>> {
     let m = attr_cache(scope, ctx, el)?;
-    let q_js: Local<v8::Value> = v8::String::new(scope, q).unwrap().into();
-    if let Some(a_v) = m.get(scope, q_js) {
+    let key = row_key(row.ns.as_deref(), &row.local);
+    let key_js: Local<v8::Value> = v8::String::new(scope, &key).unwrap().into();
+    if let Some(a_v) = m.get(scope, key_js) {
         if let Ok(a_obj) = Local::<v8::Object>::try_from(a_v) {
             let ok = v8::String::new(scope, "ownerElement").unwrap();
             if a_obj
@@ -192,42 +224,35 @@ fn attr_of<'s>(
             }
         }
     }
-    let nid_k = v8::String::new(scope, "_nid").unwrap();
-    let nid = el
-        .get(scope, nid_k.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let op_k: Local<v8::Value> = v8::String::new(scope, "attr_ns_of").unwrap().into();
-    let ns_val: Local<v8::Value> = match call_global_fn(scope, "_domParse", &[op_k, nid, q_js]) {
-        Some(v) if v.boolean_value(scope) => v,
-        _ => v8::null(scope).into(),
+    let q_js: Local<v8::Value> = v8::String::new(scope, &row.qname).unwrap().into();
+    let val_js: Local<v8::Value> = v8::String::new(scope, &row.value).unwrap().into();
+    let ns_val: Local<v8::Value> = match row.ns.as_deref() {
+        Some(n) => v8::String::new(scope, n).unwrap().into(),
+        None => v8::null(scope).into(),
     };
-    let (prefix_js, local_str): (Local<v8::Value>, &str) = match q.find(':') {
-        None => (v8::null(scope).into(), q),
-        Some(i) if ns_val.is_null() => (v8::null(scope).into(), &q[i + 1..]),
-        Some(i) => (v8::String::new(scope, &q[..i]).unwrap().into(), &q[i + 1..]),
+    let prefix_js: Local<v8::Value> = match row.prefix.as_deref() {
+        Some(p) => v8::String::new(scope, p).unwrap().into(),
+        None => v8::null(scope).into(),
     };
-    let empty: Local<v8::Value> = v8::String::new(scope, "").unwrap().into();
-    let a = call_global_fn(scope, "__diting_mkAttr", &[q_js, empty, ns_val, prefix_js])?;
+    let a = call_global_fn(scope, "__diting_mkAttr", &[q_js, val_js, ns_val, prefix_js])?;
     if let Some(slot_o) = call_global_fn(scope, "__diting_liftSlot", &[a])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        if !ns_val.is_null() {
-            let lk = v8::String::new(scope, "localName").unwrap();
-            let lv = v8::String::new(scope, local_str).unwrap();
-            slot_o.set(scope, lk.into(), lv.into());
-        }
+        let lk = v8::String::new(scope, "localName").unwrap();
+        let lv = v8::String::new(scope, &row.local).unwrap();
+        slot_o.set(scope, lk.into(), lv.into());
         let ok = v8::String::new(scope, "ownerElement").unwrap();
         slot_o.set(scope, ok.into(), el.into());
     }
-    let _ = m.set(scope, q_js, a);
+    let _ = m.set(scope, key_js, a);
     Some(a)
 }
 
-fn detach_with_value(
+fn detach_row(
     scope: &mut v8::PinScope<'_, '_>,
     ctx: Local<v8::Array>,
     el: Local<v8::Object>,
-    q: &str,
+    row: &AttrRow,
 ) {
     let Some(m) = ctx_obj(scope, ctx, 0)
         .and_then(|wm| wm_get(scope, wm, el.into()))
@@ -235,24 +260,20 @@ fn detach_with_value(
     else {
         return;
     };
-    let q_js: Local<v8::Value> = v8::String::new(scope, q).unwrap().into();
-    let Some(a) = m.get(scope, q_js) else {
+    let key = row_key(row.ns.as_deref(), &row.local);
+    let key_js: Local<v8::Value> = v8::String::new(scope, &key).unwrap().into();
+    let Some(a) = m.get(scope, key_js) else {
         return;
     };
     if a.is_undefined() {
         return;
     }
-    if let Some(orig_get) = ctx_fn(scope, ctx, 10) {
-        if let Some(v) = orig_get.call(scope, el.into(), &[q_js]) {
-            if !v.is_null() {
-                if let Ok(a_obj) = Local::<v8::Object>::try_from(a) {
-                    let vk = v8::String::new(scope, "_v").unwrap();
-                    a_obj.set(scope, vk.into(), v);
-                }
-            }
-        }
+    if let Ok(a_obj) = Local::<v8::Object>::try_from(a) {
+        let vk = v8::String::new(scope, "_v").unwrap();
+        let vv: Local<v8::Value> = v8::String::new(scope, &row.value).unwrap().into();
+        a_obj.set(scope, vk.into(), vv);
     }
-    let _ = m.delete(scope, q_js);
+    let _ = m.delete(scope, key_js);
     if let Some(slot_o) = call_global_fn(scope, "__diting_liftSlot", &[a])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -315,52 +336,37 @@ fn map_of<'s>(
     Some(proxy.into())
 }
 
-fn find_attr(
+fn find_row_by_name(
     scope: &mut v8::PinScope<'_, '_>,
-    ctx: Local<v8::Array>,
     el: Local<v8::Object>,
     name: &str,
-) -> Option<String> {
-    let q = canon_name(scope, el, name);
-    let ns = attr_names(scope, ctx, el);
-    if ns.iter().any(|x| x == &q) {
-        Some(q)
-    } else if ns.iter().any(|x| x == name) {
-        Some(name.to_string())
-    } else {
-        None
-    }
+) -> Option<AttrRow> {
+    let want = canon_name(scope, el, name);
+    attr_rows(scope, el).into_iter().find(|r| r.qname == want)
 }
 
-fn find_attr_ns(
+fn find_row_by_ns(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<v8::Object>,
     ns: Option<&str>,
     local: &str,
-) -> Option<String> {
-    let nid_k = v8::String::new(scope, "_nid").unwrap();
-    let nid = el
-        .get(scope, nid_k.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let op_k: Local<v8::Value> = v8::String::new(scope, "attr_qname_ns").unwrap().into();
-    let arg_js: Local<v8::Value> =
-        v8::String::new(scope, &format!("{}\0{local}", ns.unwrap_or("")))
-            .unwrap()
-            .into();
-    let res = call_global_fn(scope, "_domParse", &[op_k, nid, arg_js])?;
-    (!res.is_null_or_undefined()).then(|| res.to_rust_string_lossy(scope))
+) -> Option<AttrRow> {
+    let ns = ns.filter(|s| !s.is_empty());
+    attr_rows(scope, el)
+        .into_iter()
+        .find(|r| r.ns.as_deref() == ns && r.local == local)
 }
 
-fn remove_by_name<'s>(
+fn remove_row<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: Local<'_, v8::Array>,
     el: Local<'_, v8::Object>,
-    q: Option<String>,
+    row: Option<AttrRow>,
     cls: &str,
     method: &str,
     label: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let Some(q) = q else {
+    let Some(row) = row else {
         let msg = format!(
             "Failed to execute '{method}' on '{cls}': No item with name '{label}' was found."
         );
@@ -368,11 +374,15 @@ fn remove_by_name<'s>(
         scope.throw_exception(exc);
         return None;
     };
-    let a = attr_of(scope, ctx, el, &q)?;
-    detach_with_value(scope, ctx, el, &q);
-    if let Some(orig_rem) = ctx_fn(scope, ctx, 5) {
-        let q_js: Local<v8::Value> = v8::String::new(scope, &q).unwrap().into();
-        orig_rem.call(scope, el.into(), &[q_js]);
+    let a = attr_of_row(scope, ctx, el, &row)?;
+    detach_row(scope, ctx, el, &row);
+    if let Some(orig_rem_ns) = ctx_fn(scope, ctx, 6) {
+        let ns_js: Local<v8::Value> = match row.ns.as_deref() {
+            Some(n) => v8::String::new(scope, n).unwrap().into(),
+            None => v8::null(scope).into(),
+        };
+        let local_js: Local<v8::Value> = v8::String::new(scope, &row.local).unwrap().into();
+        orig_rem_ns.call(scope, el.into(), &[ns_js, local_js]);
     }
     Some(a)
 }
@@ -407,25 +417,29 @@ fn put_attr<'s>(
     }
     let nsk = v8::String::new(scope, "namespaceURI").unwrap();
     let nk = v8::String::new(scope, "name").unwrap();
+    let lk = v8::String::new(scope, "localName").unwrap();
     let vk = v8::String::new(scope, "value").unwrap();
     let ns_v = attr.get(scope, nsk.into())?;
+    let ns_opt = ns_v
+        .is_string()
+        .then(|| ns_v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty());
     let name_s = attr.get(scope, nk.into())?.to_rust_string_lossy(scope);
-    let q = if ns_v.boolean_value(scope) {
-        name_s
-    } else {
-        canon_name(scope, el, &name_s)
-    };
+    let local_s = attr
+        .get(scope, lk.into())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| name_s.clone());
     let m = attr_cache(scope, ctx, el)?;
     let mut old: Local<v8::Value> = v8::null(scope).into();
-    if has_attr(scope, ctx, el, &q) {
-        if let Some(a) = attr_of(scope, ctx, el, &q) {
+    if let Some(prev_row) = find_row_by_ns(scope, el, ns_opt.as_deref(), &local_s) {
+        if let Some(a) = attr_of_row(scope, ctx, el, &prev_row) {
             old = a;
         }
-        detach_with_value(scope, ctx, el, &q);
+        detach_row(scope, ctx, el, &prev_row);
     }
     let val = attr.get(scope, vk.into())?;
-    let q_js: Local<v8::Value> = v8::String::new(scope, &q).unwrap().into();
-    if ns_v.boolean_value(scope) {
+    let q_js: Local<v8::Value> = v8::String::new(scope, &name_s).unwrap().into();
+    if ns_opt.is_some() {
         if let Some(f) = ctx_fn(scope, ctx, 8) {
             f.call(scope, el.into(), &[ns_v, q_js, val])?;
         }
@@ -437,7 +451,10 @@ fn put_attr<'s>(
     {
         slot_o.set(scope, oek.into(), el.into());
     }
-    let _ = m.set(scope, q_js, attr_v);
+    let key_js: Local<v8::Value> = v8::String::new(scope, &row_key(ns_opt.as_deref(), &local_s))
+        .unwrap()
+        .into();
+    let _ = m.set(scope, key_js, attr_v);
     Some(old)
 }
 
@@ -487,9 +504,9 @@ unsafe extern "C" fn cb_nnm_proxy_get(info: *const FunctionCallbackInfo) {
                 rv.set(v8::undefined(scope).into());
                 return;
             };
-            let ns = attr_names(scope, ctx, el);
-            if let Some(name) = ns.get(idx as usize) {
-                if let Some(a) = attr_of(scope, ctx, el, name) {
+            let rows = attr_rows(scope, el);
+            if let Some(row) = rows.get(idx as usize) {
+                if let Some(a) = attr_of_row(scope, ctx, el, row) {
                     rv.set(a);
                 }
             } else {
@@ -498,11 +515,14 @@ unsafe extern "C" fn cb_nnm_proxy_get(info: *const FunctionCallbackInfo) {
             return;
         }
         if let (Some(el), Ok(t_obj)) = (el, Local::<v8::Object>::try_from(t)) {
-            if !t_obj.has(scope, k).unwrap_or(false) && attr_names(scope, ctx, el).contains(&ks) {
-                if let Some(a) = attr_of(scope, ctx, el, &ks) {
-                    rv.set(a);
+            if !t_obj.has(scope, k).unwrap_or(false) && is_named_prop(is_html_el(scope, el), &ks) {
+                let rows = attr_rows(scope, el);
+                if let Some(row) = rows.iter().find(|r| r.qname == ks) {
+                    if let Some(a) = attr_of_row(scope, ctx, el, row) {
+                        rv.set(a);
+                    }
+                    return;
                 }
-                return;
             }
         }
     }
@@ -529,12 +549,12 @@ unsafe extern "C" fn cb_nnm_proxy_has(info: *const FunctionCallbackInfo) {
             .and_then(|ow| wm_get(scope, ow, t))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let ns = attr_names(scope, ctx, el);
+            let rows = attr_rows(scope, el);
             if let Some(idx) = parse_index(&ks) {
-                rv.set(v8::Boolean::new(scope, (idx as usize) < ns.len()).into());
+                rv.set(v8::Boolean::new(scope, (idx as usize) < rows.len()).into());
                 return;
             }
-            if ns.contains(&ks) {
+            if is_named_prop(is_html_el(scope, el), &ks) && rows.iter().any(|r| r.qname == ks) {
                 rv.set(v8::Boolean::new(scope, true).into());
                 return;
             }
@@ -557,15 +577,17 @@ unsafe extern "C" fn cb_nnm_proxy_ownkeys(info: *const FunctionCallbackInfo) {
         return;
     };
     let t = args.get(0);
-    let ns = ctx_obj(scope, ctx, 2)
+    let el_opt = ctx_obj(scope, ctx, 2)
         .and_then(|ow| wm_get(scope, ow, t))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|el| attr_names(scope, ctx, el))
-        .unwrap_or_default();
-    let mut keys: Vec<String> = (0..ns.len()).map(|i| i.to_string()).collect();
-    for n in ns {
-        if !keys.contains(&n) {
-            keys.push(n);
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let (rows, html) = match el_opt {
+        Some(el) => (attr_rows(scope, el), is_html_el(scope, el)),
+        None => (Vec::new(), false),
+    };
+    let mut keys: Vec<String> = (0..rows.len()).map(|i| i.to_string()).collect();
+    for r in rows {
+        if is_named_prop(html, &r.qname) && !keys.contains(&r.qname) {
+            keys.push(r.qname);
         }
     }
     let out = v8::Array::new(scope, 0);
@@ -606,16 +628,16 @@ unsafe extern "C" fn cb_nnm_proxy_gopd(info: *const FunctionCallbackInfo) {
             .and_then(|ow| wm_get(scope, ow, t))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let ns = attr_names(scope, ctx, el);
+            let rows = attr_rows(scope, el);
             let target = if let Some(idx) = parse_index(&ks) {
-                ns.get(idx as usize).map(|q| (q.clone(), true))
-            } else if ns.contains(&ks) {
-                Some((ks, false))
+                rows.get(idx as usize).map(|r| (r, true))
+            } else if is_named_prop(is_html_el(scope, el), &ks) {
+                rows.iter().find(|r| r.qname == ks).map(|r| (r, false))
             } else {
                 None
             };
-            if let Some((q, enumerable)) = target {
-                if let Some(a) = attr_of(scope, ctx, el, &q) {
+            if let Some((row, enumerable)) = target {
+                if let Some(a) = attr_of_row(scope, ctx, el, row) {
                     let d = v8::Object::new(scope);
                     let vk = v8::String::new(scope, "value").unwrap();
                     let wk = v8::String::new(scope, "writable").unwrap();
@@ -654,7 +676,7 @@ unsafe extern "C" fn cb_nnm_length_get(info: *const FunctionCallbackInfo) {
     let Some(el) = el_of(scope, ctx, args.this().into()) else {
         return;
     };
-    let len = attr_names(scope, ctx, el).len() as u32;
+    let len = attr_rows(scope, el).len() as u32;
     ReturnValue::from_function_callback_info(info)
         .set(v8::Integer::new_from_unsigned(scope, len).into());
 }
@@ -680,9 +702,9 @@ unsafe extern "C" fn cb_nnm_item(info: *const FunctionCallbackInfo) {
     let Some(n) = unsigned_long(scope, args.get(0), pre) else {
         return;
     };
-    let ns = attr_names(scope, ctx, el);
-    if let Some(name) = ns.get(n as usize) {
-        if let Some(a) = attr_of(scope, ctx, el, name) {
+    let rows = attr_rows(scope, el);
+    if let Some(row) = rows.get(n as usize) {
+        if let Some(a) = attr_of_row(scope, ctx, el, row) {
             rv.set(a);
         }
     } else {
@@ -719,18 +741,18 @@ unsafe extern "C" fn cb_attr_by_name(info: *const FunctionCallbackInfo) {
     let Some(label) = dom_string(scope, args.get(0), pre) else {
         return;
     };
-    let q = find_attr(scope, ctx, el, &label);
+    let row = find_row_by_name(scope, el, &label);
     if tag == 1 {
         if let Some(a) =
-            remove_by_name(scope, ctx, el, q, "NamedNodeMap", "removeNamedItem", &label)
+            remove_row(scope, ctx, el, row, "NamedNodeMap", "removeNamedItem", &label)
         {
             rv.set(a);
         }
     } else {
-        match q {
+        match row {
             None => rv.set(v8::null(scope).into()),
-            Some(q) => {
-                if let Some(a) = attr_of(scope, ctx, el, &q) {
+            Some(row) => {
+                if let Some(a) = attr_of_row(scope, ctx, el, &row) {
                     rv.set(a);
                 }
             }
@@ -786,14 +808,14 @@ unsafe extern "C" fn cb_attr_by_ns(info: *const FunctionCallbackInfo) {
     let Some(local) = local else {
         return;
     };
-    let q = find_attr_ns(scope, el, ns.as_deref(), &local);
+    let row = find_row_by_ns(scope, el, ns.as_deref(), &local);
     if tag == 1 {
         let label = format!("{}::{}", ns.as_deref().unwrap_or(""), local);
-        if let Some(a) = remove_by_name(
+        if let Some(a) = remove_row(
             scope,
             ctx,
             el,
-            q,
+            row,
             "NamedNodeMap",
             "removeNamedItemNS",
             &label,
@@ -801,10 +823,10 @@ unsafe extern "C" fn cb_attr_by_ns(info: *const FunctionCallbackInfo) {
             rv.set(a);
         }
     } else {
-        match q {
+        match row {
             None => rv.set(v8::null(scope).into()),
-            Some(q) => {
-                if let Some(a) = attr_of(scope, ctx, el, &q) {
+            Some(row) => {
+                if let Some(a) = attr_of_row(scope, ctx, el, &row) {
                     rv.set(a);
                 }
             }
@@ -917,14 +939,24 @@ unsafe extern "C" fn cb_el_remove_attr_node(info: *const FunctionCallbackInfo) {
         scope.throw_exception(exc);
         return;
     }
-    let nk = v8::String::new(scope, "name").unwrap();
-    let Some(name_v) = a.get(scope, nk.into()) else {
+    let nsk = v8::String::new(scope, "namespaceURI").unwrap();
+    let lk = v8::String::new(scope, "localName").unwrap();
+    let ns_v = a
+        .get(scope, nsk.into())
+        .unwrap_or_else(|| v8::null(scope).into());
+    let Some(local_v) = a.get(scope, lk.into()) else {
         return;
     };
-    let name_s = name_v.to_rust_string_lossy(scope);
-    detach_with_value(scope, ctx, el, &name_s);
-    if let Some(orig_rem) = ctx_fn(scope, ctx, 5) {
-        orig_rem.call(scope, el.into(), &[name_v]);
+    let ns_opt = ns_v
+        .is_string()
+        .then(|| ns_v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty());
+    let local_s = local_v.to_rust_string_lossy(scope);
+    if let Some(row) = find_row_by_ns(scope, el, ns_opt.as_deref(), &local_s) {
+        detach_row(scope, ctx, el, &row);
+    }
+    if let Some(orig_rem_ns) = ctx_fn(scope, ctx, 6) {
+        orig_rem_ns.call(scope, el.into(), &[ns_v, local_v]);
     }
     ReturnValue::from_function_callback_info(info).set(a_v);
 }
@@ -950,7 +982,9 @@ unsafe extern "C" fn cb_el_remove_attr(info: *const FunctionCallbackInfo) {
         return;
     };
     let q = canon_name(scope, el, &name);
-    detach_with_value(scope, ctx, el, &q);
+    if let Some(row) = find_row_by_name(scope, el, &name) {
+        detach_row(scope, ctx, el, &row);
+    }
     if let Some(orig_rem) = ctx_fn(scope, ctx, 5) {
         let q_js: Local<v8::Value> = v8::String::new(scope, &q).unwrap().into();
         orig_rem.call(scope, el.into(), &[q_js]);
@@ -990,8 +1024,8 @@ unsafe extern "C" fn cb_el_remove_attr_ns(info: *const FunctionCallbackInfo) {
     let Some(local) = js_string_coerce(scope, args.get(1)) else {
         return;
     };
-    if let Some(q) = find_attr_ns(scope, el, ns.as_deref(), &local) {
-        detach_with_value(scope, ctx, el, &q);
+    if let Some(row) = find_row_by_ns(scope, el, ns.as_deref(), &local) {
+        detach_row(scope, ctx, el, &row);
     }
     if let Some(orig_rem_ns) = ctx_fn(scope, ctx, 6) {
         let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
@@ -1026,11 +1060,22 @@ unsafe extern "C" fn cb_el_toggle_get_has_attr(info: *const FunctionCallbackInfo
         let Some(name) = js_string_coerce(scope, args.get(0)) else {
             return;
         };
-        let q = canon_name(scope, el, &name);
-        let should_detach = (args.length() < 2 || !args.get(1).boolean_value(scope))
-            && has_attr(scope, ctx, el, &q);
-        if should_detach {
-            detach_with_value(scope, ctx, el, &q);
+        if !super::dom_names::is_valid_attribute_name(&name) {
+            let exc = new_dom_exception(
+                scope,
+                &format!("Failed to execute 'toggleAttribute' on 'Element': The attribute name provided ('{name}') contains an invalid character."),
+                "InvalidCharacterError",
+            );
+            scope.throw_exception(exc);
+            return;
+        }
+        let force_off = args.length() < 2
+            || args.get(1).is_undefined()
+            || !args.get(1).boolean_value(scope);
+        if force_off {
+            if let Some(row) = find_row_by_name(scope, el, &name) {
+                detach_row(scope, ctx, el, &row);
+            }
         }
         if let Some(orig_toggle) = ctx_fn(scope, ctx, 7) {
             let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();

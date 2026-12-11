@@ -94,40 +94,6 @@ fn call_global<'s>(
 }
 
 #[inline]
-fn is_ascii_ws(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | 0x0C | b'\r')
-}
-
-fn split_ascii_ws(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && is_ascii_ws(bytes[i]) {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && !is_ascii_ws(bytes[i]) {
-            i += 1;
-        }
-        if start < i {
-            out.push(&s[start..i]);
-        }
-    }
-    out
-}
-
-fn is_simple_css_ident(s: &str) -> bool {
-    let mut it = s.bytes();
-    let Some(first) = it.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'-') {
-        return false;
-    }
-    it.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
 fn js_parse_int_10(s: &str) -> Option<i64> {
     let s = s.trim_start();
     let bytes = s.as_bytes();
@@ -190,74 +156,20 @@ unsafe extern "C" fn cb_get_elements_by_class_name(info: *const FunctionCallback
     let global = scope.get_current_context().global(scope);
 
     let root_val = args.get(0);
-    let class_str = args
-        .get(1)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let tokens = split_ascii_ws(&class_str);
-    if tokens.is_empty() {
-        let empty = v8::Array::new(scope, 0);
-        if let Some(res) = call_global(scope, global, "__diting_mkCollection", &[empty.into()]) {
-            rv.set(res);
-        }
+    let Some(class_js) = args.get(1).to_string(scope) else {
         return;
-    }
+    };
     let Ok(root) = Local::<v8::Object>::try_from(root_val) else {
         return;
     };
-    if tokens.len() == 1 && is_simple_css_ident(tokens[0]) {
-        let sel = format!(".{}", tokens[0]);
-        let sel_v = v8_str(scope, &sel);
-        let Some(q) = call_method(scope, root, "querySelectorAll", &[sel_v.into()]) else {
-            return;
-        };
-        if let Some(res) = call_global(scope, global, "__diting_mkCollection", &[q]) {
-            rv.set(res);
-        }
-        return;
-    }
-    let star = v8_str(scope, "*");
-    let Some(all_val) = call_method(scope, root, "querySelectorAll", &[star.into()]) else {
-        return;
-    };
-    let Ok(all_obj) = Local::<v8::Object>::try_from(all_val) else {
-        return;
-    };
-    let len = get_prop(scope, all_obj, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let mut matched: Vec<Local<'_, v8::Value>> = Vec::new();
-    let class_k = v8_str(scope, "class");
-    for i in 0..len {
-        let Some(el_val) = all_obj.get_index(scope, i) else {
-            continue;
-        };
-        let cls_str = if let Ok(el_obj) = Local::<v8::Object>::try_from(el_val) {
-            if let Some(ga) = get_prop(scope, el_obj, "getAttribute") {
-                if let Ok(ga_fn) = Local::<v8::Function>::try_from(ga) {
-                    ga_fn
-                        .call(scope, el_obj.into(), &[class_k.into()])
-                        .filter(|v| !v.is_null_or_undefined())
-                        .and_then(|v| v.to_string(scope))
-                        .map(|s| s.to_rust_string_lossy(scope))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
-        let el_tokens = split_ascii_ws(&cls_str);
-        if tokens.iter().all(|t| el_tokens.contains(t)) {
-            matched.push(el_val);
-        }
-    }
-    let arr = v8::Array::new_with_elements(scope, &matched);
-    if let Some(res) = call_global(scope, global, "__diting_mkCollection", &[arr.into()]) {
+    if let Some(res) = super::live_collections::make_live_html_collection(
+        scope,
+        global,
+        root,
+        "className",
+        Some(class_js.into()),
+        None,
+    ) {
         rv.set(res);
     }
 }

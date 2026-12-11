@@ -213,6 +213,7 @@ pub(super) fn mint_measure<'s>(
     name: &str,
     start_time: f64,
     duration: f64,
+    detail: Option<Local<'_, v8::Value>>,
 ) -> Option<Local<'s, v8::Object>> {
     let obj = object_create_proto(scope, global, "PerformanceMeasure")?;
     let nv = v8_str(scope, name);
@@ -224,7 +225,7 @@ pub(super) fn mint_measure<'s>(
         "measure",
         start_time,
         duration,
-        None,
+        detail,
         None,
     );
     Some(obj)

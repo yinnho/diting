@@ -227,6 +227,15 @@ fn slot_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     st: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
+    let spk = v8::String::new(scope, "liveSpec").unwrap();
+    if let Some(spec) = st
+        .get(scope, spk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(arr) = super::live_collections::eval_live_spec(scope, st, spec) {
+            return Some(arr);
+        }
+    }
     let lsk = v8::String::new(scope, "liveSel").unwrap();
     if let Some(sel) = st.get(scope, lsk.into()).filter(|v| v.is_string()) {
         let ok = v8::String::new(scope, "owner").unwrap();
@@ -1084,9 +1093,15 @@ unsafe extern "C" fn cb_coll_make(info: *const FunctionCallbackInfo) {
         kk.into(),
         v8::String::new(scope, &kind_s).unwrap().into(),
     );
-    if args.length() >= 4 && args.get(3).is_string() {
-        let lsk = v8::String::new(scope, "liveSel").unwrap();
-        let _ = st.set(scope, lsk.into(), args.get(3));
+    if args.length() >= 4 {
+        let a3 = args.get(3);
+        if a3.is_string() {
+            let lsk = v8::String::new(scope, "liveSel").unwrap();
+            let _ = st.set(scope, lsk.into(), a3);
+        } else if a3.is_object() {
+            let spk = v8::String::new(scope, "liveSpec").unwrap();
+            let _ = st.set(scope, spk.into(), a3);
+        }
     }
     wm_set(scope, store_wm, t.into(), st.into());
     if let Some(p) = super::dispatch::new_platform_proxy(scope, t, handler) {

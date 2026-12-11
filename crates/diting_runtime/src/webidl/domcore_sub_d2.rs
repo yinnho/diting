@@ -268,8 +268,12 @@ unsafe extern "C" fn cb_doctype_get(info: *const FunctionCallbackInfo) {
         3 => rv.set_null(),
         _ => {
             let global = scope.get_current_context().global(scope);
-            if let Some(od) = get_prop(scope, this, "_ownerDocument")
-                .filter(|v| v.boolean_value(scope))
+            let wm_hit = get_prop(scope, global, "__diting_ownerDocs")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|wm| call_method(scope, wm, "get", &[this.into()]))
+                .filter(|v| v.is_object());
+            if let Some(od) = wm_hit
+                .or_else(|| get_prop(scope, this, "_ownerDocument").filter(|v| v.boolean_value(scope)))
                 .or_else(|| get_prop(scope, global, "document"))
             {
                 rv.set(od);

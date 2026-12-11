@@ -78,7 +78,7 @@ pub(crate) fn set_attribute_impl(
             out.sc = Some(sc);
         }
     }
-    if name == "id" {
+    if ns.is_none_or(str::is_empty) && name == "id" {
         dom.update_id_index(node_id, old.as_deref(), Some(value));
     }
     out.ce = ce_attr_reaction_impl(gs, dom, node_id, name, old.as_deref(), Some(value), ns);
@@ -535,6 +535,35 @@ pub(crate) fn dom_cmd_attr_state(
                 .unwrap_or(false);
             if has { "1" } else { "0" }.to_string()
         }
+        "attributes_info" => {
+            let nid = arg1.parse::<u32>().unwrap_or(0);
+            let rows: Vec<(Option<String>, Option<String>, String, String, String)> = dom
+                .get_node(NodeId::new(nid))
+                .and_then(|n| {
+                    n.attrs().map(|a| {
+                        a.iter()
+                            .map(|x| {
+                                let ns_s = x.name.ns.as_str();
+                                let ns_opt = (!ns_s.is_empty()).then(|| ns_s.to_string());
+                                let pfx = x
+                                    .name
+                                    .prefix
+                                    .as_deref()
+                                    .filter(|p| !p.is_empty())
+                                    .map(|p| p.to_string());
+                                let local = x.name.local.as_str().to_string();
+                                let qname = match &pfx {
+                                    Some(p) => format!("{p}:{local}"),
+                                    None => local.clone(),
+                                };
+                                (ns_opt, pfx, local, qname, x.value.clone())
+                            })
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            serde_json::to_string(&rows).unwrap_or("[]".into())
+        }
         "attribute_names" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
             let names: Vec<String> = dom
@@ -904,16 +933,31 @@ pub(crate) fn remove_attribute_impl(
     } else {
         Vec::new()
     };
+    let mut removed_plain_id = false;
     dom.with_node_mut(nid, |n| {
         if let NodeData::Element { attrs, .. } = &mut n.data {
             if has_ns {
                 let want_ns = ns.unwrap_or("");
-                attrs.retain(|a| !(a.name.local.as_str() == name && a.name.ns.as_str() == want_ns));
-            } else {
-                attrs.retain(|a| !a.qualified_name_eq(name));
+                if let Some(pos) = attrs
+                    .iter()
+                    .position(|a| a.name.local.as_str() == name && a.name.ns.as_str() == want_ns)
+                {
+                    if want_ns.is_empty() && name == "id" {
+                        removed_plain_id = true;
+                    }
+                    attrs.remove(pos);
+                }
+            } else if let Some(pos) = attrs.iter().position(|a| a.qualified_name_eq(name)) {
+                if attrs[pos].name.ns.is_empty() && attrs[pos].name.local.as_str() == "id" {
+                    removed_plain_id = true;
+                }
+                attrs.remove(pos);
             }
         }
     });
+    if removed_plain_id {
+        dom.update_id_index(nid, old.as_deref(), None);
+    }
     let sc_out = if track_slots {
         let sc = super::dom_scan::diff_shadow_slots(dom, slot_before, &slot_roots);
         (!sc.is_empty()).then_some(sc)

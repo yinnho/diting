@@ -636,11 +636,7 @@ pub(super) fn op_scan_subtree(
         let nid = NodeId::new(nid.max(0) as u32);
         let conn = dom
             .shadow_including_root(nid)
-            .map(|r| {
-                dom.with_node(r, |n| matches!(n.data, NodeData::Document))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
+            .is_some_and(|r| r == dom.document());
         // Hoist the guard out of the tail expression — closure tails drop
         // temporaries before locals, which the borrow checker rejects.
         let ce_states = gs.ce_state.borrow();

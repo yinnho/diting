@@ -167,55 +167,103 @@ unsafe extern "C" fn cb_node_is_equal_node(info: *const FunctionCallbackInfo) {
         return;
     };
     let this = args.this();
-    if nid_val(scope, this).strict_equals(nid_val(scope, other)) {
+    let n1 = nid_val(scope, this);
+    let n2 = nid_val(scope, other);
+    if this.strict_equals(other.into()) || (n1.is_number() && n1.strict_equals(n2)) {
         rv.set_bool(true);
         return;
     }
-    for prop in ["nodeType", "nodeName", "nodeValue"] {
-        let v1 = get_prop(scope, this, prop).unwrap_or_else(|| v8::undefined(scope).into());
-        let v2 = get_prop(scope, other, prop).unwrap_or_else(|| v8::undefined(scope).into());
-        if !v1.strict_equals(v2) {
-            rv.set_bool(false);
-            return;
-        }
+    let nt1 = get_prop(scope, this, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let nt2 = get_prop(scope, other, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    if nt1 != nt2 {
+        rv.set_bool(false);
+        return;
     }
-    let a = get_prop(scope, this, "attributes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let b =
-        get_prop(scope, other, "attributes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let alen = a
-        .and_then(|o| get_prop(scope, o, "length"))
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let blen = b
-        .and_then(|o| get_prop(scope, o, "length"))
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    if alen > 0 || blen > 0 {
-        let (Some(ao), Some(_)) = (a, b) else {
-            rv.set_bool(false);
-            return;
-        };
-        if alen != blen {
-            rv.set_bool(false);
-            return;
+    let props_eq = |sc: &mut v8::PinScope<'_, '_>, props: &[&str]| -> bool {
+        for prop in props {
+            let v1 = get_prop(sc, this, prop).unwrap_or_else(|| v8::undefined(sc).into());
+            let v2 = get_prop(sc, other, prop).unwrap_or_else(|| v8::undefined(sc).into());
+            if !v1.strict_equals(v2) {
+                return false;
+            }
         }
-        for i in 0..alen {
-            let Some(ai) = ao
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+        true
+    };
+    match nt1 {
+        1 => {
+            if !props_eq(scope, &["namespaceURI", "prefix", "localName"]) {
                 rv.set_bool(false);
                 return;
-            };
-            let an = get_prop(scope, ai, "name").unwrap_or_else(|| v8::undefined(scope).into());
-            let av = get_prop(scope, ai, "value").unwrap_or_else(|| v8::undefined(scope).into());
-            let ov = call_method(scope, other, "getAttribute", &[an])
-                .unwrap_or_else(|| v8::null(scope).into());
-            if !ov.strict_equals(av) {
+            }
+            let a = get_prop(scope, this, "attributes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let b = get_prop(scope, other, "attributes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let alen = a
+                .and_then(|o| get_prop(scope, o, "length"))
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            let blen = b
+                .and_then(|o| get_prop(scope, o, "length"))
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            if alen != blen {
+                rv.set_bool(false);
+                return;
+            }
+            if let (Some(ao), Some(_)) = (a, b) {
+                for i in 0..alen {
+                    let Some(ai) = ao
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        rv.set_bool(false);
+                        return;
+                    };
+                    let ns =
+                        get_prop(scope, ai, "namespaceURI").unwrap_or_else(|| v8::null(scope).into());
+                    let ln = get_prop(scope, ai, "localName")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let av =
+                        get_prop(scope, ai, "value").unwrap_or_else(|| v8::undefined(scope).into());
+                    let ov = call_method(scope, other, "getAttributeNS", &[ns, ln])
+                        .unwrap_or_else(|| v8::null(scope).into());
+                    if !ov.strict_equals(av) {
+                        rv.set_bool(false);
+                        return;
+                    }
+                }
+            }
+        }
+        2 => {
+            if !props_eq(scope, &["namespaceURI", "localName", "value"]) {
                 rv.set_bool(false);
                 return;
             }
         }
+        3 | 4 | 8 => {
+            if !props_eq(scope, &["data"]) {
+                rv.set_bool(false);
+                return;
+            }
+        }
+        7 => {
+            if !props_eq(scope, &["target", "data"]) {
+                rv.set_bool(false);
+                return;
+            }
+        }
+        10 => {
+            if !props_eq(scope, &["name", "publicId", "systemId"]) {
+                rv.set_bool(false);
+                return;
+            }
+        }
+        _ => {}
     }
     let ca =
         get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
@@ -265,7 +313,10 @@ unsafe extern "C" fn cb_node_is_same_node(info: *const FunctionCallbackInfo) {
         rv.set_bool(false);
         return;
     };
-    rv.set_bool(nid_val(scope, args.this()).strict_equals(nid_val(scope, other)));
+    let this = args.this();
+    let n1 = nid_val(scope, this);
+    let n2 = nid_val(scope, other);
+    rv.set_bool(this.strict_equals(other.into()) || (n1.is_number() && n1.strict_equals(n2)));
 }
 
 unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallbackInfo) {
@@ -479,7 +530,7 @@ unsafe extern "C" fn cb_cd_data_set(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     bump_mutation_epoch(scope, global);
     let val = args.get(0);
-    let sv = if val.is_null_or_undefined() {
+    let sv = if val.is_null() {
         v8_str(scope, "")
     } else {
         let Some(s) = val.to_string(scope) else {

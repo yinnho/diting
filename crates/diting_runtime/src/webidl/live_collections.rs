@@ -1,0 +1,675 @@
+//! Live `NodeList` (`Node.childNodes`) and live `HTMLCollection`
+//! (`ParentNode.children`, `getElementsByTagName`, `getElementsByTagNameNS`,
+//! `getElementsByClassName`) backing helpers.
+
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::domcore_node_d2::{nid_val, ops_obj, wrap_elem, wrap_node};
+use super::finalize_window::{make_native_fn, RawCb};
+use super::value_families::object_create;
+
+pub(crate) fn live_collections_external_refs() -> [RawCb; 7] {
+    [
+        cb_nl_proxy_get,
+        cb_nl_proxy_has,
+        cb_nl_proxy_ownkeys,
+        cb_nl_proxy_gopd,
+        cb_nl_proxy_set,
+        cb_nl_proxy_defprop,
+        cb_nl_proxy_delprop,
+    ]
+}
+
+fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn parse_array_index(s: &str) -> Option<u32> {
+    if s == "0" {
+        return Some(0);
+    }
+    let b = s.as_bytes();
+    if b.is_empty() || b[0] == b'0' || !b.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = s.parse::<u64>().ok()?;
+    if n < 4_294_967_295 {
+        Some(n as u32)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_html_document(scope: &mut v8::PinScope<'_, '_>, doc: Local<v8::Object>) -> bool {
+    if let Some(ct) = get_prop(scope, doc, "_contentType").filter(|v| v.is_string()) {
+        return ct.to_rust_string_lossy(scope) == "text/html";
+    }
+    if let Some(ct) = get_prop(scope, doc, "contentType").filter(|v| v.is_string()) {
+        return ct.to_rust_string_lossy(scope) == "text/html";
+    }
+    true
+}
+
+fn owner_node_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if get_prop(scope, owner, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+        return Some(owner);
+    }
+    get_prop(scope, owner, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+}
+
+/// Live children of any Node (DomTree-backed via `_nid`, or detached JS-backed).
+pub(crate) fn live_children_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Value>> {
+    let nid = nid_val(scope, owner);
+    let mut out = Vec::new();
+    if nid.is_number() {
+        if let Some(ids) = ops_obj(scope, global)
+            .and_then(|ops| call_method(scope, ops, "op_child_nodes", &[nid]))
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            for i in 0..ids.length() {
+                if let Some(id_v) = ids.get_index(scope, i) {
+                    let w = wrap_node(scope, global, id_v);
+                    if w.boolean_value(scope) {
+                        out.push(w);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    // Detached/JS-backed Document or Node (e.g. DOMParser document without _nid)
+    if let Some(arr) =
+        get_prop(scope, owner, "_children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        for i in 0..arr.length() {
+            if let Some(v) = arr.get_index(scope, i) {
+                if !v.is_null_or_undefined() {
+                    out.push(v);
+                }
+            }
+        }
+        return out;
+    }
+    if get_prop(scope, owner, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+        if let Some(dt) = get_prop(scope, owner, "doctype").filter(|v| v.is_object()) {
+            out.push(dt);
+        }
+        if let Some(de) = get_prop(scope, owner, "documentElement").filter(|v| v.is_object()) {
+            out.push(de);
+        }
+    }
+    out
+}
+
+fn nl_owner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let pk = priv_key(scope, "diting#nl-owner");
+    obj.get_private(scope, pk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+pub(crate) fn live_nodelist_len(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+) -> Option<u32> {
+    let owner = nl_owner(scope, this)?;
+    let global = scope.get_current_context().global(scope);
+    Some(live_children_of(scope, global, owner).len() as u32)
+}
+
+fn reflect_call<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    method: &str,
+    call_args: &[Local<'_, v8::Value>],
+) -> Option<Local<'s, v8::Value>> {
+    let refl =
+        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    call_method(scope, refl, method, call_args)
+}
+
+pub(crate) fn install_live_nodelist_handler(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let handler = v8::Object::new(scope);
+    for (tname, cb, len) in [
+        ("get", cb_nl_proxy_get as RawCb, 3),
+        ("has", cb_nl_proxy_has as RawCb, 2),
+        ("ownKeys", cb_nl_proxy_ownkeys as RawCb, 1),
+        ("getOwnPropertyDescriptor", cb_nl_proxy_gopd as RawCb, 2),
+        ("set", cb_nl_proxy_set as RawCb, 4),
+        ("defineProperty", cb_nl_proxy_defprop as RawCb, 3),
+        ("deleteProperty", cb_nl_proxy_delprop as RawCb, 2),
+    ] {
+        if let Some(f) = make_native_fn(scope, cb, tname, len, None) {
+            set_prop(scope, handler, tname, f.into());
+        }
+    }
+    let pk = priv_key(scope, "diting#nl-handler");
+    global.set_private(scope, pk, handler.into());
+}
+
+pub(crate) fn get_or_create_child_nodes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let cache_k = priv_key(scope, "diting#child-nodes");
+    if let Some(cached) = owner.get_private(scope, cache_k) {
+        if cached.is_object() {
+            return Some(cached);
+        }
+    }
+    let nl_proto = get_prop(scope, global, "NodeList")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let handler_k = priv_key(scope, "diting#nl-handler");
+    let handler = global
+        .get_private(scope, handler_k)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let target = object_create(scope, nl_proto)?;
+    let owner_k = priv_key(scope, "diting#nl-owner");
+    target.set_private(scope, owner_k, owner.into());
+    let proxy = super::dispatch::new_platform_proxy(scope, target, handler)?;
+    let pv: Local<'s, v8::Value> = proxy.into();
+    proxy.set_private(scope, owner_k, owner.into());
+    owner.set_private(scope, cache_k, pv);
+    Some(pv)
+}
+
+unsafe extern "C" fn cb_nl_proxy_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let prop = args.get(1);
+    let receiver = args.get(2);
+    let global = scope.get_current_context().global(scope);
+    if prop.is_string() {
+        let ps = prop.to_rust_string_lossy(scope);
+        if let Some(idx) = parse_array_index(&ps) {
+            if let Some(owner) = nl_owner(scope, target) {
+                let kids = live_children_of(scope, global, owner);
+                if let Some(&v) = kids.get(idx as usize) {
+                    rv.set(v);
+                } else {
+                    rv.set_undefined();
+                }
+                return;
+            }
+        }
+        if ps == "length" {
+            if let Some(owner) = nl_owner(scope, target) {
+                let len = live_children_of(scope, global, owner).len() as u32;
+                rv.set(v8::Integer::new_from_unsigned(scope, len).into());
+                return;
+            }
+        }
+    }
+    if let Some(v) = reflect_call(scope, global, "get", &[target.into(), prop, receiver]) {
+        rv.set(v);
+    }
+}
+
+unsafe extern "C" fn cb_nl_proxy_has(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let prop = args.get(1);
+    let global = scope.get_current_context().global(scope);
+    if prop.is_string() {
+        let ps = prop.to_rust_string_lossy(scope);
+        if let Some(idx) = parse_array_index(&ps) {
+            if let Some(owner) = nl_owner(scope, target) {
+                let len = live_children_of(scope, global, owner).len() as u32;
+                rv.set_bool(idx < len);
+                return;
+            }
+        }
+    }
+    if let Some(v) = reflect_call(scope, global, "has", &[target.into(), prop]) {
+        rv.set(v);
+    }
+}
+
+unsafe extern "C" fn cb_nl_proxy_ownkeys(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let out = v8::Array::new(scope, 0);
+    let mut oi = 0u32;
+    if let Some(owner) = nl_owner(scope, target) {
+        let len = live_children_of(scope, global, owner).len() as u32;
+        for i in 0..len {
+            let s = v8_str(scope, &i.to_string());
+            out.set_index(scope, oi, s.into());
+            oi += 1;
+        }
+    }
+    if let Some(tkeys) = reflect_call(scope, global, "ownKeys", &[target.into()])
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        for i in 0..tkeys.length() {
+            if let Some(k) = tkeys.get_index(scope, i) {
+                if k.is_string() && parse_array_index(&k.to_rust_string_lossy(scope)).is_some() {
+                    continue;
+                }
+                out.set_index(scope, oi, k);
+                oi += 1;
+            }
+        }
+    }
+    rv.set(out.into());
+}
+
+unsafe extern "C" fn cb_nl_proxy_gopd(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let prop = args.get(1);
+    let global = scope.get_current_context().global(scope);
+    if prop.is_string() {
+        let ps = prop.to_rust_string_lossy(scope);
+        if let Some(idx) = parse_array_index(&ps) {
+            if let Some(owner) = nl_owner(scope, target) {
+                let kids = live_children_of(scope, global, owner);
+                if let Some(&val) = kids.get(idx as usize) {
+                    let desc = v8::Object::new(scope);
+                    set_prop(scope, desc, "value", val);
+                    let f = v8::Boolean::new(scope, false);
+                    let t = v8::Boolean::new(scope, true);
+                    set_prop(scope, desc, "writable", f.into());
+                    set_prop(scope, desc, "enumerable", t.into());
+                    set_prop(scope, desc, "configurable", t.into());
+                    rv.set(desc.into());
+                } else {
+                    rv.set_undefined();
+                }
+                return;
+            }
+        }
+    }
+    if let Some(v) = reflect_call(
+        scope,
+        global,
+        "getOwnPropertyDescriptor",
+        &[target.into(), prop],
+    ) {
+        rv.set(v);
+    }
+}
+
+unsafe extern "C" fn cb_nl_proxy_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let prop = args.get(1);
+    if prop.is_string() && parse_array_index(&prop.to_rust_string_lossy(scope)).is_some() {
+        rv.set_bool(false);
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(v) = reflect_call(
+        scope,
+        global,
+        "set",
+        &[args.get(0), prop, args.get(2), args.get(3)],
+    ) {
+        rv.set(v);
+    }
+}
+
+unsafe extern "C" fn cb_nl_proxy_defprop(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let prop = args.get(1);
+    if prop.is_string() && parse_array_index(&prop.to_rust_string_lossy(scope)).is_some() {
+        rv.set_bool(false);
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(v) = reflect_call(
+        scope,
+        global,
+        "defineProperty",
+        &[args.get(0), prop, args.get(2)],
+    ) {
+        rv.set(v);
+    }
+}
+
+unsafe extern "C" fn cb_nl_proxy_delprop(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let prop = args.get(1);
+    if prop.is_string() && parse_array_index(&prop.to_rust_string_lossy(scope)).is_some() {
+        rv.set_bool(false);
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(v) = reflect_call(scope, global, "deleteProperty", &[args.get(0), prop]) {
+        rv.set(v);
+    }
+}
+
+// ============================================================================
+// Live HTMLCollection queries (children, tagName, tagNameNS, className)
+// ============================================================================
+
+fn collect_descendant_elements<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let nid = nid_val(scope, root);
+    let mut out = Vec::new();
+    if nid.is_number() {
+        if let Some(ops) = ops_obj(scope, global) {
+            let star = v8_str(scope, "*");
+            if let Some(raw_ids) = call_method(scope, ops, "op_query_selector_all", &[nid, star.into()]) {
+                let raw_arr: Local<v8::Value> = if raw_ids.boolean_value(scope) {
+                    raw_ids
+                } else {
+                    v8::Array::new(scope, 0).into()
+                };
+                let vis = call_global(scope, global, "_parserVisibleIds", &[raw_arr])
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .unwrap_or_else(|| v8::Array::new(scope, 0));
+                for i in 0..vis.length() {
+                    if let Some(iv) = vis.get_index(scope, i) {
+                        let w = wrap_elem(scope, global, iv);
+                        if let Ok(eo) = Local::<v8::Object>::try_from(w) {
+                            out.push(eo);
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+    }
+    // Fallback tree walk for detached/non-DomTree roots (e.g. DOMParser doc)
+    let mut stack: Vec<Local<'s, v8::Object>> = Vec::new();
+    let kids = live_children_of(scope, global, root);
+    for v in kids.into_iter().rev() {
+        if let Ok(o) = Local::<v8::Object>::try_from(v) {
+            stack.push(o);
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        if get_prop(scope, cur, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+            out.push(cur);
+            let sub = live_children_of(scope, global, cur);
+            for v in sub.into_iter().rev() {
+                if let Ok(o) = Local::<v8::Object>::try_from(v) {
+                    stack.push(o);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn elem_qualified_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> String {
+    let ln = get_prop(scope, el, "localName")
+        .filter(|v| !v.is_null_or_undefined())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let pfx = get_prop(scope, el, "prefix")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty());
+    match pfx {
+        Some(p) => format!("{p}:{ln}"),
+        None => ln,
+    }
+}
+
+fn split_ascii_ws(s: &str) -> Vec<&str> {
+    s.split(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '))
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+pub(crate) fn eval_live_spec<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    st: Local<'_, v8::Object>,
+    spec: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    let owner = get_prop(scope, st, "owner").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let global = scope.get_current_context().global(scope);
+    let kind = get_prop(scope, spec, "kind")?.to_rust_string_lossy(scope);
+    let out = v8::Array::new(scope, 0);
+    let mut oi = 0u32;
+    match kind.as_str() {
+        "children" => {
+            let nid = nid_val(scope, owner);
+            if nid.is_number() {
+                if let Some(ids) = ops_obj(scope, global)
+                    .and_then(|ops| call_method(scope, ops, "op_element_children", &[nid]))
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    for i in 0..ids.length() {
+                        if let Some(id_v) = ids.get_index(scope, i) {
+                            let w = wrap_elem(scope, global, id_v);
+                            if w.boolean_value(scope) {
+                                out.set_index(scope, oi, w);
+                                oi += 1;
+                            }
+                        }
+                    }
+                    return Some(out);
+                }
+            }
+            for child in live_children_of(scope, global, owner) {
+                if let Ok(co) = Local::<v8::Object>::try_from(child) {
+                    if get_prop(scope, co, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
+                    {
+                        out.set_index(scope, oi, co.into());
+                        oi += 1;
+                    }
+                }
+            }
+            Some(out)
+        }
+        "tagName" => {
+            let qn = get_prop(scope, spec, "a0")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let elems = collect_descendant_elements(scope, global, owner);
+            if qn == "*" {
+                for el in elems {
+                    out.set_index(scope, oi, el.into());
+                    oi += 1;
+                }
+                return Some(out);
+            }
+            let is_html_doc = owner_node_doc(scope, global, owner)
+                .map(|d| is_html_document(scope, d))
+                .unwrap_or(true);
+            let qn_ascii_lower = qn.to_ascii_lowercase();
+            for el in elems {
+                let ns = get_prop(scope, el, "namespaceURI")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope));
+                let el_qn = elem_qualified_name(scope, el);
+                let matched = if is_html_doc && ns.as_deref() == Some("http://www.w3.org/1999/xhtml")
+                {
+                    el_qn == qn_ascii_lower
+                } else {
+                    el_qn == qn
+                };
+                if matched {
+                    out.set_index(scope, oi, el.into());
+                    oi += 1;
+                }
+            }
+            Some(out)
+        }
+        "tagNameNS" => {
+            let ns_raw = get_prop(scope, spec, "a0");
+            let want_ns: Option<String> = match ns_raw {
+                Some(v) if !v.is_null_or_undefined() => {
+                    let s = v.to_rust_string_lossy(scope);
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                }
+                _ => None,
+            };
+            let want_ln = get_prop(scope, spec, "a1")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let ns_wild = want_ns.as_deref() == Some("*");
+            let ln_wild = want_ln == "*";
+            let elems = collect_descendant_elements(scope, global, owner);
+            for el in elems {
+                let el_ns = get_prop(scope, el, "namespaceURI")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| !s.is_empty());
+                let ns_ok = ns_wild || el_ns == want_ns;
+                if !ns_ok {
+                    continue;
+                }
+                let ln_ok = ln_wild
+                    || get_prop(scope, el, "localName")
+                        .filter(|v| v.is_string())
+                        .is_some_and(|v| v.to_rust_string_lossy(scope) == want_ln);
+                if ln_ok {
+                    out.set_index(scope, oi, el.into());
+                    oi += 1;
+                }
+            }
+            Some(out)
+        }
+        "className" => {
+            let raw = get_prop(scope, spec, "a0")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let tokens = split_ascii_ws(&raw);
+            if tokens.is_empty() {
+                return Some(out);
+            }
+            let quirks = owner_node_doc(scope, global, owner)
+                .and_then(|d| get_prop(scope, d, "compatMode"))
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat");
+            let elems = collect_descendant_elements(scope, global, owner);
+            let class_k = v8_str(scope, "class");
+            for el in elems {
+                let cls_str = call_method(scope, el, "getAttribute", &[class_k.into()])
+                    .filter(|v| !v.is_null_or_undefined())
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let el_tokens = split_ascii_ws(&cls_str);
+                let matched = if quirks {
+                    tokens
+                        .iter()
+                        .all(|t| el_tokens.iter().any(|et| et.eq_ignore_ascii_case(t)))
+                } else {
+                    tokens.iter().all(|t| el_tokens.contains(t))
+                };
+                if matched {
+                    out.set_index(scope, oi, el.into());
+                    oi += 1;
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn make_live_html_collection<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+    kind: &str,
+    a0: Option<Local<'_, v8::Value>>,
+    a1: Option<Local<'_, v8::Value>>,
+) -> Option<Local<'s, v8::Value>> {
+    let spec = v8::Object::new(scope);
+    let kv = v8_str(scope, kind);
+    set_prop(scope, spec, "kind", kv.into());
+    if let Some(v0) = a0 {
+        set_prop(scope, spec, "a0", v0);
+    }
+    if let Some(v1) = a1 {
+        set_prop(scope, spec, "a1", v1);
+    }
+    let empty = v8::Array::new(scope, 0);
+    let hk = v8_str(scope, "html");
+    call_global(
+        scope,
+        global,
+        "__diting_mkCollection",
+        &[empty.into(), hk.into(), owner.into(), spec.into()],
+    )
+}
+
+pub(crate) fn get_or_create_live_children<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let cache_k = priv_key(scope, "diting#children");
+    if let Some(cached) = owner.get_private(scope, cache_k) {
+        if cached.is_object() {
+            return Some(cached);
+        }
+    }
+    let col = make_live_html_collection(scope, global, owner, "children", None, None)?;
+    owner.set_private(scope, cache_k, col);
+    Some(col)
+}

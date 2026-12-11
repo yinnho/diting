@@ -14,7 +14,7 @@ use super::domcore_doc_impl_d2::{
 };
 use super::domcore_elem_query_d2::{query_selector_all_on, query_selector_on};
 use super::domcore_node_d2::{dom_checked, nid_val, ops_obj, wrap_elem, wrap_node};
-use super::finalize_window::{make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_values_d1q::{svg_throw_dom, svg_throw_type};
 
@@ -85,13 +85,26 @@ pub(super) unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackIn
             &[this.into(), nv_null.into()],
         );
     }
+    if let (Some(ldesc), Some(oc)) = (
+        get_prop(scope, global, "__diting_docLocDesc").filter(|v| v.is_object()),
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) {
+        let lk = v8_str(scope, "location");
+        let _ = call_method(scope, oc, "defineProperty", &[this.into(), lk.into(), ldesc]);
+    }
     hide_own_underscore_props(scope, this);
 }
 
 pub(super) unsafe extern "C" fn cb_doc_loc_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if get_prop(scope, args.this(), "_detachedDoc").is_some_and(|v| v.boolean_value(scope)) {
+        rv.set_null();
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     if let Some(loc) = get_prop(scope, global, "location") {
         rv.set(loc);
@@ -226,12 +239,9 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set(wrap_elem(scope, global, nv.into()));
         }
         1 => {
-            let de = get_prop(scope, this, "documentElement").filter(|v| v.boolean_value(scope));
-            let arr = v8::Array::new(scope, if de.is_some() { 1 } else { 0 });
-            if let Some(d) = de {
-                arr.set_index(scope, 0, d);
-            }
-            if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[arr.into()]) {
+            if let Some(col) =
+                super::live_collections::get_or_create_live_children(scope, global, this)
+            {
                 rv.set(col);
             }
         }
@@ -279,42 +289,27 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set_null();
         }
         7 => {
-            if let Some(dt) = get_prop(scope, this, "_doctype").filter(|v| !v.is_undefined()) {
-                rv.set(dt);
-                return;
-            }
-            if is_detached {
-                rv.set_null();
-                return;
-            }
-            let cmd = v8_str(scope, "document_doctype");
-            let info_o = call_global(scope, global, "_domParse", &[cmd.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let built: Local<v8::Value> = if let Some(io) = info_o {
-                if let Some(nm) = get_prop(scope, io, "name").filter(|v| v.boolean_value(scope)) {
-                    let nid_v = get_prop(scope, io, "nodeId")
-                        .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
-                    let pub_v = get_prop(scope, io, "publicId")
-                        .filter(|v| v.boolean_value(scope))
-                        .unwrap_or_else(|| v8_str(scope, "").into());
-                    let sys_v = get_prop(scope, io, "systemId")
-                        .filter(|v| v.boolean_value(scope))
-                        .unwrap_or_else(|| v8_str(scope, "").into());
-                    get_prop(scope, global, "__diting_dtCtorSlot")
-                        .and_then(|sv| read_patch_slot(scope, sv))
-                        .or_else(|| get_prop(scope, global, "DocumentType"))
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        .and_then(|dtc| dtc.new_instance(scope, &[nid_v, nm, pub_v, sys_v]))
-                        .map(|o| o.into())
-                        .unwrap_or_else(|| v8::null(scope).into())
-                } else {
-                    v8::null(scope).into()
+            if let Some(kids) = get_prop(scope, this, "childNodes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let len = get_prop(scope, kids, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..len {
+                    if let Some(ch) = kids
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        if get_prop(scope, ch, "nodeType").and_then(|v| v.int32_value(scope))
+                            == Some(10)
+                        {
+                            rv.set(ch.into());
+                            return;
+                        }
+                    }
                 }
-            } else {
-                v8::null(scope).into()
-            };
-            def_own_hidden(scope, this, "_doctype", built);
-            rv.set(built);
+            }
+            rv.set_null();
         }
         8 => {
             if is_detached {
@@ -479,9 +474,16 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 return;
             }
             let impl_o = v8::Object::new(scope);
+            if let Some(di_proto) = get_prop(scope, global, "DOMImplementation")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .filter(|v| v.is_object())
+            {
+                let _ = impl_o.set_prototype(scope, di_proto);
+            }
             for (mname, arity, mode) in [
-                ("createHTMLDocument", 1, 0),
-                ("createDocument", 3, 1),
+                ("createHTMLDocument", 0, 0),
+                ("createDocument", 2, 1),
                 ("createDocumentType", 3, 2),
                 ("hasFeature", 0, 3),
             ] {
@@ -645,41 +647,70 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
     let deep = args.get(0).boolean_value(scope);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    v8::tc_scope!(let tc, scope);
-    let has_de = get_prop(tc, this, "documentElement").is_some_and(|v| v.is_object());
-    let src = if deep && has_de {
-        get_prop(tc, this, "documentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|de| get_prop(tc, de, "outerHTML"))
-            .and_then(|v| v.to_string(tc))
-            .map(|s| format!("<!DOCTYPE html>{}", s.to_rust_string_lossy(tc)))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let res = get_prop(tc, global, "DOMParser")
+    let ct = doc_content_type_str(scope, global, this);
+    let is_xml_doc = get_prop(scope, global, "XMLDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| this.instance_of(scope, c))
+        .unwrap_or(false);
+    let Some(doc_ctor) = get_prop(scope, global, "Document")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|dp_ctor| dp_ctor.new_instance(tc, &[]))
-        .and_then(|dp| {
-            let sv = v8_str(tc, &src);
-            let mt = v8_str(tc, "text/html");
-            call_method(tc, dp, "parseFromString", &[sv.into(), mt.into()])
-        });
-    if tc.has_caught() {
-        tc.reset();
+    else {
         rv.set_null();
-    } else if let Some(d) = res {
-        if !deep || !has_de {
-            if let Ok(doc_o) = Local::<v8::Object>::try_from(d) {
-                if let Some(de) = get_prop(tc, doc_o, "documentElement").filter(|v| v.is_object()) {
-                    let _ = call_method(tc, doc_o, "removeChild", &[de]);
+        return;
+    };
+    let Some(cloned) = doc_ctor.new_instance(scope, &[]) else {
+        rv.set_null();
+        return;
+    };
+    if is_xml_doc {
+        if let Some(xp) = get_prop(scope, global, "XMLDocument")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .filter(|v| v.is_object())
+        {
+            let _ = cloned.set_prototype(scope, xp);
+        }
+    }
+    let ctv = v8_str(scope, &ct);
+    def_own_hidden(scope, cloned, "_contentType", ctv.into());
+    if deep {
+        if let Some(kids) = get_prop(scope, this, "childNodes")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, kids, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            let bt = v8::Boolean::new(scope, true);
+            for i in 0..len {
+                let Some(ch) = kids
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    continue;
+                };
+                let nt = get_prop(scope, ch, "nodeType")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                let cloned_child: Option<Local<v8::Value>> = if nt == 10 {
+                    let nm = get_prop(scope, ch, "name").unwrap_or_else(|| v8_str(scope, "").into());
+                    let pb = get_prop(scope, ch, "publicId")
+                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let sy = get_prop(scope, ch, "systemId")
+                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    get_prop(scope, cloned, "implementation")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|imp| call_method(scope, imp, "createDocumentType", &[nm, pb, sy]))
+                } else {
+                    call_method(scope, ch, "cloneNode", &[bt.into()])
+                };
+                if let Some(cc) = cloned_child.filter(|v| v.is_object()) {
+                    let _ = super::face_d1q::adopt_node_impl(scope, global, cloned, cc);
+                    let _ = call_method(scope, cloned, "appendChild", &[cc]);
                 }
             }
         }
-        rv.set(d);
-    } else {
-        rv.set_null();
     }
+    rv.set(cloned.into());
 }
 
 // mode: 0 = getElementById, 1 = querySelector, 2 = querySelectorAll, 3 = getElementsByName
@@ -789,24 +820,55 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
         return;
     };
     let raw = ts.to_rust_string_lossy(scope);
-    let (lv, is_template) = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+    if !super::dom_names::is_valid_element_name(&raw) {
+        svg_throw_dom(
+            scope,
+            &format!("Failed to execute 'createElement' on 'Document': The tag name provided ('{raw}') is not a valid name."),
+            "InvalidCharacterError",
+        );
+        return;
+    }
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let ct = doc_content_type_str(scope, global, this);
+    let is_html_doc = ct == "text/html";
+    let use_html_ns = is_html_doc || ct == "application/xhtml+xml";
+    let (lv, is_template) = if is_html_doc && raw.bytes().any(|b| b.is_ascii_uppercase()) {
         let lower = raw.to_ascii_lowercase();
         let is_tpl = lower == "template";
         (v8_str(scope, &lower), is_tpl)
     } else {
-        (ts, raw == "template")
+        (ts, use_html_ns && raw == "template")
     };
-    let global = scope.get_current_context().global(scope);
     let Some(ops) = ops_obj(scope, global) else {
         return;
     };
-    let xns = v8_str(scope, "http://www.w3.org/1999/xhtml");
-    let Some(nid_v) = call_method(scope, ops, "op_create_element", &[lv.into(), xns.into()]) else {
+    let ns_v = v8_str(
+        scope,
+        if use_html_ns {
+            "http://www.w3.org/1999/xhtml"
+        } else {
+            ""
+        },
+    );
+    let Some(nid_v) = call_method(scope, ops, "op_create_element", &[lv.into(), ns_v.into()])
+    else {
         return;
     };
-    let el_v = call_global(scope, global, "_wrapEl", &[nid_v, lv.into()])
-        .unwrap_or_else(|| v8::null(scope).into());
-    finish_created_elem(scope, global, args.this(), el_v, is_template);
+    let el_v = if use_html_ns {
+        call_global(scope, global, "_wrapEl", &[nid_v, lv.into()])
+            .unwrap_or_else(|| v8::null(scope).into())
+    } else {
+        wrap_elem(scope, global, nid_v)
+    };
+    if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this.into())) {
+        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, od, "set", &[el_v, this.into()]);
+        }
+    }
+    finish_created_elem(scope, global, this, el_v, is_template);
     rv.set(el_v);
 }
 
@@ -817,18 +879,25 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let ns_arg = args.get(0);
-    let ns_s = if ns_arg.is_null_or_undefined() {
-        v8_str(scope, "")
+    let ns_opt = if ns_arg.is_null_or_undefined() {
+        None
     } else {
         let Some(s) = ns_arg.to_string(scope) else {
             return;
         };
-        s
+        Some(s.to_rust_string_lossy(scope))
     };
     let Some(ts) = args.get(1).to_string(scope) else {
         return;
     };
     let name_rust = ts.to_rust_string_lossy(scope);
+    let Some((norm_ns, pfx_opt, lname)) =
+        super::dom_names::validate_and_extract_element(scope, ns_opt, &name_rust)
+    else {
+        return;
+    };
+    let ns_s = v8_str(scope, norm_ns.as_deref().unwrap_or(""));
+    let this = args.this();
     let global = scope.get_current_context().global(scope);
     let Some(ops) = ops_obj(scope, global) else {
         return;
@@ -839,21 +908,26 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
     };
     let el_v = wrap_elem(scope, global, nid_v);
     if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
-        if let Some((pfx, lname)) = name_rust.split_once(':') {
-            if !pfx.is_empty() {
-                let pv = v8_str(scope, pfx);
-                let lnv = v8_str(scope, lname);
-                set_prop(scope, el_o, "_pfx", pv.into());
-                set_prop(scope, el_o, "_lname", lnv.into());
-            }
+        if let Some(pfx) = pfx_opt {
+            let pv = v8_str(scope, &pfx);
+            def_own_hidden(scope, el_o, "_pfx", pv.into());
+        }
+        let lnv = v8_str(scope, &lname);
+        def_own_hidden(scope, el_o, "_lname", lnv.into());
+    }
+    if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this.into())) {
+        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, od, "set", &[el_v, this.into()]);
         }
     }
     finish_created_elem(
         scope,
         global,
-        args.this(),
+        this,
         el_v,
-        name_rust.eq_ignore_ascii_case("template"),
+        norm_ns.as_deref() == Some("http://www.w3.org/1999/xhtml") && lname == "template",
     );
     rv.set(el_v);
 }
