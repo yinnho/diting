@@ -606,6 +606,14 @@ pub enum SessionCommand {
             Result<Option<diting::diting_browser::page::StoredResponseBody>, String>,
         >,
     },
+    /// Keep a response body under a CDP-minted wire request id so
+    /// `Network.getResponseBody` can serve CDP-side media/track loads.
+    StoreResponseBody {
+        request_id: String,
+        body: Vec<u8>,
+        content_type: Option<String>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Request body (POST/PUT/PATCH) kept for `Network.getRequestPostData`.
     RequestPostData {
         request_id: String,

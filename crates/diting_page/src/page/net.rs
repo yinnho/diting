@@ -464,7 +464,14 @@ impl Page {
         request_id
     }
 
-    fn store_response_body(&mut self, request_id: String, body: &[u8], content_type: Option<&str>) {
+    /// Keep `body` under an externally minted request id (CDP-side media/track
+    /// loads whose `Network.*` events carry their own wire id).
+    pub fn store_response_body(
+        &mut self,
+        request_id: String,
+        body: &[u8],
+        content_type: Option<&str>,
+    ) {
         let max_entries = response_body_entry_limit();
         let max_bytes = response_body_byte_limit();
         let max_total_bytes = response_body_total_byte_limit();

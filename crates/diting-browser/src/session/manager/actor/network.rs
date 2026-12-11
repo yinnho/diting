@@ -136,6 +136,19 @@ impl SessionActor {
         let _ = reply.send(Ok(self.page.inner.get_response_body(&request_id)));
     }
 
+    pub(super) fn on_store_response_body(
+        &mut self,
+        request_id: String,
+        body: Vec<u8>,
+        content_type: Option<String>,
+        reply: oneshot::Sender<Result<(), String>>,
+    ) {
+        self.page
+            .inner
+            .store_response_body(request_id, &body, content_type.as_deref());
+        let _ = reply.send(Ok(()));
+    }
+
     pub(super) fn on_request_post_data(
         &mut self,
         request_id: String,

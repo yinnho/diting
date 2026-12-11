@@ -470,6 +470,7 @@ pub(super) fn session_thread(
                         SessionCommand::ReleaseObject { object_id, parts, reply } => actor.on_release_object(object_id, parts, reply).await,
                         SessionCommand::Subscribe { sink, reply } => actor.on_subscribe(sink, reply),
                         SessionCommand::ResponseBody { request_id, reply } => actor.on_response_body(request_id, reply),
+                        SessionCommand::StoreResponseBody { request_id, body, content_type, reply } => actor.on_store_response_body(request_id, body, content_type, reply),
                         SessionCommand::RequestPostData { request_id, reply } => actor.on_request_post_data(request_id, reply),
                         SessionCommand::LoadNetworkResource { url, reply } => actor.on_load_network_resource(url, reply).await,
                         SessionCommand::LoadAppManifest { url, reply } => actor.on_load_app_manifest(url, reply).await,

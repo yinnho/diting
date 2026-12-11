@@ -53,6 +53,17 @@ fn broadcast_net(hub: &Hub, target: &str, method: &str, params: Value) {
         .filter(|slot| slot.on(target) && (slot.network_on || slot.fetch_on))
         .map(|slot| (slot.client, hub.level(Some(&slot.id))))
         .collect();
+    if method == "Network.responseReceived" {
+        if let Some(rid) = params.get("requestId").and_then(Value::as_str) {
+            for slot in hub.sessions.values() {
+                if slot.on(target) && slot.network_on {
+                    if let Ok(mut seen) = slot.network_seen_ids.lock() {
+                        seen.insert(rid.to_string());
+                    }
+                }
+            }
+        }
+    }
     for (client, level) in sessions {
         deliver(hub, &mut out, 0, (client, level), method, params.clone());
     }
@@ -203,7 +214,7 @@ async fn run_media_load(
                     &cur_url,
                     status,
                     &headers,
-                    body.len(),
+                    &body,
                     net_type,
                 )
                 .await;
@@ -266,7 +277,7 @@ async fn run_media_load(
                             &cur_url,
                             status,
                             &headers,
-                            body.len(),
+                            &body,
                             net_type,
                         )
                         .await;
@@ -426,7 +437,7 @@ async fn run_media_load(
         &cur_url,
         final_status,
         &final_headers,
-        final_body.len(),
+        &final_body,
         net_type,
     )
     .await;
@@ -456,6 +467,8 @@ async fn emit_request_if_needed(
         return;
     }
     page.announced_order.push_back(network_id.to_string());
+    // A later Fetch response-stage pause must not announce hop 0 again.
+    page.announced_req_hops.insert(network_id.to_string(), 1);
     let now = now_secs();
     broadcast_net(
         &guard,
@@ -493,9 +506,29 @@ async fn emit_response_and_finish(
     url: &str,
     status: u16,
     headers: &HashMap<String, String>,
-    body_len: usize,
+    body: &[u8],
     net_type: &str,
 ) {
+    let body_len = body.len();
+    let engine = {
+        let guard = hub.lock().await;
+        guard.pages.get(target_id).map(|p| p.engine_session.clone())
+    };
+    if let Some(engine) = engine {
+        let content_type = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone());
+        let stored = body.to_vec();
+        let rid = network_id.to_string();
+        let _ = send_command(&engine, |reply| SessionCommand::StoreResponseBody {
+            request_id: rid,
+            body: stored,
+            content_type,
+            reply,
+        })
+        .await;
+    }
     let guard = hub.lock().await;
     if !guard.pages.contains_key(target_id) {
         return;
@@ -739,7 +772,7 @@ async fn run_parser_media_item(
                             &cur_url,
                             status,
                             &headers,
-                            body.len(),
+                            &body,
                             &net_type,
                         )
                         .await;
@@ -898,7 +931,7 @@ async fn run_parser_media_item(
         &cur_url,
         final_status,
         &final_headers,
-        final_body.len(),
+        &final_body,
         &net_type,
     )
     .await;

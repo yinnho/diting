@@ -400,6 +400,46 @@ pub(super) async fn disconnect_sessions(
                 continue;
             }
         }
+        // Runaway JS parks the session actor, so a queued command would never
+        // run and the detach reply would hang: use the V8 interrupt IO lane.
+        if crate::session::pause_eval::is_active_js(engine) {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            let queued = crate::session::pause_eval::dispatch_inspector_interrupt(
+                engine,
+                diting::diting_js::InspectorCommand {
+                    call_id,
+                    message: framed.clone(),
+                    reply: reply_tx,
+                },
+            );
+            if queued.is_ok() {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match reply_rx.try_recv() {
+                        Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
+                    if !crate::session::pause_eval::is_active_js(engine) {
+                        if crate::session::pause_eval::take_queued_interrupt(engine, call_id)
+                            .is_some()
+                        {
+                            let _ = send_command(engine, |reply| SessionCommand::V8Inspector {
+                                call_id,
+                                message: framed.clone(),
+                                reply,
+                            })
+                            .await;
+                        }
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                continue;
+            }
+        }
         let _ = send_command(engine, |reply| SessionCommand::V8Inspector {
             call_id,
             message: framed,

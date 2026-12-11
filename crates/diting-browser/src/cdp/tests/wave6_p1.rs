@@ -436,6 +436,14 @@ async fn p1_3_mixed_redirect_form_text_plain_response_pause_continue_fail_and_at
             .run("Page.navigate", json!({ "url": form_url }), Some(&session))
             .await;
         client.events.clear();
+        // Re-announce the freshly committed document's main world: the
+        // navigation's own `executionContextCreated` was just cleared.
+        client
+            .run("Runtime.disable", json!({}), Some(&session))
+            .await;
+        client
+            .run("Runtime.enable", json!({}), Some(&session))
+            .await;
 
         let start_url = format!("http://{addr}/start?mode={mode}");
         let middle_url = format!("http://{addr}/middle?mode={mode}");
@@ -590,7 +598,12 @@ async fn p1_3_mixed_redirect_form_text_plain_response_pause_continue_fail_and_at
                 .unwrap_or("");
             assert_eq!(last_hist_url, final_url);
         } else if mode == "attach" {
-            let ctx_before = main_context(&client);
+            let ctx_before = pre_events
+                .iter()
+                .rev()
+                .find(|e| e["method"] == "Runtime.executionContextCreated")
+                .and_then(|e| e["params"]["context"]["id"].as_i64())
+                .expect("an execution context was announced");
             client
                 .run(
                     "Fetch.continueResponse",
