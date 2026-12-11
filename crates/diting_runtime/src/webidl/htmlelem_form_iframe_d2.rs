@@ -229,6 +229,35 @@ fn read_control_val(
     el_get_attr(scope, f, "value").unwrap_or_default()
 }
 
+/// Finds the `<iframe name=...>` element registered on this window whose
+/// `name` matches a form `target` (the browsing-context name lookup).
+fn find_named_iframe_element<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    want: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let doc = get_prop(scope, global, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let sel = v8_str(scope, "iframe");
+    let frames = call_method(scope, doc, "querySelectorAll", &[sel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let n = get_prop(scope, frames, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..n {
+        let Some(el) = frames
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if el_get_attr(scope, el, "name").as_deref() == Some(want) {
+            return Some(el);
+        }
+    }
+    None
+}
+
 fn navigate_form_submit(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -247,10 +276,14 @@ fn navigate_form_submit(
         .or_else(|| el_get_attr(scope, el, "target").filter(|s| !s.is_empty()))
         .unwrap_or_default();
     let target_trim = target.trim();
+    let mut iframe_target: Option<Local<'_, v8::Object>> = None;
     if !target_trim.is_empty() {
         let tl = target_trim.to_ascii_lowercase();
         if !matches!(tl.as_str(), "_self" | "_top" | "_parent") {
-            return;
+            iframe_target = find_named_iframe_element(scope, global, target_trim);
+            if iframe_target.is_none() {
+                return;
+            }
         }
     }
     let action = sub_attr(scope, "formaction")
@@ -286,6 +319,11 @@ fn navigate_form_submit(
         return;
     };
 
+    // A named-iframe target can only be driven through `src` (GET); other
+    // methods would need a request body the frame loader cannot carry.
+    if iframe_target.is_some() && method != "GET" {
+        return;
+    }
     if method == "POST" && enctype == "multipart/form-data" {
         let boundary = "----DitingFormBoundary7ee7f336d2";
         let mut body: Vec<u8> = Vec::new();
@@ -498,12 +536,29 @@ fn navigate_form_submit(
             &[tu.into(), md.into(), bd.into()],
         );
     } else {
+        let target_url_plain = target_url.clone();
         let sep = if target_url.contains('?') { '&' } else { '?' };
         let full = if encoded.is_empty() {
-            target_url
+            target_url_plain.clone()
         } else {
             format!("{target_url}{sep}{encoded}")
         };
+        if let Some(fe) = iframe_target {
+            let fe_url = if target_url_plain.starts_with("about:") {
+                target_url_plain
+            } else {
+                full
+            };
+            let nv = v8_str(scope, &fe_url);
+            let tr = v8::Boolean::new(scope, true);
+            let _ = call_global(
+                scope,
+                global,
+                "__diting_loadIframeSrc",
+                &[fe.into(), nv.into(), tr.into()],
+            );
+            return;
+        }
         let tu = v8_str(scope, &full);
         let md = v8_str(scope, "GET");
         let bd = v8_str(scope, "");

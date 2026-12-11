@@ -46,6 +46,10 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
 
   const originOf = (doc) => {
     try {
+      const wo = String((doc.defaultView || g).origin);
+      if (wo === 'null') return 'null';
+    } catch (e) { /* fall through to the document URL */ }
+    try {
       const u = String(doc.URL);
       if (/^https?:/i.test(u)) return new g.URL(u).origin;
     } catch (e) { /* fall through to the window origin */ }
@@ -298,6 +302,11 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       dom(reqMember(tool, 'description'));
       const origin = dom(reqMember(tool, 'origin'));
       const win = reqMember(tool, 'window');
+      // Opaque origins serialize to "null" and lose their identity, so a tool
+      // whose origin is not a parseable tuple origin can never be targeted.
+      let tupleOrigin = false;
+      try { tupleOrigin = new g.URL(origin).origin !== 'null'; } catch (e) { /* not a URL */ }
+      if (!tupleOrigin) throw dex(`${what}: the tool origin is opaque and cannot be executed.`, 'NotSupportedError');
       if (!isObj(win)) throw new TypeError(`${what}: window is not a Window.`);
       let argText = '{}';
       if (input !== undefined) {

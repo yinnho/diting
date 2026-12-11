@@ -887,6 +887,7 @@ impl Page {
         draft.set_title(&title);
 
         let doc_csp = super::scripts_security::extract_document_csp(&response.headers, &dom);
+        let sandboxed_origin = super::scripts_security::header_sandboxes_origin(&response.headers);
 
         type StylesheetLinkSpec = (String, Option<String>, Option<String>, Option<String>);
         let (media_vp, media_type, media_overrides) = self.media_eval_environment();
@@ -1123,6 +1124,16 @@ impl Page {
         if !doc_csp.is_empty() {
             if let Some(js) = &self.js {
                 js.set_csp(doc_csp);
+            }
+        }
+        if sandboxed_origin {
+            if let Some(js) = self.js.as_mut() {
+                // The sandboxed-origin flag makes `self.origin` the opaque
+                // origin ("null"); the realm reads it back as `window.origin`.
+                let _ = js.execute_script(
+                    "<sandbox>",
+                    "Object.defineProperty(globalThis,'origin',{get:Object.getOwnPropertyDescriptor({get origin(){return 'null'}},'origin').get,set:undefined,enumerable:true,configurable:true});",
+                );
             }
         }
         let realm_ms = t_realm.elapsed().as_micros();

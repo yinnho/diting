@@ -130,6 +130,24 @@ pub(super) fn extract_document_csp(
     csp
 }
 
+/// CSP `sandbox` directive delivered by an HTTP `Content-Security-Policy`
+/// header: the document gets an opaque origin unless the token list carries
+/// `allow-same-origin` (HTML §7.5.2 "sandboxed origin browsing context flag").
+pub(super) fn header_sandboxes_origin(response_headers: &HashMap<String, String>) -> bool {
+    response_headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+        .flat_map(|(_, v)| v.split(','))
+        .any(|policy| {
+            policy.split(';').any(|dir| {
+                let mut toks = dir.split_ascii_whitespace();
+                toks.next()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("sandbox"))
+                    && !toks.any(|t| t.eq_ignore_ascii_case("allow-same-origin"))
+            })
+        })
+}
+
 /// Validate Fetch CORP (`Cross-Origin-Resource-Policy`) and W3C Subresource Integrity
 /// (`integrity="sha256-... sha384-... sha512-..."`) on a fetched subresource response.
 pub(super) fn subresource_passes_corp_and_sri(
