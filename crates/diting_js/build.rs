@@ -253,6 +253,7 @@ fn main() {
         diting_runtime::webidl::install_css_rules(cs, global);
         diting_runtime::webidl::install_adopted_sheets(cs, global);
         diting_runtime::webidl::install_web_api_gaps(cs, global);
+        diting_runtime::webidl::install_datatransfer_fs(cs, global);
         diting_runtime::webidl::install_typedom_math(cs, global);
         diting_runtime::webidl::install_svg_root(cs, global);
         diting_runtime::webidl::install_document_gaps(cs, global);

@@ -401,9 +401,6 @@ fn convert_blob_part(
     global: Local<'_, v8::Object>,
     p: Local<'_, v8::Value>,
 ) -> Option<BlobPart> {
-    if p.is_null_or_undefined() {
-        return Some(BlobPart::Bytes(Vec::new()));
-    }
     if p.is_object() && is_instance_of_global(scope, global, p, "Blob") {
         let obj = Local::<v8::Object>::try_from(p).unwrap();
         return Some(BlobPart::Bytes(read_blob_bytes(scope, obj)));
@@ -440,6 +437,7 @@ fn init_blob_instance(
     this: Local<'_, v8::Object>,
     parts_val: Local<'_, v8::Value>,
     opts_val: Local<'_, v8::Value>,
+    parts_required: bool,
 ) -> bool {
     let opts_obj = if opts_val.is_null_or_undefined() {
         v8::Object::new(scope)
@@ -456,19 +454,67 @@ fn init_blob_instance(
     // Spec left-to-right conversion: parts first (ToString side effects),
     // then opts.endings (read once), then opts.type (read once).
     let mut conv: Vec<BlobPart> = Vec::new();
-    if !parts_val.is_null_or_undefined() {
-        if parts_val.is_string() || !has_symbol_iterator(scope, parts_val) {
+    if !parts_val.is_undefined() || parts_required {
+        if !parts_val.is_object() {
             throw_type_error(
                 scope,
                 "Failed to construct 'Blob': The provided value cannot be converted to a sequence.",
             );
             return false;
         }
-        let Some(items) = collect_iterable(scope, parts_val) else {
+        let parts_obj = Local::<v8::Object>::try_from(parts_val).unwrap();
+        let iter_sym = v8::Symbol::get_iterator(scope);
+        let Some(iter_fn_v) = parts_obj.get(scope, iter_sym.into()) else {
             return false;
         };
-        for p in items {
-            let Some(cp) = convert_blob_part(scope, global, p) else {
+        let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_fn_v) else {
+            throw_type_error(
+                scope,
+                "Failed to construct 'Blob': The provided value cannot be converted to a sequence.",
+            );
+            return false;
+        };
+        let Some(iter_v) = iter_fn.call(scope, parts_val, &[]) else {
+            return false;
+        };
+        let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
+            throw_type_error(
+                scope,
+                "Failed to construct 'Blob': Iterator result is not an object.",
+            );
+            return false;
+        };
+        let Some(next_v) = get_prop(scope, iter_obj, "next") else {
+            return false;
+        };
+        let Ok(next_fn) = Local::<v8::Function>::try_from(next_v) else {
+            throw_type_error(
+                scope,
+                "Failed to construct 'Blob': Iterator 'next' is not callable.",
+            );
+            return false;
+        };
+        loop {
+            let Some(step_v) = next_fn.call(scope, iter_obj.into(), &[]) else {
+                return false;
+            };
+            let Ok(step_obj) = Local::<v8::Object>::try_from(step_v) else {
+                throw_type_error(
+                    scope,
+                    "Failed to construct 'Blob': Iterator result is not an object.",
+                );
+                return false;
+            };
+            let Some(done_v) = get_prop(scope, step_obj, "done") else {
+                return false;
+            };
+            if done_v.boolean_value(scope) {
+                break;
+            }
+            let Some(val) = get_prop(scope, step_obj, "value") else {
+                return false;
+            };
+            let Some(cp) = convert_blob_part(scope, global, val) else {
                 return false;
             };
             conv.push(cp);
@@ -478,7 +524,7 @@ fn init_blob_instance(
     let Some(endings_raw) = get_prop(scope, opts_obj, "endings") else {
         return false;
     };
-    let endings = if endings_raw.is_null_or_undefined() {
+    let endings = if endings_raw.is_undefined() {
         "transparent".to_string()
     } else {
         let Some(s) = endings_raw.to_string(scope) else {
@@ -519,7 +565,7 @@ fn init_blob_instance(
             let Some(type_raw) = get_prop(scope, opts_obj, "type") else {
                 return false;
             };
-            let t_str = if type_raw.is_null_or_undefined() {
+            let t_str = if type_raw.is_undefined() {
                 String::new()
             } else {
                 let Some(s) = type_raw.to_string(scope) else {
@@ -590,7 +636,7 @@ unsafe extern "C" fn cb_blob_ctor(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if init_blob_instance(scope, global, this, args.get(0), args.get(1)) {
+    if init_blob_instance(scope, global, this, args.get(0), args.get(1), false) {
         rv.set(this.into());
     }
 }
@@ -621,7 +667,7 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
         if sn.is_nan() {
             sn = 0.0;
         } else if sn.is_finite() {
-            sn = sn.trunc();
+            sn = sn.round_ties_even();
         }
         if sn < 0.0 {
             (len + sn).max(0.0)
@@ -639,7 +685,7 @@ unsafe extern "C" fn cb_blob_slice(info: *const FunctionCallbackInfo) {
         if en.is_nan() {
             en = 0.0;
         } else if en.is_finite() {
-            en = en.trunc();
+            en = en.round_ties_even();
         }
         if en < 0.0 {
             (len + en).max(0.0)
@@ -792,7 +838,7 @@ unsafe extern "C" fn cb_file_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     };
-    if !init_blob_instance(scope, global, this, args.get(0), opts_obj.into()) {
+    if !init_blob_instance(scope, global, this, args.get(0), opts_obj.into(), true) {
         return;
     }
     if let Some(slot_v) = call_global(scope, global, "__diting_liftSlot", &[this.into()]) {

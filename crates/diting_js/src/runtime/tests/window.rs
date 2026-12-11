@@ -1420,8 +1420,17 @@ async fn window_own_property_face_matches_chrome_truth() {
         .as_array_mut()
         .unwrap()
         .retain(|n| !MISSING.contains(&n.as_str().unwrap()));
-    // WebMCP interfaces the engine ships ahead of the Chrome 157 capture.
-    const AHEAD: &[&str] = &["ModelContext", "ToolActivatedEvent", "ToolCancelEvent"];
+    // WebMCP and File & Directory Entries interfaces the engine ships ahead of
+    // the Chrome 157 headless capture.
+    const AHEAD: &[&str] = &[
+        "ModelContext",
+        "ToolActivatedEvent",
+        "ToolCancelEvent",
+        "FileSystemEntry",
+        "FileSystemFileEntry",
+        "FileSystemDirectoryEntry",
+        "FileSystemDirectoryReader",
+    ];
     let order_e: Vec<_> = engine["order"]
         .as_array()
         .unwrap()

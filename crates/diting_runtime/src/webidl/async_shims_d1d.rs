@@ -10,12 +10,12 @@ use super::broadcast_channel_d1d::{
     cb_ro_disconnect, cb_ro_fire_for, cb_ro_microtask, cb_ro_observe, cb_ro_timer, cb_ro_unobserve,
 };
 pub use super::broadcast_channel_d1d::{install_broadcastchannel, install_resize_observer};
-use super::convert::throw_dom_exception;
+use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of, read_patch_slot};
-use super::value_families::reflect_construct;
+use super::value_families::{is_instance_of_global, reflect_construct};
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
 };
@@ -462,6 +462,137 @@ unsafe extern "C" fn cb_fr_fire(info: *const FunctionCallbackInfo) {
     fr_fire(scope, global, args.this(), &t);
 }
 
+fn fr_schedule_step(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    pack: Local<v8::Array>,
+    step: i32,
+) {
+    let next_pack = v8::Array::new(scope, 6);
+    for i in 0..5 {
+        let v = pack
+            .get_index(scope, i)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        next_pack.set_index(scope, i, v);
+    }
+    let sv = v8::Integer::new(scope, step);
+    next_pack.set_index(scope, 5, sv.into());
+    let Some(cb) = v8::Function::builder_raw(cb_fr_read_tick)
+        .data(next_pack.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    else {
+        return;
+    };
+    let stk = v8::String::new(scope, "setTimeout").unwrap();
+    if let Some(st_fn) = global
+        .get(scope, stk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let zero = v8::Integer::new(scope, 0);
+        if st_fn
+            .call(scope, global.into(), &[cb.into(), zero.into()])
+            .is_some()
+        {
+            return;
+        }
+    }
+    if let Some(res) = v8::PromiseResolver::new(scope) {
+        let p = res.get_promise(scope);
+        let u = v8::undefined(scope);
+        res.resolve(scope, u.into());
+        let _ = p.then(scope, cb);
+    }
+}
+
+fn fr_extract_mime_charset(mime: &str) -> Option<String> {
+    for param in mime.split(';').skip(1) {
+        let trimmed = param.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("charset") {
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn fr_sniff_bom(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        Some("utf-16be")
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        Some("utf-16le")
+    } else if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        Some("utf-8")
+    } else {
+        None
+    }
+}
+
+fn fr_decode_text<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    global: Local<v8::Object>,
+    blob_v: Local<v8::Value>,
+    bytes: Local<v8::Value>,
+    enc_v: Local<v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let tdk = v8::String::new(tc, "TextDecoder").unwrap();
+    let td_ctor = global
+        .get(tc, tdk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let mut head = [0u8; 3];
+    let mut head_len = 0usize;
+    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bytes) {
+        let n = view.byte_length().min(3);
+        head_len = view.copy_contents(&mut head[..n]);
+    }
+    let bom_enc = fr_sniff_bom(&head[..head_len]);
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    if let Some(bom) = bom_enc {
+        candidates.push(bom.to_string());
+    }
+    if !enc_v.is_undefined() && !enc_v.is_null() {
+        let s = enc_v.to_rust_string_lossy(tc);
+        if !s.is_empty() {
+            candidates.push(s);
+        }
+    }
+    if let Ok(b_obj) = Local::<v8::Object>::try_from(blob_v) {
+        let tk = v8::String::new(tc, "type").unwrap();
+        if let Some(tv) = b_obj.get(tc, tk.into()).filter(|v| v.boolean_value(tc)) {
+            let mime = tv.to_rust_string_lossy(tc);
+            if let Some(cs) = fr_extract_mime_charset(&mime) {
+                candidates.push(cs);
+            }
+        }
+    }
+    candidates.push("utf-8".to_string());
+
+    for label in candidates {
+        let enc_arg = v8::String::new(tc, &label).unwrap();
+        let td_opt = {
+            v8::tc_scope!(let inner_tc, tc);
+            let td = td_ctor.new_instance(inner_tc, &[enc_arg.into()]);
+            if inner_tc.has_caught() {
+                inner_tc.reset();
+                None
+            } else {
+                td
+            }
+        };
+        if let Some(td) = td_opt {
+            let dk = v8::String::new(tc, "decode").unwrap();
+            let df = Local::<v8::Function>::try_from(td.get(tc, dk.into())?).ok()?;
+            return df.call(tc, td.into(), &[bytes]);
+        }
+    }
+    None
+}
+
 unsafe extern "C" fn cb_fr_read_tick(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -480,9 +611,10 @@ unsafe extern "C" fn cb_fr_read_tick(info: *const FunctionCallbackInfo) {
         .get_index(scope, 4)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    if !fr_seq_matches(scope, this, seq) {
-        return;
-    }
+    let step = pack
+        .get_index(scope, 5)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let blob_v = pack
         .get_index(scope, 1)
@@ -525,34 +657,56 @@ unsafe extern "C" fn cb_fr_read_tick(info: *const FunctionCallbackInfo) {
             })
         })
         .unwrap_or(0);
-    fr_fire_progress(scope, global, this, "loadstart", true, 0, total);
+
+    if step == 3 {
+        let rsk = v8::String::new(scope, "readyState").unwrap();
+        let sqk = v8::String::new(scope, "_readSeq").unwrap();
+        let rs = this
+            .get(scope, rsk.into())
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        let cur_seq = this
+            .get(scope, sqk.into())
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(-1);
+        if rs != 1 && cur_seq == seq {
+            let loaded = if rs == 2 { total } else { 0 };
+            fr_fire_progress(scope, global, this, "loadend", true, loaded, total);
+        }
+        return;
+    }
+
     if !fr_seq_matches(scope, this, seq) {
         return;
     }
+
+    if step == 0 {
+        fr_fire_progress(scope, global, this, "loadstart", true, 0, total);
+        if !fr_seq_matches(scope, this, seq) {
+            return;
+        }
+        let next_step = if total > 0 { 1 } else { 2 };
+        fr_schedule_step(scope, global, pack, next_step);
+        return;
+    }
+
+    if step == 1 {
+        fr_fire_progress(scope, global, this, "progress", true, total, total);
+        if !fr_seq_matches(scope, this, seq) {
+            return;
+        }
+        fr_schedule_step(scope, global, pack, 2);
+        return;
+    }
+
+    // step == 2: package data, transition readyState to DONE, fire load/error,
+    // then schedule loadend in step 3.
     let mut had_error = false;
     {
         v8::tc_scope!(let tc, scope);
         let res_opt: Option<Local<v8::Value>> = match kind {
-            0 => {
-                // text
-                let tdk = v8::String::new(tc, "TextDecoder").unwrap();
-                let enc_arg = if enc_v.boolean_value(tc) {
-                    enc_v
-                } else {
-                    v8::String::new(tc, "utf-8").unwrap().into()
-                };
-                global
-                    .get(tc, tdk.into())
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    .and_then(|c| c.new_instance(tc, &[enc_arg]))
-                    .and_then(|td| {
-                        let dk = v8::String::new(tc, "decode").unwrap();
-                        let df = Local::<v8::Function>::try_from(td.get(tc, dk.into())?).ok()?;
-                        df.call(tc, td.into(), &[bytes])
-                    })
-            }
+            0 => fr_decode_text(tc, global, blob_v, bytes, enc_v),
             1 => {
-                // binary
                 let bk = v8::String::new(tc, "_bytesToBinaryString").unwrap();
                 global
                     .get(tc, bk.into())
@@ -560,7 +714,6 @@ unsafe extern "C" fn cb_fr_read_tick(info: *const FunctionCallbackInfo) {
                     .and_then(|f| f.call(tc, global.into(), &[bytes]))
             }
             2 => {
-                // dataurl
                 let btype = Local::<v8::Object>::try_from(blob_v)
                     .ok()
                     .and_then(|b| {
@@ -586,7 +739,6 @@ unsafe extern "C" fn cb_fr_read_tick(info: *const FunctionCallbackInfo) {
                 })
             }
             _ => {
-                // arraybuffer
                 let abk = v8::String::new(tc, "_arrayBufferFromBytes").unwrap();
                 global
                     .get(tc, abk.into())
@@ -606,21 +758,14 @@ unsafe extern "C" fn cb_fr_read_tick(info: *const FunctionCallbackInfo) {
     if !fr_seq_matches(scope, this, seq) {
         return;
     }
-    if had_error {
-        let two = v8::Integer::new(scope, 2);
-        call_def_hidden(scope, global, this, "_readyState", two.into());
-        fr_fire_progress(scope, global, this, "error", true, 0, total);
-        fr_fire_progress(scope, global, this, "loadend", true, 0, total);
-        return;
-    }
-    fr_fire_progress(scope, global, this, "progress", true, total, total);
-    if !fr_seq_matches(scope, this, seq) {
-        return;
-    }
     let two = v8::Integer::new(scope, 2);
     call_def_hidden(scope, global, this, "_readyState", two.into());
-    fr_fire_progress(scope, global, this, "load", true, total, total);
-    fr_fire_progress(scope, global, this, "loadend", true, total, total);
+    if had_error {
+        fr_fire_progress(scope, global, this, "error", true, 0, total);
+    } else {
+        fr_fire_progress(scope, global, this, "load", true, total, total);
+    }
+    fr_schedule_step(scope, global, pack, 3);
 }
 
 // kind: 0=text, 1=binary, 2=dataurl, 3=arraybuffer
@@ -630,6 +775,38 @@ unsafe extern "C" fn cb_fr_read_as(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let kind = args.data().int32_value(scope).unwrap_or(0);
+    let meth = match kind {
+        0 => "readAsText",
+        1 => "readAsBinaryString",
+        2 => "readAsDataURL",
+        _ => "readAsArrayBuffer",
+    };
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            &format!("Failed to execute '{meth}' on 'FileReader': 1 argument required, but only 0 present."),
+        );
+        return;
+    }
+    let blob_arg = args.get(0);
+    if !blob_arg.is_object() || !is_instance_of_global(scope, global, blob_arg, "Blob") {
+        throw_type_error(
+            scope,
+            &format!("Failed to execute '{meth}' on 'FileReader': parameter 1 is not of type 'Blob'."),
+        );
+        return;
+    }
+    let enc_arg: Local<v8::Value> = if kind == 0 && args.length() >= 2 && !args.get(1).is_undefined()
+    {
+        let Some(s) = args.get(1).to_string(scope) else {
+            return;
+        };
+        s.into()
+    } else {
+        v8::undefined(scope).into()
+    };
     let rsk = v8::String::new(scope, "readyState").unwrap();
     if this
         .get(scope, rsk.into())
@@ -643,7 +820,6 @@ unsafe extern "C" fn cb_fr_read_as(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let sqk = v8::String::new(scope, "_readSeq").unwrap();
     let next_seq = this
         .get(scope, sqk.into())
@@ -657,26 +833,14 @@ unsafe extern "C" fn cb_fr_read_as(info: *const FunctionCallbackInfo) {
     call_def_hidden(scope, global, this, "_readyState", one.into());
     call_def_hidden(scope, global, this, "_result", nv.into());
     call_def_hidden(scope, global, this, "_error", nv.into());
-    let kind = args.data().int32_value(scope).unwrap_or(0);
     let pack = v8::Array::new(scope, 5);
     pack.set_index(scope, 0, this.into());
-    pack.set_index(scope, 1, args.get(0));
+    pack.set_index(scope, 1, blob_arg);
     let kv = v8::Integer::new(scope, kind);
     pack.set_index(scope, 2, kv.into());
-    pack.set_index(scope, 3, args.get(1));
+    pack.set_index(scope, 3, enc_arg);
     pack.set_index(scope, 4, seq_v.into());
-    if let Some(res) = v8::PromiseResolver::new(scope) {
-        let p = res.get_promise(scope);
-        let u = v8::undefined(scope);
-        res.resolve(scope, u.into());
-        if let Some(cb) = v8::Function::builder_raw(cb_fr_read_tick)
-            .data(pack.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope)
-        {
-            let _ = p.then(scope, cb);
-        }
-    }
+    fr_schedule_step(scope, global, pack, 0);
 }
 
 unsafe extern "C" fn cb_fr_abort(info: *const FunctionCallbackInfo) {

@@ -1,4 +1,4 @@
-[globals] 1242
+[globals] 1246
 G AbortController
 G AbortSignal
 G AbsoluteOrientationSensor
@@ -233,7 +233,11 @@ G FetchLaterResult
 G File
 G FileList
 G FileReader
+G FileSystemDirectoryEntry
 G FileSystemDirectoryHandle
+G FileSystemDirectoryReader
+G FileSystemEntry
+G FileSystemFileEntry
 G FileSystemFileHandle
 G FileSystemHandle
 G FileSystemObserver
@@ -1452,7 +1456,7 @@ P DOMStringMap :: constructor
 P DOMTokenList :: add,constructor,contains,entries,forEach,item,keys,length,remove,replace,supports,toString,toggle,value,values
 P DataTransfer :: clearData,constructor,dropEffect,effectAllowed,files,getData,items,setData,setDragImage,types
 P DataTransferItem :: constructor,getAsFile,getAsFileSystemHandle,getAsString,kind,type,webkitGetAsEntry
-P DataTransferItemList :: add,clear,constructor,length,remove
+P DataTransferItemList :: add,clear,constructor,item,length,remove
 P DataView :: buffer,byteLength,byteOffset,constructor,getBigInt64,getBigUint64,getFloat16,getFloat32,getFloat64,getInt16,getInt32,getInt8,getUint16,getUint32,getUint8,setBigInt64,setBigUint64,setFloat16,setFloat32,setFloat64,setInt16,setInt32,setInt8,setUint16,setUint32,setUint8
 S Date :: UTC,now,parse
 P Date :: constructor,getDate,getDay,getFullYear,getHours,getMilliseconds,getMinutes,getMonth,getSeconds,getTime,getTimezoneOffset,getUTCDate,getUTCDay,getUTCFullYear,getUTCHours,getUTCMilliseconds,getUTCMinutes,getUTCMonth,getUTCSeconds,getYear,setDate,setFullYear,setHours,setMilliseconds,setMinutes,setMonth,setSeconds,setTime,setUTCDate,setUTCFullYear,setUTCHours,setUTCMilliseconds,setUTCMinutes,setUTCMonth,setUTCSeconds,setYear,toDateString,toGMTString,toISOString,toJSON,toLocaleDateString,toLocaleString,toLocaleTimeString,toString,toTemporalInstant,toTimeString,toUTCString,valueOf
@@ -1506,7 +1510,11 @@ P File :: constructor,lastModified,lastModifiedDate,name,webkitRelativePath
 P FileList :: constructor,item,length
 S FileReader :: DONE,EMPTY,LOADING
 P FileReader :: DONE,EMPTY,LOADING,abort,constructor,error,onabort,onerror,onload,onloadend,onloadstart,onprogress,readAsArrayBuffer,readAsBinaryString,readAsDataURL,readAsText,readyState,result
+P FileSystemDirectoryEntry :: constructor,createReader
 P FileSystemDirectoryHandle :: constructor,entries,getDirectoryHandle,getFileHandle,keys,removeEntry,resolve,values
+P FileSystemDirectoryReader :: constructor,readEntries
+P FileSystemEntry :: constructor,filesystem,fullPath,isDirectory,isFile,name
+P FileSystemFileEntry :: constructor,file
 P FileSystemFileHandle :: constructor,createWritable,getFile,move
 P FileSystemHandle :: constructor,isSameEntry,kind,name,queryPermission,remove,requestPermission
 P FileSystemObserver :: constructor,disconnect,observe

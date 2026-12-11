@@ -49,6 +49,7 @@ mod fetch;
 mod frames;
 mod history_meta;
 mod hub;
+mod drag_extra;
 mod input_extra;
 mod inspector_extra;
 mod inspector_v8;

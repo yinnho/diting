@@ -55,123 +55,6 @@ pub(crate) fn transfer_usp_d1e_external_refs() -> [RawCb; 28] {
 // 3. data_transfer.js
 // ============================================================================
 
-fn make_dt_item_face<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    item: Local<'_, v8::Object>,
-) -> Local<'s, v8::Object> {
-    let face = v8::Object::new(scope);
-    let get_kind = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         mut rv: v8::ReturnValue<'_>| {
-            if let Ok(it) = Local::<v8::Object>::try_from(args.data()) {
-                if let Some(v) = get_prop(scope, it, "kind") {
-                    rv.set(v);
-                }
-            }
-        },
-    )
-    .data(item.into())
-    .build(scope)
-    .unwrap();
-    let get_type = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         mut rv: v8::ReturnValue<'_>| {
-            if let Ok(it) = Local::<v8::Object>::try_from(args.data()) {
-                if let Some(v) = get_prop(scope, it, "type") {
-                    rv.set(v);
-                }
-            }
-        },
-    )
-    .data(item.into())
-    .build(scope)
-    .unwrap();
-    let mut d_kind =
-        v8::PropertyDescriptor::new_from_get_set(get_kind.into(), v8::undefined(scope).into());
-    d_kind.set_enumerable(true);
-    d_kind.set_configurable(true);
-    let k_kind = v8_str(scope, "kind");
-    let _ = face.define_property(scope, k_kind.into(), &d_kind);
-
-    let mut d_type =
-        v8::PropertyDescriptor::new_from_get_set(get_type.into(), v8::undefined(scope).into());
-    d_type.set_enumerable(true);
-    d_type.set_configurable(true);
-    let k_type = v8_str(scope, "type");
-    let _ = face.define_property(scope, k_type.into(), &d_type);
-
-    let get_as_file = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         mut rv: v8::ReturnValue<'_>| {
-            if let Ok(it) = Local::<v8::Object>::try_from(args.data()) {
-                let is_file = get_prop(scope, it, "kind")
-                    .and_then(|v| v.to_string(scope))
-                    .is_some_and(|s| s.to_rust_string_lossy(scope) == "file");
-                if is_file {
-                    if let Some(f) = get_prop(scope, it, "file") {
-                        rv.set(f);
-                        return;
-                    }
-                }
-            }
-            rv.set_null();
-        },
-    )
-    .data(item.into())
-    .build(scope)
-    .unwrap();
-    set_prop(scope, face, "getAsFile", get_as_file.into());
-
-    let get_as_string = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            let Ok(it) = Local::<v8::Object>::try_from(args.data()) else {
-                return;
-            };
-            let is_str = get_prop(scope, it, "kind")
-                .and_then(|v| v.to_string(scope))
-                .is_some_and(|s| s.to_rust_string_lossy(scope) == "string");
-            let cb_v = args.get(0);
-            if !is_str || !cb_v.is_function() {
-                return;
-            }
-            let data_v = get_prop(scope, it, "data").unwrap_or_else(|| v8::undefined(scope).into());
-            let pair = v8::Array::new_with_elements(scope, &[cb_v, data_v]);
-            if let Some(task) = v8::Function::builder(
-                |scope: &mut v8::PinScope<'_, '_>,
-                 args: v8::FunctionCallbackArguments<'_>,
-                 _rv: v8::ReturnValue<'_>| {
-                    if let Ok(p) = Local::<v8::Array>::try_from(args.data()) {
-                        if let Some(f_v) = p.get_index(scope, 0) {
-                            if let Ok(f) = Local::<v8::Function>::try_from(f_v) {
-                                if let Some(d_v) = p.get_index(scope, 1) {
-                                    let u = v8::undefined(scope);
-                                    let _ = f.call(scope, u.into(), &[d_v]);
-                                }
-                            }
-                        }
-                    }
-                },
-            )
-            .data(pair.into())
-            .build(scope)
-            {
-                let global = scope.get_current_context().global(scope);
-                let _ = call_global(scope, global, "queueMicrotask", &[task.into()]);
-            }
-        },
-    )
-    .data(item.into())
-    .build(scope)
-    .unwrap();
-    set_prop(scope, face, "getAsString", get_as_string.into());
-    face
-}
-
 unsafe extern "C" fn cb_dt_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -259,6 +142,10 @@ unsafe extern "C" fn cb_dt_types_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if super::datatransfer_fs::dt_mode(scope, args.this()) == "disabled" {
+        rv.set(v8::Array::new(scope, 0).into());
+        return;
+    }
     let Some(items_v) = get_prop(scope, args.this(), "_dtItems") else {
         rv.set(v8::Array::new(scope, 0).into());
         return;
@@ -305,17 +192,24 @@ unsafe extern "C" fn cb_dt_files_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let mut files: Vec<Local<'_, v8::Value>> = Vec::new();
-    if let Some(items_v) = get_prop(scope, args.this(), "_dtItems") {
-        if let Ok(items) = Local::<v8::Array>::try_from(items_v) {
-            for i in 0..items.length() {
-                if let Some(it_v) = items.get_index(scope, i) {
-                    if let Ok(it) = Local::<v8::Object>::try_from(it_v) {
-                        if get_prop(scope, it, "kind")
-                            .and_then(|v| v.to_string(scope))
-                            .is_some_and(|s| s.to_rust_string_lossy(scope) == "file")
-                        {
-                            if let Some(f) = get_prop(scope, it, "file") {
-                                files.push(f);
+    let mode = super::datatransfer_fs::dt_mode(scope, args.this());
+    if mode != "disabled" && mode != "protected" {
+        if let Some(items_v) = get_prop(scope, args.this(), "_dtItems") {
+            if let Ok(items) = Local::<v8::Array>::try_from(items_v) {
+                for i in 0..items.length() {
+                    if let Some(it_v) = items.get_index(scope, i) {
+                        if let Ok(it) = Local::<v8::Object>::try_from(it_v) {
+                            let is_file = get_prop(scope, it, "kind")
+                                .and_then(|v| v.to_string(scope))
+                                .is_some_and(|s| s.to_rust_string_lossy(scope) == "file");
+                            let is_dir = get_prop(scope, it, "isDirectory")
+                                .is_some_and(|v| v.boolean_value(scope));
+                            if is_file && !is_dir {
+                                if let Some(f) = get_prop(scope, it, "file") {
+                                    if !f.is_null_or_undefined() {
+                                        files.push(f);
+                                    }
+                                }
                             }
                         }
                     }
@@ -342,184 +236,8 @@ unsafe extern "C" fn cb_dt_items_get(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    let view = v8::Object::new(scope);
-    let len_get = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         mut rv: v8::ReturnValue<'_>| {
-            if let Ok(dt) = Local::<v8::Object>::try_from(args.data()) {
-                if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-                    if let Ok(items) = Local::<v8::Array>::try_from(items_v) {
-                        rv.set_uint32(items.length());
-                        return;
-                    }
-                }
-            }
-            rv.set_uint32(0);
-        },
-    )
-    .data(dt.into())
-    .build(scope)
-    .unwrap();
-    let mut len_desc =
-        v8::PropertyDescriptor::new_from_get_set(len_get.into(), v8::undefined(scope).into());
-    len_desc.set_enumerable(true);
-    len_desc.set_configurable(true);
-    let k_len = v8_str(scope, "length");
-    let _ = view.define_property(scope, k_len.into(), &len_desc);
-
-    let add_fn = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         mut rv: v8::ReturnValue<'_>| {
-            let Ok(dt) = Local::<v8::Object>::try_from(args.data()) else {
-                rv.set_null();
-                return;
-            };
-            let Some(items_v) = get_prop(scope, dt, "_dtItems") else {
-                rv.set_null();
-                return;
-            };
-            let Ok(items) = Local::<v8::Array>::try_from(items_v) else {
-                rv.set_null();
-                return;
-            };
-            let global = scope.get_current_context().global(scope);
-            let a = args.get(0);
-            let b = args.get(1);
-            let it = v8::Object::new(scope);
-            if b.is_undefined() && is_instance_of_global(scope, global, a, "File") {
-                let k_file = v8_str(scope, "file");
-                set_prop(scope, it, "kind", k_file.into());
-                let ty = Local::<v8::Object>::try_from(a)
-                    .ok()
-                    .and_then(|o| get_prop(scope, o, "type"))
-                    .filter(|v| v.boolean_value(scope))
-                    .unwrap_or_else(|| v8_str(scope, "").into());
-                set_prop(scope, it, "type", ty);
-                set_prop(scope, it, "file", a);
-            } else if a.is_string() {
-                let k_str = v8_str(scope, "string");
-                set_prop(scope, it, "kind", k_str.into());
-                let ty = if b.is_undefined() {
-                    v8_str(scope, "text/plain").into()
-                } else if let Some(bs) = b.to_string(scope) {
-                    bs.into()
-                } else {
-                    return;
-                };
-                set_prop(scope, it, "type", ty);
-                set_prop(scope, it, "data", a);
-            } else {
-                rv.set_null();
-                return;
-            }
-            let idx = items.length();
-            let _ = items.set_index(scope, idx, it.into());
-            rv.set(make_dt_item_face(scope, it).into());
-        },
-    )
-    .data(dt.into())
-    .build(scope)
-    .unwrap();
-    set_prop(scope, view, "add", add_fn.into());
-
-    let clear_fn = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            if let Ok(dt) = Local::<v8::Object>::try_from(args.data()) {
-                if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-                    if let Ok(items) = Local::<v8::Object>::try_from(items_v) {
-                        let z = v8::Integer::new(scope, 0);
-                        set_prop(scope, items, "length", z.into());
-                    }
-                }
-            }
-        },
-    )
-    .data(dt.into())
-    .build(scope)
-    .unwrap();
-    set_prop(scope, view, "clear", clear_fn.into());
-
-    let remove_fn = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            if let Ok(dt) = Local::<v8::Object>::try_from(args.data()) {
-                if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-                    if let Ok(items) = Local::<v8::Array>::try_from(items_v) {
-                        let idx = args.get(0).int32_value(scope).unwrap_or(-1);
-                        let len = items.length() as i32;
-                        if idx >= 0 && idx < len {
-                            let i_v = v8::Integer::new(scope, idx);
-                            let one = v8::Integer::new(scope, 1);
-                            let _ = call_method(
-                                scope,
-                                items.into(),
-                                "splice",
-                                &[i_v.into(), one.into()],
-                            );
-                        }
-                    }
-                }
-            }
-        },
-    )
-    .data(dt.into())
-    .build(scope)
-    .unwrap();
-    set_prop(scope, view, "remove", remove_fn.into());
-
-    let sym = v8::Symbol::get_to_string_tag(scope);
-    let tag = v8_str(scope, "DataTransferItemList");
-    let tag_desc = v8::PropertyDescriptor::new_from_value(tag.into());
-    let _ = view.define_property(scope, sym.into(), &tag_desc);
-
-    let handler = v8::Object::new(scope);
-    let trap_get = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         mut rv: v8::ReturnValue<'_>| {
-            let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
-                return;
-            };
-            let key = args.get(1);
-            if key.is_string() {
-                let ks = key.to_string(scope).unwrap().to_rust_string_lossy(scope);
-                if !ks.is_empty() && ks.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(idx) = ks.parse::<u32>() {
-                        if let Ok(dt) = Local::<v8::Object>::try_from(args.data()) {
-                            if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-                                if let Ok(items) = Local::<v8::Array>::try_from(items_v) {
-                                    if idx < items.length() {
-                                        if let Some(it_v) = items.get_index(scope, idx) {
-                                            if let Ok(it) = Local::<v8::Object>::try_from(it_v) {
-                                                rv.set(make_dt_item_face(scope, it).into());
-                                                return;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    rv.set_undefined();
-                    return;
-                }
-            }
-            if let Some(v) = target.get(scope, key) {
-                rv.set(v);
-            }
-        },
-    )
-    .data(dt.into())
-    .build(scope)
-    .unwrap();
-    set_prop(scope, handler, "get", trap_get.into());
-
-    if let Some(proxy) = super::dispatch::new_platform_proxy(scope, view, handler) {
+    let global = scope.get_current_context().global(scope);
+    if let Some(proxy) = super::datatransfer_fs::make_dt_items_view(scope, global, dt) {
         set_prop(scope, dt, "_dtItemsView", proxy.into());
         rv.set(proxy.into());
     }
