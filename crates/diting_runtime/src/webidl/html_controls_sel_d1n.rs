@@ -12,6 +12,278 @@ pub(crate) fn html_controls_sel_d1n_external_refs() -> [RawCb; 3] {
     [cb_select_opt_acc, cb_text_sel_acc, cb_option_factory]
 }
 
+fn strip_collapse_ascii_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = true;
+    for ch in s.chars() {
+        if matches!(ch, ' ' | '\t' | '\n' | '\x0c' | '\r') {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn collect_option_text(scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Object>, out: &mut String) {
+    let Some(cn) =
+        get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = get_prop(scope, cn, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..len {
+        let Some(child) = cn
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let nt = get_prop(scope, child, "nodeType")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if nt == 3 {
+            if let Some(dv) = get_prop(scope, child, "data").or_else(|| get_prop(scope, child, "nodeValue")) {
+                if !dv.is_null_or_undefined() {
+                    out.push_str(&dv.to_rust_string_lossy(scope));
+                }
+            }
+        } else if nt == 1 {
+            let ln = get_prop(scope, child, "localName")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if ln == "script" {
+                let ns = get_prop(scope, child, "namespaceURI")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                if ns == "http://www.w3.org/1999/xhtml" || ns == "http://www.w3.org/2000/svg" {
+                    continue;
+                }
+            }
+            collect_option_text(scope, child, out);
+        }
+    }
+}
+
+pub(crate) fn option_text_content(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
+    let mut raw = String::new();
+    collect_option_text(scope, el, &mut raw);
+    strip_collapse_ascii_ws(&raw)
+}
+
+fn is_option_disabled(scope: &mut v8::PinScope<'_, '_>, opt: Local<'_, v8::Object>) -> bool {
+    let dk = v8_str(scope, "disabled");
+    if call_method(scope, opt, "hasAttribute", &[dk.into()]).is_some_and(|v| v.boolean_value(scope))
+    {
+        return true;
+    }
+    if let Some(p) =
+        get_prop(scope, opt, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let ln = get_prop(scope, p, "localName")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if ln == "optgroup"
+            && call_method(scope, p, "hasAttribute", &[dk.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn eval_select_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    select_el: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let mut out = Vec::new();
+    let ok = v8_str(scope, "option");
+    let Some(list) = call_method(scope, select_el, "querySelectorAll", &[ok.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return out;
+    };
+    let len = get_prop(scope, list, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..len {
+        let Some(opt) = list
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        // Skip options inside nested <select> elements.
+        let mut nested = false;
+        let mut cur = get_prop(scope, opt, "parentNode")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        while let Some(p) = cur {
+            if p.strict_equals(select_el.into()) {
+                break;
+            }
+            if get_prop(scope, p, "localName")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .as_deref()
+                == Some("select")
+            {
+                nested = true;
+                break;
+            }
+            cur = get_prop(scope, p, "parentNode")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        }
+        if !nested {
+            out.push(opt);
+        }
+    }
+    out
+}
+
+fn option_raw_selected(scope: &mut v8::PinScope<'_, '_>, opt: Local<'_, v8::Object>) -> bool {
+    if let Some(s) = get_prop(scope, opt, "_selected") {
+        if !s.is_undefined() {
+            return s.boolean_value(scope);
+        }
+    }
+    if let Some(s) = get_prop(scope, opt, "_initSelected") {
+        if !s.is_undefined() {
+            return s.boolean_value(scope);
+        }
+    }
+    let sk = v8_str(scope, "selected");
+    call_method(scope, opt, "hasAttribute", &[sk.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(crate) fn eval_select_selected_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    select_el: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let opts = eval_select_options(scope, select_el);
+    let mut sel: Vec<Local<v8::Object>> = opts
+        .iter()
+        .copied()
+        .filter(|&o| option_raw_selected(scope, o))
+        .collect();
+    let mk = v8_str(scope, "multiple");
+    let mult = call_method(scope, select_el, "hasAttribute", &[mk.into()])
+        .is_some_and(|v| v.boolean_value(scope));
+    if !mult {
+        if sel.len() > 1 {
+            let last = *sel.last().unwrap();
+            sel.clear();
+            sel.push(last);
+        } else if sel.is_empty() && !opts.is_empty() {
+            let sel_empty = get_prop(scope, select_el, "_selEmpty").is_some_and(|v| v.is_true());
+            let sz = get_prop(scope, select_el, "size")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if !sel_empty && sz <= 1 {
+                if let Some(&first_en) = opts.iter().find(|&&o| !is_option_disabled(scope, o)) {
+                    sel.push(first_en);
+                }
+            }
+        }
+    }
+    sel
+}
+
+pub(crate) fn sync_option_selected_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    is_set: bool,
+) {
+    let ln = get_prop(scope, el, "localName")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if ln != "option" {
+        return;
+    }
+    let ik = v8_str(scope, "_initSelected");
+    let _ = el.delete(scope, ik.into());
+    if get_prop(scope, el, "_selected").is_some_and(|v| !v.is_undefined()) {
+        return;
+    }
+    let nid = get_prop(scope, el, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    let ops = ops_obj(scope, global);
+    let sel_parent = ops
+        .and_then(|o| {
+            let sk = v8_str(scope, "select");
+            call_method(scope, o, "op_ancestor_local_name", &[nid, sk.into()])
+        })
+        .and_then(|a| a.int32_value(scope))
+        .filter(|&a| a >= 0)
+        .and_then(|a| {
+            let av = v8::Integer::new(scope, a);
+            call_global(scope, global, "_wrap", &[av.into()])
+        })
+        .and_then(|p| Local::<v8::Object>::try_from(p).ok());
+    if let Some(p) = sel_parent {
+        if is_set {
+            let mk = v8_str(scope, "multiple");
+            let mult = call_method(scope, p, "hasAttribute", &[mk.into()])
+                .is_some_and(|v| v.boolean_value(scope));
+            if !mult {
+                let fl = v8::Boolean::new(scope, false);
+                for o in eval_select_options(scope, p) {
+                    if !o.strict_equals(el.into()) {
+                        let _ = o.delete(scope, ik.into());
+                        if get_prop(scope, o, "_selected").is_some_and(|v| !v.is_undefined()) {
+                            set_prop(scope, o, "_selected", fl.into());
+                        }
+                    }
+                }
+            }
+            let fl = v8::Boolean::new(scope, false);
+            set_prop(scope, p, "_selEmpty", fl.into());
+        }
+        let _ = call_global(scope, global, "_mirrorSelectLabel", &[p.into()]);
+    }
+}
+
+pub(crate) fn sync_select_multiple_removed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    let ln = get_prop(scope, el, "localName")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if ln != "select" {
+        return;
+    }
+    let opts = eval_select_options(scope, el);
+    let sel: Vec<Local<v8::Object>> = opts
+        .iter()
+        .copied()
+        .filter(|&o| get_prop(scope, o, "selected").is_some_and(|v| v.boolean_value(scope)))
+        .collect();
+    if sel.len() > 1 {
+        let fl = v8::Boolean::new(scope, false);
+        let ops = ops_obj(scope, global);
+        for &o in &sel[..sel.len() - 1] {
+            let sk = v8_str(scope, "_selected");
+            let _ = call_global(scope, global, "__def", &[o.into(), sk.into(), fl.into()]);
+            if let (Some(op), Some(nid)) = (ops, get_prop(scope, o, "_nid")) {
+                let _ = call_method(scope, op, "op_set_live_checked", &[nid, fl.into()]);
+            }
+        }
+    }
+    let _ = call_global(scope, global, "_mirrorSelectLabel", &[el.into()]);
+}
+
 fn sync_select_after_add(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -78,17 +350,24 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
 
     match op {
         0 => {
-            let ok = v8_str(scope, "option");
-            if let Some(list) = call_method(scope, this, "querySelectorAll", &[ok.into()]) {
-                let kind = v8_str(scope, "options");
-                if let Some(col) = call_global(
-                    scope,
-                    global,
-                    "__diting_mkCollection",
-                    &[list, kind.into(), this.into()],
-                ) {
-                    rv.set(col);
-                }
+            if let Some(cached) = get_prop(scope, this, "_optionsCol").filter(|v| v.is_object()) {
+                rv.set(cached);
+                return;
+            }
+            let empty = v8::Array::new(scope, 0);
+            let kind = v8_str(scope, "options");
+            let spec = v8::Object::new(scope);
+            let sk = v8_str(scope, "selectOptions");
+            set_prop(scope, spec, "kind", sk.into());
+            if let Some(col) = call_global(
+                scope,
+                global,
+                "__diting_mkCollection",
+                &[empty.into(), kind.into(), this.into(), spec.into()],
+            ) {
+                let ck = v8_str(scope, "_optionsCol");
+                let _ = call_global(scope, global, "__def", &[this.into(), ck.into(), col]);
+                rv.set(col);
             }
         }
         1 => {
@@ -116,6 +395,19 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                     "Failed to execute 'add' on 'HTMLSelectElement': parameter 1 is not of type 'HTMLOptionElement' or 'HTMLOptGroupElement'.",
                 );
                 return;
+            }
+            if let Ok(item_obj) = Local::<v8::Object>::try_from(item) {
+                if item_obj.strict_equals(this.into())
+                    || call_method(scope, item_obj, "contains", &[this.into()])
+                        .is_some_and(|v| v.boolean_value(scope))
+                {
+                    throw_dom_exception(
+                        scope,
+                        "Failed to execute 'add' on 'HTMLSelectElement': The new child element contains the parent.",
+                        "HierarchyRequestError",
+                    );
+                    return;
+                }
             }
             if before.is_null() || before.is_undefined() {
                 let _ = call_method(scope, this, "appendChild", &[item]);
@@ -178,43 +470,17 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             sync_select_after_add(scope, global, this, item);
         }
         2 => {
-            if let Some(opts) =
-                get_prop(scope, this, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, opts, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    if let Some(opt) = opts
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if get_prop(scope, opt, "selected")
-                            .map(|v| v.boolean_value(scope))
-                            .unwrap_or(false)
-                        {
-                            rv.set(v8::Integer::new_from_unsigned(scope, i).into());
-                            return;
-                        }
+            let opts = eval_select_options(scope, this);
+            let sel = eval_select_selected_options(scope, this);
+            if let Some(&first_sel) = sel.first() {
+                for (i, &opt) in opts.iter().enumerate() {
+                    if opt.strict_equals(first_sel.into()) {
+                        rv.set(v8::Integer::new_from_unsigned(scope, i as u32).into());
+                        return;
                     }
                 }
-                let mk = v8_str(scope, "multiple");
-                let mult = call_method(scope, this, "hasAttribute", &[mk.into()])
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(false);
-                let sel_empty = get_prop(scope, this, "_selEmpty").is_some_and(|v| v.is_true());
-                rv.set(
-                    v8::Integer::new(
-                        scope,
-                        if len > 0 && !mult && !sel_empty {
-                            0
-                        } else {
-                            -1
-                        },
-                    )
-                    .into(),
-                );
             }
+            rv.set(v8::Integer::new(scope, -1).into());
         }
         3 => {
             let Some(target_idx) = args.get(0).int32_value(scope) else {
@@ -250,124 +516,34 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             let _ = call_global(scope, global, "_mirrorSelectLabel", &[this.into()]);
         }
         4 => {
-            let filtered = v8::Array::new(scope, 0);
-            let mut k = 0u32;
-            if let Some(opts) =
-                get_prop(scope, this, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(cached) =
+                get_prop(scope, this, "_selectedOptionsCol").filter(|v| v.is_object())
             {
-                let len = get_prop(scope, opts, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    if let Some(opt) = opts
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if get_prop(scope, opt, "selected")
-                            .map(|v| v.boolean_value(scope))
-                            .unwrap_or(false)
-                        {
-                            filtered.set_index(scope, k, opt.into());
-                            k += 1;
-                        }
-                    }
-                }
-                if k == 0 && len > 0 {
-                    let mk = v8_str(scope, "multiple");
-                    let mult = call_method(scope, this, "hasAttribute", &[mk.into()])
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
-                    let sel_empty = get_prop(scope, this, "_selEmpty").is_some_and(|v| v.is_true());
-                    let sz = get_prop(scope, this, "size")
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(0);
-                    if !mult && !sel_empty && sz <= 1 {
-                        let dk = v8_str(scope, "disabled");
-                        let mut pick: Option<Local<v8::Object>> = None;
-                        for i in 0..len {
-                            if let Some(opt) = opts
-                                .get_index(scope, i)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
-                                let dis = call_method(scope, opt, "hasAttribute", &[dk.into()])
-                                    .is_some_and(|v| v.boolean_value(scope));
-                                if !dis {
-                                    pick = Some(opt);
-                                    break;
-                                }
-                            }
-                        }
-                        if pick.is_none() {
-                            pick = opts
-                                .get_index(scope, 0)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                        }
-                        if let Some(opt) = pick {
-                            filtered.set_index(scope, 0, opt.into());
-                        }
-                    }
-                }
+                rv.set(cached);
+                return;
             }
-            if let Some(col) =
-                call_global(scope, global, "__diting_mkCollection", &[filtered.into()])
-            {
+            let empty = v8::Array::new(scope, 0);
+            let kind = v8_str(scope, "collection");
+            let spec = v8::Object::new(scope);
+            let sk = v8_str(scope, "selectedOptions");
+            set_prop(scope, spec, "kind", sk.into());
+            if let Some(col) = call_global(
+                scope,
+                global,
+                "__diting_mkCollection",
+                &[empty.into(), kind.into(), this.into(), spec.into()],
+            ) {
+                let ck = v8_str(scope, "_selectedOptionsCol");
+                let _ = call_global(scope, global, "__def", &[this.into(), ck.into(), col]);
                 rv.set(col);
             }
         }
         5 => {
-            let ok = v8_str(scope, "option");
-            if let Some(opts) = call_method(scope, this, "querySelectorAll", &[ok.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, opts, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                let vk = v8_str(scope, "value");
-                for i in 0..len {
-                    if let Some(opt) = opts
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if get_prop(scope, opt, "selected")
-                            .map(|v| v.boolean_value(scope))
-                            .unwrap_or(false)
-                        {
-                            let av = call_method(scope, opt, "getAttribute", &[vk.into()]);
-                            if let Some(a) = av {
-                                if !a.is_null() {
-                                    rv.set(a);
-                                    return;
-                                }
-                            }
-                            if let Some(tc) = get_prop(scope, opt, "textContent") {
-                                rv.set(tc);
-                            }
-                            return;
-                        }
-                    }
-                }
-                let mk = v8_str(scope, "multiple");
-                let mult = call_method(scope, this, "hasAttribute", &[mk.into()])
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(false);
-                let sel_empty = get_prop(scope, this, "_selEmpty").is_some_and(|v| v.is_true());
-                if len > 0 && !mult && !sel_empty {
-                    if let Some(opt0) = opts
-                        .get_index(scope, 0)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let av = call_method(scope, opt0, "getAttribute", &[vk.into()]);
-                        if let Some(a) = av {
-                            if !a.is_null() {
-                                rv.set(a);
-                                return;
-                            }
-                        }
-                        if let Some(tc) = get_prop(scope, opt0, "textContent") {
-                            rv.set(tc);
-                            return;
-                        }
-                    }
+            let sel = eval_select_selected_options(scope, this);
+            if let Some(&first_sel) = sel.first() {
+                if let Some(val) = get_prop(scope, first_sel, "value") {
+                    rv.set(val);
+                    return;
                 }
             }
             rv.set(v8_str(scope, "").into());
@@ -410,24 +586,23 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             let _ = call_global(scope, global, "_mirrorSelectLabel", &[this.into()]);
         }
         7 => {
-            if let Some(tc) = get_prop(scope, this, "textContent") {
-                rv.set(tc);
-            }
+            let txt = option_text_content(scope, this);
+            rv.set(v8_str(scope, &txt).into());
         }
         8 => {
             set_prop(scope, this, "textContent", args.get(0));
         }
         9 => {
+            let nl = v8::null(scope);
             let vk = v8_str(scope, "value");
-            if let Some(a) = call_method(scope, this, "getAttribute", &[vk.into()]) {
+            if let Some(a) = call_method(scope, this, "getAttributeNS", &[nl.into(), vk.into()]) {
                 if !a.is_null() {
                     rv.set(a);
                     return;
                 }
             }
-            if let Some(tc) = get_prop(scope, this, "textContent") {
-                rv.set(tc);
-            }
+            let txt = option_text_content(scope, this);
+            rv.set(v8_str(scope, &txt).into());
         }
         10 => {
             let s = args.get(0).to_rust_string_lossy(scope);
@@ -436,17 +611,33 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             let _ = call_method(scope, this, "setAttribute", &[vk.into(), sv.into()]);
         }
         11 => {
-            if let Some(s) = get_prop(scope, this, "_selected") {
-                if !s.is_undefined() {
-                    rv.set(s);
+            if option_raw_selected(scope, this) {
+                rv.set_bool(true);
+                return;
+            }
+            // HTML §4.10.10: if inside a single-select with display size <= 1
+            // and no option is explicitly selected, the first non-disabled option is selected.
+            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let sel_parent = ops_obj(scope, global)
+                .and_then(|o| {
+                    let sk = v8_str(scope, "select");
+                    call_method(scope, o, "op_ancestor_local_name", &[nid, sk.into()])
+                })
+                .and_then(|a| a.int32_value(scope))
+                .filter(|&a| a >= 0)
+                .and_then(|a| {
+                    let av = v8::Integer::new(scope, a);
+                    call_global(scope, global, "_wrap", &[av.into()])
+                })
+                .and_then(|p| Local::<v8::Object>::try_from(p).ok());
+            if let Some(p) = sel_parent {
+                let sel = eval_select_selected_options(scope, p);
+                if sel.iter().any(|&o| o.strict_equals(this.into())) {
+                    rv.set_bool(true);
                     return;
                 }
             }
-            let sk = v8_str(scope, "selected");
-            let has = call_method(scope, this, "hasAttribute", &[sk.into()])
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
-            rv.set(v8::Boolean::new(scope, has).into());
+            rv.set_bool(false);
         }
         12 => {
             let v = args.get(0).boolean_value(scope);
@@ -546,6 +737,41 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 &[empty.into(), kind.into(), this.into(), ok.into()],
             ) {
                 rv.set(col);
+            }
+        }
+        17 => {
+            let nl = v8::null(scope);
+            let lk = v8_str(scope, "label");
+            if let Some(a) = call_method(scope, this, "getAttributeNS", &[nl.into(), lk.into()]) {
+                if !a.is_null() {
+                    rv.set(a);
+                    return;
+                }
+            }
+            let txt = option_text_content(scope, this);
+            rv.set(v8_str(scope, &txt).into());
+        }
+        18 => {
+            let s = args.get(0).to_rust_string_lossy(scope);
+            let lk = v8_str(scope, "label");
+            let sv = v8_str(scope, &s);
+            let _ = call_method(scope, this, "setAttribute", &[lk.into(), sv.into()]);
+        }
+        19 => {
+            if args.length() == 0 {
+                if let Some(el_rm) = get_prop(scope, global, "Element")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|c| get_prop(scope, c, "prototype"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|p| get_prop(scope, p, "remove"))
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let _ = el_rm.call(scope, this.into(), &[]);
+                }
+            } else if let Some(opts) =
+                get_prop(scope, this, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, opts, "remove", &[args.get(0)]);
             }
         }
         _ => {}
@@ -999,13 +1225,17 @@ pub(super) unsafe extern "C" fn cb_option_factory(info: *const FunctionCallbackI
         let _ = call_method(scope, opt, "setAttribute", &[sk.into(), emp.into()]);
     }
     if sel {
+        let sk = v8_str(scope, "_initSelected");
         let tr = v8::Boolean::new(scope, true);
-        set_prop(scope, opt, "selected", tr.into());
+        let _ = call_global(scope, global, "__def", &[opt.into(), sk.into(), tr.into()]);
+        if let (Some(o), Some(nid)) = (ops_obj(scope, global), get_prop(scope, opt, "_nid")) {
+            let _ = call_method(scope, o, "op_set_live_checked", &[nid, tr.into()]);
+        }
     } else if def_sel {
         // HTML §4.10.10: `new Option(text, val, true)` sets `defaultSelected`
         // (`selected=""` attribute) and then sets selectedness to `selected`
-        // (default `false`), leaving `opt.selected === false`.
-        let sk = v8_str(scope, "_selected");
+        // (default `false`), leaving `opt.selected === false` without setting dirtiness.
+        let sk = v8_str(scope, "_initSelected");
         let fl = v8::Boolean::new(scope, false);
         let _ = call_global(scope, global, "__def", &[opt.into(), sk.into(), fl.into()]);
         if let (Some(o), Some(nid)) = (ops_obj(scope, global), get_prop(scope, opt, "_nid")) {

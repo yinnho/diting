@@ -1075,7 +1075,78 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
         (ex, cc)
     };
     if let Some(err) = caught {
-        let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+        let handler_obj = fn_val.and_then(|fv| {
+            if let Ok(f) = Local::<v8::Object>::try_from(fv) {
+                if let Ok(pcfg) = Local::<v8::Array>::try_from(fv) {
+                    pcfg.get_index(scope, 4)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                } else {
+                    Some(f)
+                }
+            } else {
+                None
+            }
+        });
+        let realm_win = handler_obj
+            .and_then(|h| get_prop(scope, h, "__diting_realmGlobal"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|w| !w.strict_equals(global.into()));
+        if let Some(rw) = realm_win {
+            let msg = Local::<v8::Object>::try_from(err)
+                .ok()
+                .and_then(|o| get_prop(scope, o, "message"))
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| err.to_rust_string_lossy(scope));
+            let mv = v8_str(scope, &msg);
+            let sv = v8_str(scope, "");
+            let zv = v8::Integer::new(scope, 0);
+            let mut handled = false;
+            if let Some(oe) = get_prop(scope, rw, "onerror")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                v8::tc_scope!(let tc, scope);
+                if let Some(r) = oe.call(
+                    tc,
+                    rw.into(),
+                    &[mv.into(), sv.into(), zv.into(), zv.into(), err],
+                ) {
+                    handled = r.is_true();
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            if !handled {
+                if let Some(ee_ctor) = get_prop(scope, global, "ErrorEvent")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let init = v8::Object::new(scope);
+                    set_prop(scope, init, "message", mv.into());
+                    set_prop(scope, init, "filename", sv.into());
+                    set_prop(scope, init, "lineno", zv.into());
+                    set_prop(scope, init, "colno", zv.into());
+                    set_prop(scope, init, "error", err);
+                    let tr = v8::Boolean::new(scope, true);
+                    set_prop(scope, init, "cancelable", tr.into());
+                    let et = v8_str(scope, "error");
+                    if let Some(ev) = ee_ctor.new_instance(scope, &[et.into(), init.into()]) {
+                        let _ = call_method(scope, rw, "dispatchEvent", &[ev.into()]);
+                    }
+                }
+            }
+        } else if handler_obj
+            .and_then(|h| get_prop(scope, h, "_isTimerStrEval"))
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            let loc = get_prop(scope, global, "location")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|l| get_prop(scope, l, "href"))
+                .unwrap_or_else(|| v8_str(scope, "").into());
+            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err, loc]);
+        } else {
+            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+        }
     }
     let d_out = sc_idx_i32(scope, sc, SC_MT_DEPTH) - 1;
     sc_set_idx_i32(scope, sc, SC_MT_DEPTH, d_out);

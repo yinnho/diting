@@ -202,6 +202,28 @@ unsafe extern "C" fn cb_el_matches(info: *const FunctionCallbackInfo) {
             .to_string(scope)
             .map(|x| x.to_rust_string_lossy(scope))
             .unwrap_or_default();
+        let st = s_rust.trim();
+        if st == ":valid" || st == ":invalid" {
+            let ln = get_prop(scope, this, "localName")
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if matches!(ln.as_str(), "input" | "select" | "textarea" | "button") {
+                let wv = get_prop(scope, this, "willValidate")
+                    .is_some_and(|v| v.boolean_value(scope));
+                let matched = if !wv {
+                    false
+                } else {
+                    let valid = get_prop(scope, this, "validity")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|vs| get_prop(scope, vs, "valid"))
+                        .is_some_and(|v| v.boolean_value(scope));
+                    if st == ":valid" { valid } else { !valid }
+                };
+                rv.set_bool(matched);
+                return;
+            }
+        }
         if s_rust.contains(":popover-open") {
             let showing = get_prop(scope, this, "_popoverState")
                 .and_then(|v| v.to_string(scope))
@@ -851,7 +873,9 @@ unsafe extern "C" fn cb_tab_index_get(info: *const FunctionCallbackInfo) {
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let dflt = if matches!(ln.as_str(), "a" | "area" | "link") {
+    let dflt = if matches!(ln.as_str(), "a" | "area") {
+        0
+    } else if ln == "link" {
         let hk = v8_str(scope, "href");
         if call_method(scope, this, "hasAttribute", &[hk.into()])
             .is_some_and(|v| v.boolean_value(scope))

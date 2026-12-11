@@ -453,6 +453,9 @@ unsafe extern "C" fn cb_iframe_win_function(info: *const FunctionCallbackInfo) {
     };
     let code = v8_str(scope, &src);
     if let Some(res) = eval_code_in_iframe_window(scope, global, w, code.into()) {
+        if let Ok(fn_obj) = Local::<v8::Object>::try_from(res) {
+            super::htmlelem_core_d2::def_own_hidden(scope, fn_obj, "__diting_realmGlobal", w.into());
+        }
         rv.set(res);
     }
 }
@@ -1083,7 +1086,21 @@ fn wrap_iframe_timer_cb<'s>(
     cfg.set_index(scope, 1, win.into());
     cfg.set_index(scope, 2, cb);
     make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
-        .map(Into::into)
+        .map(|f| {
+            if let Ok(cbo) = Local::<v8::Object>::try_from(cb) {
+                if let Some(rg) =
+                    get_prop(scope, cbo, "__diting_realmGlobal").filter(|v| v.is_object())
+                {
+                    super::htmlelem_core_d2::def_own_hidden(
+                        scope,
+                        f.into(),
+                        "__diting_realmGlobal",
+                        rg,
+                    );
+                }
+            }
+            f.into()
+        })
         .unwrap_or(cb)
 }
 

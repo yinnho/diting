@@ -702,18 +702,39 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
         return;
     }
     let tag = elem_tag(scope, el);
-    let sel_inter = v8_str(scope, &format!("{LABELABLE_SELECTOR},a"));
-    let self_interactive = call_method(scope, el, "matches", &[sel_inter.into()])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    let label_host = if self_interactive {
-        None
-    } else if tag == "LABEL" {
+    // HTML §4.10.4: walk from target up to nearest <label>; if any element
+    // on the path (including target, excluding the <label> itself) is interactive
+    // content, do not activate the <label>'s control.
+    const INTERACTIVE_SEL: &str = "a[href],audio[controls],button,details,embed,iframe,img[usemap],input:not([type=hidden]),label,select,textarea,video[controls]";
+    let inter_sel_v = v8_str(scope, INTERACTIVE_SEL);
+    let label_host = if tag == "LABEL" {
         Some(el)
     } else {
-        let lk = v8_str(scope, "label");
-        call_method(scope, el, "closest", &[lk.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let mut found_label: Option<Local<v8::Object>> = None;
+        let mut blocked = false;
+        let mut cur = Some(el);
+        for _ in 0..256 {
+            let Some(node) = cur else {
+                break;
+            };
+            if elem_tag(scope, node) == "LABEL" {
+                found_label = Some(node);
+                break;
+            }
+            let is_html_ns = get_prop(scope, node, "namespaceURI")
+                .filter(|v| v.is_string())
+                .is_none_or(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
+            if is_html_ns
+                && call_method(scope, node, "matches", &[inter_sel_v.into()])
+                    .is_some_and(|v| v.boolean_value(scope))
+            {
+                blocked = true;
+                break;
+            }
+            cur = get_prop(scope, node, "parentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        }
+        if blocked { None } else { found_label }
     };
     if let Some(lh) = label_host {
         let ctrl_v = labeled_control_impl(scope, global, lh.into());

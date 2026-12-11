@@ -374,8 +374,8 @@ pub(super) fn impl_get_tag(key: &str) -> i32 {
         | "Script.text"
         | "Script.textContent"
         | "Script.innerText"
-        | "TextArea.defaultValue"
         | "Output.value" => 1,
+        "TextArea.defaultValue" => 31,
         "Style.disabled" => 2,
         "Base.href" => 3,
         "Legend.form" => 4,
@@ -505,6 +505,42 @@ pub(super) unsafe extern "C" fn cb_hr_get(info: *const FunctionCallbackInfo) {
                     rv.set(v);
                 }
             }
+        }
+        31 => {
+            // TextArea.defaultValue: child text content (direct TEXT_NODE children only).
+            let cnk = v8::String::new(scope, "childNodes").unwrap();
+            let lk = v8::String::new(scope, "length").unwrap();
+            let ntk = v8::String::new(scope, "nodeType").unwrap();
+            let dk = v8::String::new(scope, "data").unwrap();
+            let mut out = String::new();
+            if let Some(cn) = el
+                .get(scope, cnk.into())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let len = cn
+                    .get(scope, lk.into())
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..len {
+                    if let Some(child) = cn
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        if child
+                            .get(scope, ntk.into())
+                            .and_then(|v| v.int32_value(scope))
+                            == Some(3)
+                        {
+                            if let Some(dv) = child.get(scope, dk.into()) {
+                                if !dv.is_null_or_undefined() {
+                                    out.push_str(&dv.to_rust_string_lossy(scope));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            rv.set(v8::String::new(scope, &out).unwrap().into());
         }
         2 => {
             let sk = v8::String::new(scope, "sheet").unwrap();
@@ -1062,12 +1098,22 @@ pub(super) unsafe extern "C" fn cb_hr_set(info: *const FunctionCallbackInfo) {
             };
             let ok = v8::String::new(scope, "override").unwrap();
             let dk = v8::String::new(scope, "dflt").unwrap();
+            let rk = v8::String::new(scope, "_resetOutput").unwrap();
+            let is_reset = el
+                .get(scope, rk.into())
+                .is_some_and(|x| x.boolean_value(scope));
+            if is_reset {
+                let _ = el.delete(scope, rk.into());
+                let fl = v8::Boolean::new(scope, false);
+                s.set(scope, ok.into(), fl.into());
+            }
             let sv = v8::String::new(scope, &val).unwrap();
             s.set(scope, dk.into(), sv.into());
-            if !s
-                .get(scope, ok.into())
-                .map(|x| x.boolean_value(scope))
-                .unwrap_or(false)
+            if is_reset
+                || !s
+                    .get(scope, ok.into())
+                    .map(|x| x.boolean_value(scope))
+                    .unwrap_or(false)
             {
                 if let Some(sf) = ctx_fn(scope, hrctx, 5) {
                     let _ = sf.call(scope, el.into(), &[sv.into()]);
@@ -1126,8 +1172,6 @@ pub(super) unsafe extern "C" fn cb_hr_set(info: *const FunctionCallbackInfo) {
                     .map(|s| s.to_rust_string_lossy(scope))
                     .unwrap_or_else(|| n.to_string());
                 set_attr(scope, el, "max", &ns);
-            } else {
-                remove_attr(scope, el, "max");
             }
         }
         25 => {

@@ -9,14 +9,98 @@ use super::html_controls_sel_d1n::{cb_option_factory, cb_select_opt_acc, cb_text
 use super::value_families::{call_method, is_instance_of_global};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
-pub(crate) fn html_controls_d1n_external_refs() -> [RawCb; 5] {
+pub(crate) fn html_controls_d1n_external_refs() -> [RawCb; 7] {
     [
         cb_ctrl_form,
         cb_ctrl_labels,
         cb_ctrl_len_acc,
         cb_input_acc,
         cb_input_step,
+        cb_select_px_get,
+        cb_select_px_set,
     ]
+}
+
+fn parse_select_idx(s: &str) -> Option<u32> {
+    if s == "0" {
+        return Some(0);
+    }
+    let b = s.as_bytes();
+    if b.is_empty() || b[0] == b'0' || !b.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = s.parse::<u64>().ok()?;
+    (n < 4_294_967_295).then_some(n as u32)
+}
+
+unsafe extern "C" fn cb_select_px_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let prop = args.get(1);
+    let receiver = args.get(2);
+    if prop.is_string() {
+        let ks = prop.to_rust_string_lossy(scope);
+        if let Some(idx) = parse_select_idx(&ks) {
+            if let Some(opts) =
+                get_prop(scope, target, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(v) = opts.get_index(scope, idx) {
+                    rv.set(v);
+                    return;
+                }
+            }
+            rv.set_undefined();
+            return;
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(refl) =
+        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(v) = call_method(scope, refl, "get", &[target.into(), prop, receiver]) {
+            rv.set(v);
+        }
+    }
+}
+
+unsafe extern "C" fn cb_select_px_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let prop = args.get(1);
+    let val = args.get(2);
+    let receiver = args.get(3);
+    if prop.is_string() {
+        let ks = prop.to_rust_string_lossy(scope);
+        if parse_select_idx(&ks).is_some() {
+            if let Some(opts) =
+                get_prop(scope, target, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let ok = opts.set(scope, prop, val).unwrap_or(false);
+                rv.set_bool(ok);
+                return;
+            }
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(refl) =
+        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(v) = call_method(scope, refl, "set", &[target.into(), prop, val, receiver]) {
+            rv.set(v);
+        }
+    }
 }
 
 fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
@@ -228,14 +312,11 @@ unsafe extern "C" fn cb_ctrl_form(info: *const FunctionCallbackInfo) {
     rv.set(resolve_control_form_owner(scope, global, args.this()));
 }
 
-unsafe extern "C" fn cb_ctrl_labels(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let this = args.this();
+pub(crate) fn compute_ctrl_labels<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Value>> {
     let labelable = get_prop(scope, global, "_LABELABLE");
     let is_lab = get_prop(scope, this, "matches")
         .map(|v| v.is_function())
@@ -245,13 +326,9 @@ unsafe extern "C" fn cb_ctrl_labels(info: *const FunctionCallbackInfo) {
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);
     if !is_lab {
-        let empty = v8::Array::new(scope, 0);
-        if let Some(nl) = call_global(scope, global, "_nodeList", &[empty.into()]) {
-            rv.set(nl);
-        }
-        return;
+        return Vec::new();
     }
-    let mut out: Vec<Local<v8::Object>> = Vec::new();
+    let mut out: Vec<Local<v8::Value>> = Vec::new();
     let doc = get_prop(scope, this, "ownerDocument")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .or_else(|| {
@@ -278,7 +355,7 @@ unsafe extern "C" fn cb_ctrl_labels(info: *const FunctionCallbackInfo) {
                             call_global(scope, global, "_labeledControl", &[lbl.into()])
                         {
                             if ctrl.strict_equals(this.into()) {
-                                out.push(lbl);
+                                out.push(lbl.into());
                             }
                         }
                     }
@@ -299,18 +376,37 @@ unsafe extern "C" fn cb_ctrl_labels(info: *const FunctionCallbackInfo) {
             if let Some(ctrl) = call_global(scope, global, "_labeledControl", &[p.into()]) {
                 if ctrl.strict_equals(this.into()) && !out.iter().any(|x| x.strict_equals(p.into()))
                 {
-                    out.push(p);
+                    out.push(p.into());
                 }
             }
         }
         cur =
             get_prop(scope, p, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     }
-    let arr = v8::Array::new(scope, out.len() as i32);
-    for (i, &el) in out.iter().enumerate() {
-        arr.set_index(scope, i as u32, el.into());
+    out
+}
+
+unsafe extern "C" fn cb_ctrl_labels(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let labelable = get_prop(scope, global, "_LABELABLE");
+    let is_lab = get_prop(scope, this, "matches")
+        .map(|v| v.is_function())
+        .unwrap_or(false)
+        && labelable
+            .and_then(|l| call_method(scope, this, "matches", &[l]))
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+    if !is_lab {
+        rv.set_null();
+        return;
     }
-    if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()]) {
+    if let Some(nl) = super::live_collections::get_or_create_ctrl_labels(scope, global, this) {
         rv.set(nl);
     }
 }
@@ -929,19 +1025,21 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, this, "setAttribute", &[sk.into(), sv.into()]);
         }
         16 => {
-            // textarea get value
+            // textarea get value (API value: normalizes CRLF and CR to LF)
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
-            if let Some(ops) = ops_obj(scope, global) {
-                if let Some(live) = call_method(scope, ops, "op_get_live_value", &[nid]) {
-                    if !live.is_null() {
-                        rv.set(live);
-                        return;
-                    }
-                }
-            }
-            if let Some(tc) = get_prop(scope, this, "textContent") {
-                rv.set(tc);
-            }
+            let raw = if let Some(live) = ops_obj(scope, global)
+                .and_then(|ops| call_method(scope, ops, "op_get_live_value", &[nid]))
+                .filter(|v| !v.is_null() && !v.is_undefined())
+            {
+                live.to_rust_string_lossy(scope)
+            } else {
+                get_prop(scope, this, "defaultValue")
+                    .filter(|v| !v.is_null_or_undefined())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            };
+            let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+            rv.set(v8_str(scope, &norm).into());
         }
         17 => {
             // textarea set value
@@ -950,6 +1048,8 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 String::new()
             } else {
                 v.to_rust_string_lossy(scope)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
             };
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
             bump_mutation_epoch(scope, global);
@@ -1156,6 +1256,12 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         let _ = p_sel.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
     }
+    let s19 = v8::Integer::new(scope, 19);
+    if let Some(f) = make_native_fn(scope, cb_select_opt_acc, "remove", 0, Some(s19.into())) {
+        let k = v8_str(scope, "remove");
+        let _ = p_sel.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
+        let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+    }
     for (name, gop, sop) in [
         ("selectedIndex", 2, Some(3)),
         ("selectedOptions", 4, None),
@@ -1175,7 +1281,12 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 
     // HTMLOptionElement
     def_acc(scope, oc, p_opt, "form", form_g, None);
-    for (name, gop, sop) in [("text", 7, 8), ("value", 9, 10), ("selected", 11, 12)] {
+    for (name, gop, sop) in [
+        ("text", 7, 8),
+        ("value", 9, 10),
+        ("selected", 11, 12),
+        ("label", 17, 18),
+    ] {
         let gv = v8::Integer::new(scope, gop);
         let sv = v8::Integer::new(scope, sop);
         let gn = format!("get {name}");
@@ -1274,6 +1385,18 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             set_prop(scope, global, "Option", ofn.into());
         }
     }
+
+    // Hidden export `_selectIndexedProxy`
+    let sel_px = v8::Object::new(scope);
+    if let Some(gf) = make_native_fn(scope, cb_select_px_get, "get", 3, None) {
+        set_prop(scope, sel_px, "get", gf.into());
+    }
+    if let Some(sf) = make_native_fn(scope, cb_select_px_set, "set", 4, None) {
+        set_prop(scope, sel_px, "set", sf.into());
+    }
+    super::dispatch::mark_platform_proxy_handler(scope, sel_px);
+    install_hidden_val(scope, global, "_selectIndexedProxy", sel_px.into());
+    super::htmlelem_core_d2::push_hide_list(scope, global, "_selectIndexedProxy");
 
     // Hidden export `_htmlInterface` (already global `__diting_htmlInterface`)
     if let Some(hi) = get_prop(scope, global, "__diting_htmlInterface") {

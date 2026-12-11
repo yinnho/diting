@@ -121,30 +121,63 @@ fn lookup_single<'s>(
 fn make_radio_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: Local<'_, v8::Array>,
+    owner: Option<Local<'_, v8::Value>>,
+    name: &str,
     hits: &[Local<'_, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
+    let store_wm = Local::<v8::Object>::try_from(ctx.get_index(scope, 0)?).ok()?;
     let rp = Local::<v8::Object>::try_from(ctx.get_index(scope, 4)?).ok()?;
     let radios_wm = Local::<v8::Object>::try_from(ctx.get_index(scope, 5)?).ok()?;
+    let handler = Local::<v8::Object>::try_from(ctx.get_index(scope, 6)?).ok()?;
     let o = object_create(scope, rp)?;
-    let lk = v8::String::new(scope, "_len").unwrap();
-    let _ = o.define_own_property(
-        scope,
-        lk.into(),
-        v8::Integer::new_from_unsigned(scope, hits.len() as u32).into(),
-        PropertyAttribute::DONT_ENUM,
-    );
     let copy = v8::Array::new(scope, hits.len() as i32);
     for (i, &el) in hits.iter().enumerate() {
-        o.set_index(scope, i as u32, el);
         copy.set_index(scope, i as u32, el);
     }
+    let st = v8::Object::new(scope);
+    let ak = v8::String::new(scope, "arr").unwrap();
+    let kk = v8::String::new(scope, "kind").unwrap();
+    let _ = st.set(scope, ak.into(), copy.into());
+    let _ = st.set(
+        scope,
+        kk.into(),
+        v8::String::new(scope, "radio").unwrap().into(),
+    );
+    if let Some(own) = owner.filter(|v| v.is_object()) {
+        let ok = v8::String::new(scope, "owner").unwrap();
+        let _ = st.set(scope, ok.into(), own);
+        let spec = v8::Object::new(scope);
+        let sp_kk = v8::String::new(scope, "kind").unwrap();
+        let sp_a0 = v8::String::new(scope, "a0").unwrap();
+        let _ = spec.set(
+            scope,
+            sp_kk.into(),
+            v8::String::new(scope, "radioNodeList").unwrap().into(),
+        );
+        let _ = spec.set(
+            scope,
+            sp_a0.into(),
+            v8::String::new(scope, name).unwrap().into(),
+        );
+        let spk = v8::String::new(scope, "liveSpec").unwrap();
+        let _ = st.set(scope, spk.into(), spec.into());
+    }
+    wm_set(scope, store_wm, o.into(), st.into());
     wm_set(scope, radios_wm, o.into(), copy.into());
-    Some(o.into())
+    if let Some(p) = super::dispatch::new_platform_proxy(scope, o, handler) {
+        let pv: Local<v8::Value> = p.into();
+        wm_set(scope, store_wm, pv, st.into());
+        wm_set(scope, radios_wm, pv, copy.into());
+        Some(pv)
+    } else {
+        Some(o.into())
+    }
 }
 
 fn lookup_controls<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: Local<'_, v8::Array>,
+    owner: Option<Local<'_, v8::Value>>,
     arr: Local<'_, v8::Array>,
     name: &str,
 ) -> Option<Local<'s, v8::Value>> {
@@ -170,7 +203,7 @@ fn lookup_controls<'s>(
     match hits.len() {
         0 => None,
         1 => Some(hits[0]),
-        _ => make_radio_list(scope, ctx, &hits),
+        _ => make_radio_list(scope, ctx, owner, name, &hits),
     }
 }
 
@@ -278,7 +311,9 @@ fn slot_find<'s>(
         .get(scope, kk.into())
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "controls");
     if is_controls {
-        lookup_controls(scope, ctx, arr, name)
+        let ok = v8::String::new(scope, "owner").unwrap();
+        let owner = st.get(scope, ok.into());
+        lookup_controls(scope, ctx, owner, arr, name)
     } else {
         lookup_single(scope, arr, name)
     }
@@ -718,7 +753,9 @@ unsafe extern "C" fn cb_ctrl_named_item(info: *const FunctionCallbackInfo) {
     let Some(name) = dom_string(scope, args.get(0), PRE) else {
         return;
     };
-    let hit = slot_arr(scope, st).and_then(|a| lookup_controls(scope, ctx, a, &name));
+    let ok = v8::String::new(scope, "owner").unwrap();
+    let owner = st.get(scope, ok.into());
+    let hit = slot_arr(scope, st).and_then(|a| lookup_controls(scope, ctx, owner, a, &name));
     rv.set(hit.unwrap_or_else(|| v8::null(scope).into()));
 }
 
@@ -743,6 +780,19 @@ unsafe extern "C" fn cb_coll_proxy_get(info: *const FunctionCallbackInfo) {
         if let Some(ctx) =
             read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
+            if ks == "length" {
+                if let Some(st) = store_slot(scope, ctx, t.into()) {
+                    let kk = v8::String::new(scope, "kind").unwrap();
+                    if st
+                        .get(scope, kk.into())
+                        .is_some_and(|v| v.to_rust_string_lossy(scope) == "radio")
+                    {
+                        let n = slot_arr(scope, st).map(|a| a.length()).unwrap_or(0);
+                        rv.set(v8::Integer::new_from_unsigned(scope, n).into());
+                        return;
+                    }
+                }
+            }
             if let Some(idx) = parse_array_index(&ks) {
                 let v = store_slot(scope, ctx, t.into())
                     .and_then(|s| slot_arr(scope, s))
@@ -935,9 +985,98 @@ unsafe extern "C" fn cb_coll_proxy_set(info: *const FunctionCallbackInfo) {
         if let Some(ctx) =
             read_patch_slot(scope, args.data()).and_then(|x| Local::<v8::Array>::try_from(x).ok())
         {
-            if parse_array_index(&ks).is_some()
-                || (!t.has(scope, k).unwrap_or(false) && slot_find(scope, ctx, t, &ks).is_some())
-            {
+            if let Some(idx) = parse_array_index(&ks) {
+                let is_opts = t.get_prototype(scope).is_some_and(|proto| {
+                    ctx.get_index(scope, 2)
+                        .is_some_and(|p| p.strict_equals(proto))
+                });
+                if is_opts {
+                    if let Some(st) = store_slot(scope, ctx, t.into()) {
+                        let ok = v8::String::new(scope, "owner").unwrap();
+                        if let Some(owner) = st
+                            .get(scope, ok.into())
+                            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                        {
+                            if v.is_null() {
+                                if let Some(arr) = slot_arr(scope, st) {
+                                    if idx < arr.length() {
+                                        if let Some(el) = arr
+                                            .get_index(scope, idx)
+                                            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                                        {
+                                            let _ = call_method(scope, el, "remove", &[]);
+                                        }
+                                    }
+                                }
+                                rv.set(v8::Boolean::new(scope, true).into());
+                                return;
+                            }
+                            if let Ok(opt_obj) = Local::<v8::Object>::try_from(v) {
+                                let lnk = v8::String::new(scope, "localName").unwrap();
+                                let is_opt = opt_obj
+                                    .get(scope, lnk.into())
+                                    .map(|x| x.to_rust_string_lossy(scope))
+                                    .as_deref()
+                                    == Some("option");
+                                if is_opt {
+                                    if let Some(arr) = slot_arr(scope, st) {
+                                        let len = arr.length();
+                                        if idx >= len {
+                                            let doc = {
+                                                let odk = v8::String::new(scope, "ownerDocument").unwrap();
+                                                owner
+                                                    .get(scope, odk.into())
+                                                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                                            };
+                                            if let Some(d) = doc {
+                                                let opt_tag = v8::String::new(scope, "option").unwrap();
+                                                let pad = (idx - len).min(100_000);
+                                                for _ in 0..pad {
+                                                    if let Some(blank) = call_method(
+                                                        scope,
+                                                        d,
+                                                        "createElement",
+                                                        &[opt_tag.into()],
+                                                    ) {
+                                                        let _ = call_method(
+                                                            scope,
+                                                            owner,
+                                                            "appendChild",
+                                                            &[blank],
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            let _ = call_method(scope, owner, "appendChild", &[v]);
+                                        } else if let Some(existing) = arr
+                                            .get_index(scope, idx)
+                                            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                                        {
+                                            let pnk = v8::String::new(scope, "parentNode").unwrap();
+                                            if let Some(parent) = existing
+                                                .get(scope, pnk.into())
+                                                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                                            {
+                                                let _ = call_method(
+                                                    scope,
+                                                    parent,
+                                                    "replaceChild",
+                                                    &[v, existing.into()],
+                                                );
+                                            }
+                                        }
+                                    }
+                                    rv.set(v8::Boolean::new(scope, true).into());
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                rv.set(v8::Boolean::new(scope, false).into());
+                return;
+            }
+            if !t.has(scope, k).unwrap_or(false) && slot_find(scope, ctx, t, &ks).is_some() {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             }

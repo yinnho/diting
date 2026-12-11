@@ -139,6 +139,38 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
     {
         return;
     }
+    // HTML §4.10.4: focusing a non-focusable <label> forwards focus to its labeled control.
+    if get_prop(scope, this, "localName")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .as_deref()
+        == Some("label")
+    {
+        let tk = v8_str(scope, "tabindex");
+        let has_valid_tabindex = call_method(scope, this, "getAttribute", &[tk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .is_some_and(|s| {
+                let t = s.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+                let rest = t
+                    .strip_prefix('-')
+                    .or_else(|| t.strip_prefix('+'))
+                    .unwrap_or(t);
+                rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            });
+        let is_hidden = get_prop(scope, this, "style")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|st| get_prop(scope, st, "display"))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .is_some_and(|d| d.eq_ignore_ascii_case("none"));
+        if !has_valid_tabindex || is_hidden {
+            if let Some(ctrl) = get_prop(scope, this, "control")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, ctrl, "focus", &[args.get(0)]);
+            }
+            return;
+        }
+    }
     if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
         return;
     }
@@ -704,7 +736,29 @@ unsafe extern "C" fn cb_ds_px_set(info: *const FunctionCallbackInfo) {
         k.to_string(scope),
         v.to_string(scope),
     ) {
-        let an = camel_to_data_attr(&ks.to_rust_string_lossy(scope));
+        let key_str = ks.to_rust_string_lossy(scope);
+        let bytes = key_str.as_bytes();
+        for i in 0..bytes.len().saturating_sub(1) {
+            if bytes[i] == b'-' && bytes[i + 1].is_ascii_lowercase() {
+                svg_throw_dom(
+                    scope,
+                    "Failed to set a named property on 'DOMStringMap': property name cannot contain a hyphen followed by a lowercase ASCII letter.",
+                    "SyntaxError",
+                );
+                return;
+            }
+        }
+        let an = camel_to_data_attr(&key_str);
+        if an.bytes().any(|b| {
+            b <= 0x20 || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'=' | b'<' | b'&' | 0x7f)
+        }) {
+            svg_throw_dom(
+                scope,
+                "Failed to set a named property on 'DOMStringMap': not a valid XML Name.",
+                "InvalidCharacterError",
+            );
+            return;
+        }
         let attr = v8_str(scope, &an);
         if call_method(scope, el, "setAttribute", &[attr.into(), vs.into()]).is_none() {
             return;

@@ -609,19 +609,18 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
                     let Some(s) = fn_arg.to_string(scope) else {
                         return;
                     };
-                    make_native_fn(scope, cb_tb_str_eval, "", 0, Some(s.into()))
+                    make_native_fn(scope, cb_tb_str_eval, "", 0, Some(s.into())).inspect(|f| {
+                        let tr = v8::Boolean::new(scope, true);
+                        set_prop(scope, (*f).into(), "_isTimerStrEval", tr.into());
+                    })
                 };
             let delay = if args.get(1).is_undefined() {
                 0.0
             } else {
-                let Some(d) = args.get(1).number_value(scope) else {
+                let Some(d) = args.get(1).int32_value(scope) else {
                     return;
                 };
-                if d.is_finite() && d > 0.0 {
-                    d
-                } else {
-                    0.0
-                }
+                if d > 0 { f64::from(d) } else { 0.0 }
             };
             let id = sc_f64(scope, sc, "tid") + 1.0;
             sc_set_f64(scope, sc, "tid", id);
