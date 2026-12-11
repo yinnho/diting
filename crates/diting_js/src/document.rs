@@ -31,6 +31,8 @@ struct Facts {
     content_type: String,
     history_pos: i32,
     history_total: i32,
+    nav_activation: String,
+    history_urls: String,
 }
 
 /// Document identity shared by the page and the committed realm.
@@ -53,6 +55,8 @@ impl Document {
                 content_type: String::new(),
                 history_pos: 0,
                 history_total: 1,
+                nav_activation: String::new(),
+                history_urls: String::new(),
             }),
         })
     }
@@ -117,5 +121,21 @@ impl Document {
         let mut facts = self.facts.borrow_mut();
         facts.history_pos = pos;
         facts.history_total = total;
+    }
+
+    pub fn nav_activation(&self) -> String {
+        self.facts.borrow().nav_activation.clone()
+    }
+
+    pub fn set_nav_activation(&self, json: &str) {
+        self.facts.borrow_mut().nav_activation = json.to_string();
+    }
+
+    pub fn history_urls(&self) -> String {
+        self.facts.borrow().history_urls.clone()
+    }
+
+    pub fn set_history_urls(&self, json: &str) {
+        self.facts.borrow_mut().history_urls = json.to_string();
     }
 }

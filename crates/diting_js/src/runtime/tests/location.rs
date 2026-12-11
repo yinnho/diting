@@ -472,6 +472,7 @@ async fn test_location_fragment_navigation_stays_in_document() {
         "replace reuses the entry"
     );
     assert!(rt.take_pending_navigation().is_none());
+    rt.run_event_loop_until_idle(50).await;
     assert_eq!(
         rt.evaluate("__hc.length").unwrap().as_f64().unwrap() as i64,
         4,

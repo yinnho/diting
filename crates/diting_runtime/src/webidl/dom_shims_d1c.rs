@@ -112,6 +112,8 @@ pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             "document_referrer_policy",
             "history_pos",
             "history_total",
+            "nav_activation",
+            "history_urls",
             "document_element",
             "document_doctype",
             "named_lookup",

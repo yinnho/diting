@@ -69,43 +69,7 @@ pub(super) fn hist_fire_popstate(
     }
 }
 
-fn hist_dispatch_hashchange_raw(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    prev_url: &str,
-    next_url: &str,
-) {
-    v8::tc_scope!(let tc, scope);
-    let ctor = get_prop(tc, global, "HashChangeEvent")
-        .or_else(|| get_prop(tc, global, "Event"))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-    if let Some(ev_ctor) = ctor {
-        let hk = v8_str(tc, "hashchange");
-        let pv = v8_str(tc, prev_url);
-        let nv = v8_str(tc, next_url);
-        let init = v8::Object::new(tc);
-        set_prop(tc, init, "oldURL", pv.into());
-        set_prop(tc, init, "newURL", nv.into());
-        if let Some(ev) = ev_ctor.new_instance(tc, &[hk.into(), init.into()]) {
-            set_prop(tc, ev, "oldURL", pv.into());
-            set_prop(tc, ev, "newURL", nv.into());
-            let _ = call_method(tc, global, "dispatchEvent", &[ev.into()]);
-        }
-    }
-    if tc.has_caught() {
-        tc.reset();
-    }
-}
-
-fn hist_urls_hash_changed(prev_url: &str, next_url: &str) -> bool {
-    let (Ok(ua), Ok(ub)) = (url::Url::parse(prev_url), url::Url::parse(next_url)) else {
-        return false;
-    };
-    ua.origin() == ub.origin()
-        && ua.path() == ub.path()
-        && ua.query() == ub.query()
-        && ua.fragment().unwrap_or("") != ub.fragment().unwrap_or("")
-}
+use super::nav_activation_d1j::{hist_dispatch_hashchange_raw, hist_urls_hash_changed};
 
 pub(super) fn hist_queue_hashchange(
     scope: &mut v8::PinScope<'_, '_>,
@@ -188,6 +152,19 @@ unsafe extern "C" fn cb_hist_async_event(info: *const FunctionCallbackInfo) {
                 .unwrap_or_default();
             hist_fire_popstate(scope, global, st_v);
             hist_queue_hashchange(scope, global, &prev, &next);
+        }
+        2 => {
+            let slot = ctx
+                .get_index(scope, 1)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1);
+            let target = ctx
+                .get_index(scope, 2)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if let Some(hst) = read_slot_obj(scope, global, slot) {
+                super::nav_activation_d1j::nav_async_hist_traverse(scope, global, hst, target);
+            }
         }
         _ => {}
     }
@@ -281,6 +258,7 @@ fn hist_ensure_seed(
     } else {
         v8_str(scope, &seed_cur).into()
     };
+    let seed_urls = super::nav_activation_d1j::hist_read_seed_urls(scope, global);
     for i in 0..t {
         let entry: Local<v8::Value> = if i == p {
             if let Some(first) = pre.first().copied() {
@@ -296,7 +274,12 @@ fn hist_ensure_seed(
                 hist_make_entry(scope, null_v, seed_url_v, false).into()
             }
         } else {
-            hist_make_entry(scope, null_v, undef_v, true).into()
+            let u_v: Local<v8::Value> = seed_urls
+                .get(i)
+                .filter(|s| !s.is_empty())
+                .map(|s| v8_str(scope, s).into())
+                .unwrap_or(undef_v);
+            hist_make_entry(scope, null_v, u_v, true).into()
         };
         stack.set_index(scope, out_idx, entry);
         out_idx += 1;
@@ -426,20 +409,6 @@ fn hist_sync_css_target(
     }
 }
 
-pub(super) fn hist_fire_hashchange(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    prev_url: &str,
-) {
-    let next = hist_current_url(scope, global);
-    if !next.is_empty() {
-        hist_sync_css_target(scope, global, &next);
-    }
-    if hist_urls_hash_changed(prev_url, &next) {
-        hist_dispatch_hashchange_raw(scope, global, prev_url, &next);
-    }
-}
-
 unsafe extern "C" fn cb_hist_sync_css_target(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     v8::callback_scope!(unsafe scope, info);
@@ -497,7 +466,10 @@ pub(super) fn exec_main_hist_acc(
             let len = get_prop(scope, hst, "stack")
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                 .map(|a| a.length())
-                .unwrap_or(0);
+                .unwrap_or(0)
+                + get_prop(scope, global, "__diting_jointHistDelta")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
             rv.set(v8::Integer::new_from_unsigned(scope, len).into());
         }
         1 => {
@@ -587,7 +559,10 @@ unsafe extern "C" fn cb_hist_length_get(info: *const FunctionCallbackInfo) {
     let len = get_prop(scope, hst, "stack")
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         .map(|a| a.length())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + get_prop(scope, global, "__diting_jointHistDelta")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
     rv.set(v8::Integer::new_from_unsigned(scope, len).into());
 }
 
@@ -738,6 +713,11 @@ unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
     hist_ensure_seed(scope, global, hst);
     let n = args.get(0).int32_value(scope).unwrap_or(0);
     if n == 0 {
+        if let Some(loc) =
+            get_prop(scope, global, "location").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, loc, "reload", &[]);
+        }
         return;
     }
     let Some(stack) =
@@ -768,6 +748,17 @@ unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
         }
         return;
     }
+    let mode = (args.length() >= 2 && args.get(1).is_string())
+        .then(|| args.get(1).to_rust_string_lossy(scope));
+    if mode.as_deref() != Some("__no_events") && mode.as_deref() != Some("__sync") {
+        let ctx = v8::Array::new(scope, 3);
+        ctx.set_index(scope, 0, v8::Integer::new(scope, 2).into());
+        ctx.set_index(scope, 1, v8::Integer::new(scope, slot).into());
+        ctx.set_index(scope, 2, v8::Integer::new(scope, next).into());
+        let cb = mk_fn(scope, cb_hist_async_event, "", 0, ctx.into());
+        hist_schedule_macrotask(scope, global, cb);
+        return;
+    }
     let prev_url = hist_current_url(scope, global);
     let nv = v8::Integer::new(scope, next);
     set_prop(scope, hst, "idx", nv.into());
@@ -776,10 +767,7 @@ unsafe extern "C" fn cb_hist_go(info: *const FunctionCallbackInfo) {
     if !next_url.is_empty() {
         hist_sync_css_target(scope, global, &next_url);
     }
-    let suppress_events = args.length() >= 2
-        && args.get(1).is_string()
-        && args.get(1).to_rust_string_lossy(scope) == "__no_events";
-    if suppress_events {
+    if mode.as_deref() == Some("__no_events") {
         return;
     }
     let st_v = stack

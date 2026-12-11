@@ -83,7 +83,7 @@ impl Page {
                 var cu = c.url == null ? null : String(c.url);\
                 if (eu !== null && eu !== want) return false;\
                 if (cu !== null && cu !== cur) return false;\
-                history.go(t - h.index);\
+                history.go(t - h.index, '__sync');\
                 return true;\
             }})({target}, {url_lit}, {cur_lit})"
         );
@@ -111,6 +111,16 @@ impl Page {
         }
         // Don't dupe consecutive entries (Page.reload would otherwise pile up).
         if self.history.get(self.history_index) == Some(&url) {
+            return;
+        }
+        // WHATWG HTML §7.4.2.2: navigating from the initial empty `about:blank`
+        // document replaces that entry rather than pushing a second one.
+        if self.history.len() == 1
+            && self.history_index == 0
+            && self.history[0] == "about:blank"
+            && url != "about:blank"
+        {
+            self.history[0] = url;
             return;
         }
         if !self.history.is_empty() && self.history_index < self.history.len() - 1 {
@@ -154,7 +164,7 @@ impl Page {
     pub(super) fn commit_navigation_history(&mut self, method: &str) {
         let url = self.url_string();
         match method {
-            "GET_REPLACE" => self.replace_history(url),
+            "GET_REPLACE" | "GET_RELOAD" => self.replace_history(url),
             "GET_TRAVERSE" => self.traverse_history(url),
             _ => self.push_history(url),
         }

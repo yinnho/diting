@@ -2395,6 +2395,7 @@ async fn push_state_stacks_over_the_seed_and_back_stays_virtual() {
     p.evaluate("window.__pops = 0");
     p.evaluate("addEventListener('popstate', () => { window.__pops++; })");
     p.evaluate("history.back()");
+    p.settle(20).await;
     assert_eq!(p.evaluate("window.__pops"), serde_json::json!(1.0));
     assert!(!p.process_pending_navigation().await.unwrap());
     assert_eq!(p.evaluate("history.state"), serde_json::json!(null));

@@ -711,6 +711,8 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     super::storage_api::install_window_storage_accessors(scope, global, this);
     let hist = make_frame_history(scope, global, this);
     set_prop(scope, this, "history", hist.into());
+    let fnav = super::iframe_nav_api::make_frame_navigation(scope, global, this, hist, owner_el);
+    set_prop(scope, this, "navigation", fnav.into());
 
     if let Some(ef) = make_native_fn(scope, cb_iframe_win_eval, "eval", 1, Some(this.into())) {
         set_prop(scope, this, "eval", ef.into());

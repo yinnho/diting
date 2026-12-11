@@ -22,7 +22,7 @@ pub(crate) fn nav_core_d1j_external_refs() -> [RawCb; 3] {
 // =========================================================================
 // navigation.js: Navigation API
 // =========================================================================
-// State slot layout (Array len 15):
+// State slot layout (Array len 19):
 //  0: meta WeakMap (stackEntry -> {key, id, state})
 //  1: wrappers WeakMap (stackEntry -> NavigationHistoryEntry)
 //  2: entryToStack WeakMap (NavigationHistoryEntry -> stackEntry)
@@ -38,8 +38,12 @@ pub(crate) fn nav_core_d1j_external_refs() -> [RawCb; 3] {
 // 12: onnavigatesuccess (Value)
 // 13: onnavigateerror (Value)
 // 14: oncurrententrychange (Value)
+// 15: et_ctor (Function)
+// 16: nhe_proto (Object)
+// 17: origDispatch (Function)
+// 18: activation (Object | null)
 
-fn nav_uuid(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
+pub(super) fn nav_uuid(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
     if let Some(c) =
         get_prop(scope, global, "crypto").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -150,7 +154,7 @@ pub(super) fn nav_mk_entry<'s>(
         return w;
     }
     let et_ctor = state
-        .get_index(scope, 13)
+        .get_index(scope, 15)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         .or_else(|| {
             get_prop(scope, global, "EventTarget")
@@ -162,7 +166,7 @@ pub(super) fn nav_mk_entry<'s>(
     let proto = get_prop(scope, global, "NavigationHistoryEntry")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|c| get_prop(scope, c, "prototype"))
-        .or_else(|| state.get_index(scope, 14).filter(|v| v.is_object()));
+        .or_else(|| state.get_index(scope, 16).filter(|v| v.is_object()));
     if let Some(p) = proto {
         w.set_prototype(scope, p);
     }
@@ -252,7 +256,7 @@ unsafe extern "C" fn cb_nav_entry_prop(info: *const FunctionCallbackInfo) {
     };
     match kind {
         0 => {
-            if get_prop(scope, entry, "cross").is_some_and(|v| v.boolean_value(scope)) {
+            if !super::nav_activation_d1j::nav_entry_visible(scope, global, entry) {
                 rv.set(v8::null(scope).into());
             } else {
                 let u = nav_entry_url(scope, global, entry);
@@ -281,11 +285,10 @@ unsafe extern "C" fn cb_nav_entry_prop(info: *const FunctionCallbackInfo) {
                 let len = stack.length();
                 for i in 0..len {
                     if let Some(ev) = stack.get_index(scope, i) {
-                        let is_cross = Local::<v8::Object>::try_from(ev)
-                            .ok()
-                            .and_then(|o| get_prop(scope, o, "cross"))
-                            .is_some_and(|v| v.boolean_value(scope));
-                        if is_cross {
+                        let visible = Local::<v8::Object>::try_from(ev).ok().is_some_and(|o| {
+                            super::nav_activation_d1j::nav_entry_visible(scope, global, o)
+                        });
+                        if !visible {
                             continue;
                         }
                         if ev.strict_equals(entry.into()) {
@@ -483,7 +486,40 @@ pub(crate) fn dispatch_history_navigate_event(
     let Some(ev) = ne_ctor.new_instance(scope, &[ev_name.into(), init.into()]) else {
         return true;
     };
-    call_method(scope, nav, "dispatchEvent", &[ev.into()]).is_none_or(|v| v.boolean_value(scope))
+    let _ = call_global(scope, global, "__diting_markTrusted", &[ev.into()]);
+    nav_dispatch_trusted(scope, global, nav, ev.into())
+}
+
+pub(super) fn nav_state_for_global<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<(i32, Local<'s, v8::Array>)> {
+    let k = v8_str(scope, "__diting_nav_state_slot");
+    let sym = v8::Private::for_api(scope, Some(k));
+    let slot = global
+        .get_private(scope, sym)
+        .and_then(|v| v.int32_value(scope))?;
+    let state = read_arr(scope, global, slot)?;
+    Some((slot, state))
+}
+
+fn nav_dispatch_trusted(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    nav: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Value>,
+) -> bool {
+    if let Some((_, state)) = nav_state_for_global(scope, global) {
+        if let Some(orig_disp) = state
+            .get_index(scope, 17)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            return orig_disp
+                .call(scope, nav.into(), &[ev])
+                .is_none_or(|v| v.boolean_value(scope));
+        }
+    }
+    call_method(scope, nav, "dispatchEvent", &[ev]).is_none_or(|v| v.boolean_value(scope))
 }
 
 fn nav_fire(
@@ -531,7 +567,8 @@ fn nav_fire(
             }
         }
     }
-    let _ = call_method(scope, nav, "dispatchEvent", &[ev.into()]);
+    let _ = call_global(scope, global, "__diting_markTrusted", &[ev.into()]);
+    let _ = nav_dispatch_trusted(scope, global, nav, ev.into());
 }
 
 pub(super) fn nav_entry_change(
@@ -558,11 +595,22 @@ pub(super) fn nav_entry_change(
 pub(super) fn nav_push_or_replace<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    slot: i32,
     state: Local<'s, v8::Array>,
     nav_type: &str,
-    entry_state: Local<'_, v8::Value>,
+    entry_state: Local<'s, v8::Value>,
     url: &str,
-) {
+) -> bool {
+    let cloned_state = if entry_state.is_undefined() {
+        entry_state
+    } else {
+        let Some(cl) = super::clone_worker_d1h::structured_clone_value(scope, global, entry_state)
+        else {
+            return false;
+        };
+        cl
+    };
+    let _ = super::nav_activation_d1j::nav_ensure_activation(scope, global, slot, state);
     let hist = get_prop(scope, global, "history");
     let fn_idx = if nav_type == "replace" { 8 } else { 7 };
     if let (Some(h), Some(f)) = (
@@ -586,9 +634,10 @@ pub(super) fn nav_push_or_replace<'s>(
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let m = nav_meta_of(scope, global, state, cur);
-            set_prop(scope, m, "state", entry_state);
+            set_prop(scope, m, "state", cloned_state);
         }
     }
+    true
 }
 
 fn nav_same_origin(
@@ -664,7 +713,7 @@ fn mk_dom_exc<'s>(
 // kind 4: sameDoc non-intercepted microtask -> data = [slot, resolveF]
 // kind 5: intercepted Promise.all ok -> data = [slot, resolveF]
 // kind 6: intercepted Promise.all err -> data = [slot, rejectF]
-unsafe extern "C" fn cb_nav_runtime_helper(info: *const FunctionCallbackInfo) {
+pub(super) unsafe extern "C" fn cb_nav_runtime_helper(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
@@ -987,7 +1036,9 @@ where
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let loc_href = nav_loc_href(scope, global);
-    let same_doc = url_href.split('#').next() == loc_href.split('#').next();
+    let same_doc = dest_info.same_document
+        && nav_type != "reload"
+        && url_href.split('#').next() == loc_href.split('#').next();
     let url_proto = get_prop(scope, url_obj, "protocol")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -1119,8 +1170,8 @@ where
     def_ro(scope, ev, "intercept", ic_fn.into(), false, false);
     def_ro(scope, ev, "scroll", noop.into(), false, false);
 
-    let not_prev = call_method(scope, nav, "dispatchEvent", &[ev.into()])
-        .is_some_and(|v| v.boolean_value(scope));
+    let _ = call_global(scope, global, "__diting_markTrusted", &[ev.into()]);
+    let not_prev = nav_dispatch_trusted(scope, global, nav, ev.into());
     let prevented = !not_prev;
     let intercepted = intercepted_flag
         .get_index(scope, 0)
@@ -1156,30 +1207,11 @@ where
 
     let old_href = nav_loc_href(scope, global);
     commit(scope, intercepted);
-    let entry = nav_current_entry(scope, global, slot, state);
-    let _ = res_c.call(scope, undef, &[entry]);
 
     if !intercepted {
-        if is_hc {
-            let new_href = nav_loc_href(scope, global);
-            if old_href != new_href {
-                let hc_ctor = get_prop(scope, global, "HashChangeEvent")
-                    .or_else(|| get_prop(scope, global, "Event"))
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-                if let Some(ctor) = hc_ctor {
-                    let et = v8_str(scope, "hashchange");
-                    let init = v8::Object::new(scope);
-                    let ov = v8_str(scope, &old_href);
-                    let nv_s = v8_str(scope, &new_href);
-                    set_prop(scope, init, "oldURL", ov.into());
-                    set_prop(scope, init, "newURL", nv_s.into());
-                    if let Some(hc_ev) = ctor.new_instance(scope, &[et.into(), init.into()]) {
-                        let _ = call_method(scope, global, "dispatchEvent", &[hc_ev.into()]);
-                    }
-                }
-            }
-        }
         if same_doc {
+            let entry = nav_current_entry(scope, global, slot, state);
+            let _ = res_c.call(scope, undef, &[entry]);
             if let Some(pr_ok) = call_method(scope, pctor, "resolve", &[])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -1192,6 +1224,14 @@ where
                 let cb = mk_fn(scope, cb_nav_runtime_helper, "", 0, ctx.into());
                 let _ = call_method(scope, pr_ok, "then", &[cb.into()]);
             }
+            if is_hc {
+                let new_href = nav_loc_href(scope, global);
+                if old_href != new_href {
+                    super::history_mo_d1i::hist_queue_hashchange(
+                        scope, global, &old_href, &new_href,
+                    );
+                }
+            }
         }
         return Some(NavRunResult {
             handled: false,
@@ -1199,6 +1239,8 @@ where
             finished,
         });
     }
+    let entry = nav_current_entry(scope, global, slot, state);
+    let _ = res_c.call(scope, undef, &[entry]);
 
     let trans = v8::Object::new(scope);
     set_prop(scope, trans, "navigationType", ntv.into());

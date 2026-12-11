@@ -727,8 +727,8 @@ fn test_hover_pseudo_styles_react_to_hover_state() {
 /// `:target` follows location.hash, and an in-page anchor click does too.
 /// The rule re-styles before the hashchange listener would read it.
 #[cfg(feature = "screenshot")]
-#[test]
-fn test_target_pseudo_follows_location_hash_and_anchor_click() {
+#[tokio::test(flavor = "current_thread")]
+async fn test_target_pseudo_follows_location_hash_and_anchor_click() {
     let mut rt = setup_runtime(
         "<!DOCTYPE html><html><head><style>\
              .panel { display: none; }\
@@ -738,22 +738,28 @@ fn test_target_pseudo_follows_location_hash_and_anchor_click() {
              <div id=\"sec\" class=\"panel\">COUPON</div>\
              </body></html>",
     );
+    rt.evaluate(
+        r#"
+        window.__p = document.getElementById('sec');
+        window.__before = getComputedStyle(window.__p).display;
+        window.__beforeMatch = window.__p.matches(':target');
+        window.__seen = '';
+        addEventListener('hashchange', () => { if (!window.__seen) window.__seen = getComputedStyle(window.__p).display; });
+        location.hash = 'sec';
+        window.__after = getComputedStyle(window.__p).display;
+        window.__afterMatch = window.__p.matches(':target');
+        "#,
+    )
+    .unwrap();
+    rt.run_event_loop_until_idle(50).await;
     let result = rt
         .evaluate(
             r#"
-            const p = document.getElementById('sec');
-            const before = getComputedStyle(p).display;
-            const beforeMatch = p.matches(':target');
-            let seen = '';
-            addEventListener('hashchange', () => { if (!seen) seen = getComputedStyle(p).display; });
-            location.hash = 'sec';
-            const after = getComputedStyle(p).display;
-            const afterMatch = p.matches(':target');
             location.hash = 'other';
-            const cleared = getComputedStyle(p).display;
+            const cleared = getComputedStyle(window.__p).display;
             document.getElementById('lnk').click();
-            return [before, beforeMatch, after, afterMatch, seen, cleared,
-                    getComputedStyle(p).display, location.hash];
+            return [window.__before, window.__beforeMatch, window.__after, window.__afterMatch,
+                    window.__seen, cleared, getComputedStyle(window.__p).display, location.hash];
             "#,
         )
         .unwrap();

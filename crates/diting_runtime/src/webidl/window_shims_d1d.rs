@@ -512,6 +512,17 @@ fn loc_go_raw(
             .map(|u| u.to_string())
             .unwrap_or_else(|_| r.clone());
         if normalized != cur {
+            let ready_complete = {
+                let dk = v8::String::new(scope, "document").unwrap();
+                let rk = v8::String::new(scope, "readyState").unwrap();
+                global
+                    .get(scope, dk.into())
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|d| d.get(scope, rk.into()))
+                    .map(|v| v.to_rust_string_lossy(scope) == "complete")
+                    .unwrap_or(true)
+            };
+            let effective_replace = replace || !ready_complete;
             let hk = v8::String::new(scope, "history").unwrap();
             let mut pop_state: Local<v8::Value> = v8::null(scope).into();
             if let Some(hist) = global
@@ -520,7 +531,7 @@ fn loc_go_raw(
             {
                 let empty = v8::String::empty(scope);
                 let ns = v8::String::new(scope, &normalized).unwrap();
-                if replace {
+                if effective_replace {
                     let sk = v8::String::new(scope, "state").unwrap();
                     let st = hist
                         .get(scope, sk.into())
@@ -545,7 +556,7 @@ fn loc_go_raw(
                 }
             }
             super::history_mo_d1i::hist_fire_popstate(scope, global, pop_state);
-            super::history_mo_d1i::hist_fire_hashchange(scope, global, &cur);
+            super::history_mo_d1i::hist_queue_hashchange(scope, global, &cur, &normalized);
         }
         loc_scroll_to_fragment(scope, global, &normalized);
         return;
@@ -688,6 +699,18 @@ unsafe extern "C" fn cb_loc_replace(info: *const FunctionCallbackInfo) {
 
 const LOC_PARTS: [&str; 6] = ["protocol", "host", "hostname", "port", "pathname", "search"];
 
+pub(super) fn is_valid_url_scheme_input(raw: &str) -> bool {
+    let scheme = raw.split(':').next().unwrap_or("");
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 unsafe extern "C" fn cb_loc_part_set(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -697,6 +720,20 @@ unsafe extern "C" fn cb_loc_part_set(info: *const FunctionCallbackInfo) {
     let Some(&part) = LOC_PARTS.get(idx) else {
         return;
     };
+    if part == "protocol" {
+        let Some(vs) = args.get(0).to_string(scope) else {
+            return;
+        };
+        let raw = vs.to_rust_string_lossy(scope);
+        if !is_valid_url_scheme_input(&raw) {
+            super::convert::throw_dom_exception(
+                scope,
+                "Failed to set the 'protocol' property on 'Location': The scheme of the URL is invalid.",
+                "SyntaxError",
+            );
+            return;
+        }
+    }
     let global = scope.get_current_context().global(scope);
     let href_opt = {
         v8::tc_scope!(let tc, scope);

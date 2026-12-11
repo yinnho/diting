@@ -131,6 +131,12 @@ impl Page {
                 (self.history_index + 1, self.history_index + 2)
             };
             doc.set_history(pos as i32, total as i32);
+            if let Ok(urls_json) = serde_json::to_string(&self.history) {
+                doc.set_history_urls(&urls_json);
+            }
+            if let Some(act) = self.pending_nav_activation.take() {
+                doc.set_nav_activation(&act);
+            }
         }
         self.document = doc.clone();
         rt.attach_document(doc);

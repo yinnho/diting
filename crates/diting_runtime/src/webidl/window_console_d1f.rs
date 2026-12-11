@@ -342,6 +342,8 @@ unsafe extern "C" fn cb_loc_reload(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    let tv = v8::Boolean::new(scope, true);
+    set_prop(scope, global, "__diting_nav_reload", tv.into());
     let href = get_prop(scope, args.this(), "href").unwrap_or_else(|| v8::undefined(scope).into());
     loc_navigate_op(scope, global, href);
 }

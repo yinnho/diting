@@ -122,13 +122,23 @@ impl Page {
         let (url, mut method, body) = self.take_pending_navigation()?;
         if method == "GET" {
             if let Some(js) = self.js.as_mut() {
-                let is_replace = js
-                    .evaluate("(function(){var r=!!globalThis.__diting_nav_replace;globalThis.__diting_nav_replace=false;return r;})()")
+                let mode = js
+                    .evaluate(
+                        "(function(){\
+                            var rl=!!globalThis.__diting_nav_reload;globalThis.__diting_nav_reload=false;\
+                            var rp=!!globalThis.__diting_nav_replace;globalThis.__diting_nav_replace=false;\
+                            var ep=!!globalThis.__diting_nav_explicit_push;globalThis.__diting_nav_explicit_push=false;\
+                            return rl?'reload':(rp?'replace':(ep?'push':''));\
+                        })()",
+                    )
                     .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if is_replace {
-                    method = "GET_REPLACE".to_string();
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                match mode.as_str() {
+                    "reload" => method = "GET_RELOAD".to_string(),
+                    "replace" => method = "GET_REPLACE".to_string(),
+                    "push" => method = "GET_PUSH".to_string(),
+                    _ => {}
                 }
             }
         }
@@ -638,7 +648,7 @@ impl Page {
                     )
                     .await
             }
-        } else if matches!(method, "GET" | "GET_REPLACE" | "GET_TRAVERSE")
+        } else if matches!(method, "GET" | "GET_PUSH" | "GET_REPLACE" | "GET_TRAVERSE")
             && self.prefetched_document.as_ref().is_some_and(|(u, _)| {
                 u == url.as_str() || Url::parse(u).ok().as_ref() == Some(&url)
             })
@@ -1117,6 +1127,48 @@ impl Page {
             .map(|u| u.to_string())
             .collect();
         let doc_url_for_css = response.url.clone();
+        let js_prev_url = self.js.as_mut().and_then(|js| {
+            js.evaluate(
+                "(function(){\
+                    var h=typeof globalThis.__diting_history==='function'?globalThis.__diting_history():null;\
+                    if(!h||!h.stack||!h.stack[h.index])return '';\
+                    var e=h.stack[h.index];\
+                    return e&&!e.cross&&typeof e.url==='string'?e.url:'';\
+                })()",
+            )
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.is_empty() && s != "about:blank")
+            .and_then(|s| Url::parse(&s).ok())
+        });
+        let prev_url_opt = js_prev_url
+            .filter(|u| {
+                method == "GET_RELOAD"
+                    || *u != response.url
+                    || self.url.as_ref().is_none_or(|su| *su == response.url)
+            })
+            .or_else(|| {
+                self.url
+                    .as_ref()
+                    .filter(|u| u.as_str() != "about:blank")
+                    .cloned()
+            });
+        let nav_type = match method {
+            "GET_REPLACE" => "replace",
+            "GET_RELOAD" => "reload",
+            "GET_TRAVERSE" => "traverse",
+            _ => "push",
+        };
+        let from_url_str = prev_url_opt
+            .as_ref()
+            .filter(|prev| prev.origin() == response.url.origin())
+            .map(|u| u.to_string());
+        let act_json = serde_json::json!({
+            "navigationType": nav_type,
+            "fromUrl": from_url_str,
+        })
+        .to_string();
+        self.pending_nav_activation = Some(act_json);
         self.url = Some(response.url.clone());
         self.dom = Some(dom);
         self.commit_navigation_history(method);
