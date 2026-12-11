@@ -40,7 +40,7 @@ pub(super) struct ParkedNav {
     /// Detached document tail, innermost parent first: `(parent, children)`.
     tail_nodes: Vec<(NodeId, Vec<NodeId>)>,
     epoch: u64,
-    tail: NavTail,
+    tail: Box<NavTail>,
 }
 
 /// Resolves once the blocking script's bytes (or its failure) are in.
@@ -76,7 +76,10 @@ impl Page {
     /// Park the navigation if its head holds an external blocking classic
     /// script whose download is still in flight and there is a tail to hold
     /// back; otherwise hand the tail context back to run at once.
-    pub(super) fn park_if_parser_blocked(&mut self, tail: NavTail) -> Result<(), NavTail> {
+    pub(super) fn park_if_parser_blocked(
+        &mut self,
+        tail: Box<NavTail>,
+    ) -> Result<(), Box<NavTail>> {
         if !self.parser_commit
             || tail.wait_until != WaitUntil::Load
             || self.intercept_tx.is_some()
@@ -199,7 +202,7 @@ impl Page {
     /// document's scripts, then the lifecycle through `load`/network idle.
     pub(super) async fn finish_navigation(
         &mut self,
-        tail: NavTail,
+        tail: Box<NavTail>,
     ) -> Result<(), super::PageError> {
         let NavTail {
             url_str,
@@ -212,7 +215,7 @@ impl Page {
             realm_ms,
             sheet_base,
             doc_url,
-        } = tail;
+        } = *tail;
         let t_scripts = std::time::Instant::now();
         if let Some(js) = &mut self.js {
             let _ = js.execute_script(

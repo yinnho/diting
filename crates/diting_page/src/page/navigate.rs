@@ -1312,7 +1312,7 @@ impl Page {
                 let _ = js.execute_script("<css>", &code);
             }
         }
-        let tail = super::parser_park::NavTail {
+        let tail = Box::new(super::parser_park::NavTail {
             url_str: url_str.to_string(),
             wait_until,
             nav_deadline,
@@ -1323,7 +1323,7 @@ impl Page {
             realm_ms,
             sheet_base,
             doc_url: doc_url_for_css,
-        };
+        });
         match self.park_if_parser_blocked(tail) {
             Ok(()) => Ok(()),
             Err(tail) => self.finish_navigation(tail).await,
