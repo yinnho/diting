@@ -307,8 +307,8 @@ fn test_element_labels_and_label_control_getters() {
             return [
                 // non-labelable: labels is undefined (Chrome keeps it on the
                 // labelable interfaces only — 刀55 took the Element ghost off);
-                // hidden input keeps the property
-                typeof $('d').labels, $('h').labels.length,
+                // hidden input keeps the property and returns null per HTML §4.10.4
+                typeof $('d').labels, $('h').labels === null,
                 // for-linked: BOTH for=a labels associate (la and lc), tree order
                 $('a').labels.length, $('a').labels[0] === $('la'), $('la').control === $('a'),
                 // wrapping: only the FIRST labelable descendant associates
@@ -328,7 +328,7 @@ fn test_element_labels_and_label_control_getters() {
         result,
         serde_json::json!([
             "undefined",
-            0,
+            true,
             2,
             true,
             true,

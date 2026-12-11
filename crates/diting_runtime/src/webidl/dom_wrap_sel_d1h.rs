@@ -189,6 +189,18 @@ fn maybe_proxy_form<'s>(
             }
         }
     }
+    let is_select = get_prop(scope, global, "HTMLSelectElement")
+        .map(|hs| hs.strict_equals(ctor))
+        .unwrap_or(false);
+    if is_select {
+        if let Some(handler) = get_prop(scope, global, "_selectIndexedProxy")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(p) = super::dispatch::new_platform_proxy(scope, el, handler) {
+                return p.into();
+            }
+        }
+    }
     el.into()
 }
 

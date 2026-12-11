@@ -22,7 +22,7 @@ use super::svg_values_d1q::{
     el_get_attr, el_has_attr, svg_dacc, svg_dmth, svg_proto, svg_throw_dom, svg_throw_type,
 };
 
-pub(crate) fn htmlelem_form_iframe_external_refs() -> [RawCb; 20] {
+pub(crate) fn htmlelem_form_iframe_external_refs() -> [RawCb; 22] {
     [
         cb_htmlform_ctor,
         cb_form_elements_get,
@@ -34,6 +34,8 @@ pub(crate) fn htmlelem_form_iframe_external_refs() -> [RawCb; 20] {
         cb_form_reset,
         cb_form_px_get,
         cb_form_px_has,
+        cb_form_px_gopd,
+        cb_form_px_del,
         cb_load_iframe_src_fn,
         cb_iframe_fetch_start,
         cb_iframe_fetch_ok,
@@ -47,9 +49,7 @@ pub(crate) fn htmlelem_form_iframe_external_refs() -> [RawCb; 20] {
     ]
 }
 
-// ---------- Form encoding & _navigateFormSubmit -----------------------------
-
-fn collect_form_associated_controls<'s>(
+pub(crate) fn collect_form_associated_controls<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     form: Local<'_, v8::Object>,
@@ -89,6 +89,15 @@ fn collect_form_associated_controls<'s>(
             {
                 continue;
             }
+        }
+        // HTML §4.10.3: <input type=image> is excluded from form.elements.
+        if get_prop(scope, ctrl, "localName")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .as_deref()
+            == Some("input")
+            && el_get_attr(scope, ctrl, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"))
+        {
+            continue;
         }
         let owner = super::html_input_sanitize_d1n::resolve_control_form_owner(scope, global, ctrl);
         let matches_form = if owner.strict_equals(form.into()) {
@@ -286,6 +295,19 @@ fn navigate_form_submit(
             }
         }
     }
+    if iframe_target.is_none()
+        && (target_trim.is_empty() || target_trim.eq_ignore_ascii_case("_self"))
+    {
+        if let Some(fe) = get_prop(scope, el, "ownerDocument")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|d| get_prop(scope, d, "defaultView"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|w| get_prop(scope, w, "frameElement"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            iframe_target = Some(fe);
+        }
+    }
     let action = sub_attr(scope, "formaction")
         .or_else(|| el_get_attr(scope, el, "action"))
         .unwrap_or_default();
@@ -297,15 +319,33 @@ fn navigate_form_submit(
         .or_else(|| el_get_attr(scope, el, "enctype"))
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let base_url = get_prop(scope, global, "location")
+    let doc_obj = get_prop(scope, el, "ownerDocument")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|l| get_prop(scope, l, "href"))
-        .filter(|v| v.boolean_value(scope))
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "about:blank".to_string());
-    let target_url =
-        resolve_url_against(scope, global, &action, &base_url).unwrap_or_else(|| action.clone());
+        .or_else(|| {
+            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    let doc_url = doc_obj
+        .and_then(|d| get_prop(scope, d, "URL"))
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| {
+            get_prop(scope, global, "location")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|l| get_prop(scope, l, "href"))
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "about:blank".to_string())
+        });
+    let base_url = doc_obj
+        .and_then(|d| get_prop(scope, d, "baseURI"))
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| doc_url.clone());
+    let target_url = if action.is_empty() {
+        doc_url
+    } else {
+        resolve_url_against(scope, global, &action, &base_url).unwrap_or_else(|| action.clone())
+    };
 
     let fields: Local<v8::Object> =
         collect_form_associated_controls(scope, global, el, "input, select, textarea, button")
@@ -537,11 +577,14 @@ fn navigate_form_submit(
         );
     } else {
         let target_url_plain = target_url.clone();
-        let sep = if target_url.contains('?') { '&' } else { '?' };
+        // HTML §4.10.21.3 mutate action URL: strip existing query & fragment before appending `?encoded`.
+        let base_no_frag = target_url.split('#').next().unwrap_or(&target_url);
+        let base_no_query = base_no_frag.split('?').next().unwrap_or(base_no_frag);
+        let frag = target_url.find('#').map(|i| &target_url[i..]).unwrap_or("");
         let full = if encoded.is_empty() {
-            target_url_plain.clone()
+            format!("{base_no_query}{frag}")
         } else {
-            format!("{target_url}{sep}{encoded}")
+            format!("{base_no_query}?{encoded}{frag}")
         };
         if let Some(fe) = iframe_target {
             let fe_url = if target_url_plain.starts_with("about:") {
@@ -615,20 +658,24 @@ unsafe extern "C" fn cb_form_elements_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    if let Some(cached) = get_prop(scope, this, "_elementsCol").filter(|v| v.is_object()) {
+        rv.set(cached);
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    let nl = collect_form_associated_controls(
-        scope,
-        global,
-        args.this(),
-        "input, select, textarea, button, fieldset, output, object",
-    );
+    let empty = v8::Array::new(scope, 0);
     let kind = v8_str(scope, "controls");
+    let spec = v8::Object::new(scope);
+    let sk = v8_str(scope, "formElements");
+    set_prop(scope, spec, "kind", sk.into());
     if let Some(col) = call_global(
         scope,
         global,
         "__diting_mkCollection",
-        &[nl.into(), kind.into()],
+        &[empty.into(), kind.into(), this.into(), spec.into()],
     ) {
+        super::htmlelem_core_d2::def_own_hidden(scope, this, "_elementsCol", col);
         rv.set(col);
     }
 }
@@ -655,14 +702,27 @@ unsafe extern "C" fn cb_form_action_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    let action_attr = el_get_attr(scope, args.this(), "action").unwrap_or_default();
+    if action_attr.is_empty() {
+        let doc_url = get_prop(scope, args.this(), "ownerDocument")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, global, "document")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            })
+            .and_then(|d| get_prop(scope, d, "URL"))
+            .filter(|v| v.is_string() && v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        rv.set(v8_str(scope, &doc_url).into());
+        return;
+    }
     let doc_base = call_global(scope, global, "_docBase", &[])
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let action = el_get_attr(scope, args.this(), "action")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| doc_base.clone());
-    let resolved = resolve_url_against(scope, global, &action, &doc_base).unwrap_or(action);
+    let resolved =
+        resolve_url_against(scope, global, &action_attr, &doc_base).unwrap_or(action_attr);
     rv.set(v8_str(scope, &resolved).into());
 }
 
@@ -848,6 +908,15 @@ unsafe extern "C" fn cb_form_reset(info: *const FunctionCallbackInfo) {
                 continue;
             }
         }
+        if tag == "output" {
+            let dv = get_prop(scope, f, "defaultValue")
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            set_bool(scope, f, "_resetOutput", true);
+            set_str(scope, f, "defaultValue", &dv);
+            continue;
+        }
         if f.has(scope, vk.into()).unwrap_or(false) {
             let def_val = if tag == "textarea" {
                 get_prop(scope, f, "textContent")
@@ -897,6 +966,75 @@ impl Drop for FormPxGuard {
     }
 }
 
+fn parse_form_idx(s: &str) -> Option<u32> {
+    if s == "0" {
+        return Some(0);
+    }
+    let b = s.as_bytes();
+    if b.is_empty() || b[0] == b'0' || !b.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = s.parse::<u64>().ok()?;
+    (n < 4_294_967_295).then_some(n as u32)
+}
+
+fn form_named_lookup<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'_, v8::Object>,
+    prop: Local<'_, v8::Value>,
+    record_past: bool,
+) -> Option<Local<'s, v8::Value>> {
+    if let Some(els) =
+        get_prop(scope, target, "elements").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(ni) = call_method(scope, els, "namedItem", &[prop])
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        {
+            if record_past {
+                let map = get_prop(scope, target, "_pastNamesMap")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .unwrap_or_else(|| {
+                        let m = v8::Object::new(scope);
+                        super::htmlelem_core_d2::def_own_hidden(
+                            scope,
+                            target,
+                            "_pastNamesMap",
+                            m.into(),
+                        );
+                        m
+                    });
+                let _ = map.set(scope, prop, ni);
+            }
+            return Some(ni);
+        }
+    }
+    // Check past names map (HTML §4.10.3: if element is still associated with this form).
+    if let Some(map) =
+        get_prop(scope, target, "_pastNamesMap").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(past) = map
+            .get(scope, prop)
+            .filter(|v| !v.is_null_or_undefined() && v.is_object())
+        {
+            if let Ok(po) = Local::<v8::Object>::try_from(past) {
+                let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
+                let pf =
+                    get_prop(scope, po, "form").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                let same = pf.is_some_and(|f| {
+                    f.strict_equals(target.into())
+                        || (fnid.is_some()
+                            && get_prop(scope, f, "_nid").and_then(|x| x.int32_value(scope))
+                                == fnid)
+                });
+                if same {
+                    return Some(past);
+                }
+            }
+        }
+    }
+    None
+}
+
 unsafe extern "C" fn cb_form_px_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -909,6 +1047,29 @@ unsafe extern "C" fn cb_form_px_get(info: *const FunctionCallbackInfo) {
     let prop = args.get(1);
     let receiver = args.get(2);
     let global = scope.get_current_context().global(scope);
+    if prop.is_string() {
+        let ks = prop.to_rust_string_lossy(scope);
+        if let Some(idx) = parse_form_idx(&ks) {
+            let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
+            if let Some(_guard) = FormPxGuard::enter(fnid) {
+                if let Some(els) = get_prop(scope, target, "elements")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let len = get_prop(scope, els, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    if idx < len {
+                        if let Some(el) = els.get_index(scope, idx) {
+                            rv.set(el);
+                            return;
+                        }
+                    }
+                }
+            }
+            rv.set_undefined();
+            return;
+        }
+    }
     let Some(v) = reflect_get(scope, global, target, prop, receiver) else {
         return;
     };
@@ -916,19 +1077,14 @@ unsafe extern "C" fn cb_form_px_get(info: *const FunctionCallbackInfo) {
         rv.set(v);
         return;
     }
-    let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
-    let Some(_guard) = FormPxGuard::enter(fnid) else {
-        rv.set_undefined();
-        return;
-    };
-    if let Some(els) =
-        get_prop(scope, target, "elements").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(ni) = call_method(scope, els, "namedItem", &[prop])
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        {
-            rv.set(ni);
-            return;
+    let ks = prop.to_rust_string_lossy(scope);
+    if !ks.starts_with('_') {
+        let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
+        if let Some(_guard) = FormPxGuard::enter(fnid) {
+            if let Some(ni) = form_named_lookup(scope, target, prop, true) {
+                rv.set(ni);
+                return;
+            }
         }
     }
     rv.set_undefined();
@@ -952,17 +1108,138 @@ unsafe extern "C" fn cb_form_px_has(info: *const FunctionCallbackInfo) {
         rv.set_bool(false);
         return;
     }
+    let ks = prop.to_rust_string_lossy(scope);
     let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
     let Some(_guard) = FormPxGuard::enter(fnid) else {
         rv.set_bool(false);
         return;
     };
-    let hit = get_prop(scope, target, "elements")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|els| call_method(scope, els, "namedItem", &[prop]))
-        .map(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        .unwrap_or(false);
+    if let Some(idx) = parse_form_idx(&ks) {
+        let len = get_prop(scope, target, "elements")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|els| get_prop(scope, els, "length"))
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        rv.set_bool(idx < len);
+        return;
+    }
+    let hit = form_named_lookup(scope, target, prop, false).is_some();
     rv.set_bool(hit);
+}
+
+unsafe extern "C" fn cb_form_px_gopd(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let prop = args.get(1);
+    let global = scope.get_current_context().global(scope);
+    if prop.is_string() {
+        let ks = prop.to_rust_string_lossy(scope);
+        let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
+        if let Some(idx) = parse_form_idx(&ks) {
+            if let Some(_guard) = FormPxGuard::enter(fnid) {
+                if let Some(els) = get_prop(scope, target, "elements")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let len = get_prop(scope, els, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    if idx < len {
+                        if let Some(val) = els.get_index(scope, idx) {
+                            let d = v8::Object::new(scope);
+                            set_prop(scope, d, "value", val);
+                            set_bool(scope, d, "writable", false);
+                            set_bool(scope, d, "enumerable", true);
+                            set_bool(scope, d, "configurable", true);
+                            rv.set(d.into());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(refl) =
+            get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(own) = call_method(
+                scope,
+                refl,
+                "getOwnPropertyDescriptor",
+                &[target.into(), prop],
+            ) {
+                if !own.is_undefined() {
+                    rv.set(own);
+                    return;
+                }
+            }
+        }
+        if !ks.starts_with('_') {
+            if let Some(_guard) = FormPxGuard::enter(fnid) {
+                if let Some(val) = form_named_lookup(scope, target, prop, false) {
+                    let d = v8::Object::new(scope);
+                    set_prop(scope, d, "value", val);
+                    set_bool(scope, d, "writable", false);
+                    set_bool(scope, d, "enumerable", false);
+                    set_bool(scope, d, "configurable", true);
+                    rv.set(d.into());
+                    return;
+                }
+            }
+        }
+        rv.set_undefined();
+        return;
+    }
+    if let Some(refl) =
+        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(own) = call_method(
+            scope,
+            refl,
+            "getOwnPropertyDescriptor",
+            &[target.into(), prop],
+        ) {
+            rv.set(own);
+        }
+    }
+}
+
+unsafe extern "C" fn cb_form_px_del(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let prop = args.get(1);
+    if prop.is_string() {
+        let ks = prop.to_rust_string_lossy(scope);
+        if let Some(idx) = parse_form_idx(&ks) {
+            let fnid = get_prop(scope, target, "_nid").and_then(|x| x.int32_value(scope));
+            let len = FormPxGuard::enter(fnid)
+                .and_then(|_| get_prop(scope, target, "elements"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|els| get_prop(scope, els, "length"))
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            rv.set_bool(idx >= len);
+            return;
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(refl) =
+        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(r) = call_method(scope, refl, "deleteProperty", &[target.into(), prop]) {
+            rv.set(r);
+        }
+    }
 }
 
 // ---------- Installer -------------------------------------------------------
@@ -1004,6 +1281,12 @@ pub(crate) fn install_form_and_iframe(
     }
     if let Some(hf) = make_native_fn(scope, cb_form_px_has, "has", 2, None) {
         set_prop(scope, form_px, "has", hf.into());
+    }
+    if let Some(df) = make_native_fn(scope, cb_form_px_gopd, "getOwnPropertyDescriptor", 2, None) {
+        set_prop(scope, form_px, "getOwnPropertyDescriptor", df.into());
+    }
+    if let Some(dlf) = make_native_fn(scope, cb_form_px_del, "deleteProperty", 2, None) {
+        set_prop(scope, form_px, "deleteProperty", dlf.into());
     }
     super::dispatch::mark_platform_proxy_handler(scope, form_px);
     install_hidden_val(scope, global, "_formNamedProxy", form_px.into());

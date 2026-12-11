@@ -236,6 +236,17 @@ pub(crate) fn set_element_attr_native(
     if n_str.starts_with("on") {
         super::domcore_elem_query_d2::invalidate_inline_handler(scope, global, this, &n_str, true);
     }
+    if n_str == "selected" {
+        super::html_controls_sel_d1n::sync_option_selected_attr(scope, global, this, true);
+    } else if n_str == "disabled" {
+        if let Some(foc) = get_prop(scope, global, "__diting_focused").filter(|v| v.is_object()) {
+            if call_global(scope, global, "_isFormControlDisabled", &[foc])
+                .is_some_and(|v| v.boolean_value(scope))
+            {
+                let _ = call_global(scope, global, "_fireBlurFamily", &[foc]);
+            }
+        }
+    }
     super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
 }
 
@@ -368,6 +379,11 @@ pub(crate) fn remove_element_attr_native(
             &n_str,
             had_on_attr,
         );
+    }
+    if n_str == "selected" {
+        super::html_controls_sel_d1n::sync_option_selected_attr(scope, global, this, false);
+    } else if n_str == "multiple" {
+        super::html_controls_sel_d1n::sync_select_multiple_removed(scope, global, this);
     }
     super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
 }

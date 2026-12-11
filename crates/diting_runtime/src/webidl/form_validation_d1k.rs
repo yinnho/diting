@@ -158,37 +158,85 @@ fn will_validate(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) ->
         cur = get_prop(scope, p, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     }
     if n == "button" {
-        return elem_attr(scope, el, "type")
+        let ty = elem_attr(scope, el, "type")
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "submit".to_string())
-            .eq_ignore_ascii_case("submit");
+            .unwrap_or_else(|| "submit".to_string());
+        return !ty.eq_ignore_ascii_case("reset") && !ty.eq_ignore_ascii_case("button");
     }
     if n == "input" {
         let t = type_of(scope, el);
         if matches!(t.as_str(), "hidden" | "reset" | "button") {
             return false;
         }
-        if elem_has(scope, el, "readonly")
-            && matches!(
-                t.as_str(),
-                "text"
-                    | "search"
-                    | "tel"
-                    | "url"
-                    | "email"
-                    | "password"
-                    | "date"
-                    | "month"
-                    | "week"
-                    | "time"
-                    | "datetime-local"
-                    | "number"
-            )
-        {
+        if elem_has(scope, el, "readonly") {
             return false;
         }
     }
     !(n == "textarea" && elem_has(scope, el, "readonly"))
+}
+
+fn parse_decimal_scaled(s: &str) -> Option<(i128, i32)> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (mant, exp_part) = match t.find(['e', 'E']) {
+        Some(i) => (&t[..i], Some(&t[i + 1..])),
+        None => (t, None),
+    };
+    let exp: i32 = match exp_part {
+        Some(e) => e.parse::<i32>().ok()?,
+        None => 0,
+    };
+    let (neg, rest) = if let Some(r) = mant.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = mant.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, mant)
+    };
+    let (int_p, frac_p) = match rest.find('.') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+    if (int_p.is_empty() && frac_p.is_empty())
+        || !int_p.bytes().all(|b| b.is_ascii_digit())
+        || !frac_p.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = String::with_capacity(int_p.len() + frac_p.len());
+    digits.push_str(int_p);
+    digits.push_str(frac_p);
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some((0, 0));
+    }
+    let val = trimmed.parse::<i128>().ok()?;
+    let scale = exp.checked_sub(frac_p.len() as i32)?;
+    Some((if neg { -val } else { val }, scale))
+}
+
+fn decimal_step_mismatch(val_s: &str, base_s: &str, step_s: &str) -> Option<bool> {
+    let (mut vm, vs) = parse_decimal_scaled(val_s)?;
+    let (mut bm, bs) = parse_decimal_scaled(base_s)?;
+    let (mut sm, ss) = parse_decimal_scaled(step_s)?;
+    if sm <= 0 {
+        return None;
+    }
+    let min_s = vs.min(bs).min(ss);
+    let scale_up = |m: i128, s: i32| -> Option<i128> {
+        let diff = (s - min_s) as u32;
+        if diff > 34 {
+            return None;
+        }
+        m.checked_mul(10i128.checked_pow(diff)?)
+    };
+    vm = scale_up(vm, vs)?;
+    bm = scale_up(bm, bs)?;
+    sm = scale_up(sm, ss)?;
+    let diff = vm.checked_sub(bm)?;
+    Some(diff % sm != 0)
 }
 
 fn parse_num_str(s: &str) -> f64 {
@@ -441,6 +489,9 @@ pub(super) fn radio_group_members<'s>(
     let Some(root) = root else {
         return vec![el];
     };
+    if root.strict_equals(el.into()) {
+        return vec![el];
+    }
     let sel = v8_str(scope, "input[type=radio]");
     let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -554,53 +605,35 @@ fn compute_validity<'s>(
     if let Some(cwm) = fv_wm(scope, global, slot, 0) {
         out.custom_error = wm_get(scope, cwm, el.into()).is_some_and(|v| v.boolean_value(scope));
     }
-    if !will_validate(scope, el) {
-        return out;
-    }
     let n = elem_local_name(scope, el);
+    let is_mutable = !elem_has(scope, el, "disabled")
+        && !fieldset_disabled(scope, el)
+        && !elem_has(scope, el, "readonly");
     if n == "select" {
         if elem_has(scope, el, "required") {
-            let mut opts = Vec::new();
-            if let Some(ol) =
-                get_prop(scope, el, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, ol, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    if let Some(o) = ol
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        opts.push(o);
-                    }
-                }
-            }
-            let sel: Vec<Local<v8::Object>> = opts
-                .iter()
-                .copied()
-                .filter(|&o| get_prop(scope, o, "selected").is_some_and(|v| v.boolean_value(scope)))
-                .collect();
+            let opts = super::html_controls_sel_d1n::eval_select_options(scope, el);
+            let sel = super::html_controls_sel_d1n::eval_select_selected_options(scope, el);
             let sz = elem_attr(scope, el, "size")
                 .map(|s| parse_num_str(&s))
                 .unwrap_or(f64::NAN);
             let placeholder = !elem_has(scope, el, "multiple") && (sz.is_nan() || sz <= 1.0);
             if sel.is_empty() {
                 out.value_missing = true;
-            } else {
-                let all_empty = sel.iter().all(|&o| {
-                    get_prop(scope, o, "value")
+            } else if placeholder {
+                if let Some(&first_opt) = opts.first() {
+                    let direct_child = get_prop(scope, first_opt, "parentNode")
+                        .is_some_and(|p| p.strict_equals(el.into()));
+                    let first_empty = get_prop(scope, first_opt, "value")
                         .map(|v| v.to_rust_string_lossy(scope))
                         .unwrap_or_default()
-                        .is_empty()
-                });
-                if all_empty {
-                    out.value_missing = if placeholder {
-                        opts.first()
-                            .is_some_and(|&f| sel[0].strict_equals(f.into()))
-                    } else {
-                        true
-                    };
+                        .is_empty();
+                    if direct_child
+                        && first_empty
+                        && sel.len() == 1
+                        && sel[0].strict_equals(first_opt.into())
+                    {
+                        out.value_missing = true;
+                    }
                 }
             }
         }
@@ -610,7 +643,7 @@ fn compute_validity<'s>(
         let val = get_prop(scope, el, "value")
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
-        out.value_missing = elem_has(scope, el, "required") && val.is_empty();
+        out.value_missing = is_mutable && elem_has(scope, el, "required") && val.is_empty();
         return out;
     }
     if n != "input" {
@@ -621,30 +654,50 @@ fn compute_validity<'s>(
         .filter(|x| !x.is_null_or_undefined())
         .map(|x| x.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let group_req = t == "radio"
-        && (elem_has(scope, el, "required")
-            || radio_group_members(scope, el)
-                .iter()
-                .any(|&r| elem_has(scope, r, "required")));
-    if elem_has(scope, el, "required") || group_req {
-        if t == "checkbox" {
+    if t == "checkbox" {
+        if elem_has(scope, el, "required") {
             out.value_missing =
                 !get_prop(scope, el, "checked").is_some_and(|x| x.boolean_value(scope));
-        } else if t == "radio" {
-            let any_chk = radio_group_members(scope, el)
-                .iter()
-                .any(|&r| get_prop(scope, r, "checked").is_some_and(|x| x.boolean_value(scope)));
-            out.value_missing = !any_chk;
-        } else if t == "file" {
+        }
+    } else if t == "radio" {
+        if elem_attr(scope, el, "name").is_some_and(|s| !s.is_empty()) {
+            let members = radio_group_members(scope, el);
+            let group_req = elem_has(scope, el, "required")
+                || members.iter().any(|&r| elem_has(scope, r, "required"));
+            if group_req {
+                let any_chk = members.iter().any(|&r| {
+                    get_prop(scope, r, "checked").is_some_and(|x| x.boolean_value(scope))
+                });
+                out.value_missing = !any_chk;
+            }
+        }
+    } else if t == "file" {
+        if elem_has(scope, el, "required") {
             let flen = get_prop(scope, el, "files")
                 .and_then(|x| Local::<v8::Object>::try_from(x).ok())
                 .and_then(|f| get_prop(scope, f, "length"))
                 .and_then(|x| x.uint32_value(scope))
                 .unwrap_or(0);
             out.value_missing = flen == 0;
-        } else if t != "range" && t != "color" {
-            out.value_missing = v.is_empty();
         }
+    } else if matches!(
+        t.as_str(),
+        "text"
+            | "search"
+            | "url"
+            | "tel"
+            | "email"
+            | "password"
+            | "date"
+            | "month"
+            | "week"
+            | "time"
+            | "datetime-local"
+            | "number"
+    ) && is_mutable
+        && elem_has(scope, el, "required")
+    {
+        out.value_missing = v.is_empty();
     }
     if !v.is_empty() {
         if t == "email" {
@@ -675,14 +728,37 @@ fn compute_validity<'s>(
                 get_prop(scope, global, "RegExp")
                     .and_then(|x| Local::<v8::Function>::try_from(x).ok()),
             ) {
+                let raw_pat = v8_str(scope, &pat);
                 let full = v8_str(scope, &format!("^(?:{pat})$"));
                 let flg = v8_str(scope, "v");
-                let vv = v8_str(scope, &v);
                 v8::tc_scope!(let tc, scope);
-                if let Some(re) = re_ctor.new_instance(tc, &[full.into(), flg.into()]) {
-                    if let Some(m) = call_method(tc, re, "test", &[vv.into()]) {
-                        out.pattern_mismatch = !m.boolean_value(tc);
+                if re_ctor
+                    .new_instance(tc, &[raw_pat.into(), flg.into()])
+                    .is_some()
+                {
+                    if let Some(re) = re_ctor.new_instance(tc, &[full.into(), flg.into()]) {
+                        if t == "email" && elem_has(tc, el, "multiple") {
+                            let mut mismatch = false;
+                            for part in v.split(',') {
+                                let pv =
+                                    v8_str(tc, part.trim_matches([' ', '\t', '\n', '\x0c', '\r']));
+                                if let Some(m) = call_method(tc, re, "test", &[pv.into()]) {
+                                    if !m.boolean_value(tc) {
+                                        mismatch = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            out.pattern_mismatch = mismatch;
+                        } else {
+                            let vv = v8_str(tc, &v);
+                            if let Some(m) = call_method(tc, re, "test", &[vv.into()]) {
+                                out.pattern_mismatch = !m.boolean_value(tc);
+                            }
+                        }
                     }
+                } else {
+                    tc.reset();
                 }
             }
         }
@@ -694,15 +770,46 @@ fn compute_validity<'s>(
             if x.is_finite() {
                 let min_v = parse_range_val(&t, &elem_attr(scope, el, "min").unwrap_or_default());
                 let max_v = parse_range_val(&t, &elem_attr(scope, el, "max").unwrap_or_default());
-                if min_v.is_finite() && x < min_v {
-                    out.range_underflow = true;
-                }
-                if max_v.is_finite() && x > max_v {
-                    out.range_overflow = true;
+                if t == "time" && min_v.is_finite() && max_v.is_finite() && min_v > max_v {
+                    if x < min_v && x > max_v {
+                        out.range_underflow = true;
+                        out.range_overflow = true;
+                    }
+                } else {
+                    if min_v.is_finite() && x < min_v {
+                        out.range_underflow = true;
+                    }
+                    if max_v.is_finite() && x > max_v {
+                        out.range_overflow = true;
+                    }
                 }
                 if let Some((step, base)) = step_info(scope, el, &t) {
-                    let q = (x - base) / step;
-                    out.step_mismatch = (q - q.round()).abs() > 1e-7;
+                    let dec_res = if t == "number" {
+                        let min_s = elem_attr(scope, el, "min").unwrap_or_default();
+                        let val_s = elem_attr(scope, el, "value").unwrap_or_default();
+                        let base_s = if parse_num_str(&min_s).is_finite() {
+                            min_s
+                        } else if parse_num_str(&val_s).is_finite() {
+                            val_s
+                        } else {
+                            "0".to_string()
+                        };
+                        let raw_step = elem_attr(scope, el, "step").unwrap_or_default();
+                        let step_s = if parse_num_str(&raw_step) > 0.0 {
+                            raw_step
+                        } else {
+                            "1".to_string()
+                        };
+                        decimal_step_mismatch(&v, &base_s, &step_s)
+                    } else {
+                        None
+                    };
+                    if let Some(m) = dec_res {
+                        out.step_mismatch = m;
+                    } else {
+                        let q = (x - base) / step;
+                        out.step_mismatch = (q - q.round()).abs() > 1e-7;
+                    }
                 }
             }
         }
@@ -1121,7 +1228,11 @@ unsafe extern "C" fn cb_ctrl_method(info: *const FunctionCallbackInfo) {
             rv.set(v8::Boolean::new(scope, false).into());
         }
         2 => {
-            let s = args.get(0).to_rust_string_lossy(scope);
+            let s = args
+                .get(0)
+                .to_rust_string_lossy(scope)
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
             if let Some(cwm) = fv_wm(scope, global, slot, 0) {
                 if !s.is_empty() {
                     let sv = v8_str(scope, &s);

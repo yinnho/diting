@@ -130,13 +130,31 @@ fn nl_owner<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
+fn nl_is_labels(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> bool {
+    let kk = priv_key(scope, "diting#nl-kind");
+    obj.get_private(scope, kk).is_some_and(|v| v.is_true())
+}
+
+fn live_nl_items<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Value>> {
+    if nl_is_labels(scope, target) {
+        super::html_controls_d1n::compute_ctrl_labels(scope, global, owner)
+    } else {
+        live_children_of(scope, global, owner)
+    }
+}
+
 pub(crate) fn live_nodelist_len(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<u32> {
     let owner = nl_owner(scope, this)?;
     let global = scope.get_current_context().global(scope);
-    Some(live_children_of(scope, global, owner).len() as u32)
+    Some(live_nl_items(scope, global, this, owner).len() as u32)
 }
 
 fn reflect_call<'s>(
@@ -201,6 +219,39 @@ pub(crate) fn get_or_create_child_nodes<'s>(
     Some(pv)
 }
 
+pub(crate) fn get_or_create_ctrl_labels<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let cache_k = priv_key(scope, "diting#ctrl-labels");
+    if let Some(cached) = owner.get_private(scope, cache_k) {
+        if cached.is_object() {
+            return Some(cached);
+        }
+    }
+    let nl_proto = get_prop(scope, global, "NodeList")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let handler_k = priv_key(scope, "diting#nl-handler");
+    let handler = global
+        .get_private(scope, handler_k)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let target = object_create(scope, nl_proto)?;
+    let owner_k = priv_key(scope, "diting#nl-owner");
+    let kind_k = priv_key(scope, "diting#nl-kind");
+    let tr = v8::Boolean::new(scope, true);
+    target.set_private(scope, owner_k, owner.into());
+    target.set_private(scope, kind_k, tr.into());
+    let proxy = super::dispatch::new_platform_proxy(scope, target, handler)?;
+    let pv: Local<'s, v8::Value> = proxy.into();
+    proxy.set_private(scope, owner_k, owner.into());
+    proxy.set_private(scope, kind_k, tr.into());
+    owner.set_private(scope, cache_k, pv);
+    Some(pv)
+}
+
 unsafe extern "C" fn cb_nl_proxy_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -217,7 +268,7 @@ unsafe extern "C" fn cb_nl_proxy_get(info: *const FunctionCallbackInfo) {
         let ps = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_array_index(&ps) {
             if let Some(owner) = nl_owner(scope, target) {
-                let kids = live_children_of(scope, global, owner);
+                let kids = live_nl_items(scope, global, target, owner);
                 if let Some(&v) = kids.get(idx as usize) {
                     rv.set(v);
                 } else {
@@ -228,7 +279,7 @@ unsafe extern "C" fn cb_nl_proxy_get(info: *const FunctionCallbackInfo) {
         }
         if ps == "length" {
             if let Some(owner) = nl_owner(scope, target) {
-                let len = live_children_of(scope, global, owner).len() as u32;
+                let len = live_nl_items(scope, global, target, owner).len() as u32;
                 rv.set(v8::Integer::new_from_unsigned(scope, len).into());
                 return;
             }
@@ -254,7 +305,7 @@ unsafe extern "C" fn cb_nl_proxy_has(info: *const FunctionCallbackInfo) {
         let ps = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_array_index(&ps) {
             if let Some(owner) = nl_owner(scope, target) {
-                let len = live_children_of(scope, global, owner).len() as u32;
+                let len = live_nl_items(scope, global, target, owner).len() as u32;
                 rv.set_bool(idx < len);
                 return;
             }
@@ -278,7 +329,7 @@ unsafe extern "C" fn cb_nl_proxy_ownkeys(info: *const FunctionCallbackInfo) {
     let out = v8::Array::new(scope, 0);
     let mut oi = 0u32;
     if let Some(owner) = nl_owner(scope, target) {
-        let len = live_children_of(scope, global, owner).len() as u32;
+        let len = live_nl_items(scope, global, target, owner).len() as u32;
         for i in 0..len {
             let s = v8_str(scope, &i.to_string());
             out.set_index(scope, oi, s.into());
@@ -316,7 +367,7 @@ unsafe extern "C" fn cb_nl_proxy_gopd(info: *const FunctionCallbackInfo) {
         let ps = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_array_index(&ps) {
             if let Some(owner) = nl_owner(scope, target) {
-                let kids = live_children_of(scope, global, owner);
+                let kids = live_nl_items(scope, global, target, owner);
                 if let Some(&val) = kids.get(idx as usize) {
                     let desc = v8::Object::new(scope);
                     set_prop(scope, desc, "value", val);
@@ -495,6 +546,60 @@ pub(crate) fn eval_live_spec<'s>(
     let out = v8::Array::new(scope, 0);
     let mut oi = 0u32;
     match kind.as_str() {
+        "selectOptions" => {
+            for opt in super::html_controls_sel_d1n::eval_select_options(scope, owner) {
+                out.set_index(scope, oi, opt.into());
+                oi += 1;
+            }
+            Some(out)
+        }
+        "selectedOptions" => {
+            for opt in super::html_controls_sel_d1n::eval_select_selected_options(scope, owner) {
+                out.set_index(scope, oi, opt.into());
+                oi += 1;
+            }
+            Some(out)
+        }
+        "formElements" => {
+            let nl = super::htmlelem_form_iframe_d2::collect_form_associated_controls(
+                scope,
+                global,
+                owner,
+                "input, select, textarea, button, fieldset, output, object",
+            );
+            Some(nl)
+        }
+        "radioNodeList" => {
+            let name = get_prop(scope, spec, "a0")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let nl = super::htmlelem_form_iframe_d2::collect_form_associated_controls(
+                scope,
+                global,
+                owner,
+                "input, select, textarea, button, fieldset, output, object",
+            );
+            let idk = v8_str(scope, "id");
+            let nk = v8_str(scope, "name");
+            for i in 0..nl.length() {
+                let Some(el_v) = nl.get_index(scope, i) else {
+                    continue;
+                };
+                let Ok(el) = Local::<v8::Object>::try_from(el_v) else {
+                    continue;
+                };
+                let id_match = el
+                    .get(scope, idk.into())
+                    .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == name);
+                let name_match = call_method(scope, el, "getAttribute", &[nk.into()])
+                    .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == name);
+                if id_match || name_match {
+                    out.set_index(scope, oi, el_v);
+                    oi += 1;
+                }
+            }
+            Some(out)
+        }
         "children" => {
             let nid = nid_val(scope, owner);
             if nid.is_number() {

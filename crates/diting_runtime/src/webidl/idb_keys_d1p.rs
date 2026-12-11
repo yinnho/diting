@@ -926,6 +926,16 @@ fn eval_strlist_view(
                 }
             }
         }
+        3 => {
+            if let Ok(arr) = Local::<v8::Array>::try_from(owner) {
+                for i in 0..arr.length() {
+                    if let Some(v) = arr.get_index(scope, i) {
+                        names.push(v.to_rust_string_lossy(scope));
+                    }
+                }
+            }
+            return names;
+        }
         _ => {}
     }
     // UTF-16 code-unit sort (`a < b ? -1 : a > b ? 1 : 0`)
@@ -1177,6 +1187,15 @@ pub(super) fn idb_str_list<'s>(
     let kv = v8::Integer::new(scope, kind);
     desc.set_index(scope, 0, kv.into());
     desc.set_index(scope, 1, owner);
+    let snap = eval_strlist_view(scope, global, desc);
+    let snap_arr = v8::Array::new(scope, snap.len() as i32);
+    for (i, s) in snap.iter().enumerate() {
+        let sv = v8_str(scope, s);
+        snap_arr.set_index(scope, i as u32, sv.into());
+    }
+    let kv3 = v8::Integer::new(scope, 3);
+    desc.set_index(scope, 0, kv3.into());
+    desc.set_index(scope, 1, snap_arr.into());
 
     // Note: runtime-minted functions (never snapshot-serialized), so `data` can hold `desc`.
     let item_fn = v8::Function::builder_raw(cb_strlist_item)
