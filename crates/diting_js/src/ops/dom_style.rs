@@ -1026,7 +1026,8 @@ pub(crate) fn dom_cmd_scroll_style(
             while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
                 root = p;
             }
-            let fmt = |html: Option<NodeId>, styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
+            let fmt = |html: Option<NodeId>,
+                       styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
                 let u = html
                     .and_then(|h| styles.get(&h))
                     .and_then(|s| s.used_scrollbar)

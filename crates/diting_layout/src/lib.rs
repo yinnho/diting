@@ -98,9 +98,9 @@ pub use layout_solve::{
     layout_dom, layout_dom_with_paint, layout_dom_with_paint_and_images,
     layout_dom_with_paint_order_and_images, layout_solve, layout_solve_rooted, SolvedGeometry,
 };
+pub use replaced::{media_matches_width, object_paint_rect, resolve_img_source};
 pub use scrollbar_paint::{scrollbar_items, ScrollbarGeom};
 pub use scrollbars::without_classic_scrollbars;
-pub use replaced::{media_matches_width, object_paint_rect, resolve_img_source};
 pub use style_memo::clear_style_memo;
 #[cfg(test)]
 use text_run::{

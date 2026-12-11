@@ -162,9 +162,7 @@ fn plan_axes(
     rtl_flip: bool,
 ) -> Option<UsedScrollbar> {
     let w = style.scrollbar_width_kw().px();
-    if w <= 0.0
-        || style.scrollbar_width_kw() == ScrollbarWidth::None
-        || !CLASSIC.with(|c| c.get())
+    if w <= 0.0 || style.scrollbar_width_kw() == ScrollbarWidth::None || !CLASSIC.with(|c| c.get())
     {
         return None;
     }
@@ -394,9 +392,11 @@ pub(crate) fn detect(
         let forced = forced_for(d);
         let Some(u) = plan_axes(style, ox, oy, forced, true).or_else(|| {
             // Nothing reserved yet: still measure with a zero reservation.
-            (style.scrollbar_width_kw().px() > 0.0 && CLASSIC.with(|c| c.get())).then(|| UsedScrollbar {
-                thickness: style.scrollbar_width_kw().px(),
-                ..UsedScrollbar::default()
+            (style.scrollbar_width_kw().px() > 0.0 && CLASSIC.with(|c| c.get())).then(|| {
+                UsedScrollbar {
+                    thickness: style.scrollbar_width_kw().px(),
+                    ..UsedScrollbar::default()
+                }
             })
         }) else {
             continue;
@@ -412,8 +412,8 @@ pub(crate) fn detect(
             bw(&style.border_width.bottom),
         );
         let limit_b = l.size.height - bb - u.bottom;
-        let need_v = oy == Overflow::Auto
-            && ext.bottom + padding_px(&style.padding.bottom) > limit_b + EPS;
+        let need_v =
+            oy == Overflow::Auto && ext.bottom + padding_px(&style.padding.bottom) > limit_b + EPS;
         // rtl overflows leftwards in CSS, but this engine lays the overflow
         // out left-anchored, so one rule serves both directions: the content
         // (which starts after any left reservation) outruns the right edge.
@@ -448,18 +448,19 @@ pub(crate) fn detect(
                         })
                         .unwrap_or(false)
                     })
-                    .filter(|b| crate::layout_collect::body_overflow_propagates(tree, styles, *b, |x| has_box(styles, x)));
+                    .filter(|b| {
+                        crate::layout_collect::body_overflow_propagates(tree, styles, *b, |x| {
+                            has_box(styles, x)
+                        })
+                    });
                 let transparent = [Some(root), body_prop];
                 let ext = measure(solved, styles, icb, &transparent);
-                let need_v = oy == Overflow::Auto
-                    && ext.bottom > l.size.height - u.bottom + EPS;
-                let need_h = ox == Overflow::Auto
-                    && ext.right > l.size.width - u.right + EPS;
+                let need_v = oy == Overflow::Auto && ext.bottom > l.size.height - u.bottom + EPS;
+                let need_h = ox == Overflow::Auto && ext.right > l.size.width - u.right + EPS;
                 let new = (need_h && !forced.0, need_v && !forced.1);
                 if new.0 || new.1 {
-                    FORCED.with(|f| {
-                        f.borrow_mut().viewport = (forced.0 || new.0, forced.1 || new.1)
-                    });
+                    FORCED
+                        .with(|f| f.borrow_mut().viewport = (forced.0 || new.0, forced.1 || new.1));
                     changed = true;
                 }
             }

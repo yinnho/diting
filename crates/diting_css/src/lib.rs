@@ -85,6 +85,10 @@ fn parse_stylesheet(css: &str) -> Vec<ParsedRule> {
     // was deleted. Tests read this via `use super::*`.
     parse_stylesheet_for(css, (1280.0, 720.0), CssMediaType::Screen)
 }
+pub use scrollbar::{
+    ScrollbarColors, ScrollbarGutter, ScrollbarWidth, UsedScrollbar, SCROLLBAR_AUTO_PX,
+    SCROLLBAR_THIN_PX,
+};
 pub use sheet::{
     collect_selector_attr_names, parse_stylesheet_for, parse_stylesheet_full,
     parse_stylesheet_timed, parse_stylesheet_timed_with, ContainerAxis, ContainerCmp,
@@ -99,10 +103,6 @@ pub use style_kw::{
     GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit, ObjectPositionPart, OutlineStyle,
     Overflow, OverflowWrap, PositionMode, TableLayout, TextDecorations, TextOverflow, TrackSize,
     VerticalAlign, Visibility, WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse, WritingMode,
-};
-pub use scrollbar::{
-    ScrollbarColors, ScrollbarGutter, ScrollbarWidth, UsedScrollbar, SCROLLBAR_AUTO_PX,
-    SCROLLBAR_THIN_PX,
 };
 pub use supports::supports_declaration;
 pub use supports_cond::supports_condition_applies;

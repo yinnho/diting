@@ -202,12 +202,7 @@ fn band_frame_inner(
     } else {
         root.and_then(|r| styles.get(&r))
             .and_then(|st| st.used_scrollbar)
-            .map_or((0.0, 0.0), |u| {
-                (
-                    u.left + u.right,
-                    u.top + u.bottom,
-                )
-            })
+            .map_or((0.0, 0.0), |u| (u.left + u.right, u.top + u.bottom))
     };
     let dx = (if scroll_x.is_finite() {
         scroll_x.max(0.0)

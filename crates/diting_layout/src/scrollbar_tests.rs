@@ -73,7 +73,11 @@ fn overflow_auto_reserves_only_once_content_overflows() {
     let u = tall.used("#a").expect("tall content grows a vertical bar");
     assert!(u.vertical && !u.horizontal);
     assert_eq!((u.right, u.bottom), (15.0, 0.0));
-    assert_eq!(tall.rect("#c").width, 185.0, "content lays out beside the bar");
+    assert_eq!(
+        tall.rect("#c").width,
+        185.0,
+        "content lays out beside the bar"
+    );
 }
 
 #[test]

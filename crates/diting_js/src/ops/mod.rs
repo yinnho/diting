@@ -260,11 +260,11 @@ mod fetch_ops;
 #[cfg(feature = "screenshot")]
 mod hover_reveal;
 mod layout_run;
-mod scrollbar_items;
 #[cfg(feature = "screenshot")]
 mod mock_box;
 mod nav;
 mod script_start;
+mod scrollbar_items;
 mod security_ops;
 mod state;
 mod storage;

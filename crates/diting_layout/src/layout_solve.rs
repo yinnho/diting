@@ -641,19 +641,34 @@ pub fn layout_solve_rooted(
         crate::scrollbars::viewport_plan(tree, styles, r)
     });
     let mut solved = solve_pass(
-        tree, styles, fonts, viewport_width, viewport_height, network_bytes, base_url, root, vp,
+        tree,
+        styles,
+        fonts,
+        viewport_width,
+        viewport_height,
+        network_bytes,
+        base_url,
+        root,
+        vp,
     );
     let Some(root_id) = root else {
         return solved;
     };
     for _ in 0..4 {
-        if solved.icb_node.is_none() || !crate::scrollbars::detect(&solved, tree, styles, root_id)
-        {
+        if solved.icb_node.is_none() || !crate::scrollbars::detect(&solved, tree, styles, root_id) {
             break;
         }
         vp = crate::scrollbars::viewport_plan(tree, styles, root_id);
         solved = solve_pass(
-            tree, styles, fonts, viewport_width, viewport_height, network_bytes, base_url, root, vp,
+            tree,
+            styles,
+            fonts,
+            viewport_width,
+            viewport_height,
+            network_bytes,
+            base_url,
+            root,
+            vp,
         );
     }
     if solved.icb_node.is_some() {

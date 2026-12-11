@@ -936,8 +936,7 @@ unsafe extern "C" fn cb_el_gbcr(info: *const FunctionCallbackInfo) {
     // html/body report the window rect — unless the viewport reserves
     // classic scrollbar/gutter room, which shrinks (and offsets) their boxes.
     let reserved = is_viewport_root(scope, this)
-        && viewport_reserve(scope, global, this)
-            .is_some_and(|r| r[2..].iter().any(|v| *v > 0.0));
+        && viewport_reserve(scope, global, this).is_some_and(|r| r[2..].iter().any(|v| *v > 0.0));
     if is_viewport_root(scope, this) && !reserved {
         let ww = win_dim(scope, global, true);
         let wh = win_dim(scope, global, false);
