@@ -1,0 +1,337 @@
+//! Script half of the WebMCP imperative API: the per-realm registry, the
+//! promise plumbing and the event dispatch behind `webmcp_api.rs`'s native
+//! `ModelContext` shell. Page code never sees these functions: the native
+//! methods call them, and `ModelContext` itself carries no script-visible
+//! members beyond the Web IDL surface.
+//!
+//! The factory receives three natives from the Rust side:
+//! `nameOk(string) -> bool`, `normOrigin(string) -> string | null` (the pure
+//! algorithms in `crate::webmcp`) and `trust(event)` (marks an event trusted).
+
+pub(super) const WEBMCP_HELPERS_JS: &str = r##"
+(function (g, nameOk, normOrigin, trust) {
+  'use strict';
+  const stringify = g.JSON.stringify, parse = g.JSON.parse;
+  const P = g.Promise, WM = g.WeakMap, SetC = g.Set, MapC = g.Map;
+  const construct = g.Reflect.construct;
+  const later = (fn) => g.setTimeout(fn, 0);
+  const dex = (m, n) => new g.DOMException(m, n);
+  const dom = (v) => `${v}`;
+  const isObj = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
+  const states = new WM();
+  const docs = new WM();
+  const live = new SetC();
+  const api = { ctor: null };
+
+  const etProto = () => g.EventTarget.prototype;
+  const fire = (st, ctorName, type, init) => {
+    const ev = init === undefined ? new g[ctorName](type) : new g[ctorName](type, init);
+    trust(ev);
+    etProto().dispatchEvent.call(st.mc, ev);
+  };
+
+  const originOf = (doc) => {
+    try {
+      const u = String(doc.URL);
+      if (/^https?:/i.test(u)) return new g.URL(u).origin;
+    } catch (e) { /* fall through to the window origin */ }
+    try { return String((doc.defaultView || g).origin); } catch (e) { return 'null'; }
+  };
+  // Permissions-Policy `tools`: a frame is allowed when it is same-origin with
+  // its parent (default allowlist 'self') or its <iframe allow> grants it.
+  const policyOk = (doc) => {
+    try {
+      const w = doc.defaultView;
+      const fe = w && w.frameElement;
+      if (!fe) return true;
+      const parent = fe.ownerDocument;
+      if (!policyOk(parent)) return false;
+      const me = originOf(doc);
+      const allow = fe.getAttribute('allow') || '';
+      for (const part of allow.split(';')) {
+        const t = part.trim().split(/\s+/);
+        if (t[0] !== 'tools') continue;
+        if (t.length === 1) return true;
+        for (const tok of t.slice(1)) {
+          if (tok === '*' || tok === "'src'" || (tok === "'self'" && originOf(parent) === me) || tok.replace(/\/$/, '') === me) return true;
+        }
+        return false;
+      }
+      return originOf(parent) === me;
+    } catch (e) { return true; }
+  };
+  const checkPolicy = (st, what) => {
+    if (!policyOk(st.doc)) throw dex(`${what}: the 'tools' permissions policy is disabled in this frame.`, 'NotAllowedError');
+  };
+  const topOf = (doc) => {
+    try { return (doc.defaultView || g).top; } catch (e) { return null; }
+  };
+  const active = (doc) => {
+    try {
+      const w = doc.defaultView;
+      if (!w) return false;
+      const fe = w.frameElement;
+      return !fe || fe.isConnected !== false;
+    } catch (e) { return true; }
+  };
+  const sameTree = (a, b) => { const t = topOf(a); return t !== null && t === topOf(b); };
+
+  const need = (self) => {
+    const st = states.get(self);
+    if (!st) throw new TypeError('Illegal invocation');
+    return st;
+  };
+  const forDoc = (doc) => {
+    let mc = docs.get(doc);
+    if (!mc) {
+      mc = construct(g.EventTarget, [], api.ctor);
+      const st = { mc, doc, tools: new MapC(), on: { __proto__: null } };
+      states.set(mc, st);
+      docs.set(doc, mc);
+      live.add(st);
+    }
+    return mc;
+  };
+
+  // A tool is visible to `caller` when it lives in the caller's document, in
+  // a same-origin document, or in a document of a requested origin that
+  // exposed it to the caller's origin. `from === true` skips the origin filter.
+  const visible = (rec, caller, from) => {
+    const owner = rec.state;
+    if (owner === caller) return true;
+    const to = originOf(owner.doc);
+    if (to === originOf(caller.doc)) return true;
+    if (from !== true && !(from && from.has(to))) return false;
+    return rec.exposed.includes(originOf(caller.doc));
+  };
+  const peers = (st) => {
+    const out = [];
+    for (const o of live) {
+      if (o === st || (active(o.doc) && sameTree(o.doc, st.doc))) out.push(o);
+      else if (!active(o.doc) && o.tools.size === 0) live.delete(o);
+    }
+    return out;
+  };
+  const notify = (owner, rec) => {
+    for (const o of peers(owner)) {
+      if (o === owner || visible(rec, o, true)) fire(o, 'Event', 'toolchange');
+    }
+  };
+
+  const convAnnotations = (a) => {
+    if (a === undefined || a === null) return undefined;
+    if (!isObj(a)) throw new TypeError("Failed to execute 'registerTool' on 'ModelContext': annotations is not an object.");
+    return {
+      readOnlyHint: !!a.readOnlyHint,
+      untrustedContentHint: !!a.untrustedContentHint,
+      consequentialHint: !!a.consequentialHint,
+      debugging: !!a.debugging,
+    };
+  };
+  const reqMember = (d, k) => {
+    const v = d[k];
+    if (v === undefined) throw new TypeError(`Failed to read the '${k}' property: required member is undefined.`);
+    return v;
+  };
+  const strSeq = (v, what) => {
+    if (!isObj(v) || typeof v[Symbol.iterator] !== 'function') throw new TypeError(`${what} is not iterable.`);
+    return Array.from(v, dom);
+  };
+  const toSignal = (opts, what) => {
+    if (opts === undefined || opts === null) return undefined;
+    if (!isObj(opts)) throw new TypeError(`${what}: options is not an object.`);
+    const s = opts.signal;
+    if (s === undefined) return undefined;
+    if (!(s instanceof g.AbortSignal)) throw new TypeError(`${what}: signal is not an AbortSignal.`);
+    return s;
+  };
+
+  api.registerTool = function (tool, options) {
+    try {
+      const st = need(this);
+      const what = "Failed to execute 'registerTool' on 'ModelContext'";
+      checkPolicy(st, what);
+      if (!isObj(tool)) throw new TypeError(`${what}: parameter 1 is not of type 'ModelToolDefinition'.`);
+      const rec = {
+        state: st,
+        description: dom(reqMember(tool, 'description')),
+        name: dom(reqMember(tool, 'name')),
+        title: tool.title === undefined ? '' : dom(tool.title).toWellFormed(),
+        annotations: convAnnotations(tool.annotations),
+        execute: reqMember(tool, 'execute'),
+        schema: undefined,
+        exposed: [],
+        signal: undefined,
+      };
+      if (typeof rec.execute !== 'function') throw new TypeError(`${what}: execute is not a function.`);
+      if (tool.inputSchema !== undefined) {
+        if (!isObj(tool.inputSchema)) throw new TypeError(`${what}: inputSchema is not an object.`);
+        rec.schema = stringify(tool.inputSchema);
+        if (rec.schema === undefined) throw new TypeError(`${what}: inputSchema is not serializable.`);
+      }
+      if (options !== undefined && options !== null && !isObj(options)) {
+        throw new TypeError(`${what}: parameter 2 is not of type 'RegisterToolOptions'.`);
+      }
+      const signal = toSignal(options, what);
+      const exposedTo = options && options.exposedTo !== undefined ? strSeq(options.exposedTo, 'exposedTo') : [];
+      if (signal && signal.aborted) return P.reject(signal.reason);
+      for (const o of exposedTo) {
+        const n = normOrigin(o);
+        if (n === null) throw dex(`${what}: '${o}' is not a valid potentially trustworthy origin.`, 'SecurityError');
+        rec.exposed.push(n);
+      }
+      rec.signal = signal;
+      return new P((resolve, reject) => {
+        let pending = true;
+        const early = () => { if (pending) { pending = false; reject(signal.reason); } };
+        if (signal) signal.addEventListener('abort', early, { once: true });
+        P.resolve().then(() => {
+          if (!pending) return;
+          pending = false;
+          if (signal) signal.removeEventListener('abort', early);
+          try {
+            if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
+            if (!nameOk(rec.name)) throw dex(`${what}: invalid tool name '${rec.name}'.`, 'InvalidStateError');
+            if (st.tools.has(rec.name)) throw dex(`${what}: a tool named '${rec.name}' is already registered.`, 'InvalidStateError');
+          } catch (e) { reject(e); return; }
+          st.tools.set(rec.name, rec);
+          if (signal) {
+            signal.addEventListener('abort', () => {
+              if (st.tools.get(rec.name) !== rec) return;
+              st.tools.delete(rec.name);
+              notify(st, rec);
+            }, { once: true });
+          }
+          notify(st, rec);
+          resolve(undefined);
+        });
+      });
+    } catch (e) { return P.reject(e); }
+  };
+
+  api.getTools = function (options) {
+    try {
+      const st = need(this);
+      const what = "Failed to execute 'getTools' on 'ModelContext'";
+      checkPolicy(st, what);
+      let from = null;
+      if (options !== undefined && options !== null) {
+        if (!isObj(options)) throw new TypeError(`${what}: parameter 1 is not of type 'GetToolsOptions'.`);
+        if (options.fromOrigins !== undefined) {
+          from = new SetC();
+          for (const o of strSeq(options.fromOrigins, 'fromOrigins')) {
+            const n = normOrigin(o);
+            if (n === null) throw dex(`${what}: '${o}' is not a valid potentially trustworthy origin.`, 'SecurityError');
+            from.add(n);
+          }
+        }
+      }
+      if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
+      const out = [];
+      for (const o of peers(st)) {
+        for (const rec of o.tools.values()) {
+          if (!visible(rec, st, from)) continue;
+          const d = { name: rec.name, title: rec.title, description: rec.description };
+          if (rec.schema !== undefined) d.inputSchema = parse(rec.schema);
+          if (rec.annotations !== undefined) d.annotations = { ...rec.annotations };
+          d.window = o.doc.defaultView || g;
+          d.origin = originOf(o.doc);
+          out.push(d);
+        }
+      }
+      out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      return P.resolve(out);
+    } catch (e) { return P.reject(e); }
+  };
+
+  const toJsonResult = (v) => {
+    if (typeof v === 'string') return v;
+    const s = stringify(v);
+    return s === undefined ? null : s;
+  };
+
+  api.executeTool = function (tool, input, options) {
+    try {
+      const st = need(this);
+      const what = "Failed to execute 'executeTool' on 'ModelContext'";
+      checkPolicy(st, what);
+      if (!isObj(tool)) throw new TypeError(`${what}: parameter 1 is not of type 'RegisteredTool'.`);
+      const name = dom(reqMember(tool, 'name'));
+      dom(reqMember(tool, 'description'));
+      const origin = dom(reqMember(tool, 'origin'));
+      const win = reqMember(tool, 'window');
+      if (!isObj(win)) throw new TypeError(`${what}: window is not a Window.`);
+      let argText = '{}';
+      if (input !== undefined) {
+        if (!isObj(input)) throw new TypeError(`${what}: parameter 2 is not an object.`);
+        argText = stringify(input);
+        if (argText === undefined) throw new TypeError(`${what}: input is not JSON serializable.`);
+      }
+      const args = parse(argText);
+      if (!isObj(args)) throw new TypeError(`${what}: input is not a JSON object.`);
+      const signal = toSignal(options, what);
+      if (signal && signal.aborted) return P.reject(signal.reason);
+      if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
+      const unknown = (m) => dex(`${what}: ${m}`, 'UnknownError');
+      let tdoc;
+      try { tdoc = win.document; } catch (e) { throw unknown('the tool window is not accessible.'); }
+      const tmc = tdoc && docs.get(tdoc);
+      const tst = tmc && states.get(tmc);
+      if (!tst || !sameTree(st.doc, tdoc) || !active(tst.doc)) throw unknown('the tool is not available.');
+      const rec = tst.tools.get(name);
+      if (!rec || originOf(tst.doc) !== origin || !visible(rec, st, true)) throw unknown('no such tool.');
+
+      const ctrl = new g.AbortController();
+      return new P((resolve, reject) => {
+        let settled = false;
+        const done = (fn, v) => {
+          if (settled) return;
+          settled = true;
+          if (signal) signal.removeEventListener('abort', onAbort);
+          fn(v);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          reject(signal.reason);
+          later(() => {
+            ctrl.abort();
+            if (active(tst.doc)) fire(tst, 'ToolCancelEvent', 'toolcancel', { toolName: name });
+          });
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        let ret;
+        try {
+          ret = rec.execute(args, { signal: ctrl.signal });
+        } catch (e) {
+          done(reject, unknown('the tool threw an exception.'));
+          return;
+        }
+        if (!active(tst.doc)) { done(reject, unknown('the tool document was detached.')); return; }
+        fire(tst, 'ToolActivatedEvent', 'toolactivated', { toolName: name });
+        P.resolve(ret).then((v) => {
+          let text;
+          try { text = toJsonResult(v); } catch (e) { done(reject, unknown('the tool result is not serializable.')); return; }
+          done(resolve, text);
+        }, () => done(reject, unknown('the tool rejected.')));
+      });
+    } catch (e) { return P.reject(e); }
+  };
+
+  const handlerPair = (type) => ({
+    get: function () { return need(this).on[type] || null; },
+    set: function (v) {
+      const st = need(this);
+      st.on[type] = typeof v === 'function' ? v : null;
+    },
+  });
+  api.handlers = { toolchange: handlerPair('toolchange'), toolactivated: handlerPair('toolactivated'), toolcancel: handlerPair('toolcancel') };
+
+  api.docGetter = function () {
+    if (!isObj(this)) throw new TypeError('Illegal invocation');
+    if (g.isSecureContext === false) return undefined;
+    return forDoc(this);
+  };
+  return api;
+})
+"##;

@@ -218,6 +218,7 @@ fn main() {
         diting_runtime::webidl::install_notification_api(cs, global);
         diting_runtime::webidl::install_sensor_api(cs, global);
         diting_runtime::webidl::install_idle_detector(cs, global);
+        diting_runtime::webidl::install_webmcp(cs, global);
         diting_runtime::webidl::install_editctx_api(cs, global);
         diting_runtime::webidl::install_storage_api(cs, global);
         diting_runtime::webidl::install_fontface_api(cs, global);

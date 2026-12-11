@@ -66,6 +66,7 @@ pub mod snapshot;
 pub mod state;
 pub mod vm;
 pub mod webidl;
+pub mod webmcp;
 
 pub use driver::{AfterTicks, OpDriver};
 pub use modules::{

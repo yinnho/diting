@@ -191,6 +191,24 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
         ],
     },
     EventSubclassSpec {
+        name: "ToolActivatedEvent",
+        parent: "Event",
+        init_dict: "ToolActivatedEventInit",
+        fields: &[EventFieldSpec {
+            name: "toolName",
+            ty: EventFieldType::DomString,
+        }],
+    },
+    EventSubclassSpec {
+        name: "ToolCancelEvent",
+        parent: "Event",
+        init_dict: "ToolCancelEventInit",
+        fields: &[EventFieldSpec {
+            name: "toolName",
+            ty: EventFieldType::DomString,
+        }],
+    },
+    EventSubclassSpec {
         name: "TransitionEvent",
         parent: "Event",
         init_dict: "TransitionEventInit",

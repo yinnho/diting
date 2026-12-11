@@ -238,6 +238,8 @@ pub mod webgl_tables_d1n;
 pub mod webrtc_media_d1n;
 pub mod webrtc_pc_d1n;
 pub mod webrtc_sats_d1n;
+pub mod webmcp_api;
+pub mod webmcp_js;
 pub mod websocket_d1k;
 pub mod window_console_d1f;
 pub mod window_console_scroll_d1f;
@@ -421,6 +423,7 @@ pub use webapi_takeovers::{
 pub use webgaps_css_cookie_d1n::install_web_api_gaps;
 pub use webgl_d1n::install_webgl;
 pub use webrtc_sats_d1n::install_webrtc;
+pub use webmcp_api::install_webmcp;
 pub use websocket_d1k::install_websocket;
 pub use window_console_d1f::{
     install_console_face, install_error_report, install_location_face, install_scroll_family,
