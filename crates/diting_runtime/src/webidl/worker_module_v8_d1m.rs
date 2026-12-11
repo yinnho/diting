@@ -877,7 +877,10 @@ fn populate_worker_context(
             }
             let ks = k.to_rust_string_lossy(scope);
             if REALM_INTRINSICS.contains(&ks.as_str())
-                || matches!(ks.as_str(), "window" | "document" | "top" | "parent" | "frames")
+                || matches!(
+                    ks.as_str(),
+                    "window" | "document" | "top" | "parent" | "frames"
+                )
             {
                 continue;
             }
