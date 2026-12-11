@@ -23,6 +23,8 @@ const WORKER_MAIN_ONLY: &[&str] = &[
     "parent",
     "frames",
     "postMessage",
+    "onmessage",
+    "onmessageerror",
     "SharedWorker",
     "open",
     "stop",
@@ -104,6 +106,33 @@ const WORKER_MAIN_ONLY: &[&str] = &[
     "Document",
     "DocumentFragment",
     "ShadowRoot",
+    "Location",
+    "Navigator",
+    "HTMLCanvasElement",
+    "CanvasRenderingContext2D",
+    "CanvasPath",
+    "Path",
+    "CanvasProxy",
+    "DrawingStyle",
+    "AbstractView",
+    "AbstractWorker",
+    "ApplicationCache",
+    "BeforeUnloadEvent",
+    "PopStateEvent",
+    "HashChangeEvent",
+    "PageTransitionEvent",
+    "DOMImplementation",
+    "IDBEnvironment",
+    "Database",
+    "UIEvent",
+    "FocusEvent",
+    "MouseEvent",
+    "WheelEvent",
+    "InputEvent",
+    "KeyboardEvent",
+    "CompositionEvent",
+    "VTTCue",
+    "VTTRegion",
 ];
 
 const SURFACE_COPIES: &[&str] = &[
@@ -137,6 +166,7 @@ const SURFACE_COPIES: &[&str] = &[
     "Int8Array",
     "Int16Array",
     "Int32Array",
+    "Float16Array",
     "Float32Array",
     "Float64Array",
     "BigInt64Array",
@@ -177,10 +207,13 @@ const SURFACE_COPIES: &[&str] = &[
     "WebSocket",
     "EventSource",
     "Worker",
+    "XMLHttpRequestEventTarget",
+    "XMLHttpRequestUpload",
     "XMLHttpRequest",
     "BroadcastChannel",
     "DOMException",
     "QuotaExceededError",
+    "EventTarget",
     "Event",
     "CustomEvent",
     "MessageEvent",
@@ -207,6 +240,7 @@ const SURFACE_COPIES: &[&str] = &[
     "IDBFactory",
     "IDBRequest",
     "IDBOpenDBRequest",
+    "IDBVersionChangeEvent",
     "IDBDatabase",
     "IDBTransaction",
     "IDBObjectStore",
@@ -217,6 +251,10 @@ const SURFACE_COPIES: &[&str] = &[
     "ImageData",
     "OffscreenCanvas",
     "ImageBitmap",
+    "CanvasGradient",
+    "CanvasPattern",
+    "TextMetrics",
+    "Path2D",
     "createImageBitmap",
     "queueMicrotask",
     "structuredClone",
@@ -518,108 +556,6 @@ fn ensure_worker_ifaces<'s>(
     Some(bag)
 }
 
-pub(super) fn attach_worker_network_wrappers(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    surf: Local<'_, v8::Object>,
-    wid: &str,
-) {
-    if wid.is_empty() {
-        return;
-    }
-    let factory = match get_prop(scope, global, "__diting_attachWorkerNet")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        Some(f) => f,
-        None => {
-            let Some(fc) = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
-                return;
-            };
-            let src = r#"
-                const origFetch = surf.fetch || globalThis.fetch;
-                const OrigRequest = surf.Request || globalThis.Request;
-                const OrigXHR = surf.XMLHttpRequest || globalThis.XMLHttpRequest;
-                const HeadersCtor = surf.Headers || globalThis.Headers;
-                const URLCtor = surf.URL || globalThis.URL;
-                const workerBase = () => String((surf.location && surf.location.href) || '');
-                if (typeof OrigRequest === 'function' && typeof URLCtor === 'function') {
-                    const WorkerRequest = ({ Request: function(input, init) {
-                        if (!new.target) return OrigRequest.apply(this, arguments);
-                        let target = input;
-                        if (typeof input === 'string') {
-                            const wb = workerBase();
-                            if (wb) target = new URLCtor(input, wb).href;
-                        }
-                        const args = arguments.length >= 2 ? [target, init] : (arguments.length >= 1 ? [target] : []);
-                        return Reflect.construct(OrigRequest, args, new.target);
-                    }}).Request;
-                    Object.defineProperty(WorkerRequest, 'prototype', { value: OrigRequest.prototype, writable: false, enumerable: false, configurable: false });
-                    try { Object.setPrototypeOf(WorkerRequest, OrigRequest); } catch (_) {}
-                    surf.Request = WorkerRequest;
-                }
-                if (typeof origFetch === 'function') {
-                    surf.fetch = function fetch(input, init) {
-                        let target = input;
-                        if (typeof input === 'string' && typeof URLCtor === 'function') {
-                            const wb = workerBase();
-                            if (wb) {
-                                try {
-                                    target = new URLCtor(input, wb).href;
-                                } catch (err) {
-                                    return Promise.reject(err);
-                                }
-                            }
-                        }
-                        const next = init ? Object.assign({}, init) : {};
-                        let baseH = (init && init.headers) || (target && typeof target === 'object' && target.headers) || undefined;
-                        if (typeof HeadersCtor === 'function') {
-                            const h = new HeadersCtor(baseH);
-                            h.set('__diting_worker_wid', wid);
-                            next.headers = h;
-                        } else {
-                            const h = Object.assign({}, baseH || {});
-                            h['__diting_worker_wid'] = wid;
-                            next.headers = h;
-                        }
-                        return origFetch.call(globalThis, target, next);
-                    };
-                }
-                if (typeof OrigXHR === 'function') {
-                    function WorkerXMLHttpRequest() {
-                        const xhr = new OrigXHR();
-                        try {
-                            Object.defineProperty(xhr, '__diting_worker_wid', { value: wid, configurable: true });
-                        } catch (_) {
-                            xhr.__diting_worker_wid = wid;
-                        }
-                        return xhr;
-                    }
-                    WorkerXMLHttpRequest.prototype = OrigXHR.prototype;
-                    try { Object.setPrototypeOf(WorkerXMLHttpRequest, OrigXHR); } catch (_) {}
-                    surf.XMLHttpRequest = WorkerXMLHttpRequest;
-                }
-            "#;
-            let params: [Local<v8::Value>; 3] = [
-                v8_str(scope, "surf").into(),
-                v8_str(scope, "wid").into(),
-                v8_str(scope, src).into(),
-            ];
-            let Some(f) = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-            else {
-                return;
-            };
-            install_hidden_val(scope, global, "__diting_attachWorkerNet", f.into());
-            f
-        }
-    };
-    let wv = v8_str(scope, wid);
-    let _ = factory.call(scope, global.into(), &[surf.into(), wv.into()]);
-}
-
 pub(super) fn build_worker_surface<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -822,6 +758,7 @@ pub(super) fn build_worker_surface<'s>(
     set_prop(scope, surf, "isSecureContext", sec_v.into());
     set_prop(scope, surf, "origin", w_orig_v.into());
     set_prop(scope, surf, "importScripts", import_scripts);
+    super::worker_net_d1m::attach_worker_extra_surface(scope, global, surf, kind, &resolved_origin);
     surf
 }
 

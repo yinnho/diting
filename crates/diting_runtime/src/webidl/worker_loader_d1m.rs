@@ -253,6 +253,7 @@ pub(super) fn worker_source_for<'s>(
     promise_resolve(scope, global, r.into())
 }
 
+#[allow(dead_code)]
 pub(super) fn preload_worker_module_imports<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -613,6 +614,21 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                     }
                 }
                 if let Ok(res_box) = Local::<v8::Array>::try_from(payload) {
+                    if let Some(r_url) = get_prop(scope, r, "url")
+                        .filter(|v| v.is_string() && v.boolean_value(scope))
+                    {
+                        let req_u = res_box
+                            .get_index(scope, 0)
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        let resp_u = r_url.to_rust_string_lossy(scope);
+                        let eff_u = super::worker_module_v8_d1m::apply_redirect_fragment(
+                            &req_u, &resp_u,
+                        );
+                        let eff_v = v8_str(scope, &eff_u);
+                        res_box.set_index(scope, 0, eff_v.into());
+                    }
                     if let Some(hdrs) = get_prop(scope, r, "headers")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     {
@@ -895,11 +911,13 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
             let code = args.get(0);
             let is_mod = get_prop(scope, worker, "_type")
                 .is_some_and(|v| v.to_rust_string_lossy(scope) == "module");
-            let pp_opt = if is_mod {
-                preload_worker_module_imports(scope, global, worker, code)
-            } else {
-                preload_worker_imports(scope, global, worker, code)
-            };
+            if is_mod {
+                if let Some(p) = promise_resolve(scope, global, code) {
+                    rv.set(p);
+                }
+                return;
+            }
+            let pp_opt = preload_worker_imports(scope, global, worker, code);
             if let Some(pp) = pp_opt {
                 if let Ok(ppo) = Local::<v8::Object>::try_from(pp) {
                     let f_ret = mk_step_fn(scope, cb_async_step, "", 0, 23, code);
@@ -924,6 +942,9 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                 return;
             };
             let code = args.get(0);
+            if get_prop(scope, worker, "_terminated").is_some_and(|v| v.boolean_value(scope)) {
+                return;
+            }
             set_prop(scope, worker, "_code", code);
             let t = v8::Boolean::new(scope, true);
             set_prop(scope, worker, "_codeReady", t.into());
@@ -986,7 +1007,10 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                 .unwrap_or(0.0);
             let terminated = get_prop(scope, worker, "_terminated")
                 .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || get_prop(scope, worker, "_closing")
+                    .map(|v| v.boolean_value(scope))
+                    .unwrap_or(false);
             let delivered = get_prop(scope, msg, "delivered")
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
@@ -1025,6 +1049,23 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
             let ports =
                 get_prop(scope, msg, "ports").unwrap_or_else(|| v8::Array::new(scope, 0).into());
             run_worker_message(scope, global, slot, worker, data, ports);
+        }
+        31 => {
+            // Async delivery of DedicatedWorkerGlobalScope.postMessage() -> worker.onmessage
+            let Ok(dctx) = Local::<v8::Array>::try_from(payload) else {
+                return;
+            };
+            let (Some(worker), Some(ev)) = (
+                dctx.get_index(scope, 0)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                dctx.get_index(scope, 1),
+            ) else {
+                return;
+            };
+            if get_prop(scope, worker, "_terminated").is_some_and(|v| v.boolean_value(scope)) {
+                return;
+            }
+            let _ = call_method(scope, worker, "dispatchEvent", &[ev]);
         }
         40 => {
             if let Ok(imp_ctx) = Local::<v8::Array>::try_from(payload) {
