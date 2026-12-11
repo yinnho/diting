@@ -12,8 +12,10 @@ use super::finalize_window::{
 };
 use super::value_families::{build_sub_iface, seal_iface};
 use super::xhr_gate_d1n::{
-    abort_xhr_controller, apply_local_xhr, attach_xhr_worker_opts, cb_signer_gate_hold,
-    cb_xhr_local_apply, has_xs_header, send_sync_xhr, signer_gate_hold,
+    abort_xhr_controller, abort_xhr_upload_and_clear, apply_local_xhr, attach_xhr_worker_opts,
+    cb_signer_gate_hold, cb_xhr_local_apply, clone_headers_with_ct, dispatch_xhr_upload_events,
+    has_xs_header, prepare_xhr_upload_body, send_sync_xhr, signer_gate_hold,
+    xhr_set_with_credentials,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
@@ -198,22 +200,6 @@ fn clear_timeout_timer(
     }
 }
 
-fn extract_charset(ct: &str) -> String {
-    let lower = ct.to_ascii_lowercase();
-    let Some(pos) = lower.find("charset") else {
-        return String::new();
-    };
-    let rest = &ct[pos + 7..];
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix('=') else {
-        return String::new();
-    };
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix('"').unwrap_or(rest);
-    let end = rest.find(['"', ';']).unwrap_or(rest.len());
-    rest[..end].trim().to_string()
-}
-
 pub(super) fn header_ci(
     scope: &mut v8::PinScope<'_, '_>,
     hdrs: Local<'_, v8::Object>,
@@ -242,7 +228,7 @@ pub(super) fn decode_body_with_charset<'s>(
     bytes: Local<'_, v8::Value>,
     content_type: &str,
 ) -> Local<'s, v8::String> {
-    let label = extract_charset(content_type);
+    let label = super::xhr_gate_d1n::extract_charset(content_type);
     let is_utf8 = label.is_empty()
         || label.eq_ignore_ascii_case("utf-8")
         || label.eq_ignore_ascii_case("utf8");
@@ -698,7 +684,7 @@ unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
 
     set_prop(scope, xs, "responseType", emp.into());
     set_prop(scope, xs, "timeout", z.into());
-    set_prop(scope, this, "withCredentials", f.into());
+    set_prop(scope, xs, "withCredentials", f.into());
 
     if let (Some(u_proto), Some(oc)) = (
         get_prop(scope, global, "XMLHttpRequestUpload")
@@ -979,24 +965,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         }
         3 => {
             // getAllResponseHeaders()
-            let mut lines: Vec<String> = Vec::new();
-            if let Some(rh) = get_prop(scope, bag, "responseHeaders")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(keys) = rh.get_own_property_names(scope, Default::default()) {
-                    for i in 0..keys.length() {
-                        if let Some(k) = keys.get_index(scope, i) {
-                            let ks = k.to_rust_string_lossy(scope);
-                            let vs = rh
-                                .get(scope, k)
-                                .map(|v| v.to_rust_string_lossy(scope))
-                                .unwrap_or_default();
-                            lines.push(format!("{ks}: {vs}"));
-                        }
-                    }
-                }
-            }
-            rv.set(v8_str(scope, &lines.join("\r\n")).into());
+            let out = super::xhr_gate_d1n::format_all_response_headers(scope, bag);
+            rv.set(v8_str(scope, &out).into());
         }
         4 => {
             // overrideMimeType(mime)
@@ -1134,7 +1104,17 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 return;
             }
 
+            let (eff_body, multipart_ct, upload_total) =
+                prepare_xhr_upload_body(scope, global, body);
             fire_xhr_event(scope, global, this, "loadstart");
+            if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+                return;
+            }
+            if let Some(total) = upload_total {
+                if !dispatch_xhr_upload_events(scope, global, this, bag, total) {
+                    return;
+                }
+            }
 
             let timeout = get_prop(scope, this, "timeout")
                 .and_then(|v| v.number_value(scope))
@@ -1197,15 +1177,13 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 if let Some(m) = get_prop(scope, bag, "method") {
                     set_prop(scope, opts, "method", m);
                 }
-                if let Some(h) = get_prop(scope, bag, "headers") {
-                    set_prop(scope, opts, "headers", h);
+                if let Some(h) = get_prop(scope, bag, "headers")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let hdrs_for_fetch = clone_headers_with_ct(scope, h, multipart_ct.as_deref());
+                    set_prop(scope, opts, "headers", hdrs_for_fetch.into());
                 }
-                let body_opt: Local<v8::Value> = if body.boolean_value(scope) {
-                    body
-                } else {
-                    v8::undefined(scope).into()
-                };
-                set_prop(scope, opts, "body", body_opt);
+                set_prop(scope, opts, "body", eff_body);
                 let cors = v8_str(scope, "cors");
                 set_prop(scope, opts, "mode", cors.into());
                 let creds = if get_prop(scope, this, "withCredentials")
@@ -1270,6 +1248,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
             if (rs == 1 && was_sent) || rs == 2 || rs == 3 {
+                abort_xhr_upload_and_clear(scope, global, this, bag);
                 set_ready_state(scope, global, this, 4);
                 fire_xhr_event(scope, global, this, "abort");
                 fire_xhr_event(scope, global, this, "loadend");
@@ -1368,6 +1347,17 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 set_prop(scope, xs, "timeout", nv.into());
             }
         }
+        13 => {
+            // get withCredentials
+            let v = lift_slot(scope, global, this)
+                .and_then(|xs| get_prop(scope, xs, "withCredentials"))
+                .is_some_and(|v| v.boolean_value(scope));
+            rv.set(v8::Boolean::new(scope, v).into());
+        }
+        14 => {
+            // set withCredentials
+            xhr_set_with_credentials(scope, global, this, bag, args.get(0));
+        }
         _ => {}
     }
 }
@@ -1460,6 +1450,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             ("_url", 7, 8, false),
             ("responseType", 9, 10, true),
             ("timeout", 11, 12, true),
+            ("withCredentials", 13, 14, true),
         ] {
             let ug = mk_op(scope, global, slot, g_op);
             let us = mk_op(scope, global, slot, s_op);

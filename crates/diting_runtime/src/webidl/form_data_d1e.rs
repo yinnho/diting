@@ -44,15 +44,25 @@ fn form_data_coerce_val<'s>(
         return None;
     }
     if is_blob {
-        if !filename.is_undefined() {
+        let is_file = is_instance_of_global(scope, global, val, "File");
+        if !filename.is_undefined() || !is_file {
             let file_ctor_v = get_prop(scope, global, "File")?;
             let file_ctor = Local::<v8::Function>::try_from(file_ctor_v).ok()?;
             let parts = v8::Array::new_with_elements(scope, &[val]);
-            let fname_s = filename.to_string(scope)?;
+            let fname_s = if !filename.is_undefined() {
+                filename.to_string(scope)?
+            } else {
+                v8_str(scope, "blob")
+            };
             let opts = v8::Object::new(scope);
             if let Ok(v_obj) = Local::<v8::Object>::try_from(val) {
                 if let Some(ty) = get_prop(scope, v_obj, "type") {
                     set_prop(scope, opts, "type", ty);
+                }
+                if is_file {
+                    if let Some(lm) = get_prop(scope, v_obj, "lastModified") {
+                        set_prop(scope, opts, "lastModified", lm);
+                    }
                 }
             }
             let f = file_ctor.new_instance(scope, &[parts.into(), fname_s.into(), opts.into()])?;
@@ -105,8 +115,18 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
     set_prop(scope, this, "_d", d.into());
 
     let form_v = args.get(0);
-    if !form_v.boolean_value(scope) {
+    if form_v.is_undefined() {
         rv.set(this.into());
+        return;
+    }
+    let is_html_form = form_v.is_object()
+        && !form_v.is_null()
+        && is_instance_of_global(scope, global, form_v, "HTMLFormElement");
+    if !is_html_form {
+        throw_type_error(
+            scope,
+            "Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.",
+        );
         return;
     }
     let ck_name = v8_str(scope, "__diting_form_constructing_entry_list");
@@ -421,8 +441,13 @@ pub(super) unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
         let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
         kept.push(pair.into());
     }
-    let next = v8::Array::new_with_elements(scope, &kept);
-    set_prop(scope, this, "_d", next.into());
+    let new_len = kept.len() as u32;
+    for (i, item) in kept.into_iter().enumerate() {
+        let _ = d.set_index(scope, i as u32, item);
+    }
+    let lk = v8_str(scope, "length");
+    let lv = v8::Integer::new_from_unsigned(scope, new_len);
+    let _ = d.set(scope, lk.into(), lv.into());
 }
 
 pub(super) unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) {
@@ -454,8 +479,13 @@ pub(super) unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) 
             }
         }
     }
-    let next = v8::Array::new_with_elements(scope, &kept);
-    set_prop(scope, this, "_d", next.into());
+    let new_len = kept.len() as u32;
+    for (i, item) in kept.into_iter().enumerate() {
+        let _ = d.set_index(scope, i as u32, item);
+    }
+    let lk = v8_str(scope, "length");
+    let lv = v8::Integer::new_from_unsigned(scope, new_len);
+    let _ = d.set(scope, lk.into(), lv.into());
 }
 
 pub(super) unsafe extern "C" fn cb_fd_get(info: *const FunctionCallbackInfo) {

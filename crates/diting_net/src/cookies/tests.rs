@@ -488,8 +488,9 @@ fn test_path_match_requires_slash_boundary() {
 
 #[test]
 fn test_unrelated_domain_attr_falls_back_to_host_only() {
-    // A response from sub.example.com claiming Domain=other.com must not
-    // scope a cookie to other.com (cookie tossing).
+    // RFC 6265 §5.3 step 6: a response from sub.example.com claiming
+    // Domain=other.com must be rejected entirely (neither stored for
+    // other.com nor for sub.example.com).
     let jar = CookieJar::new();
     let url = Url::parse("https://sub.example.com/").unwrap();
     jar.set_cookie("evil=1; Domain=other.com", &url);
@@ -497,8 +498,7 @@ fn test_unrelated_domain_attr_falls_back_to_host_only() {
     assert!(jar
         .get_cookie_header(&Url::parse("https://other.com/").unwrap())
         .is_empty());
-    // Falls back to host-only on the origin.
-    assert!(jar.get_cookie_header(&url).contains("evil=1"));
+    assert!(jar.get_cookie_header(&url).is_empty());
 }
 
 #[test]
@@ -627,12 +627,14 @@ fn test_parse_http_date_rejects_out_of_range_fields() {
 
 #[test]
 fn test_ip_literal_origin_never_widens_domain() {
-    let (domain, host_only) = resolve_cookie_domain("192.168.1.100", Some("168.1.100")).unwrap();
-    assert_eq!(domain, "192.168.1.100");
-    assert!(
-        host_only,
-        "a Domain attribute on an IP host is ignored entirely"
+    assert_eq!(
+        resolve_cookie_domain("192.168.1.100", Some("168.1.100")),
+        None,
+        "a non-matching Domain attribute on an IP host is rejected (RFC 6265 §5.3 step 6)"
     );
+    let (domain, host_only) = resolve_cookie_domain("192.168.1.100", Some("192.168.1.100")).unwrap();
+    assert_eq!(domain, "192.168.1.100");
+    assert!(host_only);
 
     // Suffix strings must not match across unrelated IPs.
     assert!(!domain_matches("10.168.1.100", "168.1.100"));
@@ -645,7 +647,11 @@ fn test_ip_literal_origin_never_widens_domain() {
 fn test_cookie_set_on_ip_host_stays_on_that_ip() {
     let jar = CookieJar::new();
     let url = Url::parse("http://192.168.1.100/").unwrap();
-    jar.set_cookie("s=1; Domain=168.1.100", &url);
+    // Invalid Domain attribute on an IP host is rejected; host-only cookie without Domain is stored.
+    jar.set_cookie("bad=1; Domain=168.1.100", &url);
+    assert!(jar.get_cookie_header(&url).is_empty());
+
+    jar.set_cookie("s=1", &url);
     assert!(jar.get_cookie_header(&url).contains("s=1"));
 
     let other = Url::parse("http://10.168.1.100/").unwrap();

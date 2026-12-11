@@ -17,7 +17,7 @@ use super::fetch_helpers_d1j::{
     normalize_multipart_newlines, read_bytes_from_val, serialize_multipart_parts, MultipartPart,
     MultipartPartVal,
 };
-use super::fetch_stream_d1l::{make_streaming_fetch_body, verify_fetch_sri};
+use super::fetch_stream_d1l::{make_boundary, make_streaming_fetch_body, verify_fetch_sri};
 use super::finalize_window::RawCb;
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
@@ -139,29 +139,6 @@ fn has_header_ci(
         }
     }
     false
-}
-
-fn make_boundary(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
-    let rand_hex = get_prop(scope, global, "Math")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|m| call_method(scope, m, "random", &[]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|n| {
-            let r16 = v8::Integer::new(scope, 16);
-            call_method(scope, n, "toString", &[r16.into()])
-        })
-        .map(|v| {
-            let s = v.to_rust_string_lossy(scope);
-            s.get(2..).unwrap_or(&s).to_string()
-        })
-        .unwrap_or_else(|| "a1b2c3".to_string());
-    let now_hex = get_prop(scope, global, "Date")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| call_method(scope, d, "now", &[]))
-        .and_then(|v| v.number_value(scope))
-        .map(|n| format!("{:x}", n as u64))
-        .unwrap_or_else(|| "0".to_string());
-    format!("----ditingFormBoundary{rand_hex}{now_hex}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -365,6 +342,10 @@ fn continue_network_fetch<'s>(
             body_is_b64 = true;
         } else {
             body_str = bv.to_rust_string_lossy(scope);
+            if !has_header_ci(scope, hdr_obj, "content-type") {
+                let ct = v8_str(scope, "text/plain;charset=UTF-8");
+                set_prop(scope, hdr_obj, "content-type", ct.into());
+            }
         }
     }
 
@@ -1268,6 +1249,14 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     } else {
         raw_method
     };
+    if let Some(err) =
+        super::fetch_stream_d1l::validate_fetch_priority_and_body(scope, init, req_obj, &method)
+    {
+        if let Some(p) = p_reject(scope, global, err) {
+            rv.set(p);
+        }
+        return;
+    }
 
     let rt_t0 = get_prop(scope, global, "performance")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())

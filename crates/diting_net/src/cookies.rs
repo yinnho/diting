@@ -1294,10 +1294,15 @@ fn resolve_cookie_domain(origin_host: &str, domain_attr: Option<&str>) -> Option
     // An IP-literal origin never widens (#68): suffix matching on the
     // string "192.168.1.100" would let Domain=168.1.100 scope a cookie
     // that domain_matches then sends to unrelated IPs like 10.168.1.100.
-    // Browsers ignore a Domain attribute on IP hosts entirely — the
-    // cookie stays host-only.
+    // Per RFC 6265 §5.1.3 & §5.3 step 6, an explicit Domain attribute on an
+    // IP host only matches if it equals the origin IP; any other Domain
+    // attribute is rejected.
     if is_ip_literal(&origin) {
-        return Some((origin, true));
+        return if origin == dom {
+            Some((origin, true))
+        } else {
+            None
+        };
     }
     // RFC 6265 §5.3 step 5: reject public-suffix supercookies (e.g. Domain=com,
     // Domain=co.uk, Domain=github.io) unless the origin host itself equals the
@@ -1309,15 +1314,14 @@ fn resolve_cookie_domain(origin_host: &str, domain_attr: Option<&str>) -> Option
             None
         };
     }
-    // RFC 6265 §5.3: an explicit Domain attribute that domain-matches the
-    // origin — including Domain=origin itself — makes a domain cookie, not a
-    // host-only one. Browsers agree: `Domain=example.com` set from example.com
-    // is sent to subdomains. Anchoring an apex-declared cookie at the apex
-    // used to yield host-only, which broke cross-subdomain restore.
+    // RFC 6265 §5.3 step 6: an explicit Domain attribute must domain-match
+    // the request host; otherwise reject the cookie entirely.
     if dom.contains('.') && (origin == dom || origin.ends_with(&format!(".{dom}"))) {
         Some((dom, false))
-    } else {
+    } else if origin == dom {
         Some((origin, true))
+    } else {
+        None
     }
 }
 

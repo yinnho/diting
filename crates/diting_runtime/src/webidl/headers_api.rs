@@ -123,11 +123,51 @@ fn check_value(scope: &mut v8::PinScope<'_, '_>, v: &str, pre: &str) -> Option<S
     Some(s.to_string())
 }
 
-fn is_forbidden_req(n: &str) -> bool {
-    FORBIDDEN_REQ.contains(&n) || n.starts_with("proxy-") || n.starts_with("sec-")
+fn is_forbidden_req(n: &str, v: &str) -> bool {
+    if FORBIDDEN_REQ.contains(&n) || n.starts_with("proxy-") || n.starts_with("sec-") {
+        return true;
+    }
+    if matches!(
+        n,
+        "x-http-method" | "x-http-method-override" | "x-method-override"
+    ) {
+        return v.split(',').any(|part| {
+            let m = part.trim_matches(|c| matches!(c, '\t' | '\n' | '\r' | ' '));
+            m.eq_ignore_ascii_case("CONNECT")
+                || m.eq_ignore_ascii_case("TRACE")
+                || m.eq_ignore_ascii_case("TRACK")
+        });
+    }
+    false
+}
+
+fn has_cors_unsafe_byte(v: &str) -> bool {
+    v.bytes().any(|b| {
+        b <= 0x08
+            || (0x0a..=0x1f).contains(&b)
+            || b == 0x7f
+            || matches!(
+                b,
+                b'"' | b'('
+                    | b')'
+                    | b':'
+                    | b'<'
+                    | b'>'
+                    | b'?'
+                    | b'@'
+                    | b'['
+                    | b'\\'
+                    | b']'
+                    | b'{'
+                    | b'}'
+            )
+    })
 }
 
 pub(super) fn is_cors_safelisted_ct(v: &str) -> bool {
+    if v.len() > 128 || has_cors_unsafe_byte(v) {
+        return false;
+    }
     let lo = v.to_ascii_lowercase();
     for prefix in [
         "application/x-www-form-urlencoded",
@@ -144,56 +184,73 @@ pub(super) fn is_cors_safelisted_ct(v: &str) -> bool {
     false
 }
 
-fn is_safelisted(n: &str, v: &str) -> bool {
+fn is_no_cors_safelisted(n: &str, v: &str) -> bool {
     if v.len() > 128 {
         return false;
     }
     match n {
-        "accept" => !v.bytes().any(|b| {
-            b <= 0x08
-                || (0x0a..=0x1f).contains(&b)
-                || b == 0x7f
-                || matches!(
-                    b,
-                    b'"' | b'('
-                        | b')'
-                        | b'/'
-                        | b':'
-                        | b'<'
-                        | b'>'
-                        | b'?'
-                        | b'@'
-                        | b'['
-                        | b'\\'
-                        | b']'
-                        | b'{'
-                        | b'}'
-                )
-        }),
+        "accept" => !has_cors_unsafe_byte(v),
         "accept-language" | "content-language" => v.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b' ' | b'*' | b',' | b'-' | b'.' | b';' | b'=')
         }),
         "content-type" => is_cors_safelisted_ct(v),
-        "range" => {
-            if let Some(rest) = v.strip_prefix("bytes=") {
-                if let Some((a, b)) = rest.split_once('-') {
-                    return !a.is_empty()
-                        && a.bytes().all(|c| c.is_ascii_digit())
-                        && b.bytes().all(|c| c.is_ascii_digit());
-                }
-            }
-            false
-        }
         _ => false,
     }
 }
 
 fn is_blocked(guard: &str, n: &str, v: &str) -> bool {
     match guard {
-        "request" => is_forbidden_req(n),
-        "request-no-cors" => is_forbidden_req(n) || !is_safelisted(n, v),
+        "request" => is_forbidden_req(n, v),
+        "request-no-cors" => is_forbidden_req(n, v) || !is_no_cors_safelisted(n, v),
         "response" => n == "set-cookie" || n == "set-cookie2",
         _ => false,
+    }
+}
+
+fn is_delete_blocked(guard: &str, n: &str) -> bool {
+    match guard {
+        "request" => is_forbidden_req(n, ""),
+        "request-no-cors" => !matches!(
+            n,
+            "accept" | "accept-language" | "content-language" | "content-type" | "range"
+        ),
+        "response" => n == "set-cookie" || n == "set-cookie2",
+        _ => false,
+    }
+}
+
+fn append_guarded(
+    scope: &mut v8::PinScope<'_, '_>,
+    list: Local<v8::Array>,
+    guard: &str,
+    n: &str,
+    v: &str,
+) {
+    if guard == "request-no-cors" {
+        let entries = read_list(scope, list);
+        let mut combined = String::new();
+        let mut found = false;
+        for (en, ev) in &entries {
+            if en == n {
+                if found {
+                    combined.push_str(", ");
+                }
+                combined.push_str(ev);
+                found = true;
+            }
+        }
+        if found {
+            combined.push_str(", ");
+        }
+        combined.push_str(v);
+        if is_blocked(guard, n, &combined) {
+            return;
+        }
+        list_push(scope, list, n, v);
+        return;
+    }
+    if !is_blocked(guard, n, v) {
+        list_push(scope, list, n, v);
     }
 }
 
@@ -436,9 +493,7 @@ fn fill_headers(
             let Some(v) = check_value(scope, &vs, pre) else {
                 return false;
             };
-            if !is_blocked(guard, &n, &v) {
-                list_push(scope, list, &n, &v);
-            }
+            append_guarded(scope, list, guard, &n, &v);
         }
         return true;
     }
@@ -581,15 +636,21 @@ pub(super) fn headers_copy<'s>(
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
     let entries = read_list(scope, src_list);
     let dst_list = v8::Array::new(scope, 0);
-    write_list(scope, dst_list, &entries);
-    let hp = ctx_obj(scope, hctx, 3)?;
-    let c = object_create(scope, hp)?;
-    let lists_wm = ctx_obj(scope, hctx, 0)?;
-    let guards_wm = ctx_obj(scope, hctx, 1)?;
     let g_str = match guard {
         Some(g) => g.to_string(),
         None => guard_of(scope, hctx, h.into()),
     };
+    if guard.is_some() {
+        for (n, v) in &entries {
+            append_guarded(scope, dst_list, &g_str, n, v);
+        }
+    } else {
+        write_list(scope, dst_list, &entries);
+    }
+    let hp = ctx_obj(scope, hctx, 3)?;
+    let c = object_create(scope, hp)?;
+    let lists_wm = ctx_obj(scope, hctx, 0)?;
+    let guards_wm = ctx_obj(scope, hctx, 1)?;
     wm_set(scope, lists_wm, c.into(), dst_list.into());
     let g_js: Local<v8::Value> = v8::String::new(scope, &g_str).unwrap().into();
     wm_set(scope, guards_wm, c.into(), g_js);
@@ -695,9 +756,7 @@ unsafe extern "C" fn cb_headers_append(info: *const FunctionCallbackInfo) {
         return;
     }
     let g = guard_of(scope, ctx, this_v);
-    if !is_blocked(&g, &n, &v) {
-        list_push(scope, list, &n, &v);
-    }
+    append_guarded(scope, list, &g, &n, &v);
 }
 
 unsafe extern "C" fn cb_headers_delete(info: *const FunctionCallbackInfo) {
@@ -728,7 +787,7 @@ unsafe extern "C" fn cb_headers_delete(info: *const FunctionCallbackInfo) {
         return;
     }
     let g = guard_of(scope, ctx, this_v);
-    if is_blocked(&g, &n, "") {
+    if is_delete_blocked(&g, &n) {
         return;
     }
     let mut entries = read_list(scope, list);

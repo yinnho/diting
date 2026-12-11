@@ -856,8 +856,8 @@ pub(super) fn send_sync_xhr(
     }
 }
 
-/// For worker-owned async XHRs, tag the request with `__diting_worker_wid`
-/// and bind an `AbortController` so `xhr.abort()` cancels live HTTP streams.
+/// Bind an `AbortController` so `xhr.abort()` cancels live HTTP streams, and
+/// for worker-owned async XHRs also tag the request with `__diting_worker_wid`.
 pub(super) fn attach_xhr_worker_opts(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -865,25 +865,24 @@ pub(super) fn attach_xhr_worker_opts(
     bag: Local<'_, v8::Object>,
     opts: Local<'_, v8::Object>,
 ) {
-    let Some(wid) = get_prop(scope, xhr, "__diting_worker_wid").filter(|v| v.is_string()) else {
-        return;
-    };
-    let cloned_hdrs = v8::Object::new(scope);
-    if let Some(orig_h) =
-        get_prop(scope, opts, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(keys) = orig_h.get_own_property_names(scope, Default::default()) {
-            for i in 0..keys.length() {
-                if let Some(k) = keys.get_index(scope, i) {
-                    if let Some(v) = orig_h.get(scope, k) {
-                        let _ = cloned_hdrs.set(scope, k, v);
+    if let Some(wid) = get_prop(scope, xhr, "__diting_worker_wid").filter(|v| v.is_string()) {
+        let cloned_hdrs = v8::Object::new(scope);
+        if let Some(orig_h) =
+            get_prop(scope, opts, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(keys) = orig_h.get_own_property_names(scope, Default::default()) {
+                for i in 0..keys.length() {
+                    if let Some(k) = keys.get_index(scope, i) {
+                        if let Some(v) = orig_h.get(scope, k) {
+                            let _ = cloned_hdrs.set(scope, k, v);
+                        }
                     }
                 }
             }
         }
+        set_prop(scope, cloned_hdrs, "__diting_worker_wid", wid);
+        set_prop(scope, opts, "headers", cloned_hdrs.into());
     }
-    set_prop(scope, cloned_hdrs, "__diting_worker_wid", wid);
-    set_prop(scope, opts, "headers", cloned_hdrs.into());
     if let Some(ac_ctor) = get_prop(scope, global, "AbortController")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
@@ -904,4 +903,334 @@ pub(super) fn abort_xhr_controller(scope: &mut v8::PinScope<'_, '_>, bag: Local<
         set_prop(scope, bag, "abortCtrl", null_v);
         let _ = call_method(scope, ac, "abort", &[]);
     }
+}
+
+/// Prepare an async XHR body for `xhr.upload` progress events.
+/// Returns `(effective_body_val, optional_multipart_content_type, total_bytes)`.
+pub(super) fn prepare_xhr_upload_body<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    body: Local<'s, v8::Value>,
+) -> (Local<'s, v8::Value>, Option<String>, Option<usize>) {
+    if body.is_null_or_undefined() {
+        return (v8::undefined(scope).into(), None, None);
+    }
+    if body.is_string() {
+        let len = body.to_rust_string_lossy(scope).len();
+        return (body, None, Some(len));
+    }
+    if body.is_array_buffer() || body.is_array_buffer_view() {
+        let len = super::fetch_helpers_d1j::read_bytes_from_val(scope, body).len();
+        return (body, None, Some(len));
+    }
+    let is_fd = get_prop(scope, global, "FormData")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .is_some_and(|c| {
+            c.is_function() && super::event_hooks_d1j::is_instance_of_ctor(scope, body, c)
+        });
+    if is_fd {
+        let mut parts = Vec::new();
+        if let Ok(fd_obj) = Local::<v8::Object>::try_from(body) {
+            if let Some(it) = call_method(scope, fd_obj, "entries", &[])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                while let Some(step) = call_method(scope, it, "next", &[])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
+                        break;
+                    }
+                    let Some(pair) = get_prop(scope, step, "value")
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    let raw_k = pair
+                        .get_index(scope, 0)
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    let norm_k = super::fetch_helpers_d1j::normalize_multipart_newlines(&raw_k);
+                    let escaped_name =
+                        super::fetch_helpers_d1j::escape_multipart_name(norm_k.as_bytes());
+                    let v = pair
+                        .get_index(scope, 1)
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let blob_bytes = Local::<v8::Object>::try_from(v)
+                        .ok()
+                        .and_then(|o| get_prop(scope, o, "_bytes"))
+                        .filter(|b| b.is_uint8_array())
+                        .map(|b| super::fetch_helpers_d1j::read_bytes_from_val(scope, b));
+                    if let Some(bb) = blob_bytes {
+                        let vo = Local::<v8::Object>::try_from(v).unwrap();
+                        let fname = get_prop(scope, vo, "name")
+                            .filter(|x| !x.is_null_or_undefined())
+                            .map(|x| x.to_rust_string_lossy(scope))
+                            .unwrap_or_else(|| "blob".to_string());
+                        let escaped_filename =
+                            super::fetch_helpers_d1j::escape_multipart_name(fname.as_bytes());
+                        let ftype = get_prop(scope, vo, "type")
+                            .filter(|x| x.boolean_value(scope))
+                            .map(|x| x.to_rust_string_lossy(scope))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "application/octet-stream".to_string());
+                        parts.push(super::fetch_helpers_d1j::MultipartPart {
+                            escaped_name,
+                            value: super::fetch_helpers_d1j::MultipartPartVal::Blob {
+                                escaped_filename,
+                                content_type: ftype,
+                                bytes: bb,
+                            },
+                        });
+                    } else {
+                        let vs = v.to_rust_string_lossy(scope);
+                        let norm_v = super::fetch_helpers_d1j::normalize_multipart_newlines(&vs);
+                        parts.push(super::fetch_helpers_d1j::MultipartPart {
+                            escaped_name,
+                            value: super::fetch_helpers_d1j::MultipartPartVal::Text(
+                                norm_v.into_bytes(),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        let base_boundary = format!(
+            "----ditingFormBoundary{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        );
+        let (raw, boundary) =
+            super::fetch_helpers_d1j::serialize_multipart_parts(&parts, &base_boundary);
+        let total = raw.len();
+        let u8a = super::fetch_helpers_d1j::vec_to_u8_array(scope, &raw);
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        return (u8a.into(), Some(ct), Some(total));
+    }
+    let is_blob = get_prop(scope, global, "Blob")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .is_some_and(|c| {
+            c.is_function() && super::event_hooks_d1j::is_instance_of_ctor(scope, body, c)
+        });
+    if is_blob {
+        let len = Local::<v8::Object>::try_from(body)
+            .ok()
+            .and_then(|bo| get_prop(scope, bo, "size"))
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0) as usize;
+        return (body, None, Some(len));
+    }
+    let is_usp = get_prop(scope, global, "URLSearchParams")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .is_some_and(|c| {
+            c.is_function() && super::event_hooks_d1j::is_instance_of_ctor(scope, body, c)
+        });
+    if is_usp {
+        let len = Local::<v8::Object>::try_from(body)
+            .ok()
+            .and_then(|uo| call_method(scope, uo, "toString", &[]))
+            .map(|v| v.to_rust_string_lossy(scope).len())
+            .unwrap_or(0);
+        return (body, None, Some(len));
+    }
+    let len = body.to_rust_string_lossy(scope).len();
+    (body, None, Some(len))
+}
+
+/// Dispatch `xhr.upload` `loadstart`, `progress`, `load`, `loadend` events.
+/// Returns `false` if the request was aborted during any upload listener.
+pub(super) fn dispatch_xhr_upload_events(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+    total: usize,
+) -> bool {
+    let Some(upload) = super::xhr_d1n::lift_slot(scope, global, xhr)
+        .and_then(|xs| get_prop(scope, xs, "upload"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return true;
+    };
+    let tv = v8::Boolean::new(scope, true);
+    set_prop(scope, bag, "uploadActive", tv.into());
+    let computable = total > 0;
+    let total_f = total as f64;
+    super::xhr_d1n::fire_xhr_progress_event(
+        scope, global, upload, "loadstart", 0.0, total_f, computable,
+    );
+    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    super::xhr_d1n::fire_xhr_progress_event(
+        scope, global, upload, "progress", total_f, total_f, computable,
+    );
+    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    super::xhr_d1n::fire_xhr_progress_event(
+        scope, global, upload, "load", total_f, total_f, computable,
+    );
+    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    super::xhr_d1n::fire_xhr_progress_event(
+        scope, global, upload, "loadend", total_f, total_f, computable,
+    );
+    let fv = v8::Boolean::new(scope, false);
+    set_prop(scope, bag, "uploadActive", fv.into());
+    !get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(super) fn abort_xhr_upload_and_clear(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+) {
+    if let Some(xs) = super::xhr_d1n::lift_slot(scope, global, xhr) {
+        let z = v8::Integer::new(scope, 0);
+        let emp = v8_str(scope, "");
+        set_prop(scope, xs, "status", z.into());
+        set_prop(scope, xs, "statusText", emp.into());
+        set_prop(scope, xs, "responseText", emp.into());
+        set_prop(scope, xs, "responseURL", emp.into());
+        set_prop(scope, xs, "response", emp.into());
+    }
+    let eh = v8::Object::new(scope);
+    set_prop(scope, bag, "responseHeaders", eh.into());
+    let was_upload = get_prop(scope, bag, "uploadActive").is_some_and(|v| v.boolean_value(scope));
+    if was_upload {
+        let fv = v8::Boolean::new(scope, false);
+        set_prop(scope, bag, "uploadActive", fv.into());
+        if let Some(upload) = super::xhr_d1n::lift_slot(scope, global, xhr)
+            .and_then(|xs| get_prop(scope, xs, "upload"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            super::xhr_d1n::fire_xhr_progress_event(scope, global, upload, "abort", 0.0, 0.0, false);
+            super::xhr_d1n::fire_xhr_progress_event(
+                scope, global, upload, "loadend", 0.0, 0.0, false,
+            );
+        }
+    }
+}
+
+pub(super) fn clone_headers_with_ct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    hdrs: Local<'_, v8::Object>,
+    multipart_ct: Option<&str>,
+) -> Local<'s, v8::Object> {
+    let out = v8::Object::new(scope);
+    let mut has_ct = false;
+    if let Some(keys) = hdrs.get_own_property_names(scope, Default::default()) {
+        for i in 0..keys.length() {
+            if let Some(k) = keys.get_index(scope, i) {
+                if k.to_rust_string_lossy(scope)
+                    .eq_ignore_ascii_case("content-type")
+                {
+                    has_ct = true;
+                }
+                if let Some(v) = hdrs.get(scope, k) {
+                    let _ = out.set(scope, k, v);
+                }
+            }
+        }
+    }
+    if !has_ct {
+        if let Some(ct) = multipart_ct {
+            let ctv = v8_str(scope, ct);
+            set_prop(scope, out, "content-type", ctv.into());
+        }
+    }
+    out
+}
+
+pub(super) fn xhr_set_with_credentials(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    let rs = get_prop(scope, xhr, "readyState")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let sent = get_prop(scope, bag, "sent").is_some_and(|v| v.boolean_value(scope));
+    if (rs != 0 && rs != 1) || sent {
+        super::xhr_d1n::throw_dom_exception(
+            scope,
+            global,
+            "Failed to set the 'withCredentials' property on 'XMLHttpRequest': The value may only be set if the object's state is UNSENT or OPENED.",
+            "InvalidStateError",
+        );
+        return;
+    }
+    let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
+    let is_worker_xhr = get_prop(scope, xhr, "__diting_worker_wid")
+        .is_some_and(|v| v.is_string() && v.boolean_value(scope));
+    if !is_async
+        && !is_worker_xhr
+        && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
+    {
+        super::xhr_d1n::throw_dom_exception(
+            scope,
+            global,
+            "Failed to set the 'withCredentials' property on 'XMLHttpRequest': Synchronous requests from a document must not set withCredentials.",
+            "InvalidAccessError",
+        );
+        return;
+    }
+    if let Some(xs) = super::xhr_d1n::lift_slot(scope, global, xhr) {
+        let bv = v8::Boolean::new(scope, val.boolean_value(scope));
+        set_prop(scope, xs, "withCredentials", bv.into());
+    }
+}
+
+pub(super) fn format_all_response_headers(
+    scope: &mut v8::PinScope<'_, '_>,
+    bag: Local<'_, v8::Object>,
+) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(rh) = get_prop(scope, bag, "responseHeaders")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(keys) = rh.get_own_property_names(scope, Default::default()) {
+            for i in 0..keys.length() {
+                if let Some(k) = keys.get_index(scope, i) {
+                    let ks = k.to_rust_string_lossy(scope).to_ascii_lowercase();
+                    let vs = rh
+                        .get(scope, k)
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    pairs.push((ks, vs));
+                }
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut s = String::new();
+    for (k, v) in pairs {
+        s.push_str(&k);
+        s.push_str(": ");
+        s.push_str(&v);
+        s.push_str("\r\n");
+    }
+    s
+}
+
+pub(super) fn extract_charset(ct: &str) -> String {
+    let lower = ct.to_ascii_lowercase();
+    let Some(pos) = lower.find("charset") else {
+        return String::new();
+    };
+    let rest = &ct[pos + 7..];
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix('=') else {
+        return String::new();
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    let end = rest.find(['"', ';']).unwrap_or(rest.len());
+    rest[..end].trim().to_string()
 }

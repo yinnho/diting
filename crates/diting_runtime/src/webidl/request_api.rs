@@ -459,6 +459,14 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
             );
             return;
         }
+        if keepalive && is_instance_of_global(scope, global, body_v, "ReadableStream") {
+            fail(
+                scope,
+                "Request with keepalive cannot have a ReadableStream body.",
+                Some(RPRE),
+            );
+            return;
+        }
         let Some((body_o, ct)) = extract_body(scope, body_v, RPRE) else {
             return;
         };
@@ -478,6 +486,18 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
                 fail(
                     scope,
                     "Request with GET/HEAD method cannot have body.",
+                    Some(RPRE),
+                );
+                return;
+            }
+            let sk = v8::String::new(scope, "stream").unwrap();
+            let from_is_stream = fb
+                .get(scope, sk.into())
+                .is_some_and(|v| !v.is_null_or_undefined());
+            if keepalive && from_is_stream {
+                fail(
+                    scope,
+                    "Request with keepalive cannot have a ReadableStream body.",
                     Some(RPRE),
                 );
                 return;

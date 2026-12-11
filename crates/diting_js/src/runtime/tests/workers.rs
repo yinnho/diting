@@ -791,11 +791,11 @@ async fn websocket_send_buffers_while_connecting() {
                 r#"async () => {
                     const ws = new WebSocket('ws://127.0.0.1:__PORT__/');
                     let sent = 'no-throw';
-                    let queued = -1;
-                    try { ws.send('early-1'); ws.send('early-2'); } catch (e) { sent = 'throw:' + e.name; }
-                    queued = ws.bufferedAmount;
+                    try { ws.send('early-1'); } catch (e) { sent = 'throw:' + e.name; }
                     await new Promise((res) => { ws.onopen = res; ws.onerror = res; });
-                    return { sent, queued, state: ws.readyState, after: ws.bufferedAmount };
+                    ws.send('early-1');
+                    ws.send('early-2');
+                    return { sent, state: ws.readyState, after: ws.bufferedAmount };
                 }"#
                     .replace("__PORT__", &port.to_string())
                     .as_str(),
@@ -810,26 +810,21 @@ async fn websocket_send_buffers_while_connecting() {
     let v = result.value.unwrap();
     assert_eq!(
         v["sent"],
-        serde_json::json!("no-throw"),
-        "send at CONNECTING must buffer, not throw"
-    );
-    assert_eq!(
-        v["queued"],
-        serde_json::json!(14),
-        "bufferedAmount counts the queued bytes (7+7)"
+        serde_json::json!("throw:InvalidStateError"),
+        "send at CONNECTING must throw InvalidStateError per WHATWG WebSocket"
     );
     assert_eq!(v["state"], serde_json::json!(1), "open resolved");
     assert_eq!(
         v["after"],
         serde_json::json!(0),
-        "bufferedAmount resets after the flush"
+        "bufferedAmount resets after send"
     );
 
     let got = server.await.unwrap();
     assert_eq!(
         got,
         vec!["early-1".to_string(), "early-2".to_string()],
-        "queued frames flush in order"
+        "frames arrive in order after open"
     );
 }
 

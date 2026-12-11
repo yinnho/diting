@@ -573,8 +573,11 @@ pub(crate) async fn op_fetch_url_body(
             Some((u, s, loc, m))
         });
 
+    let worker_origin_override = custom_headers.remove("__diting_worker_origin");
     let initial_request_origin = request_origin(&url).unwrap_or_default();
-    let page_origin = if origin.is_empty() {
+    let page_origin = if let Some(wo) = worker_origin_override {
+        wo
+    } else if origin.is_empty() {
         initial_request_origin
     } else {
         origin
@@ -1237,8 +1240,11 @@ pub(super) fn op_fetch_url_sync(
         .and_then(|s| s.parse::<u64>().ok())
         .map(|ms| ms.max(50));
 
+    let worker_origin_override = custom_headers.remove("__diting_worker_origin");
     let initial_request_origin = request_origin(&url).unwrap_or_default();
-    let page_origin = if origin.is_empty() {
+    let page_origin = if let Some(wo) = worker_origin_override {
+        wo
+    } else if origin.is_empty() {
         initial_request_origin
     } else {
         origin

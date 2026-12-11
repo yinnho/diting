@@ -44,11 +44,11 @@ pub(crate) enum WsOutbound {
 
 /// Wire → JS, delivered in FIFO order through the inbound channel.
 pub(crate) enum WsInbound {
-    Open,
+    Open { protocol: String, extensions: String },
     Text(String),
     Binary(Vec<u8>),
     Error(String),
-    Close(u16, String),
+    Close(u16, String, bool),
 }
 
 impl WsInbound {
@@ -56,7 +56,16 @@ impl WsInbound {
     /// parses it and dispatches the matching DOM event.
     pub(crate) fn to_json(&self) -> String {
         match self {
-            WsInbound::Open => "{\"kind\":\"open\"}".to_string(),
+            WsInbound::Open {
+                protocol,
+                extensions,
+            } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("kind".into(), "open".into());
+                obj.insert("protocol".into(), protocol.clone().into());
+                obj.insert("extensions".into(), extensions.clone().into());
+                serde_json::Value::Object(obj).to_string()
+            }
             WsInbound::Text(t) => {
                 let mut obj = serde_json::Map::new();
                 obj.insert("kind".into(), "message".into());
@@ -77,11 +86,12 @@ impl WsInbound {
                 obj.insert("message".into(), e.clone().into());
                 serde_json::Value::Object(obj).to_string()
             }
-            WsInbound::Close(code, reason) => {
+            WsInbound::Close(code, reason, was_clean) => {
                 let mut obj = serde_json::Map::new();
                 obj.insert("kind".into(), "close".into());
                 obj.insert("code".into(), (*code as u64).into());
                 obj.insert("reason".into(), reason.clone().into());
+                obj.insert("wasClean".into(), (*was_clean).into());
                 serde_json::Value::Object(obj).to_string()
             }
         }
@@ -128,6 +138,9 @@ struct WsConnectJob {
     allow_private: bool,
     proxy_url: Option<String>,
     request: http::Request<()>,
+    requested_protocols: Vec<String>,
+    cookie_jar: Option<Arc<diting_net::cookies::CookieJar>>,
+    translated_url: Option<url::Url>,
 }
 
 enum WsStream {
@@ -360,26 +373,23 @@ impl WsConnectJob {
             ));
         }
         let allow = self.allow_private || diting_net::client::env_allows_private_network();
-        let target = if allow {
-            addrs[0]
+        let targets: Vec<std::net::SocketAddr> = if allow {
+            addrs
         } else {
-            let mut allowed = None;
+            let mut allowed = Vec::new();
             for sa in &addrs {
                 if !diting_net::client::forbidden_after_dns(sa.ip()).await {
-                    allowed = Some(*sa);
-                    break;
+                    allowed.push(*sa);
                 }
             }
-            match allowed {
-                Some(sa) => sa,
-                None => {
-                    return Err(format!(
-                        "SSRF blocked: '{}' resolves only to forbidden addresses{}",
-                        self.host,
-                        diting_net::client::policy::PRIVATE_NETWORK_HINT
-                    ))
-                }
+            if allowed.is_empty() {
+                return Err(format!(
+                    "SSRF blocked: '{}' resolves only to forbidden addresses{}",
+                    self.host,
+                    diting_net::client::policy::PRIVATE_NETWORK_HINT
+                ));
             }
+            allowed
         };
 
         // A configured proxy terminates TCP at the proxy hop; direct
@@ -418,9 +428,23 @@ impl WsConnectJob {
             }
         }
 
-        let tcp = TcpStream::connect(target)
-            .await
-            .map_err(|e| format!("TCP connect to {target} failed: {e}"))?;
+        let mut last_err = String::new();
+        let mut connected = None;
+        for target in targets {
+            match TcpStream::connect(target).await {
+                Ok(tcp) => {
+                    connected = Some(tcp);
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("TCP connect to {target} failed: {e}");
+                }
+            }
+        }
+        let tcp = match connected {
+            Some(t) => t,
+            None => return Err(last_err),
+        };
         let _ = tcp.set_nodelay(true);
         if self.tls {
             Ok(WsStream::Tls(Box::new(tls_upgrade(tcp, &self.host).await?)))
@@ -492,26 +516,88 @@ impl WsConnectJob {
                 checked_head: false,
                 tx_case: UpgradeHeaderCaser::default(),
             };
-            tokio_tungstenite::client_async(self.request.clone(), stream)
+            let (ws, resp) = tokio_tungstenite::client_async(self.request.clone(), stream)
                 .await
-                .map(|(ws, _)| ws)
-                .map_err(|e| format!("WebSocket handshake failed: {e}"))
+                .map_err(|e| format!("WebSocket handshake failed: {e}"))?;
+            // Persist Set-Cookie headers from the 101 opening handshake.
+            if let (Some(jar), Some(turl)) = (&self.cookie_jar, &self.translated_url) {
+                for val in resp.headers().get_all("set-cookie") {
+                    if let Ok(s) = val.to_str() {
+                        jar.set_cookie(s, turl);
+                    }
+                }
+            }
+            // Validate negotiated Sec-WebSocket-Protocol (RFC 6455 §4.1).
+            let proto_vals: Vec<&str> = resp
+                .headers()
+                .get_all("sec-websocket-protocol")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let negotiated_proto = if proto_vals.len() > 1 {
+                return Err("WebSocket handshake returned multiple Sec-WebSocket-Protocol headers".into());
+            } else if let Some(&p) = proto_vals.first() {
+                if self.requested_protocols.is_empty()
+                    || !self.requested_protocols.iter().any(|req| req == p)
+                {
+                    return Err(format!("WebSocket server sent unexpected subprotocol '{p}'"));
+                }
+                p.to_string()
+            } else if !self.requested_protocols.is_empty() {
+                return Err("WebSocket server did not select a requested subprotocol".into());
+            } else {
+                String::new()
+            };
+            let negotiated_ext = resp
+                .headers()
+                .get("sec-websocket-extensions")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            Ok::<_, String>((ws, negotiated_proto, negotiated_ext))
         };
-        let mut ws = match tokio::time::timeout(WS_CONNECT_TIMEOUT, connect).await {
-            Ok(Ok(ws)) => {
-                if !deliver(&inbound_tx, &inbound_count, WsInbound::Open) {
+        let connect_outcome = tokio::select! {
+            res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect) => Some(res),
+            out = outbound_rx.recv() => {
+                if matches!(out, None | Some(WsOutbound::Close(..))) {
+                    let _ = inbound_tx.send(WsInbound::Error(
+                        "WebSocket is closed before the connection is established.".into(),
+                    ));
+                    let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
+                    return;
+                }
+                None
+            }
+        };
+        let mut ws = match connect_outcome {
+            Some(Ok(Ok((ws, protocol, extensions)))) => {
+                if !deliver(
+                    &inbound_tx,
+                    &inbound_count,
+                    WsInbound::Open {
+                        protocol,
+                        extensions,
+                    },
+                ) {
                     return;
                 }
                 ws
             }
-            Ok(Err(e)) => {
+            Some(Ok(Err(e))) => {
                 let _ = inbound_tx.send(WsInbound::Error(e));
-                let _ = inbound_tx.send(WsInbound::Close(1006, String::new()));
+                let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
                 return;
             }
-            Err(_) => {
+            Some(Err(_)) => {
                 let _ = inbound_tx.send(WsInbound::Error("WebSocket connection timed out".into()));
-                let _ = inbound_tx.send(WsInbound::Close(1006, String::new()));
+                let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
+                return;
+            }
+            None => {
+                let _ = inbound_tx.send(WsInbound::Error("WebSocket connection aborted".into()));
+                let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
                 return;
             }
         };
@@ -579,15 +665,15 @@ impl WsConnectJob {
                             let (code, reason) = cf
                                 .map(|f| (u16::from(f.code), f.reason.to_string()))
                                 .unwrap_or((1005, String::new()));
-                            WsInbound::Close(code, reason)
+                            WsInbound::Close(code, reason, true)
                         }
                         // Transport death or EOF without a close frame: Chrome
                         // reports an error event, then close 1006.
                         Some(Err(e)) => {
                             let _ = deliver(&inbound_tx, &inbound_count, WsInbound::Error(e.to_string()));
-                            WsInbound::Close(1006, String::new())
+                            WsInbound::Close(1006, String::new(), false)
                         }
-                        None => WsInbound::Close(1006, String::new()),
+                        None => WsInbound::Close(1006, String::new(), false),
                     };
                     let closing = matches!(ev, WsInbound::Close(..));
                     if !deliver(&inbound_tx, &inbound_count, ev) {
@@ -688,13 +774,14 @@ pub(crate) async fn op_ws_open_body(
     let protocols: Vec<String> =
         serde_json::from_str::<Vec<String>>(&protocols_json).unwrap_or_default();
 
-    let (http_client, cookie_header, origin) = {
+    let (http_client, cookie_jar, cookie_header, origin) = {
         let gs = gs_cell.borrow();
         if gs.ws_registry.sockets.len() >= WS_SOCKET_CAP {
             return ws_error_json("too many open WebSocket connections");
         }
         (
             gs.http_client.clone(),
+            gs.cookie_jar.clone(),
             translated_cookie_header(&parsed, &gs.cookie_jar),
             origin_of(&gs.document.url()),
         )
@@ -795,6 +882,9 @@ pub(crate) async fn op_ws_open_body(
         allow_private,
         proxy_url,
         request,
+        requested_protocols: protocols,
+        cookie_jar,
+        translated_url: translate_ws_url(&parsed),
     };
 
     let id = {
@@ -877,7 +967,7 @@ enum Taken {
 /// wrapper died with the deno host).
 pub(crate) async fn op_ws_next_message_body(gs_cell: SharedState, id: u64) -> String {
     if tokio::runtime::Handle::try_current().is_err() {
-        return WsInbound::Close(1006, String::new()).to_json();
+        return WsInbound::Close(1006, String::new(), false).to_json();
     }
     let id = u32::try_from(id).unwrap_or(0);
     std::future::poll_fn(move |cx| {
@@ -913,7 +1003,7 @@ pub(crate) async fn op_ws_next_message_body(gs_cell: SharedState, id: u64) -> St
                 // Retire the dead socket slot so WS_SOCKET_CAP is never leaked
                 // when the IO task exits without sending WsInbound::Close.
                 gs.ws_registry.sockets.remove(&id);
-                Poll::Ready(WsInbound::Close(1006, String::new()).to_json())
+                Poll::Ready(WsInbound::Close(1006, String::new(), false).to_json())
             }
             Taken::Pending => Poll::Pending,
         }
@@ -926,7 +1016,7 @@ pub(crate) async fn op_ws_next_message_body(gs_cell: SharedState, id: u64) -> St
 /// after `close`, so delivery is the one reliable sweep point).
 fn finish_event(gs: &mut super::ops::JsState, id: u32, ev: WsInbound) -> String {
     let json = ev.to_json();
-    if matches!(ev, WsInbound::Open) {
+    if matches!(ev, WsInbound::Open { .. }) {
         if let Some(sock) = gs.ws_registry.sockets.get(&id) {
             let mut headers = HashMap::new();
             headers.insert("upgrade".to_string(), "websocket".to_string());

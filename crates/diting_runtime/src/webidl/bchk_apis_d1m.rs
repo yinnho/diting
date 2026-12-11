@@ -210,7 +210,7 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
             set_prop(scope, this, "_url", hv.into());
             rv.set(this.into());
         }
-        // 4: WebSocketStream(url, protocols)
+        // 4: WebSocketStream(url, options)
         4 => {
             if args.length() == 0 {
                 throw_type_error(
@@ -219,10 +219,113 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
+            let Some(url_str_v) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let us_raw = url_str_v.to_rust_string_lossy(scope);
+            let opts_arg = args.get(1);
+            if !opts_arg.is_null_or_undefined() {
+                if !opts_arg.is_object() {
+                    throw_type_error(
+                        scope,
+                        "Failed to construct 'WebSocketStream': The provided value is not of type 'WebSocketStreamOptions'.",
+                    );
+                    return;
+                }
+                if let Ok(opts_obj) = Local::<v8::Object>::try_from(opts_arg) {
+                    let Some(pv) = get_prop(scope, opts_obj, "protocols") else {
+                        return;
+                    };
+                    if !pv.is_undefined() {
+                        if !pv.is_object() || pv.is_null() {
+                            throw_type_error(
+                                scope,
+                                "Failed to construct 'WebSocketStream': Failed to read the 'protocols' property from 'WebSocketStreamOptions': The provided value cannot be converted to a sequence.",
+                            );
+                            return;
+                        }
+                        let Ok(pobj) = Local::<v8::Object>::try_from(pv) else {
+                            return;
+                        };
+                        let sym_iter = v8::Symbol::get_iterator(scope);
+                        let Some(iter_fn_v) = pobj.get(scope, sym_iter.into()) else {
+                            return;
+                        };
+                        let Ok(iter_fn) = Local::<v8::Function>::try_from(iter_fn_v) else {
+                            throw_type_error(
+                                scope,
+                                "Failed to construct 'WebSocketStream': Failed to read the 'protocols' property from 'WebSocketStreamOptions': The provided value cannot be converted to a sequence.",
+                            );
+                            return;
+                        };
+                        let Some(iter_v) = iter_fn.call(scope, pobj.into(), &[]) else {
+                            return;
+                        };
+                        let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
+                            throw_type_error(
+                                scope,
+                                "Failed to construct 'WebSocketStream': Iterator result is not an object.",
+                            );
+                            return;
+                        };
+                        let mut seen = std::collections::HashSet::new();
+                        loop {
+                            let Some(next_fn_v) = get_prop(scope, iter_obj, "next") else {
+                                return;
+                            };
+                            let Ok(next_fn) = Local::<v8::Function>::try_from(next_fn_v) else {
+                                throw_type_error(
+                                    scope,
+                                    "Failed to construct 'WebSocketStream': Iterator next is not callable.",
+                                );
+                                return;
+                            };
+                            let Some(step_v) = next_fn.call(scope, iter_obj.into(), &[]) else {
+                                return;
+                            };
+                            let Ok(step_obj) = Local::<v8::Object>::try_from(step_v) else {
+                                throw_type_error(
+                                    scope,
+                                    "Failed to construct 'WebSocketStream': Iterator result is not an object.",
+                                );
+                                return;
+                            };
+                            let Some(done_v) = get_prop(scope, step_obj, "done") else {
+                                return;
+                            };
+                            if done_v.boolean_value(scope) {
+                                break;
+                            }
+                            let Some(val_v) = get_prop(scope, step_obj, "value") else {
+                                return;
+                            };
+                            let Some(val_s) = val_v.to_string(scope) else {
+                                return;
+                            };
+                            let p = val_s.to_rust_string_lossy(scope);
+                            if !super::headers_api::is_http_token(&p) {
+                                super::convert::throw_dom_exception(
+                                    scope,
+                                    &format!("Failed to construct 'WebSocketStream': The subprotocol '{p}' is invalid."),
+                                    "SyntaxError",
+                                );
+                                return;
+                            }
+                            if !seen.insert(p.to_ascii_lowercase()) {
+                                super::convert::throw_dom_exception(
+                                    scope,
+                                    &format!("Failed to construct 'WebSocketStream': The subprotocol '{p}' is duplicated."),
+                                    "SyntaxError",
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(wss) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let us_raw = args.get(0).to_rust_string_lossy(scope);
                 let us = v8_str(scope, &us_raw);
                 set_prop(scope, wss, "url", us.into());
                 if let Some(p1) = new_pending_promise(scope, global) {
