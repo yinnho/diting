@@ -102,7 +102,7 @@ jobs:
         if: matrix.zig
         with:
           tool: cargo-zigbuild
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af3578e2877258200ad565ba87 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
       - name: Build
@@ -148,7 +148,7 @@ jobs:
             diting-*.sha256
       - name: Keep the build as an actions artifact (no publish)
         if: env.PUBLISH != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f475d4af4b0d51 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: diting-${{ matrix.target }}
           path: diting-*.tar.gz
