@@ -20,7 +20,7 @@ diting  # → HTTP 服务在 :8089，以下全部是普通 REST
 
 <video src="https://github.com/yinnho/diting/releases/download/v0.7.0/diting-vs-competitors-2026-09.mp4" controls muted width="720"></video>
 
-*历史片段，素材来自 [v0.7.0](https://github.com/yinnho/diting/releases/tag/v0.7.0) 发布资产。与同类产品的实测对比（2026-09）：出文本快 7.6 倍、内存省约 10 倍。*
+*历史片段，素材来自 [v0.7.0](https://github.com/yinnho/diting/releases/tag/v0.7.0) 发布资产。2026-09 历史自测对比（好网络）：出文本快 7.6 倍（弱网 5.4 倍）、内存省约 10 倍。*
 
 ## 为什么 agent 需要自己的信息引擎
 
@@ -30,7 +30,7 @@ diting  # → HTTP 服务在 :8089，以下全部是普通 REST
 - **冷启动 ~25 MB、日常静态使用全程 <40 MB**（整进程实测）；重 JS 页也只要 ~150 MB，而 Chrome 是**每页** ~2 GB
 - Chrome 的 dump-DOM 有 5/40 次连 DOM 都出不来，我们 **0 次硬失败**
 
-Agent 的总成本 = 浏览器效率 × 模型效率。这里是浏览器那一半。
+Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一半。
 
 ## 生态兼容性实测（Lexbench 0.4.2）
 
@@ -58,7 +58,7 @@ Agent 的总成本 = 浏览器效率 × 模型效率。这里是浏览器那一�
 
 ## 它能做什么
 
-- **完整浏览器，不依赖 Chromium**——V8 + 自有 Rust HTTP/CSS/布局/绘制栈装进一个二进制。截图与渲染内置，无需下载任何东西、无需沙箱
+- **完整 Web 栈，不依赖 Chromium**——V8 + 自有 Rust HTTP/CSS/布局/绘制栈装进一个二进制。截图与渲染内置，无需下载任何东西、无需沙箱
 - **真实 TLS 指纹**——生产级伪装，通过边缘检查；无指纹引擎吃 403 的地方我们过得去。CAPTCHA 与挑战页被检测、等待并如实上报，不会把挑战页当内容交出去
 - **有状态会话**——登录态可注入、可导出、跨重启存活。同一个会话 id 回来时还是登录的
 - **分层渲染**——静态页 ~100 ms 直出；只有页面真需要 JS 时才起 V8。每个响应都标明是哪一层服务的
