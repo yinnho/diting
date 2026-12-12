@@ -202,6 +202,10 @@ pub enum PageOp {
     FetchParserMedia {
         enabled: bool,
     },
+    /// `Page.setBypassCSP`: toggle CSP enforcement bypass on this page.
+    BypassCsp {
+        enabled: bool,
+    },
     /// Per-browserContext proxy server URL (`Target.createBrowserContext({ proxyServer })`).
     ProxyServer {
         proxy: Option<String>,

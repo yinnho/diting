@@ -119,19 +119,25 @@ impl Page {
         // URL, or a history jump whose cursor was pre-moved by the pump).
         {
             let landing = self.url_string();
-            let dedupe_hit = self
-                .history
-                .get(self.history_index)
-                .is_some_and(|u| *u == landing);
-            let (pos, total) = if self.history.is_empty() {
+            // Keep initial `about:blank` in `self.history` for CDP
+            // `Page.getNavigationHistory` (matches Chrome), while hiding that
+            // leading placeholder from JS `window.history` per WHATWG HTML §7.4.2.2.
+            let blank_offset = usize::from(
+                self.history.first().map(String::as_str) == Some("about:blank")
+                    && landing != "about:blank",
+            );
+            let js_slice = &self.history[blank_offset..];
+            let js_idx = self.history_index.saturating_sub(blank_offset);
+            let dedupe_hit = js_slice.get(js_idx).is_some_and(|u| *u == landing);
+            let (pos, total) = if js_slice.is_empty() {
                 (0, 1)
             } else if dedupe_hit {
-                (self.history_index, self.history.len())
+                (js_idx, js_slice.len())
             } else {
-                (self.history_index + 1, self.history_index + 2)
+                (js_idx + 1, js_idx + 2)
             };
             doc.set_history(pos as i32, total as i32);
-            if let Ok(urls_json) = serde_json::to_string(&self.history) {
+            if let Ok(urls_json) = serde_json::to_string(js_slice) {
                 doc.set_history_urls(&urls_json);
             }
             if let Some(act) = self.pending_nav_activation.take() {

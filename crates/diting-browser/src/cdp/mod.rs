@@ -554,10 +554,6 @@ async fn page_method(
             standing_switch(params, "enabled", true, method, FOCUS)?;
             Ok(ack(id, session))
         }
-        "Page.setBypassCSP" => {
-            standing_switch(params, "enabled", true, method, CSP)?;
-            Ok(ack(id, session))
-        }
         "Security.enable" | "Security.disable" => Ok(ack(id, session)),
         m if screencast::is_handled(m) => {
             screencast::handle_page(hub, id, session, m, params).await
@@ -613,7 +609,9 @@ async fn page_method(
             let body = network_events::load_network_resource(hub, session, params).await?;
             Ok(Out::from_frames(vec![ok(id, on, body)]))
         }
-        "Network.emulateNetworkConditions" | "Network.setBypassServiceWorker" => {
+        "Network.emulateNetworkConditions"
+        | "Network.setBypassServiceWorker"
+        | "Page.setBypassCSP" => {
             let engine = {
                 let hub = hub.lock().await;
                 page_of(&hub, session)?.engine_session.clone()
@@ -731,7 +729,6 @@ fn ack(id: &Value, session: &str) -> Out {
 }
 
 const FOCUS: &str = "a diting page always reports focus";
-const CSP: &str = "diting never enforces CSP";
 
 /// Page-level commands the session thread runs, where the page and the
 /// isolate live (`runtime::dispatch` sorts them).

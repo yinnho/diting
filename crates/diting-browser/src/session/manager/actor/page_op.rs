@@ -107,6 +107,15 @@ impl SessionActor {
                 self.page.inner.fetch_parser_media = enabled;
                 Ok(())
             }
+            PageOp::BypassCsp { enabled } => {
+                self.page.inner.bypass_csp = enabled;
+                if enabled {
+                    if let Some(js) = self.page.inner.js.as_mut() {
+                        js.set_csp(Default::default());
+                    }
+                }
+                Ok(())
+            }
             PageOp::ProxyServer { proxy } => {
                 self.page.inner.proxy_url = proxy;
                 Ok(())

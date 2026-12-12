@@ -314,6 +314,9 @@ pub struct Page {
     /// navigation-time loads on this bridge (see `domains::fetch` docs).
     pub blocked_urls: Vec<String>,
     pub fetch_parser_media: bool,
+    /// `Page.setBypassCSP`: when true, ignore HTTP `Content-Security-Policy`
+    /// headers and `<meta http-equiv="Content-Security-Policy">` tags.
+    pub bypass_csp: bool,
     /// Commit a navigation at its parser-blocking head script (CDP face).
     parser_commit: bool,
     /// A navigation committed at its blocking script, tail held back.
@@ -493,6 +496,7 @@ impl Page {
             response_body_bytes: 0,
             blocked_urls: Vec::new(),
             fetch_parser_media: false,
+            bypass_csp: false,
             parser_commit: false,
             parked_nav: None,
             pending_parser_media: Vec::new(),

@@ -178,6 +178,10 @@ fn page_op(method: &str, params: &Value) -> Result<PageOp, Failure> {
             let bypass = boolean(params, "bypass")?;
             Ok(PageOp::BypassServiceWorker { bypass })
         }
+        "Page.setBypassCSP" => {
+            let enabled = boolean(params, "enabled")?;
+            Ok(PageOp::BypassCsp { enabled })
+        }
         "Network.emulateNetworkConditions" => {
             let offline = boolean(params, "offline")?;
             Ok(PageOp::Offline { offline })

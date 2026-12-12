@@ -191,10 +191,14 @@ impl Page {
         // boundaries — obscura#1105): navigate to the EXISTING entry, never
         // append. A stale or out-of-range target (hostile page, raced CDP
         // edit) falls through to the regular pending-navigation arm.
+        let blank_offset = usize::from(
+            self.history.first().map(String::as_str) == Some("about:blank")
+                && self.url_string() != "about:blank",
+        );
         let history_jump = self
             .take_pending_history_jump()
             .filter(|&t| t >= 0)
-            .map(|t| t as usize)
+            .map(|t| t as usize + blank_offset)
             .filter(|&t| t != self.history_index && t < self.history.len());
         if let Some(t) = history_jump {
             let url = self.history[t].clone();
@@ -896,7 +900,11 @@ impl Page {
             .unwrap_or_default();
         draft.set_title(&title);
 
-        let doc_csp = super::scripts_security::extract_document_csp(&response.headers, &dom);
+        let doc_csp = if self.bypass_csp {
+            diting_js::security::CspPolicyList::default()
+        } else {
+            super::scripts_security::extract_document_csp(&response.headers, &dom)
+        };
         let join_hdr = |want: &str| -> String {
             response
                 .headers

@@ -66,7 +66,16 @@ impl Page {
     /// same-URL push, a replaceState the engine appended) falls back to the
     /// full navigation, which is never wrong, only slower.
     fn try_same_document_step(&mut self, target: usize, url: &str) -> bool {
-        let cur_lit = serde_json::to_string(&self.url_string()).unwrap_or_else(|_| "\"\"".into());
+        let cur_url = self.url_string();
+        let blank_offset = usize::from(
+            self.history.first().map(String::as_str) == Some("about:blank")
+                && cur_url != "about:blank",
+        );
+        if target < blank_offset {
+            return false;
+        }
+        let js_target = target - blank_offset;
+        let cur_lit = serde_json::to_string(&cur_url).unwrap_or_else(|_| "\"\"".into());
         let Some(js) = self.js.as_mut() else {
             return false;
         };
@@ -85,7 +94,7 @@ impl Page {
                 if (cu !== null && cu !== cur) return false;\
                 history.go(t - h.index, '__sync');\
                 return true;\
-            }})({target}, {url_lit}, {cur_lit})"
+            }})({js_target}, {url_lit}, {cur_lit})"
         );
         let stepped = js
             .evaluate(&script)
@@ -111,16 +120,6 @@ impl Page {
         }
         // Don't dupe consecutive entries (Page.reload would otherwise pile up).
         if self.history.get(self.history_index) == Some(&url) {
-            return;
-        }
-        // WHATWG HTML §7.4.2.2: navigating from the initial empty `about:blank`
-        // document replaces that entry rather than pushing a second one.
-        if self.history.len() == 1
-            && self.history_index == 0
-            && self.history[0] == "about:blank"
-            && url != "about:blank"
-        {
-            self.history[0] = url;
             return;
         }
         if !self.history.is_empty() && self.history_index < self.history.len() - 1 {
@@ -182,14 +181,21 @@ impl Page {
         if entries.is_empty() {
             return;
         }
-        let mut rebuilt = Vec::with_capacity(entries.len());
+        let keep_initial_blank = self.history.first().map(String::as_str) == Some("about:blank")
+            && fallback_current_url != "about:blank"
+            && entries.first().and_then(|e| e.as_deref()) != Some("about:blank");
+        let blank_offset = usize::from(keep_initial_blank);
+        let mut rebuilt = Vec::with_capacity(entries.len() + blank_offset);
+        if keep_initial_blank {
+            rebuilt.push("about:blank".to_string());
+        }
         for (i, item) in entries.into_iter().enumerate() {
             match item {
                 Some(u) if !u.is_empty() => rebuilt.push(u),
                 _ => {
                     let preserved = self
                         .history
-                        .get(i)
+                        .get(i + blank_offset)
                         .cloned()
                         .unwrap_or_else(|| fallback_current_url.to_string());
                     if !preserved.is_empty() {
@@ -199,7 +205,7 @@ impl Page {
             }
         }
         if !rebuilt.is_empty() {
-            self.history_index = idx.min(rebuilt.len() - 1);
+            self.history_index = (idx + blank_offset).min(rebuilt.len() - 1);
             self.history = rebuilt;
         }
     }

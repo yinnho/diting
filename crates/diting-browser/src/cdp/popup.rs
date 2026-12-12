@@ -97,6 +97,13 @@ window.open = function open(url, target, features) {
   } catch (e) {}
   _popups[pid] = handle;
   if (handle.name) _namedPopups[handle.name] = handle;
+  var featRaw = (features === undefined || features === null) ? '' : String(features);
+  _send('Page.windowOpen', {
+    url: resolved,
+    windowName: tgt,
+    windowFeatures: featRaw ? featRaw.split(',').map(function(s){ return s.trim(); }).filter(Boolean) : [],
+    userGesture: true
+  });
   _send('__diting_window_open', {
     popupId: pid,
     url: resolved,
