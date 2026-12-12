@@ -1,7 +1,7 @@
 {
   "protocol_version": 1,
   "id": "authoring",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Document & media authoring plugin: /render, /render_markdown, /pdf (PDF/PNG/PPTX/DOCX), and /video",
   "min_diting_version": "0.13.0",
   "command": "./diting-plugin-authoring",
