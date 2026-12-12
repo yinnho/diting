@@ -9,7 +9,6 @@ use crate::apply_visual::{
 };
 use crate::computed::ComputedStyle;
 use crate::geom::{FontCtx, Length, LineHeightSpec, Sides};
-use crate::props;
 use crate::split_declarations;
 use crate::vars::substitute_vars;
 
@@ -470,6 +469,25 @@ fn apply_css_wide_keyword(
     applied
 }
 
+pub(crate) fn collect_custom_declarations(
+    declarations: &str,
+    imp: Importance,
+    out: &mut std::collections::HashMap<String, String>,
+) {
+    for (name, value) in split_declarations(declarations) {
+        if !name.starts_with("--") {
+            continue;
+        }
+        let (value, important) = strip_important(&value);
+        match imp {
+            Importance::Normal if important => continue,
+            Importance::Important if !important => continue,
+            _ => {}
+        }
+        out.insert(name, value.to_string());
+    }
+}
+
 pub(crate) fn apply_declarations_importance(
     style: &mut ComputedStyle,
     declarations: &str,
@@ -477,7 +495,36 @@ pub(crate) fn apply_declarations_importance(
     imp: Importance,
     parent: Option<&ComputedStyle>,
 ) -> bool {
+    apply_declarations_importance_inner(style, declarations, fonts, imp, parent, false)
+}
+
+pub(crate) fn apply_declarations_importance_no_custom(
+    style: &mut ComputedStyle,
+    declarations: &str,
+    fonts: &FontCtx,
+    imp: Importance,
+    parent: Option<&ComputedStyle>,
+) -> bool {
+    apply_declarations_importance_inner(style, declarations, fonts, imp, parent, true)
+}
+
+fn apply_declarations_importance_inner(
+    style: &mut ComputedStyle,
+    declarations: &str,
+    fonts: &FontCtx,
+    imp: Importance,
+    parent: Option<&ComputedStyle>,
+    skip_custom: bool,
+) -> bool {
     let mut applied = false;
+    if !skip_custom {
+        let mut raw_custom = std::collections::HashMap::new();
+        collect_custom_declarations(declarations, imp, &mut raw_custom);
+        if !raw_custom.is_empty() {
+            super::vars::resolve_custom_properties(style, &raw_custom, fonts, parent);
+            applied = true;
+        }
+    }
     for (name, value) in split_declarations(declarations) {
         // Strip a trailing !important before anything sees the value: the
         // flag reorders the cascade passes, and the suffix would otherwise
@@ -489,40 +536,6 @@ pub(crate) fn apply_declarations_importance(
             _ => {}
         }
         if name.starts_with("--") {
-            // Custom property: store the token stream raw. Values may hold
-            // anything (including semicolon-free junk). Empty value =
-            // guaranteed-invalid → unset. The map is Arc-shared down the
-            // inheritance chain (custom props inherit computed wholesale);
-            // make_mut clones only when THIS element re-declares (#109: a
-            // 500-var design system made the per-element inheritance clone
-            // the dominant cost of a whole-document style pass). The
-            // css-wide keywords apply here too (#218): initial empties the
-            // slot; inherit/unset copy the parent's (custom props are
-            // inherited by default, so unset = inherit), or empty when the
-            // parent has nothing to give.
-            let v = value.trim();
-            if !props::value_acceptable(&name, v) {
-                continue;
-            }
-            let kw = v.to_ascii_lowercase();
-            if kw == "initial" {
-                std::sync::Arc::make_mut(&mut style.custom).remove(&name);
-            } else if matches!(kw.as_str(), "inherit" | "unset" | "revert" | "revert-layer") {
-                let inherited = parent.and_then(|p| p.custom.get(&name)).cloned();
-                match inherited {
-                    Some(pv) => {
-                        std::sync::Arc::make_mut(&mut style.custom).insert(name.clone(), pv);
-                    }
-                    None => {
-                        std::sync::Arc::make_mut(&mut style.custom).remove(&name);
-                    }
-                }
-            } else if v.is_empty() {
-                std::sync::Arc::make_mut(&mut style.custom).remove(&name);
-            } else {
-                std::sync::Arc::make_mut(&mut style.custom).insert(name.clone(), v.to_string());
-            }
-            applied = true;
             continue;
         }
         // Normal property: substitute var() references against the custom

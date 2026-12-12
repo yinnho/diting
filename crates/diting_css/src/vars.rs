@@ -103,6 +103,168 @@ fn split_top_comma(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+enum RState {
+    Visiting,
+    Done(Option<String>),
+}
+
+fn substitute_vars_resolving(
+    value: &str,
+    raw_custom: &std::collections::HashMap<String, String>,
+    base_custom: &std::collections::HashMap<String, String>,
+    fonts: &super::FontCtx,
+    parent: Option<&super::ComputedStyle>,
+    memo: &mut std::collections::HashMap<String, RState>,
+    depth: usize,
+) -> Option<String> {
+    const MAX_DEPTH: usize = 8;
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    if !value.to_ascii_lowercase().contains("var(") {
+        return Some(value.to_string());
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find("var(") else {
+            out.push_str(rest);
+            break;
+        };
+        let bytes = rest.as_bytes();
+        let mut level = 0usize;
+        let mut end = None;
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => level += 1,
+                b')' => {
+                    level -= 1;
+                    if level == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let end = end?;
+        let inner = &rest[start + 4..end];
+        let (name, fallback) = match split_top_comma(inner) {
+            Some((n, f)) => (n.trim(), Some(f)),
+            None => (inner.trim(), None),
+        };
+        let replacement =
+            match resolve_one_custom(name, raw_custom, base_custom, fonts, parent, memo) {
+                Some(resolved) => resolved,
+                None => {
+                    let f = fallback?;
+                    substitute_vars_resolving(
+                        f.trim(),
+                        raw_custom,
+                        base_custom,
+                        fonts,
+                        parent,
+                        memo,
+                        depth + 1,
+                    )?
+                }
+            };
+        out.push_str(&rest[..start]);
+        out.push_str(&replacement);
+        if out.len() > MAX_SUBSTITUTED_LEN {
+            return None;
+        }
+        rest = &rest[end + 1..];
+    }
+    (out.len() <= MAX_SUBSTITUTED_LEN).then_some(out)
+}
+
+fn resolve_one_custom(
+    name: &str,
+    raw_custom: &std::collections::HashMap<String, String>,
+    base_custom: &std::collections::HashMap<String, String>,
+    fonts: &super::FontCtx,
+    parent: Option<&super::ComputedStyle>,
+    memo: &mut std::collections::HashMap<String, RState>,
+) -> Option<String> {
+    if let Some(st) = memo.get(name) {
+        return match st {
+            RState::Visiting => None,
+            RState::Done(v) => v
+                .clone()
+                .or_else(|| super::props::lookup(&std::collections::HashMap::new(), name)),
+        };
+    }
+    let Some(raw) = raw_custom.get(name) else {
+        return super::props::lookup(base_custom, name);
+    };
+    memo.insert(name.to_string(), RState::Visiting);
+    let v = raw.trim();
+    let kw = v.to_ascii_lowercase();
+    let unset_val = || -> Option<String> {
+        if super::props::is_non_inherited(name) {
+            None
+        } else {
+            parent.and_then(|p| p.custom.get(name)).cloned()
+        }
+    };
+    let stored = if kw == "initial" {
+        None
+    } else if kw == "inherit" {
+        parent.and_then(|p| p.custom.get(name)).cloned()
+    } else if matches!(kw.as_str(), "unset" | "revert" | "revert-layer") {
+        unset_val()
+    } else if v.is_empty() {
+        None
+    } else {
+        match substitute_vars_resolving(v, raw_custom, base_custom, fonts, parent, memo, 0) {
+            None => unset_val(),
+            Some(sub) => match super::props::compute_registered(name, &sub, fonts) {
+                None => Some(sub),
+                Some(Some(computed)) => Some(computed),
+                Some(None) => unset_val(),
+            },
+        }
+    };
+    memo.insert(name.to_string(), RState::Done(stored.clone()));
+    stored.or_else(|| super::props::lookup(&std::collections::HashMap::new(), name))
+}
+
+/// Resolve all winning custom-property declarations on an element (handling
+/// `var()` dependencies, cycle detection, registered syntax validation,
+/// computed-value normalization, and IACVT → `unset` fallback).
+pub(crate) fn resolve_custom_properties(
+    style: &mut super::ComputedStyle,
+    raw_custom: &std::collections::HashMap<String, String>,
+    fonts: &super::FontCtx,
+    parent: Option<&super::ComputedStyle>,
+) {
+    if raw_custom.is_empty() {
+        return;
+    }
+    let base_custom = (*style.custom).clone();
+    let mut memo = std::collections::HashMap::with_capacity(raw_custom.len());
+    for name in raw_custom.keys() {
+        let _ = resolve_one_custom(name, raw_custom, &base_custom, fonts, parent, &mut memo);
+    }
+    let target = std::sync::Arc::make_mut(&mut style.custom);
+    for name in raw_custom.keys() {
+        if let Some(RState::Done(val)) = memo.get(name) {
+            match val {
+                Some(v) => {
+                    target.insert(name.clone(), v.clone());
+                }
+                None => {
+                    target.remove(name);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::substitute_vars;

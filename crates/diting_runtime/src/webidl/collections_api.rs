@@ -125,6 +125,28 @@ fn make_radio_list<'s>(
     name: &str,
     hits: &[Local<'_, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
+    let cache_map = owner
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|o| super::dispatch::unwrap_platform_proxy(scope, o))
+        .and_then(|raw_owner| {
+            let pk_name = v8::String::new(scope, "diting:radio_list_cache")?;
+            let pk = v8::Private::for_api(scope, Some(pk_name));
+            if let Some(existing) = raw_owner
+                .get_private(scope, pk)
+                .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            {
+                return Some(existing);
+            }
+            let m = v8::Map::new(scope);
+            raw_owner.set_private(scope, pk, m.into());
+            Some(m)
+        });
+    let name_key = v8::String::new(scope, name);
+    if let (Some(map), Some(nk)) = (cache_map, name_key) {
+        if let Some(cached) = map.get(scope, nk.into()).filter(|v| !v.is_undefined()) {
+            return Some(cached);
+        }
+    }
     let store_wm = Local::<v8::Object>::try_from(ctx.get_index(scope, 0)?).ok()?;
     let rp = Local::<v8::Object>::try_from(ctx.get_index(scope, 4)?).ok()?;
     let radios_wm = Local::<v8::Object>::try_from(ctx.get_index(scope, 5)?).ok()?;
@@ -168,6 +190,9 @@ fn make_radio_list<'s>(
         let pv: Local<v8::Value> = p.into();
         wm_set(scope, store_wm, pv, st.into());
         wm_set(scope, radios_wm, pv, copy.into());
+        if let (Some(map), Some(nk)) = (cache_map, name_key) {
+            let _ = map.set(scope, nk.into(), pv);
+        }
         Some(pv)
     } else {
         Some(o.into())

@@ -3,7 +3,7 @@
 //! `cascade_element` stays re-exported from the crate root. This module
 //! names the declaration applier, the UA defaults, and the length resolver.
 
-use crate::apply_decl::{apply_declarations_importance, scheme_dark_of, Importance};
+use crate::apply_decl::{scheme_dark_of, Importance};
 use crate::computed::ComputedStyle;
 use crate::geom::{
     resolve_len, Color, CssLength, FontCtx, Length, LineHeightSpec, DEFAULT_ROOT_FONT_SIZE,
@@ -495,6 +495,39 @@ pub fn cascade_element(
             style.direction = resolved;
         }
     }
+    // Custom property cascade pass first (CSS Properties & Values 1):
+    // cascade raw token streams across normal + !important passes, then
+    // resolve var() dependencies, syntax validation, and computed-value
+    // normalization before normal properties read style.custom.
+    let mut raw_custom = std::collections::HashMap::new();
+    for candidate in &candidates {
+        super::apply_decl::collect_custom_declarations(
+            candidate.declarations,
+            Importance::Normal,
+            &mut raw_custom,
+        );
+    }
+    if let Some(inline) = inline_css {
+        super::apply_decl::collect_custom_declarations(inline, Importance::Normal, &mut raw_custom);
+    }
+    for candidate in &important_order {
+        super::apply_decl::collect_custom_declarations(
+            candidate.declarations,
+            Importance::Important,
+            &mut raw_custom,
+        );
+    }
+    if let Some(inline) = inline_css {
+        super::apply_decl::collect_custom_declarations(
+            inline,
+            Importance::Important,
+            &mut raw_custom,
+        );
+    }
+    if !raw_custom.is_empty() {
+        super::vars::resolve_custom_properties(&mut style, &raw_custom, &fonts, parent);
+    }
+
     // Author declarations in two passes (CSS 2.1 §6.4.1). Normal pass:
     // stylesheet rules in (specificity, source order) sequence — inline
     // style last, the top of normal. Important pass on top of everything:
@@ -504,7 +537,7 @@ pub fn cascade_element(
     // `transform: none !important` would lose to the inline
     // translateX(...) a carousel script parks on every slide.
     for candidate in &candidates {
-        apply_declarations_importance(
+        super::apply_decl::apply_declarations_importance_no_custom(
             &mut style,
             candidate.declarations,
             &fonts,
@@ -515,10 +548,16 @@ pub fn cascade_element(
     // Inline style (same font context: inline em resolves against the
     // element's own font-size too).
     if let Some(inline) = inline_css {
-        apply_declarations_importance(&mut style, inline, &fonts, Importance::Normal, parent);
+        super::apply_decl::apply_declarations_importance_no_custom(
+            &mut style,
+            inline,
+            &fonts,
+            Importance::Normal,
+            parent,
+        );
     }
     for candidate in &important_order {
-        apply_declarations_importance(
+        super::apply_decl::apply_declarations_importance_no_custom(
             &mut style,
             candidate.declarations,
             &fonts,
@@ -527,7 +566,13 @@ pub fn cascade_element(
         );
     }
     if let Some(inline) = inline_css {
-        apply_declarations_importance(&mut style, inline, &fonts, Importance::Important, parent);
+        super::apply_decl::apply_declarations_importance_no_custom(
+            &mut style,
+            inline,
+            &fonts,
+            Importance::Important,
+            parent,
+        );
     }
     // HTML UA `!important`: `input[type="hidden" i]` and `audio:not([controls])`
     // always compute `display: none` regardless of author `display` rules.

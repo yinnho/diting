@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Alt {
+pub(super) enum Alt {
     Literal(String),
     Typed { ty: String, mult: char },
 }
@@ -52,14 +52,14 @@ fn rebuild(r: &mut Registry) {
         .collect();
 }
 
-fn is_css_wide(v: &str) -> bool {
+pub(super) fn is_css_wide(v: &str) -> bool {
     matches!(
         v.trim().to_ascii_lowercase().as_str(),
         "initial" | "inherit" | "unset" | "revert" | "revert-layer"
     )
 }
 
-fn is_ident(s: &str) -> bool {
+pub(super) fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -83,7 +83,7 @@ fn is_ident(s: &str) -> bool {
 
 /// Split `1.5e3px` into (number, unit). `None` when it does not start with
 /// a CSS number.
-fn split_num(s: &str) -> Option<(&str, &str)> {
+pub(super) fn split_num(s: &str) -> Option<(&str, &str)> {
     let b = s.as_bytes();
     let mut i = 0;
     if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
@@ -307,12 +307,18 @@ fn initial_ok(alts: &[Alt], v: &str) -> bool {
 
 fn build(syntax: &str, inherits: bool, initial: Option<&str>) -> Option<RegProp> {
     let alts = parse_syntax(syntax)?;
-    let initial = initial.map(|s| s.trim().to_string());
+    let mut initial = initial.map(|s| s.trim().to_string());
     // Guard form can't host the `?` (and edition 2021 has no let-chains to
     // collapse the nesting); the universal-`*` arm must not return None.
     if let Some(a) = &alts {
-        if !initial_ok(a, initial.as_deref()?) {
+        let iv = initial.as_deref()?;
+        if !initial_ok(a, iv) {
             return None;
+        }
+        if let Some(norm) =
+            super::props_compute::compute_registered_value(a, iv, &super::FontCtx::default())
+        {
+            initial = Some(norm);
         }
     }
     Some(RegProp {
@@ -439,6 +445,7 @@ pub fn clear_js() {
 
 /// Declaring `name: value`: false when `name` is registered with a data-type
 /// syntax and the value does not match (the declaration is then ignored).
+#[cfg(test)]
 pub(crate) fn value_acceptable(name: &str, value: &str) -> bool {
     ACTIVE.with(|r| {
         let r = r.borrow();
@@ -448,6 +455,30 @@ pub(crate) fn value_acceptable(name: &str, value: &str) -> bool {
         is_css_wide(value)
             || value.to_ascii_lowercase().contains("var(")
             || alts_match(alts, value.trim())
+    })
+}
+
+/// True when `name` is registered with `inherits: false`.
+pub(crate) fn is_non_inherited(name: &str) -> bool {
+    ACTIVE.with(|r| r.borrow().map.get(name).is_some_and(|p| !p.inherits))
+}
+
+/// Validate and normalize a substituted custom property value against a
+/// registered non-`*` syntax.
+/// - `None`: property is unregistered or universal `*` (keep raw value).
+/// - `Some(Some(computed))`: matches registered syntax, normalized to computed form.
+/// - `Some(None)`: fails registered syntax (IACVT → behaves as `unset`).
+pub(crate) fn compute_registered(
+    name: &str,
+    value: &str,
+    fonts: &super::FontCtx,
+) -> Option<Option<String>> {
+    ACTIVE.with(|r| {
+        let r = r.borrow();
+        let alts = r.map.get(name)?.alts.as_ref()?;
+        Some(super::props_compute::compute_registered_value(
+            alts, value, fonts,
+        ))
     })
 }
 

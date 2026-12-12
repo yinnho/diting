@@ -501,9 +501,10 @@ fn collect_descendant_elements<'s>(
         }
     }
     while let Some(cur) = stack.pop() {
-        if get_prop(scope, cur, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+        let raw_cur = super::dispatch::unwrap_platform_proxy(scope, cur).unwrap_or(cur);
+        if get_prop(scope, raw_cur, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
             out.push(cur);
-            let sub = live_children_of(scope, global, cur);
+            let sub = live_children_of(scope, global, raw_cur);
             for v in sub.into_iter().rev() {
                 if let Ok(o) = Local::<v8::Object>::try_from(v) {
                     stack.push(o);
@@ -515,11 +516,12 @@ fn collect_descendant_elements<'s>(
 }
 
 fn elem_qualified_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
-    let ln = get_prop(scope, el, "localName")
+    let raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+    let ln = get_prop(scope, raw, "localName")
         .filter(|v| !v.is_null_or_undefined())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let pfx = get_prop(scope, el, "prefix")
+    let pfx = get_prop(scope, raw, "prefix")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty());
@@ -647,10 +649,11 @@ pub(crate) fn eval_live_spec<'s>(
                 .unwrap_or(true);
             let qn_ascii_lower = qn.to_ascii_lowercase();
             for el in elems {
-                let ns = get_prop(scope, el, "namespaceURI")
+                let raw_el = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+                let ns = get_prop(scope, raw_el, "namespaceURI")
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(scope));
-                let el_qn = elem_qualified_name(scope, el);
+                let el_qn = elem_qualified_name(scope, raw_el);
                 let matched =
                     if is_html_doc && ns.as_deref() == Some("http://www.w3.org/1999/xhtml") {
                         el_qn == qn_ascii_lower

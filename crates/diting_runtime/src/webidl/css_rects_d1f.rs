@@ -53,7 +53,6 @@ struct CssSyntaxMatchers {
     css_wide: Regex,
     calc_re: Regex,
     var_re: Regex,
-    custom_name: Regex,
     syntax_tag: Regex,
 }
 
@@ -89,7 +88,6 @@ fn syntax_matchers() -> &'static CssSyntaxMatchers {
             css_wide: Regex::new(r"^(?i)(?:initial|inherit|unset|revert|revert-layer)$").unwrap(),
             calc_re: Regex::new(r"^(?i)calc\(.*\)$").unwrap(),
             var_re: Regex::new(r"(?i)var\(").unwrap(),
-            custom_name: Regex::new(r"^--(?:[^\s\x00-\x1f]|\\.)+$").unwrap(),
             syntax_tag: Regex::new(r"^<([a-z-]+)>([+#]?)$").unwrap(),
         }
     })
@@ -297,7 +295,7 @@ unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo)
     let inherits = inherits_v.boolean_value(scope);
 
     let m = syntax_matchers();
-    if !m.custom_name.is_match(&name) || name == "--" {
+    if !name.starts_with("--") || name.len() <= 2 {
         throw_dom_exception(
             scope,
             "Failed to execute 'registerProperty' on 'CSS': Custom property names must start with '--'.",
@@ -396,6 +394,11 @@ unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo)
             );
         }
     }
+    let cur_ep = get_prop(scope, global, "_ditingMutationEpoch")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let next_ep = v8::Number::new(scope, cur_ep + 1.0);
+    set_prop(scope, global, "_ditingMutationEpoch", next_ep.into());
 }
 
 pub fn install_css_register(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

@@ -22,6 +22,7 @@ mod calc;
 mod layers;
 mod nesting;
 pub mod props;
+mod props_compute;
 mod scope;
 mod scrollbar;
 mod supports;
