@@ -37,6 +37,14 @@ Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/l
 - **Only 2 remaining tasks**: both require `Browser.getVersion().product` to contain `"Chrome"` (Diting honestly reports `diting/0.12.1`).
 - *Methodology*: competitor figures are from Lexbench's published `0.4.2` report (`four_engine_full_20261016b`, `k=3`); Diting was measured in a single full run (`diting_dab532f4_full1928`, `seed=official20260709`, `--score-mode independent`, `k=1`, 3m17s) with `cargo build --release -p diting-browser --features screenshot`.
 
+## Web platform, WebMCP & extraction (`v0.13.0`)
+
+- **`moli-wpt-compat` fixture suite (1,311 cases: 866 upstream + 445 ported)**: **1,278 / 1,311 (97.48%)** at the default 15s cap and **1,280 / 1,311 (97.64%)** at the 60s cap (`695f6df8`), with **34 core sub-suites at 100%** (`upstream/html` 139/139, `upstream/WebCryptoAPI` 205/205 with pure-Rust Ed448/X448 & AES-192, `upstream/dom` 66/66, `upstream/fetch` 31/31, `upstream/FileAPI` 27/27, `ported/navigation` 29/29, `upstream/webstorage` 18/18, `ported/indexeddb` 17/17, `upstream/url` 17/17, `upstream/xhr` 15/15, `ported/websockets` 12/12, `ported/sharedworker` 12/12, `upstream/css` 4/4). The standalone runner is checked in at `tools/diting-wpt-runner/`.
+- **Native WebMCP (enabled by default)**: imperative API (`document.modelContext`), declarative HTML form tools (`SubmitEvent.agentInvoked` / `respondWith()`, `:tool-form-active` / `:tool-submit-active`), and the CDP `WebMCP` domain (`enable`, `disable`, `invokeTool`, `cancelInvocation`, lifecycle events) — **69 / 71 (97.18%)** at 15s cap and **71 / 71 (100%)** at 60s cap.
+- **CDP smoke (`final12_cdp_smoke_65`)**: **61 / 65** groups passing (**61 / 62 = 98.4%** excluding 3 policy/env differences), 0 panics; 6 core groups at **269 / 269 (100%)**.
+- **WebMainBench (545 pages, `use_llm=False`)**: upstream `DitingExtractor` merged in `opendatalab/WebMainBench#78` (`corrected-545`: 43.17% overall, 90.43% `code_edit`, n=110); latest local run scores **44.62%** strict overall / **68.40%** valid-GT overall (**93.43%** `code_edit`, n=107) at p50 **12.3 ms/page**.
+- **Idle CPU**: **0.00%** with 0–1 idle sessions and **0.25%** with 5 idle sessions (no periodic idle V8 GC spin).
+
 ## What it does
 
 - **Full browser, no Chromium** — V8 + an owned Rust HTTP/CSS/layout/paint stack in one binary. Screenshots and rendering are built in; there is nothing to download and nothing to sandbox. Drove the most popular Chrome-based agent browser for a day and wrote down the difference first-hand: [WHY-NO-CHROMIUM.md](WHY-NO-CHROMIUM.md) — 2.4× faster cold start, one dependency instead of a second browser, flat memory curve, receipts per response

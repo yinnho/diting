@@ -48,6 +48,14 @@ Agent 的总成本 = 浏览器效率 × 模型效率。这里是浏览器那一�
 - **全量仅剩 2 题**：均硬编码要求 `Browser.getVersion().product` 包含 `"Chrome"`（Diting 坚持诚实自报 `diting/0.12.1`）。
 - *评测口径*：竞品数据引自 Lexbench 官方 `0.4.2` 报告（`four_engine_full_20261016b`，`k=3`）；Diting 数据为同一数据集单次全量实测（`diting_dab532f4_full1928`，`seed=official20260709`，`--score-mode independent`，`k=1`，耗时 3 分 17 秒，二进制由 `cargo build --release -p diting-browser --features screenshot` 构建）。
 
+## Web 平台兼容、WebMCP 与正文提取（`v0.13.0`）
+
+- **`moli-wpt-compat` 兼容夹具集（1,311 项：`upstream` 866 + `ported` 445）**：默认 15s 档通过 **1,278 / 1,311（97.48%）**，60s 档通过 **1,280 / 1,311（97.64%）**（`695f6df8`），**34 个核心子套件 100% 满分**（`upstream/html` 139/139、`upstream/WebCryptoAPI` 205/205 含纯 Rust Ed448/X448 与 AES-192、`upstream/dom` 66/66、`upstream/fetch` 31/31、`upstream/FileAPI` 27/27、`ported/navigation` 29/29、`upstream/webstorage` 18/18、`ported/indexeddb` 17/17、`upstream/url` 17/17、`upstream/xhr` 15/15、`ported/websockets` 12/12、`ported/sharedworker` 12/12、`upstream/css` 4/4）。独立运行器已随仓开源（`tools/diting-wpt-runner/`）。
+- **原生 WebMCP（默认开启）**：完整实现命令式 API（`document.modelContext`）、声明式表单工具（`SubmitEvent.agentInvoked` / `respondWith()`、`:tool-form-active` / `:tool-submit-active`）及 CDP `WebMCP` 协议域（`enable` / `disable` / `invokeTool` / `cancelInvocation` 及生命周期事件）——默认 15s 档 **69 / 71（97.18%）**，60s 档 **71 / 71（100%）**。
+- **CDP 深度语义冒烟（`final12_cdp_smoke_65`）**：65 组通过 **61 / 65**（剔除 3 组策略/环境差异后 **61 / 62 = 98.4%**），0 panic；6 大核心组 **269 / 269（100%）**。
+- **WebMainBench（545 样本，`use_llm=False`）**：官方上游已合入 `opendatalab/WebMainBench#78`（`corrected-545`：综合 43.17%、`code_edit` 90.43%，n=110）；本地最新复测严格全量综合 **44.62%** / 有效 GT 综合 **68.40%**（`code_edit` **93.43%**，n=107），单页 **p50 12.3 ms**。
+- **空载功耗**：0–1 个空闲会话 **CPU 0.00%**，5 个空闲会话 **0.25%**（消除空闲标签页周期性 V8 GC 轮询）。
+
 ## 它能做什么
 
 - **完整浏览器，不依赖 Chromium**——V8 + 自有 Rust HTTP/CSS/布局/绘制栈装进一个二进制。截图与渲染内置，无需下载任何东西、无需沙箱
