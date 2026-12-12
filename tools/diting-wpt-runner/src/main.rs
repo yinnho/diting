@@ -1,0 +1,1021 @@
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::net::TcpListener as StdTcpListener;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use diting_wpt_runner::{
+    WPT_REPORT_COMPLETE_EXPRESSION, WptActualStatus, WptCasePlan, WptCasePlanAction,
+    WptCaseRequest, WptCaseRun, WptFixtureServer, WptManifestAction, WptPageReport, WptRunCategory,
+    WptSuiteReport, WptWaitUntil, case_request, collect_wpt_report_snapshot_expression,
+    completed_case_plan_from_report, decode_page_report_value,
+    load_all_case_plans_including_excluded, load_selected_case_plans, prepare_case_plan,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[derive(Clone, Debug)]
+struct CliArgs {
+    binary: PathBuf,
+    out_dir: PathBuf,
+    jobs: usize,
+    include_excluded: bool,
+    recycle_every: usize,
+    hard_timeout_cap_ms: u64,
+}
+
+fn parse_args() -> Result<CliArgs> {
+    let mut binary = std::env::var("DITING_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp/diting_target/release/diting"));
+    let mut out_dir = PathBuf::from("/tmp/wpt_baseline_diting");
+    let mut jobs: usize = 12;
+    let mut include_excluded = false;
+    let mut recycle_every: usize = 100;
+    let mut hard_timeout_cap_ms: u64 = 4_000;
+
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--binary" => {
+                binary = PathBuf::from(it.next().ok_or_else(|| anyhow!("--binary needs path"))?);
+            }
+            "--out" => {
+                out_dir = PathBuf::from(it.next().ok_or_else(|| anyhow!("--out needs path"))?);
+            }
+            "--jobs" => {
+                jobs = it
+                    .next()
+                    .ok_or_else(|| anyhow!("--jobs needs integer"))?
+                    .parse()?;
+            }
+            "--suite" => {
+                let v = it.next().ok_or_else(|| anyhow!("--suite needs value"))?;
+                // SAFETY: set once during single-threaded CLI startup before tokio tasks spawn.
+                unsafe { std::env::set_var("MOLI_WPT_COMPAT", v) };
+            }
+            "--tag" => {
+                let v = it.next().ok_or_else(|| anyhow!("--tag needs value"))?;
+                unsafe { std::env::set_var("MOLI_WPT_TAG", v) };
+            }
+            "--case" => {
+                let v = it.next().ok_or_else(|| anyhow!("--case needs value"))?;
+                unsafe { std::env::set_var("MOLI_WPT_CASE", v) };
+            }
+            "--fixtures-dir" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow!("--fixtures-dir needs path"))?;
+                unsafe { std::env::set_var("DITING_WPT_FIXTURES_DIR", v) };
+            }
+            "--include-excluded" => {
+                include_excluded = true;
+            }
+            "--recycle-every" => {
+                recycle_every = it
+                    .next()
+                    .ok_or_else(|| anyhow!("--recycle-every needs integer"))?
+                    .parse()?;
+            }
+            "--hard-timeout-cap-ms" => {
+                hard_timeout_cap_ms = it
+                    .next()
+                    .ok_or_else(|| anyhow!("--hard-timeout-cap-ms needs integer"))?
+                    .parse()?;
+            }
+            other => anyhow::bail!("unknown argument: {other}"),
+        }
+    }
+    Ok(CliArgs {
+        binary,
+        out_dir,
+        jobs: jobs.max(1),
+        include_excluded,
+        recycle_every: recycle_every.max(1),
+        hard_timeout_cap_ms: hard_timeout_cap_ms.max(2_000),
+    })
+}
+
+fn free_port() -> Result<u16> {
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+struct DitingWorker {
+    binary: PathBuf,
+    child: Option<Child>,
+    ws: Option<WsStream>,
+    next_id: u64,
+    cases_run_since_spawn: usize,
+    recycle_every: usize,
+}
+
+impl DitingWorker {
+    fn new(binary: PathBuf, recycle_every: usize) -> Self {
+        Self {
+            binary,
+            child: None,
+            ws: None,
+            next_id: 1,
+            cases_run_since_spawn: 0,
+            recycle_every,
+        }
+    }
+
+    fn kill_child(&mut self) {
+        self.ws = None;
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id() as i32;
+            if pid > 0 {
+                unsafe {
+                    libc_kill(-pid, 9);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.cases_run_since_spawn = 0;
+    }
+
+    async fn ensure_started(&mut self) -> Result<()> {
+        if self.ws.is_some() && self.cases_run_since_spawn < self.recycle_every {
+            if let Some(child) = self.child.as_mut() {
+                if child.try_wait()?.is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        self.kill_child();
+
+        let port = free_port()?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .env("DITING_BIND", format!("127.0.0.1:{port}"))
+            .env("DITING_EPHEMERAL", "1")
+            .env("DITING_ALLOW_PRIVATE_NETWORK", "1")
+            .env("DITING_STEALTH", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn {}", self.binary.display()))?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ws_url = loop {
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("diting exited immediately with {status}");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                anyhow::bail!("timed out waiting for diting /json/version on port {port}");
+            }
+            if let Ok(url) = probe_ws_url(port).await {
+                break url;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        };
+
+        let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .with_context(|| format!("failed to connect CDP WebSocket {ws_url}"))?;
+        self.child = Some(child);
+        self.ws = Some(ws);
+        self.next_id = 1;
+        self.cases_run_since_spawn = 0;
+        Ok(())
+    }
+
+    async fn cdp_call(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut msg = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Some(sid) = session_id {
+            msg["sessionId"] = json!(sid);
+        }
+        let ws = self
+            .ws
+            .as_mut()
+            .ok_or_else(|| anyhow!("CDP socket not connected"))?;
+        ws.send(Message::Text(msg.to_string())).await?;
+
+        let fut = async {
+            loop {
+                let Some(frame) = ws.next().await else {
+                    anyhow::bail!("CDP WebSocket closed while awaiting {method}");
+                };
+                let frame = frame?;
+                let Message::Text(txt) = frame else {
+                    continue;
+                };
+                let val: Value = serde_json::from_str(&txt)?;
+                if val.get("id").and_then(Value::as_u64) == Some(id) {
+                    if let Some(err) = val.get("error") {
+                        anyhow::bail!("CDP {method} error: {err}");
+                    }
+                    return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .with_context(|| format!("CDP {method} timed out after {:?}", timeout))?
+    }
+
+    async fn run_one_case(
+        &mut self,
+        plan: WptCasePlan,
+        request: WptCaseRequest,
+        hard_cap_ms: u64,
+    ) -> WptCaseRun {
+        if let Err(err) = self.ensure_started().await {
+            self.kill_child();
+            return failed_harness_run(plan, format!("worker startup failed: {err:#}"));
+        }
+        self.cases_run_since_spawn += 1;
+
+        let poll_slice = request.timeout.min(Duration::from_millis(hard_cap_ms));
+        let mut capped_req = request;
+        capped_req.timeout = poll_slice;
+        let case_cap = Duration::from_millis(hard_cap_ms.saturating_mul(5) + 4_000);
+        match tokio::time::timeout(case_cap, self.run_one_case_inner(plan.clone(), capped_req))
+            .await
+        {
+            Ok(Ok(run)) => run,
+            Ok(Err(err)) => {
+                // Recycle worker on transport / protocol errors so next case gets a clean socket.
+                self.kill_child();
+                failed_harness_run(plan, format!("{err:#}"))
+            }
+            Err(_) => {
+                self.kill_child();
+                failed_harness_run(
+                    plan,
+                    format!("case exceeded hard cap of {}ms", case_cap.as_millis()),
+                )
+            }
+        }
+    }
+
+    async fn run_one_case_inner(
+        &mut self,
+        plan: WptCasePlan,
+        request: WptCaseRequest,
+    ) -> Result<WptCaseRun> {
+        let cmd_timeout = Duration::from_secs(10);
+        let ctx_res = self
+            .cdp_call("Target.createBrowserContext", json!({}), None, cmd_timeout)
+            .await?;
+        let ctx_id = ctx_res
+            .get("browserContextId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing browserContextId"))?
+            .to_string();
+
+        let outcome = self.execute_in_context(&ctx_id, &plan, &request).await;
+
+        let _ = self
+            .cdp_call(
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": ctx_id }),
+                None,
+                Duration::from_secs(3),
+            )
+            .await;
+
+        outcome
+    }
+
+    async fn execute_in_context(
+        &mut self,
+        ctx_id: &str,
+        plan: &WptCasePlan,
+        request: &WptCaseRequest,
+    ) -> Result<WptCaseRun> {
+        let cmd_timeout = Duration::from_secs(10);
+        let target_res = self
+            .cdp_call(
+                "Target.createTarget",
+                json!({
+                    "url": "about:blank",
+                    "browserContextId": ctx_id,
+                }),
+                None,
+                cmd_timeout,
+            )
+            .await?;
+        let target_id = target_res
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing targetId"))?
+            .to_string();
+
+        let attach_res = self
+            .cdp_call(
+                "Target.attachToTarget",
+                json!({
+                    "targetId": target_id,
+                    "flatten": true,
+                }),
+                None,
+                cmd_timeout,
+            )
+            .await?;
+        let session_id = attach_res
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing sessionId"))?
+            .to_string();
+
+        self.cdp_call("Page.enable", json!({}), Some(&session_id), cmd_timeout)
+            .await?;
+        self.cdp_call("Runtime.enable", json!({}), Some(&session_id), cmd_timeout)
+            .await?;
+        self.cdp_call(
+            "Security.setIgnoreCertificateErrors",
+            json!({ "ignore": true }),
+            Some(&session_id),
+            cmd_timeout,
+        )
+        .await?;
+
+        let nav_timeout = request.timeout + Duration::from_secs(5);
+        let nav_res = self
+            .cdp_call(
+                "Page.navigate",
+                json!({ "url": request.url }),
+                Some(&session_id),
+                nav_timeout,
+            )
+            .await?;
+
+        let mut script_failures = Vec::new();
+        if let Some(err_text) = nav_res
+            .get("errorText")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            script_failures.push(format!("Page.navigate failed: {err_text}"));
+            let empty_report = WptPageReport {
+                complete: false,
+                status: Default::default(),
+                tests: Vec::new(),
+            };
+            return Ok(completed_case_plan_from_report(
+                plan.clone(),
+                &empty_report,
+                script_failures,
+            ));
+        }
+
+        if !request.actions.is_empty() {
+            if let Err(err) = self
+                .wait_for_navigation_target(&session_id, request.wait_until, request.timeout)
+                .await
+            {
+                script_failures.push(format!("WPT wait_until failed: {err:#}"));
+            }
+        }
+
+        let mut action_failures = self
+            .apply_actions(&session_id, &request.actions, request.timeout)
+            .await?;
+        script_failures.append(&mut action_failures);
+
+        let page_report = match self.collect_page_report(&session_id, request.timeout).await {
+            Ok(rep) => rep,
+            Err(err) => {
+                script_failures.push(format!("{err:#}"));
+                WptPageReport {
+                    complete: false,
+                    status: Default::default(),
+                    tests: Vec::new(),
+                }
+            }
+        };
+
+        Ok(completed_case_plan_from_report(
+            plan.clone(),
+            &page_report,
+            script_failures,
+        ))
+    }
+
+    async fn wait_for_navigation_target(
+        &mut self,
+        session_id: &str,
+        wait_until: WptWaitUntil,
+        timeout: Duration,
+    ) -> Result<()> {
+        let expr = match wait_until {
+            WptWaitUntil::DomContentLoaded => {
+                "document.readyState === 'interactive' || document.readyState === 'complete'"
+            }
+            WptWaitUntil::Load
+            | WptWaitUntil::NetworkIdle
+            | WptWaitUntil::DomStable
+            | WptWaitUntil::Done => "document.readyState === 'complete'",
+        };
+        let deadline = Instant::now() + timeout.max(Duration::from_secs(5));
+        while Instant::now() < deadline {
+            let res = self
+                .cdp_call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr,
+                        "returnByValue": true,
+                    }),
+                    Some(session_id),
+                    Duration::from_secs(5),
+                )
+                .await;
+            if let Ok(v) = res {
+                if v.pointer("/result/value").and_then(Value::as_bool) == Some(true) {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::bail!("timed out waiting for {:?}", wait_until)
+    }
+
+    async fn apply_actions(
+        &mut self,
+        session_id: &str,
+        actions: &[WptManifestAction],
+        timeout: Duration,
+    ) -> Result<Vec<String>> {
+        let mut failures = Vec::new();
+        let eval_timeout = timeout.max(Duration::from_secs(5));
+        for (index, action) in actions.iter().enumerate() {
+            match action {
+                WptManifestAction::Evaluate { expression } => {
+                    match self
+                        .cdp_call(
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": expression,
+                                "awaitPromise": true,
+                                "returnByValue": true,
+                            }),
+                            Some(session_id),
+                            eval_timeout,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            if let Some(exc) = res.get("exceptionDetails") {
+                                let text = exc
+                                    .pointer("/exception/description")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| exc.get("text").and_then(Value::as_str))
+                                    .unwrap_or("Runtime exception");
+                                failures
+                                    .push(format!("WPT action {index} evaluate failed: {text}"));
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            // Cross-document navigation actions (e.g. navigation.back()) can
+                            // destroy the initiating context mid-await.
+                            if !msg.contains("context") && !msg.contains("destroyed") {
+                                failures.push(format!("WPT action {index} evaluate error: {msg}"));
+                            }
+                        }
+                    }
+                }
+                WptManifestAction::Delay { ms } => {
+                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                }
+                WptManifestAction::InsertText { text } => {
+                    if let Err(err) = self
+                        .cdp_call(
+                            "Input.insertText",
+                            json!({ "text": text }),
+                            Some(session_id),
+                            Duration::from_secs(5),
+                        )
+                        .await
+                    {
+                        failures.push(format!("WPT action {index} insert-text failed: {err:#}"));
+                    }
+                }
+                WptManifestAction::DispatchDrag {
+                    event,
+                    x,
+                    y,
+                    modifiers,
+                    items,
+                    files,
+                    directories,
+                    drag_operations_mask,
+                } => {
+                    let cdp_items: Vec<Value> = items
+                        .iter()
+                        .map(|it| {
+                            let mut obj = json!({
+                                "mimeType": it.mime_type,
+                                "data": it.data,
+                            });
+                            if let Some(t) = &it.title {
+                                obj["title"] = json!(t);
+                            }
+                            if let Some(b) = &it.base_url {
+                                obj["baseURL"] = json!(b);
+                            }
+                            obj
+                        })
+                        .collect();
+                    fn serialize_drag_file(
+                        f: &diting_wpt_runner::manifest::WptManifestDragFile,
+                    ) -> Value {
+                        json!({
+                            "name": f.name,
+                            "mimeType": f.mime_type,
+                            "text": f.text,
+                            "lastModified": f.last_modified,
+                        })
+                    }
+                    fn serialize_drag_dir(
+                        d: &diting_wpt_runner::manifest::WptManifestDragDirectory,
+                    ) -> Value {
+                        let mut dir_files: Vec<Value> =
+                            d.files.iter().map(serialize_drag_file).collect();
+                        if let Some(gf) = &d.generated_files {
+                            let width = gf.count.to_string().len();
+                            for idx in 1..=gf.count {
+                                dir_files.push(json!({
+                                    "name": format!("{}{:0width$}{}", gf.name_prefix, idx, gf.extension, width = width),
+                                    "mimeType": gf.mime_type,
+                                    "text": format!("{}{}", gf.text_prefix, idx),
+                                    "lastModified": gf.last_modified_start + (idx as f64 - 1.0),
+                                }));
+                            }
+                        }
+                        let subdirs: Vec<Value> =
+                            d.directories.iter().map(serialize_drag_dir).collect();
+                        json!({
+                            "name": d.name,
+                            "files": dir_files,
+                            "directories": subdirs,
+                        })
+                    }
+                    let cdp_files: Vec<Value> = files.iter().map(serialize_drag_file).collect();
+                    let cdp_dirs: Vec<Value> = directories.iter().map(serialize_drag_dir).collect();
+                    if let Err(err) = self
+                        .cdp_call(
+                            "Input.dispatchDragEvent",
+                            json!({
+                                "type": event,
+                                "x": x,
+                                "y": y,
+                                "modifiers": modifiers,
+                                "data": {
+                                    "items": cdp_items,
+                                    "files": cdp_files,
+                                    "directories": cdp_dirs,
+                                    "dragOperationsMask": drag_operations_mask,
+                                }
+                            }),
+                            Some(session_id),
+                            Duration::from_secs(5),
+                        )
+                        .await
+                    {
+                        failures.push(format!("WPT action {index} dispatch-drag failed: {err:#}"));
+                    }
+                }
+            }
+        }
+        Ok(failures)
+    }
+
+    async fn eval_report_complete(&mut self, session_id: &str) -> Result<bool> {
+        let res = self
+            .cdp_call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("Boolean({})", WPT_REPORT_COMPLETE_EXPRESSION),
+                    "returnByValue": true,
+                }),
+                Some(session_id),
+                Duration::from_secs(5),
+            )
+            .await?;
+        Ok(res
+            .pointer("/result/value")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    async fn current_snapshot(&mut self, session_id: &str) -> Option<WptPageReport> {
+        let res = self
+            .cdp_call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": collect_wpt_report_snapshot_expression(),
+                    "returnByValue": true,
+                }),
+                Some(session_id),
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()?;
+        let result_obj = res.get("result")?;
+        decode_page_report_value(result_obj).ok()
+    }
+
+    async fn collect_page_report(
+        &mut self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<WptPageReport> {
+        let mut last_progress = self
+            .current_snapshot(session_id)
+            .await
+            .map(|r| progress_key(&r));
+        let mut extensions = 0usize;
+
+        loop {
+            let deadline = Instant::now() + timeout;
+            let mut completed = false;
+            while Instant::now() < deadline {
+                if self.eval_report_complete(session_id).await.unwrap_or(false) {
+                    completed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if completed {
+                if let Some(rep) = self.current_snapshot(session_id).await {
+                    return Ok(rep);
+                }
+                anyhow::bail!("WPT report marked complete but snapshot decode failed");
+            }
+            if let Some(rep) = self.current_snapshot(session_id).await {
+                if rep.complete && (!rep.tests.is_empty() || rep.status.status != "OK") {
+                    return Ok(rep);
+                }
+                let key = progress_key(&rep);
+                if last_progress.as_ref() != Some(&key) && extensions < 5 {
+                    last_progress = Some(key);
+                    extensions += 1;
+                    continue;
+                }
+                anyhow::bail!(
+                    "timed out waiting for WPT completion (complete={}, status={} {:?}, subtests={})",
+                    rep.complete,
+                    rep.status.status,
+                    rep.status.message,
+                    rep.tests.len()
+                );
+            }
+            anyhow::bail!(
+                "timed out waiting for WPT completion (window.__moliWptReport unavailable)"
+            );
+        }
+    }
+}
+
+impl Drop for DitingWorker {
+    fn drop(&mut self) {
+        self.kill_child();
+    }
+}
+
+fn progress_key(report: &WptPageReport) -> (bool, String, usize) {
+    (
+        report.complete,
+        report.status.status.clone(),
+        report.tests.len(),
+    )
+}
+
+fn failed_harness_run(plan: WptCasePlan, message: String) -> WptCaseRun {
+    WptCaseRun {
+        id: plan.test.id,
+        upstream: plan.test.upstream,
+        upstream_commit: plan.test.upstream_commit,
+        local_path: plan.test.local_path,
+        tags: plan.test.tags,
+        expected: plan.expected.status,
+        expected_reason: plan.expected.reason,
+        actual: WptActualStatus::Fail,
+        failures: vec![message],
+    }
+}
+
+async fn probe_ws_url(port: u16) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let req = format!(
+        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await?;
+    let text = String::from_utf8_lossy(&buf);
+    let (_, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow!("invalid HTTP response"))?;
+    let val: Value = serde_json::from_str(body.trim())?;
+    val.get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("missing webSocketDebuggerUrl"))
+}
+
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+fn primary_module_of(local_path: &str) -> String {
+    let parts: Vec<&str> = local_path.trim_start_matches('/').split('/').collect();
+    if parts.len() >= 2 && (parts[0] == "ported" || parts[0] == "upstream") {
+        format!("{}/{}", parts[0], parts[1])
+    } else if !parts.is_empty() {
+        parts[0].to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 12)]
+async fn main() -> Result<()> {
+    let args = parse_args()?;
+    if !args.binary.exists() {
+        anyhow::bail!("diting binary not found at {}", args.binary.display());
+    }
+
+    let plans = if args.include_excluded {
+        load_all_case_plans_including_excluded()?
+    } else {
+        load_selected_case_plans()?
+    };
+    let total_plans = plans.len();
+
+    let server = WptFixtureServer::spawn()
+        .await
+        .context("failed to spawn WptFixtureServer")?;
+
+    let mut final_runs: Vec<Option<WptCaseRun>> = vec![None; total_plans];
+    let mut work_queue: Vec<(usize, WptCasePlan, WptCaseRequest)> = Vec::new();
+
+    for (index, plan) in plans.into_iter().enumerate() {
+        match prepare_case_plan(plan)? {
+            WptCasePlanAction::Skip(run) => final_runs[index] = Some(run),
+            WptCasePlanAction::Execute(plan) => {
+                let req = case_request(&server, &plan.test)?;
+                work_queue.push((index, *plan, req));
+            }
+        }
+    }
+
+    let exec_total = work_queue.len();
+    println!(
+        "Starting moli-wpt-compat baseline on {} (total={} executable={} jobs={})...",
+        args.binary.display(),
+        total_plans,
+        exec_total,
+        args.jobs
+    );
+
+    let started = Instant::now();
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let done_count = Arc::new(AtomicUsize::new(0));
+    let actual_pass_count = Arc::new(AtomicUsize::new(0));
+    let actual_fail_count = Arc::new(AtomicUsize::new(0));
+    let queue = Arc::new(work_queue);
+    let results_mutex = Arc::new(Mutex::new(final_runs));
+
+    let mut handles = Vec::with_capacity(args.jobs);
+    for _ in 0..args.jobs {
+        let binary = args.binary.clone();
+        let recycle_every = args.recycle_every;
+        let hard_cap_ms = args.hard_timeout_cap_ms;
+        let cursor = cursor.clone();
+        let done_count = done_count.clone();
+        let actual_pass_count = actual_pass_count.clone();
+        let actual_fail_count = actual_fail_count.clone();
+        let queue = queue.clone();
+        let results_mutex = results_mutex.clone();
+
+        handles.push(tokio::spawn(async move {
+            let mut worker = DitingWorker::new(binary, recycle_every);
+            loop {
+                let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                if pos >= queue.len() {
+                    break;
+                }
+                let (orig_idx, plan, req) = queue[pos].clone();
+                let run = worker.run_one_case(plan, req, hard_cap_ms).await;
+                if run.actual == WptActualStatus::Pass {
+                    actual_pass_count.fetch_add(1, Ordering::Relaxed);
+                } else if run.actual == WptActualStatus::Fail {
+                    actual_fail_count.fetch_add(1, Ordering::Relaxed);
+                }
+                {
+                    let mut guard = results_mutex.lock().await;
+                    guard[orig_idx] = Some(run);
+                }
+                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if done % 50 == 0 || done == exec_total {
+                    println!(
+                        "[{:4}/{:4}] actual_pass={} actual_fail={} elapsed={:.1}s",
+                        done,
+                        exec_total,
+                        actual_pass_count.load(Ordering::Relaxed),
+                        actual_fail_count.load(Ordering::Relaxed),
+                        started.elapsed().as_secs_f64()
+                    );
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            worker.kill_child();
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+    server.shutdown().await;
+
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    let completed_runs: Vec<WptCaseRun> = results_mutex
+        .lock()
+        .await
+        .drain(..)
+        .map(|r| r.expect("every case must have a WptCaseRun"))
+        .collect();
+
+    let report = WptSuiteReport::new(completed_runs);
+    report.write_reports_to_dir(&args.out_dir)?;
+
+    let summary = report.summary();
+    let mut raw_pass = 0usize;
+    let mut raw_fail = 0usize;
+    let mut raw_skip = 0usize;
+    let mut by_module: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    let mut failure_samples: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+
+    for r in report.runs() {
+        let module = primary_module_of(&r.local_path);
+        let entry = by_module.entry(module.clone()).or_insert((0, 0, 0));
+        entry.0 += 1;
+        match r.actual {
+            WptActualStatus::Pass => {
+                raw_pass += 1;
+                entry.1 += 1;
+            }
+            WptActualStatus::Fail => {
+                raw_fail += 1;
+                entry.2 += 1;
+                let samples = failure_samples.entry(module).or_default();
+                if samples.len() < 15 {
+                    samples.push(json!({
+                        "id": r.id,
+                        "local_path": r.local_path,
+                        "expected": r.expected.as_report_str(),
+                        "category": r.category().as_report_str(),
+                        "tags": r.tags,
+                        "first_failure": r.failures.first().cloned().unwrap_or_default(),
+                        "failure_count": r.failures.len(),
+                    }));
+                }
+            }
+            WptActualStatus::Skipped => {
+                raw_skip += 1;
+            }
+        }
+    }
+
+    let module_rows: Vec<Value> = by_module
+        .iter()
+        .map(|(m, (tot, p, f))| {
+            let rate = if *tot > 0 {
+                (*p as f64 / *tot as f64) * 100.0
+            } else {
+                0.0
+            };
+            json!({
+                "module": m,
+                "total": tot,
+                "actual_pass": p,
+                "actual_fail": f,
+                "pass_rate_percent": (rate * 100.0).round() / 100.0,
+            })
+        })
+        .collect();
+
+    let mut csv_lines = vec![
+        "tag,total,pass,known_fail,unexpected_fail,unexpected_pass,skip,effective_pass,effective_pass_rate".to_string()
+    ];
+    for (tag, ts) in &summary.by_tag {
+        let eff_pass = ts.pass + ts.unexpected_pass;
+        let rate = if ts.total > 0 {
+            (eff_pass as f64 / ts.total as f64) * 100.0
+        } else {
+            0.0
+        };
+        csv_lines.push(format!(
+            "{},{},{},{},{},{},{},{},{:.2}",
+            tag,
+            ts.total,
+            ts.pass,
+            ts.known_fail,
+            ts.unexpected_fail,
+            ts.unexpected_pass,
+            ts.skip,
+            eff_pass,
+            rate
+        ));
+    }
+    std::fs::write(args.out_dir.join("by-tag.csv"), csv_lines.join("\n") + "\n")?;
+
+    let summary_json = json!({
+        "binary": args.binary.display().to_string(),
+        "include_excluded": args.include_excluded,
+        "elapsed_seconds": (elapsed_secs * 100.0).round() / 100.0,
+        "total_cases": summary.total,
+        "raw_actual": {
+            "pass": raw_pass,
+            "fail": raw_fail,
+            "skip": raw_skip,
+            "executable": raw_pass + raw_fail,
+            "raw_pass_rate_percent": if raw_pass + raw_fail > 0 {
+                ((raw_pass as f64 / (raw_pass + raw_fail) as f64) * 10000.0).round() / 100.0
+            } else {
+                0.0
+            }
+        },
+        "moli_expectation_categories": {
+            "pass": summary.pass,
+            "known_fail": summary.known_fail,
+            "unexpected_fail": summary.unexpected_fail,
+            "unexpected_pass": summary.unexpected_pass,
+            "skip": summary.skip,
+        },
+        "by_module": module_rows,
+        "failure_samples_by_module": failure_samples,
+    });
+    std::fs::write(
+        args.out_dir.join("summary.json"),
+        serde_json::to_string_pretty(&summary_json)? + "\n",
+    )?;
+
+    let _ = WptRunCategory::Pass;
+    let _ = HashMap::<String, String>::new();
+
+    println!("\n=== WPT BASELINE COMPLETE in {:.2}s ===", elapsed_secs);
+    println!(
+        "Total: {} | Actual Pass: {} | Actual Fail: {} | Skipped: {} | Raw Pass Rate: {:.2}%",
+        summary.total,
+        raw_pass,
+        raw_fail,
+        raw_skip,
+        if raw_pass + raw_fail > 0 {
+            (raw_pass as f64 / (raw_pass + raw_fail) as f64) * 100.0
+        } else {
+            0.0
+        }
+    );
+    println!(
+        "vs Moli expected.toml -> pass={} known_fail={} unexpected_fail={} unexpected_pass={} skip={}",
+        summary.pass,
+        summary.known_fail,
+        summary.unexpected_fail,
+        summary.unexpected_pass,
+        summary.skip
+    );
+    println!("Reports written to: {}", args.out_dir.display());
+    Ok(())
+}
