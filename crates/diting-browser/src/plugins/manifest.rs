@@ -110,7 +110,7 @@ pub fn is_reserved_path(path: &str) -> bool {
     let p = if p.is_empty() { "/" } else { p };
     matches!(
         p,
-        "/" | "/status" | "/health" | "/doctor" | "/plugins" | "/json"
+        "/" | "/status" | "/health" | "/doctor" | "/engines" | "/plugins" | "/json"
     ) || p.starts_with("/plugins/")
         || p.starts_with("/json/")
         || p.starts_with("/devtools/")
@@ -119,6 +119,88 @@ pub fn is_reserved_path(path: &str) -> bool {
         || p == "/wd"
         || p.starts_with("/_plugin/")
         || p == "/_plugin"
+}
+
+/// Built-in non-reserved Diting routes. Wrapping any of these requires explicit
+/// `"override": true` in `plugin.json` so a plugin can never hijack native
+/// endpoints (`/fetch`, `/search`, `/session/*`, `/flow/run`, `/video`, etc.)
+/// by accident.
+const BUILTIN_EXACT_ROUTES: &[&str] = &[
+    "/live",
+    "/live.html",
+    "/open",
+    "/fetch",
+    "/click",
+    "/eval",
+    "/search",
+    "/download",
+    "/v1/scrape",
+    "/flow/run",
+    "/import/curl",
+    "/sessions",
+    "/accounts",
+    "/render",
+    "/render_markdown",
+    "/screenshot",
+    "/video",
+    "/pdf",
+];
+
+const BUILTIN_PREFIX_FAMILIES: &[&str] = &["/session", "/accounts", "/account"];
+
+pub fn overlaps_builtin_route(route: &PluginRoute) -> Option<&'static str> {
+    for &exact in BUILTIN_EXACT_ROUTES {
+        if route_matches_path(route, exact) {
+            return Some(exact);
+        }
+    }
+    for &fam in BUILTIN_PREFIX_FAMILIES {
+        let probe = format!("{fam}/_probe");
+        if route.path == fam
+            || route
+                .path
+                .strip_prefix(fam)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || route_matches_path(route, fam)
+            || route_matches_path(route, &probe)
+        {
+            return Some(fam);
+        }
+    }
+    None
+}
+
+/// Built-in native search engines compiled into Diting core. `search` is a
+/// first-class native verb of the Diting information engine; plugins may only
+/// register *additive* custom providers and may never shadow native engines.
+const BUILTIN_SEARCH_ENGINES: &[&str] = &[
+    "arxiv",
+    "baidu",
+    "baidu_images",
+    "bing",
+    "bing_images",
+    "bing_news",
+    "duckduckgo",
+    "github",
+    "hn",
+    "hongguo",
+    "huggingface",
+    "mdn",
+    "meilisearch",
+    "npm",
+    "openalex",
+    "pypi",
+    "rubygems",
+    "sogou",
+    "sogou_wechat",
+    "stackexchange",
+    "wikipedia",
+];
+
+pub fn is_builtin_search_engine(name: &str) -> bool {
+    BUILTIN_SEARCH_ENGINES
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(name))
 }
 
 fn is_valid_plugin_id(id: &str) -> bool {
@@ -176,6 +258,19 @@ fn routes_overlap(a: &PluginRoute, b: &PluginRoute) -> bool {
     route_matches_path(a, &b.path) || route_matches_path(b, &a.path)
 }
 
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
 pub fn validate_manifest(
     mut manifest: PluginManifest,
     dir: &Path,
@@ -196,6 +291,25 @@ pub fn validate_manifest(
                 "plugin id '{}' must match directory name '{}'",
                 manifest.id, dir_name
             ));
+        }
+    }
+    if let Some(min_ver) = &manifest.min_diting_version {
+        if !min_ver.trim().is_empty() {
+            let Some(required) = parse_semver_triplet(min_ver) else {
+                return Err(format!(
+                    "plugin '{}': invalid min_diting_version '{}' (expected MAJOR.MINOR.PATCH)",
+                    manifest.id, min_ver
+                ));
+            };
+            let host_ver = env!("CARGO_PKG_VERSION");
+            if let Some(host) = parse_semver_triplet(host_ver) {
+                if host < required {
+                    return Err(format!(
+                        "plugin '{}' requires diting >= {}, current host is {}",
+                        manifest.id, min_ver, host_ver
+                    ));
+                }
+            }
         }
     }
     if manifest.command.trim().is_empty() {
@@ -241,6 +355,32 @@ pub fn validate_manifest(
                 manifest.id
             ));
         }
+        for reserved_probe in [
+            "/status",
+            "/health",
+            "/doctor",
+            "/engines",
+            "/plugins",
+            "/json/version",
+            "/devtools/browser",
+            "/wd/hub",
+            "/_plugin/health",
+        ] {
+            if route_matches_path(route, reserved_probe) {
+                return Err(format!(
+                    "plugin '{}': route '{}' overlaps reserved core route '{}'",
+                    manifest.id, route.path, reserved_probe
+                ));
+            }
+        }
+        if !route.allow_override {
+            if let Some(builtin) = overlaps_builtin_route(route) {
+                return Err(format!(
+                    "plugin '{}': route '{}' overlaps built-in Diting route '{}' (set \"override\": true explicitly if wrapping is intended)",
+                    manifest.id, route.path, builtin
+                ));
+            }
+        }
         if route.timeout_secs == 0 {
             route.timeout_secs = DEFAULT_TIMEOUT_SECS;
         } else if route.timeout_secs > MAX_TIMEOUT_SECS {
@@ -251,6 +391,28 @@ pub fn validate_manifest(
         }
         for m in &mut route.methods {
             *m = m.to_ascii_uppercase();
+        }
+    }
+
+    let mut seen_providers = HashSet::new();
+    for provider in &manifest.search_providers {
+        if !is_valid_plugin_id(provider) {
+            return Err(format!(
+                "plugin '{}': invalid search_provider identifier '{}'",
+                manifest.id, provider
+            ));
+        }
+        if is_builtin_search_engine(provider) {
+            return Err(format!(
+                "plugin '{}': search_provider '{}' is a built-in native Diting engine and cannot be claimed by a plugin",
+                manifest.id, provider
+            ));
+        }
+        if !seen_providers.insert(provider.clone()) {
+            return Err(format!(
+                "plugin '{}': duplicate search_provider '{}'",
+                manifest.id, provider
+            ));
         }
     }
 

@@ -102,18 +102,149 @@ fn fallback_candidates(
         .collect()
 }
 
-/// /search: native search across Baidu/Bing/Sogou/Google, optionally grab body for top N results.
+/// /search: native search across built-in engines (plus any additive plugin
+/// `search_providers`), optionally grab body for top N results.
 pub async fn do_search(req: SearchRequest) -> Result<SearchResponse, SearchError> {
-    do_search_with_registry(&SEARCH_REGISTRY, req).await
+    do_search_with_registry_and_plugins(
+        &SEARCH_REGISTRY,
+        crate::plugins::global_plugins().map(|m| m.as_ref()),
+        req,
+    )
+    .await
 }
 
 /// [`do_search`] over a caller-supplied registry (tests drive mock engine
 /// sets through the full orchestration, fallback round included).
+#[cfg(test)]
 pub(crate) async fn do_search_with_registry(
     registry: &crate::search::SearchEngineRegistry,
     req: SearchRequest,
 ) -> Result<SearchResponse, SearchError> {
-    validate_search_request(&registry.engine_catalog(), &req).map_err(SearchError::BadRequest)?;
+    do_search_with_registry_and_plugins(registry, None, req).await
+}
+
+fn plugin_search_catalog(
+    plugins: Option<&crate::plugins::PluginManager>,
+) -> Vec<(String, Vec<String>)> {
+    let Some(mgr) = plugins else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for slot in &mgr.slots {
+        for p in &slot.spec.manifest.search_providers {
+            out.push((p.clone(), vec!["general".into(), "plugin".into()]));
+        }
+    }
+    out
+}
+
+async fn dispatch_additive_plugin_searches(
+    plugins: Option<&crate::plugins::PluginManager>,
+    req: &SearchRequest,
+) -> (
+    Vec<crate::SearchResultItem>,
+    std::collections::BTreeMap<String, String>,
+) {
+    let Some(mgr) = plugins else {
+        return (Vec::new(), std::collections::BTreeMap::new());
+    };
+    let requested_cats: Vec<&str> = req.categories.split(',').map(str::trim).collect();
+    let cat_matches = requested_cats
+        .iter()
+        .any(|c| matches!(*c, "general" | "plugin"));
+
+    let mut targets = Vec::new();
+    for slot in &mgr.slots {
+        for provider in &slot.spec.manifest.search_providers {
+            let selected = if req.engines.is_empty() {
+                cat_matches
+            } else {
+                req.engines.iter().any(|e| e == provider)
+            };
+            if selected {
+                targets.push(provider.clone());
+            }
+        }
+    }
+    if targets.is_empty() {
+        return (Vec::new(), std::collections::BTreeMap::new());
+    }
+
+    let mut items = Vec::new();
+    let mut errors = std::collections::BTreeMap::new();
+    let extra = serde_json::json!({
+        "categories": req.categories,
+        "language": req.language,
+        "time_range": req.time_range,
+    });
+    for provider in targets {
+        match crate::plugins::proxy::search_via_plugin(
+            mgr,
+            &provider,
+            &req.q,
+            req.max_results,
+            extra.clone(),
+        )
+        .await
+        {
+            Ok(val) => {
+                if let Some(arr) = val.get("results").and_then(|v| v.as_array()) {
+                    let total = arr.len().max(1) as f64;
+                    for (idx, row) in arr.iter().enumerate() {
+                        let Some(url) = row.get("url").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if url.trim().is_empty() {
+                            continue;
+                        }
+                        let title = row
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(url)
+                            .to_string();
+                        let snippet = row
+                            .get("snippet")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let score = ((total - idx as f64) / total).clamp(0.05, 1.0);
+                        items.push(crate::SearchResultItem {
+                            title,
+                            url: url.to_string(),
+                            snippet,
+                            engines: vec![provider.clone()],
+                            score,
+                            content: None,
+                            content_truncated: false,
+                            fetch_error: None,
+                            cookies: Vec::new(),
+                            js_extract_result: row.get("extra").cloned(),
+                            image_url: None,
+                            source_url: None,
+                            width: None,
+                            height: None,
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                errors.insert(provider, format!("plugin: {err}"));
+            }
+        }
+    }
+    (items, errors)
+}
+
+pub(crate) async fn do_search_with_registry_and_plugins(
+    registry: &crate::search::SearchEngineRegistry,
+    plugins: Option<&crate::plugins::PluginManager>,
+    req: SearchRequest,
+) -> Result<SearchResponse, SearchError> {
+    let native_catalog = registry.engine_catalog();
+    let plugin_catalog = plugin_search_catalog(plugins);
+    let mut full_catalog = native_catalog.clone();
+    full_catalog.extend(plugin_catalog.iter().cloned());
+    validate_search_request(&full_catalog, &req).map_err(SearchError::BadRequest)?;
 
     // Step 0: short-lived in-process cache (v0.3.1 Windows report P2-5: the
     // same query re-fired back-to-back paid the full ~12s every time). Same
@@ -123,12 +254,9 @@ pub(crate) async fn do_search_with_registry(
         return Ok(cached);
     }
 
-    // Step 0.5: persistent-layer hit. The SQLite `searches` table has been
-    // landing rows since v0.3 with no reader — after a restart the process
-    // cache starts empty and every repeat query re-paid the network. A
-    // fresh row here rebuilds the response (re-truncated to this caller's
-    // max_results); fetch_top still runs below — bodies were never stored.
-    if req.fetch_top == 0 {
+    // Step 0.5: persistent-layer hit (skip when custom plugin providers are active so
+    // additive plugin providers are queried live).
+    if req.fetch_top == 0 && plugin_catalog.is_empty() {
         if let Some((results_json, _ts)) =
             crate::store::lookup_search(crate::store::REST_OWNER, &req.q, &req.categories)
         {
@@ -154,22 +282,63 @@ pub(crate) async fn do_search_with_registry(
         }
     }
 
-    // Step 1: native search via built-in engines.
-    let params = crate::search::SearchParams {
-        language: req.language.clone(),
-        pageno: 1,
-        use_proxy: req.use_proxy,
-        timeout_secs: 15,
-        engine_filter: req.engines.clone(),
-        time_range: req
-            .time_range
-            .as_deref()
-            .and_then(crate::search::SearchTimeRange::parse),
+    // Step 1: native search via built-in engines (only pass native names in engine_filter
+    // so requesting solely an additive plugin provider doesn't run all native engines).
+    let native_only_filter: Vec<String> = req
+        .engines
+        .iter()
+        .filter(|name| native_catalog.iter().any(|(n, _)| n == *name))
+        .cloned()
+        .collect();
+    let run_native = req.engines.is_empty() || !native_only_filter.is_empty();
+
+    let (mut items, mut captcha_events, mut engine_errors) = if run_native {
+        let params = crate::search::SearchParams {
+            language: req.language.clone(),
+            pageno: 1,
+            use_proxy: req.use_proxy,
+            timeout_secs: 15,
+            engine_filter: native_only_filter,
+            time_range: req
+                .time_range
+                .as_deref()
+                .and_then(crate::search::SearchTimeRange::parse),
+        };
+        let (it, _raw_total, ce, ee) = crate::search::native_search(
+            registry,
+            &req.q,
+            params,
+            &req.categories,
+            req.max_results,
+        )
+        .await;
+        (it, ce, ee)
+    } else {
+        (Vec::new(), Vec::new(), std::collections::BTreeMap::new())
     };
 
-    let (mut items, _raw_total, mut captcha_events, mut engine_errors) =
-        crate::search::native_search(registry, &req.q, params, &req.categories, req.max_results)
-            .await;
+    let (plugin_items, plugin_errors) = dispatch_additive_plugin_searches(plugins, &req).await;
+    engine_errors.extend(plugin_errors);
+    if !plugin_items.is_empty() {
+        for p_item in plugin_items {
+            if let Some(existing) = items.iter_mut().find(|x| x.url == p_item.url) {
+                for eng in p_item.engines {
+                    if !existing.engines.contains(&eng) {
+                        existing.engines.push(eng);
+                    }
+                }
+                existing.score += p_item.score;
+            } else {
+                items.push(p_item);
+            }
+        }
+        items.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        items.truncate(req.max_results);
+    }
 
     // Step 1.5: fallback round. An explicit engines filter that failed in
     // its entirety (every named engine errored, zero results) is usually a

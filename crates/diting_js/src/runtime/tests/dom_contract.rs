@@ -366,7 +366,8 @@ async fn contract_replacechild_single_combined_mutation_record() {
 /// release 实测叶子 append+remove 周期 ~6μs(2026-11 扫描下沉后);
 /// debug profile(cargo test 默认)实测 ~35μs——门设在 100μs,
 /// 结构回退(每族独立扫描复活、跨桥次数成倍膨胀)是 3-10 倍量级,
-/// 必然破线;噪声不会。精确回归测量走 release 活体,harness 管结构。
+/// 必然破线;采用 5 组独立窗口取最小值以过滤 GitHub 共享 Linux runner
+/// 宿主机短时 CPU steal 抖动,同时不放宽真实结构性回退门槛。
 #[test]
 fn contract_perf_leaf_mutation_cycle() {
     let mut rt = setup_runtime(r#"<html><body></body></html>"#);
@@ -378,21 +379,27 @@ fn contract_perf_leaf_mutation_cycle() {
                 const probe = document.createElement('span');
                 probe.textContent = 'x';
                 for (let i = 0; i < 500; i++) { parent.appendChild(probe); parent.removeChild(probe); }
-                const t0 = performance.now();
-                for (let i = 0; i < 2000; i++) { parent.appendChild(probe); parent.removeChild(probe); }
-                return (performance.now() - t0) / 2000;
+                let bestMsPerOp = Infinity;
+                for (let w = 0; w < 5; w++) {
+                    const t0 = performance.now();
+                    for (let i = 0; i < 1000; i++) { parent.appendChild(probe); parent.removeChild(probe); }
+                    const perOp = (performance.now() - t0) / 1000;
+                    if (perOp < bestMsPerOp) bestMsPerOp = perOp;
+                }
+                return bestMsPerOp;
             })()"#,
         )
         .unwrap();
     let us = us.as_f64().unwrap_or(f64::MAX) * 1000.0;
     assert!(
         us < 100.0,
-        "leaf append+remove cycle {us:.1}us exceeds the 100us contract ceiling (debug baseline ~35us, release ~6us)"
+        "leaf append+remove cycle best-of-5 {us:.1}us exceeds the 100us contract ceiling (debug baseline ~35us, release ~6us)"
     );
 }
 
 /// 子树周期 release 基线 ~9.5μs、debug 实测 ~310μs(含每轮建树的
-/// createElement 成本);门设 800μs,同样只捕结构性灾难。
+/// createElement 成本);门设 800μs,同样采用 5 组窗口取最小值过滤共享
+/// runner 调度毛刺、只捕结构性灾难。
 #[test]
 fn contract_perf_subtree_mutation_cycle() {
     let mut rt = setup_runtime(r#"<html><body></body></html>"#);
@@ -413,17 +420,22 @@ fn contract_perf_subtree_mutation_cycle() {
                     w.appendChild(s);
                     return w;
                 };
-                for (let i = 0; i < 200; i++) { const n = mk(); parent.appendChild(n); parent.removeChild(n); }
-                const t0 = performance.now();
-                for (let i = 0; i < 800; i++) { const n = mk(); parent.appendChild(n); parent.removeChild(n); }
-                return (performance.now() - t0) / 800;
+                for (let i = 0; i < 150; i++) { const n = mk(); parent.appendChild(n); parent.removeChild(n); }
+                let bestMsPerOp = Infinity;
+                for (let w = 0; w < 5; w++) {
+                    const t0 = performance.now();
+                    for (let i = 0; i < 300; i++) { const n = mk(); parent.appendChild(n); parent.removeChild(n); }
+                    const perOp = (performance.now() - t0) / 300;
+                    if (perOp < bestMsPerOp) bestMsPerOp = perOp;
+                }
+                return bestMsPerOp;
             })()"#,
         )
         .unwrap();
     let us = us.as_f64().unwrap_or(f64::MAX) * 1000.0;
     assert!(
         us < 800.0,
-        "subtree append+remove cycle {us:.1}us exceeds the 800us contract ceiling (debug baseline ~310us, release ~9.5us)"
+        "subtree append+remove cycle best-of-5 {us:.1}us exceeds the 800us contract ceiling (debug baseline ~310us, release ~9.5us)"
     );
 }
 

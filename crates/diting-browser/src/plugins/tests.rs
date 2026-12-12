@@ -32,6 +32,7 @@ fn reserved_paths_are_rejected() {
         "/health",
         "/status",
         "/doctor",
+        "/engines",
         "/plugins",
         "/plugins/foo",
         "/json",
@@ -53,6 +54,66 @@ fn reserved_paths_are_rejected() {
 }
 
 #[test]
+fn builtin_routes_require_explicit_override_and_native_search_is_protected() {
+    for builtin in [
+        "/fetch",
+        "/search",
+        "/v1/scrape",
+        "/flow/run",
+        "/session/create",
+        "/session",
+        "/render",
+        "/pdf",
+        "/video",
+    ] {
+        let m = sample_manifest("demo", builtin);
+        assert!(
+            validate_manifest(m, Path::new("/tmp"), Some("demo")).is_err(),
+            "built-in route {builtin} without override:true must be rejected"
+        );
+    }
+
+    // Prefix `/flow` would shadow `/flow/run`, so it must also require override:true.
+    let m_prefix_flow = sample_manifest("demo", "/flow");
+    assert!(validate_manifest(m_prefix_flow, Path::new("/tmp"), Some("demo")).is_err());
+
+    // Exact `/flow/install` (used by overlay) does not overlap `/flow/run`, so override:false is valid.
+    let m_flow_install: PluginManifest = serde_json::from_value(json!({
+        "protocol_version": 1,
+        "id": "overlay",
+        "version": "0.1.0",
+        "command": "echo",
+        "routes": [
+            { "path": "/flow/install", "methods": ["POST"], "match": "exact" },
+            { "path": "/flow/run", "methods": ["POST"], "match": "exact", "override": true }
+        ]
+    }))
+    .unwrap();
+    assert!(validate_manifest(m_flow_install, Path::new("/tmp"), Some("overlay")).is_ok());
+
+    // Native search engines cannot be claimed by plugins; custom additive names are allowed.
+    for native in [
+        "baidu",
+        "bing",
+        "sogou",
+        "wikipedia",
+        "arxiv",
+        "github",
+        "huggingface",
+    ] {
+        let mut m = sample_manifest("demo", "/ext");
+        m.search_providers = vec![native.into()];
+        assert!(
+            validate_manifest(m, Path::new("/tmp"), Some("demo")).is_err(),
+            "native search engine {native} must not be claimable by a plugin"
+        );
+    }
+    let mut m_custom = sample_manifest("demo", "/ext");
+    m_custom.search_providers = vec!["corp_kb".into()];
+    assert!(validate_manifest(m_custom, Path::new("/tmp"), Some("demo")).is_ok());
+}
+
+#[test]
 fn manifest_rejects_bad_version_and_path_traversal() {
     let mut m = sample_manifest("demo", "/ext");
     m.protocol_version = 2;
@@ -68,6 +129,18 @@ fn manifest_rejects_bad_version_and_path_traversal() {
 
     let m = sample_manifest("demo", "/ext");
     assert!(validate_manifest(m, Path::new("/tmp"), Some("other_dir")).is_err());
+
+    let mut m_min_ok = sample_manifest("demo", "/ext");
+    m_min_ok.min_diting_version = Some("0.13.0".to_string());
+    assert!(validate_manifest(m_min_ok, Path::new("/tmp"), Some("demo")).is_ok());
+
+    let mut m_min_future = sample_manifest("demo", "/ext");
+    m_min_future.min_diting_version = Some("99.0.0".to_string());
+    assert!(validate_manifest(m_min_future, Path::new("/tmp"), Some("demo")).is_err());
+
+    let mut m_min_bad = sample_manifest("demo", "/ext");
+    m_min_bad.min_diting_version = Some("not-a-semver".to_string());
+    assert!(validate_manifest(m_min_bad, Path::new("/tmp"), Some("demo")).is_err());
 }
 
 #[test]
@@ -319,4 +392,103 @@ server.serve_forever()
 
     mgr.shutdown_all().await;
     assert_eq!(mgr.slots[0].status_label().await, "idle");
+}
+
+#[tokio::test]
+async fn e2e_additive_plugin_search_provider_dispatches_via_do_search() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pdir = tmp.path().join("corp_kb_plugin");
+    std::fs::create_dir_all(&pdir).unwrap();
+
+    let py_script = r#"
+import http.server, json, os, threading
+
+bind = os.environ["DITING_PLUGIN_BIND"]
+host, port = bind.rsplit(":", 1)
+token = os.environ["DITING_PLUGIN_TOKEN"]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def _auth_ok(self):
+        return self.headers.get("X-Diting-Plugin-Token") == token
+    def do_GET(self):
+        if self.path == "/_plugin/health":
+            self._json(200, {"ok": True, "id": "corp_kb_plugin", "version": "0.1.0", "protocol_version": 1})
+            return
+        self._json(404, {"error": "not_found"})
+    def do_POST(self):
+        if not self._auth_ok():
+            self._json(401, {"error": "unauthorized"})
+            return
+        if self.path == "/_plugin/shutdown":
+            self._json(200, {"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        if self.path == "/_plugin/search":
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            q = req.get("query", "")
+            provider = req.get("provider", "")
+            self._json(200, {
+                "results": [
+                    {
+                        "title": f"KB doc for {q}",
+                        "url": "https://kb.example.internal/doc/42",
+                        "snippet": f"Internal hit from {provider}",
+                        "extra": {"doc_id": 42}
+                    }
+                ]
+            })
+            return
+        self._json(404, {"error": "not_found"})
+    def _json(self, code, obj):
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+server = http.server.ThreadingHTTPServer((host, int(port)), Handler)
+server.serve_forever()
+"#;
+    std::fs::write(pdir.join("server.py"), py_script).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        serde_json::to_string_pretty(&json!({
+            "protocol_version": 1,
+            "id": "corp_kb_plugin",
+            "version": "0.1.0",
+            "command": "python3",
+            "args": ["server.py"],
+            "activation": "on_demand",
+            "search_providers": ["corp_kb"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let specs = discover_plugins(tmp.path(), None).unwrap();
+    let mgr = PluginManager::from_specs(specs, "http://127.0.0.1:18089".to_string());
+    let empty_reg = crate::search::SearchEngineRegistry::with_engines(Vec::new());
+
+    let req: crate::SearchRequest = serde_json::from_value(json!({
+        "q": "diting architecture",
+        "engines": ["corp_kb"],
+        "max_results": 5
+    }))
+    .unwrap();
+    let resp = crate::server::do_search_with_registry_and_plugins(&empty_reg, Some(&mgr), req)
+        .await
+        .unwrap();
+    assert_eq!(resp.number_of_results, 1);
+    assert_eq!(resp.results[0].url, "https://kb.example.internal/doc/42");
+    assert_eq!(resp.results[0].engines, vec!["corp_kb"]);
+    assert_eq!(
+        resp.results[0].js_extract_result,
+        Some(json!({"doc_id": 42}))
+    );
+
+    mgr.shutdown_all().await;
 }

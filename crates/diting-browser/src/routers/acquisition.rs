@@ -382,9 +382,10 @@ pub struct SearchResponse {
 }
 
 /// Engine health rows shared by /doctor and /engines: name, categories
-/// served, live suspension state and stacked CAPTCHA count.
+/// served, live suspension state and stacked CAPTCHA count, plus any additive
+/// out-of-process plugin `search_providers`.
 pub(crate) async fn search_engine_rows() -> Vec<serde_json::Value> {
-    server::search_engine_health()
+    let mut rows: Vec<serde_json::Value> = server::search_engine_health()
         .await
         .into_iter()
         .map(|e| {
@@ -399,7 +400,30 @@ pub(crate) async fn search_engine_rows() -> Vec<serde_json::Value> {
                 "available": e.available,
             })
         })
-        .collect()
+        .collect();
+    if let Some(mgr) = crate::plugins::global_plugins() {
+        for slot in &mgr.slots {
+            if slot.spec.manifest.search_providers.is_empty() {
+                continue;
+            }
+            let status = slot.status_label().await;
+            let available = status != "degraded";
+            for provider in &slot.spec.manifest.search_providers {
+                rows.push(serde_json::json!({
+                    "name": provider,
+                    "categories": ["general", "plugin"],
+                    "suspended": false,
+                    "suspend_remaining_secs": serde_json::Value::Null,
+                    "captcha_count": 0,
+                    "transient_streak": 0,
+                    "on_probation": false,
+                    "available": available,
+                    "plugin": slot.spec.manifest.id,
+                }));
+            }
+        }
+    }
+    rows
 }
 
 /// GET /engines: the search-engine vocabulary for /search's `engines` filter

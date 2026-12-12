@@ -28,6 +28,10 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "cssparser"
         update-types: ["version-update:semver-major"]
+      # Exact-pinned in crates/diting_js/Cargo.toml (`=0.10.0-rc.21` hazmat API
+      # and `=152.2.0` rusty_v8 archive); cargo-minor bumps break compilation.
+      - dependency-name: "rsa"
+      - dependency-name: "v8"
 
   - package-ecosystem: github-actions
     directory: /

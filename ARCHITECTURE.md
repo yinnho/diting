@@ -229,9 +229,28 @@ shared semantic identity is not.
 
 Large product modules split by responsibility, not by mechanical line count:
 session actor/state/interaction/record, acquisition routes, output routes,
-search engines, CDP protocol domains. A split must preserve behavior and make
-the owner easier to name; it must not scatter one algorithm across files just
-to satisfy a metric.
+search engines, CDP protocol domains, out-of-process plugin supervision. A
+split must preserve behavior and make the owner easier to name; it must not
+scatter one algorithm across files just to satisfy a metric.
+
+### D5 — Native single-binary core vs. out-of-process plugins
+
+Diting's three product pillars — **Eyes** (`search/*` metasearch, `/fetch`,
+`/v1/scrape`), **Hands** (`/session/*`, `/flow/run`, `account`, and generic
+`diting_page::page::net_watch` rules), and **Mouth** (`diting_authoring`:
+`/render`, `/render_markdown`, `/pdf`, `/video`) — are native first-party
+capabilities of the single `diting` binary. Do not split built-in search
+engines, acquisition endpoints, panel/DRM integration, or `diting_authoring`
+out into external plugin binaries.
+
+The out-of-process plugin host (`crates/diting-browser/src/plugins/`,
+specified in `PLUGIN_PROTOCOL.md`) exists strictly for **optional external or
+private extensions** (such as custom enterprise search sources via additive
+`search_providers`, or closed-source commercial integrations distributed
+separately from the open-source repository). Built-in native search engine
+names are protected from plugin shadowing, and built-in non-reserved HTTP
+routes reject plugin wrapping unless `"override": true` is declared
+explicitly.
 
 ## 5. Runtime, interaction, generated, and asset boundaries
 

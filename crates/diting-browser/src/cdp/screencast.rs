@@ -5,7 +5,9 @@
 //! `sessionId` so clients awaiting a fresh published frame (e.g. layout-policy)
 //! receive valid encoded bytes and metadata without needing extra `Hub` fields.
 
+#[cfg(feature = "screenshot")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "screenshot")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -13,6 +15,7 @@ use serde_json::{json, Value};
 use super::params::{number, optional_integer, optional_number, optional_string};
 use super::{ack, ok, page_of, Failure, Out, SharedHub};
 
+#[cfg(feature = "screenshot")]
 static NEXT_FRAME_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn is_handled(method: &str) -> bool {

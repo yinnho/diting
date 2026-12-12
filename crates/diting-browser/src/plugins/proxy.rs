@@ -214,7 +214,6 @@ pub async fn plugin_docs_handler(
 }
 
 /// Dispatch a search query to a plugin implementing `POST /_plugin/search`.
-#[allow(dead_code)]
 pub async fn search_via_plugin(
     mgr: &PluginManager,
     provider: &str,

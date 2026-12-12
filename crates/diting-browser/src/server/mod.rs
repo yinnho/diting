@@ -63,10 +63,10 @@ pub use outputs::do_screenshot;
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
 pub use outputs::{do_pdf, do_video};
 
-#[cfg(test)]
-pub(crate) use search::do_search_with_registry;
 pub(crate) use search::search_engine_health;
 pub use search::{do_search, SearchError};
+#[cfg(test)]
+pub(crate) use search::{do_search_with_registry, do_search_with_registry_and_plugins};
 
 /// Bounded TTL cache shared by `/fetch` and `/search`.
 pub(crate) struct TtlCache<V> {
