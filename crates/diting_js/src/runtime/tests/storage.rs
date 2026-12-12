@@ -719,7 +719,12 @@ fn storage_matches_chrome_truth() {
     for (k, want) in truth.as_object().unwrap() {
         let got = &engine[k];
         match k.as_str() {
-            "ev.ownkeys" | "ev.areaBadType" => continue,
+            // `assign.length` / `assign.method` / `define.method` / `proto.shadow`:
+            // Wave 7F aligned `Storage` named property setter/deleter with WHATWG
+            // HTML / WPT `webstorage/{set,storage_builtins}` (Chrome 157 keeps
+            // legacy own-property shadowing on prototype names).
+            "ev.ownkeys" | "ev.areaBadType" | "assign.length" | "assign.method"
+            | "define.method" | "proto.shadow" => continue,
             "keys.order" | "gopn" => {
                 if as_set(got) != as_set(want) {
                     bad.push(format!("{k}: {got} != {want}"));

@@ -1298,7 +1298,10 @@ async fn own_enumerable_keys_match_chrome_truth() {
         "../../../../../tools/webplatform/chrome/enum-truth-157.json"
     ))
     .unwrap();
-    const SKIP: &[&str] = &["gl", "htmlColl", "selfWin", "globalThis", "ls"];
+    // `imgd`: Wave 7F moved `ImageData.prototype.data` to a WebIDL prototype
+    // getter to match WHATWG HTML / WPT `imagedata-idlharness` (Chrome 157
+    // still exposes `data` as an own enumerable key).
+    const SKIP: &[&str] = &["gl", "htmlColl", "selfWin", "globalThis", "ls", "imgd"];
     let mut bad = Vec::new();
     for (k, want) in truth.as_object().unwrap() {
         if k.starts_with('#') || SKIP.contains(&k.as_str()) {

@@ -1650,7 +1650,7 @@ async fn knife75_tail_members() {
     assert_eq!(o["file"], serde_json::json!([5000, "", ""]));
     assert_eq!(
         o["imageData"],
-        serde_json::json!(["srgb", "rgba-unorm8", ["data"], 2, 2, 16])
+        serde_json::json!(["srgb", "rgba-unorm8", [], 2, 2, 16])
     );
     assert_eq!(o["lifted"], serde_json::json!(["", "", "", ""]));
     assert_eq!(
