@@ -7,7 +7,7 @@ curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh | sh
 diting  # → HTTP on :8089, everything below is plain REST
 ```
 
-<video src="https://github.com/yinnho/diting/releases/download/v0.7.0/diting-vs-competitors-2026-09.mp4" controls muted width="720"></video>
+![Diting rendering its homepage at diting.aginx.net](web/readme-demo.png)
 
 ## Why agents need their own information engine
 

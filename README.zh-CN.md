@@ -18,9 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh | sh
 diting  # → HTTP 服务在 :8089，以下全部是普通 REST
 ```
 
-<video src="https://github.com/yinnho/diting/releases/download/v0.7.0/diting-vs-competitors-2026-09.mp4" controls muted width="720"></video>
-
-*历史片段，素材来自 [v0.7.0](https://github.com/yinnho/diting/releases/tag/v0.7.0) 发布资产。2026-09 历史自测对比（好网络）：出文本快 7.6 倍（弱网 5.4 倍）、内存省约 10 倍。*
+![Diting 渲染的官网首页 diting.aginx.net](web/readme-demo.png)
 
 ## 为什么 agent 需要自己的信息引擎
 
