@@ -12,7 +12,7 @@ version = "0.13.0"
 
 [workspace]
 members = ["crates/diting-browser", "crates/diting", "crates/diting_authoring",
-           "crates/diting_html2md",
+           "crates/diting-plugin-authoring", "crates/diting_html2md",
            # 引擎本体（#58 拆包）：门面 crates/diting 只 re-export
            "crates/diting_env", "crates/diting_dom", "crates/diting_css", "crates/diting_layout",
            "crates/diting_net", "crates/diting_js", "crates/diting_page",

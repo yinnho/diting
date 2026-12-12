@@ -770,6 +770,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "diting-plugin-authoring"
+version = "0.13.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "diting",
+ "diting_authoring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "diting_authoring"
 version = "0.13.0"
 dependencies = [

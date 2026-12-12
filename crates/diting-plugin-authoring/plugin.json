@@ -1,0 +1,21 @@
+{
+  "protocol_version": 1,
+  "id": "authoring",
+  "version": "0.13.0",
+  "description": "Document & media authoring plugin: /render, /render_markdown, /pdf (PDF/PNG/PPTX/DOCX), and /video",
+  "min_diting_version": "0.13.0",
+  "command": "./diting-plugin-authoring",
+  "args": [],
+  "activation": "on_demand",
+  "startup_timeout_ms": 5000,
+  "idle_timeout_secs": 300,
+  "routes": [
+    { "path": "/render", "methods": ["POST"], "match": "exact", "override": true, "timeout_secs": 60 },
+    { "path": "/render_markdown", "methods": ["POST"], "match": "exact", "override": true, "timeout_secs": 60 },
+    { "path": "/pdf", "methods": ["POST"], "match": "exact", "override": true, "timeout_secs": 180 },
+    { "path": "/video", "methods": ["POST"], "match": "exact", "override": true, "timeout_secs": 300 }
+  ],
+  "docs": {
+    "readme": "README.md"
+  }
+}
