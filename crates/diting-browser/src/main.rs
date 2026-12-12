@@ -519,7 +519,7 @@ async fn main() -> anyhow::Result<()> {
     // LAN/container deployments set DITING_BIND explicitly.
     let bind_addr = std::env::var("DITING_BIND").unwrap_or_else(|_| "127.0.0.1:8089".to_string());
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    let host_url = format!("http://{}", listener.local_addr()?);
+    let host_url = plugins::loopback_host_url(listener.local_addr()?);
     let plugin_mgr = plugins::init_plugins(host_url).map_err(anyhow::Error::msg)?;
 
     let plugin_introspection = Router::new()
@@ -535,9 +535,12 @@ async fn main() -> anyhow::Result<()> {
 
     let auth_gate_on = auth_token.is_some();
     let app = match auth_token {
-        Some(t) => app.layer(axum::middleware::from_fn(move |req, next| {
-            auth::gate(t.clone(), req, next)
-        })),
+        Some(t) => {
+            let pm = plugin_mgr.clone();
+            app.layer(axum::middleware::from_fn(move |req, next| {
+                auth::gate_with_plugins(t.clone(), Some(pm.clone()), req, next)
+            }))
+        }
         // No token: a web page in the user's browser must not be able to
         // drive the open face via CSRF or DNS rebinding (Host/Origin guard).
         None if !host_guard::disabled_by_env() => {

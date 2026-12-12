@@ -1028,8 +1028,6 @@ async fn run_flow_inner(
     session_id: Option<String>,
     step_starts: StepStarts,
 ) -> Value {
-    // ticket — it stops here instead of executing.
-    // 无票据（dump 副本/伪造文档）→ 拒。
     let run_started = std::time::Instant::now();
     let mut vars = effective_vars(flow, call_vars);
     if let Some(err) = validate_flow_args(flow, &vars) {
@@ -1188,6 +1186,23 @@ async fn run_flow_inner(
             .await
         }
     };
+
+    // If the flow document declares net-watch rules (`net_watch` or shorthand
+    // `signatures`), arm them on the target session before step 0 so newly
+    // created sessions record hits without requiring a separate pre-run call.
+    if let Some(rules) = flow
+        .get("net_watch")
+        .or_else(|| flow.get("signatures"))
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        let rules_val = rules.clone();
+        let _ = mgr
+            .send(&sid, |reply| SessionCommand::SetNetWatch {
+                rules: rules_val,
+                reply,
+            })
+            .await;
+    }
 
     let mut saved = Map::new();
     let mut last_url = Value::Null;

@@ -1,16 +1,17 @@
 //! Out-of-process plugin lifecycle supervisor: eager/on-demand spawning,
 //! health polling, idle reaping, crash backoff, and graceful shutdown.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use http_body_util::Empty;
+use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
@@ -47,6 +48,8 @@ pub struct PluginSlot {
     pub host_token: String,
     pub data_dir: PathBuf,
     pub state: Mutex<SlotState>,
+    pub restart_count: AtomicU64,
+    pub last_error: Mutex<Option<String>>,
     restart_times: Mutex<Vec<Instant>>,
 }
 
@@ -54,7 +57,8 @@ impl PluginSlot {
     pub async fn status_label(&self) -> &'static str {
         let mut st = self.state.lock().await;
         if let SlotState::Running { child, .. } = &mut *st {
-            if let Ok(Some(_)) = child.try_wait() {
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                *self.last_error.lock().await = Some(format!("process exited ({exit_status})"));
                 *st = SlotState::Idle;
                 return "idle";
             }
@@ -66,12 +70,15 @@ impl PluginSlot {
             SlotState::Degraded { .. } => "degraded",
         }
     }
+
+    pub async fn last_error_snapshot(&self) -> Option<String> {
+        self.last_error.lock().await.clone()
+    }
 }
 
 pub struct PluginManager {
     pub slots: Vec<Arc<PluginSlot>>,
     pub host_url: String,
-    host_tokens: HashSet<String>,
 }
 
 fn gen_token() -> String {
@@ -83,18 +90,15 @@ impl PluginManager {
         Arc::new(Self {
             slots: Vec::new(),
             host_url,
-            host_tokens: HashSet::new(),
         })
     }
 
     pub fn from_specs(specs: Vec<LoadedPluginSpec>, host_url: String) -> Arc<Self> {
         let data_root = default_plugin_data_root();
         let mut slots = Vec::with_capacity(specs.len());
-        let mut host_tokens = HashSet::with_capacity(specs.len());
         for spec in specs {
             let plugin_token = gen_token();
             let host_token = gen_token();
-            host_tokens.insert(host_token.clone());
             let data_dir = data_root.join(&spec.manifest.id);
             let routes_summary: Vec<String> = spec
                 .manifest
@@ -122,18 +126,20 @@ impl PluginManager {
                 host_token,
                 data_dir,
                 state: Mutex::new(SlotState::Idle),
+                restart_count: AtomicU64::new(0),
+                last_error: Mutex::new(None),
                 restart_times: Mutex::new(Vec::new()),
             }));
         }
-        Arc::new(Self {
-            slots,
-            host_url,
-            host_tokens,
-        })
+        Arc::new(Self { slots, host_url })
     }
 
     pub fn is_valid_host_token(&self, token: &str) -> bool {
-        !token.is_empty() && self.host_tokens.contains(token)
+        !token.is_empty()
+            && self
+                .slots
+                .iter()
+                .any(|s| crate::auth::token_eq(&s.host_token, token))
     }
 
     pub fn match_route(&self, method: &str, path: &str) -> Option<(Arc<PluginSlot>, PluginRoute)> {
@@ -190,40 +196,57 @@ impl PluginManager {
 
     pub async fn ensure_running(&self, slot: &Arc<PluginSlot>) -> Result<u16, String> {
         let mut st = slot.state.lock().await;
+        let mut was_crash_restart = false;
         match &mut *st {
             SlotState::Running {
                 port,
                 child,
                 last_used,
-            } => {
-                if child.try_wait().ok().flatten().is_none() {
+            } => match child.try_wait() {
+                Ok(None) => {
                     *last_used = Instant::now();
                     return Ok(*port);
                 }
-                tracing::warn!(plugin = %slot.spec.manifest.id, "plugin process exited; restarting");
-                *st = SlotState::Idle;
-            }
+                Ok(Some(exit_status)) => {
+                    tracing::warn!(
+                        plugin = %slot.spec.manifest.id,
+                        status = %exit_status,
+                        "plugin process exited unexpectedly; restarting"
+                    );
+                    *slot.last_error.lock().await = Some(format!("process exited ({exit_status})"));
+                    was_crash_restart = true;
+                    *st = SlotState::Idle;
+                }
+                Err(_) => {
+                    was_crash_restart = true;
+                    *st = SlotState::Idle;
+                }
+            },
             SlotState::Degraded { reason } => {
                 return Err(reason.clone());
             }
             SlotState::Idle => {}
         }
 
-        if slot.spec.manifest.activation == ActivationMode::Eager {
+        {
             let mut times = slot.restart_times.lock().await;
             let now = Instant::now();
             times.retain(|t| now.duration_since(*t).as_secs() < MAX_RESTARTS_WINDOW_SECS);
             if times.len() >= MAX_RESTARTS_IN_WINDOW {
                 let reason = format!(
-                    "exceeded {} restarts in {}s",
+                    "exceeded {} spawn attempts in {}s",
                     MAX_RESTARTS_IN_WINDOW, MAX_RESTARTS_WINDOW_SECS
                 );
+                *slot.last_error.lock().await = Some(reason.clone());
                 *st = SlotState::Degraded {
                     reason: reason.clone(),
                 };
                 return Err(reason);
             }
             times.push(now);
+        }
+        if was_crash_restart {
+            slot.restart_count.fetch_add(1, Ordering::Relaxed);
         }
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -252,13 +275,18 @@ impl PluginManager {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|e| {
-            format!(
-                "spawn plugin '{}' ({}): {e}",
-                slot.spec.manifest.id,
-                slot.spec.resolved_command.display()
-            )
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!(
+                    "spawn plugin '{}' ({}): {e}",
+                    slot.spec.manifest.id,
+                    slot.spec.resolved_command.display()
+                );
+                *slot.last_error.lock().await = Some(msg.clone());
+                return Err(msg);
+            }
+        };
 
         if let Some(stderr) = child.stderr.take() {
             let pid = slot.spec.manifest.id.clone();
@@ -274,12 +302,15 @@ impl PluginManager {
             Instant::now() + Duration::from_millis(slot.spec.manifest.startup_timeout_ms);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!(
+                let msg = format!(
                     "plugin '{}' exited during startup ({status})",
                     slot.spec.manifest.id
-                ));
+                );
+                *slot.last_error.lock().await = Some(msg.clone());
+                return Err(msg);
             }
-            if probe_health(port, &slot.plugin_token).await {
+            if probe_health(port, &slot.plugin_token, &slot.spec.manifest.id).await {
+                *slot.last_error.lock().await = None;
                 *st = SlotState::Running {
                     port,
                     child,
@@ -289,10 +320,12 @@ impl PluginManager {
             }
             if Instant::now() >= deadline {
                 let _ = child.kill().await;
-                return Err(format!(
+                let msg = format!(
                     "plugin '{}' did not become healthy within {}ms",
                     slot.spec.manifest.id, slot.spec.manifest.startup_timeout_ms
-                ));
+                );
+                *slot.last_error.lock().await = Some(msg.clone());
+                return Err(msg);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -314,6 +347,10 @@ impl PluginManager {
                 if let SlotState::Running { port, child, .. } =
                     std::mem::replace(&mut *st, SlotState::Idle)
                 {
+                    // Reset spawn-window budget on clean idle reap so repeated
+                    // normal on-demand cold starts within 60s are never counted
+                    // as crashes.
+                    slot.restart_times.lock().await.clear();
                     drop(st);
                     tracing::info!(plugin = %slot.spec.manifest.id, "stopping idle on-demand plugin");
                     stop_child(port, &slot.plugin_token, child).await;
@@ -335,7 +372,7 @@ impl PluginManager {
     }
 }
 
-async fn probe_health(port: u16, token: &str) -> bool {
+async fn probe_health(port: u16, token: &str, expected_id: &str) -> bool {
     let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await else {
         return false;
     };
@@ -355,10 +392,31 @@ async fn probe_health(port: u16, token: &str) -> bool {
     else {
         return false;
     };
-    matches!(
-        tokio::time::timeout(Duration::from_millis(500), sender.send_request(req)).await,
-        Ok(Ok(resp)) if resp.status().is_success()
-    )
+    let Ok(Ok(resp)) =
+        tokio::time::timeout(Duration::from_millis(500), sender.send_request(req)).await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(Ok(collected)) =
+        tokio::time::timeout(Duration::from_millis(500), resp.into_body().collect()).await
+    else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&collected.to_bytes()) else {
+        return false;
+    };
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if let Some(reported_id) = v.get("id").and_then(Value::as_str) {
+        if reported_id != expected_id {
+            return false;
+        }
+    }
+    true
 }
 
 async fn stop_child(port: u16, token: &str, mut child: Child) {

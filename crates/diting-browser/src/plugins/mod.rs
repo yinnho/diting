@@ -11,6 +11,7 @@ pub mod supervisor;
 mod tests;
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
 pub use proxy::{plugin_docs_handler, plugins_list_handler, proxy_middleware};
@@ -20,6 +21,18 @@ static GLOBAL_PLUGINS: OnceLock<Arc<PluginManager>> = OnceLock::new();
 
 pub fn global_plugins() -> Option<&'static Arc<PluginManager>> {
     GLOBAL_PLUGINS.get()
+}
+
+/// Normalize a bound listener socket address into a connectable loopback URL
+/// for local plugin subprocesses (wildcard IPv4/IPv6 binds resolve to
+/// localhost so Windows and loopback guards connect cleanly).
+pub fn loopback_host_url(addr: SocketAddr) -> String {
+    let connect_ip = match addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    };
+    format!("http://{}", SocketAddr::new(connect_ip, addr.port()))
 }
 
 fn plugins_disabled_by_env() -> bool {

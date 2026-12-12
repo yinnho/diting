@@ -191,6 +191,110 @@ fn net_watch_matches_url_status_body_and_drains() {
     let drained = nw.take_hits_json();
     assert_eq!(drained.len(), 2);
     assert!(nw.peek_hits_json().is_empty());
+
+    // Shorthand flow signature format (`contains` + `status` without `id`)
+    // plus redirected final_url deduplication.
+    let armed_shorthand = nw.set_rules_json(&json!([
+        {
+            "contains": "success.htm?primaryId=",
+            "status": 200,
+            "body_contains": "published"
+        }
+    ]));
+    assert_eq!(armed_shorthand, 1);
+    nw.observe_pair(
+        "https://seller.test/submit.htm",
+        "https://seller.test/success.htm?primaryId=99",
+        200,
+        Some(b"{\"state\":\"published\"}"),
+    );
+    let hits = nw.take_hits_json();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["rule_id"], "sig_0");
+    assert_eq!(
+        hits[0]["url"],
+        "https://seller.test/success.htm?primaryId=99"
+    );
+
+    // `observe_redirect_only` fires only when initial_url did NOT already match.
+    nw.observe(
+        "https://seller.test/submit.htm",
+        200,
+        Some(b"{\"state\":\"published\"}"),
+    );
+    nw.observe_redirect_only(
+        "https://seller.test/submit.htm",
+        "https://seller.test/success.htm?primaryId=100",
+        200,
+        Some(b"{\"state\":\"published\"}"),
+    );
+    assert_eq!(nw.take_hits_json().len(), 1);
+
+    nw.observe(
+        "https://seller.test/success.htm?primaryId=101",
+        200,
+        Some(b"{\"state\":\"published\"}"),
+    );
+    nw.observe_redirect_only(
+        "https://seller.test/success.htm?primaryId=101",
+        "https://seller.test/success.htm?primaryId=101&step=2",
+        200,
+        Some(b"{\"state\":\"published\"}"),
+    );
+    assert_eq!(
+        nw.take_hits_json().len(),
+        1,
+        "must not double-count when initial_url already matched"
+    );
+}
+
+#[tokio::test]
+async fn wildcard_bind_loopback_and_auth_gate_permit_plugin_host_callbacks() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let v4_url = super::loopback_host_url(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8089));
+    assert!(v4_url.ends_with(&format!("{}:8089", Ipv4Addr::LOCALHOST)));
+    let v6_url = super::loopback_host_url(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8089));
+    assert!(v6_url.ends_with(&format!("[{}]:8089", Ipv6Addr::LOCALHOST)));
+
+    let spec = validate_manifest(sample_manifest("demo", "/ext"), Path::new("/tmp"), None).unwrap();
+    let mgr = PluginManager::from_specs(vec![spec], v4_url);
+    let valid_host_token = mgr.slots[0].host_token.clone();
+    let expected = "t-ok-0123456789abcdef".to_string();
+    let pm = mgr.clone();
+
+    let app = Router::new()
+        .route("/session/s1/net-watch", post(|| async { "armed" }))
+        .layer(axum::middleware::from_fn(move |req, next| {
+            crate::auth::gate_with_plugins(expected.clone(), Some(pm.clone()), req, next)
+        }));
+
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/session/s1/net-watch")
+                .header(HDR_HOST_TOKEN, "spoofed")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+    let ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/session/s1/net-watch")
+                .header(HDR_HOST_TOKEN, valid_host_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
 }
 
 #[tokio::test]

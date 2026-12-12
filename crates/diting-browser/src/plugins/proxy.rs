@@ -110,6 +110,12 @@ async fn forward_to_plugin(
 
     let (mut parts, body) = req.into_parts();
     parts.headers.remove(HeaderName::from_static("host"));
+    parts
+        .headers
+        .remove(HeaderName::from_static(HDR_HOST_TOKEN));
+    parts
+        .headers
+        .remove(HeaderName::from_static(HDR_BYPASS_PLUGIN));
     if let Ok(hv) = HeaderValue::from_str(&format!("127.0.0.1:{port}")) {
         parts.headers.insert(HeaderName::from_static("host"), hv);
     }
@@ -159,6 +165,10 @@ pub async fn plugins_list_handler(State(mgr): State<Arc<PluginManager>>) -> impl
     let mut list = Vec::with_capacity(mgr.slots.len());
     for slot in &mgr.slots {
         let status = slot.status_label().await;
+        let last_error = slot.last_error_snapshot().await;
+        let restart_count = slot
+            .restart_count
+            .load(std::sync::atomic::Ordering::Relaxed);
         let m = &slot.spec.manifest;
         list.push(json!({
             "id": m.id,
@@ -167,6 +177,8 @@ pub async fn plugins_list_handler(State(mgr): State<Arc<PluginManager>>) -> impl
             "protocol_version": m.protocol_version,
             "activation": m.activation,
             "status": status,
+            "restart_count": restart_count,
+            "last_error": last_error,
             "binary_sha256": slot.spec.binary_sha256,
             "routes": m.routes,
             "search_providers": m.search_providers,

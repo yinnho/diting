@@ -148,7 +148,7 @@ Plugins declaring `search_providers` implement:
   - Response: `{ "results": [{ "title": "...", "url": "...", "snippet": "...", "extra": {} }] }`
 
 ### 5.3 Introspection & Agent Discovery
-- **`GET /plugins`**: Lists all loaded plugins (`id`, `version`, `status`, `activation`, `routes`, `search_providers`, `has_docs`, `binary_sha256`).
+- **`GET /plugins`**: Lists all loaded plugins (`id`, `version`, `status`, `restart_count`, `last_error`, `activation`, `routes`, `search_providers`, `has_docs`, `binary_sha256`).
 - **`GET /plugins/:id/docs`**: Returns the plugin's `docs.readme` Markdown content for AI Agent discovery.
 
 ---
@@ -157,7 +157,7 @@ Plugins declaring `search_providers` implement:
 
 In addition to all existing Diting endpoints (`/fetch`, `/open`, `/session/*`, `/flow/run`, CDP), Diting provides a generic network-observation primitive usable by any plugin or automation client:
 
-- **`POST /session/:id/net-watch`**: Arm URL/status/body match rules on a session.
+- **`POST /session/:id/net-watch`**: Arm URL/status/body match rules on a session (matches document, subresource, and script-initiated `fetch()` / `XMLHttpRequest` exchanges, including redirected landing URLs and retained response bodies; flow documents declaring a top-level `net_watch` or `signatures` array also arm automatically before step 0 when `POST /flow/run` creates a session).
   ```json
   {
     "rules": [

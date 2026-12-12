@@ -92,8 +92,25 @@ pub fn presented_token(req: &Request) -> Option<String> {
 /// `{"status":"ok"}` and nothing else (#246).
 /// Every other route demands the token; a miss is a 401 that names the
 /// remedy instead of a bare wall.
+#[cfg(test)]
 pub async fn gate(expected: String, req: Request, next: Next) -> Response {
-    let token_ok = presented_token(&req).is_some_and(|t| token_eq(&t, &expected));
+    gate_with_plugins(expected, None, req, next).await
+}
+
+pub async fn gate_with_plugins(
+    expected: String,
+    plugin_mgr: Option<std::sync::Arc<crate::plugins::PluginManager>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let bearer_ok = presented_token(&req).is_some_and(|t| token_eq(&t, &expected));
+    let plugin_host_ok = plugin_mgr.as_ref().is_some_and(|mgr| {
+        req.headers()
+            .get(crate::plugins::supervisor::HDR_HOST_TOKEN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|tok| mgr.is_valid_host_token(tok))
+    });
+    let token_ok = bearer_ok || plugin_host_ok;
     if req.uri().path() == "/health" {
         if token_ok {
             return next.run(req).await;

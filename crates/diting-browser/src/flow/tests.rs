@@ -1197,3 +1197,35 @@ fn parse_whisper_segments_parses_the_stable_shape() {
     // a segment.
     assert!(parse_whisper_segments("[metal] mps graph created").is_empty());
 }
+
+#[tokio::test]
+async fn run_flow_auto_arms_net_watch_on_created_session() {
+    let mut mgr = SessionManager::new();
+    let flow = json!({
+        "create": { "url": "about:blank" },
+        "signatures": [
+            { "contains": "data:text/html", "status": 200, "body_contains": "published_ok" }
+        ],
+        "steps": [
+            { "op": "navigate", "args": { "url": "data:text/html,<html><body>published_ok</body></html>" } }
+        ]
+    });
+    let receipt = run_flow(&mut mgr, &flow, &Map::new(), None).await;
+    assert_eq!(receipt["status"], "ok", "receipt: {receipt}");
+    let sid = receipt["session_id"].as_str().unwrap().to_string();
+    let drained = mgr
+        .send(&sid, |reply| SessionCommand::NetWatchHits {
+            drain: true,
+            reply,
+        })
+        .await
+        .unwrap();
+    let hits = drained["hits"].as_array().unwrap();
+    assert_eq!(
+        hits.len(),
+        1,
+        "flow must arm net-watch before step 0: {drained}"
+    );
+    assert_eq!(hits[0]["rule_id"], "sig_0");
+    assert!(mgr.close_and_wait(&sid).await);
+}

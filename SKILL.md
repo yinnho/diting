@@ -1,9 +1,10 @@
 ---
 name: diting
 description: >
-  Browser engine for AI agents: fetch JS-rendered and Cloudflare-protected
-  pages as clean markdown, run 5-engine aggregated web search (Baidu, Bing,
-  Sogou, WeChat, Google), take screenshots as visual input, extract
+  Information engine for AI agents: fetch JS-rendered and Cloudflare-protected
+  pages as clean markdown, run 21-engine aggregated web search across 7
+  categories (including Baidu, Bing, Sogou, WeChat, DuckDuckGo, GitHub, arXiv),
+  take screenshots as visual input, extract
   structured data from SPAs, and drive multi-step interactions (click, type,
   fill forms, login, paginate) through indexed sessions. One HTTP API from a
   single Rust binary — no Chromium. Playwright can attach over CDP on the
@@ -21,7 +22,7 @@ description: >
   抓取/读取/搜索/截图/登录/填表/翻页/下载.
 ---
 
-# Diting — a browser engine for agents
+# Diting — an information engine for agents
 
 Every capability is one HTTP POST away from a local `diting` process:
 read, search, screenshot, download files, interact, generate
@@ -155,10 +156,10 @@ curl -sS -X POST $BASE/fetch -H "Content-Type: application/json" -d '{
 ## Why diting
 
 - Single Rust binary — no Chromium process and no Docker. Playwright and Puppeteer can attach over CDP; the HTTP routes stay the native API
-- Real TLS fingerprinting (`chrome145` shape / Firefox133 / Safari / Edge; fleet UA Chrome/145) to get
+- Real TLS fingerprinting (`chrome157` shape / Firefox133 / Safari / Edge; fleet UA Chrome/157) to get
   through Cloudflare and other anti-bot defenses
-- 5-engine aggregated search including Baidu, Sogou, and WeChat — the Chinese
-  web is first-class, not an afterthought
+- 21-engine aggregated search across 7 categories (including Baidu, Sogou, and WeChat) — the Chinese
+  web is first-class, not an afterthought, and optional local plugins (`GET /plugins`) can register additive private `search_providers`
 - Stateful sessions (8-min idle keep-alive) with cookie inject/export for
   logged-in workflows
 - Plain HTTP routes — any language, any agent framework, one `curl` away
@@ -181,7 +182,7 @@ curl -sS -X POST $BASE/fetch -H "Content-Type: application/json" -d '{
   blocked. Not for scanning internal networks. `download` follows the same
   policy and saves files to the server's working directory (not the
   client's machine).
-- **Chinese web**: Baidu/Sogou/WeChat 5-engine aggregation + correct CJK
+- **Chinese web**: Baidu/Sogou/WeChat/Hongguo native engines inside 21-engine aggregation + correct CJK
   rendering is a first-class feature, not an afterthought.
 
 ## Security (read before use)

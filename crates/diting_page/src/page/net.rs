@@ -382,6 +382,29 @@ impl Page {
         final_url: String,
         redirects: Vec<diting_net::RedirectHop>,
     ) {
+        let redirect_obs = if self.net_watch.has_rules() {
+            self.network_events.last().and_then(|row| {
+                (row.status > 0 && !final_url.is_empty() && final_url != row.url)
+                    .then(|| (row.url.clone(), row.request_id.clone(), row.status))
+            })
+        } else {
+            None
+        };
+        if let Some((initial_url, req_id, status)) = redirect_obs {
+            let decoded = self.response_bodies.get(&req_id).and_then(|stored| {
+                if stored.base64_encoded {
+                    BASE64.decode(stored.body.as_bytes()).ok()
+                } else {
+                    Some(stored.body.as_bytes().to_vec())
+                }
+            });
+            self.net_watch.observe_redirect_only(
+                &initial_url,
+                &final_url,
+                status,
+                decoded.as_deref(),
+            );
+        }
         if let Some(row) = self.network_events.last_mut() {
             row.final_url = final_url;
             row.redirects = redirects;
@@ -615,8 +638,27 @@ impl Page {
             Some(js) => js.take_js_network_events(),
             None => return,
         };
+        let watch_active = self.net_watch.has_rules();
         for ev in events {
-            self.net_watch.observe(&ev.url, ev.status, None);
+            if watch_active {
+                let body_bytes = self
+                    .js
+                    .as_ref()
+                    .and_then(|js| js.get_network_response_body(&ev.request_id))
+                    .and_then(|stored| {
+                        if stored.base64_encoded {
+                            BASE64.decode(stored.body.as_bytes()).ok()
+                        } else {
+                            Some(stored.body.into_bytes())
+                        }
+                    });
+                self.net_watch.observe_pair(
+                    &ev.url,
+                    &ev.final_url,
+                    ev.status,
+                    body_bytes.as_deref(),
+                );
+            }
             self.network_seq += 1;
             let resource_type = if ev.request_headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("sec-fetch-dest") && v.eq_ignore_ascii_case("font")
