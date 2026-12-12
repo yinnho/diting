@@ -5,12 +5,12 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_set, RawCb,
 };
 use super::range_d1n::{
-    install_range_and_static_range, node_nid, rng_ancestor_nids, rng_check_offset, rng_cmp,
-    rng_node_index, rng_node_length, rng_order, rng_root_nid, rng_same,
+    install_range_and_static_range, rng_check_offset, rng_cmp, rng_node_length, rng_root_nid,
 };
+use super::selection_text_d1n::{is_text_node, node_type, sel_cross_tree_range, sel_plain_text};
 use super::value_families::{build_iface, call_method, is_instance_of_global, seal_iface};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
@@ -22,385 +22,6 @@ pub(crate) fn selection_d1n_external_refs() -> [RawCb; 5] {
         cb_selection_for,
         cb_get_selection,
     ]
-}
-
-fn node_type(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> i32 {
-    get_prop(scope, n, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0)
-}
-
-fn node_name(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> String {
-    get_prop(scope, n, "nodeName")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
-}
-
-fn is_text_node(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> bool {
-    let t = node_type(scope, n);
-    t == 3 || t == 4
-}
-
-fn sel_is_block(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> bool {
-    if node_type(scope, n) != 1 {
-        return false;
-    }
-    let t = node_name(scope, n);
-    matches!(
-        t.as_str(),
-        "DIV"
-            | "P"
-            | "UL"
-            | "OL"
-            | "LI"
-            | "DL"
-            | "DT"
-            | "DD"
-            | "TABLE"
-            | "SECTION"
-            | "ARTICLE"
-            | "ASIDE"
-            | "HEADER"
-            | "FOOTER"
-            | "MAIN"
-            | "NAV"
-            | "BLOCKQUOTE"
-            | "PRE"
-            | "FIGURE"
-            | "FIGCAPTION"
-            | "FORM"
-            | "FIELDSET"
-            | "ADDRESS"
-            | "DETAILS"
-            | "SUMMARY"
-            | "BODY"
-            | "HTML"
-    ) || (t.as_str() >= "H1" && t.as_str() <= "H6")
-}
-
-fn sel_block_newlines(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> usize {
-    let t = node_name(scope, n);
-    let margined = matches!(
-        t.as_str(),
-        "P" | "BLOCKQUOTE"
-            | "PRE"
-            | "FIGURE"
-            | "FIGCAPTION"
-            | "UL"
-            | "OL"
-            | "DL"
-            | "DD"
-            | "DT"
-            | "FORM"
-            | "FIELDSET"
-    ) || (t.as_str() >= "H1" && t.as_str() <= "H6");
-    if margined {
-        2
-    } else {
-        1
-    }
-}
-
-struct Seg<'s> {
-    node: Local<'s, v8::Object>,
-    from: i32,
-    to: i32,
-}
-
-fn walk_sel_segments<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    node: Local<'s, v8::Object>,
-    start: (Local<'_, v8::Object>, u32),
-    end: (Local<'_, v8::Object>, u32),
-    segs: &mut Vec<Seg<'s>>,
-) {
-    let (sc, so) = start;
-    let (ec, eo) = end;
-    let t = node_type(scope, node);
-    if t == 3 || t == 4 {
-        if !rng_same(scope, node.into(), sc.into())
-            && !rng_same(scope, node.into(), ec.into())
-            && rng_cmp(scope, global, node, 0, sc, so) >= 0
-        {
-            let nlen = rng_node_length(scope, node);
-            if rng_cmp(scope, global, node, nlen, ec, eo) <= 0 {
-                segs.push(Seg {
-                    node,
-                    from: 0,
-                    to: -1,
-                });
-            }
-        }
-    } else if node_name(scope, node) == "BR"
-        && rng_cmp(scope, global, node, 0, sc, so) >= 0
-        && rng_cmp(scope, global, node, 1, ec, eo) <= 0
-    {
-        segs.push(Seg {
-            node,
-            from: -1,
-            to: -1,
-        });
-    }
-    if let Some(kids) =
-        get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let len = get_prop(scope, kids, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        for i in 0..len {
-            if let Some(ch) = kids
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                walk_sel_segments(scope, global, ch, start, end, segs);
-            }
-        }
-    }
-}
-
-fn sel_segments<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    r: Local<'_, v8::Object>,
-) -> Vec<Seg<'s>> {
-    let mut segs = Vec::new();
-    let Some(sc) = get_prop(scope, r, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return segs;
-    };
-    let Some(ec) = get_prop(scope, r, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return segs;
-    };
-    let so = get_prop(scope, r, "_so")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let eo = get_prop(scope, r, "_eo")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    if rng_same(scope, sc.into(), ec.into()) && is_text_node(scope, sc) {
-        if so < eo {
-            segs.push(Seg {
-                node: sc,
-                from: so as i32,
-                to: eo as i32,
-            });
-        }
-        return segs;
-    }
-    if is_text_node(scope, sc) {
-        segs.push(Seg {
-            node: sc,
-            from: so as i32,
-            to: -1,
-        });
-    }
-    if let Some(cac) = get_prop(scope, r, "commonAncestorContainer")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        walk_sel_segments(scope, global, cac, (sc, so), (ec, eo), &mut segs);
-    }
-    if !rng_same(scope, sc.into(), ec.into()) && is_text_node(scope, ec) {
-        segs.push(Seg {
-            node: ec,
-            from: 0,
-            to: eo as i32,
-        });
-    }
-    segs
-}
-
-fn sel_exit_block<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    a: Local<'s, v8::Object>,
-    stop_nid: Option<i64>,
-) -> Option<Local<'s, v8::Object>> {
-    let mut cur: Option<Local<'s, v8::Object>> = Some(a);
-    for _ in 0..4096 {
-        let n = cur?;
-        if let Some(stop) = stop_nid {
-            if node_nid(scope, n) == stop {
-                return None;
-            }
-        }
-        if sel_is_block(scope, n) {
-            return Some(n);
-        }
-        cur = get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    }
-    None
-}
-
-fn lca_nid(
-    scope: &mut v8::PinScope<'_, '_>,
-    a: Local<'_, v8::Object>,
-    b: Local<'_, v8::Object>,
-) -> Option<i64> {
-    let set = rng_ancestor_nids(scope, a);
-    let mut cur: Option<Local<v8::Object>> = Some(b);
-    for _ in 0..4096 {
-        let n = cur?;
-        let nid = node_nid(scope, n);
-        if set.contains(&nid) {
-            return Some(nid);
-        }
-        cur = get_prop(scope, n, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    }
-    None
-}
-
-fn slice_utf16(s: &str, from: i32, to: i32) -> String {
-    if from < 0 {
-        return s.to_string();
-    }
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let s_idx = (from as usize).min(units.len());
-    let e_idx = if to < 0 {
-        units.len()
-    } else {
-        (to as usize).min(units.len())
-    };
-    if s_idx >= e_idx {
-        return String::new();
-    }
-    String::from_utf16_lossy(&units[s_idx..e_idx])
-}
-
-fn sel_plain_text(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    r: Local<'_, v8::Object>,
-) -> String {
-    let segs = sel_segments(scope, global, r);
-    if segs.is_empty() {
-        return String::new();
-    }
-    let mut s = String::new();
-    for i in 0..segs.len() {
-        let seg = &segs[i];
-        if is_text_node(scope, seg.node) {
-            if i > 0 && is_text_node(scope, segs[i - 1].node) {
-                let stop = lca_nid(scope, segs[i - 1].node, seg.node);
-                if let Some(blk) = sel_exit_block(scope, segs[i - 1].node, stop) {
-                    for _ in 0..sel_block_newlines(scope, blk) {
-                        s.push('\n');
-                    }
-                }
-            }
-            let data = get_prop(scope, seg.node, "data")
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            s.push_str(&slice_utf16(&data, seg.from, seg.to));
-        } else if node_name(scope, seg.node) == "BR" && !s.is_empty() && i + 1 < segs.len() {
-            s.push('\n');
-        }
-    }
-    let last = segs[segs.len() - 1].node;
-    let sc_opt = get_prop(scope, r, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let ec_opt = get_prop(scope, r, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let so = get_prop(scope, r, "_so")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let eo = get_prop(scope, r, "_eo")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    if let (Some(sc), Some(ec)) = (sc_opt, ec_opt) {
-        let collapsed = rng_same(scope, sc.into(), ec.into()) && so == eo;
-        if is_text_node(scope, last) && !collapsed {
-            let root_nid = rng_root_nid(scope, global, sc);
-            if let Some(blk) = sel_exit_block(scope, last, root_nid) {
-                if let Some(par) = get_prop(scope, blk, "parentNode")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let exit_off = rng_node_index(scope, global, blk) + 1;
-                    let cmp = rng_cmp(scope, global, par, exit_off, ec, eo);
-                    let sibling_after =
-                        node_type(scope, ec) == 1 && eo < rng_node_length(scope, ec);
-                    if cmp < 0 || (cmp == 0 && sibling_after) {
-                        for _ in 0..sel_block_newlines(scope, blk) {
-                            s.push('\n');
-                        }
-                    }
-                }
-            }
-        }
-    }
-    s
-}
-
-fn sel_cross_tree_range<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    sel_raw: Local<'_, v8::Object>,
-    self_obj: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let raw = wm_get(scope, sel_raw, self_obj.into())
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-    let b = raw
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let bo = raw.get_index(scope, 1)?;
-    let x = raw
-        .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let tb = call_method(scope, b, "getRootNode", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let xr = call_method(scope, x, "getRootNode", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    if rng_root_nid(scope, global, b) == rng_root_nid(scope, global, x) {
-        return None;
-    }
-    let tb_host = get_prop(scope, tb, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let xr_host = get_prop(scope, xr, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let tb_is_shadow = node_type(scope, tb) == 11 && tb_host.is_some();
-    let x_is_shadow = node_type(scope, xr) == 11 && xr_host.is_some();
-    let after = if tb_is_shadow && x_is_shadow {
-        rng_order(scope, global, xr_host.unwrap(), tb_host.unwrap()) > 0
-    } else if tb_is_shadow {
-        rng_order(scope, global, x, tb_host.unwrap()) > 0
-    } else if x_is_shadow {
-        rng_order(scope, global, xr_host.unwrap(), b) > 0
-    } else {
-        return None;
-    };
-    let rc =
-        get_prop(scope, global, "Range").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    let r = rc.new_instance(scope, &[])?;
-    if after {
-        set_prop(scope, r, "_sc", b.into());
-        set_prop(scope, r, "_so", bo);
-        if tb_is_shadow {
-            let nlen = rng_node_length(scope, tb);
-            let len = v8::Integer::new_from_unsigned(scope, nlen);
-            set_prop(scope, r, "_ec", tb.into());
-            set_prop(scope, r, "_eo", len.into());
-        } else {
-            let h = xr_host?;
-            let hp = get_prop(scope, h, "parentNode")?;
-            let hidx = rng_node_index(scope, global, h);
-            let hi = v8::Integer::new_from_unsigned(scope, hidx);
-            set_prop(scope, r, "_ec", hp);
-            set_prop(scope, r, "_eo", hi.into());
-        }
-    } else {
-        set_prop(scope, r, "_ec", b.into());
-        set_prop(scope, r, "_eo", bo);
-        if tb_is_shadow {
-            let z = v8::Integer::new(scope, 0);
-            set_prop(scope, r, "_sc", tb.into());
-            set_prop(scope, r, "_so", z.into());
-        } else {
-            let h = xr_host?;
-            let hp = get_prop(scope, h, "parentNode")?;
-            let hidx = rng_node_index(scope, global, h) + 1;
-            let hi = v8::Integer::new_from_unsigned(scope, hidx);
-            set_prop(scope, r, "_sc", hp);
-            set_prop(scope, r, "_so", hi.into());
-        }
-    }
-    Some(r)
 }
 
 fn sel_chk(
@@ -844,9 +465,14 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         3 => {
             // getRangeAt(i)
-            let Some(i) = args.get(0).uint32_value(scope) else {
+            const PRE: &str = "Failed to execute 'getRangeAt' on 'Selection'";
+            if !super::value_families::require_args(scope, args.length(), 1, PRE) {
+                return;
+            }
+            let Some(i_f) = super::convert::unsigned_long(scope, args.get(0), PRE) else {
                 return;
             };
+            let i = i_f as u32;
             let r = get_prop(scope, this, "_range").filter(|v| v.boolean_value(scope));
             if r.is_none() || i != 0 {
                 throw_dom_exception(
@@ -860,19 +486,20 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         4 => {
             // addRange(range)
+            const PRE: &str = "Failed to execute 'addRange' on 'Selection'";
+            if !super::value_families::require_args(scope, args.length(), 1, PRE) {
+                return;
+            }
+            let Some(r) = super::convert::req_iface(scope, global, args.get(0), "Range", PRE, 1)
+            else {
+                return;
+            };
             if get_prop(scope, this, "_range")
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false)
             {
                 return;
             }
-            let r_val = args.get(0);
-            if !is_instance_of_global(scope, global, r_val, "Range") {
-                return;
-            }
-            let Ok(r) = Local::<v8::Object>::try_from(r_val) else {
-                return;
-            };
             let sc = get_prop(scope, r, "startContainer").unwrap_or_else(|| v8::null(scope).into());
             let ec = get_prop(scope, r, "endContainer").unwrap_or_else(|| v8::null(scope).into());
             if !sel_in_doc(scope, this, sc) || !sel_in_doc(scope, this, ec) {
@@ -882,6 +509,10 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         5 => {
             // removeRange(range)
+            const PRE: &str = "Failed to execute 'removeRange' on 'Selection'";
+            if !super::value_families::require_args(scope, args.length(), 1, PRE) {
+                return;
+            }
             let r_val = args.get(0);
             if !is_instance_of_global(scope, global, r_val, "Range") {
                 throw_type_error(
@@ -905,16 +536,45 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         8 | 9 => {
             // collapse / setPosition
+            let pre = if op == 8 {
+                "Failed to execute 'collapse' on 'Selection'"
+            } else {
+                "Failed to execute 'setPosition' on 'Selection'"
+            };
+            if !super::value_families::require_args(scope, args.length(), 1, pre) {
+                return;
+            }
             let node_v = args.get(0);
-            if node_v.is_null() || node_v.is_undefined() {
+            let node_opt = if node_v.is_null_or_undefined() {
+                None
+            } else {
+                let Some(n) = super::convert::req_iface(scope, global, node_v, "Node", pre, 1)
+                else {
+                    return;
+                };
+                Some(n)
+            };
+            let offset = if args.get(1).is_undefined() {
+                0
+            } else {
+                let Some(o_f) = super::convert::unsigned_long(scope, args.get(1), pre) else {
+                    return;
+                };
+                o_f as u32
+            };
+            let Some(node) = node_opt else {
                 let nl = v8::null(scope);
                 sel_set_range(scope, sel_raw, this, nl.into(), "none");
                 return;
-            }
-            let Ok(node) = Local::<v8::Object>::try_from(node_v) else {
-                return;
             };
-            let offset = args.get(1).uint32_value(scope).unwrap_or(0);
+            if node_type(scope, node) == 10 {
+                throw_dom_exception(
+                    scope,
+                    "Cannot collapse selection into a DocumentType node.",
+                    "InvalidNodeTypeError",
+                );
+                return;
+            }
             if !rng_check_offset(scope, node, offset as f64) {
                 return;
             }
@@ -967,6 +627,26 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         12 => {
             // extend(node, offset)
+            const PRE: &str = "Failed to execute 'extend' on 'Selection'";
+            if !super::value_families::require_args(scope, args.length(), 1, PRE) {
+                return;
+            }
+            let node_v = args.get(0);
+            let Some(node) = super::convert::req_iface(scope, global, node_v, "Node", PRE, 1)
+            else {
+                return;
+            };
+            let offset = if args.get(1).is_undefined() {
+                0
+            } else {
+                let Some(o_f) = super::convert::unsigned_long(scope, args.get(1), PRE) else {
+                    return;
+                };
+                o_f as u32
+            };
+            if !sel_in_doc(scope, this, node_v) {
+                return;
+            }
             if !get_prop(scope, this, "_range")
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false)
@@ -978,14 +658,6 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let node_v = args.get(0);
-            if !sel_in_doc(scope, this, node_v) {
-                return;
-            }
-            let Ok(node) = Local::<v8::Object>::try_from(node_v) else {
-                return;
-            };
-            let offset = args.get(1).uint32_value(scope).unwrap_or(0);
             if !rng_check_offset(scope, node, offset as f64) {
                 return;
             }
@@ -1023,35 +695,32 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         13 => {
             // setBaseAndExtent(aN, aO, fN, fO)
-            if args.length() < 4 {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'setBaseAndExtent' on 'Selection': 4 arguments required.",
-                );
+            const PRE: &str = "Failed to execute 'setBaseAndExtent' on 'Selection'";
+            if !super::value_families::require_args(scope, args.length(), 4, PRE) {
                 return;
             }
             let an_v = args.get(0);
-            let fn_v = args.get(2);
-            if an_v.is_null() || an_v.is_undefined() || fn_v.is_null() || fn_v.is_undefined() {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'setBaseAndExtent' on 'Selection': nodes must not be null.",
-                );
-                return;
-            }
-            let (Ok(an), Ok(fn_obj)) = (
-                Local::<v8::Object>::try_from(an_v),
-                Local::<v8::Object>::try_from(fn_v),
-            ) else {
+            let Some(an) = super::convert::req_iface(scope, global, an_v, "Node", PRE, 1) else {
                 return;
             };
-            let ao_num = args.get(1).number_value(scope).unwrap_or(f64::NAN);
-            let fo_num = args.get(3).number_value(scope).unwrap_or(f64::NAN);
-            if ao_num < 0.0 || ao_num > rng_node_length(scope, an) as f64 || ao_num.is_nan() {
+            let Some(ao_f) = super::convert::unsigned_long(scope, args.get(1), PRE) else {
+                return;
+            };
+            let fn_v = args.get(2);
+            let Some(fn_obj) = super::convert::req_iface(scope, global, fn_v, "Node", PRE, 3)
+            else {
+                return;
+            };
+            let Some(fo_f) = super::convert::unsigned_long(scope, args.get(3), PRE) else {
+                return;
+            };
+            let ao = ao_f as u32;
+            let fo = fo_f as u32;
+            if ao > rng_node_length(scope, an) {
                 throw_dom_exception(scope, "anchor offset out of range", "IndexSizeError");
                 return;
             }
-            if fo_num < 0.0 || fo_num > rng_node_length(scope, fn_obj) as f64 || fo_num.is_nan() {
+            if fo > rng_node_length(scope, fn_obj) {
                 throw_dom_exception(scope, "focus offset out of range", "IndexSizeError");
                 return;
             }
@@ -1068,10 +737,8 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let Some(r) = rc.new_instance(scope, &[]) else {
                 return;
             };
-            let ao = ao_num as u32;
-            let fo = fo_num as u32;
-            let ao_v = v8::Number::new(scope, ao_num);
-            let fo_v = v8::Number::new(scope, fo_num);
+            let ao_v = v8::Integer::new_from_unsigned(scope, ao);
+            let fo_v = v8::Integer::new_from_unsigned(scope, fo);
             if rng_cmp(scope, global, an, ao, fn_obj, fo) <= 0 {
                 let _ = call_method(scope, r, "setStart", &[an_v, ao_v.into()]);
                 let _ = call_method(scope, r, "setEnd", &[fn_v, fo_v.into()]);
@@ -1094,10 +761,11 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         14 => {
             // selectAllChildren(node)
-            let node_v = args.get(0);
-            let Ok(node) = Local::<v8::Object>::try_from(node_v) else {
+            const PRE: &str = "Failed to execute 'selectAllChildren' on 'Selection'";
+            let Some(node) = super::convert::req_node_arg(scope, global, &args, PRE) else {
                 return;
             };
+            let node_v: Local<v8::Value> = node.into();
             if node_type(scope, node) == 10 {
                 throw_dom_exception(
                     scope,
@@ -1126,13 +794,14 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         }
         15 => {
             // containsNode(node, allowPartial)
+            const PRE: &str = "Failed to execute 'containsNode' on 'Selection'";
+            let Some(node) = super::convert::req_node_arg(scope, global, &args, PRE) else {
+                return;
+            };
+            let allow_partial = args.get(1).boolean_value(scope);
             let Some(r) =
                 get_prop(scope, this, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             else {
-                rv.set(v8::Boolean::new(scope, false).into());
-                return;
-            };
-            let Ok(node) = Local::<v8::Object>::try_from(args.get(0)) else {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             };
@@ -1159,12 +828,67 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(0);
             let len = rng_node_length(scope, node);
-            let hit = if args.get(1).boolean_value(scope) {
+            let hit = if allow_partial {
                 rng_cmp(scope, global, node, len, sc, so) > 0
                     && rng_cmp(scope, global, node, 0, ec, eo) < 0
             } else {
-                rng_cmp(scope, global, node, 0, sc, so) >= 0
-                    && rng_cmp(scope, global, node, len, ec, eo) <= 0
+                let (mut eff_sc, mut eff_so) = (sc, so);
+                for _ in 0..64 {
+                    if node_type(scope, eff_sc) != 1 {
+                        break;
+                    }
+                    let Some(kids) = get_prop(scope, eff_sc, "childNodes")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        break;
+                    };
+                    let klen = get_prop(scope, kids, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    if klen == 0 || eff_so >= klen {
+                        break;
+                    }
+                    let Some(ch) = kids
+                        .get_index(scope, eff_so)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        break;
+                    };
+                    eff_sc = ch;
+                    eff_so = 0;
+                }
+                let (mut eff_ec, mut eff_eo) = (ec, eo);
+                for _ in 0..64 {
+                    if node_type(scope, eff_ec) != 1 || eff_eo == 0 {
+                        break;
+                    }
+                    let Some(kids) = get_prop(scope, eff_ec, "childNodes")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        break;
+                    };
+                    let klen = get_prop(scope, kids, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    if klen == 0 || eff_eo > klen {
+                        break;
+                    }
+                    let Some(ch) = kids
+                        .get_index(scope, eff_eo - 1)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        break;
+                    };
+                    eff_ec = ch;
+                    eff_eo = rng_node_length(scope, eff_ec);
+                }
+                if is_text_node(scope, node) {
+                    rng_cmp(scope, global, eff_sc, eff_so, node, 0) <= 0
+                        && rng_cmp(scope, global, node, len, eff_ec, eff_eo) <= 0
+                } else {
+                    rng_cmp(scope, global, eff_sc, eff_so, node, 0) < 0
+                        && rng_cmp(scope, global, node, len, eff_ec, eff_eo) < 0
+                }
             };
             rv.set(v8::Boolean::new(scope, hit).into());
         }
@@ -1190,7 +914,59 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let s = sel_plain_text(scope, global, target);
             rv.set(v8_str(scope, &s).into());
         }
-        18 => {}
+        18 => {
+            // modify(alter, direction, granularity)
+            const PRE: &str = "Failed to execute 'modify' on 'Selection'";
+            let alter = if args.get(0).is_undefined() {
+                String::new()
+            } else {
+                let Some(s) = super::convert::dom_string(scope, args.get(0), PRE) else {
+                    return;
+                };
+                s
+            };
+            let dir = if args.get(1).is_undefined() {
+                String::new()
+            } else {
+                let Some(s) = super::convert::dom_string(scope, args.get(1), PRE) else {
+                    return;
+                };
+                s
+            };
+            let gran = if args.get(2).is_undefined() {
+                String::new()
+            } else {
+                let Some(s) = super::convert::dom_string(scope, args.get(2), PRE) else {
+                    return;
+                };
+                s
+            };
+            let alter_lc = alter.to_ascii_lowercase();
+            let dir_lc = dir.to_ascii_lowercase();
+            let gran_lc = gran.to_ascii_lowercase();
+            if matches!(alter_lc.as_str(), "move" | "extend") && gran_lc == "character" {
+                let step: i64 = match dir_lc.as_str() {
+                    "forward" | "right" => 1,
+                    "backward" | "left" => -1,
+                    _ => 0,
+                };
+                if step != 0 {
+                    if let Some((fn_v, fo_v)) = sel_anchor_or_focus(scope, this, true) {
+                        if let Ok(fn_obj) = Local::<v8::Object>::try_from(fn_v) {
+                            let cur_off = fo_v.uint32_value(scope).unwrap_or(0) as i64;
+                            let max_off = rng_node_length(scope, fn_obj) as i64;
+                            let next_off = (cur_off + step).clamp(0, max_off) as u32;
+                            let ov = v8::Integer::new_from_unsigned(scope, next_off);
+                            if alter_lc == "move" {
+                                let _ = call_method(scope, this, "collapse", &[fn_v, ov.into()]);
+                            } else {
+                                let _ = call_method(scope, this, "extend", &[fn_v, ov.into()]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }

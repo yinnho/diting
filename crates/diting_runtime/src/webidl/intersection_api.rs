@@ -91,7 +91,10 @@ fn is_margin_token(t: &str) -> bool {
 
 fn parse_margin(scope: &mut v8::PinScope<'_, '_>, raw: &str, pre: &str) -> Option<String> {
     let toks: Vec<&str> = raw.split_whitespace().collect();
-    if toks.is_empty() || toks.len() > 4 || !toks.iter().all(|t| is_margin_token(t)) {
+    if toks.is_empty() {
+        return Some("0px 0px 0px 0px".to_string());
+    }
+    if toks.len() > 4 || !toks.iter().all(|t| is_margin_token(t)) {
         throw_dom_exception(
             scope,
             &format!("{pre}: rootMargin must be specified in absolute length units or percent."),

@@ -299,11 +299,14 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
+    const PRE: &str = "Failed to construct 'TextDecoder'";
     let label = args.get(0);
     let name = if label.is_undefined() {
         "utf-8".to_string()
     } else {
-        let ls = label.to_rust_string_lossy(scope);
+        let Some(ls) = super::convert::dom_string(scope, label, PRE) else {
+            return;
+        };
         let lv = v8_str(scope, &ls);
         let resolved = get_prop(scope, global, "_OPS")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -315,9 +318,7 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
             _ => {
                 let msg = v8_str(
                     scope,
-                    &format!(
-                        "Failed to construct 'TextDecoder': The encoding label provided ('{ls}') is invalid."
-                    ),
+                    &format!("{PRE}: The encoding label provided ('{ls}') is invalid."),
                 );
                 let err = v8::Exception::range_error(scope, msg);
                 scope.throw_exception(err);
@@ -325,13 +326,34 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
             }
         }
     };
-    let opts = Local::<v8::Object>::try_from(args.get(1)).ok();
-    let fatal = opts
-        .and_then(|o| get_prop(scope, o, "fatal"))
-        .is_some_and(|v| v.boolean_value(scope));
-    let ignore_bom = opts
-        .and_then(|o| get_prop(scope, o, "ignoreBOM"))
-        .is_some_and(|v| v.boolean_value(scope));
+    let opt_arg = args.get(1);
+    let mut fatal = false;
+    let mut ignore_bom = false;
+    if !opt_arg.is_null_or_undefined() {
+        if !opt_arg.is_object() && !opt_arg.is_function() {
+            throw_type_error(
+                scope,
+                &format!("{PRE}: The provided value is not of type 'TextDecoderOptions'."),
+            );
+            return;
+        }
+        if let Ok(o) = Local::<v8::Object>::try_from(opt_arg) {
+            let fk = v8_str(scope, "fatal");
+            let Some(fv_raw) = o.get(scope, fk.into()) else {
+                return;
+            };
+            if !fv_raw.is_undefined() {
+                fatal = fv_raw.boolean_value(scope);
+            }
+            let ik = v8_str(scope, "ignoreBOM");
+            let Some(iv_raw) = o.get(scope, ik.into()) else {
+                return;
+            };
+            if !iv_raw.is_undefined() {
+                ignore_bom = iv_raw.boolean_value(scope);
+            }
+        }
+    }
     let this = args.this();
     if let Some(ds) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -447,9 +469,11 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
             .and_then(|s| s.get_index(scope, 1))
             .is_some_and(|v| v.boolean_value(scope));
         if !bom_checked && !bytes.is_empty() {
-            if let Some(s) = st {
-                let tv = v8::Boolean::new(scope, true);
-                s.set_index(scope, 1, tv.into());
+            if stream {
+                if let Some(s) = st {
+                    let tv = v8::Boolean::new(scope, true);
+                    s.set_index(scope, 1, tv.into());
+                }
             }
             if !ignore_bom
                 && bytes.len() >= 3
@@ -460,9 +484,21 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
                 off = 3;
             }
         }
+        if !stream {
+            if let Some(s) = st {
+                let fv = v8::Boolean::new(scope, false);
+                s.set_index(scope, 1, fv.into());
+            }
+        }
         let units = whatwg_utf8_decode_u16(&bytes, off);
         rv.set(u16_to_v8_str(scope, &units).into());
         return;
+    }
+    if !stream {
+        if let Some(s) = st {
+            let fv = v8::Boolean::new(scope, false);
+            s.set_index(scope, 1, fv.into());
+        }
     }
 
     let Some(ops) =

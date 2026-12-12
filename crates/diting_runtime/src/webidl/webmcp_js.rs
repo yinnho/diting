@@ -24,7 +24,19 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   const P = g.Promise, WM = g.WeakMap, SetC = g.Set, MapC = g.Map;
   const construct = g.Reflect.construct;
   const later = (fn) => g.setTimeout(fn, 0);
-  const dex = (m, n) => new g.DOMException(m, n);
+  const realmOf = (st) => {
+    try {
+      if (st && st.win && typeof st.win.DOMException === 'function') return st.win;
+      const d = st && st.doc;
+      const w = d && (d._win || d.defaultView || (d._iframeEl && d._iframeEl._iframeWin));
+      if (w && typeof w.DOMException === 'function') return w;
+    } catch (e) { /* fall back to top realm */ }
+    return g;
+  };
+  const dex = (m, n, st) => {
+    const C = realmOf(st).DOMException || g.DOMException;
+    return new C(m, n);
+  };
   const dom = (v) => `${v}`;
   const isObj = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
   const states = new WM();
@@ -93,7 +105,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     } catch (e) { return true; }
   };
   const checkPolicy = (st, what) => {
-    if (!policyOk(st.doc)) throw dex(`${what}: the 'tools' permissions policy is disabled in this frame.`, 'NotAllowedError');
+    if (!policyOk(st.doc)) throw dex(`${what}: the 'tools' permissions policy is disabled in this frame.`, 'NotAllowedError', st);
   };
   const topOf = (doc) => {
     try {
@@ -171,9 +183,11 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     let mc = docs.get(doc);
     if (!mc) {
       mc = construct(g.EventTarget, [], api.ctor);
+      const fe = frameElOf(doc);
       const st = {
         mc,
         doc,
+        win: (doc && (doc._win || doc.defaultView)) || (fe && fe._iframeWin) || g,
         tools: new MapC(),
         on: { __proto__: null },
         outgoing: new SetC(),
@@ -296,7 +310,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       if (signal && signal.aborted) return P.reject(signal.reason);
       for (const o of exposedTo) {
         const n = normOrigin(o);
-        if (n === null) throw dex(`${what}: '${o}' is not a valid potentially trustworthy origin.`, 'SecurityError');
+        if (n === null) throw dex(`${what}: '${o}' is not a valid potentially trustworthy origin.`, 'SecurityError', st);
         rec.exposed.push(n);
       }
       rec.signal = signal;
@@ -309,9 +323,9 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
           pending = false;
           if (signal) signal.removeEventListener('abort', early);
           try {
-            if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
-            if (!nameOk(rec.name)) throw dex(`${what}: invalid tool name '${rec.name}'.`, 'InvalidStateError');
-            if (st.tools.has(rec.name)) throw dex(`${what}: a tool named '${rec.name}' is already registered.`, 'InvalidStateError');
+            if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError', st);
+            if (!nameOk(rec.name)) throw dex(`${what}: invalid tool name '${rec.name}'.`, 'InvalidStateError', st);
+            if (st.tools.has(rec.name)) throw dex(`${what}: a tool named '${rec.name}' is already registered.`, 'InvalidStateError', st);
           } catch (e) { reject(e); return; }
           st.tools.set(rec.name, rec);
           if (signal) {
@@ -340,14 +354,14 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
           from = new SetC();
           for (const o of strSeq(options.fromOrigins, 'fromOrigins')) {
             const n = normOrigin(o);
-            if (n === null) throw dex(`${what}: '${o}' is not a valid potentially trustworthy origin.`, 'SecurityError');
+            if (n === null) throw dex(`${what}: '${o}' is not a valid potentially trustworthy origin.`, 'SecurityError', st);
             from.add(n);
           }
         }
       }
-      if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
+      if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError', st);
       return P.resolve().then(() => {
-        if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
+        if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError', st);
         if (forms) forms.discover(st);
         const out = [];
         for (const o of peers(st)) {
@@ -394,7 +408,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       // whose origin is not a parseable tuple origin can never be targeted.
       let tupleOrigin = false;
       try { tupleOrigin = new g.URL(origin).origin !== 'null'; } catch (e) { /* not a URL */ }
-      if (!tupleOrigin) throw dex(`${what}: the tool origin is opaque and cannot be executed.`, 'NotSupportedError');
+      if (!tupleOrigin) throw dex(`${what}: the tool origin is opaque and cannot be executed.`, 'NotSupportedError', st);
       if (!isObj(win)) throw new TypeError(`${what}: window is not a Window.`);
       let argText = '{}';
       if (input !== undefined) {
@@ -406,13 +420,13 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       if (!isObj(args)) throw new TypeError(`${what}: input is not a JSON object.`);
       const signal = toSignal(options, what);
       if (signal && signal.aborted) return P.reject(signal.reason);
-      if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError');
-      const unknown = (m) => dex(`${what}: ${m}`, 'UnknownError');
+      if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError', st);
+      const unknown = (m) => dex(`${what}: ${m}`, 'UnknownError', st);
       const tst = stateForWindow(win);
       if (tst) {
         const tfe = frameElOf(tst.doc);
         if (tst.detached || (tfe && tfe.isConnected === false)) {
-          throw dex(`${what}: the tool's frame is detached.`, 'InvalidStateError');
+          throw dex(`${what}: the tool's frame is detached.`, 'InvalidStateError', st);
         }
       }
       if (!tst || !sameTree(st.doc, tst.doc) || !active(tst.doc)) throw unknown('the tool is not available.');
@@ -425,7 +439,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       return new P((resolve, reject) => {
         let settled = false;
         const inv = {
-          onCallerUnload: () => cancelNow(dex('The caller document was unloaded.', 'AbortError')),
+          onCallerUnload: () => cancelNow(dex('The caller document was unloaded.', 'AbortError', st)),
           onTargetUnload: () => done(reject, unknown('the tool document was unloaded.'), 'Error', { errorText: 'the tool document was unloaded' }),
         };
         const cleanupInv = () => {
@@ -460,7 +474,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         if (signal) signal.addEventListener('abort', onAbort, { once: true });
         st.outgoing.add(inv);
         tst.incoming.add(inv);
-        cdp.inv.set(invocationId, () => cancelNow(dex('The tool invocation was canceled.', 'AbortError')));
+        cdp.inv.set(invocationId, () => cancelNow(dex('The tool invocation was canceled.', 'AbortError', st)));
         cdp.last = invocationId;
         emit('WebMCP.toolInvoked', { invocationId, toolName: name, frameId, input: args });
         let ret;

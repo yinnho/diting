@@ -107,6 +107,50 @@ pub(super) fn op_csp_check_policy(
 }
 
 #[diting_op]
+#[string]
+pub(super) fn op_csp_doc_report_only_check(
+    state: &OpState,
+    #[string] kind: String,
+    #[string] target_url: String,
+) -> String {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    let (csp_ro, reporting_endpoints, report_to) = gs.csp_report_only_headers.borrow().clone();
+    if csp_ro.trim().is_empty() {
+        return String::new();
+    }
+    let Ok(target) = Url::parse(&target_url) else {
+        return String::new();
+    };
+    let doc_url_str = gs.document.url();
+    let doc_url = Url::parse(&doc_url_str).ok();
+    let mut csp = CspPolicyList::default();
+    csp.add_header_value(&csp_ro);
+    let violations = csp.check_policy_violations(doc_url.as_ref(), &kind, &target);
+    if violations.is_empty() {
+        return String::new();
+    }
+    let items: Vec<serde_json::Value> = violations
+        .into_iter()
+        .map(|v| {
+            serde_json::json!({
+                "effectiveDirective": v.effective_directive,
+                "violatedDirective": v.violated_directive,
+                "originalPolicy": v.original_policy,
+                "reportTo": v.report_to.unwrap_or_default(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "docUrl": doc_url_str,
+        "reportingEndpoints": reporting_endpoints,
+        "reportTo": report_to,
+        "violations": items,
+    })
+    .to_string()
+}
+
+#[diting_op]
 pub(super) fn op_csp_allows_framing(
     #[string] csp_header: String,
     #[string] xfo_header: String,

@@ -121,14 +121,29 @@ if (typeof window.addEventListener === 'function') {
       if (tag === 'A' || tag === 'AREA') {
         var href = el.getAttribute && el.getAttribute('href');
         var tgt = (el.getAttribute && el.getAttribute('target')) || '';
-        if (href && tgt && tgt !== '_self' && tgt !== '_parent' && tgt !== '_top') {
-          ev.preventDefault();
-          var rel = String((el.getAttribute && el.getAttribute('rel')) || '').toLowerCase().split(/\s+/);
-          var implicitNoopener = tgt.toLowerCase() === '_blank' && rel.indexOf('opener') === -1;
-          var explicitNoopener = rel.indexOf('noopener') !== -1 || rel.indexOf('noreferrer') !== -1;
-          window.open(href, tgt, (implicitNoopener || explicitNoopener) ? 'noopener' : '');
+        if (href && !/^\s*javascript:/i.test(href) && tgt && tgt !== '_self' && tgt !== '_parent' && tgt !== '_top') {
+          var hasNamedFrame = false;
+          if (tgt.toLowerCase() !== '_blank' && typeof document !== 'undefined' && document && document.querySelectorAll) {
+            var frames = document.querySelectorAll('iframe, frame');
+            for (var fi = 0; fi < frames.length; fi++) {
+              if (frames[fi].getAttribute && frames[fi].getAttribute('name') === tgt) {
+                hasNamedFrame = true;
+                break;
+              }
+            }
+          }
+          if (!hasNamedFrame) {
+            ev.preventDefault();
+            var rel = String((el.getAttribute && el.getAttribute('rel')) || '').toLowerCase().split(/\s+/);
+            var implicitNoopener = tgt.toLowerCase() === '_blank' && rel.indexOf('opener') === -1;
+            var explicitNoopener = rel.indexOf('noopener') !== -1 || rel.indexOf('noreferrer') !== -1;
+            window.open(href, tgt, (implicitNoopener || explicitNoopener) ? 'noopener' : '');
+          }
         }
         break;
+      }
+      if (el.matches && el.matches('audio[controls],button,details,embed,iframe,img[usemap],input:not([type=hidden]),label,select,textarea,video[controls]')) {
+        return;
       }
       el = el.parentNode;
     }

@@ -192,6 +192,7 @@ pub mod sanitizer_d1h;
 pub mod screen_cdp_d1h;
 pub mod script_prep_d1l;
 pub mod selection_d1n;
+mod selection_text_d1n;
 pub mod sensor_api;
 pub mod serializer_d1m;
 pub mod service_worker_d2;
@@ -278,7 +279,7 @@ pub use audio_speech_d1n::install_audio_and_speech;
 pub use bchk_apis_d1m::install_bchk_apis;
 pub use blob_form_d1e::{install_blob_file, install_form_data};
 pub use bootstrap_d2::install_bootstrap;
-pub use canvas2d_elem_d1o::install_canvas2d;
+pub use canvas2d_elem_d1o::{install_canvas2d, install_offscreen_canvas2d};
 pub use canvas2d_text_d1o::{
     register_font_metrics_host, FontMeasureOut, FontMeasureReq, FontMetricsHost,
 };

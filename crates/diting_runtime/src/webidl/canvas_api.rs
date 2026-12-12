@@ -65,7 +65,14 @@ unsafe extern "C" fn cb_canvas_illegal_ctor(info: *const FunctionCallbackInfo) {
 
 fn check_ctx_receiver(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> bool {
     let global = scope.get_current_context().global(scope);
-    if is_instance_of_global(scope, global, this.into(), "CanvasRenderingContext2D") {
+    if is_instance_of_global(scope, global, this.into(), "CanvasRenderingContext2D")
+        || is_instance_of_global(
+            scope,
+            global,
+            this.into(),
+            "OffscreenCanvasRenderingContext2D",
+        )
+    {
         return true;
     }
     illegal_invocation(scope);

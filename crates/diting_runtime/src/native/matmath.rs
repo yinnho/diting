@@ -195,27 +195,60 @@ pub(crate) struct Parsed {
     pub is2d: bool,
 }
 
+fn skip_css_ws_comments(b: &[u8], i: &mut usize) -> Result<(), ParseErr> {
+    let n = b.len();
+    loop {
+        while *i < n && (b[*i] as char).is_whitespace() {
+            *i += 1;
+        }
+        if *i + 1 < n && b[*i] == b'/' && b[*i + 1] == b'*' {
+            *i += 2;
+            let mut closed = false;
+            while *i + 1 < n {
+                if b[*i] == b'*' && b[*i + 1] == b'/' {
+                    *i += 2;
+                    closed = true;
+                    break;
+                }
+                *i += 1;
+            }
+            if !closed {
+                return Err(ParseErr::Failed);
+            }
+        } else {
+            return Ok(());
+        }
+    }
+}
+
 pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
-    let t = s.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    skip_css_ws_comments(b, &mut i)?;
+    if i >= n {
         return Ok(Parsed {
             m: id16(),
             is2d: true,
         });
     }
-    let b = t.as_bytes();
-    let n = b.len();
-    let mut i = 0usize;
+    if i + 4 <= n && b[i..i + 4].eq_ignore_ascii_case(b"none") {
+        let mut after = i + 4;
+        if after == n
+            || (b[after] as char).is_whitespace()
+            || (after + 1 < n && b[after] == b'/' && b[after + 1] == b'*')
+        {
+            skip_css_ws_comments(b, &mut after)?;
+            if after >= n {
+                return Ok(Parsed {
+                    m: id16(),
+                    is2d: true,
+                });
+            }
+        }
+    }
     let mut acc: Option<M16> = None;
     let mut any3d = false;
-
-    macro_rules! ws {
-        () => {
-            while i < n && (b[i] as char).is_whitespace() {
-                i += 1;
-            }
-        };
-    }
 
     // These helpers are closures over `i`/`b` — written as a nested parser
     // struct because Rust closures can't borrow-and-mutate the same state.
@@ -328,7 +361,7 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
         fn calc_value(&mut self) -> Result<f64, ParseErr> {
             self.i += 5; // past 'calc('
             let val = self.calc_expr(0)?;
-            self.skip_ws();
+            self.skip_ws()?;
             if self.i >= self.b.len() || self.b[self.i] != b')' {
                 return Err(ParseErr::Failed);
             }
@@ -338,10 +371,8 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
                 None => Err(ParseErr::Failed),
             }
         }
-        fn skip_ws(&mut self) {
-            while self.i < self.b.len() && (self.b[self.i] as char).is_whitespace() {
-                self.i += 1;
-            }
+        fn skip_ws(&mut self) -> Result<(), ParseErr> {
+            skip_css_ws_comments(self.b, &mut self.i)
         }
         fn calc_expr(&mut self, depth: u32) -> Result<Option<f64>, ParseErr> {
             if depth > 64 {
@@ -349,7 +380,7 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
             }
             let mut v = self.calc_term(depth)?;
             loop {
-                self.skip_ws();
+                self.skip_ws()?;
                 let op = if self.i < self.b.len() {
                     self.b[self.i]
                 } else {
@@ -368,10 +399,10 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
             }
         }
         fn calc_term(&mut self, depth: u32) -> Result<Option<f64>, ParseErr> {
-            self.skip_ws();
+            self.skip_ws()?;
             let mut v = self.calc_prim(depth)?;
             loop {
-                self.skip_ws();
+                self.skip_ws()?;
                 let op = if self.i < self.b.len() {
                     self.b[self.i]
                 } else {
@@ -390,10 +421,11 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
             }
         }
         fn calc_prim(&mut self, depth: u32) -> Result<Option<f64>, ParseErr> {
+            self.skip_ws()?;
             if self.i < self.b.len() && self.b[self.i] == b'(' {
                 self.i += 1;
                 let v = self.calc_expr(depth + 1)?;
-                self.skip_ws();
+                self.skip_ws()?;
                 if self.i >= self.b.len() || self.b[self.i] != b')' {
                     return Ok(None);
                 }
@@ -438,7 +470,7 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
     }
 
     loop {
-        ws!();
+        skip_css_ws_comments(b, &mut i)?;
         if i >= n {
             break;
         }
@@ -449,7 +481,6 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
         let name = std::str::from_utf8(&b[start..i])
             .unwrap_or("")
             .to_lowercase();
-        ws!();
         if name.is_empty() || i >= n || b[i] != b'(' {
             return Err(ParseErr::Failed);
         }
@@ -462,8 +493,9 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
         let mut p = P { b, i };
         let mut args: Vec<f64> = Vec::new();
         let mut bad = false;
+        let mut sep_mode = 0u8; // 1 = comma, 2 = space (scale)
         let fm: Option<M16> = loop {
-            p.skip_ws();
+            p.skip_ws()?;
             let k = if name == "rotate3d" {
                 if args.len() == 3 {
                     'a'
@@ -487,9 +519,22 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
                 Err(e) => return Err(e),
             };
             args.push(v);
-            p.skip_ws();
+            p.skip_ws()?;
             if p.i < n && p.b[p.i] == b',' {
+                if sep_mode == 2 {
+                    bad = true;
+                    break None;
+                }
+                sep_mode = 1;
                 p.i += 1;
+                continue;
+            }
+            if name == "scale" && p.i < n && p.b[p.i] != b')' {
+                if sep_mode == 1 {
+                    bad = true;
+                    break None;
+                }
+                sep_mode = 2;
                 continue;
             }
             if p.i >= n || p.b[p.i] != b')' {
@@ -596,7 +641,7 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
         let Some(fm) = fm else {
             return Err(ParseErr::Failed);
         };
-        if force3d(&name) {
+        if force3d(&name) || (name == "scale" && args.len() == 3) {
             any3d = true;
         }
         acc = Some(match acc {

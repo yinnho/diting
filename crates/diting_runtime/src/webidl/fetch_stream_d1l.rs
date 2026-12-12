@@ -222,3 +222,80 @@ pub(super) fn make_boundary(
         .unwrap_or_else(|| "0".to_string());
     format!("----ditingFormBoundary{rand_hex}{now_hex}")
 }
+
+pub(super) fn fetch_input_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    input: Local<'_, v8::Value>,
+) -> Option<String> {
+    use super::event_hooks_d1j::is_instance_of_ctor;
+    let mut url = if input.is_string() {
+        input.to_rust_string_lossy(scope)
+    } else {
+        let is_req = get_prop(scope, global, "Request")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
+        if is_req {
+            Local::<v8::Object>::try_from(input)
+                .ok()
+                .and_then(|o| get_prop(scope, o, "url"))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default()
+        } else {
+            let is_url = get_prop(scope, global, "URL")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
+            if is_url {
+                Local::<v8::Object>::try_from(input)
+                    .ok()
+                    .and_then(|o| get_prop(scope, o, "href"))
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            } else {
+                input.to_string(scope)?.to_rust_string_lossy(scope)
+            }
+        }
+    };
+    let low = url.trim_start();
+    let is_local_scheme = low
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:"));
+    if !is_local_scheme {
+        let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global);
+        let base_s = super::iframe_nav_d1n::window_base_url(scope, global, inc);
+        v8::tc_scope!(let tc, scope);
+        if let Some(uct) =
+            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let uv = v8_str(tc, &url);
+            let bv = v8_str(tc, &base_s);
+            if let Some(u) = uct.new_instance(tc, &[uv.into(), bv.into()]) {
+                if let Some(h) = get_prop(tc, u, "href") {
+                    url = h.to_rust_string_lossy(tc);
+                }
+            }
+        }
+    }
+    Some(url)
+}
+
+pub(super) fn has_header_ci(
+    scope: &mut v8::PinScope<'_, '_>,
+    hdr_obj: Local<'_, v8::Object>,
+    want_lower: &str,
+) -> bool {
+    let Some(keys) = hdr_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+    else {
+        return false;
+    };
+    for i in 0..keys.length() {
+        if let Some(k) = keys.get_index(scope, i) {
+            if k.to_rust_string_lossy(scope)
+                .eq_ignore_ascii_case(want_lower)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}

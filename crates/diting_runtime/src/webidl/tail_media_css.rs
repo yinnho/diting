@@ -17,10 +17,11 @@ use regex::Regex;
 use std::sync::OnceLock;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
-pub(crate) fn tail_media_css_external_refs() -> [RawCb; 23] {
+pub(crate) fn tail_media_css_external_refs() -> [RawCb; 24] {
     [
         cb_file_last_modified_date,
         cb_imagedata_data_get,
+        cb_imagedata_colorspace_get,
         cb_slot_lazy_get,
         cb_vpq_creation_time,
         cb_ms_get_track_by_id,
@@ -74,14 +75,26 @@ unsafe extern "C" fn cb_imagedata_data_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    if !check_obj(scope, this.into()) {
+    let global = scope.get_current_context().global(scope);
+    if !is_instance_of_global(scope, global, this.into(), "ImageData") {
+        illegal(scope);
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    if let Some(slot) =
+        super::blob_form_d1e::call_global(scope, global, "__diting_liftSlot", &[this.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(v) =
+            super::blob_form_d1e::get_prop(scope, slot, "data").filter(|v| !v.is_undefined())
+        {
+            rv.set(v);
+            return;
+        }
+    }
     let Some(helpers) = obj_helpers(scope, global) else {
         return;
     };
-    let mut rv = ReturnValue::from_function_callback_info(info);
     if let Some(desc) = get_own_desc(scope, &helpers, this, "data") {
         let vk = v8::String::new(scope, "value").unwrap();
         if let Some(v) = desc.get(scope, vk.into()) {
@@ -90,6 +103,33 @@ unsafe extern "C" fn cb_imagedata_data_get(info: *const FunctionCallbackInfo) {
         }
     }
     rv.set(v8::undefined(scope).into());
+}
+
+unsafe extern "C" fn cb_imagedata_colorspace_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    if !is_instance_of_global(scope, global, this.into(), "ImageData") {
+        illegal(scope);
+        return;
+    }
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    if let Some(slot) =
+        super::blob_form_d1e::call_global(scope, global, "__diting_liftSlot", &[this.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(v) =
+            super::blob_form_d1e::get_prop(scope, slot, "colorSpace").filter(|v| v.is_string())
+        {
+            rv.set(v);
+            return;
+        }
+    }
+    let srgb = v8::String::new(scope, "srgb").unwrap();
+    rv.set(srgb.into());
 }
 
 // Lazy per-instance slot getter. Data = (wm_slot << 4) | kind:
@@ -459,7 +499,7 @@ fn plain_to_json<'s>(
     out
 }
 
-unsafe extern "C" fn cb_perf_to_json(info: *const FunctionCallbackInfo) {
+pub(super) unsafe extern "C" fn cb_perf_to_json(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
@@ -497,9 +537,18 @@ unsafe extern "C" fn cb_geo_to_json(info: *const FunctionCallbackInfo) {
     if !check_obj(scope, this.into()) {
         return;
     }
-    let is_pos = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let kind = args.data().int32_value(scope).unwrap_or(0);
+    let global = scope.get_current_context().global(scope);
+    if kind == 2 && !is_instance_of_global(scope, global, this.into(), "PerformanceTiming") {
+        illegal(scope);
+        return;
+    }
+    if kind == 3 && !is_instance_of_global(scope, global, this.into(), "PerformanceNavigation") {
+        illegal(scope);
+        return;
+    }
     let out = v8::Object::new(scope);
-    if is_pos {
+    if kind == 1 {
         let ck = v8::String::new(scope, "coords").unwrap();
         let tsk = v8::String::new(scope, "timestamp").unwrap();
         let coords_v = this
@@ -519,15 +568,42 @@ unsafe extern "C" fn cb_geo_to_json(info: *const FunctionCallbackInfo) {
         out.set(scope, ck.into(), coords_j);
         out.set(scope, tsk.into(), ts);
     } else {
-        for k in [
-            "accuracy",
-            "latitude",
-            "longitude",
-            "altitude",
-            "altitudeAccuracy",
-            "heading",
-            "speed",
-        ] {
+        let keys: &[&str] = match kind {
+            2 => &[
+                "navigationStart",
+                "unloadEventStart",
+                "unloadEventEnd",
+                "redirectStart",
+                "redirectEnd",
+                "fetchStart",
+                "domainLookupStart",
+                "domainLookupEnd",
+                "connectStart",
+                "connectEnd",
+                "secureConnectionStart",
+                "requestStart",
+                "responseStart",
+                "responseEnd",
+                "domLoading",
+                "domInteractive",
+                "domContentLoadedEventStart",
+                "domContentLoadedEventEnd",
+                "domComplete",
+                "loadEventStart",
+                "loadEventEnd",
+            ],
+            3 => &["type", "redirectCount"],
+            _ => &[
+                "accuracy",
+                "latitude",
+                "longitude",
+                "altitude",
+                "altitudeAccuracy",
+                "heading",
+                "speed",
+            ],
+        };
+        for &k in keys {
             let ks = v8::String::new(scope, k).unwrap();
             let v = this
                 .get(scope, ks.into())
@@ -897,9 +973,8 @@ pub(super) fn install_tail_media_css(
         install_ro_const(scope, global, p, "webkitRelativePath", empty.into());
     }
     if let Some(p) = proto_of(scope, global, "ImageData") {
-        let srgb = v8::String::new(scope, "srgb").unwrap();
         let fmt = v8::String::new(scope, "rgba-unorm8").unwrap();
-        install_ro_const(scope, global, p, "colorSpace", srgb.into());
+        def_ro_if_missing(scope, p, "colorSpace", cb_imagedata_colorspace_get, None);
         install_ro_const(scope, global, p, "pixelFormat", fmt.into());
         def_ro_if_missing(scope, p, "data", cb_imagedata_data_get, None);
     }
@@ -1004,7 +1079,12 @@ pub(super) fn install_tail_media_css(
         install_ro_const(scope, global, p, "interactionCount", z.into());
         def_method_if_missing(scope, p, "toJSON", 0, cb_perf_to_json, None);
     }
-    for (flag, cn) in [(0, "GeolocationCoordinates"), (1, "GeolocationPosition")] {
+    for (flag, cn) in [
+        (0, "GeolocationCoordinates"),
+        (1, "GeolocationPosition"),
+        (2, "PerformanceTiming"),
+        (3, "PerformanceNavigation"),
+    ] {
         if let Some(p) = proto_of(scope, global, cn) {
             let d = v8::Integer::new(scope, flag);
             def_method_if_missing(scope, p, "toJSON", 0, cb_geo_to_json, Some(d.into()));

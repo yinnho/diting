@@ -414,8 +414,23 @@ pub(crate) unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let sink =
-        Local::<v8::Object>::try_from(args.get(0)).unwrap_or_else(|_| v8::Object::new(scope));
+    let raw_sink = args.get(0);
+    if !raw_sink.is_null_or_undefined() && !raw_sink.is_object() && !raw_sink.is_function() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'WritableStream': parameter 1 is not of type 'Object'.",
+        );
+        return;
+    }
+    let raw_strat = args.get(1);
+    if !raw_strat.is_null_or_undefined() && !raw_strat.is_object() && !raw_strat.is_function() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'WritableStream': parameter 2 is not of type 'QueuingStrategy'.",
+        );
+        return;
+    }
+    let sink = Local::<v8::Object>::try_from(raw_sink).unwrap_or_else(|_| v8::Object::new(scope));
     let ctrl = v8::Object::new(scope);
     if let Some(p) = get_prop(scope, global, "WritableStreamDefaultController")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())

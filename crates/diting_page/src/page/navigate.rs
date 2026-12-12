@@ -897,6 +897,18 @@ impl Page {
         draft.set_title(&title);
 
         let doc_csp = super::scripts_security::extract_document_csp(&response.headers, &dom);
+        let join_hdr = |want: &str| -> String {
+            response
+                .headers
+                .iter()
+                .filter(|(k, v)| k.eq_ignore_ascii_case(want) && !v.trim().is_empty())
+                .map(|(_, v)| v.trim())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let doc_csp_ro = join_hdr("content-security-policy-report-only");
+        let doc_rep_ep = join_hdr("reporting-endpoints");
+        let doc_rep_to = join_hdr("report-to");
         let sandboxed_origin = super::scripts_security::header_sandboxes_origin(&response.headers);
 
         type StylesheetLinkSpec = (String, Option<String>, Option<String>, Option<String>);
@@ -1176,6 +1188,11 @@ impl Page {
         if !doc_csp.is_empty() {
             if let Some(js) = &self.js {
                 js.set_csp(doc_csp);
+            }
+        }
+        if !doc_csp_ro.is_empty() {
+            if let Some(js) = &self.js {
+                js.set_csp_report_only_headers(doc_csp_ro, doc_rep_ep, doc_rep_to);
             }
         }
         if sandboxed_origin {

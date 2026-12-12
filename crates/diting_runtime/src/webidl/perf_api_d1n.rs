@@ -660,6 +660,7 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
         }
         1 => {
             // mark(name, options)
+            const PRE: &str = "Failed to execute 'mark' on 'Performance'";
             if args.length() == 0 {
                 throw_type_err(
                     scope,
@@ -667,7 +668,9 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let name = args.get(0).to_rust_string_lossy(scope);
+            let Some(name) = super::convert::dom_string(scope, args.get(0), PRE) else {
+                return;
+            };
             let opts = Local::<v8::Object>::try_from(args.get(1)).ok();
             let t = opts
                 .and_then(|o| get_prop(scope, o, "startTime"))
@@ -699,6 +702,7 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
         }
         2 => {
             // measure(name, start, end)
+            const PRE: &str = "Failed to execute 'measure' on 'Performance'";
             if args.length() == 0 {
                 throw_type_err(
                     scope,
@@ -706,7 +710,9 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let name = args.get(0).to_rust_string_lossy(scope);
+            let Some(name) = super::convert::dom_string(scope, args.get(0), PRE) else {
+                return;
+            };
             let mut start_t = 0.0_f64;
             let mut end_t = perf_now(scope, global, st, this);
             let mut detail_v: Option<Local<v8::Value>> = None;
@@ -724,8 +730,17 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                         .and_then(|v| v.number_value(scope))
                         .filter(|n| n.is_finite());
                     if let Some(sv) = opt_start {
-                        if sv.is_string() {
-                            let s = sv.to_rust_string_lossy(scope);
+                        if let Some(n) = sv
+                            .is_number()
+                            .then(|| sv.number_value(scope))
+                            .flatten()
+                            .filter(|n| n.is_finite())
+                        {
+                            start_t = n;
+                        } else {
+                            let Some(s) = super::convert::dom_string(scope, sv, PRE) else {
+                                return;
+                            };
                             let Some(t0) = resolve_time_ref(scope, this, ps, &s) else {
                                 throw_syntax_err(
                                     scope,
@@ -734,13 +749,20 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                                 return;
                             };
                             start_t = t0;
-                        } else if let Some(n) = sv.number_value(scope).filter(|n| n.is_finite()) {
-                            start_t = n;
                         }
                     }
                     if let Some(ev) = opt_end {
-                        if ev.is_string() {
-                            let s = ev.to_rust_string_lossy(scope);
+                        if let Some(n) = ev
+                            .is_number()
+                            .then(|| ev.number_value(scope))
+                            .flatten()
+                            .filter(|n| n.is_finite())
+                        {
+                            end_t = n;
+                        } else {
+                            let Some(s) = super::convert::dom_string(scope, ev, PRE) else {
+                                return;
+                            };
                             let Some(t1) = resolve_time_ref(scope, this, ps, &s) else {
                                 throw_syntax_err(
                                     scope,
@@ -749,8 +771,6 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                                 return;
                             };
                             end_t = t1;
-                        } else if let Some(n) = ev.number_value(scope).filter(|n| n.is_finite()) {
-                            end_t = n;
                         }
                     } else if let Some(d) = opt_dur {
                         end_t = start_t + d;
@@ -762,8 +782,14 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                     }
                 }
             } else if !a_start.is_null_or_undefined() {
-                if a_start.is_string() {
-                    let s = a_start.to_rust_string_lossy(scope);
+                if a_start.is_number() {
+                    if let Some(n) = a_start.number_value(scope).filter(|n| n.is_finite()) {
+                        start_t = n;
+                    }
+                } else {
+                    let Some(s) = super::convert::dom_string(scope, a_start, PRE) else {
+                        return;
+                    };
                     let Some(t0) = resolve_time_ref(scope, this, ps, &s) else {
                         throw_syntax_err(
                             scope,
@@ -774,16 +800,18 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                         return;
                     };
                     start_t = t0;
-                } else if a_start.is_number() {
-                    if let Some(n) = a_start.number_value(scope).filter(|n| n.is_finite()) {
-                        start_t = n;
-                    }
                 }
             }
             let a_end = args.get(2);
             if !a_start.is_object() && !a_end.is_null_or_undefined() {
-                if a_end.is_string() {
-                    let s = a_end.to_rust_string_lossy(scope);
+                if a_end.is_number() {
+                    if let Some(n) = a_end.number_value(scope).filter(|n| n.is_finite()) {
+                        end_t = n;
+                    }
+                } else {
+                    let Some(s) = super::convert::dom_string(scope, a_end, PRE) else {
+                        return;
+                    };
                     let Some(t1) = resolve_time_ref(scope, this, ps, &s) else {
                         throw_syntax_err(
                             scope,
@@ -794,10 +822,6 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                         return;
                     };
                     end_t = t1;
-                } else if a_end.is_number() {
-                    if let Some(n) = a_end.number_value(scope).filter(|n| n.is_finite()) {
-                        end_t = n;
-                    }
                 }
             }
             if let Some(e) =
@@ -827,11 +851,24 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
         }
         4 => {
             // getEntriesByName(name, type)
-            let want_name = args.get(0).to_rust_string_lossy(scope);
+            const PRE: &str = "Failed to execute 'getEntriesByName' on 'Performance'";
+            if args.length() == 0 {
+                throw_type_err(
+                    scope,
+                    "Failed to execute 'getEntriesByName' on 'Performance': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(want_name) = super::convert::dom_string(scope, args.get(0), PRE) else {
+                return;
+            };
             let want_type = if args.get(1).is_undefined() {
                 None
             } else {
-                Some(args.get(1).to_rust_string_lossy(scope))
+                let Some(t) = super::convert::dom_string(scope, args.get(1), PRE) else {
+                    return;
+                };
+                Some(t)
             };
             let list = all_entries(scope, global, st, this, ps);
             let out = v8::Array::new(scope, 0);
@@ -852,7 +889,17 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
         }
         5 => {
             // getEntriesByType(type)
-            let want = args.get(0).to_rust_string_lossy(scope);
+            const PRE: &str = "Failed to execute 'getEntriesByType' on 'Performance'";
+            if args.length() == 0 {
+                throw_type_err(
+                    scope,
+                    "Failed to execute 'getEntriesByType' on 'Performance': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(want) = super::convert::dom_string(scope, args.get(0), PRE) else {
+                return;
+            };
             let out = v8::Array::new(scope, 0);
             match want.as_str() {
                 "navigation" => {
@@ -905,12 +952,19 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
         6 | 7 => {
             // clearMarks / clearMeasures
             let key = if op == 6 { "_marks" } else { "_measures" };
+            let pre = if op == 6 {
+                "Failed to execute 'clearMarks' on 'Performance'"
+            } else {
+                "Failed to execute 'clearMeasures' on 'Performance'"
+            };
             if args.get(0).is_undefined() {
                 let empty = v8::Array::new(scope, 0);
                 set_prop(scope, ps, key, empty.into());
                 return;
             }
-            let drop_name = args.get(0).to_rust_string_lossy(scope);
+            let Some(drop_name) = super::convert::dom_string(scope, args.get(0), pre) else {
+                return;
+            };
             let next = v8::Array::new(scope, 0);
             let mut ni = 0u32;
             if let Some(arr) =

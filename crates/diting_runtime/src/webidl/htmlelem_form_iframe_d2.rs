@@ -857,11 +857,19 @@ unsafe extern "C" fn cb_form_request_submit(info: *const FunctionCallbackInfo) {
             );
             return;
         }
+        let this_nid = get_prop(scope, this, "_nid").and_then(|v| v.int32_value(scope));
         let owner_same = Local::<v8::Object>::try_from(sub)
             .ok()
             .and_then(|so| get_prop(scope, so, "form"))
-            .map(|f| f.strict_equals(this.into()))
-            .unwrap_or(false);
+            .is_some_and(|f| {
+                f.strict_equals(this.into())
+                    || (this_nid.is_some()
+                        && Local::<v8::Object>::try_from(f)
+                            .ok()
+                            .and_then(|fo| get_prop(scope, fo, "_nid"))
+                            .and_then(|v| v.int32_value(scope))
+                            == this_nid)
+            });
         if !owner_same {
             svg_throw_dom(
                 scope,

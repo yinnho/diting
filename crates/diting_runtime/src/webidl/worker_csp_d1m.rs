@@ -338,3 +338,143 @@ pub(super) fn check_worker_csp_rust(
         .call(scope, owner_or_surf.into(), &[kv.into(), uv.into()])
         .is_none_or(|v| v.boolean_value(scope))
 }
+
+/// Evaluate document-level `Content-Security-Policy-Report-Only` for `kind` /
+/// `target_url` without blocking the request, dispatching
+/// `SecurityPolicyViolationEvent` on `document` and sending Reporting API POSTs.
+pub(super) fn report_doc_csp_report_only(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ops: Local<'_, v8::Object>,
+    kind: &str,
+    target_url: &str,
+) {
+    let kv = v8_str(scope, kind);
+    let uv = v8_str(scope, target_url);
+    let Some(raw_v) = call_method(
+        scope,
+        ops,
+        "op_csp_doc_report_only_check",
+        &[kv.into(), uv.into()],
+    )
+    .filter(|v| v.is_string() && v.boolean_value(scope)) else {
+        return;
+    };
+    let deliver = match get_prop(scope, global, "__diting_deliverDocCspReportOnly")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        Some(f) => f,
+        None => {
+            let Some(fc) = get_prop(scope, global, "Function")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return;
+            };
+            let src = r#"
+                let info;
+                try { info = JSON.parse(rawJson); } catch (_) { return; }
+                if (!info || !Array.isArray(info.violations) || info.violations.length === 0) return;
+                const doc = globalThis.document;
+                const docUri = String(info.docUrl || (globalThis.location && globalThis.location.href) || '');
+                const bUri = String(blockedUri || '');
+                const map = Object.create(null);
+                if (typeof info.reportingEndpoints === 'string' && info.reportingEndpoints.trim()) {
+                    const re = /([!#$%&'*+\-.^_`|~0-9A-Za-z]+)\s*=\s*"([^"]*)"/g;
+                    let m;
+                    while ((m = re.exec(info.reportingEndpoints)) !== null) {
+                        try { map[m[1]] = new URL(m[2], docUri).href; } catch (_) {}
+                    }
+                }
+                if (typeof info.reportTo === 'string' && info.reportTo.trim()) {
+                    try {
+                        const arr = JSON.parse('[' + info.reportTo + ']');
+                        for (const grp of arr) {
+                            if (grp && grp.group && Array.isArray(grp.endpoints) && grp.endpoints[0] && grp.endpoints[0].url && !map[grp.group]) {
+                                try { map[grp.group] = new URL(grp.endpoints[0].url, docUri).href; } catch (_) {}
+                            }
+                        }
+                    } catch (_) {}
+                }
+                const EventCtor = globalThis.Event;
+                const SpvCtor = globalThis.SecurityPolicyViolationEvent;
+                const origFetch = globalThis.fetch;
+                for (const v of info.violations) {
+                    if (doc && typeof doc.dispatchEvent === 'function' && typeof EventCtor === 'function') {
+                        const ev = new EventCtor('securitypolicyviolation', { bubbles: true, cancelable: false, composed: true });
+                        if (SpvCtor && SpvCtor.prototype) {
+                            try { Object.setPrototypeOf(ev, SpvCtor.prototype); } catch (_) {}
+                        }
+                        const fields = {
+                            documentURI: docUri,
+                            referrer: (doc && doc.referrer) || '',
+                            blockedURI: bUri,
+                            violatedDirective: v.violatedDirective || v.effectiveDirective || '',
+                            effectiveDirective: v.effectiveDirective || '',
+                            originalPolicy: v.originalPolicy || '',
+                            disposition: 'report',
+                            sourceFile: '',
+                            statusCode: 200,
+                            lineNumber: 0,
+                            columnNumber: 0,
+                            sample: '',
+                        };
+                        for (const k of Object.keys(fields)) {
+                            try { Object.defineProperty(ev, k, { value: fields[k], enumerable: true, configurable: true }); } catch (_) {}
+                        }
+                        try { doc.dispatchEvent(ev); } catch (_) {}
+                    }
+                    const ep = v.reportTo && map[v.reportTo];
+                    if (ep && typeof origFetch === 'function') {
+                        const payload = [{
+                            type: 'csp-violation',
+                            age: 0,
+                            url: docUri,
+                            user_agent: (globalThis.navigator && globalThis.navigator.userAgent) || '',
+                            body: {
+                                documentURL: docUri,
+                                referrer: (doc && doc.referrer) || '',
+                                blockedURL: bUri,
+                                effectiveDirective: v.effectiveDirective || '',
+                                originalPolicy: v.originalPolicy || '',
+                                sourceFile: '',
+                                sample: '',
+                                disposition: 'report',
+                                statusCode: 200,
+                                lineNumber: 0,
+                                columnNumber: 0,
+                            },
+                        }];
+                        const prevHint = globalThis._initiatorHint;
+                        globalThis._initiatorHint = '__skip__';
+                        try {
+                            const p = origFetch.call(globalThis, ep, {
+                                method: 'POST',
+                                __diting_skip_doc_csp: true,
+                                headers: { 'Content-Type': 'application/reports+json' },
+                                body: JSON.stringify(payload),
+                            });
+                            if (p && typeof p.catch === 'function') p.catch(function () {});
+                        } catch (_) {
+                        } finally {
+                            globalThis._initiatorHint = prevHint;
+                        }
+                    }
+                }
+            "#;
+            let params: [Local<v8::Value>; 3] = [
+                v8_str(scope, "rawJson").into(),
+                v8_str(scope, "blockedUri").into(),
+                v8_str(scope, src).into(),
+            ];
+            let Some(f) = fc
+                .new_instance(scope, &params)
+                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            else {
+                return;
+            };
+            install_hidden_val(scope, global, "__diting_deliverDocCspReportOnly", f.into());
+            f
+        }
+    };
+    let _ = deliver.call(scope, global.into(), &[raw_v, uv.into()]);
+}

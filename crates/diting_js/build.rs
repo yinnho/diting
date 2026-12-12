@@ -274,6 +274,7 @@ fn main() {
         let fin = &webapi_finalize::FINALIZE;
         diting_runtime::webidl::apply_ctor_ladders(cs, global);
         diting_runtime::webidl::apply_lift_own(cs, global, fin.lift_rw, fin.lift_ro);
+        diting_runtime::webidl::install_offscreen_canvas2d(cs, global);
         diting_runtime::webidl::apply_demote_own(cs, global);
         diting_runtime::webidl::install_demote_own_fn(cs, global);
         diting_runtime::webidl::install_internal_names(cs, global, fin.internal_names);

@@ -999,9 +999,10 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             // (worker XHRs enforce the worker's own response CSP instead).
             let is_worker_xhr_csp =
                 get_prop(scope, this, "__diting_worker_wid").is_some_and(|v| v.is_string());
+            let ops_opt =
+                get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let csp_blocked = !is_worker_xhr_csp
-                && get_prop(scope, global, "_OPS")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                && ops_opt
                     .and_then(|ops| {
                         let kv = v8_str(scope, "connect");
                         let uv = v8_str(scope, &url);
@@ -1014,6 +1015,18 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                         )
                     })
                     .is_some_and(|v| !v.boolean_value(scope));
+            if !is_worker_xhr_csp
+                && (!is_async
+                    || url.starts_with("data:")
+                    || url.starts_with("blob:")
+                    || csp_blocked)
+            {
+                if let Some(ops) = ops_opt {
+                    super::worker_csp_d1m::report_doc_csp_report_only(
+                        scope, global, ops, "connect", &url,
+                    );
+                }
+            }
             let cur_seq = get_prop(scope, bag, "seq")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);

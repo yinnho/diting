@@ -475,6 +475,17 @@ fn is_named_storage_prop(
     prop.is_string() && !target.has(scope, prop).unwrap_or(false)
 }
 
+fn is_own_storage_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: Local<v8::Object>,
+    prop: Local<v8::Value>,
+) -> bool {
+    Local::<v8::Name>::try_from(prop)
+        .ok()
+        .and_then(|n| target.has_own_property(scope, n))
+        .unwrap_or(false)
+}
+
 fn proxy_backing_from_data<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: Local<'s, v8::Value>,
@@ -525,7 +536,7 @@ unsafe extern "C" fn cb_storage_proxy_set(info: *const FunctionCallbackInfo) {
     let prop = args.get(1);
     let val = args.get(2);
     let receiver = args.get(3);
-    if is_named_storage_prop(scope, target, prop) {
+    if prop.is_string() && !is_own_storage_prop(scope, target, prop) {
         if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
             let k = prop.to_rust_string_lossy(scope);
             let pre = format!("Failed to set a named property '{k}' on 'Storage'");
@@ -555,7 +566,7 @@ unsafe extern "C" fn cb_storage_proxy_defprop(info: *const FunctionCallbackInfo)
     };
     let prop = args.get(1);
     let desc = args.get(2);
-    if is_named_storage_prop(scope, target, prop) {
+    if prop.is_string() && !is_own_storage_prop(scope, target, prop) {
         if let Ok(d) = Local::<v8::Object>::try_from(desc) {
             let gk = v8::String::new(scope, "get").unwrap();
             let sk = v8::String::new(scope, "set").unwrap();
@@ -596,7 +607,7 @@ unsafe extern "C" fn cb_storage_proxy_delprop(info: *const FunctionCallbackInfo)
         return;
     };
     let prop = args.get(1);
-    if is_named_storage_prop(scope, target, prop) {
+    if prop.is_string() && !is_own_storage_prop(scope, target, prop) {
         if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
             let k = prop.to_rust_string_lossy(scope);
             storage_remove_item_inner(scope, backing, &k);
@@ -644,15 +655,17 @@ unsafe extern "C" fn cb_storage_proxy_gopd(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
 
-    let target = args.get(0);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
     let prop = args.get(1);
-    if let Some(own) = reflect_call(scope, "getOwnPropertyDescriptor", &[target, prop]) {
+    if let Some(own) = reflect_call(scope, "getOwnPropertyDescriptor", &[target.into(), prop]) {
         if !own.is_undefined() {
             rv.set(own);
             return;
         }
     }
-    if prop.is_string() {
+    if is_named_storage_prop(scope, target, prop) {
         if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
             let k = prop.to_rust_string_lossy(scope);
             let v = storage_get_item_inner(scope, backing, &k);
@@ -683,7 +696,9 @@ unsafe extern "C" fn cb_storage_proxy_ownkeys(info: *const FunctionCallbackInfo)
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
 
-    let target = args.get(0);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
     let set = v8::Set::new(scope);
     if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
         storage_ensure_loaded(scope, backing);
@@ -693,14 +708,16 @@ unsafe extern "C" fn cb_storage_proxy_ownkeys(info: *const FunctionCallbackInfo)
             {
                 for i in 0..keys.length() {
                     if let Some(k) = keys.get_index(scope, i).and_then(|v| v.to_string(scope)) {
-                        let _ = set.add(scope, k.into());
+                        if is_named_storage_prop(scope, target, k.into()) {
+                            let _ = set.add(scope, k.into());
+                        }
                     }
                 }
             }
         }
     }
-    if let Some(own) =
-        reflect_call(scope, "ownKeys", &[target]).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    if let Some(own) = reflect_call(scope, "ownKeys", &[target.into()])
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         for i in 0..own.length() {
             if let Some(k) = own.get_index(scope, i) {

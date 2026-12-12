@@ -166,11 +166,19 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             );
             return;
         };
+        let wv = v8::Number::new(scope, wu as f64);
+        let hv = v8::Number::new(scope, hu as f64);
+        if let Some(id_ctor) = get_prop(scope, global, "ImageData")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            if let Some(inst) = id_ctor.new_instance(scope, &[wv.into(), hv.into()]) {
+                rv.set(inst.into());
+                return;
+            }
+        }
         let ab = v8::ArrayBuffer::new(scope, blen);
         if let Some(data) = v8::Uint8ClampedArray::new(scope, ab, 0, blen) {
             let out = v8::Object::new(scope);
-            let wv = v8::Number::new(scope, wu as f64);
-            let hv = v8::Number::new(scope, hu as f64);
             set_prop(scope, out, "data", data.into());
             set_prop(scope, out, "width", wv.into());
             set_prop(scope, out, "height", hv.into());
@@ -1283,31 +1291,35 @@ pub(super) fn install_c2d_draw_methods(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     p: Local<'_, v8::Object>,
+    include_internal: bool,
 ) {
     // Hidden `_buf` prototype getter and `_resize` prototype method (hidden by `hide_underscore`)
-    if let Some(gf) = make_native_fn(scope, cb_c2d_buf_get, "get _buf", 0, None) {
-        def_acc_on(scope, global, p, "_buf", gf, None);
-        if let Some(oc) =
-            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let desc = v8::Object::new(scope);
-            let f = v8::Boolean::new(scope, false);
-            let t = v8::Boolean::new(scope, true);
-            set_prop(scope, desc, "get", gf.into());
-            set_prop(scope, desc, "enumerable", f.into());
-            set_prop(scope, desc, "configurable", t.into());
-            let bk = v8_str(scope, "_buf");
-            let _ = call_method(
-                scope,
-                oc,
-                "defineProperty",
-                &[p.into(), bk.into(), desc.into()],
-            );
+    if include_internal {
+        if let Some(gf) = make_native_fn(scope, cb_c2d_buf_get, "get _buf", 0, None) {
+            def_acc_on(scope, global, p, "_buf", gf, None);
+            if let Some(oc) = get_prop(scope, global, "Object")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let desc = v8::Object::new(scope);
+                let f = v8::Boolean::new(scope, false);
+                let t = v8::Boolean::new(scope, true);
+                set_prop(scope, desc, "get", gf.into());
+                set_prop(scope, desc, "enumerable", f.into());
+                set_prop(scope, desc, "configurable", t.into());
+                let bk = v8_str(scope, "_buf");
+                let _ = call_method(
+                    scope,
+                    oc,
+                    "defineProperty",
+                    &[p.into(), bk.into(), desc.into()],
+                );
+            }
         }
-    }
-    if let Some(rf) = make_native_fn(scope, cb_c2d_resize, "_resize", 2, None) {
-        let rk = v8_str(scope, "_resize");
-        let _ = p.define_own_property(scope, rk.into(), rf.into(), PropertyAttribute::DONT_ENUM);
+        if let Some(rf) = make_native_fn(scope, cb_c2d_resize, "_resize", 2, None) {
+            let rk = v8_str(scope, "_resize");
+            let _ =
+                p.define_own_property(scope, rk.into(), rf.into(), PropertyAttribute::DONT_ENUM);
+        }
     }
 
     for (name, len, op) in [

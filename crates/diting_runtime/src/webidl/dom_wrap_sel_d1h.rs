@@ -464,7 +464,7 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
                 .or_else(|| get_prop(scope, global, "Element"))
                 .unwrap_or_else(|| v8::undefined(scope).into())
         });
-        (c, lower_s == "form")
+        (c, lower_s == "form" || lower_s == "select")
     } else {
         if let Some(hit) = call_global(scope, global, "_cacheLive", &[nid]) {
             if !hit.is_null_or_undefined() && hit.boolean_value(scope) {

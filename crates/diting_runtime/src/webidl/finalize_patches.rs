@@ -279,7 +279,7 @@ unsafe extern "C" fn cb_demote_set(info: *const FunctionCallbackInfo) {
 
 fn is_demote_ro(cn: &str, name: &str) -> bool {
     match cn {
-        "PerformanceTiming" => true,
+        "PerformanceTiming" | "PerformanceNavigation" => true,
         "SpeechSynthesis" => matches!(name, "pending" | "speaking" | "paused"),
         "Crypto" => name == "subtle",
         "ServiceWorkerContainer" => name == "controller",
@@ -331,6 +331,7 @@ pub fn apply_demote_own(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
         (&["caches"], "CacheStorage"),
         (&["document", "implementation"], "DOMImplementation"),
         (&["performance", "timing"], "PerformanceTiming"),
+        (&["performance", "navigation"], "PerformanceNavigation"),
     ];
     let Some(h) = obj_helpers(scope, global) else {
         return;

@@ -880,9 +880,14 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
     }
     if is_submit_button_impl(scope, el.into()) {
         let fk = v8_str(scope, "form");
-        if let Some(form) = call_method(scope, el, "closest", &[fk.into()])
+        let owner_form = get_prop(scope, el, "form")
+            .filter(|v| v.is_object() && !v.is_null())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+            .or_else(|| {
+                call_method(scope, el, "closest", &[fk.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            });
+        if let Some(form) = owner_form {
             if get_prop(scope, form, "requestSubmit")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
                 .is_some()

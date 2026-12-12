@@ -17,7 +17,9 @@ use super::fetch_helpers_d1j::{
     normalize_multipart_newlines, read_bytes_from_val, serialize_multipart_parts, MultipartPart,
     MultipartPartVal,
 };
-use super::fetch_stream_d1l::{make_boundary, make_streaming_fetch_body, verify_fetch_sri};
+use super::fetch_stream_d1l::{
+    fetch_input_url, has_header_ci, make_boundary, make_streaming_fetch_body, verify_fetch_sri,
+};
 use super::finalize_window::RawCb;
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
@@ -65,80 +67,14 @@ fn p_reject<'s>(
     call_method(scope, pctor, "reject", &[err])
 }
 
-fn fetch_input_url(
-    scope: &mut v8::PinScope<'_, '_>,
+fn p_reject_type_err<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    input: Local<'_, v8::Value>,
-) -> Option<String> {
-    let mut url = if input.is_string() {
-        input.to_rust_string_lossy(scope)
-    } else {
-        let is_req = get_prop(scope, global, "Request")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
-        if is_req {
-            Local::<v8::Object>::try_from(input)
-                .ok()
-                .and_then(|o| get_prop(scope, o, "url"))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default()
-        } else {
-            let is_url = get_prop(scope, global, "URL")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
-            if is_url {
-                Local::<v8::Object>::try_from(input)
-                    .ok()
-                    .and_then(|o| get_prop(scope, o, "href"))
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default()
-            } else {
-                input.to_string(scope)?.to_rust_string_lossy(scope)
-            }
-        }
-    };
-    let low = url.trim_start();
-    let is_local_scheme = low
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:"));
-    if !is_local_scheme {
-        let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global);
-        let base_s = super::iframe_nav_d1n::window_base_url(scope, global, inc);
-        v8::tc_scope!(let tc, scope);
-        if let Some(uct) =
-            get_prop(tc, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            let uv = v8_str(tc, &url);
-            let bv = v8_str(tc, &base_s);
-            if let Some(u) = uct.new_instance(tc, &[uv.into(), bv.into()]) {
-                if let Some(h) = get_prop(tc, u, "href") {
-                    url = h.to_rust_string_lossy(tc);
-                }
-            }
-        }
-    }
-    Some(url)
-}
-
-fn has_header_ci(
-    scope: &mut v8::PinScope<'_, '_>,
-    hdr_obj: Local<'_, v8::Object>,
-    want_lower: &str,
-) -> bool {
-    let Some(keys) = hdr_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-    else {
-        return false;
-    };
-    for i in 0..keys.length() {
-        if let Some(k) = keys.get_index(scope, i) {
-            if k.to_rust_string_lossy(scope)
-                .eq_ignore_ascii_case(want_lower)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    msg: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let m = v8_str(scope, msg);
+    let err = v8::Exception::type_error(scope, m);
+    p_reject(scope, global, err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -363,12 +299,11 @@ fn continue_network_fetch<'s>(
         .filter(|v| !v.is_undefined())
         .map(|v| v.to_rust_string_lossy(scope));
     if init_mode_opt.as_deref() == Some("navigate") {
-        let m = v8_str(
+        return p_reject_type_err(
             scope,
+            global,
             "Failed to execute 'fetch': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.",
         );
-        let err = v8::Exception::type_error(scope, m);
-        return p_reject(scope, global, err);
     }
     let fetch_mode = init_mode_opt
         .or_else(|| {
@@ -382,20 +317,18 @@ fn continue_network_fetch<'s>(
         fetch_mode.as_str(),
         "same-origin" | "no-cors" | "cors" | "navigate"
     ) {
-        let m = v8_str(
+        return p_reject_type_err(
             scope,
+            global,
             &format!("Failed to execute 'fetch': '{fetch_mode}' is not a valid RequestMode value"),
         );
-        let err = v8::Exception::type_error(scope, m);
-        return p_reject(scope, global, err);
     }
     if fetch_mode == "no-cors" && !matches!(method, "GET" | "HEAD" | "POST") {
-        let m = v8_str(
+        return p_reject_type_err(
             scope,
+            global,
             &format!("Failed to execute 'fetch': '{method}' is unsupported in no-cors mode."),
         );
-        let err = v8::Exception::type_error(scope, m);
-        return p_reject(scope, global, err);
     }
 
     let fetch_redirect = get_prop(scope, init, "redirect")
@@ -409,14 +342,13 @@ fn continue_network_fetch<'s>(
         })
         .unwrap_or_else(|| "follow".to_string());
     if !matches!(fetch_redirect.as_str(), "follow" | "error" | "manual") {
-        let m = v8_str(
+        return p_reject_type_err(
             scope,
+            global,
             &format!(
                 "Failed to execute 'fetch': '{fetch_redirect}' is not a valid RequestRedirect value"
             ),
         );
-        let err = v8::Exception::type_error(scope, m);
-        return p_reject(scope, global, err);
     }
 
     let fetch_creds = get_prop(scope, init, "credentials")
@@ -429,14 +361,13 @@ fn continue_network_fetch<'s>(
         })
         .unwrap_or_else(|| "same-origin".to_string());
     if !matches!(fetch_creds.as_str(), "omit" | "same-origin" | "include") {
-        let m = v8_str(
+        return p_reject_type_err(
             scope,
+            global,
             &format!(
                 "Failed to execute 'fetch': '{fetch_creds}' is not a valid RequestCredentials value"
             ),
         );
-        let err = v8::Exception::type_error(scope, m);
-        return p_reject(scope, global, err);
     }
 
     let fetch_ref_pol = get_prop(scope, init, "referrerPolicy")
@@ -449,14 +380,13 @@ fn continue_network_fetch<'s>(
         })
         .unwrap_or_default();
     if !REFERRER_POLICIES.contains(&fetch_ref_pol.as_str()) {
-        let m = v8_str(
+        return p_reject_type_err(
             scope,
+            global,
             &format!(
                 "Failed to execute 'fetch': '{fetch_ref_pol}' is not a valid ReferrerPolicy value"
             ),
         );
-        let err = v8::Exception::type_error(scope, m);
-        return p_reject(scope, global, err);
     }
 
     let fetch_ref = get_prop(scope, init, "referrer")
@@ -1138,6 +1068,19 @@ fn settle_fetch_outer(
     call_with_incumbent(scope, global, cb, val, inc);
 }
 
+fn reject_type_err(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    rv: &mut ReturnValue<'_, v8::Value>,
+    msg: &str,
+) {
+    let m = v8_str(scope, msg);
+    let err = v8::Exception::type_error(scope, m);
+    if let Some(p) = p_reject(scope, global, err) {
+        rv.set(p);
+    }
+}
+
 unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -1147,26 +1090,22 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     if args.length() < 1 {
-        let m = v8_str(
+        reject_type_err(
             scope,
+            global,
+            &mut rv,
             "Failed to execute 'fetch': 1 argument required, but only 0 present.",
         );
-        let err = v8::Exception::type_error(scope, m);
-        if let Some(p) = p_reject(scope, global, err) {
-            rv.set(p);
-        }
         return;
     }
     let input = args.get(0);
     if args.length() >= 2 && !args.get(1).is_null_or_undefined() && !args.get(1).is_object() {
-        let m = v8_str(
+        reject_type_err(
             scope,
+            global,
+            &mut rv,
             "Failed to execute 'fetch': parameter 2 ('init') is not an object.",
         );
-        let err = v8::Exception::type_error(scope, m);
-        if let Some(p) = p_reject(scope, global, err) {
-            rv.set(p);
-        }
         return;
     }
     let init =
@@ -1193,11 +1132,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
             return;
         }
         _ => {
-            let m = v8_str(scope, "Failed to parse URL");
-            let err = v8::Exception::type_error(scope, m);
-            if let Some(p) = p_reject(scope, global, err) {
-                rv.set(p);
-            }
+            reject_type_err(scope, global, &mut rv, "Failed to parse URL");
             return;
         }
     };
@@ -1212,11 +1147,12 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
                 && !tc.has_caught()
         };
         if !valid {
-            let m = v8_str(scope, &format!("Failed to parse URL from {url}"));
-            let err = v8::Exception::type_error(scope, m);
-            if let Some(p) = p_reject(scope, global, err) {
-                rv.set(p);
-            }
+            reject_type_err(
+                scope,
+                global,
+                &mut rv,
+                &format!("Failed to parse URL from {url}"),
+            );
             return;
         }
     }
@@ -1287,6 +1223,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         get_prop(scope, init, "__diting_skip_doc_csp").is_some_and(|v| v.boolean_value(scope));
     if !skip_doc_csp {
         if let Some(ops) = fetch_ops(scope, global, slot) {
+            super::worker_csp_d1m::report_doc_csp_report_only(scope, global, ops, "connect", &url);
             let kind_v = v8_str(scope, "connect");
             let url_v = v8_str(scope, &url);
             let emp_v = v8_str(scope, "");
@@ -1298,14 +1235,12 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
             )
             .is_some_and(|v| !v.boolean_value(scope))
             {
-                let m = v8_str(
+                reject_type_err(
                     scope,
+                    global,
+                    &mut rv,
                     "Failed to fetch: Refused to connect because it violates Content Security Policy",
                 );
-                let err = v8::Exception::type_error(scope, m);
-                if let Some(p) = p_reject(scope, global, err) {
-                    rv.set(p);
-                }
                 return;
             }
         }
@@ -1328,14 +1263,12 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
     {
         if method != "GET" {
-            let m = v8_str(
+            reject_type_err(
                 scope,
+                global,
+                &mut rv,
                 "Fetching data: URLs with a method other than GET is unsupported",
             );
-            let err = v8::Exception::type_error(scope, m);
-            if let Some(p) = p_reject(scope, global, err) {
-                rv.set(p);
-            }
             return;
         }
         let box_res = v8::Array::new(scope, 2);

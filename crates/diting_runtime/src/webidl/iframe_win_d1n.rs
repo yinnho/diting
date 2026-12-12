@@ -192,6 +192,43 @@ fn get_or_create_iframe_globals_installer<'s>(
                 }
             }
         }
+        const hostDomEx = hostGlobal.DOMException;
+        if (hostDomEx && hostDomEx.prototype) {
+            const childDomExProto = Object.create(Object.getPrototypeOf(hostDomEx.prototype));
+            const pkeys = Reflect.ownKeys(hostDomEx.prototype);
+            for (let i = 0; i < pkeys.length; i++) {
+                const pk = pkeys[i];
+                if (pk === 'constructor') continue;
+                const pd = Object.getOwnPropertyDescriptor(hostDomEx.prototype, pk);
+                if (pd) { try { defProp(childDomExProto, pk, pd); } catch (_) {} }
+            }
+            const childDomExCtor = function DOMException() {
+                if (!new.target) {
+                    throw new TypeError("Failed to construct 'DOMException': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+                }
+                const inst = Reflect.construct(hostDomEx, arguments);
+                const p = new.target === childDomExCtor
+                    ? childDomExProto
+                    : ((new.target && new.target.prototype) || childDomExProto);
+                Object.setPrototypeOf(inst, p);
+                return inst;
+            };
+            const ckeys = Reflect.ownKeys(hostDomEx);
+            for (let i = 0; i < ckeys.length; i++) {
+                const ck = ckeys[i];
+                if (ck === 'prototype' || ck === 'name' || ck === 'length' || ck === 'arguments' || ck === 'caller') continue;
+                const cd = Object.getOwnPropertyDescriptor(hostDomEx, ck);
+                if (cd) { try { defProp(childDomExCtor, ck, cd); } catch (_) {} }
+            }
+            try {
+                defProp(childDomExCtor, 'length', { value: 0, writable: false, enumerable: false, configurable: true });
+                defProp(childDomExCtor, 'name', { value: 'DOMException', writable: false, enumerable: false, configurable: true });
+                defProp(childDomExCtor, '_isChildRealmCtor', { value: true, writable: false, enumerable: false, configurable: false });
+                defProp(childDomExProto, 'constructor', { value: childDomExCtor, writable: true, enumerable: false, configurable: true });
+                defProp(childDomExCtor, 'prototype', { value: childDomExProto, writable: false, enumerable: false, configurable: false });
+                defProp(win, 'DOMException', { value: childDomExCtor, writable: true, enumerable: false, configurable: true });
+            } catch (_) {}
+        }
         for (let i = 0; i < fg.length; i++) {
             const entry = fg[i];
             const k = entry[0];

@@ -471,7 +471,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
   const execute = (st, rec, args, opts) => {
     const form = rec.form;
     const doc = st.doc;
-    if (!form.isConnected || !active(doc)) throw dex('the form is not connected.', 'InvalidStateError');
+    if (!form.isConnected || !active(doc)) throw dex('the form is not connected.', 'InvalidStateError', st);
     const plan = planOf(form);
     const ops = fillOps(plan, args);
     const prev = st.pending.get(form);
@@ -480,7 +480,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
       const changed = op();
       if (changed) for (const c of changed) fireInputChange(c);
     }
-    if (!active(doc) || !form.isConnected) throw dex('the form was detached.', 'InvalidStateError');
+    if (!active(doc) || !form.isConnected) throw dex('the form was detached.', 'InvalidStateError', st);
     const button = submitterOf(form);
     return new P((resolve, reject) => {
       const ex = { form, button, navigated: false, settled: false, responded: false, respond: null, ev: null, driving: false, closed: false };
@@ -530,7 +530,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
       ex.reset = () => { if (!ex.responded) ex.cancel(unknown('the form was reset.')); };
       doc.addEventListener('submit', ex.cap, true);
       form.addEventListener('reset', ex.reset);
-      if (signal) signal.addEventListener('abort', () => ex.cancel(dex('The tool invocation was canceled.', 'AbortError')), { once: true });
+      if (signal) signal.addEventListener('abort', () => ex.cancel(dex('The tool invocation was canceled.', 'AbortError', st)), { once: true });
       st.pending.set(form, ex);
       setActive(form, false, true);
       if (button) setActive(button, true, true);
@@ -543,7 +543,11 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
             ex.driving = true;
             try { if (button) form.requestSubmit(button); else form.requestSubmit(); } finally { ex.driving = false; }
             if (!ex.ev) throw unknown('the form did not submit.');
-          } catch (e) { ex.cancel(e instanceof g.DOMException ? e : unknown('the form could not be submitted.')); }
+          } catch (e) {
+            const winDomEx = st.win && st.win.DOMException;
+            const isDomEx = e instanceof g.DOMException || (typeof winDomEx === 'function' && e instanceof winDomEx);
+            ex.cancel(isDomEx ? e : unknown('the form could not be submitted.'));
+          }
         });
       } else if (button) {
         try { button.focus(); } catch (e) { /* not focusable */ }

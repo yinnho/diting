@@ -4,9 +4,7 @@
 //! - `console_format.js`
 //! - `image_bitmap.js`
 
-use v8::{
-    self, FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue,
-};
+use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{
     call_global, call_method, collect_iterable, get_prop, set_prop, v8_str,
@@ -628,20 +626,70 @@ unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
     let this = args.this();
     let w_arg = args.get(0);
     let h_arg = args.get(1);
-    let dk = v8_str(scope, "data");
+    const PRE: &str = "Failed to construct 'ImageData'";
     let enforce_ul = |sc: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>| -> Option<u32> {
-        let n = v.number_value(sc)?.trunc();
-        if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 {
+        let n = super::convert::unrestricted_double(sc, v, PRE)?;
+        let t = n.trunc();
+        if !n.is_finite() || t < 0.0 || t > u32::MAX as f64 {
             throw_type_error(
                 sc,
                 "Failed to construct 'ImageData': Value is outside the 'unsigned long' range.",
             );
             return None;
         }
-        Some(n as u32)
+        Some(t as u32)
+    };
+    let parse_color_space = |sc: &mut v8::PinScope<'_, '_>,
+                             settings_v: Local<'_, v8::Value>|
+     -> Option<String> {
+        if settings_v.is_null_or_undefined() {
+            return Some("srgb".to_string());
+        }
+        if !settings_v.is_object() && !settings_v.is_function() {
+            throw_type_error(
+                    sc,
+                    "Failed to construct 'ImageData': The provided value is not of type 'ImageDataSettings'.",
+                );
+            return None;
+        }
+        let Ok(so) = Local::<v8::Object>::try_from(settings_v) else {
+            return Some("srgb".to_string());
+        };
+        let ck = v8_str(sc, "colorSpace");
+        let cv = so.get(sc, ck.into())?;
+        if cv.is_undefined() {
+            return Some("srgb".to_string());
+        }
+        let cs = super::convert::dom_string(sc, cv, PRE)?;
+        if !matches!(cs.as_str(), "srgb" | "display-p3") {
+            throw_type_error(
+                    sc,
+                    &format!(
+                        "Failed to construct 'ImageData': Failed to read the 'colorSpace' property from 'ImageDataSettings': The provided value '{cs}' is not a valid enum value of type PredefinedColorSpace."
+                    ),
+                );
+            return None;
+        }
+        Some(cs)
     };
     if w_arg.is_uint8_clamped_array() {
         let Some(sw) = enforce_ul(scope, h_arg) else {
+            return;
+        };
+        let sh_opt = if args.length() >= 3 && !args.get(2).is_undefined() {
+            let Some(h_in) = enforce_ul(scope, args.get(2)) else {
+                return;
+            };
+            Some(h_in)
+        } else {
+            None
+        };
+        let settings_arg = if args.length() >= 4 {
+            args.get(3)
+        } else {
+            v8::undefined(scope).into()
+        };
+        let Some(color_space) = parse_color_space(scope, settings_arg) else {
             return;
         };
         if sw == 0 {
@@ -673,10 +721,7 @@ unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
             return;
         }
         let calc_h = (pixels / (sw as usize)) as u32;
-        let sh = if args.length() >= 3 && !args.get(2).is_undefined() && !args.get(2).is_object() {
-            let Some(h_in) = enforce_ul(scope, args.get(2)) else {
-                return;
-            };
+        let sh = if let Some(h_in) = sh_opt {
             if h_in != calc_h {
                 throw_dom_exception(
                     scope,
@@ -689,17 +734,27 @@ unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
         } else {
             calc_h
         };
-        let _ = this.define_own_property(scope, dk.into(), w_arg, PropertyAttribute::NONE);
         if let Some(is) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let wv = v8::Integer::new_from_unsigned(scope, sw);
             let hv = v8::Integer::new_from_unsigned(scope, sh);
+            let csv = v8_str(scope, &color_space);
             set_prop(scope, is, "width", wv.into());
             set_prop(scope, is, "height", hv.into());
+            set_prop(scope, is, "data", w_arg);
+            set_prop(scope, is, "colorSpace", csv.into());
         }
     } else {
         let (Some(sw), Some(sh)) = (enforce_ul(scope, w_arg), enforce_ul(scope, h_arg)) else {
+            return;
+        };
+        let settings_arg = if args.length() >= 3 {
+            args.get(2)
+        } else {
+            v8::undefined(scope).into()
+        };
+        let Some(color_space) = parse_color_space(scope, settings_arg) else {
             return;
         };
         if sw == 0 || sh == 0 {
@@ -722,17 +777,19 @@ unsafe extern "C" fn cb_image_data_ctor(info: *const FunctionCallbackInfo) {
             );
             return;
         };
+        let ab = v8::ArrayBuffer::new(scope, byte_len);
         if let Some(is) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let wv = v8::Integer::new_from_unsigned(scope, sw);
             let hv = v8::Integer::new_from_unsigned(scope, sh);
+            let csv = v8_str(scope, &color_space);
             set_prop(scope, is, "width", wv.into());
             set_prop(scope, is, "height", hv.into());
-        }
-        let ab = v8::ArrayBuffer::new(scope, byte_len);
-        if let Some(arr) = v8::Uint8ClampedArray::new(scope, ab, 0, byte_len) {
-            let _ = this.define_own_property(scope, dk.into(), arr.into(), PropertyAttribute::NONE);
+            set_prop(scope, is, "colorSpace", csv.into());
+            if let Some(arr) = v8::Uint8ClampedArray::new(scope, ab, 0, byte_len) {
+                set_prop(scope, is, "data", arr.into());
+            }
         }
     }
     rv.set(this.into());

@@ -14,9 +14,10 @@ use super::finalize_window::{make_native_fn, new_weak_map, wm_get, wm_set, RawCb
 use super::value_families::{build_iface, seal_iface};
 use super::webrtc_media_d1n::lift_slot;
 
-pub(crate) fn canvas2d_elem_external_refs() -> [RawCb; 8] {
+pub(crate) fn canvas2d_elem_external_refs() -> [RawCb; 9] {
     [
         cb_c2d_ctor,
+        cb_c2d_canvas_get,
         cb_c2d_font_acc,
         cb_c2d_parse_color,
         cb_gl_proxy_get,
@@ -988,6 +989,128 @@ unsafe extern "C" fn cb_flush_canvas_bitmaps(info: *const FunctionCallbackInfo) 
     rv.set(v8::Integer::new(scope, count).into());
 }
 
+unsafe extern "C" fn cb_c2d_canvas_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if !super::value_families::is_instance_of_global(
+        scope,
+        global,
+        this.into(),
+        "OffscreenCanvasRenderingContext2D",
+    ) && !super::value_families::is_instance_of_global(
+        scope,
+        global,
+        this.into(),
+        "CanvasRenderingContext2D",
+    ) {
+        super::convert::illegal_invocation(scope);
+        return;
+    }
+    if let Some(ls) = lift_slot(scope, global, this) {
+        if let Some(c) = get_prop(scope, ls, "canvas") {
+            rv.set(c);
+            return;
+        }
+    }
+    rv.set_null();
+}
+
+pub fn install_offscreen_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let Some(p) = get_prop(scope, global, "OffscreenCanvasRenderingContext2D")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    install_c2d_draw_methods(scope, global, p, false);
+    for (name, len, cb) in [
+        ("fillText", 3, cb_c2d_fill_text as RawCb),
+        ("strokeText", 3, cb_c2d_stroke_text as RawCb),
+        ("measureText", 1, cb_c2d_measure_text as RawCb),
+    ] {
+        if let Some(f) = make_native_fn(scope, cb, name, len, None) {
+            let k = v8_str(scope, name);
+            let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+        }
+    }
+    if let Some(gf) = make_native_fn(scope, cb_c2d_canvas_get, "get canvas", 0, None) {
+        def_acc_on(scope, global, p, "canvas", gf, None);
+    }
+    let z = v8::Integer::new(scope, 0);
+    let one = v8::Integer::new(scope, 1);
+    if let (Some(gf), Some(sf)) = (
+        make_native_fn(scope, cb_c2d_font_acc, "get font", 0, Some(z.into())),
+        make_native_fn(scope, cb_c2d_font_acc, "set font", 1, Some(one.into())),
+    ) {
+        def_acc_on(scope, global, p, "font", gf, Some(sf));
+    }
+    if let (Some(c2d_p), Some(oc)) = (
+        get_prop(scope, global, "CanvasRenderingContext2D")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) {
+        let copy_keys = [
+            "textAlign",
+            "textBaseline",
+            "globalCompositeOperation",
+            "strokeStyle",
+            "fillStyle",
+            "globalAlpha",
+            "lineWidth",
+            "lang",
+            "direction",
+            "fontKerning",
+            "fontStretch",
+            "fontVariantCaps",
+            "letterSpacing",
+            "textRendering",
+            "wordSpacing",
+            "filter",
+            "imageSmoothingQuality",
+            "shadowColor",
+            "lineCap",
+            "lineJoin",
+            "imageSmoothingEnabled",
+            "shadowOffsetX",
+            "shadowOffsetY",
+            "shadowBlur",
+            "miterLimit",
+            "lineDashOffset",
+            "createLinearGradient",
+            "createRadialGradient",
+            "createConicGradient",
+            "createPattern",
+            "getLineDash",
+            "setLineDash",
+            "isContextLost",
+            "getContextAttributes",
+            "reset",
+            "roundRect",
+        ];
+        for name in copy_keys {
+            let k = v8_str(scope, name);
+            if let Some(desc) = call_method(
+                scope,
+                oc,
+                "getOwnPropertyDescriptor",
+                &[c2d_p.into(), k.into()],
+            )
+            .filter(|v| v.is_object())
+            {
+                let _ = call_method(scope, oc, "defineProperty", &[p.into(), k.into(), desc]);
+            }
+        }
+    }
+}
+
 pub fn install_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     install_text_metrics(scope, global);
 
@@ -1003,7 +1126,7 @@ pub fn install_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
         cb_c2d_ctor,
         None,
     ) {
-        install_c2d_draw_methods(scope, global, p);
+        install_c2d_draw_methods(scope, global, p, true);
 
         for (name, len, cb) in [
             ("fillText", 3, cb_c2d_fill_text as RawCb),

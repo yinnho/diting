@@ -687,16 +687,18 @@ unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
                     .unwrap_or(doc_url)
             };
             let mut out = fallback.clone();
-            if let Some(head) =
-                get_prop(scope, this, "_head").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            if let Some(search_root) = get_prop(scope, this, "_root")
+                .or_else(|| get_prop(scope, this, "_head"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 let sel = v8_str(scope, "base[href]");
                 let href_k = v8_str(scope, "href");
-                if let Some(raw_href) = call_method(scope, head, "querySelector", &[sel.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|b| call_method(scope, b, "getAttribute", &[href_k.into()]))
-                    .filter(|v| !v.is_null_or_undefined())
-                    .map(|v| v.to_rust_string_lossy(scope))
+                if let Some(raw_href) =
+                    call_method(scope, search_root, "querySelector", &[sel.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|b| call_method(scope, b, "getAttribute", &[href_k.into()]))
+                        .filter(|v| !v.is_null_or_undefined())
+                        .map(|v| v.to_rust_string_lossy(scope))
                 {
                     if let Ok(resolved) = url::Url::parse(&fallback)
                         .and_then(|b| b.join(raw_href.trim()))

@@ -262,6 +262,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         security_ops::op_csp_allows_inline(),
         security_ops::op_csp_allows_framing(),
         security_ops::op_csp_check_policy(),
+        security_ops::op_csp_doc_report_only_check(),
         security_ops::op_sri_verify(),
     ];
     // The async four ride the hand glue (promise stub + OpDriver spawn).

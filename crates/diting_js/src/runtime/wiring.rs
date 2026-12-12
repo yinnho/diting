@@ -203,6 +203,16 @@ impl JsRuntime {
         *self.state.borrow().csp.borrow_mut() = csp;
     }
 
+    pub fn set_csp_report_only_headers(
+        &self,
+        csp_report_only: String,
+        reporting_endpoints: String,
+        report_to: String,
+    ) {
+        *self.state.borrow().csp_report_only_headers.borrow_mut() =
+            (csp_report_only, reporting_endpoints, report_to);
+    }
+
     pub fn add_csp_header(&self, header_value: &str) {
         self.state
             .borrow()

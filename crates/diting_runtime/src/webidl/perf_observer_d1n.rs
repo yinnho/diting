@@ -307,7 +307,18 @@ unsafe extern "C" fn cb_poel_method(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
-            let want = args.get(0).to_rust_string_lossy(scope);
+            const PRE: &str =
+                "Failed to execute 'getEntriesByType' on 'PerformanceObserverEntryList'";
+            if args.length() < 1 {
+                throw_type_err(
+                    scope,
+                    &format!("{PRE}: 1 argument required, but only 0 present."),
+                );
+                return;
+            }
+            let Some(want) = super::convert::dom_string(scope, args.get(0), PRE) else {
+                return;
+            };
             for i in 0..entries.length() {
                 if let Some(e) = entries
                     .get_index(scope, i)
@@ -324,11 +335,25 @@ unsafe extern "C" fn cb_poel_method(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {
-            let want_name = args.get(0).to_rust_string_lossy(scope);
-            let want_type = if args.get(1).is_undefined() {
+            const PRE: &str =
+                "Failed to execute 'getEntriesByName' on 'PerformanceObserverEntryList'";
+            if args.length() < 1 {
+                throw_type_err(
+                    scope,
+                    &format!("{PRE}: 1 argument required, but only 0 present."),
+                );
+                return;
+            }
+            let Some(want_name) = super::convert::dom_string(scope, args.get(0), PRE) else {
+                return;
+            };
+            let want_type = if args.length() <= 1 || args.get(1).is_undefined() {
                 None
             } else {
-                Some(args.get(1).to_rust_string_lossy(scope))
+                let Some(ts) = super::convert::dom_string(scope, args.get(1), PRE) else {
+                    return;
+                };
+                Some(ts)
             };
             for i in 0..entries.length() {
                 if let Some(e) = entries

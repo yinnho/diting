@@ -573,11 +573,23 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             rv_set(info, scope, v);
         }
         "toString" => {
+            let vals_2d = [m[0], m[1], m[4], m[5], m[12], m[13]];
+            let all_finite = if is2d {
+                vals_2d.iter().all(|n| n.is_finite())
+            } else {
+                m.iter().all(|n| n.is_finite())
+            };
+            if !all_finite {
+                let exc = crate::webidl::convert::new_dom_exception(
+                    scope,
+                    &format!("{ctx}: Matrix contains non-finite values."),
+                    "InvalidStateError",
+                );
+                scope.throw_exception(exc);
+                return;
+            }
             let s = if is2d {
-                let parts: Vec<String> = [m[0], m[1], m[4], m[5], m[12], m[13]]
-                    .iter()
-                    .map(|n| js_num(*n))
-                    .collect();
+                let parts: Vec<String> = vals_2d.iter().map(|n| js_num(*n)).collect();
                 format!("matrix({})", parts.join(", "))
             } else {
                 let parts: Vec<String> = m.iter().map(|n| js_num(*n)).collect();
@@ -836,9 +848,9 @@ fn rotate_impl(
         let mx = mm::rot_x(rx);
         let my = mm::rot_y(ry);
         let mz = mm::rot_z(rz);
-        let mut acc = mm::mul(m, &mx);
+        let mut acc = mm::mul(m, &mz);
         acc = mm::mul(&acc, &my);
-        acc = mm::mul(&acc, &mz);
+        acc = mm::mul(&acc, &mx);
         (acc, is2d && rx == 0.0 && ry == 0.0)
     };
     Some((out, r2d))

@@ -210,14 +210,21 @@ unsafe extern "C" fn cb_svg_geom_pt_at_len(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    const PRE: &str = "Failed to execute 'getPointAtLength' on 'SVGGeometryElement'";
+    if args.length() < 1 {
+        svg_throw_type(
+            scope,
+            &format!("{PRE}: 1 argument required, but only 0 present."),
+        );
+        return;
+    }
+    let Some(len_f32) = super::convert::float(scope, args.get(0), PRE) else {
+        return;
+    };
+    let len = f64::from(len_f32);
     let nid = get_prop(scope, args.this(), "_nid")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    let len = args
-        .get(0)
-        .number_value(scope)
-        .filter(|v| !v.is_nan() && *v != 0.0)
-        .unwrap_or(0.0);
     let global = scope.get_current_context().global(scope);
     let mut px = 0.0;
     let mut py = 0.0;

@@ -798,9 +798,12 @@ impl CookieJar {
                         "samesite" => {
                             same_site = normalize_same_site(val);
                         }
+                        "httponly" => return,
                         _ => {}
                     }
-                } else if attr.to_lowercase() == "secure" {
+                } else if attr.eq_ignore_ascii_case("httponly") {
+                    return;
+                } else if attr.eq_ignore_ascii_case("secure") {
                     secure = true;
                 }
             }
