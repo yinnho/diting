@@ -254,7 +254,10 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
 
   const announce = (owner, removed, added) => {
     for (const r of removed) emit('WebMCP.toolsRemoved', { tools: [describeTool(r)] });
-    for (const r of added) emit('WebMCP.toolsAdded', { tools: [describeTool(r)] });
+    for (const r of added) {
+      r._cdpSent = true;
+      emit('WebMCP.toolsAdded', { tools: [describeTool(r)] });
+    }
     const all = removed.concat(added);
     for (const o of peers(owner)) {
       if (o === owner || all.some((r) => visible(r, o, true))) fire(o, 'Event', 'toolchange');

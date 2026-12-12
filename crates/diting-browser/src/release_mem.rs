@@ -106,6 +106,71 @@ pub fn raise_nofile_limit() -> Option<(u64, u64)> {
     }
 }
 
+/// Report the current process resident set size (RSS) in bytes directly from
+/// the OS kernel (`task_info(MACH_TASK_BASIC_INFO)` on macOS,
+/// `/proc/self/statm` on Linux) without spawning external utilities.
+#[cfg(target_os = "macos")]
+pub fn current_rss_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [u32; 2],
+        system_time: [u32; 2],
+        policy: i32,
+        suspend_count: i32,
+    }
+    extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut MachTaskBasicInfo,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+    let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
+    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `task_info` populates `MachTaskBasicInfo` for the current Mach
+    // task port (`mach_task_self_`) and returns `KERN_SUCCESS` (0) on success.
+    let kr = unsafe {
+        task_info(
+            mach_task_self_,
+            MACH_TASK_BASIC_INFO,
+            info.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    if kr == 0 {
+        // SAFETY: `task_info` returned `KERN_SUCCESS`, initializing `info`.
+        Some(unsafe { info.assume_init() }.resident_size)
+    } else {
+        None
+    }
+}
+
+/// Report the current process resident set size (RSS) in bytes on Linux.
+#[cfg(target_os = "linux")]
+pub fn current_rss_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and takes no pointers.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size > 0 {
+        Some(rss_pages.saturating_mul(page_size as u64))
+    } else {
+        None
+    }
+}
+
+/// Fallback on platforms without direct self-RSS introspection.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn current_rss_bytes() -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +181,16 @@ mod tests {
         buf[0] = 1;
         drop(buf);
         release_to_os();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn current_rss_bytes_reports_nonzero_footprint() {
+        let rss = current_rss_bytes().expect("kernel RSS must be readable");
+        assert!(
+            rss >= 1024 * 1024,
+            "expected resident footprint >= 1 MiB, got {rss} bytes"
+        );
     }
 
     #[cfg(unix)]

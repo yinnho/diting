@@ -91,7 +91,7 @@ curl http://127.0.0.1:8089/health
 | Run JS on a page (one-shot) | `BASE/eval` | `url`, `script`(async/Promise supported) |
 | Click one element, done | `BASE/click` | `url`, `selector` |
 | Screenshot as visual input | `BASE/screenshot` | `url`, `full_page`, `wait_secs`, `selector`(crop / element rects) |
-| Multi-step interaction (login/form/paginate) | `BASE/session/create` → `BASE/session/{id}/snapshot` → `/click` `/input` by `ref` → … → `/close` | prefer `ref=eN` from `/snapshot` (same map as `/state` index `[N]`) |
+| Multi-step interaction (login/form/paginate) | `BASE/session/create` → `BASE/session/{id}/snapshot` → `/click` `/input` by `ref` → … → `/close` | prefer `ref=eN` from `/snapshot` (same map as `/state` index `[N]`); `/input` fills `<input>`, `<textarea>`, and `<select>` (`value` or option label); `/click` returns `text_after` |
 | Reuse a logged-in session | `session/create{cookies:[...]}` + `GET BASE/session/{id}/cookies` export | `cookies` array round-trips |
 | Human logs in, agent takes over | `BASE/import/curl` -> session_id carries the login | paste DevTools "Copy as cURL" |
 | Run a recorded interaction again (zero tokens) | `BASE/flow/run` | `name` (installed workflow) or `flow` (inline doc), `vars`, `session_id` |
@@ -146,9 +146,8 @@ curl -sS -X POST $BASE/fetch -H "Content-Type: application/json" -d '{
 #    (or format=json for role/name/bbox; same map as /state indexes)
 # 3. POST $BASE/session/$ID/input  {"ref":"e1","text":"user"}
 # 4. POST $BASE/session/$ID/input  {"ref":"e2","text":"pass"}
-# 5. POST $BASE/session/$ID/click  {"ref":"e3"}            -> submit
-# 6. GET  $BASE/session/$ID/snapshot                       -> post-login
-# 7. POST $BASE/session/$ID/close
+# 5. POST $BASE/session/$ID/click  {"ref":"e3"}            -> submit (returns text_after)
+# 6. POST $BASE/session/$ID/close
 # Shim with agent-browser-like verbs: ./scripts/aginx-agent open|snapshot|click|fill
 # Multi-engine / agent-browser: HTTP shim scripts/aginx-agent
 ```
@@ -159,7 +158,7 @@ curl -sS -X POST $BASE/fetch -H "Content-Type: application/json" -d '{
 - Real TLS fingerprinting (`chrome157` shape / Firefox133 / Safari / Edge; fleet UA Chrome/157) to get
   through Cloudflare and other anti-bot defenses
 - 21-engine aggregated search across 7 categories (including Baidu, Sogou, and WeChat) — the Chinese
-  web is first-class, not an afterthought, and optional local plugins (`GET /plugins`) can register additive private `search_providers`
+  web is first-class, not an afterthought, and optional local plugins (`GET /plugins`, including `restart_count` and `last_exit_code`) can register additive private `search_providers`
 - Stateful sessions (8-min idle keep-alive) with cookie inject/export for
   logged-in workflows
 - Plain HTTP routes — any language, any agent framework, one `curl` away
@@ -167,15 +166,8 @@ curl -sS -X POST $BASE/fetch -H "Content-Type: application/json" -d '{
 
 ## Capabilities & boundaries
 
-- **Screenshots are approximate**: the built-in diting renderer (own CSS +
-  Taffy layout + CPU paint, no Chromium) is reliable for text and layout;
-  complex CSS is approximate and `<img>` sub-resources aren't fetched (images
-  may be missing). For pixel-perfect rendering, don't rely on screenshots. Element
-  coordinates are available: `screenshot` with `selector` returns
-  `selector_rects` (CSS-px page coords) and can crop straight to an element;
-  coordinate-based clicking isn't wired up yet, interaction is JS `click()`.
-- **Sessions idle-recycle after 8 minutes**: call `/session/{id}/snapshot` or `/state`
-  mid-task to keep it alive, or re-create.
+- **Built-in pure-CPU renderer & coordinate input**: Diting's owned CSS + Taffy layout + CPU rasterizer renders text, `<canvas>` bitmaps, `<iframe>` subdocuments, classic scrollbars, and on-demand `<img>` / CSS `background-image` subresources without Chromium. `screenshot` with `selector` returns `selector_rects` (CSS-px page coords) and crops directly to elements; prefer ref-based `/session/{id}/click` and `/input` first, and use `/session/{id}/click_xy` or humanized `/session/{id}/drag` when coordinate pointer events (e.g. canvas, sliders, closed Shadow DOM) are required.
+- **Sessions idle-recycle after 8 minutes**: working commands (`/navigate`, `/click`, `/input`, `/eval`) renew the idle TTL automatically (`keepalive:true` or `persistent:true` on `/session/create` extends survival across idle windows and restarts).
 - **`/search` CAPTCHAs**: engines back off progressively
   (5min→10min→30min→1h) and report structured `captcha_events`.
 - **SSRF protection**: non-http(s) schemes and private/loopback IPs are

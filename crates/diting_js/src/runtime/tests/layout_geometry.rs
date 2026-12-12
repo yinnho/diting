@@ -2530,3 +2530,206 @@ fn test_mock_offset_top_and_placeholder_shown_supports_r46() {
         "second float:left sibling offsetLeft must exceed first: {res}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[cfg(feature = "screenshot")]
+async fn wpt_upstream_intersection_threshold_and_worker_filereader() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><style>
+        #scroller { width: 100px; height: 100px; overflow: scroll; }
+        #scroller > div { height: 800px; }
+        #target { margin-top: 25px; height: 50px; background-color: blue; }
+        </style>
+        <div id="scroller"><div><div id="target"></div></div></div>"#,
+    );
+    let script = r#"async () => {
+        const scroller = document.getElementById('scroller');
+        const target = document.getElementById('target');
+        const entries = [];
+        scroller.scrollTop = 0;
+        const observer = new IntersectionObserver(
+            es => entries.push(...es),
+            { threshold: 1 }
+        );
+        observer.observe(target);
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0))));
+        const s0 = scroller.getBoundingClientRect();
+        const b0 = target.getBoundingClientRect();
+        scroller.scrollTop = 50;
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0))));
+        const b1 = target.getBoundingClientRect();
+        scroller.scrollTop = 100;
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 0))));
+        const b2 = target.getBoundingClientRect();
+
+        // Also test Worker FileReader onloadend + negative setInterval
+        const workerRes = await new Promise(resolve => {
+            const code = `
+                const out = {};
+                const blob = new Blob(["THIS TEST THE READYSTATE WHEN READ BLOB"]);
+                const reader = new FileReader();
+                out.initial = reader.readyState;
+                reader.onloadstart = () => { out.loadstart = reader.readyState; };
+                reader.onloadend = () => {
+                    out.loadend = reader.readyState;
+                    let i = 0;
+                    const iv = setInterval(() => {
+                        i++;
+                        if (i === 5) {
+                            clearInterval(iv);
+                            out.ivCount = i;
+                            self.postMessage(out);
+                        }
+                    }, -100);
+                };
+                reader.readAsDataURL(blob);
+            `;
+            const u = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+            const w = new Worker(u);
+            w.onmessage = e => resolve(e.data);
+            w.onerror = e => resolve({ err: e.message });
+            setTimeout(() => resolve({ timeout: true }), 1500);
+        });
+
+        const cs = getComputedStyle(scroller);
+        return {
+            s0: [s0.x, s0.y, s0.width, s0.height],
+            client: [scroller.clientTop, scroller.clientLeft, scroller.clientWidth, scroller.clientHeight],
+            csOx: cs.overflowX,
+            csOy: cs.overflowY,
+            csGpvOy: cs.getPropertyValue('overflow-y'),
+            b0: [b0.x, b0.y, b0.width, b0.height],
+            b1: [b1.x, b1.y, b1.width, b1.height],
+            b2: [b2.x, b2.y, b2.width, b2.height],
+            entries: entries.map(e => ({
+                ratio: e.intersectionRatio,
+                isInt: e.isIntersecting,
+                bcr: [e.boundingClientRect.x, e.boundingClientRect.y, e.boundingClientRect.width, e.boundingClientRect.height],
+                ir: [e.intersectionRect.x, e.intersectionRect.y, e.intersectionRect.width, e.intersectionRect.height],
+            })),
+            workerRes,
+        };
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(res["s0"][1].as_f64(), Some(8.0), "scroller top: {res}");
+    assert_eq!(
+        res["b0"][1].as_f64(),
+        Some(33.0),
+        "target margin-top stays inside BFC scroller: {res}"
+    );
+    let entries = res["entries"].as_array().expect("entries array");
+    assert!(
+        entries.len() >= 2,
+        "expected initial + scrolled intersection notifications: {res}"
+    );
+    assert_eq!(entries[0]["ratio"].as_f64(), Some(1.0), "{res}");
+    assert_eq!(entries[0]["isInt"], serde_json::json!(true), "{res}");
+    assert_eq!(entries[1]["ratio"].as_f64(), Some(0.5), "{res}");
+    assert_eq!(
+        entries[1]["isInt"],
+        serde_json::json!(false),
+        "threshold:1 must report isIntersecting:false at ratio 0.5: {res}"
+    );
+    assert_eq!(
+        res["workerRes"],
+        serde_json::json!({
+            "initial": 0,
+            "loadstart": 1,
+            "loadend": 2,
+            "ivCount": 5,
+        }),
+        "Worker FileReader onloadend + negative setInterval must complete: {res}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wpt_upstream_worker_message_fifo_and_range_replace_data() {
+    let mut rt = setup_runtime("<!doctype html><body><p id=p>abcdefgh</p></body>");
+
+    // 1. WHATWG DOM §4.10 live Range boundary adjustment across CharacterData mutations
+    //    (replaceData with clamped count, insertData, deleteData, appendData, data/textContent/nodeValue)
+    let range_res = rt
+        .evaluate(
+            r#"(() => {
+                const t = document.getElementById('p').firstChild;
+                const r = document.createRange();
+                r.setStart(t, 1);
+                r.setEnd(t, 3);
+                // replaceData(2, 47, "foo") on 8-char node clamps count to 6:
+                // startOffset 1 <= 2 stays 1; endOffset 3 in (2, 8] clamps to 2.
+                t.replaceData(2, 47, 'foo');
+                const afterClamp = [t.data, r.startOffset, r.endOffset];
+
+                // replaceData(1, 1, "XYZ") on "abfoo" (len 5), range [1, 4]:
+                r.setStart(t, 1);
+                r.setEnd(t, 4);
+                t.replaceData(1, 1, 'XYZ');
+                const afterGrow = [t.data, r.startOffset, r.endOffset];
+
+                // Setting nodeValue / textContent / data invokes replace data(0, oldLen, newVal),
+                // clamping non-zero boundary points to 0 (even when assigned identical text).
+                t.nodeValue = t.nodeValue;
+                const afterSameAssign = [r.startOffset, r.endOffset];
+
+                // Foreign & XML document CharacterData + Selection live range sync
+                const xmlDoc = document.implementation.createDocument(null, 'root', null);
+                const xc = xmlDoc.createComment('01234567');
+                const xr = xmlDoc.createRange();
+                xr.setStart(xc, 2);
+                xr.setEnd(xc, 6);
+                xc.deleteData(1, 3);
+                const afterXmlComment = [xc.data, xr.startOffset, xr.endOffset];
+
+                return { afterClamp, afterGrow, afterSameAssign, afterXmlComment };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        range_res,
+        serde_json::json!({
+            "afterClamp": ["abfoo", 1, 2],
+            "afterGrow": ["aXYZfoo", 1, 6],
+            "afterSameAssign": [0, 0],
+            "afterXmlComment": ["04567", 1, 3],
+        })
+    );
+
+    // 2. HTML Standard §9.4.3 Worker postMessage FIFO ordering under nested timers (>4 levels):
+    //    a message posted from inside a deeply nested timer callback followed immediately by a
+    //    queueMicrotask(() => postMessage("complete")) must arrive in strict FIFO order ("result"
+    //    before "complete"), never overtaken due to 4ms timer clamping.
+    rt.evaluate(
+        r#"(() => {
+            window.__workerOrder = [];
+            const code = `
+              let ticks = 0;
+              const id = setInterval(() => {
+                ticks++;
+                if (ticks === 10) {
+                  clearInterval(id);
+                  postMessage('result');
+                  queueMicrotask(() => postMessage('complete'));
+                }
+              }, -10);
+            `;
+            const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+            const w = new Worker(url);
+            w.onmessage = (e) => window.__workerOrder.push(e.data);
+        })()"#,
+    )
+    .unwrap();
+    for _ in 0..30 {
+        rt.run_event_loop_until_idle(30).await;
+        let len = rt.evaluate("window.__workerOrder.length").unwrap();
+        if len == serde_json::json!(2) {
+            break;
+        }
+    }
+    let order = rt.evaluate("window.__workerOrder").unwrap();
+    assert_eq!(order, serde_json::json!(["result", "complete"]));
+}

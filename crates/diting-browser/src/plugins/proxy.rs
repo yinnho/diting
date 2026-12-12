@@ -165,6 +165,7 @@ pub async fn plugins_list_handler(State(mgr): State<Arc<PluginManager>>) -> impl
     let mut list = Vec::with_capacity(mgr.slots.len());
     for slot in &mgr.slots {
         let status = slot.status_label().await;
+        let last_exit_code = slot.last_exit_code_snapshot().await;
         let last_error = slot.last_error_snapshot().await;
         let restart_count = slot
             .restart_count
@@ -178,6 +179,7 @@ pub async fn plugins_list_handler(State(mgr): State<Arc<PluginManager>>) -> impl
             "activation": m.activation,
             "status": status,
             "restart_count": restart_count,
+            "last_exit_code": last_exit_code,
             "last_error": last_error,
             "binary_sha256": slot.spec.binary_sha256,
             "routes": m.routes,

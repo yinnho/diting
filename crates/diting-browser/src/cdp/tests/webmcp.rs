@@ -260,3 +260,60 @@ async fn events_follow_the_session_enable_flag_and_bad_calls_are_refused() {
         .invalid("WebMCP.cancelInvocation", json!({}), Some(&session))
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declarative_form_tools_discovered_before_and_after_enable() {
+    let _net = crate::server::test_util::net_env_guard();
+    let html = r#"<!doctype html><html><body>
+      <form id="f" toolname="lookup_sku" tooldescription="Lookup SKU stock" toolautosubmit>
+        <label>SKU <input name="sku" required></label>
+        <button type="submit">Go</button>
+      </form>
+      <script>
+        document.getElementById('f').addEventListener('submit', (ev) => {
+          ev.preventDefault();
+          if (ev.agentInvoked) {
+            const sku = new FormData(ev.target).get('sku');
+            ev.respondWith(Promise.resolve({ sku, stock: 17 }));
+          }
+        });
+      </script>
+    </body></html>"#;
+    let site = axum::Router::new().route(
+        "/",
+        axum::routing::get(move || async move { axum::response::Html(html) }),
+    );
+    let (mut client, addr) = connect(site).await;
+    let url = format!("http://{addr}/");
+
+    // Case 1: Page.navigate first (zero document.modelContext access), then WebMCP.enable.
+    let session = page_at(&mut client, 1, &url).await;
+    client.run("WebMCP.enable", json!({}), Some(&session)).await;
+    let added = event_named(&mut client, "WebMCP.toolsAdded").await;
+    let tool = &added["params"]["tools"][0];
+    assert_eq!(tool["name"], "lookup_sku");
+    assert_eq!(tool["inputSchema"]["required"], json!(["sku"]));
+    let frame = tool["frameId"].clone();
+
+    let reply = client
+        .run(
+            "WebMCP.invokeTool",
+            json!({ "frameId": frame, "toolName": "lookup_sku", "input": { "sku": "GPU-H200" } }),
+            Some(&session),
+        )
+        .await;
+    let inv_id = reply["invocationId"].as_str().unwrap();
+    let responded = event_named(&mut client, "WebMCP.toolResponded").await;
+    assert_eq!(responded["params"]["invocationId"], inv_id);
+    assert_eq!(responded["params"]["status"], "Completed");
+    let out: Value = serde_json::from_str(responded["params"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(out, json!({ "sku": "GPU-H200", "stock": 17 }));
+
+    // Case 2: WebMCP.enable already active BEFORE Page.navigate to a fresh declarative page.
+    client.events.clear();
+    client
+        .run("Page.navigate", json!({ "url": url }), Some(&session))
+        .await;
+    let added_after_nav = event_named(&mut client, "WebMCP.toolsAdded").await;
+    assert_eq!(added_after_nav["params"]["tools"][0]["name"], "lookup_sku");
+}

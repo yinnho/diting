@@ -386,5 +386,171 @@ pub(super) fn sel_cross_tree_range<'s>(
             set_prop(scope, r, "_so", hi.into());
         }
     }
+    if let Some(sc) = get_prop(scope, r, "_sc") {
+        register_live_range_node(scope, global, r, sc);
+    }
+    if let Some(ec) = get_prop(scope, r, "_ec") {
+        register_live_range_node(scope, global, r, ec);
+    }
     Some(r)
+}
+
+pub(crate) fn register_live_range_node(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    range: Local<'_, v8::Object>,
+    node_val: Local<'_, v8::Value>,
+) {
+    let Ok(node_obj) = Local::<v8::Object>::try_from(node_val) else {
+        return;
+    };
+    let Some(nid_i) = super::domcore_node_d2::nid_i32(scope, node_obj) else {
+        return;
+    };
+    if nid_i < 0 {
+        return;
+    }
+    let Some(arr) = super::domcore_node_d2::sr_slot_arr(scope, global) else {
+        return;
+    };
+    let (Some(map), Some(wr_ctor), Some(deref_fn)) = (
+        arr.get_index(scope, 6)
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        arr.get_index(scope, 7)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+        arr.get_index(scope, 8)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let key: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
+    let range_v: Local<v8::Value> = range.into();
+    if let Some(bucket) = map
+        .get(scope, key)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        let len = bucket.length();
+        if len > 0 {
+            if let Some(last_wr) = bucket.get_index(scope, len - 1) {
+                if deref_fn
+                    .call(scope, last_wr, &[])
+                    .is_some_and(|t| t.strict_equals(range_v))
+                {
+                    return;
+                }
+            }
+        }
+        if let Some(wr) = wr_ctor.new_instance(scope, &[range_v]) {
+            bucket.set_index(scope, len, wr.into());
+        }
+        return;
+    }
+    if let Some(wr) = wr_ctor.new_instance(scope, &[range_v]) {
+        let bucket = v8::Array::new(scope, 1);
+        bucket.set_index(scope, 0, wr.into());
+        let _ = map.set(scope, key, bucket.into());
+    }
+}
+
+pub(crate) fn adjust_ranges_for_replace_data(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    nid_i: i32,
+    offset: u32,
+    count: u32,
+    ins_len: u32,
+) {
+    if nid_i < 0 {
+        return;
+    }
+    let Some(arr) = super::domcore_node_d2::sr_slot_arr(scope, global) else {
+        return;
+    };
+    let (Some(map), Some(deref_fn)) = (
+        arr.get_index(scope, 6)
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        arr.get_index(scope, 8)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let key: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
+    let Some(bucket) = map
+        .get(scope, key)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = bucket.length();
+    let end_replaced = offset.saturating_add(count);
+    let mut live_wrs: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
+    let mut seen: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let Some(wr) = bucket.get_index(scope, i) else {
+            continue;
+        };
+        let Some(target) = deref_fn.call(scope, wr, &[]).filter(|v| v.is_object()) else {
+            continue;
+        };
+        if seen.iter().any(|prev| prev.strict_equals(target)) {
+            continue;
+        }
+        let Ok(r_obj) = Local::<v8::Object>::try_from(target) else {
+            continue;
+        };
+        let sc_match = get_prop(scope, r_obj, "_sc")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
+            == Some(nid_i);
+        let ec_match = get_prop(scope, r_obj, "_ec")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|o| super::domcore_node_d2::nid_i32(scope, o))
+            == Some(nid_i);
+        if !sc_match && !ec_match {
+            continue;
+        }
+        seen.push(target);
+        live_wrs.push(wr);
+        if sc_match {
+            let so = get_prop(scope, r_obj, "_so")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            let next_so = if so > offset && so <= end_replaced {
+                Some(offset)
+            } else if so > end_replaced {
+                Some((so - count).saturating_add(ins_len))
+            } else {
+                None
+            };
+            if let Some(nso) = next_so {
+                let v = v8::Integer::new_from_unsigned(scope, nso);
+                set_prop(scope, r_obj, "_so", v.into());
+            }
+        }
+        if ec_match {
+            let eo = get_prop(scope, r_obj, "_eo")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            let next_eo = if eo > offset && eo <= end_replaced {
+                Some(offset)
+            } else if eo > end_replaced {
+                Some((eo - count).saturating_add(ins_len))
+            } else {
+                None
+            };
+            if let Some(neo) = next_eo {
+                let v = v8::Integer::new_from_unsigned(scope, neo);
+                set_prop(scope, r_obj, "_eo", v.into());
+            }
+        }
+    }
+    if live_wrs.is_empty() {
+        let _ = map.delete(scope, key);
+    } else if live_wrs.len() as u32 != len {
+        let compact = v8::Array::new(scope, live_wrs.len() as i32);
+        for (idx, wr) in live_wrs.into_iter().enumerate() {
+            compact.set_index(scope, idx as u32, wr);
+        }
+        let _ = map.set(scope, key, compact.into());
+    }
 }

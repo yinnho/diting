@@ -292,13 +292,15 @@ fn rng_contents<'s>(
                 let _ = call_method(scope, frag, "appendChild", &[tn]);
             }
             if extract {
-                let rem = format!(
-                    "{}{}",
-                    slice_utf16(&data, 0, Some(so as usize)),
-                    slice_utf16(&data, eo as usize, None)
+                let emp = v8_str(scope, "");
+                super::domcore_chardata_d2::replace_character_data_impl(
+                    scope,
+                    global,
+                    sc,
+                    so as usize,
+                    (eo - so) as usize,
+                    emp,
                 );
-                let rem_js = v8_str(scope, &rem);
-                set_prop(scope, sc, "data", rem_js.into());
                 let so_v = v8::Integer::new_from_unsigned(scope, so);
                 let _ = call_method(scope, range, "setStart", &[sc.into(), so_v.into()]);
                 let _ = call_method(scope, range, "setEnd", &[sc.into(), so_v.into()]);
@@ -405,9 +407,15 @@ fn rng_contents<'s>(
                 .unwrap_or_default();
             let tail = slice_utf16(&data, so as usize, None);
             if extract {
-                let head = slice_utf16(&data, 0, Some(so as usize));
-                let hv = v8_str(scope, &head);
-                set_prop(scope, sc, "data", hv.into());
+                let emp = v8_str(scope, "");
+                super::domcore_chardata_d2::replace_character_data_impl(
+                    scope,
+                    global,
+                    sc,
+                    so as usize,
+                    usize::MAX,
+                    emp,
+                );
             }
             let tv = v8_str(scope, &tail);
             let m = if st == 8 {
@@ -472,9 +480,15 @@ fn rng_contents<'s>(
                 .unwrap_or_default();
             let head = slice_utf16(&data, 0, Some(eo as usize));
             if extract {
-                let tail = slice_utf16(&data, eo as usize, None);
-                let tv = v8_str(scope, &tail);
-                set_prop(scope, ec, "data", tv.into());
+                let emp = v8_str(scope, "");
+                super::domcore_chardata_d2::replace_character_data_impl(
+                    scope,
+                    global,
+                    ec,
+                    0,
+                    eo as usize,
+                    emp,
+                );
             }
             let hv = v8_str(scope, &head);
             let m = if et == 8 {
@@ -594,6 +608,10 @@ fn walk_range_text(
     }
 }
 
+pub(crate) use super::selection_text_d1n::{
+    adjust_ranges_for_replace_data, register_live_range_node,
+};
+
 unsafe extern "C" fn cb_range_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -610,6 +628,7 @@ unsafe extern "C" fn cb_range_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, this, "_so", zero.into());
     set_prop(scope, this, "_ec", d);
     set_prop(scope, this, "_eo", zero.into());
+    register_live_range_node(scope, global, this, d);
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
 }
@@ -701,6 +720,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             let oi: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, o).into();
             set_prop(scope, this, "_sc", n.into());
             set_prop(scope, this, "_so", oi);
+            register_live_range_node(scope, global, this, n.into());
             let ec_opt =
                 get_prop(scope, this, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let eo = get_prop(scope, this, "_eo")
@@ -733,6 +753,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             let oi: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, o).into();
             set_prop(scope, this, "_ec", n.into());
             set_prop(scope, this, "_eo", oi);
+            register_live_range_node(scope, global, this, n.into());
             let sc_opt =
                 get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let so = get_prop(scope, this, "_so")
@@ -810,6 +831,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             set_prop(scope, this, "_so", i0.into());
             set_prop(scope, this, "_ec", p.into());
             set_prop(scope, this, "_eo", i1.into());
+            register_live_range_node(scope, global, this, p.into());
         }
         8 => {
             let Some(n) = req_node_arg(
@@ -835,6 +857,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             set_prop(scope, this, "_so", z.into());
             set_prop(scope, this, "_ec", n.into());
             set_prop(scope, this, "_eo", lv.into());
+            register_live_range_node(scope, global, this, n.into());
         }
         9 => {
             let Some((n, o)) = req_node_off_arg(
@@ -1049,6 +1072,9 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             for k in ["_sc", "_so", "_ec", "_eo"] {
                 if let Some(v) = get_prop(scope, this, k) {
                     set_prop(scope, r, k, v);
+                    if k == "_sc" || k == "_ec" {
+                        register_live_range_node(scope, global, r, v);
+                    }
                 }
             }
             rv.set(r.into());
@@ -1201,17 +1227,17 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                         );
                         return;
                     };
-                    let so_v = v8::Integer::new_from_unsigned(scope, so);
-                    let Some(split_sib) = call_method(scope, sc, "splitText", &[so_v.into()])
-                    else {
-                        return;
-                    };
                     let ec =
                         get_prop(scope, this, "_ec").unwrap_or_else(|| v8::undefined(scope).into());
                     let eo = get_prop(scope, this, "_eo")
                         .and_then(|v| v.uint32_value(scope))
                         .unwrap_or(0);
                     let same_end = rng_same(scope, sc.into(), ec);
+                    let so_v = v8::Integer::new_from_unsigned(scope, so);
+                    let Some(split_sib) = call_method(scope, sc, "splitText", &[so_v.into()])
+                    else {
+                        return;
+                    };
                     if call_method(scope, parent, "insertBefore", &[node, split_sib]).is_none() {
                         return;
                     }
@@ -1219,6 +1245,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                         let new_eo = v8::Integer::new_from_unsigned(scope, eo - so);
                         set_prop(scope, this, "_ec", split_sib);
                         set_prop(scope, this, "_eo", new_eo.into());
+                        register_live_range_node(scope, global, this, split_sib);
                     } else if same_end && eo == so {
                         if let Ok(so_obj) = Local::<v8::Object>::try_from(split_sib) {
                             let sib_idx = rng_node_index(scope, global, so_obj);
@@ -1229,6 +1256,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                             set_prop(scope, this, "_so", new_so.into());
                             set_prop(scope, this, "_ec", parent.into());
                             set_prop(scope, this, "_eo", new_eo.into());
+                            register_live_range_node(scope, global, this, parent.into());
                         }
                     }
                 } else if get_prop(scope, sc, "insertBefore")

@@ -595,4 +595,166 @@ server.serve_forever()
     );
 
     mgr.shutdown_all().await;
+    assert_eq!(mgr.slots[0].last_exit_code_snapshot().await, Some(0));
+}
+
+#[tokio::test]
+async fn plugin_crash_records_last_exit_code_restart_count_and_recovers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pdir = tmp.path().join("crashy_plugin");
+    std::fs::create_dir_all(&pdir).unwrap();
+
+    let py_script = r#"
+import http.server, json, os, threading, time
+
+bind = os.environ["DITING_PLUGIN_BIND"]
+host, port = bind.rsplit(":", 1)
+token = os.environ["DITING_PLUGIN_TOKEN"]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def _auth_ok(self):
+        return self.headers.get("X-Diting-Plugin-Token") == token
+    def do_GET(self):
+        if self.path == "/_plugin/health":
+            self._json(200, {"ok": True, "id": "crashy_plugin", "version": "0.1.0", "protocol_version": 1})
+            return
+        if not self._auth_ok():
+            self._json(401, {"error": "unauthorized"})
+            return
+        if self.path == "/ext/ok":
+            self._json(200, {"ok": True, "pid": os.getpid()})
+            return
+        if self.path == "/ext/crash":
+            self._json(200, {"crashing": True})
+            def _die():
+                time.sleep(0.05)
+                os._exit(42)
+            threading.Thread(target=_die, daemon=True).start()
+            return
+        self._json(404, {"error": "not_found"})
+    def do_POST(self):
+        if self.path == "/_plugin/shutdown" and self._auth_ok():
+            self._json(200, {"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        self._json(404, {"error": "not_found"})
+    def _json(self, code, obj):
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+server = http.server.ThreadingHTTPServer((host, int(port)), Handler)
+server.serve_forever()
+"#;
+    std::fs::write(pdir.join("server.py"), py_script).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        serde_json::to_string_pretty(&json!({
+            "protocol_version": 1,
+            "id": "crashy_plugin",
+            "version": "0.1.0",
+            "command": "python3",
+            "args": ["server.py"],
+            "activation": "on_demand",
+            "routes": [
+                { "path": "/ext", "methods": ["GET"], "match": "prefix" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let specs = discover_plugins(tmp.path(), None).unwrap();
+    let mgr = PluginManager::from_specs(specs, "http://127.0.0.1:18089".to_string());
+    let app = Router::new()
+        .route("/plugins", get(plugins_list_handler))
+        .with_state(mgr.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            mgr.clone(),
+            proxy_middleware,
+        ));
+
+    // Initial spawn: last_exit_code is null.
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ext/ok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1: Value =
+        serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let pid1 = b1["pid"].as_u64().unwrap();
+
+    let inv1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/plugins")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list1: Value =
+        serde_json::from_slice(&inv1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list1["plugins"][0]["last_exit_code"], Value::Null);
+    assert_eq!(list1["plugins"][0]["restart_count"], json!(0));
+
+    // Trigger exit(42), then send a follow-up request before calling /plugins so ensure_running
+    // detects the unexpected exit, increments restart_count, records last_exit_code=42, and respawns.
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ext/crash")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ext/ok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let b2: Value =
+        serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let pid2 = b2["pid"].as_u64().unwrap();
+    assert_ne!(pid1, pid2);
+
+    let inv2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/plugins")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list2: Value =
+        serde_json::from_slice(&inv2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list2["plugins"][0]["status"], json!("running"));
+    assert_eq!(list2["plugins"][0]["restart_count"], json!(1));
+    assert_eq!(list2["plugins"][0]["last_exit_code"], json!(42));
+
+    mgr.shutdown_all().await;
 }

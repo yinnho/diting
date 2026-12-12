@@ -14,10 +14,25 @@ diting  # → HTTP on :8089, everything below is plain REST
 Existing "browser automation" was built for humans or one-shot scraping. Agents need five things at once — **see, read, find, act, remember** — and they need them cheap:
 
 - **5.4× – 7.6× faster** to agent-usable text than headless Chrome (internal benchmark, same 20 pages, same network: p50 532 ms vs 4,053 ms on a good network; 2,192 ms vs 11,854 ms on a slow network)
-- **~25 MB cold start, <40 MB in everyday static use** (measured whole-process); even a heavy JS page runs ~150 MB against Chrome's ~2 GB **per page**
+- **~25 MB Tier-0 static cold start, 43.5 MB V8 session cold start, and 101.9 MB peak across 10 multi-step agent tasks** (measured whole-process kernel RSS via `/health` `rss_bytes`); even a heavy JS page runs ~150 MB against Chrome's ~2 GB **per page**
+- **92.0% fewer model context tokens** than CDP Screenshot + DOM loops across multi-step extraction, form, XHR, WebMCP, and flow tasks
 - **Zero hard failures** where Chrome's dump-DOM produced nothing
 
 An agent's total cost is information-engine efficiency × model efficiency. This is the engine half.
+
+## AI Agent E2E & WebMCP benchmarks (`v0.14.0`, reproducible)
+
+Reproduce locally in under 5 seconds with zero npm dependencies (`node bench/agent-e2e/run_agent_bench.mjs --suite core` and `node examples/webmcp-demo/benchmark_vs_dom.mjs --rounds 5`):
+
+| 4-Metric Agent E2E Suite (10 Multi-Step Tasks) | Diting Native Primitives | CDP Screenshot + DOM Loop | Engine-Layer Delta |
+| --- | ---: | ---: | --- |
+| **1. Task Completion Rate** | **10 / 10 (100%)** | 10 / 10 (100%) | Parity (0 hard failures) |
+| **2. Engine E2E Latency (`p50` / Total)** | **88.9 ms / 850.3 ms** | 186.8 ms / 1,661.7 ms | **1.95× faster** (before multi-turn LLM vision inference) |
+| **3. Resident Memory (Cold / Peak RSS)** | **43.5 MB / 101.9 MB** | 43.5 MB / 114.6 MB | Single binary (vs. Headless Chrome ~2 GB/tab) |
+| **4. LLM Context Tokens (10 Tasks)** | **1,517 tok** | 18,907 tok | **-92.0% (`12.5× leaner`)** |
+
+- **10 Online-Mind2Web-style tasks (`bench/agent-e2e/`)**: covers static tier-0 extraction (`1.9 ms`), hydrated SPA extraction, multi-filter catalog pagination, stateful login cookie persistence, multi-control flight booking (`<select>` + text + submit), async XHR `net-watch` ticket capture, nested `<iframe>` extraction, 80-row ledger aggregation, typed WebMCP procurement, and **0-token** `/flow/run` replay (`67.7 ms`). Add `--chrome /path/to/chrome` or `--suite live` to compare against a local Chromium binary or 10 live public sites.
+- **Native WebMCP A/B demo (`examples/webmcp-demo/`)**: completing a two-stage enterprise GPU search + purchase order drops from **14 round-trips / 3 screenshots / 274.3 KB / 3,551 tokens** (`309.4 ms` p50) to **3 round-trips / 0 screenshots / 1.8 KB / 470 tokens** (`208.8 ms` p50, **`-86.8%` tokens**), and includes a zero-dependency standard MCP JSON-RPC 2.0 stdio bridge (`mcp_server.mjs`).
 
 ## Ecosystem compatibility (Lexbench 0.4.2)
 
@@ -33,13 +48,14 @@ Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/l
 - **17 / 18 subsets at 100.00%**: all 14 external L1 driver/tool suites (`l1.playwright` 142/142, `l1.puppeteer` 143/143, `l1.selenium` 87/87, `l1.agent_browser_tool` 78/78, `l1.chrome_devtools_mcp` 90/90, `l1.chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 92/92 each, `l1.agent_browser_scenarios`) plus all 3 L2 web-platform suites `l2.web_platform`, `l2.playwright`, and `l2.puppeteer` (`188 / 188`).
 - **`l1.raw_cdp`: 373 / 375 (99.47%)** with native V8 Inspector (`Debugger.*` 26/26, `Profiler.*` 11/11, `Tracing.*` 3/3) and native Service Worker runtime (`FetchEvent` interception + `Network.setBypassServiceWorker`).
 - **Only 2 remaining tasks**: both require `Browser.getVersion().product` to contain `"Chrome"` (Diting honestly reports `diting/<version>`).
-- *Methodology*: competitor figures are from Lexbench's published `0.4.2` report (`four_engine_full_20261016b`, `k=3`); Diting was measured in a single full run (`diting_dab532f4_full1928`, `seed=official20260709`, `--score-mode independent`, `k=1`, 3m17s, re-verified on `v0.13.x`) with `cargo build --release -p diting-browser --features screenshot`.
+- *Methodology*: competitor figures are from Lexbench's published `0.4.2` report (`four_engine_full_20261016b`, `k=3`); Diting was measured in a single full run (`diting_dab532f4_full1928`, `seed=official20260709`, `--score-mode independent`, `k=1`, 3m17s, re-verified on `v0.13.x` / `v0.14.0`) with `cargo build --release -p diting-browser --features screenshot`.
 
-## Web platform, WebMCP & extraction (`v0.13.2`)
+## Web platform, WebMCP & extraction (`v0.14.0`)
 
-- **`moli-wpt-compat` fixture suite (1,311 cases: 866 upstream + 445 ported)**: **1,278 / 1,311 (97.48%)** at the default 15s cap and **1,280 / 1,311 (97.64%)** at the 60s cap (`695f6df8`), with **34 core sub-suites at 100%** (`upstream/html` 139/139, `upstream/WebCryptoAPI` 205/205 with pure-Rust Ed448/X448 & AES-192, `upstream/dom` 66/66, `upstream/fetch` 31/31, `upstream/FileAPI` 27/27, `ported/navigation` 29/29, `upstream/webstorage` 18/18, `ported/indexeddb` 17/17, `upstream/url` 17/17, `upstream/xhr` 15/15, `ported/websockets` 12/12, `ported/sharedworker` 12/12, `upstream/css` 4/4). The standalone runner is checked in at `tools/diting-wpt-runner/`.
-- **Native WebMCP (enabled by default)**: imperative API (`document.modelContext`), declarative HTML form tools (`SubmitEvent.agentInvoked` / `respondWith()`, `:tool-form-active` / `:tool-submit-active`), and the CDP `WebMCP` domain (`enable`, `disable`, `invokeTool`, `cancelInvocation`, lifecycle events) — **69 / 71 (97.18%)** at 15s cap and **71 / 71 (100%)** at 60s cap.
-- **CDP smoke (`final12_cdp_smoke_65`)**: **61 / 61 (100.0%)** runnable engine groups passing (65 total groups minus 3 intentional security/policy differences and 1 harness script ignoring `--endpoint`), 0 panics; 6 core groups at **269 / 269 (100%)**.
+- **Official upstream `web-platform-tests` core suites (`@ 645ac95d20`, auto-discovered via [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt`)**: **866 / 870 cases (99.54%)** and **65,659 / 65,663 subtests (99.99%)** across 18 core WPT suites, with **17 / 18 suites at 100.00% cases and 100.00% subtests** (`WebCryptoAPI` 183/183 · 53,727/53,727 subtests, `html/semantics/forms` 118/118 · 1,385/1,385, `dom` 80/80 · 6,994/6,994, `webmcp` 69/69 · 152/152, `fetch/api` 58/58 · 1,051/1,051, `FileAPI` 49/49 · 806/806, `url` 34/34 · 440/440, `xhr` 28/28 · 99/99, `html/webappapis/timers` 20/20 · 26/26, `webstorage` 18/18 · 130/130, `webmessaging` 12/12 · 30/30, `hr-time` 11/11 · 36/36, `html/semantics/scripting-1` 6/6, `css/css-properties-values-api` 4/4 · 45/45, `intersection-observer` 3/3 · 15/15, `content-security-policy` 1/1, `resource-timing` 1/1; remaining: `workers` 171/175 · 715/719).
+- **`moli-wpt-compat` fixture suite (1,311 cases: 866 upstream + 445 ported)**: **1,278 / 1,311 (97.48%)** at the default 15s cap and **1,280 / 1,311 (97.64%)** (**139,122 / 139,199 subtests, 99.94%**) at the 60s cap, with **34 core sub-suites at 100%**.
+- **Native WebMCP (enabled by default)**: imperative API (`document.modelContext`), zero-touch declarative HTML form tools (`<form toolname=...>`, `SubmitEvent.agentInvoked` / `respondWith()`, `:tool-form-active` / `:tool-submit-active`), and the CDP `WebMCP` domain (`enable`, `disable`, `invokeTool`, `cancelInvocation`, lifecycle events) — **69 / 71 (97.18%)** at 15s cap and **71 / 71 (100%)** at 60s cap (live demo in [`examples/webmcp-demo/`](examples/webmcp-demo/)).
+- **CDP smoke (`final12_cdp_smoke_65`)**: **62 / 62 (100.0%)** runnable engine groups passing (65 total groups minus 3 intentional security/policy differences, including full `scrollbar-visibility` parity), 0 panics; 6 core groups at **269 / 269 (100%)**.
 - **WebMainBench (545 pages, `use_llm=False`)**: upstream `DitingExtractor` merged in `opendatalab/WebMainBench#78` (`corrected-545`: 43.17% overall, 90.43% `code_edit`, n=110); latest local run scores **44.62%** strict overall / **68.40%** valid-GT overall (**93.43%** `code_edit`, n=107) at p50 **12.3 ms/page**.
 - **Idle CPU**: **0.00%** with 0–1 idle sessions and **0.25%** with 5 idle sessions (no periodic idle V8 GC spin).
 
@@ -52,7 +68,7 @@ Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/l
 - **Meta-search** — 21 native engines across 7 categories (including the Chinese web), merged and deduplicated; reads land with section-level snippets
 - **Flows** — a multi-step interaction an agent figured out becomes a replayable JSON document: reruns cost zero model tokens
 - **Documents & video** — deterministic markdown → HTML + diagrams, byte-identical by construction; page sets export to PDF / PPTX / DOCX and timeline MP4 video
-- **Out-of-process plugins** — optional local extensions (`~/.diting/plugins/<id>/plugin.json`, see [`PLUGIN_PROTOCOL.md`](PLUGIN_PROTOCOL.md)) add custom routes or additive private `search_providers` over loopback HTTP (`GET /plugins`, disable all via `DITING_NO_PLUGINS=1`) while keeping the core binary 100% self-contained
+- **Out-of-process plugins** — optional local extensions (`~/.diting/plugins/<id>/plugin.json`, see [`PLUGIN_PROTOCOL.md`](PLUGIN_PROTOCOL.md) and [`examples/plugins/corp-kb/`](examples/plugins/corp-kb/)) add custom routes or additive private `search_providers` over loopback HTTP (`GET /plugins` reports `status`, `restart_count`, `last_exit_code`, and `last_error`; disable all via `DITING_NO_PLUGINS=1`) while keeping the core binary 100% self-contained
 - **Receipts** — every fetch reports its tier, redirect trail, and content hash. Agents act on what actually happened
 - **Local memory** — fetch/search cache (SQLite FTS5) with CJK matching, so re-reads don't re-pay
 
@@ -67,10 +83,12 @@ less install.sh && sh install.sh
 cargo build --release --features stealth,screenshot
 
 diting &  # listening on :8089
-curl :8089/health          # → {"status":"ok","engine":"diting"}
-curl -X POST :8089/fetch -d '{"url":"https://example.com"}' | jq -r .markdown
-curl -X POST :8089/search -d '{"query":"rust browser engine"}' | jq '.results[:3]'
+curl :8089/health          # → {"status":"ok","engine":"diting","rss_bytes":...}
+curl -X POST :8089/fetch -d '{"url":"https://example.com"}' | jq -r .content
+curl -X POST :8089/search -d '{"q":"rust browser engine"}' | jq '.results[:3]'
 curl -X POST :8089/session/create -d '{"url":"https://example.com"}'  # → session_id
+curl -X POST :8089/flow/run -d '{"steps":[{"op":"goto","url":"https://example.com"},{"op":"extract"}]}'  # 0 LLM tokens
+node examples/webmcp-demo/mcp_server.mjs  # bridge page WebMCP tools over standard MCP JSON-RPC 2.0 stdio
 ```
 
 Playwright attaches over CDP on the same port. `/json/version` reports `diting`; the page user agent stays Chrome.
@@ -79,7 +97,7 @@ Playwright attaches over CDP on the same port. `/json/version` reports `diting`;
 import { chromium } from "playwright";
 
 const browser = await chromium.connectOverCDP("http://127.0.0.1:8089");
-const context = browser.contexts()[0];
+const context = browser.contexts()[0] ?? await browser.newContext();
 const page = context.pages()[0] ?? await context.newPage();
 await page.goto("https://example.com");
 console.log(await page.evaluate(() => document.body.innerText));
@@ -98,6 +116,7 @@ Self-host under Apache-2.0 — a single local binary, zero external runtime depe
 ## Documentation
 
 - [Agent guide & route reference](SKILL.md) · [Plugin Protocol v1](PLUGIN_PROTOCOL.md) · [install for LLM agents](llms-install.md)
+- [4-Metric Agent E2E Benchmark](bench/agent-e2e/README.md) · [Native WebMCP Live Demo](examples/webmcp-demo/README.md) · [Additive Search Plugin Example](examples/plugins/corp-kb/README.md)
 - Works with existing Firecrawl clients (`/v1/scrape`) and any HTTP client — no SDK required
 
 ## Star History

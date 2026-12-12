@@ -322,10 +322,10 @@ impl Page {
         self.inner.settle(max_ms).await
     }
 
-    /// Drive the JS event loop until quiescent, capped at `max_ms`. See
-    /// [`diting::diting_browser::Page::settle_until_idle`].
-    pub async fn settle_until_idle(&mut self, max_ms: u64) -> bool {
-        self.inner.settle_until_idle(max_ms).await
+    /// Post-interaction settle that exits once in-flight fetches, macrotasks,
+    /// and near-term timers drain without waiting on 1.5s/5s internal patrols.
+    pub async fn settle_after_action(&mut self, max_ms: u64) {
+        self.inner.settle_after_action(max_ms).await
     }
 
     /// One background event-loop slice (pump, then park when quiescent).

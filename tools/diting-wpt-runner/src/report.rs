@@ -230,6 +230,8 @@ pub struct WptCaseRun {
     pub expected: ExpectedStatus,
     pub expected_reason: String,
     pub actual: WptActualStatus,
+    pub subtests_passed: usize,
+    pub subtests_total: usize,
     pub failures: Vec<String>,
 }
 
@@ -278,6 +280,8 @@ impl WptCaseRun {
             expected: self.expected.as_report_str(),
             actual: self.actual.as_report_str(),
             category: self.category().as_report_str(),
+            subtests_passed: self.subtests_passed,
+            subtests_total: self.subtests_total,
             expected_reason: self.expected_reason.clone(),
             failures: self.failures.clone(),
         }
@@ -454,6 +458,8 @@ struct WptJsonCase {
     expected: &'static str,
     actual: &'static str,
     category: &'static str,
+    subtests_passed: usize,
+    subtests_total: usize,
     expected_reason: String,
     failures: Vec<String>,
 }

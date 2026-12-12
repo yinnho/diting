@@ -49,15 +49,35 @@ pub struct PluginSlot {
     pub data_dir: PathBuf,
     pub state: Mutex<SlotState>,
     pub restart_count: AtomicU64,
+    pub last_exit_code: Mutex<Option<i32>>,
     pub last_error: Mutex<Option<String>>,
     restart_times: Mutex<Vec<Instant>>,
 }
 
+fn exit_status_to_code(status: std::process::ExitStatus) -> Option<i32> {
+    if let Some(code) = status.code() {
+        return Some(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return Some(-sig);
+        }
+    }
+    None
+}
+
 impl PluginSlot {
+    pub async fn record_exit_status(&self, status: std::process::ExitStatus) {
+        *self.last_exit_code.lock().await = exit_status_to_code(status);
+    }
+
     pub async fn status_label(&self) -> &'static str {
         let mut st = self.state.lock().await;
         if let SlotState::Running { child, .. } = &mut *st {
             if let Ok(Some(exit_status)) = child.try_wait() {
+                self.record_exit_status(exit_status).await;
                 *self.last_error.lock().await = Some(format!("process exited ({exit_status})"));
                 *st = SlotState::Idle;
                 return "idle";
@@ -69,6 +89,10 @@ impl PluginSlot {
             SlotState::Running { .. } => "running",
             SlotState::Degraded { .. } => "degraded",
         }
+    }
+
+    pub async fn last_exit_code_snapshot(&self) -> Option<i32> {
+        *self.last_exit_code.lock().await
     }
 
     pub async fn last_error_snapshot(&self) -> Option<String> {
@@ -127,6 +151,7 @@ impl PluginManager {
                 data_dir,
                 state: Mutex::new(SlotState::Idle),
                 restart_count: AtomicU64::new(0),
+                last_exit_code: Mutex::new(None),
                 last_error: Mutex::new(None),
                 restart_times: Mutex::new(Vec::new()),
             }));
@@ -213,6 +238,7 @@ impl PluginManager {
                         status = %exit_status,
                         "plugin process exited unexpectedly; restarting"
                     );
+                    slot.record_exit_status(exit_status).await;
                     *slot.last_error.lock().await = Some(format!("process exited ({exit_status})"));
                     was_crash_restart = true;
                     *st = SlotState::Idle;
@@ -302,6 +328,7 @@ impl PluginManager {
             Instant::now() + Duration::from_millis(slot.spec.manifest.startup_timeout_ms);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
+                slot.record_exit_status(status).await;
                 let msg = format!(
                     "plugin '{}' exited during startup ({status})",
                     slot.spec.manifest.id
@@ -320,6 +347,9 @@ impl PluginManager {
             }
             if Instant::now() >= deadline {
                 let _ = child.kill().await;
+                if let Ok(status) = child.wait().await {
+                    slot.record_exit_status(status).await;
+                }
                 let msg = format!(
                     "plugin '{}' did not become healthy within {}ms",
                     slot.spec.manifest.id, slot.spec.manifest.startup_timeout_ms
@@ -353,7 +383,9 @@ impl PluginManager {
                     slot.restart_times.lock().await.clear();
                     drop(st);
                     tracing::info!(plugin = %slot.spec.manifest.id, "stopping idle on-demand plugin");
-                    stop_child(port, &slot.plugin_token, child).await;
+                    if let Some(status) = stop_child(port, &slot.plugin_token, child).await {
+                        slot.record_exit_status(status).await;
+                    }
                 }
             }
         }
@@ -366,7 +398,9 @@ impl PluginManager {
                 std::mem::replace(&mut *st, SlotState::Idle)
             };
             if let SlotState::Running { port, child, .. } = taken {
-                stop_child(port, &slot.plugin_token, child).await;
+                if let Some(status) = stop_child(port, &slot.plugin_token, child).await {
+                    slot.record_exit_status(status).await;
+                }
             }
         }
     }
@@ -419,7 +453,7 @@ async fn probe_health(port: u16, token: &str, expected_id: &str) -> bool {
     true
 }
 
-async fn stop_child(port: u16, token: &str, mut child: Child) {
+async fn stop_child(port: u16, token: &str, mut child: Child) -> Option<std::process::ExitStatus> {
     if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
         let io = TokioIo::new(stream);
         if let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(io).await {
@@ -438,11 +472,11 @@ async fn stop_child(port: u16, token: &str, mut child: Child) {
             }
         }
     }
-    if tokio::time::timeout(Duration::from_secs(3), child.wait())
-        .await
-        .is_err()
-    {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+    match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+        Ok(res) => res.ok(),
+        Err(_) => {
+            let _ = child.kill().await;
+            child.wait().await.ok()
+        }
     }
 }

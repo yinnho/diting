@@ -30,7 +30,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Component, Path as StdPath, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 use tokio::{
     net::TcpListener,
@@ -175,50 +175,7 @@ struct WptFixtureRuntimeState {
 }
 
 fn wpt_tls_acceptor() -> Result<Arc<btls::ssl::SslAcceptor>> {
-    use btls::ssl::{SslAcceptor, SslFiletype, SslMethod};
-
-    let cert_dir = std::env::temp_dir().join(format!("diting_wpt_tls_{}", std::process::id()));
-    std::fs::create_dir_all(&cert_dir)?;
-    let key_path = cert_dir.join("key.pem");
-    let cert_path = cert_dir.join("cert.pem");
-
-    let status = std::process::Command::new("/usr/bin/openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            key_path.to_str().unwrap(),
-            "-out",
-            cert_path.to_str().unwrap(),
-            "-days",
-            "7",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=DNS:localhost,IP:127.0.0.1",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .context("failed to run openssl to generate WPT TLS cert")?;
-    if !status.success() {
-        anyhow::bail!("openssl cert generation exited with {status}");
-    }
-
-    let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())
-        .context("failed to build SslAcceptor")?;
-    builder
-        .set_private_key_file(&key_path, SslFiletype::PEM)
-        .context("failed to load WPT TLS private key")?;
-    builder
-        .set_certificate_chain_file(&cert_path)
-        .context("failed to load WPT TLS cert")?;
-    builder.set_alpn_protos(b"\x08http/1.1").ok();
-    let _ = std::fs::remove_dir_all(&cert_dir);
-    Ok(Arc::new(builder.build()))
+    crate::upstream::build_self_signed_acceptor()
 }
 
 async fn serve_https_router(
@@ -1839,7 +1796,7 @@ async fn wpt_websocket_cookie_echo(headers: HeaderMap, ws: WebSocketUpgrade) -> 
         .unwrap_or_default()
         .to_owned();
     ws.on_upgrade(|mut socket| async move {
-        let _ = socket.send(WebSocketMessage::Text(cookie.into())).await;
+        let _ = socket.send(WebSocketMessage::Text(cookie)).await;
         let _ = socket
             .send(WebSocketMessage::Close(Some(
                 axum::extract::ws::CloseFrame {

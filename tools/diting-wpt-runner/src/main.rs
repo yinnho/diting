@@ -15,6 +15,7 @@ use diting_wpt_runner::{
     WptSuiteReport, WptWaitUntil, case_request, collect_wpt_report_snapshot_expression,
     completed_case_plan_from_report, decode_page_report_value,
     load_all_case_plans_including_excluded, load_selected_case_plans, prepare_case_plan,
+    upstream::{UpstreamDiscoveryOptions, UpstreamServerHandle, discover_upstream_wpt_cases},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -32,6 +33,12 @@ struct CliArgs {
     include_excluded: bool,
     recycle_every: usize,
     hard_timeout_cap_ms: u64,
+    upstream_wpt_dir: Option<PathBuf>,
+    upstream_suites: Vec<String>,
+    upstream_filter: Option<String>,
+    max_per_suite: Option<usize>,
+    include_tentative: bool,
+    native_server: bool,
 }
 
 fn parse_args() -> Result<CliArgs> {
@@ -42,7 +49,16 @@ fn parse_args() -> Result<CliArgs> {
     let mut jobs: usize = 12;
     let mut include_excluded = false;
     let mut recycle_every: usize = 100;
-    let mut hard_timeout_cap_ms: u64 = 4_000;
+    let mut hard_timeout_cap_ms: u64 = 15_000;
+    let mut upstream_wpt_dir = std::env::var("DITING_UPSTREAM_WPT_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut upstream_suites: Vec<String> = Vec::new();
+    let mut upstream_filter: Option<String> = None;
+    let mut max_per_suite: Option<usize> = None;
+    let mut include_tentative = false;
+    let mut native_server = false;
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -70,6 +86,7 @@ fn parse_args() -> Result<CliArgs> {
             }
             "--case" => {
                 let v = it.next().ok_or_else(|| anyhow!("--case needs value"))?;
+                upstream_filter = Some(v.clone());
                 unsafe { std::env::set_var("MOLI_WPT_CASE", v) };
             }
             "--fixtures-dir" => {
@@ -77,6 +94,42 @@ fn parse_args() -> Result<CliArgs> {
                     .next()
                     .ok_or_else(|| anyhow!("--fixtures-dir needs path"))?;
                 unsafe { std::env::set_var("DITING_WPT_FIXTURES_DIR", v) };
+            }
+            "--upstream-wpt" => {
+                upstream_wpt_dir =
+                    Some(PathBuf::from(it.next().ok_or_else(|| {
+                        anyhow!("--upstream-wpt needs directory path")
+                    })?));
+            }
+            "--upstream-suites" => {
+                let raw = it
+                    .next()
+                    .ok_or_else(|| anyhow!("--upstream-suites needs comma-separated list"))?;
+                upstream_suites = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "--filter" => {
+                upstream_filter = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow!("--filter needs substring"))?,
+                );
+            }
+            "--max-per-suite" => {
+                max_per_suite = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow!("--max-per-suite needs integer"))?
+                        .parse()?,
+                );
+            }
+            "--include-tentative" => {
+                include_tentative = true;
+            }
+            "--native-server" => {
+                native_server = true;
             }
             "--include-excluded" => {
                 include_excluded = true;
@@ -103,6 +156,12 @@ fn parse_args() -> Result<CliArgs> {
         include_excluded,
         recycle_every: recycle_every.max(1),
         hard_timeout_cap_ms: hard_timeout_cap_ms.max(2_000),
+        upstream_wpt_dir,
+        upstream_suites,
+        upstream_filter,
+        max_per_suite,
+        include_tentative,
+        native_server,
     })
 }
 
@@ -148,12 +207,12 @@ impl DitingWorker {
     }
 
     async fn ensure_started(&mut self) -> Result<()> {
-        if self.ws.is_some() && self.cases_run_since_spawn < self.recycle_every {
-            if let Some(child) = self.child.as_mut() {
-                if child.try_wait()?.is_none() {
-                    return Ok(());
-                }
-            }
+        if self.ws.is_some()
+            && self.cases_run_since_spawn < self.recycle_every
+            && let Some(child) = self.child.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            return Ok(());
         }
         self.kill_child();
 
@@ -262,16 +321,16 @@ impl DitingWorker {
         }
         self.cases_run_since_spawn += 1;
 
-        let poll_slice = request.timeout.min(Duration::from_millis(hard_cap_ms));
+        let eff_cap_ms = hard_cap_ms.max(request.timeout.as_millis() as u64);
+        let poll_slice = request.timeout.min(Duration::from_millis(eff_cap_ms));
         let mut capped_req = request;
         capped_req.timeout = poll_slice;
-        let case_cap = Duration::from_millis(hard_cap_ms.saturating_mul(5) + 4_000);
+        let case_cap = Duration::from_millis(eff_cap_ms.saturating_mul(3) + 4_000);
         match tokio::time::timeout(case_cap, self.run_one_case_inner(plan.clone(), capped_req))
             .await
         {
             Ok(Ok(run)) => run,
             Ok(Err(err)) => {
-                // Recycle worker on transport / protocol errors so next case gets a clean socket.
                 self.kill_child();
                 failed_harness_run(plan, format!("{err:#}"))
             }
@@ -396,13 +455,12 @@ impl DitingWorker {
             ));
         }
 
-        if !request.actions.is_empty() {
-            if let Err(err) = self
+        if !request.actions.is_empty()
+            && let Err(err) = self
                 .wait_for_navigation_target(&session_id, request.wait_until, request.timeout)
                 .await
-            {
-                script_failures.push(format!("WPT wait_until failed: {err:#}"));
-            }
+        {
+            script_failures.push(format!("WPT wait_until failed: {err:#}"));
         }
 
         let mut action_failures = self
@@ -457,10 +515,10 @@ impl DitingWorker {
                     Duration::from_secs(5),
                 )
                 .await;
-            if let Ok(v) = res {
-                if v.pointer("/result/value").and_then(Value::as_bool) == Some(true) {
-                    return Ok(());
-                }
+            if let Ok(v) = res
+                && v.pointer("/result/value").and_then(Value::as_bool) == Some(true)
+            {
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -504,8 +562,6 @@ impl DitingWorker {
                         }
                         Err(err) => {
                             let msg = format!("{err:#}");
-                            // Cross-document navigation actions (e.g. navigation.back()) can
-                            // destroy the initiating context mid-await.
                             if !msg.contains("context") && !msg.contains("destroyed") {
                                 failures.push(format!("WPT action {index} evaluate error: {msg}"));
                             }
@@ -729,6 +785,8 @@ fn failed_harness_run(plan: WptCasePlan, message: String) -> WptCaseRun {
         expected: plan.expected.status,
         expected_reason: plan.expected.reason,
         actual: WptActualStatus::Fail,
+        subtests_passed: 0,
+        subtests_total: 0,
         failures: vec![message],
     }
 }
@@ -758,14 +816,31 @@ unsafe extern "C" {
     fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
-fn primary_module_of(local_path: &str) -> String {
-    let parts: Vec<&str> = local_path.trim_start_matches('/').split('/').collect();
+fn primary_module_of(run: &WptCaseRun, is_upstream_mode: bool) -> String {
+    if is_upstream_mode && let Some(first_tag) = run.tags.first() {
+        return first_tag.clone();
+    }
+    let parts: Vec<&str> = run.local_path.trim_start_matches('/').split('/').collect();
     if parts.len() >= 2 && (parts[0] == "ported" || parts[0] == "upstream") {
         format!("{}/{}", parts[0], parts[1])
     } else if !parts.is_empty() {
         parts[0].to_string()
     } else {
         "unknown".to_string()
+    }
+}
+
+enum ActiveServer {
+    Compat(WptFixtureServer),
+    Upstream(UpstreamServerHandle),
+}
+
+impl ActiveServer {
+    async fn shutdown(self) {
+        match self {
+            Self::Compat(s) => s.shutdown().await,
+            Self::Upstream(s) => s.shutdown().await,
+        }
     }
 }
 
@@ -776,33 +851,68 @@ async fn main() -> Result<()> {
         anyhow::bail!("diting binary not found at {}", args.binary.display());
     }
 
-    let plans = if args.include_excluded {
-        load_all_case_plans_including_excluded()?
-    } else {
-        load_selected_case_plans()?
-    };
-    let total_plans = plans.len();
-
-    let server = WptFixtureServer::spawn()
-        .await
-        .context("failed to spawn WptFixtureServer")?;
-
-    let mut final_runs: Vec<Option<WptCaseRun>> = vec![None; total_plans];
-    let mut work_queue: Vec<(usize, WptCasePlan, WptCaseRequest)> = Vec::new();
-
-    for (index, plan) in plans.into_iter().enumerate() {
-        match prepare_case_plan(plan)? {
-            WptCasePlanAction::Skip(run) => final_runs[index] = Some(run),
-            WptCasePlanAction::Execute(plan) => {
-                let req = case_request(&server, &plan.test)?;
-                work_queue.push((index, *plan, req));
+    let is_upstream_mode = args.upstream_wpt_dir.is_some();
+    let (active_server, total_plans, mut final_runs, work_queue, mode_banner) =
+        if let Some(wpt_dir) = &args.upstream_wpt_dir {
+            let (commit, discovered) = discover_upstream_wpt_cases(&UpstreamDiscoveryOptions {
+                wpt_root: wpt_dir.clone(),
+                suites: args.upstream_suites.clone(),
+                case_substring_filter: args.upstream_filter.clone(),
+                max_per_suite: args.max_per_suite,
+                include_tentative: args.include_tentative,
+            })?;
+            let server = UpstreamServerHandle::spawn(wpt_dir, args.native_server)
+                .await
+                .context("failed to spawn upstream WPT server")?;
+            let backend = server.backend_name();
+            let total = discovered.len();
+            let runs = vec![None; total];
+            let mut q = Vec::with_capacity(total);
+            for (idx, item) in discovered.into_iter().enumerate() {
+                let req = server.build_request(&item);
+                q.push((idx, item.plan, req));
             }
-        }
-    }
+            let banner = format!(
+                "official upstream WPT @ {} ({}, backend={})",
+                commit,
+                wpt_dir.display(),
+                backend
+            );
+            (ActiveServer::Upstream(server), total, runs, q, banner)
+        } else {
+            let plans = if args.include_excluded {
+                load_all_case_plans_including_excluded()?
+            } else {
+                load_selected_case_plans()?
+            };
+            let total = plans.len();
+            let server = WptFixtureServer::spawn()
+                .await
+                .context("failed to spawn WptFixtureServer")?;
+            let mut runs = vec![None; total];
+            let mut q = Vec::new();
+            for (index, plan) in plans.into_iter().enumerate() {
+                match prepare_case_plan(plan)? {
+                    WptCasePlanAction::Skip(run) => runs[index] = Some(run),
+                    WptCasePlanAction::Execute(plan) => {
+                        let req = case_request(&server, &plan.test)?;
+                        q.push((index, *plan, req));
+                    }
+                }
+            }
+            (
+                ActiveServer::Compat(server),
+                total,
+                runs,
+                q,
+                "moli-wpt-compat".to_string(),
+            )
+        };
 
     let exec_total = work_queue.len();
     println!(
-        "Starting moli-wpt-compat baseline on {} (total={} executable={} jobs={})...",
+        "Starting {} on {} (total={} executable={} jobs={})...",
+        mode_banner,
         args.binary.display(),
         total_plans,
         exec_total,
@@ -814,8 +924,10 @@ async fn main() -> Result<()> {
     let done_count = Arc::new(AtomicUsize::new(0));
     let actual_pass_count = Arc::new(AtomicUsize::new(0));
     let actual_fail_count = Arc::new(AtomicUsize::new(0));
+    let subtest_pass_count = Arc::new(AtomicUsize::new(0));
+    let subtest_total_count = Arc::new(AtomicUsize::new(0));
     let queue = Arc::new(work_queue);
-    let results_mutex = Arc::new(Mutex::new(final_runs));
+    let results_mutex = Arc::new(Mutex::new(std::mem::take(&mut final_runs)));
 
     let mut handles = Vec::with_capacity(args.jobs);
     for _ in 0..args.jobs {
@@ -826,6 +938,8 @@ async fn main() -> Result<()> {
         let done_count = done_count.clone();
         let actual_pass_count = actual_pass_count.clone();
         let actual_fail_count = actual_fail_count.clone();
+        let subtest_pass_count = subtest_pass_count.clone();
+        let subtest_total_count = subtest_total_count.clone();
         let queue = queue.clone();
         let results_mutex = results_mutex.clone();
 
@@ -843,18 +957,22 @@ async fn main() -> Result<()> {
                 } else if run.actual == WptActualStatus::Fail {
                     actual_fail_count.fetch_add(1, Ordering::Relaxed);
                 }
+                subtest_pass_count.fetch_add(run.subtests_passed, Ordering::Relaxed);
+                subtest_total_count.fetch_add(run.subtests_total, Ordering::Relaxed);
                 {
                     let mut guard = results_mutex.lock().await;
                     guard[orig_idx] = Some(run);
                 }
                 let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                if done % 50 == 0 || done == exec_total {
+                if done.is_multiple_of(50) || done == exec_total {
                     println!(
-                        "[{:4}/{:4}] actual_pass={} actual_fail={} elapsed={:.1}s",
+                        "[{:4}/{:4}] cases_pass={} cases_fail={} subtests={}/{} elapsed={:.1}s",
                         done,
                         exec_total,
                         actual_pass_count.load(Ordering::Relaxed),
                         actual_fail_count.load(Ordering::Relaxed),
+                        subtest_pass_count.load(Ordering::Relaxed),
+                        subtest_total_count.load(Ordering::Relaxed),
                         started.elapsed().as_secs_f64()
                     );
                     let _ = std::io::stdout().flush();
@@ -867,7 +985,7 @@ async fn main() -> Result<()> {
     for h in handles {
         let _ = h.await;
     }
-    server.shutdown().await;
+    active_server.shutdown().await;
 
     let elapsed_secs = started.elapsed().as_secs_f64();
     let completed_runs: Vec<WptCaseRun> = results_mutex
@@ -884,13 +1002,20 @@ async fn main() -> Result<()> {
     let mut raw_pass = 0usize;
     let mut raw_fail = 0usize;
     let mut raw_skip = 0usize;
-    let mut by_module: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    let mut total_sub_pass = 0usize;
+    let mut total_sub_all = 0usize;
+    // (cases_total, cases_pass, cases_fail, subtests_pass, subtests_total)
+    let mut by_module: BTreeMap<String, (usize, usize, usize, usize, usize)> = BTreeMap::new();
     let mut failure_samples: BTreeMap<String, Vec<Value>> = BTreeMap::new();
 
     for r in report.runs() {
-        let module = primary_module_of(&r.local_path);
-        let entry = by_module.entry(module.clone()).or_insert((0, 0, 0));
+        let module = primary_module_of(r, is_upstream_mode);
+        let entry = by_module.entry(module.clone()).or_insert((0, 0, 0, 0, 0));
         entry.0 += 1;
+        entry.3 += r.subtests_passed;
+        entry.4 += r.subtests_total;
+        total_sub_pass += r.subtests_passed;
+        total_sub_all += r.subtests_total;
         match r.actual {
             WptActualStatus::Pass => {
                 raw_pass += 1;
@@ -907,6 +1032,8 @@ async fn main() -> Result<()> {
                         "expected": r.expected.as_report_str(),
                         "category": r.category().as_report_str(),
                         "tags": r.tags,
+                        "subtests_passed": r.subtests_passed,
+                        "subtests_total": r.subtests_total,
                         "first_failure": r.failures.first().cloned().unwrap_or_default(),
                         "failure_count": r.failures.len(),
                     }));
@@ -920,9 +1047,14 @@ async fn main() -> Result<()> {
 
     let module_rows: Vec<Value> = by_module
         .iter()
-        .map(|(m, (tot, p, f))| {
+        .map(|(m, (tot, p, f, sp, st))| {
             let rate = if *tot > 0 {
                 (*p as f64 / *tot as f64) * 100.0
+            } else {
+                0.0
+            };
+            let sub_rate = if *st > 0 {
+                (*sp as f64 / *st as f64) * 100.0
             } else {
                 0.0
             };
@@ -932,6 +1064,9 @@ async fn main() -> Result<()> {
                 "actual_pass": p,
                 "actual_fail": f,
                 "pass_rate_percent": (rate * 100.0).round() / 100.0,
+                "subtests_passed": sp,
+                "subtests_total": st,
+                "subtest_pass_rate_percent": (sub_rate * 100.0).round() / 100.0,
             })
         })
         .collect();
@@ -961,7 +1096,13 @@ async fn main() -> Result<()> {
     }
     std::fs::write(args.out_dir.join("by-tag.csv"), csv_lines.join("\n") + "\n")?;
 
+    let sub_pass_rate = if total_sub_all > 0 {
+        ((total_sub_pass as f64 / total_sub_all as f64) * 10000.0).round() / 100.0
+    } else {
+        0.0
+    };
     let summary_json = json!({
+        "mode": mode_banner,
         "binary": args.binary.display().to_string(),
         "include_excluded": args.include_excluded,
         "elapsed_seconds": (elapsed_secs * 100.0).round() / 100.0,
@@ -975,7 +1116,10 @@ async fn main() -> Result<()> {
                 ((raw_pass as f64 / (raw_pass + raw_fail) as f64) * 10000.0).round() / 100.0
             } else {
                 0.0
-            }
+            },
+            "subtests_passed": total_sub_pass,
+            "subtests_total": total_sub_all,
+            "subtest_pass_rate_percent": sub_pass_rate,
         },
         "moli_expectation_categories": {
             "pass": summary.pass,
@@ -995,26 +1139,25 @@ async fn main() -> Result<()> {
     let _ = WptRunCategory::Pass;
     let _ = HashMap::<String, String>::new();
 
-    println!("\n=== WPT BASELINE COMPLETE in {:.2}s ===", elapsed_secs);
     println!(
-        "Total: {} | Actual Pass: {} | Actual Fail: {} | Skipped: {} | Raw Pass Rate: {:.2}%",
-        summary.total,
+        "\n=== WPT RUN COMPLETE ({}) in {:.2}s ===",
+        mode_banner, elapsed_secs
+    );
+    println!(
+        "Cases:    {} / {} ({:.2}%) | Fail: {} | Skipped: {}",
         raw_pass,
-        raw_fail,
-        raw_skip,
+        raw_pass + raw_fail,
         if raw_pass + raw_fail > 0 {
             (raw_pass as f64 / (raw_pass + raw_fail) as f64) * 100.0
         } else {
             0.0
-        }
+        },
+        raw_fail,
+        raw_skip
     );
     println!(
-        "vs Moli expected.toml -> pass={} known_fail={} unexpected_fail={} unexpected_pass={} skip={}",
-        summary.pass,
-        summary.known_fail,
-        summary.unexpected_fail,
-        summary.unexpected_pass,
-        summary.skip
+        "Subtests: {} / {} ({:.2}%)",
+        total_sub_pass, total_sub_all, sub_pass_rate
     );
     println!("Reports written to: {}", args.out_dir.display());
     Ok(())

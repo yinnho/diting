@@ -127,7 +127,6 @@ unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
                 child_opt = next;
                 continue;
             }
-            let mut data = cur_data;
             let mut sib_opt = next;
             while let Some(sib) = sib_opt {
                 if get_prop(scope, sib, "nodeType").and_then(|v| v.int32_value(scope)) != Some(3) {
@@ -135,14 +134,16 @@ unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
                 }
                 let after = get_prop(scope, sib, "nextSibling")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                let sd = get_prop(scope, sib, "data")
+                if let Some(sd) = get_prop(scope, sib, "data")
                     .and_then(|v| v.to_string(scope))
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                if !sd.is_empty() {
-                    data.push_str(&sd);
-                    let dv = v8_str(scope, &data);
-                    set_prop(scope, child, "data", dv.into());
+                    .filter(|s| s.length() > 0)
+                {
+                    let global = scope.get_current_context().global(scope);
+                    let cur_len = get_prop(scope, child, "data")
+                        .and_then(|v| v.to_string(scope))
+                        .map(|s| s.length())
+                        .unwrap_or(0);
+                    replace_character_data_impl(scope, global, child, cur_len, 0, sd);
                 }
                 let _ = call_method(scope, this, "removeChild", &[sib.into()]);
                 sib_opt = after;
@@ -520,13 +521,94 @@ unsafe extern "C" fn cb_cd_data_get(info: *const FunctionCallbackInfo) {
     cb_node_text_content_get(info);
 }
 
+pub(crate) fn set_character_data_raw(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    sv: Local<'_, v8::String>,
+) {
+    bump_mutation_epoch(scope, global);
+    let nid = nid_val(scope, this);
+    if let Some(ops) = ops_obj(scope, global) {
+        if call_method(scope, ops, "op_set_text_content", &[nid, sv.into()])
+            .is_some_and(|r| r.boolean_value(scope))
+        {
+            let _ = call_global(scope, global, "__moArm", &[]);
+        }
+    }
+}
+
+pub(crate) fn replace_character_data_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    offset: usize,
+    count: usize,
+    ins: Local<'_, v8::String>,
+) {
+    bump_mutation_epoch(scope, global);
+    let nid = nid_val(scope, this);
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
+    let ds = call_method(scope, ops, "op_text_content", &[nid])
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| v.to_string(scope))
+        .unwrap_or_else(|| v8_str(scope, ""));
+    let old_len = ds.length();
+    let off = offset.min(old_len);
+    let actual_count = count.min(old_len - off);
+    let ins_len = ins.length();
+    let next_js = if off == 0 && actual_count == old_len {
+        ins
+    } else {
+        let mut buf = vec![0u16; old_len];
+        ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+        let mut out = Vec::with_capacity(old_len - actual_count + ins_len);
+        out.extend_from_slice(&buf[..off]);
+        if ins_len > 0 {
+            let start = out.len();
+            out.resize(start + ins_len, 0u16);
+            ins.write_v2(scope, 0, &mut out[start..], v8::WriteFlags::empty());
+        }
+        out.extend_from_slice(&buf[off + actual_count..]);
+        v8::String::new_from_two_byte(scope, &out, v8::NewStringType::Normal)
+            .unwrap_or_else(|| v8_str(scope, ""))
+    };
+    if call_method(scope, ops, "op_set_text_content", &[nid, next_js.into()])
+        .is_some_and(|r| r.boolean_value(scope))
+    {
+        let _ = call_global(scope, global, "__moArm", &[]);
+    }
+    if nid.is_number() {
+        if let Some(nid_i) = nid.int32_value(scope) {
+            super::range_d1n::adjust_ranges_for_replace_data(
+                scope,
+                global,
+                nid_i,
+                off as u32,
+                actual_count as u32,
+                ins_len as u32,
+            );
+        }
+    }
+}
+
+pub(crate) fn replace_character_data_all(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    sv: Local<'_, v8::String>,
+) {
+    replace_character_data_impl(scope, global, this, 0, usize::MAX, sv);
+}
+
 unsafe extern "C" fn cb_cd_data_set(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    bump_mutation_epoch(scope, global);
     let val = args.get(0);
     let sv = if val.is_null() {
         v8_str(scope, "")
@@ -536,14 +618,7 @@ unsafe extern "C" fn cb_cd_data_set(info: *const FunctionCallbackInfo) {
         };
         s
     };
-    let nid = nid_val(scope, args.this());
-    if let Some(ops) = ops_obj(scope, global) {
-        if call_method(scope, ops, "op_set_text_content", &[nid, sv.into()])
-            .is_some_and(|r| r.boolean_value(scope))
-        {
-            let _ = call_global(scope, global, "__moArm", &[]);
-        }
-    }
+    replace_character_data_all(scope, global, args.this(), sv);
 }
 
 unsafe extern "C" fn cb_cd_length_get(info: *const FunctionCallbackInfo) {
@@ -646,13 +721,8 @@ unsafe extern "C" fn cb_cd_append_data(info: *const FunctionCallbackInfo) {
     let Some(s) = args.get(0).to_string(scope) else {
         return;
     };
-    let next = format!(
-        "{}{}",
-        d0.to_rust_string_lossy(scope),
-        s.to_rust_string_lossy(scope)
-    );
-    let nv = v8_str(scope, &next);
-    set_prop(scope, this, "data", nv.into());
+    let global = scope.get_current_context().global(scope);
+    replace_character_data_impl(scope, global, this, d0.length(), 0, s);
 }
 
 unsafe extern "C" fn cb_cd_insert_data(info: *const FunctionCallbackInfo) {
@@ -676,16 +746,8 @@ unsafe extern "C" fn cb_cd_insert_data(info: *const FunctionCallbackInfo) {
     if !check_cd_offset(scope, off, ds.length(), "insertData") {
         return;
     }
-    let mut buf = vec![0u16; ds.length()];
-    ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
-    let next = format!(
-        "{}{}{}",
-        utf16_slice(&buf, 0, off),
-        ins.to_rust_string_lossy(scope),
-        utf16_slice(&buf, off, buf.len())
-    );
-    let nv = v8_str(scope, &next);
-    set_prop(scope, this, "data", nv.into());
+    let global = scope.get_current_context().global(scope);
+    replace_character_data_impl(scope, global, this, off, 0, ins);
 }
 
 unsafe extern "C" fn cb_cd_delete_data(info: *const FunctionCallbackInfo) {
@@ -709,15 +771,9 @@ unsafe extern "C" fn cb_cd_delete_data(info: *const FunctionCallbackInfo) {
     if !check_cd_offset(scope, off, ds.length(), "deleteData") {
         return;
     }
-    let mut buf = vec![0u16; ds.length()];
-    ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
-    let next = format!(
-        "{}{}",
-        utf16_slice(&buf, 0, off),
-        utf16_slice(&buf, off.saturating_add(cnt), buf.len())
-    );
-    let nv = v8_str(scope, &next);
-    set_prop(scope, this, "data", nv.into());
+    let global = scope.get_current_context().global(scope);
+    let emp = v8_str(scope, "");
+    replace_character_data_impl(scope, global, this, off, cnt, emp);
 }
 
 unsafe extern "C" fn cb_cd_replace_data(info: *const FunctionCallbackInfo) {
@@ -744,16 +800,8 @@ unsafe extern "C" fn cb_cd_replace_data(info: *const FunctionCallbackInfo) {
     if !check_cd_offset(scope, off, ds.length(), "replaceData") {
         return;
     }
-    let mut buf = vec![0u16; ds.length()];
-    ds.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
-    let next = format!(
-        "{}{}{}",
-        utf16_slice(&buf, 0, off),
-        ins.to_rust_string_lossy(scope),
-        utf16_slice(&buf, off.saturating_add(cnt), buf.len())
-    );
-    let nv = v8_str(scope, &next);
-    set_prop(scope, this, "data", nv.into());
+    let global = scope.get_current_context().global(scope);
+    replace_character_data_impl(scope, global, this, off, cnt, ins);
 }
 
 pub(crate) unsafe extern "C" fn cb_const_str_get(info: *const FunctionCallbackInfo) {
@@ -806,8 +854,8 @@ unsafe extern "C" fn cb_text_split_text(info: *const FunctionCallbackInfo) {
     let head = utf16_slice(&buf, 0, off);
     let tail = utf16_slice(&buf, off, buf.len());
     let hv = v8_str(scope, &head);
-    set_prop(scope, this, "data", hv.into());
     let global = scope.get_current_context().global(scope);
+    set_character_data_raw(scope, global, this, hv);
     let Some(ops) = ops_obj(scope, global) else {
         return;
     };

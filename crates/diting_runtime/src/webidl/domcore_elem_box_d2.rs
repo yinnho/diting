@@ -633,6 +633,7 @@ fn fire_scroll(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
+    super::intersection_api::schedule_intersection_recheck(scope, global);
     if let Some(cb) = v8::Function::builder_raw(cb_fire_scroll_timer)
         .data(el.into())
         .constructor_behavior(v8::ConstructorBehavior::Throw)

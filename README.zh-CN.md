@@ -25,10 +25,25 @@ diting  # → HTTP 服务在 :8089，以下全部是普通 REST
 现有的"浏览器自动化"是给人调试或一次性抓取用的。agent 需要的是五件事一体——**看、读、搜、操作、记忆**——而且要便宜：
 
 - 出可用文本比 headless Chrome **快 5.4× ～ 7.6×**（同 20 页同网络自测：好网络 p50 532 ms vs 4,053 ms；弱网络 p50 2,192 ms vs 11,854 ms）
-- **冷启动 ~25 MB、日常静态使用全程 <40 MB**（整进程实测）；重 JS 页也只要 ~150 MB，而 Chrome 是**每页** ~2 GB
+- **静态 Tier-0 冷启动 ~25 MB、V8 会话冷启动 43.5 MB、10 项多步 Agent 任务连续跑完峰值仅 101.9 MB**（`/health` `rss_bytes` 整进程内核 RSS 实测）；重 JS 页也只要 ~150 MB，而 Chrome 是**每页** ~2 GB
+- 相比传统「CDP 截图 + DOM 快照循环」，多步交互任务**节省 92.0% 模型上下文 Token**
 - Chrome 的 dump-DOM 有 5/40 次连 DOM 都出不来，我们 **0 次硬失败**
 
 Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一半。
+
+## AI Agent 端到端四维基准与 WebMCP 实测（`v0.14.0`，一键可复现）
+
+零 npm 依赖，本机 5 秒内即可复现（`node bench/agent-e2e/run_agent_bench.mjs --suite core` 与 `node examples/webmcp-demo/benchmark_vs_dom.mjs --rounds 5`）：
+
+| Agent E2E 四维基准（10 项多步真实形态任务） | Diting 原生信息引擎原语 | CDP 截图 + DOM 循环 | 引擎层代际差异 |
+| --- | ---: | ---: | --- |
+| **1. 任务完成率** | **10 / 10（100%）** | 10 / 10（100%） | 满分对齐（0 硬失败） |
+| **2. 端到端引擎耗时（`p50` / 10 题总计）** | **88.9 ms / 850.3 ms** | 186.8 ms / 1,661.7 ms | **快 1.95×**（尚未计入多轮视觉大模型推理延迟） |
+| **3. 常驻内存（冷启动 / 峰值 RSS）** | **43.5 MB / 101.9 MB** | 43.5 MB / 114.6 MB | 单二进制（对比 Headless Chrome 每页 ~2 GB） |
+| **4. 模型上下文 Token（10 题总计）** | **1,517 tok** | 18,907 tok | **节省 92.0%（精简 12.5×）** |
+
+- **10 项 Online-Mind2Web 形态任务集（`bench/agent-e2e/`）**：覆盖静态 Tier-0 秒回提取（`1.9 ms`）、SPA 水合提取、多条件商品筛选翻页、登录 Cookie 持久会话、多控件机票预订表单（`<select>` + 输入 + 提交）、异步 XHR `net-watch` 工单捕获、嵌套 `<iframe>` 提取、80 行账单聚合、WebMCP 强类型采购以及 **0 Token** `/flow/run` 确定性重放（`67.7 ms`）。支持 `--chrome /path/to/chrome` 同机对比真实 Chromium 或 `--suite live` 实测 10 个公网真实站点。
+- **原生 WebMCP 实战 Demo（`examples/webmcp-demo/`）**：完成同一套「企业 GPU 库存检索 + 采购单提交」双阶段任务，从传统方案的 **14 次往返 / 3 张截图 / 274.3 KB / 3,551 Token**（p50 `309.4 ms`）降至 **3 次往返 / 0 张截图 / 1.8 KB / 470 Token**（p50 `208.8 ms`，**Token 减少 86.8%**），并附带零依赖标准 MCP JSON-RPC 2.0 stdio 桥接器（`mcp_server.mjs`）。
 
 ## 生态兼容性实测（Lexbench 0.4.2）
 
@@ -44,13 +59,14 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 - **17 / 18 个子集满分 100.00%**：全部 14 个外部 L1 驱动与工具套件（`l1.playwright` 142/142、`l1.puppeteer` 143/143、`l1.selenium` 87/87、`l1.agent_browser_tool` 78/78、`l1.chrome_devtools_mcp` 90/90、`chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 全部 92/92、`l1.agent_browser_scenarios`）及全部 3 个 L2 Web 平台套件 `l2.web_platform`、`l2.playwright`、`l2.puppeteer`（`188 / 188`）。
 - **`l1.raw_cdp`：373 / 375（99.47%）**，接入原生 V8 Inspector（`Debugger.*` 26/26、`Profiler.*` 11/11、`Tracing.*` 3/3）及原生 Service Worker 运行时（`FetchEvent` 拦截与 `Network.setBypassServiceWorker`）。
 - **全量仅剩 2 题**：均硬编码要求 `Browser.getVersion().product` 包含 `"Chrome"`（Diting 坚持诚实自报 `diting/<version>`）。
-- *评测口径*：竞品数据引自 Lexbench 官方 `0.4.2` 报告（`four_engine_full_20261016b`，`k=3`）；Diting 数据为同一数据集单次全量实测（`diting_dab532f4_full1928`，`seed=official20260709`，`--score-mode independent`，`k=1`，耗时 3 分 17 秒，`v0.13.x` 复核一致，二进制由 `cargo build --release -p diting-browser --features screenshot` 构建）。
+- *评测口径*：竞品数据引自 Lexbench 官方 `0.4.2` 报告（`four_engine_full_20261016b`，`k=3`）；Diting 数据为同一数据集单次全量实测（`diting_dab532f4_full1928`，`seed=official20260709`，`--score-mode independent`，`k=1`，耗时 3 分 17 秒，`v0.13.x` / `v0.14.0` 复核一致，二进制由 `cargo build --release -p diting-browser --features screenshot` 构建）。
 
-## Web 平台兼容、WebMCP 与正文提取（`v0.13.2`）
+## Web 平台兼容、WebMCP 与正文提取（`v0.14.0`）
 
-- **`moli-wpt-compat` 兼容夹具集（1,311 项：`upstream` 866 + `ported` 445）**：默认 15s 档通过 **1,278 / 1,311（97.48%）**，60s 档通过 **1,280 / 1,311（97.64%）**（`695f6df8`），**34 个核心子套件 100% 满分**（`upstream/html` 139/139、`upstream/WebCryptoAPI` 205/205 含纯 Rust Ed448/X448 与 AES-192、`upstream/dom` 66/66、`upstream/fetch` 31/31、`upstream/FileAPI` 27/27、`ported/navigation` 29/29、`upstream/webstorage` 18/18、`ported/indexeddb` 17/17、`upstream/url` 17/17、`upstream/xhr` 15/15、`ported/websockets` 12/12、`ported/sharedworker` 12/12、`upstream/css` 4/4）。独立运行器已随仓开源（`tools/diting-wpt-runner/`）。
-- **原生 WebMCP（默认开启）**：完整实现命令式 API（`document.modelContext`）、声明式表单工具（`SubmitEvent.agentInvoked` / `respondWith()`、`:tool-form-active` / `:tool-submit-active`）及 CDP `WebMCP` 协议域（`enable` / `disable` / `invokeTool` / `cancelInvocation` 及生命周期事件）——默认 15s 档 **69 / 71（97.18%）**，60s 档 **71 / 71（100%）**。
-- **CDP 深度语义冒烟（`final12_cdp_smoke_65`）**：可运行引擎能力组 **61 / 61（100.0%）** 全过（总 65 组中剔除 3 组安全/策略差异与 1 组忽略 `--endpoint` 的测试脚本），0 panic；6 大核心组 **269 / 269（100%）**。
+- **官方上游 `web-platform-tests` 核心测试集（`@ 645ac95d20`，通过 [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt` 原生发现直跑）**：18 个核心套件实测 **866 / 870 用例通过（99.54%）**、**65,659 / 65,663 子断言通过（99.99%）**，其中 **17 / 18 个核心套件用例与子断言双 100% 满分**（`WebCryptoAPI` 183/183 · 53,727/53,727 子断言、`html/semantics/forms` 118/118 · 1,385/1,385、`dom` 80/80 · 6,994/6,994、`webmcp` 69/69 · 152/152、`fetch/api` 58/58 · 1,051/1,051、`FileAPI` 49/49 · 806/806、`url` 34/34 · 440/440、`xhr` 28/28 · 99/99、`html/webappapis/timers` 20/20 · 26/26、`webstorage` 18/18 · 130/130、`webmessaging` 12/12 · 30/30、`hr-time` 11/11 · 36/36、`html/semantics/scripting-1` 6/6、`css/css-properties-values-api` 4/4 · 45/45、`intersection-observer` 3/3 · 15/15、`content-security-policy` 1/1、`resource-timing` 1/1；其余仅 `workers` 171/175 · 715/719）。
+- **`moli-wpt-compat` 兼容夹具集（1,311 项：`upstream` 866 + `ported` 445）**：默认 15s 档通过 **1,278 / 1,311（97.48%）**，60s 档通过 **1,280 / 1,311（97.64%，子断言 139,122 / 139,199 · 99.94%）**，**34 个核心子套件 100% 满分**。
+- **原生 WebMCP（默认开启）**：完整实现命令式 API（`document.modelContext`）、零 JS 侵入的声明式 HTML 表单工具自动发现（`<form toolname=...>`、`SubmitEvent.agentInvoked` / `respondWith()`、`:tool-form-active` / `:tool-submit-active`）及 CDP `WebMCP` 协议域（`enable` / `disable` / `invokeTool` / `cancelInvocation` 及生命周期事件）——默认 15s 档 **69 / 71（97.18%）**，60s 档 **71 / 71（100%）**（实战示例见 [`examples/webmcp-demo/`](examples/webmcp-demo/)）。
+- **CDP 深度语义冒烟（`final12_cdp_smoke_65`）**：可运行引擎能力组 **62 / 62（100.0%）** 全过（总 65 组中仅剔除 3 组有意保留的安全/策略差异，含完整收口的 `scrollbar-visibility`），0 panic；6 大核心组 **269 / 269（100%）**。
 - **WebMainBench（545 样本，`use_llm=False`）**：官方上游已合入 `opendatalab/WebMainBench#78`（`corrected-545`：综合 43.17%、`code_edit` 90.43%，n=110）；本地最新复测严格全量综合 **44.62%** / 有效 GT 综合 **68.40%**（`code_edit` **93.43%**，n=107），单页 **p50 12.3 ms**。
 - **空载功耗**：0–1 个空闲会话 **CPU 0.00%**，5 个空闲会话 **0.25%**（消除空闲标签页周期性 V8 GC 轮询）。
 
@@ -63,7 +79,7 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 - **聚合搜索**——7 类 21 个原生引擎（含中文互联网），并发查询、合并去重；命中带章节级摘要
 - **Flow**——agent 摸出来的多步操作沉淀为可重放的 JSON 文档：重跑零模型 token
 - **文档与视频产出**——markdown → 确定性 HTML + 图表（同输入同字节）；页面集导出 PDF / PPTX / DOCX 与确定性时间轴 MP4 视频
-- **进程外插件扩展**——可选本地插件（`~/.diting/plugins/<id>/plugin.json`，详见 [`PLUGIN_PROTOCOL.md`](PLUGIN_PROTOCOL.md)）通过本地回环 HTTP 挂载自定义路由或增量私域搜索源 `search_providers`（`GET /plugins` 可观测，`DITING_NO_PLUGINS=1` 一键关闭），核心单二进制保持 100% 自包含
+- **进程外插件扩展**——可选本地插件（`~/.diting/plugins/<id>/plugin.json`，详见 [`PLUGIN_PROTOCOL.md`](PLUGIN_PROTOCOL.md) 与极简示例 [`examples/plugins/corp-kb/`](examples/plugins/corp-kb/)）通过本地回环 HTTP 挂载自定义路由或增量私域搜索源 `search_providers`（`GET /plugins` 输出 `status`、`restart_count`、`last_exit_code`、`last_error`；`DITING_NO_PLUGINS=1` 一键关闭），核心单二进制保持 100% 自包含
 - **回执文化**——每次 fetch 报告服务层级、重定向链、内容哈希。agent 依据"实际发生了什么"行动
 - **本地记忆**——fetch/搜索缓存（SQLite FTS5），中文子串匹配，读过的不重付网络费
 
@@ -78,10 +94,12 @@ less install.sh && sh install.sh
 cargo build --release --features stealth,screenshot
 
 diting &  # 监听 :8089
-curl :8089/health          # → {"status":"ok","engine":"diting"}
-curl -X POST :8089/fetch -d '{"url":"https://example.com"}' | jq -r .markdown
-curl -X POST :8089/search -d '{"query":"rust 浏览器引擎"}' | jq '.results[:3]'
+curl :8089/health          # → {"status":"ok","engine":"diting","rss_bytes":...}
+curl -X POST :8089/fetch -d '{"url":"https://example.com"}' | jq -r .content
+curl -X POST :8089/search -d '{"q":"rust 浏览器引擎"}' | jq '.results[:3]'
 curl -X POST :8089/session/create -d '{"url":"https://example.com"}'  # → session_id
+curl -X POST :8089/flow/run -d '{"steps":[{"op":"goto","url":"https://example.com"},{"op":"extract"}]}'  # 0 模型 Token 确定性重放
+node examples/webmcp-demo/mcp_server.mjs  # 将页面 WebMCP 工具桥接为标准 MCP JSON-RPC 2.0 stdio 服务
 ```
 
 Playwright 走同一端口的 CDP。`/json/version` 报 `diting`；页面里的 UA 仍是 Chrome。
@@ -90,7 +108,7 @@ Playwright 走同一端口的 CDP。`/json/version` 报 `diting`；页面里的 
 import { chromium } from "playwright";
 
 const browser = await chromium.connectOverCDP("http://127.0.0.1:8089");
-const context = browser.contexts()[0];
+const context = browser.contexts()[0] ?? await browser.newContext();
 const page = context.pages()[0] ?? await context.newPage();
 await page.goto("https://example.com");
 console.log(await page.evaluate(() => document.body.innerText));
@@ -109,6 +127,7 @@ Apache-2.0 自托管——单个本地二进制，零外部运行时依赖。
 ## 文档
 
 - [Agent 指南与路由速查](SKILL.md) · [插件协议 v1](PLUGIN_PROTOCOL.md) · [LLM agent 安装指引](llms-install.md)
+- [AI Agent 四维端到端基准](bench/agent-e2e/README.md) · [原生 WebMCP 实战 Demo](examples/webmcp-demo/README.md) · [增量私域搜索插件示例](examples/plugins/corp-kb/README.md)
 - 兼容 Firecrawl 客户端（`/v1/scrape`），任何 HTTP 客户端即接即用——无需 SDK
 
 ## Star History

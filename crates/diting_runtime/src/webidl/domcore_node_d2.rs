@@ -74,10 +74,23 @@ pub(crate) fn init_native_shadow_roots(
     else {
         return;
     };
-    let arr = v8::Array::new(scope, 6);
+    let arr = v8::Array::new(scope, 9);
     arr.set_index(scope, 0, ws.into());
     arr.set_index(scope, 1, has_fn);
     arr.set_index(scope, 2, add_fn);
+    let live_ranges = v8::Map::new(scope);
+    arr.set_index(scope, 6, live_ranges.into());
+    if let Some(wr_ctor) =
+        get_prop(scope, global, "WeakRef").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        arr.set_index(scope, 7, wr_ctor.into());
+        if let Some(deref_fn) = get_prop(scope, wr_ctor.into(), "prototype")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|p| get_prop(scope, p, "deref"))
+        {
+            arr.set_index(scope, 8, deref_fn);
+        }
+    }
     let slot = alloc_patch_slot(scope, global, arr.into());
     install_hidden_val(scope, global, SR_WS_SLOT_KEY, slot);
     push_hide_list(scope, global, SR_WS_SLOT_KEY);
@@ -592,7 +605,6 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
     };
     let nid = nid_val(scope, this);
     if matches!(t, 3 | 4 | 7 | 8) {
-        bump_mutation_epoch(scope, global);
         let sv = if val.is_null_or_undefined() {
             v8_str(scope, "")
         } else {
@@ -601,11 +613,7 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
             };
             s
         };
-        if call_method(scope, ops, "op_set_text_content", &[nid, sv.into()])
-            .is_some_and(|r| r.boolean_value(scope))
-        {
-            let _ = call_global(scope, global, "__moArm", &[]);
-        }
+        super::domcore_chardata_d2::replace_character_data_all(scope, global, this, sv);
         return;
     }
     if t != 1 && t != 11 {
@@ -685,7 +693,7 @@ unsafe extern "C" fn cb_node_value_get(info: *const FunctionCallbackInfo) {
     let t = get_prop(scope, this, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    if t == 3 || t == 8 {
+    if matches!(t, 3 | 4 | 7 | 8) {
         let global = scope.get_current_context().global(scope);
         let nid = nid_val(scope, this);
         let v = ops_obj(scope, global)
@@ -707,9 +715,8 @@ unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
     let t = get_prop(scope, this, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    if t == 3 || t == 8 {
+    if matches!(t, 3 | 4 | 7 | 8) {
         let global = scope.get_current_context().global(scope);
-        bump_mutation_epoch(scope, global);
         let val = args.get(0);
         let sv = if val.is_null_or_undefined() {
             v8_str(scope, "")
@@ -719,14 +726,7 @@ unsafe extern "C" fn cb_node_value_set(info: *const FunctionCallbackInfo) {
             };
             s
         };
-        let nid = nid_val(scope, this);
-        if let Some(ops) = ops_obj(scope, global) {
-            if call_method(scope, ops, "op_set_text_content", &[nid, sv.into()])
-                .is_some_and(|r| r.boolean_value(scope))
-            {
-                let _ = call_global(scope, global, "__moArm", &[]);
-            }
-        }
+        super::domcore_chardata_d2::replace_character_data_all(scope, global, this, sv);
     }
 }
 

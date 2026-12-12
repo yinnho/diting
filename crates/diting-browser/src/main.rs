@@ -740,6 +740,7 @@ fn health_body() -> serde_json::Value {
         "v8": diting::diting_js::v8_version(),
         "ua": ua,
         "tls": tls,
+        "rss_bytes": release_mem::current_rss_bytes(),
         "capabilities": {
             "screenshot": cfg!(feature = "screenshot"),
             "authoring": cfg!(feature = "authoring"),

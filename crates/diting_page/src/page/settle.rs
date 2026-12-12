@@ -187,6 +187,54 @@ impl Page {
         true
     }
 
+    /// Post-interaction settle (`click_by_index` / form submit): pumps short
+    /// slices until in-flight network requests, dynamic script/module/iframe
+    /// loads, macrotasks, and near-term (`<= 250ms`) timers drain, without
+    /// stalling on internal 1.5s macrotask patrols or the 5s fetch-probe
+    /// `setInterval` heartbeat (`__diting_settle_quiet`).
+    pub async fn settle_after_action(&mut self, max_ms: u64) {
+        if max_ms == 0 {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(max_ms);
+        let mut first_pass = true;
+        loop {
+            if self.has_pending_navigation() {
+                let _ = self.process_pending_navigation().await;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+            if rem_ms == 0 {
+                break;
+            }
+            let slice_ms = (if first_pass { 4 } else { 15 }).min(rem_ms);
+            first_pass = false;
+            let idle = self.settle_until_idle(slice_ms).await;
+            if self.has_pending_navigation() {
+                let _ = self.process_pending_navigation().await;
+                continue;
+            }
+            let active_net =
+                self.http_client.active_requests() > 0 || !self.scripted_in_flight().is_empty();
+            if active_net {
+                continue;
+            }
+            let quiet_js = self.js.as_mut().is_none_or(|js| {
+                !js.has_pending_dynamic_imports()
+                    && !js.has_pending_module_load()
+                    && !js.has_pending_dynamic_scripts()
+                    && !js.has_pending_iframe_loads()
+                    && (idle || js.settle_quiet(250))
+            });
+            if quiet_js {
+                break;
+            }
+        }
+    }
+
     /// Wait until rendered body text stops changing (used by `wait_until: "done"`).
     pub async fn settle_content_stable(&mut self, min_ms: u64, tail_budget_ms: u64) {
         self.settle_until_stable(StabilityMode::TextLen, min_ms, tail_budget_ms)

@@ -600,8 +600,6 @@ pub(super) fn build_worker_surface<'s>(
         }
     }
 
-    let perf = v8::Object::new(scope);
-    let f_now = mk_fn(scope, cb_surface_fn, "now", 0, 0);
     let win_to = get_prop(scope, global, "performance")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|p| get_prop(scope, p, "timeOrigin"))
@@ -616,8 +614,20 @@ pub(super) fn build_worker_surface<'s>(
         .unwrap_or(win_to + 1.0);
     let worker_to = (clock_ms - 0.05).max(win_to + 0.05);
     let to_v = v8::Number::new(scope, worker_to);
-    set_prop(scope, perf, "now", f_now.into());
-    set_prop(scope, perf, "timeOrigin", to_v.into());
+    let perf = if let Some(inst) = super::perf_api_d1n::create_iframe_performance(scope, global) {
+        if let Some(ps) = call_global(scope, global, "__diting_liftSlot", &[inst.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            set_prop(scope, ps, "_timeOrigin", to_v.into());
+        }
+        inst
+    } else {
+        let fallback = v8::Object::new(scope);
+        let f_now = mk_fn(scope, cb_surface_fn, "now", 0, 0);
+        set_prop(scope, fallback, "now", f_now.into());
+        set_prop(scope, fallback, "timeOrigin", to_v.into());
+        fallback
+    };
     set_prop(scope, surf, "performance", perf.into());
 
     let loc_obj =

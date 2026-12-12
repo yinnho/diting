@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>CloudRack Enterprise Hardware Procurement</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #f4f6f9; color: #1a202c; }
+    header { background: #0f172a; color: #f8fafc; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+    .layout { display: grid; grid-template-columns: 180px minmax(0, 1fr) 280px; gap: 16px; padding: 16px 20px; max-width: 1200px; margin: 0 auto; box-sizing: border-box; }
+    .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; min-width: 0; }
+    nav ul { list-style: none; padding: 0; margin: 0; }
+    nav li { padding: 8px 10px; border-radius: 6px; color: #475569; font-size: 14px; }
+    nav li.active { background: #e0f2fe; color: #0369a1; font-weight: 600; }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 10px; color: #334155; }
+    input[type="text"], input[type="number"], select { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
+    button { background: #0284c7; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e2e8f0; }
+    .badge-ok { color: #15803d; background: #dcfce7; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+    .badge-out { color: #b91c1c; background: #fee2e2; padding: 2px 6px; border-radius: 4px; font-size: 12px; }
+    form:tool-form-active { outline: 2px solid #0284c7; outline-offset: 4px; border-radius: 6px; }
+    button:tool-submit-active { background: #0369a1; }
+    #receipt-box { margin-top: 12px; padding: 10px; border-radius: 6px; background: #f0fdf4; border: 1px solid #bbf7d0; font-size: 13px; display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>CloudRack Procurement Portal</strong> · Enterprise Catalog v4.2</div>
+    <div>Region: US-Central · Buyer Tier: Platinum</div>
+  </header>
+
+  <div class="layout">
+    <aside class="card">
+      <nav>
+        <ul>
+          <li class="active">Hardware Inventory</li>
+          <li>Reserved Quotas</li>
+          <li>Purchase Orders</li>
+          <li>RMA &amp; Warranty</li>
+          <li>Tax Certificates</li>
+          <li>Vendor Compliance</li>
+        </ul>
+      </nav>
+      <p style="font-size:12px;color:#64748b;margin-top:16px;">
+        Notice: Q4 allocation requires valid cost-center tags on all GPU accelerator orders.
+      </p>
+    </aside>
+
+    <main class="card">
+      <h2 style="margin-top:0;font-size:18px;">Warehouse SKU Search</h2>
+      <!-- Declarative WebMCP Tool: zero JS framework needed to expose typed JSON Schema -->
+      <form id="search-form"
+            toolname="search_inventory"
+            tooltitle="Search Hardware Inventory"
+            tooldescription="Search enterprise hardware inventory by keyword, category, and stock availability."
+            toolautosubmit>
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) 160px auto;gap:12px;align-items:end;">
+          <label>Keyword
+            <input id="q-input" name="query" type="text" placeholder="SKU or model (e.g. H200)"
+                   toolparamdescription="Keyword matching SKU code or model name (e.g. H200, EPYC, NDR400)">
+          </label>
+          <label>Category
+            <select id="cat-select" name="category" toolparamdescription="Hardware category filter">
+              <option value="all">All Categories</option>
+              <option value="gpu">GPU Accelerators</option>
+              <option value="server">Rack Servers</option>
+              <option value="network">InfiniBand Networking</option>
+            </select>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;padding-bottom:8px;">
+            <input id="stock-check" name="in_stock_only" type="checkbox" checked
+                   toolparamdescription="When true, exclude backordered SKUs with zero stock">
+            In-stock only
+          </label>
+        </div>
+        <button id="filter-btn" type="submit">Filter Inventory</button>
+      </form>
+
+      <table aria-label="Inventory Results">
+        <thead>
+          <tr><th>SKU</th><th>Model</th><th>Category</th><th>Unit Price</th><th>Availability</th></tr>
+        </thead>
+        <tbody id="catalog-body"></tbody>
+      </table>
+    </main>
+
+    <section class="card">
+      <h2 style="margin-top:0;font-size:18px;">Quick Purchase Order</h2>
+      <form id="order-form">
+        <label>SKU Code
+          <input id="order-sku" name="sku" type="text" required placeholder="e.g. NV-H200-SXM">
+        </label>
+        <label>Quantity (1–64)
+          <input id="order-qty" name="quantity" type="number" min="1" max="64" value="1" required>
+        </label>
+        <label>Cost Center
+          <input id="order-cc" name="cost_center" type="text" required placeholder="e.g. AI-INFRA-01">
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input id="order-priority" name="priority_shipping" type="checkbox">
+          Priority Air Freight (+$450 flat)
+        </label>
+        <button id="order-submit" type="submit">Submit Purchase Order</button>
+      </form>
+      <div id="receipt-box" role="status"></div>
+    </section>
+  </div>
+
+  <script>
+    const INVENTORY = [
+      { sku: "NV-H100-PCI", model: "NVIDIA H100 NVL 94GB PCIe", category: "gpu", unit_price_usd: 27800, stock: 0, lead_days: 21 },
+      { sku: "NV-H200-SXM", model: "NVIDIA H200 SXM 141GB HBM3e", category: "gpu", unit_price_usd: 31500, stock: 18, lead_days: 2 },
+      { sku: "NV-L40S-48G", model: "NVIDIA L40S 48GB GDDR6", category: "gpu", unit_price_usd: 8400, stock: 42, lead_days: 1 },
+      { sku: "AMD-MI300X", model: "AMD Instinct MI300X 192GB", category: "gpu", unit_price_usd: 24900, stock: 0, lead_days: 14 },
+      { sku: "SRV-EPYC-9654", model: "2U Dual EPYC 9654 1.5TB DDR5", category: "server", unit_price_usd: 19200, stock: 11, lead_days: 3 },
+      { sku: "SRV-XEON-8592", model: "2U Dual Xeon 8592+ 1TB DDR5", category: "server", unit_price_usd: 17600, stock: 7, lead_days: 3 },
+      { sku: "NET-QM9700-NDR", model: "Quantum-2 QM9700 64-Port NDR 400Gb/s Switch", category: "network", unit_price_usd: 22400, stock: 9, lead_days: 2 },
+      { sku: "NET-CX7-400G", model: "ConnectX-7 NDR 400Gb/s OSFP Adapter", category: "network", unit_price_usd: 1650, stock: 120, lead_days: 1 }
+    ];
+
+    let orderSeq = 1000;
+
+    function runFilter(query, category, inStockOnly) {
+      const q = String(query || "").trim().toLowerCase();
+      const cat = String(category || "all").toLowerCase();
+      return INVENTORY.filter((item) => {
+        if (cat !== "all" && item.category !== cat) return false;
+        if (inStockOnly && item.stock <= 0) return false;
+        if (q && !item.sku.toLowerCase().includes(q) && !item.model.toLowerCase().includes(q)) return false;
+        return true;
+      });
+    }
+
+    function renderTable(rows) {
+      const tbody = document.getElementById("catalog-body");
+      tbody.innerHTML = rows.map((r) => `
+        <tr data-sku="${r.sku}">
+          <td><code>${r.sku}</code></td>
+          <td>${r.model}</td>
+          <td>${r.category}</td>
+          <td>$${r.unit_price_usd.toLocaleString("en-US")}</td>
+          <td>${r.stock > 0
+            ? `<span class="badge-ok">In Stock (${r.stock})</span>`
+            : `<span class="badge-out">Backorder (${r.lead_days}d)</span>`}</td>
+        </tr>
+      `).join("");
+    }
+
+    function placeOrder({ sku, quantity, cost_center, priority_shipping }) {
+      const code = String(sku || "").trim().toUpperCase();
+      const qty = Number(quantity);
+      const cc = String(cost_center || "").trim();
+      const item = INVENTORY.find((x) => x.sku === code);
+      if (!item) throw new Error(`Unknown SKU: ${code}`);
+      if (item.stock <= 0) throw new Error(`SKU ${code} is currently out of stock`);
+      if (!Number.isInteger(qty) || qty < 1 || qty > item.stock) {
+        throw new Error(`Invalid quantity ${qty} (available: ${item.stock})`);
+      }
+      if (!cc) throw new Error("cost_center is required");
+
+      const shippingUsd = priority_shipping ? 450 : 0;
+      const totalUsd = item.unit_price_usd * qty + shippingUsd;
+      const poNumber = `PO-2026-${++orderSeq}-${code.slice(-3)}`;
+      item.stock -= qty;
+
+      const receipt = {
+        status: "CONFIRMED",
+        po_number: poNumber,
+        sku: item.sku,
+        model: item.model,
+        quantity: qty,
+        cost_center: cc,
+        priority_shipping: !!priority_shipping,
+        total_usd: totalUsd,
+        remaining_stock: item.stock
+      };
+
+      const box = document.getElementById("receipt-box");
+      box.style.display = "block";
+      box.textContent = `Confirmed ${receipt.po_number}: ${qty}x ${item.sku} ($${totalUsd}) for ${cc}`;
+      renderTable(runFilter(
+        document.getElementById("q-input").value,
+        document.getElementById("cat-select").value,
+        document.getElementById("stock-check").checked
+      ));
+      return receipt;
+    }
+
+    // 1. Declarative <form toolname="search_inventory"> submit handler
+    document.getElementById("search-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const matches = runFilter(
+        document.getElementById("q-input").value,
+        document.getElementById("cat-select").value,
+        document.getElementById("stock-check").checked
+      );
+      renderTable(matches);
+      if (ev.agentInvoked) {
+        ev.respondWith(Promise.resolve({
+          total: matches.length,
+          items: matches
+        }));
+      }
+    });
+
+    // 2. Traditional DOM form handler (for non-WebMCP baseline agents & humans)
+    document.getElementById("order-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      try {
+        placeOrder({
+          sku: document.getElementById("order-sku").value,
+          quantity: Number(document.getElementById("order-qty").value),
+          cost_center: document.getElementById("order-cc").value,
+          priority_shipping: document.getElementById("order-priority").checked
+        });
+      } catch (err) {
+        const box = document.getElementById("receipt-box");
+        box.style.display = "block";
+        box.textContent = `Error: ${err.message}`;
+      }
+    });
+
+    // 3. Imperative WebMCP Tool registration (`document.modelContext`)
+    if (document.modelContext) {
+      document.modelContext.registerTool({
+        name: "create_purchase_order",
+        title: "Create Hardware Purchase Order",
+        description: "Submit an enterprise purchase order for a verified in-stock hardware SKU and receive a confirmed PO number.",
+        inputSchema: {
+          type: "object",
+          required: ["sku", "quantity", "cost_center"],
+          properties: {
+            sku: { type: "string", description: "Exact SKU code from search_inventory (e.g. NV-H200-SXM)" },
+            quantity: { type: "number", minimum: 1, maximum: 64, description: "Units to order" },
+            cost_center: { type: "string", description: "Billing cost center identifier (e.g. AI-INFRA-01)" },
+            priority_shipping: { type: "boolean", description: "Add +$450 priority air freight" }
+          }
+        },
+        annotations: {
+          readOnlyHint: false,
+          consequentialHint: true
+        },
+        execute: async (input) => placeOrder(input)
+      });
+    }
+
+    renderTable(runFilter("", "all", true));
+  </script>
+</body>
+</html>

@@ -24,7 +24,24 @@ fn load_json_or_toml_file(stem: &str) -> Result<String> {
     }
     let toml_path = root.join(format!("{stem}.toml"));
     if toml_path.is_file() {
-        let out = Command::new("python3")
+        let python = [
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "python3",
+        ]
+        .into_iter()
+        .find(|cand| {
+            Command::new(cand)
+                .args([
+                    "-S",
+                    "-c",
+                    "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)",
+                ])
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .unwrap_or("python3");
+        let out = Command::new(python)
             .args([
                 "-S",
                 "-c",

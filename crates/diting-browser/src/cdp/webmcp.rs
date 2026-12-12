@@ -149,3 +149,40 @@ pub(super) async fn handle_page(
         }
     }
 }
+
+/// Flushes initial declarative `<form toolname>` tools that have not yet been
+/// announced to CDP sessions that already had `WebMCP.enable` active prior to
+/// a `Page.navigate`.
+pub(super) async fn sync_after_navigation(
+    hub: &SharedHub,
+    engine: &str,
+    local: u64,
+    target_id: &str,
+    out: &mut Out,
+) {
+    let script = format!("(function(){{var h={HANDLE};return h?h.flushUnannounced():[];}})()");
+    let Ok(Value::Array(tools)) = send_command(engine, |reply| SessionCommand::Eval {
+        script,
+        timeout_ms: Some(2000),
+        reply,
+    })
+    .await
+    else {
+        return;
+    };
+    if tools.is_empty() {
+        return;
+    }
+    let mut added = json!({ "tools": tools });
+    name_frames(&mut added, target_id);
+    let guard = hub.lock().await;
+    super::to_sessions(
+        &guard,
+        out,
+        local,
+        target_id,
+        |slot| slot.webmcp_on,
+        "WebMCP.toolsAdded",
+        || added.clone(),
+    );
+}

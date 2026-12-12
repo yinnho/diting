@@ -597,6 +597,16 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
             }
         }
     }
+    // CSS 2.1 §9.4.1 / §8.3.1 & CSS Flexbox §4.5: non-visible overflow
+    // establishes an independent BFC (preventing parent-child margin collapse)
+    // and zeroes flex/grid automatic minimum size. Use `Hidden` rather than
+    // `Scroll` because `crate::scrollbars` folds scrollbar thickness into padding.
+    if style.clips_descendants() {
+        s.overflow = diting_taffy::geometry::Point {
+            x: diting_taffy::style::Overflow::Hidden,
+            y: diting_taffy::style::Overflow::Hidden,
+        };
+    }
     s
 }
 

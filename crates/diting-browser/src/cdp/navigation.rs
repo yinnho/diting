@@ -261,6 +261,10 @@ async fn load(
         .sessions
         .values()
         .any(|slot| slot.on(&target_id) && slot.audits_on);
+    let any_webmcp = hub
+        .sessions
+        .values()
+        .any(|slot| slot.on(&target_id) && slot.webmcp_on);
     let mut out = Out::default();
     if committed_new_doc {
         super::workers::destroy_page_workers(&mut hub, &target_id, local, &mut out);
@@ -337,6 +341,10 @@ async fn load(
                 parser_media,
             );
         }
+    }
+    if nav.is_ok() && !is_download && any_webmcp {
+        super::webmcp::sync_after_navigation(&hub_shared, &engine, local, &target_id, &mut out)
+            .await;
     }
     if nav.is_ok() && !is_download && any_audits {
         if let Ok(Value::Bool(true)) = send_command(&engine, |reply| SessionCommand::Eval {

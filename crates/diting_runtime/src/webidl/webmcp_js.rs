@@ -245,6 +245,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     return d;
   };
   const notify = (owner, rec, kind) => {
+    if (kind !== 'removed') rec._cdpSent = true;
     emit(kind === 'removed' ? 'WebMCP.toolsRemoved' : 'WebMCP.toolsAdded', { tools: [describeTool(rec)] });
     for (const o of peers(owner)) {
       if (o === owner || (policyOk(o.doc) && visible(rec, o, true))) fire(o, 'Event', 'toolchange');
@@ -504,17 +505,42 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   });
   api.handlers = { toolchange: handlerPair('toolchange'), toolactivated: handlerPair('toolactivated'), toolcancel: handlerPair('toolcancel') };
 
+  const seedTopDoc = () => {
+    if (g.isSecureContext !== false && g.document) {
+      try { forDoc(g.document); } catch (e) { /* opaque or detached */ }
+    }
+    if (forms) for (const o of Array.from(live)) if (active(o.doc)) forms.discover(o);
+  };
+
   api.cdp = {
     tools() {
-      if (forms) for (const o of Array.from(live)) if (active(o.doc)) forms.discover(o);
+      seedTopDoc();
       const out = [];
       for (const o of live) {
         if (!active(o.doc)) continue;
-        for (const rec of o.tools.values()) out.push(describeTool(rec));
+        for (const rec of o.tools.values()) {
+          rec._cdpSent = true;
+          out.push(describeTool(rec));
+        }
+      }
+      return out;
+    },
+    flushUnannounced() {
+      seedTopDoc();
+      const out = [];
+      for (const o of live) {
+        if (!active(o.doc)) continue;
+        for (const rec of o.tools.values()) {
+          if (!rec._cdpSent) {
+            rec._cdpSent = true;
+            out.push(describeTool(rec));
+          }
+        }
       }
       return out;
     },
     invoke(frameId, toolName, input) {
+      seedTopDoc();
       for (const o of live) {
         if (!active(o.doc) || frameIdOf(o.doc) !== frameId) continue;
         const rec = o.tools.get(toolName);

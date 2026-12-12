@@ -335,6 +335,8 @@ fn skipped_case_run(test: WptManifestTest, expected: WptExpectation) -> WptCaseR
         expected: expected.status,
         expected_reason: expected.reason,
         actual: WptActualStatus::Skipped,
+        subtests_passed: 0,
+        subtests_total: 0,
         failures: Vec::new(),
     }
 }
@@ -343,6 +345,8 @@ fn completed_case_run(
     test: WptManifestTest,
     expected: WptExpectation,
     actual: WptActualStatus,
+    subtests_passed: usize,
+    subtests_total: usize,
     failures: Vec<String>,
 ) -> WptCaseRun {
     WptCaseRun {
@@ -354,6 +358,8 @@ fn completed_case_run(
         expected: expected.status,
         expected_reason: expected.reason,
         actual,
+        subtests_passed,
+        subtests_total,
         failures,
     }
 }
@@ -379,8 +385,21 @@ fn completed_case_run_from_report(
     page_report: &WptPageReport,
     script_failures: Vec<String>,
 ) -> WptCaseRun {
+    let subtests_total = page_report.tests.len();
+    let subtests_passed = page_report
+        .tests
+        .iter()
+        .filter(|t| t.status == "PASS")
+        .count();
     let evaluation = evaluate_case_report(page_report, script_failures);
-    completed_case_run(test, expected, evaluation.actual, evaluation.failures)
+    completed_case_run(
+        test,
+        expected,
+        evaluation.actual,
+        subtests_passed,
+        subtests_total,
+        evaluation.failures,
+    )
 }
 
 pub fn completed_case_plan_from_report(

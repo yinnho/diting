@@ -5567,3 +5567,119 @@ async fn cdp_commands_share_console_with_the_http_ring() {
     );
     assert!(mgr.close_and_wait(&sid).await);
 }
+
+#[tokio::test]
+async fn input_by_index_selects_option_by_value_or_label_and_fires_change() {
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(None, false, vec![], None, None, None, false, false, None);
+    mgr.send(&sid, |reply| SessionCommand::SetContent {
+        html: r#"<!doctype html><html><body>
+          <select id="tier" name="tier" onchange="window._changed = this.value">
+            <option value="starter">Starter Plan</option>
+            <option value="ent">Enterprise Plan</option>
+          </select>
+        </body></html>"#
+            .to_string(),
+        reply,
+    })
+    .await
+    .unwrap();
+    let _ = mgr
+        .send(&sid, |reply| SessionCommand::Snapshot { reply })
+        .await
+        .unwrap();
+
+    let res_val = mgr
+        .send(&sid, |reply| SessionCommand::Input {
+            index: 0,
+            text: "ent".to_string(),
+            full_events: false,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res_val["filled"], serde_json::json!(true));
+    assert_eq!(res_val["tag"], serde_json::json!("select"));
+    assert_eq!(res_val["value"], serde_json::json!("ent"));
+    let changed = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "window._changed".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed, serde_json::json!("ent"));
+
+    let res_label = mgr
+        .send(&sid, |reply| SessionCommand::Input {
+            index: 0,
+            text: "Starter Plan".to_string(),
+            full_events: false,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res_label["filled"], serde_json::json!(true));
+    assert_eq!(res_label["value"], serde_json::json!("starter"));
+
+    let res_miss = mgr
+        .send(&sid, |reply| SessionCommand::Input {
+            index: 0,
+            text: "nonexistent".to_string(),
+            full_events: false,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res_miss["filled"], serde_json::json!(false));
+    assert_eq!(res_miss["reason"], serde_json::json!("option-not-found"));
+
+    assert!(mgr.close_and_wait(&sid).await);
+}
+
+#[tokio::test]
+async fn click_settles_short_timers_without_stalling_on_far_patrol_intervals() {
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(None, false, vec![], None, None, None, false, false, None);
+    mgr.send(&sid, |reply| SessionCommand::SetContent {
+        html: r#"<!doctype html><html><body>
+          <button id="go" type="button" onclick="setTimeout(() => { document.getElementById('out').textContent = 'DONE-40MS'; }, 40)">Run</button>
+          <div id="out">IDLE</div>
+          <script>
+            // Simulate long-lived 5s background heartbeat (e.g. fetch probe interval)
+            setInterval(function() {}, 5000);
+          </script>
+        </body></html>"#
+            .to_string(),
+        reply,
+    })
+    .await
+    .unwrap();
+    let _ = mgr
+        .send(&sid, |reply| SessionCommand::Snapshot { reply })
+        .await
+        .unwrap();
+
+    let t0 = Instant::now();
+    let clicked = mgr
+        .send(&sid, |reply| SessionCommand::Click { index: 0, reply })
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(clicked.clicked);
+    assert!(
+        clicked
+            .text_after
+            .as_deref()
+            .unwrap_or("")
+            .contains("DONE-40MS"),
+        "expected near-term timer mutation in text_after, got {:?}",
+        clicked.text_after
+    );
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "click must not block on 1.5s/5s patrol intervals (elapsed: {elapsed:?})"
+    );
+    assert!(mgr.close_and_wait(&sid).await);
+}

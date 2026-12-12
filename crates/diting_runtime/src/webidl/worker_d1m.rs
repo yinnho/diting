@@ -897,8 +897,12 @@ unsafe extern "C" fn cb_worker_method(info: *const FunctionCallbackInfo) {
     actx.set_index(scope, 2, msg.into());
     actx.set_index(scope, 3, dv.into());
     let attempt = mk_step_fn(scope, cb_async_step, "", 0, 30, actx.into());
-    let zv = v8::Integer::new(scope, 0);
-    let _ = call_global(scope, global, "setTimeout", &[attempt.into(), zv.into()]);
+    if get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
+        let _ = call_global(scope, global, "_runAsMacrotask", &[attempt.into()]);
+    } else {
+        let zv = v8::Integer::new(scope, 0);
+        let _ = call_global(scope, global, "setTimeout", &[attempt.into(), zv.into()]);
+    }
 }
 
 // Worker self methods:
@@ -993,13 +997,24 @@ unsafe extern "C" fn cb_worker_self_fn(info: *const FunctionCallbackInfo) {
                             dctx.set_index(scope, 0, worker.into());
                             dctx.set_index(scope, 1, ev.into());
                             let deliver = mk_step_fn(scope, cb_async_step, "", 0, 31, dctx.into());
-                            let zv = v8::Integer::new(scope, 0);
-                            let _ = call_global(
-                                scope,
-                                global,
-                                "setTimeout",
-                                &[deliver.into(), zv.into()],
-                            );
+                            if get_prop(scope, global, "_runAsMacrotask")
+                                .is_some_and(|v| v.is_function())
+                            {
+                                let _ = call_global(
+                                    scope,
+                                    global,
+                                    "_runAsMacrotask",
+                                    &[deliver.into()],
+                                );
+                            } else {
+                                let zv = v8::Integer::new(scope, 0);
+                                let _ = call_global(
+                                    scope,
+                                    global,
+                                    "setTimeout",
+                                    &[deliver.into(), zv.into()],
+                                );
+                            }
                         }
                     }
                 }

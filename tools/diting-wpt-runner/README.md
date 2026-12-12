@@ -1,24 +1,50 @@
 # `diting-wpt-runner`
 
-Standalone out-of-process CDP runner for evaluating `diting` against the `moli-wpt-compat` WPT fixture corpus without linking test-server dependencies into the main browser workspace.
+Standalone out-of-process CDP runner for evaluating `diting` against both:
+1. **Official upstream `web-platform-tests/wpt` (`--upstream-wpt`)** — directly discovers and executes unmodified upstream WPT suites (`.html`, `.htm`, `.xhtml`, `.svg`, `.any.js`, `.window.js`, `.worker.js`, `// META: global/variant/timeout/script`, `<meta name="variant">`), launching official Python `wptserve` (`start_wptserve.py`) with zero `/etc/hosts` or checkout modifications (or falling back to a built-in Rust HTTP/HTTPS Axum server), and reporting both **Case Pass Rate** and **Subtest Pass Rate**.
+2. **`moli-wpt-compat` 1,311-case fixture corpus (`--fixtures-dir`)** — legacy compatibility regression mode.
 
-## Build & Run
+## Verified `v0.14.0` Baseline (`@ 645ac95d20`)
+
+- **Official upstream `web-platform-tests` (18 core suites)**: **866 / 870 cases (99.54%)** and **65,659 / 65,663 subtests (99.99%)**, with **17 / 18 suites at 100.00% cases and 100.00% subtests** (`WebCryptoAPI` 183/183, `html/semantics/forms` 118/118, `dom` 80/80, `webmcp` 69/69, `fetch/api` 58/58, `FileAPI` 49/49, `url` 34/34, `xhr` 28/28, `html/webappapis/timers` 20/20, `webstorage` 18/18, `webmessaging` 12/12, `hr-time` 11/11, `html/semantics/scripting-1` 6/6, `css/css-properties-values-api` 4/4, `intersection-observer` 3/3, `content-security-policy` 1/1, `resource-timing` 1/1; `workers` 171/175).
+- **`moli-wpt-compat` (1,311 cases)**: **1,280 / 1,311 cases (97.64%)** and **139,122 / 139,199 subtests (99.94%)**.
+
+## 1. Run Official Upstream `web-platform-tests/wpt`
+
+Sparse-checkout the core Web Platform suites + `wptserve` (~150 MB instead of ~3.5 GB full clone):
 
 ```sh
-CARGO_TARGET_DIR=/tmp/diting_target cargo build --offline --release \
-  --manifest-path tools/diting-wpt-runner/Cargo.toml
-
-/tmp/diting_target/release/diting-wpt-runner \
-  --binary /tmp/diting_target/release/diting \
-  --fixtures-dir /tmp/moli_tests/moli_repo/moli-wpt-compat/fixtures/wpt \
-  --out /tmp/wpt_out \
-  --jobs 4 \
-  --recycle-every 50
+./tools/diting-wpt-runner/checkout_upstream_wpt.sh /path/to/web-platform-tests
 ```
 
-If `--fixtures-dir` (or `DITING_WPT_FIXTURES_DIR`) is omitted, the runner auto-discovers `/tmp/moli_tests/moli_repo/moli-wpt-compat/fixtures/wpt`, `/tmp/diting_wpt_runner/fixtures/wpt`, or an ancestor `fixtures/wpt` checkout, supporting either `manifest.json`/`expected.json` or `manifest.toml`/`expected.toml`.
+Build and run all discovered core suites (or filter with `--upstream-suites` / `--filter` / `--max-per-suite`):
+
+```sh
+CARGO_TARGET_DIR=/tmp/diting_wpt_runner_target cargo build --offline --release \
+  --manifest-path tools/diting-wpt-runner/Cargo.toml
+
+/tmp/diting_wpt_runner_target/release/diting-wpt-runner \
+  --binary ./target/release/diting \
+  --upstream-wpt /path/to/web-platform-tests \
+  --jobs 8 \
+  --recycle-every 80 \
+  --out /tmp/wpt_upstream_report
+```
+
+## 2. Run `moli-wpt-compat` (1,311 Cases)
+
+```sh
+/tmp/diting_wpt_runner_target/release/diting-wpt-runner \
+  --binary ./target/release/diting \
+  --fixtures-dir /path/to/moli-wpt-compat/fixtures/wpt \
+  --hard-timeout-cap-ms 60000 \
+  --jobs 8 \
+  --recycle-every 80 \
+  --out /tmp/wpt_compat_out
+```
 
 ## Attribution
 
+- `src/upstream.rs`, `start_wptserve.py`, `checkout_upstream_wpt.sh`: Official upstream `web-platform-tests/wpt` discovery, `wptserve` zero-mutation harness bridge, native Rust fallback server, and subtest accounting.
 - `src/main.rs`: Diting CDP worker pool, browser-context lifecycle, `wait_until` readiness gating, and `Input.dispatchDragEvent` file/directory payload driver.
 - `src/{lib,manifest,meta,report,runner,server}.rs`: Adapted from `moli-wpt-compat` (dual-licensed under Apache-2.0 OR MIT; Copyright 2026 Moli contributors) for standalone external-fixture execution against `diting_html5ever`.

@@ -199,6 +199,50 @@ fn rect_nums(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>) -> (f64, 
     (x, y, w, h)
 }
 
+fn elem_overflow_clip_box(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    el: Local<v8::Object>,
+) -> Option<(bool, bool, bool, f64, f64, f64, f64)> {
+    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
+    let cs = global
+        .get(scope, gcs_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|f| f.call(scope, global.into(), &[el.into()]))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let prop_str = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> String {
+        let ks = v8::String::new(sc, k).unwrap();
+        cs.get(sc, ks.into())
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(sc))
+            .unwrap_or_default()
+    };
+    let pos_fixed = prop_str(scope, "position") == "fixed";
+    let ox = prop_str(scope, "overflowX");
+    let oy = prop_str(scope, "overflowY");
+    let ox_clips = !ox.is_empty() && ox != "visible";
+    let oy_clips = !oy.is_empty() && oy != "visible";
+    let bcr = call_method(scope, el, "getBoundingClientRect", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let (bx, by, bw, bh) = rect_nums(scope, bcr);
+    if ox_clips || oy_clips {
+        if let Some(g) =
+            super::domcore_elem_box_d2::query_client_offset_geom(scope, global, el, false)
+        {
+            return Some((
+                pos_fixed,
+                ox_clips,
+                oy_clips,
+                bx + g[1],
+                by + g[0],
+                g[2],
+                g[3],
+            ));
+        }
+    }
+    Some((pos_fixed, ox_clips, oy_clips, bx, by, bw, bh))
+}
+
 fn fire_observer(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
@@ -269,13 +313,13 @@ fn fire_observer(
         .unwrap_or(720.0);
 
     let root_k = v8::String::new(scope, "root").unwrap();
-    let (rb_x, rb_y, rb_w, rb_h) = st
+    let root_el = st
         .get(scope, root_k.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|o| is_instance_of_global(scope, global, (*o).into(), "Element"))
-        .and_then(|el| call_method(scope, el, "getBoundingClientRect", &[]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| rect_nums(scope, o))
+        .filter(|o| is_instance_of_global(scope, global, (*o).into(), "Element"));
+    let (rb_x, rb_y, rb_w, rb_h) = root_el
+        .and_then(|el| elem_overflow_clip_box(scope, global, el))
+        .map(|(_, _, _, x, y, w, h)| (x, y, w, h))
         .unwrap_or((0.0, 0.0, vw, vh));
     let rmk = v8::String::new(scope, "rootMargin").unwrap();
     let rm_str = st
@@ -336,10 +380,48 @@ fn fire_observer(
             make_rect_init(scope, 0.0, 0.0, 100.0, 20.0)
         };
         let (rx, ry, rw, rh) = rect_nums(scope, r_obj);
-        let ix0 = rx.max(clip_x0);
-        let iy0 = ry.max(clip_y0);
-        let ix1 = (rx + rw).min(clip_x1);
-        let iy1 = (ry + rh).min(clip_y1);
+        let mut ix0 = rx.max(clip_x0);
+        let mut iy0 = ry.max(clip_y0);
+        let mut ix1 = (rx + rw).min(clip_x1);
+        let mut iy1 = (ry + rh).min(clip_y1);
+        if is_connected {
+            if let Ok(to) = Local::<v8::Object>::try_from(target) {
+                let target_fixed =
+                    elem_overflow_clip_box(scope, global, to).is_some_and(|(pf, ..)| pf);
+                if !target_fixed {
+                    let pe_k = v8::String::new(scope, "parentElement").unwrap();
+                    let mut cur = to
+                        .get(scope, pe_k.into())
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    while let Some(anc) = cur {
+                        if root_el.is_some_and(|r| anc.strict_equals(r.into()))
+                            || (root_el.is_none()
+                                && super::domcore_elem_box_d2::is_viewport_root(scope, anc))
+                        {
+                            break;
+                        }
+                        if let Some((anc_fixed, ox_c, oy_c, cx, cy, cw, ch)) =
+                            elem_overflow_clip_box(scope, global, anc)
+                        {
+                            if ox_c {
+                                ix0 = ix0.max(cx);
+                                ix1 = ix1.min(cx + cw);
+                            }
+                            if oy_c {
+                                iy0 = iy0.max(cy);
+                                iy1 = iy1.min(cy + ch);
+                            }
+                            if anc_fixed {
+                                break;
+                            }
+                        }
+                        cur = anc
+                            .get(scope, pe_k.into())
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    }
+                }
+            }
+        }
         let overlaps = is_connected && ix0 <= ix1 && iy0 <= iy1;
         let iw = if overlaps { (ix1 - ix0).max(0.0) } else { 0.0 };
         let ih = if overlaps { (iy1 - iy0).max(0.0) } else { 0.0 };
@@ -351,15 +433,21 @@ fn fire_observer(
         } else {
             ((iw * ih) / area).clamp(0.0, 1.0)
         };
-        let is_intersecting =
-            overlaps && (ratio > 0.0 || area <= 0.0 || (ix0 <= ix1 && iy0 <= iy1));
+        let min_th = thresholds.first().copied().unwrap_or(0.0);
+        let is_intersecting = if min_th > 0.0 {
+            overlaps && ratio >= min_th
+        } else {
+            overlaps
+        };
         if is_burst && !is_intersecting {
             continue;
         }
         let mut crossed = 0usize;
-        for &th in &thresholds {
-            if (th == 0.0 && is_intersecting) || (is_intersecting && ratio >= th) {
-                crossed += 1;
+        if overlaps {
+            for &th in &thresholds {
+                if th == 0.0 || ratio >= th {
+                    crossed += 1;
+                }
             }
         }
         let key_str = format!("{}:{}", u8::from(is_intersecting), crossed);
@@ -378,7 +466,7 @@ fn fire_observer(
         let root_b = make_rect_init(scope, rb_x, rb_y, rb_w, rb_h);
         let root_ro = ro_rect(scope, global, root_b.into());
         let bcr_ro = ro_rect(scope, global, r_obj.into());
-        let ir_init = if is_intersecting {
+        let ir_init = if overlaps {
             make_rect_init(scope, ix0, iy0, iw, ih)
         } else {
             make_rect_init(scope, 0.0, 0.0, 0.0, 0.0)

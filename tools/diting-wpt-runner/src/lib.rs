@@ -10,6 +10,7 @@ mod meta;
 pub mod report;
 pub mod runner;
 pub mod server;
+pub mod upstream;
 
 pub fn resolve_wpt_fixture_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();

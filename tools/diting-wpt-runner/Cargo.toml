@@ -22,7 +22,6 @@ tokio = { version = "1", features = ["full"] }
 tokio-btls = "0.5.6"
 tokio-tungstenite = "0.24"
 tower-service = "0.3"
-url = "2"
 
 [patch.crates-io]
 btls-sys = { git = "https://github.com/yinnho/diting-btls-sys.git", rev = "3ef0822b49f2ff75f1b8bad45729beb62cf26a23" }

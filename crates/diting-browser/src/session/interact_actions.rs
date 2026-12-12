@@ -412,7 +412,7 @@ pub(crate) async fn click_by_index(
         .unwrap_or(false);
     let _ = page.process_pending_navigation().await;
     if clicked {
-        page.settle_until_idle(5000).await;
+        page.settle_after_action(5000).await;
     }
     let url = page.url();
     let text_after = page
@@ -446,20 +446,26 @@ pub(crate) fn input_by_index(
         .ok_or_else(|| format!("invalid index: {}", index))?;
     page.evaluate_with_timeout(INPUT_HELPERS, crate::page::INTERACTION_EVAL_TIMEOUT);
     let text_lit = serde_json::to_string(text).expect("str serialization is infallible");
+    let select_branch = format!(
+        r#"if (el.tagName === 'SELECT') {{ if (!el.isConnected) return '{{"filled":false,"reason":"detached"}}'; if (el.disabled) return '{{"filled":false,"reason":"disabled"}}'; var want = String({text}); var wantTrim = want.trim(); var wantLow = wantTrim.toLowerCase(); var opts = Array.from(el.options || []); var hit = opts.find(function(o) {{ return !o.disabled && o.value === want; }}) || opts.find(function(o) {{ return !o.disabled && (o.text || '').trim() === wantTrim; }}) || opts.find(function(o) {{ return !o.disabled && (o.value.toLowerCase() === wantLow || (o.text || '').trim().toLowerCase() === wantLow); }}); if (!hit) return '{{"filled":false,"reason":"option-not-found"}}'; el.focus(); hit.selected = true; el.value = hit.value; el.dispatchEvent(new Event('input', {{bubbles: true}})); el.dispatchEvent(new Event('change', {{bubbles: true}})); return JSON.stringify({{filled: true, tag: 'select', id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }}"#,
+        text = text_lit,
+    );
     let guard = "if (!el.isConnected) return '{\"filled\":false,\"reason\":\"detached\"}'; if (el.disabled) return '{\"filled\":false,\"reason\":\"disabled\"}'; if (el.readOnly || el.closest('[aria-readonly=\"true\"]')) return '{\"filled\":false,\"reason\":\"readonly\"}';";
     let set_value = "if (el._valueTracker) el._valueTracker.setValue(''); var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; var p = Object.getOwnPropertyDescriptor(proto, 'value');";
     let js_body: String = if full_events {
         format!(
-            r#"(function() {{ var el = globalThis._wrap && globalThis._wrap({nid}); if (!el) return '{{"filled":false,"reason":"no-element"}}'; if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return '{{"filled":false,"reason":"wrong-tag"}}'; {guard} el.focus(); {set_value} var text = {text}; var cur = ''; for (var i = 0; i < text.length; i++) {{ var ch = text[i]; if (ch === '\r') continue; var enter = ch === '\n'; var key = enter ? 'Enter' : ch; var kc = enter ? 13 : ch.charCodeAt(0); var kev = function(t) {{ return new KeyboardEvent(t, {{key: key, keyCode: kc, which: kc, bubbles: true, cancelable: true}}); }}; var kd = el.dispatchEvent(kev('keydown')); if (!enter || el.tagName === 'TEXTAREA') {{ if (p && p.set) p.set.call(el, cur + ch); else el.value = cur + ch; cur = cur + ch; el.dispatchEvent(new Event('input', {{bubbles: true}})); }} var kp = el.dispatchEvent(kev('keypress')); if (enter && el.tagName !== 'TEXTAREA' && kd && kp && globalThis.__diting_enterDefault) globalThis.__diting_enterDefault(el); el.dispatchEvent(kev('keyup')); }} el.dispatchEvent(new Event('change', {{bubbles: true}})); el.blur(); return JSON.stringify({{filled: true, tag: el.tagName.toLowerCase(), id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }})()"#,
+            r#"(function() {{ var el = globalThis._wrap && globalThis._wrap({nid}); if (!el) return '{{"filled":false,"reason":"no-element"}}'; {select_branch} if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return '{{"filled":false,"reason":"wrong-tag"}}'; {guard} el.focus(); {set_value} var text = {text}; var cur = ''; for (var i = 0; i < text.length; i++) {{ var ch = text[i]; if (ch === '\r') continue; var enter = ch === '\n'; var key = enter ? 'Enter' : ch; var kc = enter ? 13 : ch.charCodeAt(0); var kev = function(t) {{ return new KeyboardEvent(t, {{key: key, keyCode: kc, which: kc, bubbles: true, cancelable: true}}); }}; var kd = el.dispatchEvent(kev('keydown')); if (!enter || el.tagName === 'TEXTAREA') {{ if (p && p.set) p.set.call(el, cur + ch); else el.value = cur + ch; cur = cur + ch; el.dispatchEvent(new Event('input', {{bubbles: true}})); }} var kp = el.dispatchEvent(kev('keypress')); if (enter && el.tagName !== 'TEXTAREA' && kd && kp && globalThis.__diting_enterDefault) globalThis.__diting_enterDefault(el); el.dispatchEvent(kev('keyup')); }} el.dispatchEvent(new Event('change', {{bubbles: true}})); el.blur(); return JSON.stringify({{filled: true, tag: el.tagName.toLowerCase(), id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }})()"#,
             nid = nid,
+            select_branch = select_branch,
             guard = guard,
             set_value = set_value,
             text = text_lit,
         )
     } else {
         format!(
-            r#"(function() {{ var el = globalThis._wrap && globalThis._wrap({nid}); if (!el) return '{{"filled":false,"reason":"no-element"}}'; if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return '{{"filled":false,"reason":"wrong-tag"}}'; {guard} el.focus(); {set_value} if (p && p.set) p.set.call(el, {text}); else el.value = {text}; el.dispatchEvent(new Event('input', {{bubbles: true}})); el.dispatchEvent(new Event('change', {{bubbles: true}})); return JSON.stringify({{filled: true, tag: el.tagName.toLowerCase(), id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }})()"#,
+            r#"(function() {{ var el = globalThis._wrap && globalThis._wrap({nid}); if (!el) return '{{"filled":false,"reason":"no-element"}}'; {select_branch} if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return '{{"filled":false,"reason":"wrong-tag"}}'; {guard} el.focus(); {set_value} if (p && p.set) p.set.call(el, {text}); else el.value = {text}; el.dispatchEvent(new Event('input', {{bubbles: true}})); el.dispatchEvent(new Event('change', {{bubbles: true}})); return JSON.stringify({{filled: true, tag: el.tagName.toLowerCase(), id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }})()"#,
             nid = nid,
+            select_branch = select_branch,
             guard = guard,
             set_value = set_value,
             text = text_lit,

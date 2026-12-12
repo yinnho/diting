@@ -1,0 +1,63 @@
+[
+  {
+    "id": "L01_example_domain",
+    "category": "doc_read",
+    "url": "https://example.com/",
+    "mustContainAny": ["Example Domain", "illustrative examples"]
+  },
+  {
+    "id": "L02_rust_lang_home",
+    "category": "portal_extract",
+    "url": "https://www.rust-lang.org/",
+    "mustContainAny": ["Rust", "empowering everyone", "Install"]
+  },
+  {
+    "id": "L03_rust_blog",
+    "category": "news_feed",
+    "url": "https://blog.rust-lang.org/",
+    "mustContainAny": ["Rust Blog", "Rust"]
+  },
+  {
+    "id": "L04_react_docs_spa",
+    "category": "spa_docs",
+    "url": "https://react.dev/learn",
+    "mustContainAny": ["Quick Start", "components", "React"]
+  },
+  {
+    "id": "L05_nodejs_home",
+    "category": "portal_extract",
+    "url": "https://nodejs.org/en",
+    "mustContainAny": ["Node.js", "JavaScript"]
+  },
+  {
+    "id": "L06_wikipedia_http",
+    "category": "knowledge_extract",
+    "url": "https://en.wikipedia.org/wiki/HTTP",
+    "mustContainAny": ["Hypertext Transfer Protocol", "request", "RFC"]
+  },
+  {
+    "id": "L07_hackernews_front",
+    "category": "list_extract",
+    "url": "https://news.ycombinator.com/",
+    "mustContainAny": ["Hacker News", "points"]
+  },
+  {
+    "id": "L08_arxiv_cs_ai",
+    "category": "academic_list",
+    "url": "https://arxiv.org/list/cs.AI/recent",
+    "mustContainAny": ["Artificial Intelligence", "arXiv"]
+  },
+  {
+    "id": "L09_go_pkg_net_http",
+    "category": "api_reference",
+    "url": "https://pkg.go.dev/net/http",
+    "mustContainAny": ["http", "Client", "Response"]
+  },
+  {
+    "id": "L10_httpbin_order_form",
+    "category": "live_form_interaction",
+    "url": "https://httpbin.org/forms/post",
+    "formDemo": true,
+    "mustContainAny": ["Customer name", "Pizza Size", "Submit order"]
+  }
+]

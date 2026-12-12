@@ -1,0 +1,24 @@
+{
+  "protocol_version": 1,
+  "id": "corp-kb",
+  "version": "0.1.0",
+  "description": "Zero-dependency additive private search provider & custom route example (Node.js built-in http)",
+  "min_diting_version": "0.13.2",
+  "command": "node",
+  "args": ["server.mjs"],
+  "activation": "on_demand",
+  "startup_timeout_ms": 5000,
+  "idle_timeout_secs": 300,
+  "routes": [
+    {
+      "path": "/ext/kb/stats",
+      "methods": ["GET"],
+      "match": "exact",
+      "timeout_secs": 15
+    }
+  ],
+  "search_providers": ["corp_kb"],
+  "docs": {
+    "readme": "README.md"
+  }
+}

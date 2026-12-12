@@ -148,7 +148,7 @@ Plugins declaring `search_providers` implement:
   - Response: `{ "results": [{ "title": "...", "url": "...", "snippet": "...", "extra": {} }] }`
 
 ### 5.3 Introspection & Agent Discovery
-- **`GET /plugins`**: Lists all loaded plugins (`id`, `version`, `status`, `restart_count`, `last_error`, `activation`, `routes`, `search_providers`, `has_docs`, `binary_sha256`).
+- **`GET /plugins`**: Lists all loaded plugins (`id`, `version`, `status`, `restart_count`, `last_exit_code`, `last_error`, `activation`, `routes`, `search_providers`, `has_docs`, `binary_sha256`).
 - **`GET /plugins/:id/docs`**: Returns the plugin's `docs.readme` Markdown content for AI Agent discovery.
 
 ---
