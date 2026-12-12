@@ -4,7 +4,7 @@
 
 [English](README.md) | 中文
 
-**为 agent 而生的浏览器引擎。** 一个 Rust 二进制，零 Chromium、零 Docker。看、读、搜、操作、记忆。
+**为 agent 而生的信息引擎。** 一个 Rust 二进制，零 Chromium、零 Docker。看、读、搜、操作、记忆。
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/yinnho/diting)](https://github.com/yinnho/diting/releases/latest)
@@ -22,11 +22,11 @@ diting  # → HTTP 服务在 :8089，以下全部是普通 REST
 
 *历史片段，素材来自 [v0.7.0](https://github.com/yinnho/diting/releases/tag/v0.7.0) 发布资产。与同类产品的实测对比（2026-09）：出文本快 7.6 倍、内存省约 10 倍。*
 
-## 为什么 agent 需要自己的浏览器
+## 为什么 agent 需要自己的信息引擎
 
 现有的"浏览器自动化"是给人调试或一次性抓取用的。agent 需要的是五件事一体——**看、读、搜、操作、记忆**——而且要便宜：
 
-- 出可用文本比 headless Chrome **快 7.6 倍**（同 20 页同网络，p50 532 ms vs 4 053 ms）
+- 出可用文本比 headless Chrome **快 5.4× ～ 7.6×**（同 20 页同网络自测：好网络 p50 532 ms vs 4,053 ms；弱网络 p50 2,192 ms vs 11,854 ms）
 - **冷启动 ~25 MB、日常静态使用全程 <40 MB**（整进程实测）；重 JS 页也只要 ~150 MB，而 Chrome 是**每页** ~2 GB
 - Chrome 的 dump-DOM 有 5/40 次连 DOM 都出不来，我们 **0 次硬失败**
 

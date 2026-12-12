@@ -2,7 +2,7 @@
 
 [![yinnho/diting MCP server](https://glama.ai/mcp/servers/yinnho/diting/badges/score.svg)](https://glama.ai/mcp/servers/yinnho/diting)
 
-**The browser engine built for agents.** One Rust binary, zero Chromium, zero Docker. See, read, find, act, remember.
+**The information engine built for agents.** One Rust binary, zero Chromium, zero Docker. See, read, find, act, remember.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh | sh
@@ -11,11 +11,11 @@ diting  # → HTTP on :8089, everything below is plain REST
 
 <video src="https://github.com/yinnho/diting/releases/download/v0.7.0/diting-vs-competitors-2026-09.mp4" controls muted width="720"></video>
 
-## Why agents need their own browser
+## Why agents need their own information engine
 
 Existing "browser automation" was built for humans or one-shot scraping. Agents need five things at once — **see, read, find, act, remember** — and they need them cheap:
 
-- **7.6× faster** to agent-usable text than headless Chrome (same 20 pages, same network, p50 532 ms vs 4 053 ms)
+- **5.4× – 7.6× faster** to agent-usable text than headless Chrome (internal benchmark, same 20 pages, same network: p50 532 ms vs 4,053 ms on a good network; 2,192 ms vs 11,854 ms on a slow network)
 - **~25 MB cold start, <40 MB in everyday static use** (measured whole-process); even a heavy JS page runs ~150 MB against Chrome's ~2 GB **per page**
 - **Zero hard failures** where Chrome's dump-DOM produced nothing
 
