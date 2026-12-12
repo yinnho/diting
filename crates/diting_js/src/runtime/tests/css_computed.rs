@@ -1,4 +1,5 @@
 //! getComputedStyle 读面 + presentational 反射 + 简写展开
+#[cfg(feature = "screenshot")]
 use super::super::*;
 use super::common::setup_runtime;
 

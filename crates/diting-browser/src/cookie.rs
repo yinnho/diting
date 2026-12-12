@@ -1,10 +1,11 @@
 use diting::diting_net::CookieJar;
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// A cookie as exposed to the Rust API. Bin-dead by itself; the round-trip
-/// tests read cookies back through [`CookieStore::get_for_url`].
-#[allow(dead_code)]
+/// A cookie as exposed to the Rust test API; round-trip tests read cookies
+/// back through [`CookieStore::get_for_url`].
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cookie {
     pub name: String,
@@ -38,7 +39,7 @@ impl CookieStore {
     }
 
     /// Get cookies for a specific URL.
-    #[allow(dead_code)] // bin-dead; server round-trip test reads cookies back
+    #[cfg(test)]
     pub fn get_for_url(&self, url: &str) -> Result<Vec<Cookie>, crate::error::Error> {
         let parsed = url::Url::parse(url).map_err(|e| crate::error::Error::Internal(e.into()))?;
         let header = self.jar.get_cookie_header(&parsed);

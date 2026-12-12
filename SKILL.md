@@ -177,7 +177,7 @@ curl -sS -X POST $BASE/fetch -H "Content-Type: application/json" -d '{
 - **Sessions idle-recycle after 8 minutes**: call `/session/{id}/snapshot` or `/state`
   mid-task to keep it alive, or re-create.
 - **`/search` CAPTCHAs**: engines back off progressively
-  (5min→10min→30min→1h). Set `CAPTCHA_SOLVER_API_KEY` to solve automatically.
+  (5min→10min→30min→1h) and report structured `captcha_events`.
 - **SSRF protection**: non-http(s) schemes and private/loopback IPs are
   blocked. Not for scanning internal networks. `download` follows the same
   policy and saves files to the server's working directory (not the

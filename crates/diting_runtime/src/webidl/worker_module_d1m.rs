@@ -4,9 +4,7 @@
 //! evaluator without `with (__diting_wscope)`.
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::worker_d1m::{
-    call_method, mk_step_fn, promise_reject, promise_resolve, resolve_import_url,
-};
+use super::worker_d1m::{call_method, mk_step_fn, promise_reject, resolve_import_url};
 use super::worker_loader_d1m::cb_async_step;
 use v8::Local;
 
@@ -581,12 +579,6 @@ pub(super) fn find_stmt_terminator(src: &str, mut i: usize) -> usize {
         i += 1;
     }
     bytes.len()
-}
-
-/// Scans static `import ... from '...'` and `export ... from '...'` specifiers.
-pub(super) fn extract_module_import_urls(src: &str) -> Vec<String> {
-    let (_, specs) = transform_worker_module_source(src);
-    specs
 }
 
 /// Transforms ES module source into strict async function body + collected static import specifiers.
@@ -1294,14 +1286,4 @@ pub(super) fn handle_worker_dynamic_import<'s>(
     let p1 = call_method(scope, fp, "then", &[f_chk.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     call_method(scope, p1, "then", &[f_eval.into()])
-}
-
-/// Dummy helper to ensure unused warning never fires if `promise_resolve` isn't called directly here.
-#[allow(dead_code)]
-fn _keep_resolve<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    v: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    promise_resolve(scope, global, v)
 }

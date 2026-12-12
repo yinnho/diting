@@ -16,8 +16,6 @@ use tokio::sync::Mutex;
 
 use crate::session::{close_session_and_wait, send_command, SessionCommand, SESSIONS};
 
-const W3C_EL_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
-
 struct WdSession {
     windows: HashMap<String, String>,
     order: Vec<String>,
@@ -1016,9 +1014,4 @@ async fn delete_all_cookies(State(hub): State<WdHub>, Path(sid): Path<String>) -
         Ok(_) => wd_ok(Value::Null),
         Err(r) => r,
     }
-}
-
-#[allow(dead_code)]
-fn _w3c_el_key() -> &'static str {
-    W3C_EL_KEY
 }

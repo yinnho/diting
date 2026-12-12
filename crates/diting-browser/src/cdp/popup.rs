@@ -915,7 +915,3 @@ async fn close_popup_target(hub: SharedHub, opener_target_id: String, popup_id: 
         let _ = super::target::close_http_target(hub, &child_tid).await;
     }
 }
-
-/// Touch `CDP_EVENT_PREFIX` so the prefix stays synced with `POPUP_HOOK_JS`.
-#[allow(dead_code)]
-const _: &str = CDP_EVENT_PREFIX;

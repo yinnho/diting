@@ -741,7 +741,7 @@ pub fn do_fetch_with_prefetch(
                 None => None,
             };
 
-            // CAPTCHA detection and optional auto-solve.
+            // CAPTCHA detection for structured response reporting.
             let captcha_event = {
                 let final_url = page.url();
                 // A challenge interstitial is a short document. Serializing
@@ -754,12 +754,7 @@ pub fn do_fetch_with_prefetch(
                 } else {
                     page.content()
                 };
-                crate::captcha::detect_and_maybe_solve(
-                    &final_url,
-                    &html_snapshot,
-                    req.auto_bypass_challenge,
-                )
-                .await
+                crate::captcha::detect_captcha_event(&final_url, &html_snapshot)
             };
 
             // Background API capture (capture_xhr): the page's own XHR/fetch

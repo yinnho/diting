@@ -1,16 +1,16 @@
-//! CAPTCHA detection, reporting, and optional auto-solve.
+//! Local CAPTCHA detection and structured event reporting.
 //!
-//! Three-layer approach (inspired by BrowserAct):
+//! Two-layer native defense:
 //! 1. Environment layer — TLS fingerprint + proxy (handled by wreq/stealth)
-//! 2. Execution layer — auto-solve via external service (2captcha etc.)
-//! 3. Human layer — report CAPTCHA events in API response so caller can escalate
+//! 2. Detection & human-escalation layer — classify CAPTCHA walls and surface
+//!    structured `CaptchaEvent` diagnostics in `/fetch` and `/search` responses
+//!    so callers can back off or escalate to `/live` takeover.
 
 use serde::{Deserialize, Serialize};
 
 /// Type of CAPTCHA encountered.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub enum CaptchaType {
     CloudflareTurnstile,
     RecaptchaV2,
@@ -38,36 +38,13 @@ pub struct CaptchaEvent {
     /// step driving the suspension duration (1 → 5 min, 2 → 10 min, …).
     /// Always 1 on the /fetch path (no per-engine ladder there).
     pub hit_count: u32,
-    /// Whether auto-solve was attempted.
+    /// Preserved for JSON wire compatibility (`false`; external third-party
+    /// HTTP CAPTCHA solving without page token injection was retired).
+    #[serde(default)]
     pub auto_solve_attempted: bool,
-    /// Whether auto-solve succeeded.
+    /// Preserved for JSON wire compatibility (`false`).
+    #[serde(default)]
     pub auto_solve_succeeded: bool,
-}
-
-/// External CAPTCHA solving service.
-#[derive(Debug, Clone)]
-pub enum CaptchaService {
-    TwoCaptcha,
-    AntiCaptcha,
-}
-
-/// Configuration for an external CAPTCHA solving service.
-#[derive(Debug, Clone)]
-pub struct CaptchaSolverConfig {
-    pub api_key: String,
-    pub service: CaptchaService,
-    pub default_timeout_secs: u64,
-}
-
-/// Result from attempting to auto-solve a CAPTCHA. The token / reason
-/// payloads are consumed by the injection step that submits the solution —
-/// wired when a solver is configured (hosted runs keep
-/// CAPTCHA_SOLVER_API_KEY unset and always get NotAttempted).
-#[allow(dead_code)]
-pub enum CaptchaSolveResult {
-    Solved { token: String },
-    Failed { reason: String },
-    NotAttempted,
 }
 
 /// Detect CAPTCHA type from a URL and optional HTML body.
@@ -122,264 +99,22 @@ pub fn detect_captcha_type(url: &str, html: Option<&str>) -> Option<CaptchaType>
     None
 }
 
-/// Detect a CAPTCHA in a fetched body and optionally auto-solve it.
+/// Detect a CAPTCHA in a fetched body and build a [`CaptchaEvent`].
 ///
 /// Shared by the Tier 1 (HTTP) and Tier 2 (browser) fetch paths so both
 /// surface the same `captcha_event` instead of serving a challenge as if
 /// it were content.
-pub async fn detect_and_maybe_solve(
-    url: &str,
-    body: &str,
-    allow_auto_solve: bool,
-) -> Option<CaptchaEvent> {
+pub fn detect_captcha_event(url: &str, body: &str) -> Option<CaptchaEvent> {
     let ct = detect_captcha_type(url, Some(body))?;
-    let mut event = CaptchaEvent {
+    Some(CaptchaEvent {
         engine: String::new(),
-        captcha_type: ct.clone(),
+        captcha_type: ct,
         url: url.to_string(),
         detected_at: crate::now_secs(),
         hit_count: 1,
         auto_solve_attempted: false,
         auto_solve_succeeded: false,
-    };
-    if allow_auto_solve {
-        if let Some(config) = load_solver_config_from_env() {
-            event.auto_solve_attempted = true;
-            let result = auto_solve_captcha(url, body, &ct, &config).await;
-            event.auto_solve_succeeded = matches!(result, CaptchaSolveResult::Solved { .. });
-        }
-    }
-    Some(event)
-}
-
-/// Load CAPTCHA solver config from environment variables.
-///
-/// Reads:
-/// - `CAPTCHA_SOLVER_API_KEY` (required)
-/// - `CAPTCHA_SOLVER_SERVICE` (default: "2captcha")
-/// - `CAPTCHA_SOLVER_TIMEOUT_SECS` (default: 120)
-pub fn load_solver_config_from_env() -> Option<CaptchaSolverConfig> {
-    let api_key = std::env::var("CAPTCHA_SOLVER_API_KEY").ok()?;
-    if api_key.is_empty() {
-        return None;
-    }
-    let service = match std::env::var("CAPTCHA_SOLVER_SERVICE")
-        .unwrap_or_default()
-        .to_lowercase()
-        .as_str()
-    {
-        "anticaptcha" => CaptchaService::AntiCaptcha,
-        _ => CaptchaService::TwoCaptcha,
-    };
-    let timeout = std::env::var("CAPTCHA_SOLVER_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(120);
-    Some(CaptchaSolverConfig {
-        api_key,
-        service,
-        default_timeout_secs: timeout,
     })
-}
-
-/// Attempt to auto-solve a CAPTCHA using an external service.
-///
-/// For reCAPTCHA/hCaptcha: extracts the sitekey from HTML, submits to the
-/// solver API, polls for result, returns the token.
-/// For other types: returns NotAttempted (unsupported for auto-solve).
-pub async fn auto_solve_captcha(
-    url: &str,
-    html: &str,
-    captcha_type: &CaptchaType,
-    config: &CaptchaSolverConfig,
-) -> CaptchaSolveResult {
-    let sitekey = match captcha_type {
-        CaptchaType::RecaptchaV2 | CaptchaType::RecaptchaV3 => {
-            extract_sitekey(html, "g-recaptcha", "data-sitekey")
-        }
-        CaptchaType::Hcaptcha => extract_sitekey(html, "h-captcha", "data-sitekey"),
-        CaptchaType::CloudflareTurnstile => extract_sitekey(html, "cf-turnstile", "data-sitekey"),
-        CaptchaType::SliderCaptcha | CaptchaType::Unknown => {
-            return CaptchaSolveResult::NotAttempted;
-        }
-    };
-
-    let sitekey = match sitekey {
-        Some(k) => k,
-        None => {
-            return CaptchaSolveResult::Failed {
-                reason: "could not extract sitekey from HTML".into(),
-            }
-        }
-    };
-
-    match config.service {
-        CaptchaService::TwoCaptcha => {
-            solve_with_2captcha(url, &sitekey, captcha_type, config).await
-        }
-        CaptchaService::AntiCaptcha => {
-            // Placeholder — same API shape, different endpoints.
-            CaptchaSolveResult::NotAttempted
-        }
-    }
-}
-
-/// Extract a sitekey from HTML by finding the container element and reading an attribute.
-fn extract_sitekey(html: &str, container_class: &str, attr: &str) -> Option<String> {
-    let pattern = format!("{}=\"", attr);
-    // Find the container class first, then look for the sitekey attribute nearby.
-    let class_pos = html.find(container_class)?;
-    let search_area = &html[class_pos..];
-    let attr_pos = search_area.find(&pattern)?;
-    let rest = &search_area[attr_pos + pattern.len()..];
-    let end = rest.find('"').unwrap_or(rest.len());
-    let key = &rest[..end];
-    if key.is_empty() {
-        None
-    } else {
-        Some(key.to_string())
-    }
-}
-
-/// Solve a CAPTCHA via the 2captcha API.
-async fn solve_with_2captcha(
-    url: &str,
-    sitekey: &str,
-    captcha_type: &CaptchaType,
-    config: &CaptchaSolverConfig,
-) -> CaptchaSolveResult {
-    let method = match captcha_type {
-        CaptchaType::RecaptchaV2 => "userrecaptcha",
-        CaptchaType::RecaptchaV3 => "userrecaptcha",
-        CaptchaType::Hcaptcha => "hcaptcha",
-        CaptchaType::CloudflareTurnstile => "turnstile",
-        _ => return CaptchaSolveResult::NotAttempted,
-    };
-
-    let client = diting::diting_net::chrome_client_builder()
-        .build()
-        .expect("captcha client");
-
-    // Submit task
-    let form = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([
-            ("key", config.api_key.as_str()),
-            ("method", method),
-            ("sitekey", sitekey),
-            ("pageurl", url),
-            ("json", "1"),
-        ])
-        .finish();
-    let res = client
-        .post("https://2captcha.com/in.php")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(form)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await;
-
-    let resp = match res {
-        Ok(r) => r,
-        Err(e) => {
-            return CaptchaSolveResult::Failed {
-                reason: format!("submit failed: {e}"),
-            }
-        }
-    };
-
-    #[derive(serde::Deserialize)]
-    struct SubmitResponse {
-        status: u8,
-        request: String,
-    }
-
-    let submit = match resp
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice::<SubmitResponse>(&b).map_err(|e| e.to_string()))
-    {
-        Ok(s) => s,
-        Err(e) => {
-            return CaptchaSolveResult::Failed {
-                reason: format!("submit parse error: {e}"),
-            }
-        }
-    };
-
-    if submit.status != 1 {
-        return CaptchaSolveResult::Failed {
-            reason: format!("submit rejected: {}", submit.request),
-        };
-    }
-
-    let task_id = submit.request;
-
-    // Poll for result (first poll after 5s, then every 2s)
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(config.default_timeout_secs);
-
-    while std::time::Instant::now() < deadline {
-        let poll_url = url::Url::parse_with_params(
-            "https://2captcha.com/res.php",
-            [
-                ("key", config.api_key.as_str()),
-                ("action", "get"),
-                ("id", &task_id),
-                ("json", "1"),
-            ],
-        )
-        .expect("static base URL");
-        let res = client
-            .get(poll_url)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await;
-
-        match res {
-            Ok(r) => {
-                #[derive(serde::Deserialize)]
-                struct PollResponse {
-                    status: u8,
-                    request: String,
-                }
-                match r.bytes().await.map_err(|e| e.to_string()).and_then(|b| {
-                    serde_json::from_slice::<PollResponse>(&b).map_err(|e| e.to_string())
-                }) {
-                    Ok(poll) => {
-                        if poll.status == 1 {
-                            return CaptchaSolveResult::Solved {
-                                token: poll.request,
-                            };
-                        }
-                        if poll.request == "CAPCHA_NOT_READY" {
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                            continue;
-                        }
-                        return CaptchaSolveResult::Failed {
-                            reason: format!("poll error: {}", poll.request),
-                        };
-                    }
-                    Err(e) => {
-                        return CaptchaSolveResult::Failed {
-                            reason: format!("poll parse error: {e}"),
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                return CaptchaSolveResult::Failed {
-                    reason: format!("poll request failed: {e}"),
-                }
-            }
-        }
-    }
-
-    CaptchaSolveResult::Failed {
-        reason: "timeout waiting for solution".into(),
-    }
 }
 
 #[cfg(test)]

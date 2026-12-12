@@ -540,7 +540,6 @@ impl SessionManager {
     /// post-success tail of [`Self::dispatch`] — an account session's login
     /// state writes back to the account store, a persistent anonymous one
     /// snapshots to its session-id slot.
-    #[allow(dead_code)]
     pub(super) async fn persist_after_success(&mut self, session_id: &str) {
         match self
             .sessions

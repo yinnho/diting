@@ -233,22 +233,6 @@ Run `diting doctor` for the full environment-knob report.";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Compat bridge (the diting rename, v0.7.0): a deployment full of
-    // DITING_*-era... AGINXBROWSER_*-era env vars keeps working — every
-    // legacy var is mirrored onto its DITING_ twin when the twin is unset,
-    // before any knob reads. Remove after one migration cycle.
-    for (k, v) in std::env::vars_os() {
-        let k = match k.into_string() {
-            Ok(k) => k,
-            Err(_) => continue,
-        };
-        if let Some(rest) = k.strip_prefix("AGINXBROWSER_") {
-            let twin = format!("DITING_{rest}");
-            if std::env::var_os(&twin).is_none() {
-                std::env::set_var(&twin, v);
-            }
-        }
-    }
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_env_filter(
@@ -751,7 +735,6 @@ fn health_body() -> serde_json::Value {
             "screenshot": cfg!(feature = "screenshot"),
             "authoring": cfg!(feature = "authoring"),
             "stealth": true,
-            "captcha_solver": std::env::var("CAPTCHA_SOLVER_API_KEY").is_ok(),
         }
     })
 }
@@ -807,10 +790,6 @@ async fn status_handler() -> axum::response::Html<String> {
     let caps = [
         ("screenshot", cfg!(feature = "screenshot")),
         ("stealth", true),
-        (
-            "captcha-solver",
-            std::env::var("CAPTCHA_SOLVER_API_KEY").is_ok(),
-        ),
     ]
     .map(|(name, on)| {
         if on {
@@ -914,7 +893,6 @@ async fn doctor_handler(Query(params): Query<DoctorParams>) -> impl IntoResponse
         "screenshot": cfg!(feature = "screenshot"),
         "authoring": cfg!(feature = "authoring"),
         "stealth": true,
-        "captcha_solver": std::env::var("CAPTCHA_SOLVER_API_KEY").is_ok(),
         // Where an agent lands the flows it distills (and reads README.md).
         "workflow_dir": flow::workflow_dir().to_string_lossy(),
         // /video's one external dependency, visible here too (the agent-browser

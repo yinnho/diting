@@ -1,4 +1,5 @@
 //! 流布局：float/flex/table/行内/anonymous box/checkVisibility
+#[cfg(feature = "screenshot")]
 use super::super::*;
 use super::common::setup_runtime;
 

@@ -1,4 +1,5 @@
 //! CSS 动画/过渡 + Web Animations + 动画时钟
+#[cfg(feature = "screenshot")]
 use super::super::*;
 use super::common::setup_runtime;
 

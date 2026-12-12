@@ -1,4 +1,5 @@
 //! CSSOM 写面：规则树/样式表采纳/container query/counter/pseudo
+#[cfg(feature = "screenshot")]
 use super::super::*;
 use super::common::setup_runtime;
 

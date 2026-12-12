@@ -1,4 +1,5 @@
 //! 几何读数：gbcr/offset/from_point 命中/z 序/transform
+#[cfg(feature = "screenshot")]
 use super::super::*;
 use super::common::setup_runtime;
 

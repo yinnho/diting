@@ -888,8 +888,7 @@ async fn http_fetch_inner(
         (content, false)
     };
 
-    let captcha_event =
-        crate::captcha::detect_and_maybe_solve(resp.url.as_ref(), &html, false).await;
+    let captcha_event = crate::captcha::detect_captcha_event(resp.url.as_ref(), &html);
 
     // Injection stripper, same contract as the browser tier. No DOM probe
     // here (no live page) — zero-width characters and instruction-shaped
