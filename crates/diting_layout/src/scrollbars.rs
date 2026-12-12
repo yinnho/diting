@@ -40,6 +40,7 @@ struct Forced {
 thread_local! {
     static FORCED: RefCell<Forced> = RefCell::new(Forced::default());
     static CLASSIC: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `f` with classic scrollbars switched off on this thread: no box
@@ -54,6 +55,21 @@ pub fn without_classic_scrollbars<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(CLASSIC.with(|c| c.replace(false)));
+    f()
+}
+
+/// Run `f` with scrollbar visibility controlled by `hidden` (`--hide-scrollbars`
+/// or `Emulation.setScrollbarsHidden`). Unlike [`without_classic_scrollbars`],
+/// hiding scrollbars suppresses active bar reservations and paint while still
+/// honoring explicit `scrollbar-gutter: stable` reservations, matching Blink.
+pub fn with_scrollbars_hidden<R>(hidden: bool, f: impl FnOnce() -> R) -> R {
+    struct RestoreHidden(bool);
+    impl Drop for RestoreHidden {
+        fn drop(&mut self) {
+            HIDDEN.with(|h| h.set(self.0));
+        }
+    }
+    let _restore = RestoreHidden(HIDDEN.with(|h| h.replace(hidden)));
     f()
 }
 
@@ -166,9 +182,10 @@ fn plan_axes(
     {
         return None;
     }
+    let hidden = HIDDEN.with(|h| h.get());
     let vertical_mode = is_vertical_mode(style);
-    let bar_v = oy == Overflow::Scroll || (oy == Overflow::Auto && forced.1);
-    let bar_h = ox == Overflow::Scroll || (ox == Overflow::Auto && forced.0);
+    let bar_v = !hidden && (oy == Overflow::Scroll || (oy == Overflow::Auto && forced.1));
+    let bar_h = !hidden && (ox == Overflow::Scroll || (ox == Overflow::Auto && forced.0));
     let g = style.scrollbar_gutter_kw();
     let scrolls = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
     let stable_v = g.stable && !vertical_mode && scrolls(oy);
@@ -374,6 +391,9 @@ pub(crate) fn detect(
     styles: &HashMap<NodeId, ComputedStyle>,
     root: NodeId,
 ) -> bool {
+    if HIDDEN.with(|h| h.get()) {
+        return false;
+    }
     const EPS: f32 = 0.01;
     let mut changed = false;
     let none = [None, None];

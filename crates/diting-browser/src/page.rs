@@ -49,7 +49,7 @@ pub struct Page {
 #[cfg(feature = "screenshot")]
 #[derive(Clone)]
 pub(crate) struct BandFrameCache {
-    pub sig: (u64, u64, u64, f32, f32, f32, f32, f32),
+    pub sig: (u64, u64, u64, u64, f32, f32, f32, f32, f32),
     pub width: u32,
     pub height: u32,
     pub png: Vec<u8>,

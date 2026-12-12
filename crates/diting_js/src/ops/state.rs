@@ -535,6 +535,7 @@ pub struct JsState {
     pub(crate) sticky_shift_cache: std::cell::RefCell<StickyShiftCache>,
     pub(crate) fetch_streams: RefCell<HashMap<u64, Arc<LiveFetchStream>>>,
     pub(crate) next_fetch_stream_id: std::cell::Cell<u64>,
+    pub scrollbars_hidden: std::cell::Cell<bool>,
 }
 
 /// Source of `JsState::realm_gen` (#189): a fresh stamp per realm, never
@@ -657,6 +658,16 @@ impl JsState {
         self.layout_policy = policy;
         #[cfg(feature = "screenshot")]
         self.drop_layout();
+    }
+
+    pub(crate) fn set_scrollbars_hidden(&self, hidden: bool) {
+        let prev = self.scrollbars_hidden.replace(hidden);
+        #[cfg(feature = "screenshot")]
+        if prev != hidden {
+            self.drop_layout();
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = prev;
     }
 
     /// Drop the memoized layout run and stamp the invalidation revision.
@@ -810,6 +821,7 @@ impl JsState {
             sse_registry: Default::default(),
             fetch_streams: RefCell::new(HashMap::new()),
             next_fetch_stream_id: std::cell::Cell::new(1),
+            scrollbars_hidden: std::cell::Cell::new(false),
             layout_policy: crate::LayoutPolicy::OnDemand,
             #[cfg(feature = "screenshot")]
             style_cache: std::cell::RefCell::new(None),

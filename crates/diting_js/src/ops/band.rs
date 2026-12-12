@@ -390,3 +390,160 @@ fn band_frame_inner(
         missing,
     ))
 }
+
+/// Paint the live viewport band of an `<iframe>` orphan subdocument rooted at
+/// `root_nid` (`_IframeDocument._root`), preserving its live scroll offsets and
+/// classic scrollbar items (`scrollbar_items::splice`).
+#[cfg(feature = "screenshot")]
+pub fn band_frame_subdoc(
+    gs: &JsState,
+    root_nid: u32,
+    viewport: (f32, f32),
+    scale: f32,
+) -> Option<BandFrame> {
+    let dom = gs.dom.as_ref()?;
+    let root = diting_dom::NodeId::new(root_nid);
+    if root == dom.document() {
+        return None;
+    }
+    let vw = if viewport.0.is_finite() {
+        viewport.0.clamp(1.0, 4096.0)
+    } else {
+        1.0
+    };
+    let vh = if viewport.1.is_finite() {
+        viewport.1.clamp(1.0, 4096.0)
+    } else {
+        1.0
+    };
+    let run = super::layout_run::iframe_layout_run(gs, dom, root, vw, vh);
+    let (rects, _, styles, items, _, sticky_spans, scroller_spans) = &*run;
+    let html = if rects.contains_key(&root) {
+        Some(root)
+    } else {
+        dom.children(root)
+            .into_iter()
+            .find(|c| rects.contains_key(c))
+    };
+    let [scroll_x, scroll_y] = html.map_or([0.0, 0.0], |h| dom.node_scroll(h));
+    let (mut content_w, mut content_h) = (vw, vh);
+    if let Some(h_id) = html {
+        if let Some(&[ox, oy, ow, oh]) = rects.get(&h_id) {
+            content_w = content_w.max(ow);
+            content_h = content_h.max(oh);
+            let mut stack = dom.children(h_id);
+            while let Some(cur) = stack.pop() {
+                if super::layout_run::is_viewport_fixed(dom, styles, cur, h_id) {
+                    continue;
+                }
+                stack.extend(dom.children(cur));
+                if let Some(&[x, y, w, h]) = rects.get(&cur) {
+                    content_w = content_w.max((x + w - ox).max(0.0));
+                    content_h = content_h.max((y + h - oy).max(0.0));
+                }
+            }
+        }
+        let (ink_w, ink_h) = diting_layout::paint::text_ink_extent(items);
+        content_w = content_w.max(ink_w);
+        content_h = content_h.max(ink_h);
+        let eff = diting_layout::effective_viewport_overflow(dom, styles, h_id, |id| {
+            rects.contains_key(&id)
+        });
+        if matches!(
+            eff,
+            diting_css::Overflow::Hidden | diting_css::Overflow::Clip
+        ) {
+            content_w = vw;
+            content_h = vh;
+        }
+    }
+    let (bar_v, bar_h) = html
+        .and_then(|h| styles.get(&h))
+        .and_then(|st| st.used_scrollbar)
+        .map_or((0.0, 0.0), |u| (u.left + u.right, u.top + u.bottom));
+    let dx = scroll_x.max(0.0).min((content_w - (vw - bar_v)).max(0.0));
+    let dy = scroll_y.max(0.0).min((content_h - (vh - bar_h)).max(0.0));
+
+    let spliced = super::scrollbar_items::splice(
+        dom,
+        rects,
+        styles,
+        items,
+        sticky_spans,
+        scroller_spans,
+        html,
+        (vw, vh),
+        (content_w, content_h),
+        (dx, dy),
+    );
+    let (items, scroller_spans): (
+        &Vec<diting_layout::PaintItem>,
+        &Vec<diting_layout::StickySpan>,
+    ) = match &spliced {
+        Some(s) => (&s.items, &s.scrollers),
+        None => (items, scroller_spans),
+    };
+    let mut live: Vec<(usize, usize, [f32; 2])> = scroller_spans
+        .iter()
+        .map(|&(n, s, e)| {
+            let [ox, oy] = dom.node_scroll(n);
+            (s, e, [-ox, -oy])
+        })
+        .collect();
+    if let Some((s, e)) = spliced.as_ref().and_then(|sp| sp.viewport) {
+        live.push((s, e, [dx, dy]));
+    }
+    let shifted_items = if live.is_empty() {
+        None
+    } else {
+        Some(diting_layout::apply_sticky_to_items(items, &live))
+    };
+    let items: &[diting_layout::PaintItem] = shifted_items.as_deref().unwrap_or(items.as_slice());
+
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.1, 4.0)
+    } else {
+        1.0
+    };
+    let root_st = html.and_then(|h| styles.get(&h));
+    let body_bg = html.and_then(|h| {
+        dom.children(h)
+            .into_iter()
+            .find(|c| {
+                dom.with_node(*c, |n| {
+                    n.as_element()
+                        .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "body"))
+                })
+                .unwrap_or(false)
+            })
+            .and_then(|b| styles.get(&b))
+            .and_then(|s| s.background_color)
+            .filter(|c| c.3 > 0)
+    });
+    let canvas_bg = root_st
+        .and_then(|s| s.background_color)
+        .filter(|c| c.3 > 0)
+        .or(body_bg)
+        .map_or([0, 0, 0, 0], |c| [c.0, c.1, c.2, c.3]);
+    let mut canvas = diting_layout::paint::Canvas::new_filled(
+        (vw * scale).round().max(1.0) as usize,
+        (vh * scale).round().max(1.0) as usize,
+        canvas_bg,
+    );
+    let fonts = diting_layout::diting_fonts::font_book();
+    if (scale - 1.0).abs() > f32::EPSILON {
+        let scaled = diting_layout::paint::scale_items(items, scale);
+        diting_layout::paint::execute_band(&scaled, &fonts, &mut canvas, dx * scale, dy * scale);
+    } else {
+        diting_layout::paint::execute_band(items, &fonts, &mut canvas, dx, dy);
+    }
+    Some(BandFrame {
+        width: canvas.width as u32,
+        height: canvas.height as u32,
+        rgba: canvas.data,
+        dx,
+        dy,
+        content_size: (content_w, content_h),
+        text_ops: Vec::new(),
+    })
+}

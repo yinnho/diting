@@ -80,6 +80,10 @@ impl SessionActor {
                 page.inner.clear_viewport_override();
                 Ok(())
             }
+            EmulateOp::ScrollbarsHidden { hidden } => {
+                page.inner.set_scrollbars_hidden(hidden);
+                Ok(())
+            }
         };
         let _ = reply.send(result);
     }

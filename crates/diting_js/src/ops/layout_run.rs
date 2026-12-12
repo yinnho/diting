@@ -381,15 +381,18 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                         Some(&bytes_map)
                     };
                 let doc_url = gs.document.url();
-                let probe = diting_layout::layout_solve(
-                    dom,
-                    &styles_map,
-                    &fonts_probe,
-                    viewport_width,
-                    viewport_height,
-                    network_bytes,
-                    Some(doc_url.as_str()),
-                );
+                let probe =
+                    diting_layout::with_scrollbars_hidden(gs.scrollbars_hidden.get(), || {
+                        diting_layout::layout_solve(
+                            dom,
+                            &styles_map,
+                            &fonts_probe,
+                            viewport_width,
+                            viewport_height,
+                            network_bytes,
+                            Some(doc_url.as_str()),
+                        )
+                    });
                 let boxes = probe.dom_boxes();
                 probe_solved = Some(probe);
                 boxes
@@ -526,15 +529,17 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                 let doc_url = gs.document.url();
                 let solved = match probe_solved.take() {
                     Some(probe) if !container_extended => probe,
-                    _ => diting_layout::layout_solve(
-                        dom,
-                        &styles_map,
-                        &fonts,
-                        viewport_width,
-                        viewport_height,
-                        network_bytes,
-                        Some(doc_url.as_str()),
-                    ),
+                    _ => diting_layout::with_scrollbars_hidden(gs.scrollbars_hidden.get(), || {
+                        diting_layout::layout_solve(
+                            dom,
+                            &styles_map,
+                            &fonts,
+                            viewport_width,
+                            viewport_height,
+                            network_bytes,
+                            Some(doc_url.as_str()),
+                        )
+                    }),
                 };
                 drop(bytes_map);
                 gs.solves.set(gs.solves.get() + 1);
@@ -835,16 +840,18 @@ pub(crate) fn iframe_layout_run(
     let fonts = diting_layout::diting_fonts::font_book();
     let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =
         super::fonts::with_doc_web_fonts(gs, dom, root.raw(), || {
-            let solved = diting_layout::layout_solve_rooted(
-                dom,
-                &styles_map,
-                &fonts,
-                vw,
-                vh,
-                None,
-                None,
-                Some(root),
-            );
+            let solved = diting_layout::with_scrollbars_hidden(gs.scrollbars_hidden.get(), || {
+                diting_layout::layout_solve_rooted(
+                    dom,
+                    &styles_map,
+                    &fonts,
+                    vw,
+                    vh,
+                    None,
+                    None,
+                    Some(root),
+                )
+            });
             solved.annotate_styles(&mut styles_map);
             let canvases = gs.canvas_images.borrow();
             let res = diting_layout::layout_collect_with_images(

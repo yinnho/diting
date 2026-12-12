@@ -30,6 +30,7 @@ pub(super) struct DetachCleanup {
     pub cache_disabled: Option<bool>,
     pub ua_override: Option<serde_json::Value>,
     pub device_metrics: Option<Option<serde_json::Value>>,
+    pub scrollbars_hidden: Option<bool>,
 }
 
 use serde_json::json;
@@ -126,6 +127,14 @@ pub(super) async fn apply_detach_cleanups(cleanups: Vec<DetachCleanup>) {
                     .await
                 }
             };
+        }
+        if let Some(hidden) = c.scrollbars_hidden {
+            let _ = super::emulation::emulate_run(
+                &c.engine,
+                "Emulation.setScrollbarsHidden",
+                &json!({ "hidden": hidden }),
+            )
+            .await;
         }
         if let Some(urls) = c.blocked_urls {
             let _ = crate::session::send_command(&c.engine, |reply| {
@@ -588,6 +597,7 @@ pub(super) struct SessionSlot {
     pub(super) attach_seq: u64,
     pub(super) ua_override: Option<serde_json::Value>,
     pub(super) device_metrics: Option<(u64, serde_json::Value)>,
+    pub(super) scrollbars_hidden: bool,
     /// `Network.enable` response-body cache limits for this session.
     pub(super) max_resource_buffer_size: Option<i64>,
     pub(super) max_total_buffer_size: Option<i64>,
@@ -672,6 +682,7 @@ impl SessionSlot {
             attach_seq: 0,
             ua_override: None,
             device_metrics: None,
+            scrollbars_hidden: false,
             max_resource_buffer_size: None,
             max_total_buffer_size: None,
             dom_whitespace: None,
@@ -1050,6 +1061,12 @@ impl Hub {
             .map(|(_, v)| v.clone())
     }
 
+    pub(super) fn effective_scrollbars_hidden(&self, target_id: &str) -> bool {
+        self.sessions
+            .values()
+            .any(|s| s.on(target_id) && s.scrollbars_hidden)
+    }
+
     pub(super) fn effective_blocked_urls(&self, target_id: &str) -> Vec<String> {
         let mut union = Vec::new();
         for slot in self.sessions.values() {
@@ -1174,6 +1191,11 @@ impl Hub {
             } else {
                 None
             };
+            let scrollbars_hidden = if gone.scrollbars_hidden {
+                Some(self.effective_scrollbars_hidden(&target))
+            } else {
+                None
+            };
             let dom_dbg_sync = if !gone.dom_breakpoints.is_empty()
                 || !gone.event_breakpoints.is_empty()
                 || !gone.xhr_breakpoints.is_empty()
@@ -1236,6 +1258,7 @@ impl Hub {
                 || cache_disabled.is_some()
                 || ua_override.is_some()
                 || device_metrics.is_some()
+                || scrollbars_hidden.is_some()
             {
                 cleanups.push(DetachCleanup {
                     engine,
@@ -1253,6 +1276,7 @@ impl Hub {
                     cache_disabled,
                     ua_override,
                     device_metrics,
+                    scrollbars_hidden,
                 });
             }
         }

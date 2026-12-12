@@ -45,6 +45,12 @@ impl Page {
         self.viewport_override
     }
 
+    /// Stage CDP `Emulation.setScrollbarsHidden` for the next navigation
+    /// commit (matching Chromium's deferred activation semantics).
+    pub fn set_scrollbars_hidden(&mut self, hidden: bool) {
+        self.emulated_scrollbars_hidden = hidden;
+    }
+
     /// Set the emulated media environment (CDP `Emulation.setEmulatedMedia`).
     /// Each `None` keeps that param unchanged; a present list replaces the
     /// whole feature set (an empty one clears it), and `Some(None)` clears
@@ -273,6 +279,19 @@ impl Page {
         })
     }
 
+    /// Rasterize a live `<iframe>` subdocument rooted at `root_nid` with its
+    /// current scroll offsets and classic scrollbars.
+    #[cfg(feature = "screenshot")]
+    pub fn subdoc_band_frame_dpr(
+        &self,
+        root_nid: u32,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Option<diting_js::ops::BandFrame> {
+        let js = self.js.as_ref()?;
+        js.with_state(|st| diting_js::ops::band_frame_subdoc(st, root_nid, viewport, scale))
+    }
+
     /// Page-cut band frame (print/slides pumps, #60): `(x, y)` is a
     /// document-space band origin, not a scroll offset — root
     /// `overflow: hidden` must not collapse the paintable extent, or every
@@ -429,6 +448,16 @@ impl Page {
         self.js
             .as_ref()
             .and_then(|js| js.with_state(|st| st.dom.as_ref().map(|d| d.layout_epoch())))
+            .unwrap_or(0)
+    }
+
+    /// Monotonic element/subdocument scroll generation so band frame caches
+    /// invalidate when non-root scrollers move.
+    #[cfg(feature = "screenshot")]
+    pub fn scroll_gen(&self) -> u64 {
+        self.js
+            .as_ref()
+            .and_then(|js| js.with_state(|st| st.dom.as_ref().map(|d| d.scroll_gen())))
             .unwrap_or(0)
     }
 

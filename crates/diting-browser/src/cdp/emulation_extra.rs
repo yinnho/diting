@@ -895,6 +895,29 @@ pub(super) async fn handle_device_metrics(
     }
 }
 
+pub(super) async fn handle_scrollbars_hidden(
+    hub: &SharedHub,
+    session: &str,
+    frame_id: &str,
+    engine: &str,
+    params: &Value,
+) -> Result<Value, Failure> {
+    let hidden = boolean(params, "hidden")?;
+    let effective = {
+        let mut guard = hub.lock().await;
+        if let Some(slot) = guard.sessions.get_mut(session) {
+            slot.scrollbars_hidden = hidden;
+        }
+        guard.effective_scrollbars_hidden(frame_id)
+    };
+    super::emulation::emulate_run(
+        engine,
+        "Emulation.setScrollbarsHidden",
+        &json!({ "hidden": effective }),
+    )
+    .await
+}
+
 pub(super) async fn handle_network_session_op(
     hub: SharedHub,
     id: &Value,

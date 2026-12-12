@@ -54,7 +54,11 @@ fn padding_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
 }
 
 #[cfg(feature = "screenshot")]
-fn is_non_replaced_inline(dom: &DomTree, nid: NodeId, style: &diting_css::ComputedStyle) -> bool {
+pub(super) fn is_non_replaced_inline(
+    dom: &DomTree,
+    nid: NodeId,
+    style: &diting_css::ComputedStyle,
+) -> bool {
     if style.display != Some(diting_css::Display::Inline)
         || style.display_contents
         || style.display_inline_list_item
@@ -164,10 +168,11 @@ fn hit_point_clipped_by_ancestors(
                 };
                 let ash = shifts.get(&anc).copied().unwrap_or([0.0, 0.0]);
                 let [bt, br, bb, bl] = border_sides_px(ast);
-                let cx0 = ax + ash[0] - anc_sx + bl;
-                let cx1 = (ax + ash[0] - anc_sx + aw - br).max(cx0);
-                let cy0 = ay + ash[1] - anc_sy + bt;
-                let cy1 = (ay + ash[1] - anc_sy + ah - bb).max(cy0);
+                let u = ast.used_scrollbar.unwrap_or_default();
+                let cx0 = ax + ash[0] - anc_sx + bl + u.left;
+                let cx1 = (ax + ash[0] - anc_sx + aw - br - u.right).max(cx0);
+                let cy0 = ay + ash[1] - anc_sy + bt + u.top;
+                let cy1 = (ay + ash[1] - anc_sy + ah - bb - u.bottom).max(cy0);
                 let (ox, oy) = ast.resolved_overflow();
                 if ox != Overflow::Visible && (x < cx0 || x >= cx1) {
                     return true;
@@ -750,6 +755,16 @@ pub(crate) fn dom_cmd_geometry(
         // CSSOM View §7.1 / §7.2 box metrics: `[clientTop, clientLeft, clientWidth,
         // clientHeight, offsetTop, offsetLeft]` from pre-transform layout geometry.
         #[cfg(feature = "screenshot")]
+        "scrollbar_hit" => {
+            if !gs.layout_policy.uses_real_layout() {
+                return Ok("null".into());
+            }
+            let Some(nid) = parse_nid(&arg1) else {
+                return Ok("null".into());
+            };
+            super::scrollbar_items::scrollbar_hit(gs, dom, nid, &arg2)
+        }
+        #[cfg(feature = "screenshot")]
         "client_offset_geom" => {
             if !gs.layout_policy.uses_real_layout() {
                 return Ok("null".into());
@@ -757,6 +772,11 @@ pub(crate) fn dom_cmd_geometry(
             let Some(nid) = parse_nid(&arg1) else {
                 return Ok("null".into());
             };
+            if let Some((op_s, ivp_s)) = arg2.split_once('@') {
+                return Ok(super::scrollbar_items::iframe_client_offset_geom(
+                    gs, dom, nid, op_s, ivp_s,
+                ));
+            }
             let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let shifts = sticky_shifts(gs, dom);
@@ -910,24 +930,9 @@ pub(crate) fn dom_cmd_scroll_style(
                 root = p;
             }
             if root != dom.document() && !arg2.is_empty() {
-                let (vw, vh) = parse_iframe_viewport(&arg2);
-                let run = iframe_layout_run(gs, dom, root, vw, vh);
-                let Some(&[ox, oy, ow, oh]) = run.0.get(&nid) else {
-                    return Ok("null".into());
-                };
-                let (mut max_w, mut max_h) = (ow, oh);
-                let mut stack = dom.children(nid);
-                while let Some(cur) = stack.pop() {
-                    if is_viewport_fixed(dom, &run.2, cur, nid) {
-                        continue;
-                    }
-                    stack.extend(dom.children(cur));
-                    if let Some(&[x, y, w, h]) = run.0.get(&cur) {
-                        max_w = max_w.max((x + w - ox).max(0.0));
-                        max_h = max_h.max((y + h - oy).max(0.0));
-                    }
-                }
-                return Ok(format!("[{max_w},{max_h}]"));
+                return Ok(super::scrollbar_items::iframe_scroll_extent(
+                    gs, dom, nid, root, &arg2,
+                ));
             }
             let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
@@ -1043,9 +1048,13 @@ pub(crate) fn dom_cmd_scroll_style(
                 )
             };
             let html_of = |styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
-                dom.children(root)
-                    .into_iter()
-                    .find(|c| styles.contains_key(c))
+                if styles.contains_key(&root) {
+                    Some(root)
+                } else {
+                    dom.children(root)
+                        .into_iter()
+                        .find(|c| styles.contains_key(c))
+                }
             };
             if root != dom.document() && !arg2.is_empty() {
                 let (vw, vh) = parse_iframe_viewport(&arg2);
@@ -1344,7 +1353,7 @@ pub(crate) fn dom_cmd_scroll_style(
         #[cfg(not(feature = "screenshot"))]
         "iframe_local_geom" => "null".into(),
         #[cfg(not(feature = "screenshot"))]
-        "iframe_host_geom" => "null".into(),
+        "iframe_host_geom" | "client_offset_geom" | "scrollbar_hit" => "null".into(),
         _ => return Err((arg1, arg2)),
     })
 }

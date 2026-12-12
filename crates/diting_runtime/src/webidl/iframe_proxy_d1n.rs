@@ -4,8 +4,9 @@
 //! cross-origin, and sandboxed navigations while dynamically enforcing
 //! cross-origin access restrictions against the iframe's current `_iframeWin`.
 
-use super::blob_form_d1e::{get_prop, set_prop};
-use super::finalize_window::{make_native_fn, read_patch_slot};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
+use super::dom_shims_d1c::install_hidden_val;
+use super::finalize_window::{make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set};
 use super::iframe_doc_d1n::def_own_val;
 use super::iframe_nav_d1n::{
     find_named_child_frame, frame_el_of_win, is_ascii_digits, is_same_origin_frame, is_xo_allowed,
@@ -88,6 +89,9 @@ fn should_bind_window_proxy_method(prop: &str) -> bool {
             | "close"
             | "focus"
             | "blur"
+            | "scrollTo"
+            | "scrollBy"
+            | "scroll"
     )
 }
 
@@ -558,4 +562,190 @@ pub(super) unsafe extern "C" fn cb_frame_window_face(info: *const FunctionCallba
     } else {
         rv.set(v8::null(scope).into());
     }
+}
+
+fn get_or_create_iframe_scope_proxy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let wm = match get_prop(scope, global, "__diting_iframeScopeWm")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        Some(m) => m,
+        None => {
+            let m = new_weak_map(scope, global)?;
+            install_hidden_val(scope, global, "__diting_iframeScopeWm", m.into());
+            m
+        }
+    };
+    if let Some(existing) =
+        wm_get(scope, wm, win.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return Some(existing);
+    }
+    let factory = match get_prop(scope, global, "__diting_mkIframeScopeProxy")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        Some(f) => f,
+        None => {
+            let fc = get_prop(scope, global, "Function")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let src = r#"
+                const objProto = Object.prototype;
+                const getOwnDesc = Object.getOwnPropertyDescriptor;
+                const proto = Object.getPrototypeOf(win);
+                return new Proxy(win, {
+                    has(t, k) {
+                        const d = getOwnDesc(t, k);
+                        if (d && !d.configurable) return true;
+                        if (k === 'eval') return false;
+                        if (typeof k === 'symbol' || k in objProto) {
+                            return d !== undefined;
+                        }
+                        if (!Reflect.has(t, k)) return false;
+                        if (k === 'addEventListener' || k === 'removeEventListener' || k === 'dispatchEvent' || k === 'localStorage' || k === 'sessionStorage') {
+                            return true;
+                        }
+                        return !(k in host) || Reflect.get(t, k, t) !== host[k];
+                    },
+                    get(t, k) {
+                        if (k === 'window' || k === 'self' || k === 'frames' || k === 'globalThis') {
+                            return et;
+                        }
+                        const v = Reflect.get(t, k, t);
+                        if (typeof v === 'function' && proto && (k in proto) && !(k in objProto)) {
+                            if (k === 'addEventListener' || k === 'removeEventListener' || k === 'dispatchEvent') {
+                                return v.bind(et);
+                            }
+                            return v.bind(t);
+                        }
+                        return v;
+                    },
+                    set(t, k, v) {
+                        return Reflect.set(t, k, v, t);
+                    }
+                });
+            "#;
+            let params: [Local<v8::Value>; 4] = [
+                v8_str(scope, "win").into(),
+                v8_str(scope, "host").into(),
+                v8_str(scope, "et").into(),
+                v8_str(scope, src).into(),
+            ];
+            let f = fc
+                .new_instance(scope, &params)
+                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+            install_hidden_val(scope, global, "__diting_mkIframeScopeProxy", f.into());
+            f
+        }
+    };
+    let win_et = event_target_for_iframe_win(scope, global, win);
+    let proxy = factory
+        .call(
+            scope,
+            global.into(),
+            &[win.into(), global.into(), win_et.into()],
+        )
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    wm_set(scope, wm, win.into(), proxy.into());
+    Some(proxy)
+}
+
+pub(super) fn eval_code_in_iframe_window<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    w: Local<'_, v8::Object>,
+    code: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let helper = match get_prop(scope, global, "__diting_iframeEvalHelper")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        Some(h) => h,
+        None => {
+            let fc = get_prop(scope, global, "Function")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let params: [Local<v8::Value>; 13] = [
+                v8_str(scope, "window").into(),
+                v8_str(scope, "document").into(),
+                v8_str(scope, "self").into(),
+                v8_str(scope, "location").into(),
+                v8_str(scope, "frames").into(),
+                v8_str(scope, "parent").into(),
+                v8_str(scope, "top").into(),
+                v8_str(scope, "frameElement").into(),
+                v8_str(scope, "globalThis").into(),
+                v8_str(scope, "history").into(),
+                v8_str(scope, "__scope").into(),
+                v8_str(scope, "code").into(),
+                v8_str(scope, "with (__scope) { return eval(code); }").into(),
+            ];
+            let h = fc
+                .new_instance(scope, &params)
+                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+            install_hidden_val(scope, global, "__diting_iframeEvalHelper", h.into());
+            h
+        }
+    };
+    let scope_arg: Local<v8::Value> = get_or_create_iframe_scope_proxy(scope, global, w)
+        .map(Into::into)
+        .unwrap_or_else(|| w.into());
+    let d = get_prop(scope, w, "document").unwrap_or_else(|| v8::undefined(scope).into());
+    let loc = get_prop(scope, w, "location").unwrap_or_else(|| v8::undefined(scope).into());
+    let par = get_prop(scope, w, "parent")
+        .filter(|v| v.boolean_value(scope))
+        .unwrap_or_else(|| global.into());
+    let fe = get_prop(scope, w, "frameElement").unwrap_or_else(|| v8::null(scope).into());
+    let hist = get_prop(scope, w, "history")
+        .filter(|v| v.boolean_value(scope))
+        .or_else(|| get_prop(scope, global, "history"))
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let win_view = event_target_for_iframe_win(scope, global, w);
+    let argv = [
+        win_view.into(),
+        d,
+        win_view.into(),
+        loc,
+        win_view.into(),
+        par,
+        global.into(),
+        fe,
+        win_view.into(),
+        hist,
+        scope_arg,
+        code,
+    ];
+    helper.call(scope, win_view.into(), &argv)
+}
+
+pub(super) fn is_iframe_win_live(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) -> bool {
+    if get_prop(scope, win, "closed").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    let Some(fe) = get_prop(scope, win, "frameElement")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return true;
+    };
+    if get_prop(scope, fe, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        return true;
+    }
+    let mut cur = get_prop(scope, fe, "parentNode");
+    for _ in 0..512 {
+        let Some(cv) = cur.filter(|v| v.is_object() && !v.is_null()) else {
+            break;
+        };
+        let Ok(co) = Local::<v8::Object>::try_from(cv) else {
+            break;
+        };
+        if get_prop(scope, co, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+            return true;
+        }
+        cur = get_prop(scope, co, "parentNode");
+    }
+    false
 }

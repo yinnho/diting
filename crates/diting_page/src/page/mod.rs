@@ -189,6 +189,13 @@ pub struct Page {
     /// Box-tree posture. `Mock` until a face that paints or hits real
     /// geometry opts into `OnDemand`. Replayed onto each new realm.
     layout_policy: LayoutPolicy,
+    /// Process-level `--hide-scrollbars` posture captured when the page opened.
+    pub(super) default_scrollbars_hidden: bool,
+    /// Pending CDP `Emulation.setScrollbarsHidden` override, applied on the
+    /// next navigation commit to match Chromium's document-scoped activation.
+    pub(super) emulated_scrollbars_hidden: bool,
+    /// Effective scrollbar-hidden posture active on the current committed document.
+    pub(super) committed_scrollbars_hidden: bool,
     /// Optional per-task V8 watchdog budget for bounded event-loop pumps,
     /// replayed onto each new realm. `None` keeps `PUMP_TASK_WATCHDOG_MS`
     /// (5 minutes for interactive sessions); stateless `/fetch` lowers it so
@@ -448,6 +455,7 @@ pub struct Page {
 impl Page {
     pub fn new(id: String, context: Arc<BrowserContext>) -> Self {
         let http_client = context.http_client.clone();
+        let default_scrollbars_hidden = crate::default_scrollbars_hidden();
         // Chromium convention: the main frame's frameId == the targetId.
         // Playwright's frame manager looks up the main frame by targetId
         // (via target._targetInfo.targetId), so any divergence here makes
@@ -484,6 +492,9 @@ impl Page {
             suspended_console: Vec::new(),
             viewport_override: None,
             layout_policy: LayoutPolicy::Mock,
+            default_scrollbars_hidden,
+            emulated_scrollbars_hidden: false,
+            committed_scrollbars_hidden: default_scrollbars_hidden,
             pump_task_watchdog_ms: None,
             dpr_override: None,
             screen_override: None,

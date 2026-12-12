@@ -87,6 +87,10 @@ impl Page {
         // The realm swap IS the navigation's commit point: from here on,
         // the live document is the new one (init_js runs once the response
         // arrived and parsed — #101's phase evidence).
+        if self.realm_epoch == 0 || self.navigation_epoch != self.realm_epoch {
+            self.committed_scrollbars_hidden =
+                self.default_scrollbars_hidden || self.emulated_scrollbars_hidden;
+        }
         self.realm_epoch = self.navigation_epoch;
         self.nav_progress.note_committed();
 
@@ -147,6 +151,7 @@ impl Page {
         self.document = doc.clone();
         rt.attach_document(doc);
         rt.adopt_layout_policy(self.layout_policy);
+        rt.set_scrollbars_hidden(self.committed_scrollbars_hidden);
         if let Some(ms) = self.pump_task_watchdog_ms {
             rt.set_pump_task_watchdog_ms(ms);
         }

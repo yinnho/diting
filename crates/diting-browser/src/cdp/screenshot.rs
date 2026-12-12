@@ -365,6 +365,7 @@ struct IframeComposite {
     ch: f64,
     scale_x: f64,
     html: String,
+    root_nid: Option<u32>,
 }
 
 async fn collect_visible_iframes(
@@ -378,6 +379,7 @@ async fn collect_visible_iframes(
   if (!list || !list.length) return [];
   var out = [];
   var sx = window.scrollX || 0, sy = window.scrollY || 0;
+  var rawFn = globalThis._domRaw || globalThis.__diting_domRaw || null;
   for (var i = 0; i < list.length; i++) {{
     var f = list[i];
     var doc = null;
@@ -385,9 +387,9 @@ async fn collect_visible_iframes(
     if (!doc || !doc.documentElement) continue;
     var nid = f._nid;
     var g = null;
-    if (nid !== undefined && nid !== null && typeof _domRaw === 'function') {{
+    if (nid !== undefined && nid !== null && typeof rawFn === 'function') {{
       try {{
-        var raw = _domRaw('iframe_host_geom', String(nid), '');
+        var raw = rawFn('iframe_host_geom', String(nid), '');
         g = typeof raw === 'string' ? JSON.parse(raw) : raw;
       }} catch (_) {{}}
     }}
@@ -413,7 +415,10 @@ async fn collect_visible_iframes(
     if (cw <= 0 || ch <= 0) continue;
     var html = doc.documentElement.outerHTML || '';
     if (!html) continue;
-    out.push({{ x: x, y: y, cw: cw, ch: ch, scx: scx, html: html }});
+    var idoc = f._iframeDoc || doc;
+    var rEl = (idoc && idoc._root) || doc.documentElement;
+    var rnid = (rEl && rEl._nid !== undefined && rEl._nid !== null) ? rEl._nid : null;
+    out.push({{ x: x, y: y, cw: cw, ch: ch, scx: scx, html: html, rootNid: rnid }});
   }}
   return out;
 }})()"#
@@ -437,12 +442,22 @@ async fn collect_visible_iframes(
                 ch: item.get("ch")?.as_f64()?,
                 scale_x: item.get("scx").and_then(Value::as_f64).unwrap_or(1.0),
                 html: item.get("html")?.as_str()?.to_string(),
+                root_nid: item
+                    .get("rootNid")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as u32),
             })
         })
         .collect()
 }
 
-fn render_and_blit_iframes(base: &mut DecodedImage, iframes: &[IframeComposite], scale: f64) {
+async fn render_and_blit_iframes(
+    engine_session: &str,
+    base: &mut DecodedImage,
+    iframes: &[IframeComposite],
+    whole_document: bool,
+    scale: f64,
+) {
     let fonts = diting::diting_fonts::font_book();
     let mut rgba = base.rgba.as_ref().clone();
     let bw = base.width as usize;
@@ -451,60 +466,83 @@ fn render_and_blit_iframes(base: &mut DecodedImage, iframes: &[IframeComposite],
         let cw = (ifr.cw as f32).clamp(1.0, 4096.0);
         let ch = (ifr.ch as f32).clamp(1.0, 4096.0);
         let eff_scale = ((scale * ifr.scale_x) as f32).clamp(0.1, 4.0);
-        let dev_w = ((cw * eff_scale).round() as usize).clamp(1, 4096);
-        let dev_h = ((ch * eff_scale).round() as usize).clamp(1, 4096);
-        let tree = diting::diting_dom::tree_sink::parse_html(&ifr.html);
-        let mut css = String::new();
-        if let Ok(style_els) = tree.query_selector_all("style") {
-            for el in style_els {
-                css.push_str(&tree.text_content(el));
-                css.push('\n');
+        let live_subdoc = if !whole_document {
+            if let Some(root_nid) = ifr.root_nid {
+                send_command(engine_session, |reply| SessionCommand::SubdocRaster {
+                    root_nid,
+                    width: cw,
+                    height: ch,
+                    scale: eff_scale,
+                    reply,
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
             }
-        }
-        let rules = diting::diting_css::parse_stylesheet_for(
-            &css,
-            (cw, ch),
-            diting::diting_css::CssMediaType::Screen,
-        );
-        let styles = diting::diting_layout::compute_styles(&tree, &rules, (cw, ch));
-        let (_rects, items) = diting::diting_layout::without_classic_scrollbars(|| {
-            diting::diting_layout::layout_dom_with_paint(&tree, &styles, &fonts, cw, ch)
-        });
-        let mut canvas =
-            diting::diting_layout::paint::Canvas::new_filled(dev_w, dev_h, [0, 0, 0, 0]);
-        if (eff_scale - 1.0).abs() > f32::EPSILON {
-            let scaled = diting::diting_layout::paint::scale_items(&items, eff_scale);
-            diting::diting_layout::paint::execute(&scaled, &fonts, &mut canvas);
         } else {
-            diting::diting_layout::paint::execute(&items, &fonts, &mut canvas);
-        }
+            None
+        };
+        let (sub_w, sub_h, sub_data) = if let Some((w, h, data)) = live_subdoc {
+            (w as usize, h as usize, data)
+        } else {
+            let dev_w = ((cw * eff_scale).round() as usize).clamp(1, 4096);
+            let dev_h = ((ch * eff_scale).round() as usize).clamp(1, 4096);
+            let tree = diting::diting_dom::tree_sink::parse_html(&ifr.html);
+            let mut css = String::new();
+            if let Ok(style_els) = tree.query_selector_all("style") {
+                for el in style_els {
+                    css.push_str(&tree.text_content(el));
+                    css.push('\n');
+                }
+            }
+            let rules = diting::diting_css::parse_stylesheet_for(
+                &css,
+                (cw, ch),
+                diting::diting_css::CssMediaType::Screen,
+            );
+            let styles = diting::diting_layout::compute_styles(&tree, &rules, (cw, ch));
+            let (_rects, items) = diting::diting_layout::without_classic_scrollbars(|| {
+                diting::diting_layout::layout_dom_with_paint(&tree, &styles, &fonts, cw, ch)
+            });
+            let mut canvas =
+                diting::diting_layout::paint::Canvas::new_filled(dev_w, dev_h, [0, 0, 0, 0]);
+            if (eff_scale - 1.0).abs() > f32::EPSILON {
+                let scaled = diting::diting_layout::paint::scale_items(&items, eff_scale);
+                diting::diting_layout::paint::execute(&scaled, &fonts, &mut canvas);
+            } else {
+                diting::diting_layout::paint::execute(&items, &fonts, &mut canvas);
+            }
+            (canvas.width, canvas.height, canvas.data)
+        };
         let dst_x0 = (ifr.x * scale).round() as isize;
         let dst_y0 = (ifr.y * scale).round() as isize;
-        for sy in 0..canvas.height {
+        for sy in 0..sub_h {
             let dy = dst_y0 + sy as isize;
             if dy < 0 || (dy as usize) >= bh {
                 continue;
             }
-            for sx in 0..canvas.width {
+            for sx in 0..sub_w {
                 let dx = dst_x0 + sx as isize;
                 if dx < 0 || (dx as usize) >= bw {
                     continue;
                 }
-                let si = (sy * canvas.width + sx) * 4;
-                let sa = canvas.data[si + 3] as u16;
+                let si = (sy * sub_w + sx) * 4;
+                let sa = sub_data[si + 3] as u16;
                 if sa == 0 {
                     continue;
                 }
                 let di = (dy as usize * bw + dx as usize) * 4;
                 if sa == 255 {
-                    rgba[di..di + 4].copy_from_slice(&canvas.data[si..si + 4]);
+                    rgba[di..di + 4].copy_from_slice(&sub_data[si..si + 4]);
                 } else {
                     let inv = 255 - sa;
-                    rgba[di] = ((canvas.data[si] as u16 * sa + rgba[di] as u16 * inv) / 255) as u8;
+                    rgba[di] = ((sub_data[si] as u16 * sa + rgba[di] as u16 * inv) / 255) as u8;
                     rgba[di + 1] =
-                        ((canvas.data[si + 1] as u16 * sa + rgba[di + 1] as u16 * inv) / 255) as u8;
+                        ((sub_data[si + 1] as u16 * sa + rgba[di + 1] as u16 * inv) / 255) as u8;
                     rgba[di + 2] =
-                        ((canvas.data[si + 2] as u16 * sa + rgba[di + 2] as u16 * inv) / 255) as u8;
+                        ((sub_data[si + 2] as u16 * sa + rgba[di + 2] as u16 * inv) / 255) as u8;
                     rgba[di + 3] = 255;
                 }
             }
@@ -528,7 +566,7 @@ async fn composite_iframes_base64(
         .map_err(|err| format!("{METHOD}: the capture is not valid base64: {err}"))?;
     let mut image =
         decode_png(&png).ok_or_else(|| format!("{METHOD}: the capture is not a png"))?;
-    render_and_blit_iframes(&mut image, &iframes, scale);
+    render_and_blit_iframes(engine_session, &mut image, &iframes, whole_document, scale).await;
     encoded(image)
 }
 
@@ -580,7 +618,7 @@ pub(super) async fn capture_viewport_rgba(
         decode_png(&png).ok_or_else(|| Failure::from(format!("{METHOD}: invalid png")))?;
     let iframes = collect_visible_iframes(&engine_session, false).await;
     if !iframes.is_empty() {
-        render_and_blit_iframes(&mut image, &iframes, dpr);
+        render_and_blit_iframes(&engine_session, &mut image, &iframes, false, dpr).await;
     }
     Ok(ScreencastSnapshot {
         image,

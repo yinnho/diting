@@ -103,11 +103,8 @@ pub(super) fn query_client_offset_geom(
     el: Local<'_, v8::Object>,
     need_offset_parent: bool,
 ) -> Option<[f64; 6]> {
-    if is_iframe_doc_fast(scope, global, el) {
-        return None;
-    }
     let nid = nid_i32(scope, el)?;
-    let op_arg = if need_offset_parent {
+    let mut op_arg = if need_offset_parent {
         call_global(scope, global, "_ditingOffsetParent", &[el.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|o| nid_i32(scope, o))
@@ -116,6 +113,18 @@ pub(super) fn query_client_offset_geom(
     } else {
         String::new()
     };
+    if is_iframe_doc_fast(scope, global, el) {
+        let ivp_s = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|ivp| get_prop(scope, ivp, "arg"))
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))?;
+        if ivp_s.is_empty() {
+            return None;
+        }
+        op_arg.push('@');
+        op_arg.push_str(&ivp_s);
+    }
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "client_offset_geom");
     let a1 = v8_str(tc, &nid.to_string());
@@ -150,8 +159,11 @@ fn root_scroller<'s>(
         .and_then(|v| v.to_string(scope))
         .is_some_and(|s| s.to_rust_string_lossy(scope) == "BODY");
     if is_body {
-        if let Some(root) = get_prop(scope, global, "document")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let doc = get_prop(scope, el, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .or_else(|| get_prop(scope, global, "document"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if let Some(root) = doc
             .and_then(|d| get_prop(scope, d, "documentElement"))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -598,13 +610,21 @@ fn scroll_max<'s>(
     if is_root {
         let sc = root_scroller(scope, global, el);
         let ext = el_scroll_extent(scope, global, sc, axis_w)?;
-        return Some((ext - win_dim(scope, global, axis_w)).max(0.0));
+        let base = if is_iframe_doc_fast(scope, global, sc) {
+            el_extent(scope, global, sc, axis_w, 0.0)
+        } else {
+            win_dim(scope, global, axis_w)
+        };
+        let cli = (base - viewport_bar(scope, global, sc, axis_w)).max(0.0);
+        return Some((ext - cli).max(0.0));
     }
     if !is_native_scroll_container(scope, global, el) {
         return None;
     }
     let ext = el_scroll_extent(scope, global, el, axis_w)?;
-    let cli = el_extent(scope, global, el, axis_w, 0.0);
+    let cli = query_client_offset_geom(scope, global, el, false)
+        .map(|g| if axis_w { g[2] } else { g[3] })
+        .unwrap_or_else(|| el_extent(scope, global, el, axis_w, 0.0));
     Some((ext - cli).max(0.0))
 }
 
@@ -805,8 +825,8 @@ unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallbackInfo) {
     } else {
         "op_get_scroll_x"
     };
-    let is_vp = is_viewport_root(scope, t);
-    let ir = v8::Boolean::new(scope, is_vp);
+    let is_main_vp = is_viewport_root(scope, t) && !is_iframe_doc_fast(scope, global, t);
+    let ir = v8::Boolean::new(scope, is_main_vp);
     if let Some(ops) = ops_obj(scope, global) {
         if let Some(v) = call_method(scope, ops, op, &[nid, ir.into()]) {
             rv.set(v);
@@ -839,8 +859,8 @@ unsafe extern "C" fn cb_el_scroll_pos_set(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let is_root = is_viewport_root(scope, this);
-    if let Some(mx) = scroll_max(scope, global, this, is_root, is_x) {
+    let is_vp = is_viewport_root(scope, this);
+    if let Some(mx) = scroll_max(scope, global, this, is_vp, is_x) {
         nv = nv.min(mx);
     }
     let nid = nid_val(scope, this);
@@ -852,7 +872,8 @@ unsafe extern "C" fn cb_el_scroll_pos_set(info: *const FunctionCallbackInfo) {
     } else {
         "op_set_scroll_y"
     };
-    let ir = v8::Boolean::new(scope, is_root);
+    let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, this);
+    let ir = v8::Boolean::new(scope, is_main_vp);
     let nv_js = v8::Number::new(scope, nv);
     let changed = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, op, &[nid, ir.into(), nv_js.into()]))

@@ -510,7 +510,7 @@ impl SessionManager {
         let snap = shared.state.lock().ok()?.clone();
         let frame = snap.frame.as_ref()?;
         let scale = super::screenshot::resolve_dpr(dpr);
-        if frame.sig.7 != scale {
+        if frame.sig.8 != scale {
             return None;
         }
         Some(Ok(super::screenshot::cached_frame_json(

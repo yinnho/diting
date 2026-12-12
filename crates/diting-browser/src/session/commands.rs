@@ -57,6 +57,8 @@ pub enum EmulateOp {
     },
     /// `Emulation.clearDeviceMetricsOverride`.
     ClearDeviceMetrics,
+    /// `Emulation.setScrollbarsHidden`.
+    ScrollbarsHidden { hidden: bool },
 }
 
 /// The answer to [`SessionCommand::NavigateCdp`]: how the navigation
@@ -689,7 +691,19 @@ pub enum SessionCommand {
         op: CdpCookieOp,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    /// Rasterize a live `<iframe>` subdocument for `Page.captureScreenshot`.
+    #[cfg(feature = "screenshot")]
+    SubdocRaster {
+        root_nid: u32,
+        width: f32,
+        height: f32,
+        scale: f32,
+        reply: SubdocRasterReply,
+    },
 }
+
+#[cfg(feature = "screenshot")]
+pub type SubdocRasterReply = oneshot::Sender<Result<Option<(u32, u32, Vec<u8>)>, String>>;
 
 #[derive(Debug, Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]

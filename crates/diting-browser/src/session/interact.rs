@@ -681,6 +681,63 @@ globalThis.__diting_pressActive = globalThis.__diting_pressActive || function(el
 // multi latches once a gesture ever holds 2+ fingers and kills the tap
 // click (a pinch release must not click). All points share the first
 // listed point's hit target — per-point targets are future polish.
+globalThis.__diting_scrollbarMouseDown = globalThis.__diting_scrollbarMouseDown || function(x, y) {
+  try {
+    var rawFn = globalThis._domRaw || globalThis.__diting_domRaw;
+    if (!isFinite(x) || !isFinite(y) || typeof rawFn !== "function") return false;
+    var doc = document, win = globalThis, lx = x, ly = y, ivpArg = "";
+    var applyHit = function(el, isRoot, winRef, raw) {
+      if (!raw || raw === "null") return false;
+      var h = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (!h || h.length < 2) return false;
+      if (h[0] === 0) {
+        if (isRoot && winRef && typeof winRef.scrollTo === "function") {
+          winRef.scrollTo(h[1], winRef.scrollY || 0);
+        } else {
+          el.scrollLeft = h[1];
+        }
+      } else if (h[0] === 1) {
+        if (isRoot && winRef && typeof winRef.scrollTo === "function") {
+          winRef.scrollTo(winRef.scrollX || 0, h[1]);
+        } else {
+          el.scrollTop = h[1];
+        }
+      }
+      return true;
+    };
+    for (var depth = 0; depth < 8; depth++) {
+      var de = doc && doc.documentElement;
+      if (de && de._nid != null) {
+        var r0 = rawFn("scrollbar_hit", String(de._nid), lx + "," + ly + "@" + ivpArg);
+        if (applyHit(de, true, win, r0)) return true;
+      }
+      var el = (doc && doc.elementFromPoint) ? doc.elementFromPoint(lx, ly) : null;
+      for (var cur = el; cur && cur !== de; cur = cur.parentElement) {
+        if (cur._nid != null) {
+          var r1 = rawFn("scrollbar_hit", String(cur._nid), lx + "," + ly + "@" + ivpArg);
+          if (applyHit(cur, false, win, r1)) return true;
+        }
+      }
+      if (!el || el.localName !== "iframe") break;
+      var idoc = el._iframeDoc || null;
+      if (!idoc || !idoc.documentElement) break;
+      var ivp = (typeof _ditingIframeViewport === "function") ? _ditingIframeViewport(idoc.documentElement) : null;
+      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!rect) break;
+      var cs = (typeof getComputedStyle === "function") ? getComputedStyle(el) : null;
+      var bl = cs ? (parseFloat(cs.borderLeftWidth) || 0) : 0;
+      var bt = cs ? (parseFloat(cs.borderTopWidth) || 0) : 0;
+      var pl = cs ? (parseFloat(cs.paddingLeft) || 0) : 0;
+      var pt = cs ? (parseFloat(cs.paddingTop) || 0) : 0;
+      lx -= rect.left + bl + pl;
+      ly -= rect.top + bt + pt;
+      ivpArg = (ivp && ivp.arg) ? String(ivp.arg) : (Math.round(rect.width) + "x" + Math.round(rect.height));
+      win = el._iframeWin || null;
+      doc = idoc;
+    }
+  } catch (_e) {}
+  return false;
+};
 globalThis.__diting_touchDispatch = globalThis.__diting_touchDispatch || function(kind, pts) {
   if (!pts || !pts.length) return;
   var S = globalThis.__diting_touch || (globalThis.__diting_touch = {active:{}, multi:false});

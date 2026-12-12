@@ -506,6 +506,15 @@ pub(super) fn session_thread(
                         SessionCommand::Page { op, reply } => actor.on_page_op(op, reply).await,
                         SessionCommand::PageMetrics { reply } => actor.on_page_metrics(reply).await,
                         SessionCommand::CdpCookies { op, reply } => actor.on_cdp_cookies(op, reply),
+                        #[cfg(feature = "screenshot")]
+                        SessionCommand::SubdocRaster { root_nid, width, height, scale, reply } => {
+                            let out = actor
+                                .page
+                                .inner
+                                .subdoc_band_frame_dpr(root_nid, (width, height), scale)
+                                .map(|f| (f.width, f.height, f.rgba));
+                            let _ = reply.send(Ok(out));
+                        }
                         SessionCommand::Url { reply } => actor.on_url(reply).await,
                         SessionCommand::Storage { reply } => actor.on_storage(reply).await,
                         SessionCommand::Console { filter, reply } => actor.on_console(filter, reply).await,
@@ -765,7 +774,7 @@ impl SessionActor {
                                         // selector, different dpr) needs the
                                         // page and parks like everything else.
                                         let scale = crate::session::screenshot::resolve_dpr(dpr);
-                                        match nav_frame.as_ref().filter(|f| f.sig.7 == scale) {
+                                        match nav_frame.as_ref().filter(|f| f.sig.8 == scale) {
                                             Some(f) => {
                                                 let _ = reply.send(Ok(crate::session::screenshot::cached_frame_json(&nav_frame_url, f.width, f.height, &f.png)));
                                             }

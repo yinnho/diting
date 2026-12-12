@@ -57,6 +57,10 @@ pub(crate) fn mouse_down_js(
     let (alt_key, ctrl_key, meta_key, shift_key) = modifier_flags(modifiers);
     format!(
         "(function() {{\
+            if ({button_code} === 0 && globalThis.__diting_scrollbarMouseDown && globalThis.__diting_scrollbarMouseDown({x},{y})) {{\
+                globalThis.__diting_mouse_down = {{scrollbar:true,button:0}};\
+                return;\
+            }}\
             var hit = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget({x},{y}) : null;\
             var target = (hit && hit.el) || globalThis.__diting_click_target || document.activeElement || document.body;\
             if (!target) return;\
@@ -129,6 +133,7 @@ pub(crate) fn mouse_up_js(
             var ex = hit ? hit.x : {x}, ey = hit ? hit.y : {y};\
             var down = globalThis.__diting_mouse_down;\
             globalThis.__diting_mouse_down = null;\
+            if (down && down.scrollbar) return;\
             if (globalThis.__diting_hoverMove) globalThis.__diting_hoverMove(hit ? hit.el : null, ex, ey);\
             if (globalThis.__diting_pressActive) globalThis.__diting_pressActive(null);\
             globalThis.__diting_inFrameScope(globalThis.__diting_frameScopeOf(target), function(win) {{\

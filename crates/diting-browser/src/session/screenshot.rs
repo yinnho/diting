@@ -297,6 +297,7 @@ pub(super) async fn screenshot(
             page.inner.realm_gen(),
             page.inner.dom_epoch(),
             page.inner.layout_rev(),
+            page.inner.scroll_gen(),
             sx,
             sy,
             vw,

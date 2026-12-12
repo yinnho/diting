@@ -752,6 +752,7 @@ const PAGE_CHANNEL: &[&str] = &[
     "Network.setUserAgentOverride",
     "Emulation.setDeviceMetricsOverride",
     "Emulation.clearDeviceMetricsOverride",
+    "Emulation.setScrollbarsHidden",
     "Page.addScriptToEvaluateOnNewDocument",
     "Page.removeScriptToEvaluateOnNewDocument",
     "Page.getLayoutMetrics",
@@ -1134,6 +1135,12 @@ async fn forward(
         ) {
             return emulation_extra::handle_device_metrics(
                 &hub, session, &frame_id, &engine, method, &params,
+            )
+            .await;
+        }
+        if method == "Emulation.setScrollbarsHidden" {
+            return emulation_extra::handle_scrollbars_hidden(
+                &hub, session, &frame_id, &engine, &params,
             )
             .await;
         }

@@ -451,14 +451,27 @@ pub fn install_console_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 // 4. scroll_family.js
 // ============================================================================
 
+fn scroll_doc_and_root<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    win_obj: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    let doc = get_prop(scope, win_obj, "document")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, global, "document"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let root = get_prop(scope, doc, "scrollingElement")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, doc, "documentElement"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    Some((doc, root))
+}
+
 fn scroll_root<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let doc_v = get_prop(scope, global, "document")?;
-    let doc = Local::<v8::Object>::try_from(doc_v).ok()?;
-    let se = get_prop(scope, doc, "scrollingElement")?;
-    Local::<v8::Object>::try_from(se).ok()
+    scroll_doc_and_root(scope, global, global).map(|(_, root)| root)
 }
 
 fn num_or_zero(scope: &mut v8::PinScope<'_, '_>, v: Option<Local<'_, v8::Value>>) -> f64 {
@@ -479,16 +492,18 @@ fn num_prop_or_zero(
     num_or_zero(scope, v)
 }
 
-fn do_window_scroll(
+pub(super) fn do_window_scroll_on(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
+    win_obj: Local<'_, v8::Object>,
     x: Local<'_, v8::Value>,
     y: Local<'_, v8::Value>,
     relative: bool,
 ) {
-    let Some(root) = scroll_root(scope, global) else {
+    let Some((doc, root)) = scroll_doc_and_root(scope, global, win_obj) else {
         return;
     };
+    let is_main = win_obj.strict_equals(global.into());
     let before_left = num_prop_or_zero(scope, root, "scrollLeft");
     let before_top = num_prop_or_zero(scope, root, "scrollTop");
 
@@ -501,7 +516,7 @@ fn do_window_scroll(
         (x, y)
     };
 
-    if relative {
+    if relative && is_main {
         let dx_req = num_or_zero(scope, Some(left_v));
         let dy_req = num_or_zero(scope, Some(top_v));
         if super::event_hooks_d1j::consume_wheel_container_scroll(scope, global, dx_req, dy_req) {
@@ -541,17 +556,32 @@ fn do_window_scroll(
     }
     super::intersection_api::schedule_intersection_recheck(scope, global);
 
+    let win_et = if is_main {
+        Local::new(scope, global)
+    } else {
+        super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win_obj)
+    };
+    let targets = v8::Array::new(scope, 2);
+    let _ = targets.set_index(scope, 0, doc.into());
+    let _ = targets.set_index(scope, 1, win_et.into());
+
     if let Some(cb) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
-         _args: v8::FunctionCallbackArguments<'_>,
+         args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue<'_>| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
+            let arr = Local::<v8::Array>::try_from(args.data()).ok();
+            let doc = arr
+                .and_then(|a| a.get_index(tc, 0))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let win_target = arr
+                .and_then(|a| a.get_index(tc, 1))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .unwrap_or(global);
             let ev_ctor =
                 get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok());
             if let Some(ctor) = ev_ctor {
-                let doc = get_prop(tc, global, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                 let scroll_s = v8_str(tc, "scroll");
                 let no_bub = v8::Object::new(tc);
                 let f = v8::Boolean::new(tc, false);
@@ -562,7 +592,7 @@ fn do_window_scroll(
                     }
                 }
                 if let Some(ev) = ctor.new_instance(tc, &[scroll_s.into(), no_bub.into()]) {
-                    let _ = call_method(tc, global, "dispatchEvent", &[ev.into()]);
+                    let _ = call_method(tc, win_target, "dispatchEvent", &[ev.into()]);
                 }
                 if let Some(d) = doc {
                     let se_s = v8_str(tc, "scrollend");
@@ -579,11 +609,22 @@ fn do_window_scroll(
             }
         },
     )
+    .data(targets.into())
     .build(scope)
     {
         let zero = v8::Integer::new(scope, 0);
         let _ = call_global(scope, global, "setTimeout", &[cb.into(), zero.into()]);
     }
+}
+
+fn do_window_scroll(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    x: Local<'_, v8::Value>,
+    y: Local<'_, v8::Value>,
+    relative: bool,
+) {
+    do_window_scroll_on(scope, global, global, x, y, relative);
 }
 
 pub(super) unsafe extern "C" fn cb_scroll_to(info: *const FunctionCallbackInfo) {

@@ -182,6 +182,7 @@ fn first_unknown_flag(args: &[String]) -> Option<String> {
     const KNOWN: &[&str] = &[
         "--allow-file-access",
         "--allow-private-network",
+        "--hide-scrollbars",
         "--panel",
         "--version",
         "-V",
@@ -222,6 +223,7 @@ FLAGS:
     --allow-private-network   permit fetches to private/loopback ranges
     --allow-file-access       permit file:// fetches
     --allow-network <CIDRS>   comma-separated allowed network ranges
+    --hide-scrollbars         suppress classic scrollbars by default
     --font-dir <DIR>          extra font fallback directory (screenshot builds)
     --panel                   paint straight to the phone's DRM glass (screenshot builds)
     --version, -V             print version and exit
@@ -337,6 +339,13 @@ async fn main() -> anyhow::Result<()> {
     if args.contains(&"--allow-private-network".to_string()) {
         diting::diting_net::client::set_allow_private_network(true);
         tracing::info!("private-network fetch enabled (--allow-private-network)");
+    }
+    let env_hide_scrollbars = std::env::var("DITING_HIDE_SCROLLBARS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if args.iter().any(|a| a == "--hide-scrollbars") || env_hide_scrollbars {
+        diting::diting_browser::set_default_scrollbars_hidden(true);
+        tracing::info!("classic scrollbars hidden by default (--hide-scrollbars)");
     }
     if let Some(pos) = args.iter().position(|a| a == "--allow-network") {
         let spec = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("");
@@ -1043,7 +1052,7 @@ mod tests {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(first_unknown_flag(&a(&["diting"])), None);
         assert_eq!(
-            first_unknown_flag(&a(&["diting", "--panel", "--version"])),
+            first_unknown_flag(&a(&["diting", "--panel", "--hide-scrollbars", "--version"])),
             None
         );
         assert_eq!(

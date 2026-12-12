@@ -263,162 +263,7 @@ fn get_or_create_iframe_globals_installer<'s>(
     Some(f)
 }
 
-pub(super) fn get_or_create_iframe_scope_proxy<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    win: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let wm = match get_prop(scope, global, "__diting_iframeScopeWm")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        Some(m) => m,
-        None => {
-            let m = new_weak_map(scope, global)?;
-            install_hidden_val(scope, global, "__diting_iframeScopeWm", m.into());
-            m
-        }
-    };
-    if let Some(existing) =
-        wm_get(scope, wm, win.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        return Some(existing);
-    }
-    let factory = match get_prop(scope, global, "__diting_mkIframeScopeProxy")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        Some(f) => f,
-        None => {
-            let fc = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-            let src = r#"
-                const objProto = Object.prototype;
-                const getOwnDesc = Object.getOwnPropertyDescriptor;
-                const proto = Object.getPrototypeOf(win);
-                return new Proxy(win, {
-                    has(t, k) {
-                        const d = getOwnDesc(t, k);
-                        if (d && !d.configurable) return true;
-                        if (k === 'eval') return false;
-                        if (typeof k === 'symbol' || k in objProto) {
-                            return d !== undefined;
-                        }
-                        if (!Reflect.has(t, k)) return false;
-                        if (k === 'addEventListener' || k === 'removeEventListener' || k === 'dispatchEvent' || k === 'localStorage' || k === 'sessionStorage') {
-                            return true;
-                        }
-                        return !(k in host) || Reflect.get(t, k, t) !== host[k];
-                    },
-                    get(t, k) {
-                        if (k === 'window' || k === 'self' || k === 'frames' || k === 'globalThis') {
-                            return et;
-                        }
-                        const v = Reflect.get(t, k, t);
-                        if (typeof v === 'function' && proto && (k in proto) && !(k in objProto)) {
-                            if (k === 'addEventListener' || k === 'removeEventListener' || k === 'dispatchEvent') {
-                                return v.bind(et);
-                            }
-                            return v.bind(t);
-                        }
-                        return v;
-                    },
-                    set(t, k, v) {
-                        return Reflect.set(t, k, v, t);
-                    }
-                });
-            "#;
-            let params: [Local<v8::Value>; 4] = [
-                v8_str(scope, "win").into(),
-                v8_str(scope, "host").into(),
-                v8_str(scope, "et").into(),
-                v8_str(scope, src).into(),
-            ];
-            let f = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
-            install_hidden_val(scope, global, "__diting_mkIframeScopeProxy", f.into());
-            f
-        }
-    };
-    let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
-    let proxy = factory
-        .call(
-            scope,
-            global.into(),
-            &[win.into(), global.into(), win_et.into()],
-        )
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    wm_set(scope, wm, win.into(), proxy.into());
-    Some(proxy)
-}
-
-pub(super) fn eval_code_in_iframe_window<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    w: Local<'_, v8::Object>,
-    code: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let helper = match get_prop(scope, global, "__diting_iframeEvalHelper")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        Some(h) => h,
-        None => {
-            // Compile lazily in the live isolate (never during SnapshotCreator):
-            // V8 snapshot-serialized direct-eval functions leave a dangling weak
-            // eval_scope_info slot that aborts at runtime.
-            let fc = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-            let params: [Local<v8::Value>; 13] = [
-                v8_str(scope, "window").into(),
-                v8_str(scope, "document").into(),
-                v8_str(scope, "self").into(),
-                v8_str(scope, "location").into(),
-                v8_str(scope, "frames").into(),
-                v8_str(scope, "parent").into(),
-                v8_str(scope, "top").into(),
-                v8_str(scope, "frameElement").into(),
-                v8_str(scope, "globalThis").into(),
-                v8_str(scope, "history").into(),
-                v8_str(scope, "__scope").into(),
-                v8_str(scope, "code").into(),
-                v8_str(scope, "with (__scope) { return eval(code); }").into(),
-            ];
-            let h = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
-            install_hidden_val(scope, global, "__diting_iframeEvalHelper", h.into());
-            h
-        }
-    };
-    let scope_arg: Local<v8::Value> = get_or_create_iframe_scope_proxy(scope, global, w)
-        .map(Into::into)
-        .unwrap_or_else(|| w.into());
-    let d = get_prop(scope, w, "document").unwrap_or_else(|| v8::undefined(scope).into());
-    let loc = get_prop(scope, w, "location").unwrap_or_else(|| v8::undefined(scope).into());
-    let par = get_prop(scope, w, "parent")
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| global.into());
-    let fe = get_prop(scope, w, "frameElement").unwrap_or_else(|| v8::null(scope).into());
-    let hist = get_prop(scope, w, "history")
-        .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, global, "history"))
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let win_view = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, w);
-    let argv = [
-        win_view.into(),
-        d,
-        win_view.into(),
-        loc,
-        win_view.into(),
-        par,
-        global.into(),
-        fe,
-        win_view.into(),
-        hist,
-        scope_arg,
-        code,
-    ];
-    helper.call(scope, win_view.into(), &argv)
-}
+pub(super) use super::iframe_proxy_d1n::{eval_code_in_iframe_window, is_iframe_win_live};
 
 // data: win
 unsafe extern "C" fn cb_iframe_win_eval(info: *const FunctionCallbackInfo) {
@@ -502,7 +347,7 @@ unsafe extern "C" fn cb_iframe_win_function(info: *const FunctionCallbackInfo) {
     }
 }
 
-// data: [orig_getter_fn_or_null, is_secure_bool]
+// data: [orig_getter_fn_or_null, kind_i32] (0=isSecureContext, 1=scrollX/pageXOffset, 2=scrollY/pageYOffset)
 unsafe extern "C" fn cb_iframe_win_forced_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -515,20 +360,42 @@ unsafe extern "C" fn cb_iframe_win_forced_get(info: *const FunctionCallbackInfo)
     else {
         return;
     };
-    let is_sec = cfg
+    let kind = cfg
         .get_index(scope, 1)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    if is_sec {
-        if let Some(gf) = cfg
-            .get_index(scope, 0)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            if let Some(r) = gf.call(scope, global.into(), &[]) {
-                rv.set(r);
-                return;
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    match kind {
+        0 => {
+            if let Some(gf) = cfg
+                .get_index(scope, 0)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                if let Some(r) = gf.call(scope, global.into(), &[]) {
+                    rv.set(r);
+                    return;
+                }
             }
         }
+        1 | 2 => {
+            let this = args.this();
+            if let Some(doc) = get_prop(scope, this, "document")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let root = get_prop(scope, doc, "scrollingElement")
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .or_else(|| get_prop(scope, doc, "documentElement"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                if let Some(r) = root {
+                    let prop = if kind == 1 { "scrollLeft" } else { "scrollTop" };
+                    if let Some(val) = get_prop(scope, r, prop) {
+                        rv.set(val);
+                        return;
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     rv.set(v8::Integer::new(scope, 0).into());
 }
@@ -846,12 +713,17 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                     tc.reset();
                 }
             } else {
-                let is_sec = k == "isSecureContext";
+                let kind = match k {
+                    "isSecureContext" => 0,
+                    "scrollX" | "pageXOffset" => 1,
+                    "scrollY" | "pageYOffset" => 2,
+                    _ => -1,
+                };
                 let cfg = v8::Array::new(scope, 2);
                 let orig_g = get_prop(scope, d, "get").unwrap_or_else(|| v8::null(scope).into());
-                let bs = v8::Boolean::new(scope, is_sec);
+                let kv = v8::Integer::new(scope, kind);
                 cfg.set_index(scope, 0, orig_g);
-                cfg.set_index(scope, 1, bs.into());
+                cfg.set_index(scope, 1, kv.into());
                 let gn = format!("get {k}");
                 if let Some(gf) =
                     make_native_fn(scope, cb_iframe_win_forced_get, &gn, 0, Some(cfg.into()))
@@ -1036,35 +908,6 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
 
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
-}
-
-fn is_iframe_win_live(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) -> bool {
-    if get_prop(scope, win, "closed").is_some_and(|v| v.boolean_value(scope)) {
-        return false;
-    }
-    let Some(fe) = get_prop(scope, win, "frameElement")
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return true;
-    };
-    if get_prop(scope, fe, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
-        return true;
-    }
-    let mut cur = get_prop(scope, fe, "parentNode");
-    for _ in 0..512 {
-        let Some(cv) = cur.filter(|v| v.is_object() && !v.is_null()) else {
-            break;
-        };
-        let Ok(co) = Local::<v8::Object>::try_from(cv) else {
-            break;
-        };
-        if get_prop(scope, co, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
-            return true;
-        }
-        cur = get_prop(scope, co, "parentNode");
-    }
-    false
 }
 
 unsafe extern "C" fn cb_post_msg_microtask(info: *const FunctionCallbackInfo) {
@@ -1325,6 +1168,16 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
             set_prop(scope, this, "closed", tr.into());
         }
         11 => {}
+        12 | 13 => {
+            super::window_console_scroll_d1f::do_window_scroll_on(
+                scope,
+                global,
+                this,
+                args.get(0),
+                args.get(1),
+                op == 13,
+            );
+        }
         _ => {}
     }
 }
@@ -1420,7 +1273,7 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         let wname = v8_str(scope, "_IframeWindow");
         let _ = global.delete(scope, wname.into());
 
-        let methods: [(&str, i32, i32); 13] = [
+        let methods: [(&str, i32, i32); 16] = [
             ("postMessage", 2, 0),
             ("setTimeout", 2, 1),
             ("clearTimeout", 1, 2),
@@ -1434,6 +1287,9 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             ("close", 0, 10),
             ("focus", 0, 11),
             ("blur", 0, 11),
+            ("scrollTo", 2, 12),
+            ("scroll", 2, 12),
+            ("scrollBy", 2, 13),
         ];
         for (name, len, op) in methods {
             let dv = v8::Integer::new(scope, op);

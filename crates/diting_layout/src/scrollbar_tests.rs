@@ -165,3 +165,27 @@ fn percent_height_root_resolves_against_the_reduced_viewport() {
     eprintln!("html {h:?} body {b:?} w {w:?}");
     assert_eq!((h.height, b.height, w.height), (585.0, 585.0, 292.5));
 }
+
+#[test]
+fn hidden_scrollbars_suppress_bars_while_preserving_stable_gutters() {
+    let r = crate::with_scrollbars_hidden(true, || {
+        run(&format!(
+            "{HEAD}<div style='width:100vw;height:2000px'></div>\
+             <div id=s style='width:200px;height:100px;overflow:scroll'><div id=sc style='width:100%;height:100%'></div></div>\
+             <div id=g style='width:200px;height:100px;overflow:scroll;scrollbar-gutter:stable both-edges'><div id=gc style='width:100%;height:100%'></div></div>"
+        ))
+    });
+    assert!(
+        !r.solved.used_scrollbars.contains_key(&r.id("html")),
+        "viewport bars suppressed"
+    );
+    assert_eq!(r.rect("html").width, 800.0);
+    assert!(r.used("#s").is_none(), "overflow:scroll bar suppressed");
+    assert_eq!((r.rect("#sc").width, r.rect("#sc").height), (200.0, 100.0));
+    let g = r
+        .used("#g")
+        .expect("stable both-edges gutter still reserves inline edges");
+    assert!(!g.vertical && !g.horizontal);
+    assert_eq!((g.left, g.right, g.bottom, g.top), (15.0, 15.0, 0.0, 0.0));
+    assert_eq!((r.rect("#gc").width, r.rect("#gc").height), (170.0, 100.0));
+}

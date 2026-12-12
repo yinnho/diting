@@ -154,6 +154,10 @@ impl JsRuntime {
         self.state.borrow_mut().set_layout_policy(policy);
     }
 
+    pub fn set_scrollbars_hidden(&self, hidden: bool) {
+        self.state.borrow().set_scrollbars_hidden(hidden);
+    }
+
     /// Take the session-history jump page JS queued (history.back/forward/
     /// go crossing a document boundary) — an absolute entry index.
     /// Non-consuming peek at [`Self::take_pending_history_jump`].
