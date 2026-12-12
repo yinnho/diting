@@ -466,6 +466,19 @@ pub(super) fn session_thread(
                         SessionCommand::NavigateHistoryCdp { index, reply } => actor.on_navigate_history_cdp(index, reply).await,
                         SessionCommand::NavigationHistory { reply } => actor.on_navigation_history(reply),
                         SessionCommand::SetPreload { scripts, reply } => actor.on_set_preload(scripts, reply).await,
+                        SessionCommand::SetNetWatch { rules, reply } => {
+                            let armed = actor.page.inner.net_watch.set_rules_json(&rules);
+                            let _ = reply.send(Ok(serde_json::json!({ "armed": armed })));
+                        }
+                        SessionCommand::NetWatchHits { drain, reply } => {
+                            actor.page.inner.sync_js_network_events();
+                            let hits = if drain {
+                                actor.page.inner.net_watch.take_hits_json()
+                            } else {
+                                actor.page.inner.net_watch.peek_hits_json()
+                            };
+                            let _ = reply.send(Ok(serde_json::json!({ "hits": hits })));
+                        }
                         SessionCommand::SetContent { html, reply } => actor.on_set_content(html, reply).await,
                         SessionCommand::State { reply } => actor.on_state(reply).await,
                         SessionCommand::Snapshot { reply } => actor.on_snapshot(reply).await,

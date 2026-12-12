@@ -208,6 +208,29 @@ impl Page {
         request_headers: &std::collections::HashMap<String, String>,
         body_size: usize,
     ) -> String {
+        self.net_watch.observe(url, status, None);
+        self.record_network_event_raw(
+            url,
+            method,
+            resource_type,
+            status,
+            response_headers,
+            request_headers,
+            body_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_network_event_raw(
+        &mut self,
+        url: &str,
+        method: &str,
+        resource_type: &str,
+        status: u16,
+        response_headers: &std::collections::HashMap<String, String>,
+        request_headers: &std::collections::HashMap<String, String>,
+        body_size: usize,
+    ) -> String {
         self.network_event_counter += 1;
         let request_id = format!("{}.{}", self.id, self.network_event_counter);
         let timestamp = std::time::SystemTime::now()
@@ -447,7 +470,8 @@ impl Page {
         request_headers: &std::collections::HashMap<String, String>,
         body: &[u8],
     ) -> String {
-        let request_id = self.record_network_event(
+        self.net_watch.observe(url, status, Some(body));
+        let request_id = self.record_network_event_raw(
             url,
             method,
             resource_type,
@@ -592,6 +616,7 @@ impl Page {
             None => return,
         };
         for ev in events {
+            self.net_watch.observe(&ev.url, ev.status, None);
             self.network_seq += 1;
             let resource_type = if ev.request_headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("sec-fetch-dest") && v.eq_ignore_ascii_case("font")

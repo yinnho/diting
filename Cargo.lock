@@ -743,6 +743,9 @@ dependencies = [
  "futures",
  "futures-util",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "icu_locale_core",
  "libc",
  "mimalloc",
@@ -1668,6 +1671,7 @@ dependencies = [
  "pin-project-lite",
  "smallvec",
  "tokio",
+ "want",
 ]
 
 [[package]]

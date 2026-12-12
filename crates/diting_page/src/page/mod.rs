@@ -26,6 +26,7 @@ mod markdown_live_dom;
 mod markdown_visibility;
 mod navigate;
 mod net;
+pub mod net_watch;
 mod parser_park;
 mod preload;
 mod pump;
@@ -266,6 +267,8 @@ pub struct Page {
     /// Downloads captured from `Content-Disposition: attachment` or `<a download>`.
     pub(crate) pending_downloads: Vec<PageDownload>,
     pub(crate) network_events: Vec<NetworkEvent>,
+    /// Generic session-scoped network watcher (`POST /session/:id/net-watch`).
+    pub net_watch: net_watch::NetWatch,
     /// Events of the outgoing document, carried across the per-navigation
     /// reset of `network_events`. Filled at the top of `navigate_single`.
     /// The live navigation's log is [`Page::navigation_record`]; this is
@@ -469,6 +472,7 @@ impl Page {
             history_reset_js_len: None,
             pending_downloads: Vec::new(),
             network_events: Vec::new(),
+            net_watch: net_watch::NetWatch::default(),
             carried_network_events: Vec::new(),
             carried_network_url: String::new(),
             navigation_epoch: 0,

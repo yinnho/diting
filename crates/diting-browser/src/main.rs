@@ -49,6 +49,7 @@ mod risk_markers;
 // actor face + flows + accounts), outputs (screenshot/video/pdf). The
 // re-exports below are exactly the names other modules consume at
 // `crate::` paths.
+mod plugins;
 mod release_mem;
 mod render;
 mod robots;
@@ -98,7 +99,8 @@ use routers::sessions::{
     session_cookie_trace_handler, session_cookies_handler, session_create_handler,
     session_dialog_handler, session_drag_handler, session_eval_handler, session_export_handler,
     session_har_handler, session_input_handler, session_list_handler, session_navigate_handler,
-    session_network_handler, session_preload_handler, session_qr_handler, session_qr_live_handler,
+    session_net_watch_handler, session_net_watch_hits_handler, session_network_handler,
+    session_preload_handler, session_qr_handler, session_qr_live_handler,
     session_screenshot_handler, session_scroll_handler, session_set_files_handler,
     session_snapshot_handler, session_state_handler, session_storage_handler,
     session_verdict_handler, session_viewport_handler, session_wait_handler, sessions_handler,
@@ -437,6 +439,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/session/:id/dialog", post(session_dialog_handler))
         .route("/session/:id/export", get(session_export_handler))
         .route("/session/:id/network", get(session_network_handler))
+        .route("/session/:id/net-watch", post(session_net_watch_handler))
+        .route(
+            "/session/:id/net-watch/hits",
+            get(session_net_watch_hits_handler),
+        )
         .route("/session/:id/challenges", get(session_challenges_handler))
         .route("/session/:id/verdict", get(session_verdict_handler))
         .route("/session/:id/har", get(session_har_handler))
@@ -512,6 +519,19 @@ async fn main() -> anyhow::Result<()> {
     // LAN/container deployments set DITING_BIND explicitly.
     let bind_addr = std::env::var("DITING_BIND").unwrap_or_else(|_| "127.0.0.1:8089".to_string());
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let host_url = format!("http://{}", listener.local_addr()?);
+    let plugin_mgr = plugins::init_plugins(host_url).map_err(anyhow::Error::msg)?;
+
+    let plugin_introspection = Router::new()
+        .route("/plugins", get(plugins::plugins_list_handler))
+        .route("/plugins/:id/docs", get(plugins::plugin_docs_handler))
+        .with_state(plugin_mgr.clone());
+    let app = app
+        .merge(plugin_introspection)
+        .layer(axum::middleware::from_fn_with_state(
+            plugin_mgr.clone(),
+            plugins::proxy_middleware,
+        ));
 
     let auth_gate_on = auth_token.is_some();
     let app = match auth_token {
@@ -589,9 +609,12 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    plugin_mgr.start_eager().await;
+
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    plugin_mgr.shutdown_all().await;
     Ok(())
 }
 

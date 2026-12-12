@@ -398,6 +398,16 @@ pub enum SessionCommand {
         scripts: Vec<String>,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    /// Arm generic network-event match rules on this session (`POST /session/:id/net-watch`).
+    SetNetWatch {
+        rules: Value,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    /// Read (`drain=false`) or drain (`drain=true`) recorded net-watch hits.
+    NetWatchHits {
+        drain: bool,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     /// The session's current page URL — the cheap identity probe behind
     /// GET /sessions (State is a full indexed page walk, too heavy to
     /// fan out per listing entry).

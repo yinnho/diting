@@ -701,6 +701,46 @@ pub(crate) async fn session_network_handler(
     Ok((StatusCode::OK, Json(val)))
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct NetWatchRequest {
+    #[serde(default)]
+    pub(crate) rules: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct NetWatchHitsQuery {
+    #[serde(default)]
+    pub(crate) drain: bool,
+}
+
+/// Arm URL/status/body match rules on a session (`POST /session/:id/net-watch`).
+pub(crate) async fn session_net_watch_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(req): Json<NetWatchRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    let val = session::send_command(&id, |reply| session::SessionCommand::SetNetWatch {
+        rules: req.rules,
+        reply,
+    })
+    .await
+    .map_err(session_err)?;
+    Ok((StatusCode::OK, Json(val)))
+}
+
+/// Peek or drain recorded net-watch hits (`GET /session/:id/net-watch/hits?drain=false`).
+pub(crate) async fn session_net_watch_hits_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<NetWatchHitsQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let val = session::send_command(&id, |reply| session::SessionCommand::NetWatchHits {
+        drain: q.drain,
+        reply,
+    })
+    .await
+    .map_err(session_err)?;
+    Ok((StatusCode::OK, Json(val)))
+}
+
 /// Full HAR 1.2 export of the session's current-page traffic (retained
 /// response bodies included) — opens in Chrome DevTools / har viewers.
 pub(crate) async fn session_har_handler(
