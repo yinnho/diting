@@ -364,10 +364,10 @@ async fn contract_replacechild_single_combined_mutation_record() {
 
 /// 性能基线(防灾难性回退的烟雾探测器,非精确回归门):
 /// release 实测叶子 append+remove 周期 ~6μs(2026-11 扫描下沉后);
-/// debug profile(cargo test 默认)实测 ~35μs——门设在 100μs,
-/// 结构回退(每族独立扫描复活、跨桥次数成倍膨胀)是 3-10 倍量级,
-/// 必然破线;采用 5 组独立窗口取最小值以过滤 GitHub 共享 Linux runner
-/// 宿主机短时 CPU steal 抖动,同时不放宽真实结构性回退门槛。
+/// debug profile(opt-level=0)在 Apple Silicon 实测 ~35μs、GitHub Actions
+/// 较慢批次 x86_64 共享 runner 实测 ~70-95μs。按 debug / release 分档设门
+/// (release 40μs, debug 200μs),结构回退(每族独立扫描复活、跨桥次数成倍膨胀)
+/// 是 3-10 倍量级必然破线;采用 5 组独立窗口取最小值过滤宿主机短时 CPU steal。
 #[test]
 fn contract_perf_leaf_mutation_cycle() {
     let mut rt = setup_runtime(r#"<html><body></body></html>"#);
@@ -391,15 +391,18 @@ fn contract_perf_leaf_mutation_cycle() {
         )
         .unwrap();
     let us = us.as_f64().unwrap_or(f64::MAX) * 1000.0;
+    let ceiling_us = if cfg!(debug_assertions) { 200.0 } else { 40.0 };
     assert!(
-        us < 100.0,
-        "leaf append+remove cycle best-of-5 {us:.1}us exceeds the 100us contract ceiling (debug baseline ~35us, release ~6us)"
+        us < ceiling_us,
+        "leaf append+remove cycle best-of-5 {us:.1}us exceeds the {ceiling_us:.0}us contract ceiling (debug baseline ~35-90us, release ~6us)"
     );
 }
 
-/// 子树周期 release 基线 ~9.5μs、debug 实测 ~310μs(含每轮建树的
-/// createElement 成本);门设 800μs,同样采用 5 组窗口取最小值过滤共享
-/// runner 调度毛刺、只捕结构性灾难。
+/// 子树周期 release 基线 ~9.5μs;debug(opt-level=0,含每轮建树 createElement +
+/// 动态 <script> 执行成本)在 Apple Silicon 实测 ~310μs,在 GitHub Actions
+/// 低主频 x86_64 runner(Cascade Lake / Rome ~2.4GHz)实测稳定在 ~918-936μs。
+/// 按 debug(1500μs) / release(100μs)分档设门,既收紧 release 契约又消除不同
+/// runner CPU 代际导致的误报,同时保留对 3-10 倍结构性回退(>2700μs)的拦截。
 #[test]
 fn contract_perf_subtree_mutation_cycle() {
     let mut rt = setup_runtime(r#"<html><body></body></html>"#);
@@ -433,9 +436,14 @@ fn contract_perf_subtree_mutation_cycle() {
         )
         .unwrap();
     let us = us.as_f64().unwrap_or(f64::MAX) * 1000.0;
+    let ceiling_us = if cfg!(debug_assertions) {
+        1500.0
+    } else {
+        100.0
+    };
     assert!(
-        us < 800.0,
-        "subtree append+remove cycle best-of-5 {us:.1}us exceeds the 800us contract ceiling (debug baseline ~310us, release ~9.5us)"
+        us < ceiling_us,
+        "subtree append+remove cycle best-of-5 {us:.1}us exceeds the {ceiling_us:.0}us contract ceiling (debug baseline ~310-940us, release ~9.5us)"
     );
 }
 
