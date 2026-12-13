@@ -472,7 +472,7 @@ pub fn sequence<'s>(
     let value_key = v8::String::new(scope, "value").unwrap();
     let done_key = v8::String::new(scope, "done").unwrap();
     let iter_recv: Local<v8::Value> = iter.into();
-    const MAX_WEBIDL_SEQUENCE_LEN: usize = 1_048_576;
+    const MAX_WEBIDL_SEQUENCE_LEN: usize = 65_536;
     let mut out = Vec::new();
     loop {
         if (out.len() & 0x3ff) == 0 && scope.is_execution_terminating() {

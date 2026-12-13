@@ -214,7 +214,7 @@ pub(crate) fn collect_string_sequence_from_iter(
         );
         return None;
     };
-    const MAX_STRING_SEQUENCE_LEN: usize = 1_048_576;
+    const MAX_STRING_SEQUENCE_LEN: usize = 65_536;
     let mut out = Vec::new();
     let mut steps = 0usize;
     loop {

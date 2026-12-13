@@ -224,8 +224,19 @@ pub(super) fn collect_iterable<'s>(
         throw_type_error(scope, "The iterator's 'next' property is not callable.");
         return None;
     };
+    const MAX_ITER_ITEMS: usize = 65_536;
     let mut items = Vec::new();
     loop {
+        if (items.len() & 0x3ff) == 0 && scope.is_execution_terminating() {
+            return None;
+        }
+        if items.len() >= MAX_ITER_ITEMS {
+            super::convert::throw_range_error(
+                scope,
+                "Sequence length exceeds maximum supported limit.",
+            );
+            return None;
+        }
         let step_v = next_fn.call(scope, iter_obj.into(), &[])?;
         let Ok(step) = Local::<v8::Object>::try_from(step_v) else {
             throw_type_error(scope, "Iterator result is not an object");
@@ -491,7 +502,20 @@ fn init_blob_instance(
             );
             return false;
         };
+        const MAX_BLOB_PARTS: usize = 65_536;
+        const MAX_BLOB_BYTES: usize = 256 * 1024 * 1024;
+        let mut approx_bytes = 0usize;
         loop {
+            if (conv.len() & 0x3ff) == 0 && scope.is_execution_terminating() {
+                return false;
+            }
+            if conv.len() >= MAX_BLOB_PARTS {
+                super::convert::throw_range_error(
+                    scope,
+                    "Failed to construct 'Blob': Sequence length exceeds maximum supported limit.",
+                );
+                return false;
+            }
             let Some(step_v) = next_fn.call(scope, iter_obj.into(), &[]) else {
                 return false;
             };
@@ -514,6 +538,18 @@ fn init_blob_instance(
             let Some(cp) = convert_blob_part(scope, global, val) else {
                 return false;
             };
+            let part_len = match &cp {
+                BlobPart::Bytes(b) => b.len(),
+                BlobPart::Str(s) => s.len(),
+            };
+            approx_bytes = approx_bytes.saturating_add(part_len);
+            if approx_bytes > MAX_BLOB_BYTES {
+                super::convert::throw_range_error(
+                    scope,
+                    "Failed to construct 'Blob': Blob size exceeds maximum supported limit.",
+                );
+                return false;
+            }
             conv.push(cp);
         }
     }

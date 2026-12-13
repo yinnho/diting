@@ -664,8 +664,19 @@ pub(super) fn parse_keyframes<'s>(
         let iter_o = Local::<v8::Object>::try_from(iter_fn.call(scope, vo.into(), &[])?).ok()?;
         let dk = v8::String::new(scope, "done").unwrap();
         let vk = v8::String::new(scope, "value").unwrap();
+        const MAX_KEYFRAMES: usize = 16_384;
         let mut out: Vec<KfEntry> = Vec::new();
         loop {
+            if (out.len() & 0x3ff) == 0 && scope.is_execution_terminating() {
+                return None;
+            }
+            if out.len() >= MAX_KEYFRAMES {
+                super::convert::throw_range_error(
+                    scope,
+                    &format!("{pre}: Keyframe sequence length exceeds maximum supported limit."),
+                );
+                return None;
+            }
             let step =
                 Local::<v8::Object>::try_from(call_method(scope, iter_o, "next", &[])?).ok()?;
             if step

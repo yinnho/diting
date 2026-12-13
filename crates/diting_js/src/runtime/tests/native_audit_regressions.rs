@@ -2354,6 +2354,22 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 rendered.copyFromChannel(chOut, 0, 0);
                 const copyOk = chOut[0] === rendered.getChannelData(0)[0];
 
+                // 13. Round 22: infinite iterators in Blob/URLSearchParams/animate & sticky firstChild in replaceChildren
+                const mkInf = val => ({ [Symbol.iterator]() { return { next() { return { value: val, done: false }; } }; } });
+                let blobInfErr = '';
+                try { new Blob(mkInf('a')); } catch (e) { blobInfErr = e.name; }
+                let uspInfErr = '';
+                try { new URLSearchParams(mkInf(['k', 'v'])); } catch (e) { uspInfErr = e.name; }
+                let animInfErr = '';
+                try { document.body.animate(mkInf({ opacity: 1 })); } catch (e) { animInfErr = e.name; }
+                let rcCalls = 0;
+                const stickyChild = {};
+                Element.prototype.replaceChildren.call({
+                    get firstChild() { return stickyChild; },
+                    removeChild() { rcCalls++; },
+                    appendChild() {},
+                });
+
                 return JSON.stringify({
                     truncErr,
                     writeErr,
@@ -2371,6 +2387,10 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     anCappedOk,
                     infSeqErr,
                     copyOk,
+                    blobInfErr,
+                    uspInfErr,
+                    animInfErr,
+                    rcCalls,
                 });
             }"#,
             None,
@@ -2398,4 +2418,8 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["anCappedOk"], true, "{ov}");
     assert_eq!(ov["infSeqErr"], "RangeError", "{ov}");
     assert_eq!(ov["copyOk"], true, "{ov}");
+    assert_eq!(ov["blobInfErr"], "RangeError", "{ov}");
+    assert_eq!(ov["uspInfErr"], "RangeError", "{ov}");
+    assert_eq!(ov["animInfErr"], "RangeError", "{ov}");
+    assert_eq!(ov["rcCalls"], 1, "{ov}");
 }

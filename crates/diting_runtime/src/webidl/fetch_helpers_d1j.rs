@@ -1103,9 +1103,18 @@ pub(super) fn serialize_formdata_multipart(
         if let Some(it) = call_method(scope, fd_obj, "entries", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
+            const MAX_MP_PARTS: usize = 65_536;
+            const MAX_MP_BYTES: usize = 128 * 1024 * 1024;
+            let mut mp_bytes = 0usize;
             while let Some(step) = call_method(scope, it, "next", &[])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
+                if parts.len() >= MAX_MP_PARTS
+                    || mp_bytes > MAX_MP_BYTES
+                    || ((parts.len() & 0x3ff) == 0 && scope.is_execution_terminating())
+                {
+                    break;
+                }
                 if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
                     break;
                 }
@@ -1142,6 +1151,7 @@ pub(super) fn serialize_formdata_multipart(
                         .map(|x| x.to_rust_string_lossy(scope))
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "application/octet-stream".to_string());
+                    mp_bytes = mp_bytes.saturating_add(bb.len());
                     parts.push(MultipartPart {
                         escaped_name,
                         value: MultipartPartVal::Blob {
@@ -1153,9 +1163,11 @@ pub(super) fn serialize_formdata_multipart(
                 } else {
                     let vs = v.to_rust_string_lossy(scope);
                     let norm_v = normalize_multipart_newlines(&vs);
+                    let tb = norm_v.into_bytes();
+                    mp_bytes = mp_bytes.saturating_add(tb.len());
                     parts.push(MultipartPart {
                         escaped_name,
-                        value: MultipartPartVal::Text(norm_v.into_bytes()),
+                        value: MultipartPartVal::Text(tb),
                     });
                 }
             }

@@ -76,7 +76,21 @@ fn form_encode<'s>(
     let bk = v8::String::new(scope, "_bytes").unwrap();
     let nk = v8::String::new(scope, "name").unwrap();
     let tk = v8::String::new(scope, "type").unwrap();
+    const MAX_FD_ENTRIES: usize = 65_536;
+    const MAX_FD_BYTES: usize = 128 * 1024 * 1024;
+    let mut entry_count = 0usize;
     loop {
+        if (entry_count & 0x3ff) == 0 && scope.is_execution_terminating() {
+            return None;
+        }
+        if entry_count >= MAX_FD_ENTRIES || out.len() > MAX_FD_BYTES {
+            super::convert::throw_range_error(
+                scope,
+                "FormData serialization exceeds maximum supported limit.",
+            );
+            return None;
+        }
+        entry_count += 1;
         let step = Local::<v8::Object>::try_from(call_method(scope, iter, "next", &[])?).ok()?;
         if step
             .get(scope, dk.into())
@@ -196,7 +210,16 @@ fn form_from_bytes<'s>(
         let iter = Local::<v8::Object>::try_from(call_method(scope, usp, "entries", &[])?).ok()?;
         let dk = v8::String::new(scope, "done").unwrap();
         let vk = v8::String::new(scope, "value").unwrap();
+        const MAX_USP_FD_ENTRIES: usize = 65_536;
+        let mut count = 0usize;
         loop {
+            if (count & 0x3ff) == 0 && scope.is_execution_terminating() {
+                return None;
+            }
+            if count >= MAX_USP_FD_ENTRIES {
+                break;
+            }
+            count += 1;
             let step =
                 Local::<v8::Object>::try_from(call_method(scope, iter, "next", &[])?).ok()?;
             if step

@@ -338,7 +338,16 @@ pub(crate) unsafe extern "C" fn cb_el_replace_children(info: *const FunctionCall
     };
     let this = args.this();
     if !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+        let mut prev: Option<Local<v8::Value>> = None;
+        let mut steps = 0usize;
         while let Some(c) = get_prop(scope, this, "firstChild").filter(|v| v.boolean_value(scope)) {
+            if prev.is_some_and(|p| p.strict_equals(c))
+                || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
+            {
+                break;
+            }
+            prev = Some(c);
+            steps += 1;
             if call_method(scope, this, "removeChild", &[c]).is_none() {
                 return;
             }
@@ -354,10 +363,15 @@ pub(crate) unsafe extern "C" fn cb_el_replace_children(info: *const FunctionCall
     if let Some(cn) =
         get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        const MAX_REPLACE_CHILDREN_SNAP: u32 = 100_000;
         let clen = get_prop(scope, cn, "length")
             .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(MAX_REPLACE_CHILDREN_SNAP);
         for i in 0..clen {
+            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                break;
+            }
             if let Some(no) = cn
                 .get_index(scope, i)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -368,7 +382,16 @@ pub(crate) unsafe extern "C" fn cb_el_replace_children(info: *const FunctionCall
         }
     }
     let bt = v8::Boolean::new(scope, true);
+    let mut prev: Option<Local<v8::Value>> = None;
+    let mut steps = 0usize;
     while let Some(c) = get_prop(scope, this, "firstChild").filter(|v| v.boolean_value(scope)) {
+        if prev.is_some_and(|p| p.strict_equals(c))
+            || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
+        {
+            break;
+        }
+        prev = Some(c);
+        steps += 1;
         if call_method(scope, this, "removeChild", &[c, bt.into()]).is_none() {
             return;
         }

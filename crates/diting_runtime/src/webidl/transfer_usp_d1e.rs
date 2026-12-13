@@ -405,8 +405,21 @@ fn usp_init_from_iterable(
         throw_type_error(scope, "The iterator's 'next' property is not callable.");
         return false;
     };
+    const MAX_USP_PAIRS: usize = 65_536;
     let pre = "Failed to construct 'URLSearchParams'";
+    let mut count = 0usize;
     loop {
+        if (count & 0x3ff) == 0 && scope.is_execution_terminating() {
+            return false;
+        }
+        if count >= MAX_USP_PAIRS {
+            super::convert::throw_range_error(
+                scope,
+                "Failed to construct 'URLSearchParams': Sequence length exceeds maximum supported limit.",
+            );
+            return false;
+        }
+        count += 1;
         let Some(step_v) = next_fn.call(scope, iter_obj.into(), &[]) else {
             return false;
         };

@@ -127,9 +127,17 @@ fn continue_network_fetch<'s>(
             if let Some(it) = call_method(scope, nh, "entries", &[])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
+                const MAX_FETCH_HEADERS: usize = 16_384;
+                let mut hcount = 0usize;
                 while let Some(step) = call_method(scope, it, "next", &[])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
+                    if hcount >= MAX_FETCH_HEADERS
+                        || ((hcount & 0x3ff) == 0 && scope.is_execution_terminating())
+                    {
+                        break;
+                    }
+                    hcount += 1;
                     if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
                         break;
                     }
