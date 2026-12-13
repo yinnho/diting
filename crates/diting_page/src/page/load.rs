@@ -703,9 +703,15 @@ impl super::Page {
                     headers.insert(kl, vv);
                 }
             }
+            const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
             let mut body = buf[header_end + 4..].to_vec();
             if !headers_only {
                 if let Some(expected) = content_len {
+                    if expected > MAX_PROXY_BODY_BYTES {
+                        return Err(NetError::Network(
+                            "proxy response body too large".to_string(),
+                        ));
+                    }
                     while body.len() < expected {
                         let n = stream
                             .read(&mut tmp)
@@ -715,6 +721,11 @@ impl super::Page {
                             break;
                         }
                         body.extend_from_slice(&tmp[..n]);
+                        if body.len() > MAX_PROXY_BODY_BYTES {
+                            return Err(NetError::Network(
+                                "proxy response body too large".to_string(),
+                            ));
+                        }
                     }
                     body.truncate(expected);
                 } else {
@@ -727,6 +738,11 @@ impl super::Page {
                             break;
                         }
                         body.extend_from_slice(&tmp[..n]);
+                        if body.len() > MAX_PROXY_BODY_BYTES {
+                            return Err(NetError::Network(
+                                "proxy response body too large".to_string(),
+                            ));
+                        }
                     }
                 }
             }
@@ -776,6 +792,9 @@ impl super::Page {
             } else {
                 let mut req = format!("{} {} HTTP/1.1\r\n", req_method.as_str(), req_url.as_str());
                 for (k, v) in &clean_req_headers {
+                    if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
+                        continue;
+                    }
                     req.push_str(&format!("{k}: {v}\r\n"));
                 }
                 if let Some(ref auth) = proxy_auth_header {

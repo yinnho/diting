@@ -2313,12 +2313,20 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     deepXpathChainThrew = true;
                 }
 
-                // 11. Round 19: Canvas2D extreme i64::MIN / non-finite coords must not panic
+                // 11. Round 19/20: Canvas2D extreme coords, thick stroke, and sparse Path2D._subs
                 const imgDataMin = ctx.getImageData(-1e30, -1e30, 4, 4);
                 ctx.drawImage(cv, -1e30, -1e30, 4, 4);
                 ctx.drawImage(cv, -Infinity, 0, 4, 4);
                 ctx.fillText('ab', -1e30, -1e30);
                 ctx.fillText('ab', 1e30, 10);
+                ctx.lineWidth = 300;
+                ctx.beginPath();
+                ctx.moveTo(0, 0);
+                ctx.lineTo(1e6, 0);
+                ctx.stroke();
+                const badPath = new Path2D();
+                badPath._subs = new Array(1_000_000_000);
+                ctx.fill(badPath);
 
                 return JSON.stringify({
                     truncErr,

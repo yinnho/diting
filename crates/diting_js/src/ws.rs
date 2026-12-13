@@ -32,6 +32,10 @@ const WS_SOCKET_CAP: usize = 8;
 /// pump drains via `op_ws_next_message`; a page that never pumps must not
 /// turn the channel into unbounded memory.
 const WS_INBOUND_CAP: usize = 512;
+/// Outbound payload bytes queued per socket before `op_ws_send` refuses more.
+/// Prevents a script calling `ws.send(big)` in a tight loop from exhausting
+/// host RAM outside V8's heap limit while the peer is slow or connecting.
+const WS_OUTBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
 const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// JS → wire. Close carries the requested code/reason so the IO task can
@@ -104,6 +108,7 @@ impl WsInbound {
 pub(crate) struct WsSocket {
     pub url: String,
     pub outbound_tx: mpsc::UnboundedSender<WsOutbound>,
+    pub outbound_bytes: Arc<AtomicUsize>,
     /// The !Send half lives in the registry (op land); the IO task holds the
     /// paired sender. `poll_recv` inside the async op wakes the isolate
     /// through tokio's registered waker — no manual waker bridge.
@@ -362,8 +367,76 @@ fn deliver(tx: &mpsc::UnboundedSender<WsInbound>, count: &AtomicUsize, ev: WsInb
     }
 }
 
+struct ProxyEndpoint {
+    host: String,
+    port: u16,
+    auth: Option<(String, String)>,
+}
+
+/// Parse `scheme://[user[:pass]@]host[:port][/...]` into dialable `(host, port)`
+/// plus optional percent-decoded `(username, password)` credentials.
+fn parse_proxy_endpoint(proxy: &str, default_port: u16) -> Result<ProxyEndpoint, String> {
+    let parsed = url::Url::parse(proxy).map_err(|e| format!("invalid proxy URL '{proxy}': {e}"))?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("proxy URL '{proxy}' has no host"))?
+        .to_string();
+    let port = parsed.port().unwrap_or(default_port);
+    let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+        Some((
+            diting_env::percent_decode_utf8(parsed.username()),
+            diting_env::percent_decode_utf8(parsed.password().unwrap_or("")),
+        ))
+    } else {
+        None
+    };
+    Ok(ProxyEndpoint { host, port, auth })
+}
+
 impl WsConnectJob {
     async fn dial(&self) -> Result<WsStream, String> {
+        // A configured proxy terminates TCP (and DNS for socks5h/http CONNECT)
+        // at the proxy hop. Literal-IP/localhost SSRF checks already ran in
+        // `op_ws_open_body` via `validate_fetch_url`; skipping local DNS here
+        // avoids DNS leaks and keeps proxied-only hosts reachable.
+        if let Some(proxy) = &self.proxy_url {
+            let lower = proxy.to_ascii_lowercase();
+            if lower.starts_with("socks5://") || lower.starts_with("socks5h://") {
+                let ep = parse_proxy_endpoint(proxy, 1080)?;
+                let tcp = TcpStream::connect((ep.host.as_str(), ep.port))
+                    .await
+                    .map_err(|e| format!("SOCKS proxy TCP connect failed: {e}"))?;
+                let _ = tcp.set_nodelay(true);
+                let target = (self.host.as_str(), self.port);
+                let stream = match ep.auth {
+                    Some((user, pass)) => {
+                        diting_socks::Socks5Stream::connect_with_password_and_socket(
+                            tcp, target, &user, &pass,
+                        )
+                        .await
+                        .map_err(|e| format!("SOCKS proxy auth connect failed: {e}"))?
+                    }
+                    None => diting_socks::Socks5Stream::connect_with_socket(tcp, target)
+                        .await
+                        .map_err(|e| format!("SOCKS proxy connect failed: {e}"))?,
+                };
+                return if self.tls {
+                    Ok(WsStream::Tls(Box::new(
+                        tls_upgrade(stream.into_inner(), &self.host).await?,
+                    )))
+                } else {
+                    Ok(WsStream::Plain(stream.into_inner()))
+                };
+            }
+            if lower.starts_with("http://") {
+                return self.dial_via_http_proxy(proxy).await;
+            }
+            if lower.starts_with("https://") {
+                return Err("https:// proxies are not supported for WebSocket yet".into());
+            }
+        }
+
         let addrs: Vec<std::net::SocketAddr> =
             tokio::net::lookup_host((self.host.as_str(), self.port))
                 .await
@@ -395,42 +468,6 @@ impl WsConnectJob {
             allowed
         };
 
-        // A configured proxy terminates TCP at the proxy hop; direct
-        // otherwise. socks5/socks5h ride diting_socks, http proxies become
-        // CONNECT tunnels — tungstenite sees a plain stream either way.
-        if let Some(proxy) = &self.proxy_url {
-            let lower = proxy.to_ascii_lowercase();
-            if lower.starts_with("socks5://") || lower.starts_with("socks5h://") {
-                // proxy_url carries the scheme (the HTTP client wants the full URL);
-                // the tunnel dials host:port, so strip it. The tokio-socks
-                // era fed the scheme in and std's resolver failed on it —
-                // this path never actually dialed until the vendoring fix.
-                let proxy_addr = proxy
-                    .split_once("://")
-                    .map(|(_, rest)| rest)
-                    .unwrap_or(proxy.as_str());
-                let stream = diting_socks::Socks5Stream::connect(
-                    proxy_addr,
-                    (self.host.as_str(), self.port),
-                )
-                .await
-                .map_err(|e| format!("SOCKS proxy connect failed: {e}"))?;
-                return if self.tls {
-                    Ok(WsStream::Tls(Box::new(
-                        tls_upgrade(stream.into_inner(), &self.host).await?,
-                    )))
-                } else {
-                    Ok(WsStream::Plain(stream.into_inner()))
-                };
-            }
-            if lower.starts_with("http://") {
-                return self.dial_via_http_proxy(proxy).await;
-            }
-            if lower.starts_with("https://") {
-                return Err("https:// proxies are not supported for WebSocket yet".into());
-            }
-        }
-
         let mut last_err = String::new();
         let mut connected = None;
         for target in targets {
@@ -457,16 +494,18 @@ impl WsConnectJob {
     }
 
     async fn dial_via_http_proxy(&self, proxy: &str) -> Result<WsStream, String> {
-        let authority = match proxy.split_once("://") {
-            Some((_, rest)) => rest,
-            None => proxy,
-        };
-        let tcp = TcpStream::connect(authority)
+        let ep = parse_proxy_endpoint(proxy, 8080)?;
+        let tcp = TcpStream::connect((ep.host.as_str(), ep.port))
             .await
-            .map_err(|e| format!("TCP connect to proxy {authority} failed: {e}"))?;
+            .map_err(|e| format!("TCP connect to proxy {}:{} failed: {e}", ep.host, ep.port))?;
         let _ = tcp.set_nodelay(true);
         let hostport = format!("{}:{}", self.host, self.port);
-        let req = format!("CONNECT {hp} HTTP/1.1\r\nHost: {hp}\r\n\r\n", hp = hostport);
+        let mut req = format!("CONNECT {hp} HTTP/1.1\r\nHost: {hp}\r\n", hp = hostport);
+        if let Some((user, pass)) = ep.auth {
+            let creds = b64_encode(format!("{user}:{pass}").as_bytes());
+            req.push_str(&format!("Proxy-Authorization: Basic {creds}\r\n"));
+        }
+        req.push_str("\r\n");
         let (mut rd, mut wr) = tokio::io::split(tcp);
         wr.write_all(req.as_bytes())
             .await
@@ -511,6 +550,7 @@ impl WsConnectJob {
         self,
         inbound_tx: mpsc::UnboundedSender<WsInbound>,
         inbound_count: Arc<AtomicUsize>,
+        outbound_bytes: Arc<AtomicUsize>,
         mut outbound_rx: mpsc::UnboundedReceiver<WsOutbound>,
     ) {
         let connect = async {
@@ -625,10 +665,31 @@ impl WsConnectJob {
                     return;
                 }
                 out = outbound_rx.recv() => {
+                    let release = |n: usize| {
+                        let _ = outbound_bytes.try_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |cur| Some(cur.saturating_sub(n)),
+                        );
+                    };
                     let msg = match out {
+                        Some(WsOutbound::Text(t)) if close_sent => {
+                            release(t.len());
+                            continue;
+                        }
+                        Some(WsOutbound::Binary(b)) if close_sent => {
+                            release(b.len());
+                            continue;
+                        }
                         Some(_) if close_sent => continue,
-                        Some(WsOutbound::Text(t)) => tokio_tungstenite::tungstenite::Message::Text(t.into()),
-                        Some(WsOutbound::Binary(b)) => tokio_tungstenite::tungstenite::Message::Binary(b.into()),
+                        Some(WsOutbound::Text(t)) => {
+                            release(t.len());
+                            tokio_tungstenite::tungstenite::Message::Text(t.into())
+                        }
+                        Some(WsOutbound::Binary(b)) => {
+                            release(b.len());
+                            tokio_tungstenite::tungstenite::Message::Binary(b.into())
+                        }
                         Some(WsOutbound::Close(code, reason)) => {
                             let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(Some(
                                 tokio_tungstenite::tungstenite::protocol::CloseFrame {
@@ -901,16 +962,18 @@ pub(crate) async fn op_ws_open_body(
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let inbound_count = Arc::new(AtomicUsize::new(0));
+        let outbound_bytes = Arc::new(AtomicUsize::new(0));
         gs.ws_registry.sockets.insert(
             id,
             WsSocket {
                 url: url.clone(),
                 outbound_tx: out_tx,
+                outbound_bytes: outbound_bytes.clone(),
                 inbound: Rc::new(RefCell::new(in_rx)),
                 inbound_count: inbound_count.clone(),
             },
         );
-        tokio::spawn(job.run(in_tx, inbound_count, out_rx));
+        tokio::spawn(job.run(in_tx, inbound_count, outbound_bytes, out_rx));
         id
     };
     let mut obj = serde_json::Map::new();
@@ -1075,16 +1138,32 @@ pub(crate) fn op_ws_send(state: &OpState, id: u32, #[string] kind: &str, #[strin
     let Some(sock) = gs.ws_registry.sockets.get(&id) else {
         return;
     };
-    let msg = if kind == "binary" {
+    let (msg, byte_len) = if kind == "binary" {
         use base64::Engine as _;
         match base64::engine::general_purpose::STANDARD.decode(payload) {
-            Ok(bytes) => WsOutbound::Binary(bytes),
+            Ok(bytes) => {
+                let n = bytes.len();
+                (WsOutbound::Binary(bytes), n)
+            }
             Err(_) => return,
         }
     } else {
-        WsOutbound::Text(payload.to_string())
+        let s = payload.to_string();
+        let n = s.len();
+        (WsOutbound::Text(s), n)
     };
-    let _ = sock.outbound_tx.send(msg);
+    let cur = sock.outbound_bytes.load(Ordering::Relaxed);
+    if cur.saturating_add(byte_len) > WS_OUTBOUND_MAX_BYTES {
+        return;
+    }
+    sock.outbound_bytes.fetch_add(byte_len, Ordering::Relaxed);
+    if sock.outbound_tx.send(msg).is_err() {
+        let _ = sock
+            .outbound_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                Some(c.saturating_sub(byte_len))
+            });
+    }
 }
 
 #[diting_op]
@@ -1100,7 +1179,20 @@ pub(crate) fn op_ws_close(state: &OpState, id: u32, code: u16, #[string] reason:
 
 #[cfg(test)]
 mod tests {
-    use super::UpgradeHeaderCaser;
+    use super::{parse_proxy_endpoint, UpgradeHeaderCaser};
+
+    #[test]
+    fn parse_proxy_endpoint_handles_trailing_slash_and_credentials() {
+        let ep = parse_proxy_endpoint("http://alice:p%40ss@127.0.0.1:7890/", 8080).unwrap();
+        assert_eq!(ep.host, "127.0.0.1");
+        assert_eq!(ep.port, 7890);
+        assert_eq!(ep.auth, Some(("alice".into(), "p@ss".into())));
+
+        let ep2 = parse_proxy_endpoint("socks5h://proxy.local/", 1080).unwrap();
+        assert_eq!(ep2.host, "proxy.local");
+        assert_eq!(ep2.port, 1080);
+        assert_eq!(ep2.auth, None);
+    }
 
     #[test]
     fn upgrade_header_caser_canonicalizes_ws_headers_and_preserves_body() {

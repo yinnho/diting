@@ -294,6 +294,34 @@ pub(super) fn stamp_seg(
     }
     let dx = q[0] - p[0];
     let dy = q[1] - p[1];
+    // For thick strokes (`rad > 2`), scan the clipped canvas bounding box once
+    // instead of sweeping a `(2*rad+1)^2` stamp at every step along the line
+    // (which hit 275B iterations on a 4096px thick diagonal stroke).
+    if rad > 2 {
+        let bx0 = (min_x.floor() as i32).max(0);
+        let bx1 = (max_x.ceil() as i32).min(w - 1);
+        let by0 = (min_y.floor() as i32).max(0);
+        let by1 = (max_y.ceil() as i32).min(h - 1);
+        let len2 = dx * dx + dy * dy;
+        let reach = rad as f64 + 0.5;
+        for py in by0..=by1 {
+            let fy = py as f64;
+            for px in bx0..=bx1 {
+                let fx = px as f64;
+                let t = if len2 > 0.0 {
+                    (((fx - p[0]) * dx + (fy - p[1]) * dy) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = p[0] + dx * t;
+                let cy = p[1] + dy * t;
+                if (fx - cx).abs() <= reach && (fy - cy).abs() <= reach {
+                    c2d_set_pixel(buf, clip, w, h, g_alpha, px, py, rgba);
+                }
+            }
+        }
+        return;
+    }
     let steps = (((dx.abs() + dy.abs()) * 2.0).ceil() as i64).clamp(1, 32768) as i32;
     for i in 0..=steps {
         let x = p[0] + dx * (i as f64) / (steps as f64);
@@ -342,13 +370,21 @@ pub(super) fn extract_subs(
     scope: &mut v8::PinScope<'_, '_>,
     p2d_or_subs_owner: Local<'_, v8::Object>,
 ) -> Vec<SubPath> {
+    const MAX_SUBS: u32 = 65_536;
+    const MAX_PTS_PER_SUB: u32 = 65_536;
+    const MAX_TOTAL_PTS: usize = 262_144;
     let Some(subs) = get_prop(scope, p2d_or_subs_owner, "_subs")
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(subs.length() as usize);
-    for i in 0..subs.length() {
+    let sub_len = subs.length().min(MAX_SUBS);
+    let mut out = Vec::with_capacity(sub_len.min(4096) as usize);
+    let mut total_pts = 0usize;
+    for i in 0..sub_len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         let Some(s) = subs
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -360,8 +396,13 @@ pub(super) fn extract_subs(
             continue;
         };
         let closed = get_prop(scope, s, "c").is_some_and(|v| v.boolean_value(scope));
-        let mut pts = Vec::with_capacity(pa.length() as usize);
-        for j in 0..pa.length() {
+        let pt_len = pa.length().min(MAX_PTS_PER_SUB);
+        let mut pts = Vec::with_capacity(pt_len.min(4096) as usize);
+        for j in 0..pt_len {
+            if total_pts >= MAX_TOTAL_PTS || ((j & 0x3ff) == 0 && scope.is_execution_terminating())
+            {
+                break;
+            }
             if let Some(pt) = pa
                 .get_index(scope, j)
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -375,6 +416,7 @@ pub(super) fn extract_subs(
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(0.0);
                 pts.push([px, py]);
+                total_pts += 1;
             }
         }
         out.push(SubPath { pts, closed });
