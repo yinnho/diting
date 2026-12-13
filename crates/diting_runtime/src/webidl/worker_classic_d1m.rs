@@ -365,6 +365,10 @@ const WNAV_PROPS: &[&str] = &[
     "deviceMemory",
     "userAgentData",
     "webdriver",
+    "storage",
+    "locks",
+    "permissions",
+    "connection",
 ];
 
 const WLOC_PROPS: &[&str] = &[
@@ -468,6 +472,45 @@ pub(super) unsafe extern "C" fn cb_worker_proto_get(info: *const FunctionCallbac
             return;
         };
         if let Some(&prop) = WNAV_PROPS.get(op as usize) {
+            if prop == "language" || prop == "languages" {
+                let global = scope.get_current_context().global(scope);
+                let live_raw = get_prop(scope, global, "__diting_locale")
+                    .filter(|v| v.is_string())
+                    .or_else(|| get_prop(scope, global, "__diting_lang").filter(|v| v.is_string()))
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(raw) = live_raw {
+                    let mut tags: Vec<String> = raw
+                        .split(',')
+                        .filter_map(|seg| seg.split(';').next())
+                        .map(|t| t.trim().replace('_', "-"))
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    if !tags.is_empty() {
+                        if tags.len() == 1 {
+                            if let Some((base, _)) = tags[0].split_once('-') {
+                                if !base.is_empty() {
+                                    tags.push(base.to_string());
+                                }
+                            }
+                        }
+                        if prop == "language" {
+                            rv.set(v8_str(scope, &tags[0]).into());
+                        } else {
+                            let els: Vec<Local<v8::Value>> =
+                                tags.iter().map(|t| v8_str(scope, t).into()).collect();
+                            let arr = v8::Array::new_with_elements(scope, &els);
+                            if let Some(oc) = get_prop(scope, global, "Object")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let _ = call_method(scope, oc, "freeze", &[arr.into()]);
+                            }
+                            rv.set(arr.into());
+                        }
+                        return;
+                    }
+                }
+            }
             if let Some(v) = get_prop(scope, bag, prop) {
                 rv.set(v);
             }
@@ -1041,7 +1084,42 @@ pub(super) unsafe extern "C" fn cb_worker_timer_bridge(info: *const FunctionCall
     }
 }
 
-fn format_worker_err_details(
+fn parse_first_stack_location(stack: &str) -> Option<(String, i32, i32)> {
+    for raw_line in stack.lines() {
+        let trimmed = raw_line.trim();
+        let Some(at_rest) = trimmed.strip_prefix("at ") else {
+            continue;
+        };
+        let loc_token = if at_rest.ends_with(')') {
+            if let Some(lp) = at_rest.find(" (") {
+                &at_rest[lp + 2..at_rest.len() - 1]
+            } else {
+                at_rest
+            }
+        } else {
+            at_rest
+        };
+        let mut rparts = loc_token.rsplitn(3, ':');
+        let Some(col_s) = rparts.next() else {
+            continue;
+        };
+        let Some(line_s) = rparts.next() else {
+            continue;
+        };
+        let Some(file_s) = rparts.next() else {
+            continue;
+        };
+        let (Ok(line_n), Ok(col_n)) = (line_s.parse::<i32>(), col_s.parse::<i32>()) else {
+            continue;
+        };
+        if line_n > 0 {
+            return Some((file_s.trim().to_string(), line_n, col_n.max(1)));
+        }
+    }
+    None
+}
+
+pub(super) fn format_worker_err_details(
     scope: &mut v8::PinScope<'_, '_>,
     err: Local<'_, v8::Value>,
     fallback_url: &str,
@@ -1064,6 +1142,20 @@ fn format_worker_err_details(
         }
         if let Some(cv) = eo.get_private(scope, ck).and_then(|v| v.int32_value(scope)) {
             colno = cv;
+        }
+        if lineno == 0 {
+            if let Some(stack_s) = get_prop(scope, eo, "stack")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+            {
+                if let Some((sf, sl, sc)) = parse_first_stack_location(&stack_s) {
+                    if !sf.is_empty() && sf != "<anonymous>" && sf != "undefined" {
+                        filename = sf;
+                    }
+                    lineno = sl;
+                    colno = sc;
+                }
+            }
         }
         let name = get_prop(scope, eo, "name")
             .filter(|v| !v.is_null_or_undefined())
@@ -1092,7 +1184,7 @@ fn format_worker_err_details(
     (msg, filename, lineno, colno)
 }
 
-fn make_error_event<'s>(
+pub(super) fn make_error_event<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     msg: &str,
@@ -1232,7 +1324,7 @@ pub(super) fn report_worker_exception(
     dispatch_outer_worker_error(scope, global, outer_worker, &msg, &filename, lineno, colno);
 }
 
-fn dispatch_outer_worker_error(
+pub(super) fn dispatch_outer_worker_error(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     outer_worker: Option<Local<'_, v8::Object>>,

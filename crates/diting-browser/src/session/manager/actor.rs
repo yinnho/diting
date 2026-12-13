@@ -193,9 +193,7 @@ pub(super) fn session_thread(
                     // (session_preload recipe= / flow preload), not
                     // host-auto-mounted.
                     let user = page.inner.user_preload_scripts().to_vec();
-                    page.inner.set_preload_scripts(
-                        crate::session::preload_recipes::effective_scripts(&url, &user),
-                    );
+                    page.inner.set_preload_scripts(user);
                     match page.goto(&url).await {
                         Ok(()) => pages_loaded += 1,
                         Err(e) => {
@@ -529,7 +527,28 @@ pub(super) fn session_thread(
                         SessionCommand::Wait { selector, predicate, timeout_ms, reply } => actor.on_wait(selector, predicate, timeout_ms, reply).await,
                         SessionCommand::Challenges { reply } => actor.on_challenges(reply).await,
                         SessionCommand::Verdict { reply } => actor.on_verdict(reply).await,
+                        SessionCommand::StartWorkerEval {
+                            wid,
+                            expr,
+                            is_call,
+                            args_json,
+                            await_promise,
+                            reply,
+                        } => {
+                            let res = match actor.page.inner.js.as_ref() {
+                                Some(js) => js.eval_in_worker(
+                                    &wid,
+                                    expr,
+                                    is_call,
+                                    args_json,
+                                    await_promise,
+                                ),
+                                None => Err("Page has no live JS runtime".to_string()),
+                            };
+                            let _ = reply.send(res);
+                        }
                         SessionCommand::Close { reply } => {
+                            super::pause_eval::clear_session_worker_handles(&actor.session_id);
                             let _ = reply.send(());
                             break;
                         }
@@ -730,12 +749,8 @@ impl SessionActor {
                 // response (empty while host
                 // auto-mount is off; recipe= still
                 // lands via the user group).
-                let builtin_preloads = crate::session::preload_recipes::builtin_names(&url);
                 let user = page.inner.user_preload_scripts().to_vec();
-                page.inner
-                    .set_preload_scripts(crate::session::preload_recipes::effective_scripts(
-                        &url, &user,
-                    ));
+                page.inner.set_preload_scripts(user);
                 #[cfg(feature = "screenshot")]
                 let nav_frame = page.band_frame_cache.clone();
                 #[cfg(feature = "screenshot")]
@@ -817,7 +832,7 @@ impl SessionActor {
                             title,
                             challenge,
                             redirected_from: page.inner.navigation_record().redirect_chain,
-                            preloads: builtin_preloads.iter().map(|s| s.to_string()).collect(),
+                            preloads: Vec::new(),
                             same_document: false,
                             post_load_same_doc: None,
                             has_inflight_iframes: false,

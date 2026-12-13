@@ -316,6 +316,7 @@ pub(crate) fn prune_redirect_headers(
 pub(crate) enum InitialInterceptOutcome {
     Proceed {
         headers_replaced: bool,
+        intercept_response: bool,
     },
     Fulfill {
         status: u16,
@@ -358,6 +359,7 @@ pub(crate) async fn pause_initial_hop(
     .await;
     let mut was_rewritten = false;
     let mut headers_replaced = false;
+    let mut intercept_response = false;
     match resolution {
         Some(InterceptResolution::Fulfill {
             status,
@@ -404,9 +406,13 @@ pub(crate) async fn pause_initial_hop(
             if let Some(b) = new_body {
                 *body_bytes = b;
             }
-            if let Some(h) = new_headers {
-                *custom_headers = h;
-                headers_replaced = true;
+            if let Some(mut h) = new_headers {
+                intercept_response = h.remove("__diting_intercept_response").is_some();
+                let unspecified = h.remove("__diting_headers_unspecified").is_some();
+                if !unspecified {
+                    *custom_headers = h;
+                    headers_replaced = true;
+                }
             }
         }
         Some(InterceptResolution::Auth { .. }) | None => {}
@@ -435,7 +441,10 @@ pub(crate) async fn pause_initial_hop(
             };
         }
     }
-    InitialInterceptOutcome::Proceed { headers_replaced }
+    InitialInterceptOutcome::Proceed {
+        headers_replaced,
+        intercept_response,
+    }
 }
 
 /// Run the initial hop-0 CDP Fetch pause (if armed) followed by `fetch_url_walk`
@@ -458,7 +467,10 @@ pub(crate) async fn run_sync_walk_with_intercept(
         )
         .await
         {
-            InitialInterceptOutcome::Proceed { headers_replaced } => {
+            InitialInterceptOutcome::Proceed {
+                headers_replaced,
+                intercept_response: _,
+            } => {
                 deps.hop_headers_replaced = headers_replaced;
             }
             InitialInterceptOutcome::Fulfill {
@@ -518,6 +530,7 @@ pub(crate) async fn run_sync_walk_with_intercept(
             }
         }
     }
+    deps.custom_headers.remove("__diting_worker_wid");
     super::fetch_walk::fetch_url_walk(deps).await
 }
 
@@ -727,4 +740,175 @@ pub(crate) fn apply_sw_initial_hop(
     } else {
         (url.to_string(), method.to_string(), redirect_hops.to_vec())
     }
+}
+
+/// Execute CDP `Fetch.authRequired` (401 server challenge) and Response-stage
+/// `Fetch.requestPaused` (`requestStage: "Response"`) after `fetch_url_walk`.
+/// Returns `Some(json)` when `Fulfill` or `Fail` short-circuits the response.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_post_walk_intercept(
+    state: &std::rc::Rc<std::cell::RefCell<diting_runtime::state::OpState>>,
+    tx: &UnboundedSender<InterceptedRequest>,
+    deps: &mut super::fetch_walk::FetchWalkDeps,
+    outcome: &mut FetchWalkOutcome,
+    fetch_rt: &str,
+    settle_key: &str,
+    intercept_row_id: Option<&str>,
+    worker_wid: Option<&str>,
+    started_unix: f64,
+) -> Option<String> {
+    let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    // 1. 401 HTTP Basic Auth challenge (`Fetch.authRequired`), up to 5 rounds.
+    for _ in 0..5 {
+        let Some(ev) = outcome.network.as_ref().filter(|e| e.status == 401) else {
+            break;
+        };
+        let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+        let mut pause_hdrs = ev.request_headers.clone();
+        if let Some(wid) = worker_wid {
+            pause_hdrs.insert("__diting_worker_wid".to_string(), wid.to_string());
+        }
+        let req = InterceptedRequest {
+            url: ev.final_url.clone(),
+            method: ev.method.clone(),
+            headers: pause_hdrs,
+            post_data: None,
+            resource_type: fetch_rt.to_string(),
+            request_id: intercept_row_id.unwrap_or_default().to_string(),
+            initial_url: Some(ev.url.clone()),
+            redirect_hops: ev.redirects.clone(),
+            response_status: Some(401),
+            response_headers: Some(ev.response_headers.clone()),
+            response_body: None,
+            resolver: resolve_tx,
+        };
+        if tx.send(req).is_err() {
+            break;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), resolve_rx).await {
+            Ok(Ok(InterceptResolution::Auth {
+                username: Some(user),
+                password,
+                cancel: false,
+            })) => {
+                let creds = format!("{user}:{}", password.unwrap_or_default());
+                deps.custom_headers.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", BASE64.encode(creds.as_bytes())),
+                );
+                deps.allow_stream = false;
+                match super::fetch_walk::fetch_url_walk(deps).await {
+                    Ok(retried) => *outcome = retried,
+                    Err(_) => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    // 2. Response-stage pause (`requestStage: "Response"`).
+    if let Some(ev) = outcome.network.as_mut() {
+        let raw_body = BASE64.decode(&ev.resp_body_base64).unwrap_or_default();
+        let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+        let mut pause_hdrs = ev.request_headers.clone();
+        if let Some(wid) = worker_wid {
+            pause_hdrs.insert("__diting_worker_wid".to_string(), wid.to_string());
+        }
+        let req = InterceptedRequest {
+            url: ev.final_url.clone(),
+            method: ev.method.clone(),
+            headers: pause_hdrs,
+            post_data: None,
+            resource_type: fetch_rt.to_string(),
+            request_id: intercept_row_id.unwrap_or_default().to_string(),
+            initial_url: Some(ev.url.clone()),
+            redirect_hops: ev.redirects.clone(),
+            response_status: Some(ev.status),
+            response_headers: Some(ev.response_headers.clone()),
+            response_body: Some(raw_body),
+            resolver: resolve_tx,
+        };
+        if tx.send(req).is_ok() {
+            match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), resolve_rx)
+                .await
+            {
+                Ok(Ok(InterceptResolution::Fulfill {
+                    status,
+                    headers: h,
+                    body: b,
+                })) => {
+                    return Some(super::fetch_stream::finish_fulfilled_fetch(
+                        state,
+                        settle_key,
+                        intercept_row_id,
+                        worker_wid,
+                        &deps.redirect_mode,
+                        ev.final_url.clone(),
+                        ev.method.clone(),
+                        status,
+                        h,
+                        ev.request_headers.clone(),
+                        b,
+                        started_unix,
+                        ev.post_data.clone(),
+                    ));
+                }
+                Ok(Ok(InterceptResolution::Fail { reason })) => {
+                    return Some(super::fetch_stream::finish_blocked_fetch(
+                        state,
+                        settle_key,
+                        intercept_row_id,
+                        fetch_rt == "Font",
+                        worker_wid,
+                        ev.final_url.clone(),
+                        ev.method.clone(),
+                        format!("request blocked by client, reason: {reason}"),
+                        started_unix,
+                    ));
+                }
+                Ok(Ok(InterceptResolution::Continue {
+                    headers: Some(mut h),
+                    body: new_body,
+                    ..
+                })) => {
+                    if let Some(override_code) = h
+                        .remove("__diting_override_status")
+                        .and_then(|s| s.parse::<u16>().ok())
+                    {
+                        ev.status = override_code;
+                    }
+                    if !h.is_empty() {
+                        let mut lower_h = HashMap::with_capacity(h.len());
+                        for (k, v) in h {
+                            lower_h.insert(k.to_ascii_lowercase(), v);
+                        }
+                        ev.response_headers = lower_h;
+                    }
+                    if let Some(b) = new_body {
+                        ev.body_size = b.len();
+                        ev.resp_body_base64 = BASE64.encode(&b);
+                        ev.stored_text = diting_net::decode_devtools_body(
+                            &b,
+                            ev.response_headers.get("content-type").map(String::as_str),
+                        );
+                    }
+                    if let Ok(mut jv) = serde_json::from_str::<serde_json::Value>(&outcome.json) {
+                        if let Some(obj) = jv.as_object_mut() {
+                            obj.insert("status".to_string(), serde_json::json!(ev.status));
+                            obj.insert(
+                                "headers".to_string(),
+                                serde_json::json!(ev.response_headers),
+                            );
+                            obj.insert(
+                                "bodyBase64".to_string(),
+                                serde_json::json!(ev.resp_body_base64),
+                            );
+                        }
+                        outcome.json = jv.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }

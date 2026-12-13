@@ -350,25 +350,15 @@ pub(crate) async fn session_preload_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(body): Json<SessionPreloadBody>,
 ) -> Result<impl IntoResponse, AppError> {
-    let mut scripts = body.scripts;
-    // Resolve recipe then recipes[] (mirrors flow name order; HTTP keeps
-    // inline `scripts` first for back-compat with earlier callers).
-    let mut names: Vec<&str> = Vec::new();
-    if let Some(name) = body.recipe.as_deref() {
-        names.push(name);
-    }
-    for name in &body.recipes {
-        names.push(name.as_str());
-    }
-    for name in names {
-        match session::preload_recipes::resolve(name) {
-            Some(src) => scripts.push(src.to_string()),
-            None => {
-                return Err(AppError::BadRequest(format!(
-                    "unknown preload recipe '{name}'"
-                )))
-            }
-        }
+    let scripts = body.scripts;
+    if let Some(name) = body
+        .recipe
+        .as_deref()
+        .or_else(|| body.recipes.first().map(String::as_str))
+    {
+        return Err(AppError::BadRequest(format!(
+            "unknown preload recipe '{name}'"
+        )));
     }
     let resp = session::send_command(&id, |reply| session::SessionCommand::SetPreload {
         scripts: scripts.clone(),

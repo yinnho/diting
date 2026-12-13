@@ -9,7 +9,7 @@ pub(crate) use fetch_ops::{
 pub(crate) use layout_run::export_computed_styles_map;
 #[cfg(feature = "screenshot")]
 pub use layout_run::text_ink_extent;
-pub(crate) use state::{fetch_body_byte_limit, BlobStoreMap};
+pub(crate) use state::fetch_body_byte_limit;
 pub use state::{
     AbortOnDrop, DialogPause, DocumentPreloadOutcome, DocumentScriptPreload, InterceptResolution,
     InterceptedRequest, JsNetworkEvent, JsState, ResourceTimingRecord, SharedState,
@@ -124,6 +124,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_raw_tag_name(),
         dom::op_text_content(),
         dom::op_child_nodes(),
+        dom::op_dom_mutation_epoch(),
         dom::op_element_children(),
         dom::op_element_nav(),
         dom::op_ancestor_local_name(),
@@ -186,8 +187,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         script_start::op_sheet_link_reset(),
         script_start::op_dyn_script_fetch_begin(),
         script_start::op_dyn_script_fetch_end(),
-        storage::op_blob_register(),
-        storage::op_blob_revoke(),
         storage::op_fetch_record_failure(),
         fetch_ops::op_fetch_take(),
         fetch_ops::op_fetch_url_sync(),

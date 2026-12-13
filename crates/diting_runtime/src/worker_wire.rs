@@ -1,0 +1,1278 @@
+//! Cross-Isolate Structured Clone & Transfer Wire Codec (`v0.15.0`).
+//!
+//! Serializes arbitrary cloneable JS values and transferables (`ArrayBuffer`,
+//! `MessagePort`) from one `v8::Isolate` into a thread-safe Rust [`WirePayload`]
+//! graph and reconstructs them inside another `v8::Isolate`, preserving:
+//! - Cyclic & shared object/Array/Map/Set references;
+//! - Multiple TypedArray / DataView views sharing the same `ArrayBuffer`;
+//! - `ArrayBuffer` transfer & sender detachment (committed only after full
+//!   graph validation succeeds, per HTML StructuredSerializeWithTransfer);
+//! - `MessagePort` transfer across OS threads (preserving `e.data.port === e.ports[i]`
+//!   and queued pre-transfer messages);
+//! - Lossless WTF-16 strings (preserving lone surrogates), arbitrary-precision
+//!   `BigInt`, boxed primitives, `Date`, `RegExp`, `Blob`, `File`, `ImageData`,
+//!   `DOMException`, `Error` (`cause`, `stack`), and OPFS `FileSystemHandle`s.
+
+use std::sync::Arc;
+use v8::Local;
+
+use crate::webidl::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use crate::webidl::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
+use crate::worker_bridge::CrossThreadPortEndpoint;
+
+pub type NodeId = usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float16,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl TypedArrayKind {
+    fn ctor_name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
+        }
+    }
+
+    fn bytes_per_element(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum WireVal {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    BigInt { sign_bit: bool, words: Vec<u64> },
+    Str(Arc<[u16]>),
+    Node(NodeId),
+}
+
+#[derive(Clone)]
+pub enum WireNode {
+    ArrayBuffer(Vec<u8>),
+    TypedArray {
+        kind: TypedArrayKind,
+        buf_node: NodeId,
+        byte_offset: usize,
+        elem_len: usize,
+    },
+    DataView {
+        buf_node: NodeId,
+        byte_offset: usize,
+        byte_len: usize,
+    },
+    BoxedBool(bool),
+    BoxedNumber(f64),
+    BoxedString(Arc<[u16]>),
+    BoxedBigInt {
+        sign_bit: bool,
+        words: Vec<u64>,
+    },
+    Date(f64),
+    RegExp {
+        source: Arc<[u16]>,
+        flags: String,
+    },
+    Blob {
+        bytes: Arc<[u8]>,
+        mime: String,
+    },
+    File {
+        bytes: Arc<[u8]>,
+        mime: String,
+        name: Arc<[u16]>,
+        last_modified: f64,
+    },
+    ImageData {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+    DomException {
+        name: String,
+        message: Arc<[u16]>,
+    },
+    Error {
+        ctor: String,
+        has_message: bool,
+        message: Arc<[u16]>,
+        stack: Option<Arc<[u16]>>,
+        cause: Option<WireVal>,
+    },
+    OpfsHandle {
+        origin: String,
+        path: String,
+        kind: String,
+    },
+    Array {
+        len: u32,
+        entries: Vec<(WireVal, WireVal)>,
+    },
+    Object {
+        props: Vec<(Arc<[u16]>, WireVal)>,
+    },
+    Map {
+        entries: Vec<(WireVal, WireVal)>,
+    },
+    Set {
+        items: Vec<WireVal>,
+    },
+    TransferredPort(usize),
+}
+
+pub struct WirePayload {
+    pub nodes: Vec<WireNode>,
+    pub root: WireVal,
+    pub ports: Vec<Arc<CrossThreadPortEndpoint>>,
+}
+
+impl WirePayload {
+    /// Clone a port-free payload (e.g. for `BroadcastChannel` fan-out).
+    pub fn try_clone_without_ports(&self) -> Option<Self> {
+        if !self.ports.is_empty() {
+            return None;
+        }
+        Some(Self {
+            nodes: self.nodes.clone(),
+            root: self.root.clone(),
+            ports: Vec::new(),
+        })
+    }
+}
+
+fn read_wtf16(scope: &v8::Isolate, s: Local<'_, v8::String>) -> Arc<[u16]> {
+    let len = s.length();
+    let mut buf = vec![0u16; len];
+    s.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+    buf.into()
+}
+
+fn make_wtf16<'s>(scope: &mut v8::PinScope<'s, '_>, units: &[u16]) -> Local<'s, v8::String> {
+    v8::String::new_from_two_byte(scope, units, v8::NewStringType::Normal)
+        .unwrap_or_else(|| v8::String::empty(scope))
+}
+
+fn wtf16_equals_ascii(units: &[u16], ascii: &str) -> bool {
+    units.len() == ascii.len()
+        && units
+            .iter()
+            .zip(ascii.bytes())
+            .all(|(&u, b)| u == u16::from(b))
+}
+
+fn copy_ab_bytes(ab: Local<'_, v8::ArrayBuffer>) -> Vec<u8> {
+    let store = ab.get_backing_store();
+    let len = store.byte_length();
+    let mut out = vec![0u8; len];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = store[i].get();
+    }
+    out
+}
+
+fn make_ab_from_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Local<'s, v8::ArrayBuffer> {
+    let ab = v8::ArrayBuffer::new(scope, bytes.len());
+    if !bytes.is_empty() {
+        let store = ab.get_backing_store();
+        for (i, &b) in bytes.iter().enumerate() {
+            store[i].set(b);
+        }
+    }
+    ab
+}
+
+fn copy_u8_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> Vec<u8> {
+    let Some(val) = get_prop(scope, obj, key) else {
+        return Vec::new();
+    };
+    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
+        let mut out = vec![0u8; view.byte_length()];
+        view.copy_contents(&mut out);
+        return out;
+    }
+    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
+        return copy_ab_bytes(ab);
+    }
+    Vec::new()
+}
+
+struct ParsedTransfers<'s> {
+    abs: Vec<Local<'s, v8::ArrayBuffer>>,
+    ports: Vec<Local<'s, v8::Object>>,
+}
+
+fn parse_transfer_list<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    raw_opt: Option<Local<'s, v8::Value>>,
+    allow_seq: bool,
+    forbid_ports: &[Local<'_, v8::Object>],
+) -> Option<ParsedTransfers<'s>> {
+    let Some(raw) = raw_opt.filter(|v| !v.is_null_or_undefined()) else {
+        return Some(ParsedTransfers {
+            abs: Vec::new(),
+            ports: Vec::new(),
+        });
+    };
+    let Ok(obj) = Local::<v8::Object>::try_from(raw) else {
+        throw_type_error(
+            scope,
+            "Failed to execute 'postMessage': Second argument is not an object.",
+        );
+        return None;
+    };
+    let iter_sym = v8::Symbol::get_iterator(scope);
+    let seq_val: Local<v8::Value> = if allow_seq
+        && obj
+            .get(scope, iter_sym.into())
+            .is_some_and(|m| m.is_function())
+    {
+        obj.into()
+    } else {
+        let tk = v8_str(scope, "transfer");
+        let tv = obj.get(scope, tk.into())?;
+        if tv.is_null_or_undefined() {
+            return Some(ParsedTransfers {
+                abs: Vec::new(),
+                ports: Vec::new(),
+            });
+        }
+        tv
+    };
+    let Ok(seq_obj) = Local::<v8::Object>::try_from(seq_val) else {
+        throw_type_error(
+            scope,
+            "Failed to execute 'postMessage': transfer list is not iterable.",
+        );
+        return None;
+    };
+    let Some(iter_fn) = seq_obj
+        .get(scope, iter_sym.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        throw_type_error(
+            scope,
+            "Failed to execute 'postMessage': transfer list is not iterable.",
+        );
+        return None;
+    };
+    let iter_obj = iter_fn
+        .call(scope, seq_obj.into(), &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let mp_ctor = get_prop(scope, global, "MessagePort")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let seen_tx = v8::Set::new(scope);
+    let mut abs = Vec::new();
+    let mut ports = Vec::new();
+    loop {
+        let step = call_method(scope, iter_obj, "next", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
+            break;
+        }
+        let item = get_prop(scope, step, "value")?;
+        if !item.is_object() || item.is_null() {
+            throw_type_error(
+                scope,
+                "Failed to execute 'postMessage': Transfer list item is not an object.",
+            );
+            return None;
+        }
+        if seen_tx.has(scope, item).unwrap_or(false) {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'postMessage': Transfer list contains duplicate transferable.",
+                "DataCloneError",
+            );
+            return None;
+        }
+        let _ = seen_tx.add(scope, item);
+        if !item.is_shared_array_buffer() {
+            if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(item) {
+                if ab.was_detached() {
+                    throw_dom_exception(
+                        scope,
+                        "Failed to execute 'postMessage': ArrayBuffer in transfer list is already detached.",
+                        "DataCloneError",
+                    );
+                    return None;
+                }
+                abs.push(ab);
+                continue;
+            }
+        }
+        if let Some(mpc) = mp_ctor {
+            if item.instance_of(scope, mpc.into()).unwrap_or(false) {
+                if let Ok(po) = Local::<v8::Object>::try_from(item) {
+                    if forbid_ports.iter().any(|fp| fp.strict_equals(item)) {
+                        throw_dom_exception(
+                            scope,
+                            "Failed to execute 'postMessage' on 'MessagePort': Port at index cannot be transferred.",
+                            "DataCloneError",
+                        );
+                        return None;
+                    }
+                    if crate::webidl::message_port_d1k::is_port_neutered(scope, global, po) {
+                        throw_dom_exception(
+                            scope,
+                            "Failed to execute 'postMessage': MessagePort in transfer list is already detached.",
+                            "DataCloneError",
+                        );
+                        return None;
+                    }
+                    ports.push(po);
+                    continue;
+                }
+            }
+        }
+        throw_dom_exception(
+            scope,
+            "Failed to execute 'postMessage': Value in transfer list is not transferable.",
+            "DataCloneError",
+        );
+        return None;
+    }
+    Some(ParsedTransfers { abs, ports })
+}
+
+struct WireEncoder {
+    nodes: Vec<WireNode>,
+}
+
+impl WireEncoder {
+    fn alloc_placeholder(&mut self, placeholder: WireNode) -> NodeId {
+        let id = self.nodes.len();
+        self.nodes.push(placeholder);
+        id
+    }
+
+    fn encode_ab<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        ab: Local<'s, v8::ArrayBuffer>,
+        seen: Local<'_, v8::Map>,
+    ) -> Option<NodeId> {
+        let ab_v: Local<v8::Value> = ab.into();
+        if seen.has(scope, ab_v).unwrap_or(false) {
+            return seen
+                .get(scope, ab_v)
+                .and_then(|v| v.uint32_value(scope))
+                .map(|u| u as usize);
+        }
+        if ab.was_detached() {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'postMessage': An ArrayBuffer is detached and could not be cloned.",
+                "DataCloneError",
+            );
+            return None;
+        }
+        let bytes = copy_ab_bytes(ab);
+        let id = self.alloc_placeholder(WireNode::ArrayBuffer(bytes));
+        let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+        let _ = seen.set(scope, ab_v, id_v.into());
+        Some(id)
+    }
+
+    fn detect_typed_array_kind(val: Local<'_, v8::Value>) -> Option<TypedArrayKind> {
+        if val.is_int8_array() {
+            Some(TypedArrayKind::Int8)
+        } else if val.is_uint8_array() {
+            Some(TypedArrayKind::Uint8)
+        } else if val.is_uint8_clamped_array() {
+            Some(TypedArrayKind::Uint8Clamped)
+        } else if val.is_int16_array() {
+            Some(TypedArrayKind::Int16)
+        } else if val.is_uint16_array() {
+            Some(TypedArrayKind::Uint16)
+        } else if val.is_int32_array() {
+            Some(TypedArrayKind::Int32)
+        } else if val.is_uint32_array() {
+            Some(TypedArrayKind::Uint32)
+        } else if val.is_float16_array() {
+            Some(TypedArrayKind::Float16)
+        } else if val.is_float32_array() {
+            Some(TypedArrayKind::Float32)
+        } else if val.is_float64_array() {
+            Some(TypedArrayKind::Float64)
+        } else if val.is_big_int64_array() {
+            Some(TypedArrayKind::BigInt64)
+        } else if val.is_big_uint64_array() {
+            Some(TypedArrayKind::BigUint64)
+        } else {
+            None
+        }
+    }
+
+    fn encode_val<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        global: Local<'_, v8::Object>,
+        val: Local<'s, v8::Value>,
+        seen: Local<'_, v8::Map>,
+    ) -> Option<WireVal> {
+        if val.is_undefined() {
+            return Some(WireVal::Undefined);
+        }
+        if val.is_null() {
+            return Some(WireVal::Null);
+        }
+        if val.is_boolean() {
+            return Some(WireVal::Bool(val.boolean_value(scope)));
+        }
+        if val.is_number() {
+            return Some(WireVal::Number(val.number_value(scope).unwrap_or(f64::NAN)));
+        }
+        if let Ok(bi) = Local::<v8::BigInt>::try_from(val) {
+            let wc = bi.word_count();
+            let mut words = vec![0u64; wc];
+            let (sign_bit, _) = bi.to_words_array(&mut words);
+            return Some(WireVal::BigInt { sign_bit, words });
+        }
+        if let Ok(s) = Local::<v8::String>::try_from(val) {
+            return Some(WireVal::Str(read_wtf16(scope, s)));
+        }
+        if val.is_function()
+            || val.is_symbol()
+            || val.is_proxy()
+            || val.is_promise()
+            || val.is_weak_map()
+            || val.is_weak_set()
+            || !val.is_object()
+        {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'postMessage': value could not be cloned.",
+                "DataCloneError",
+            );
+            return None;
+        }
+        if seen.has(scope, val).unwrap_or(false) {
+            let id = seen.get(scope, val)?.uint32_value(scope)? as usize;
+            return Some(WireVal::Node(id));
+        }
+
+        let obj = Local::<v8::Object>::try_from(val).ok()?;
+
+        // ArrayBufferView (DataView / TypedArray)
+        if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
+            let off = view.byte_offset();
+            let blen = view.byte_length();
+            let Some(ab) = view.buffer(scope) else {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'postMessage': ArrayBufferView buffer unavailable.",
+                    "DataCloneError",
+                );
+                return None;
+            };
+            let buf_node = self.encode_ab(scope, ab, seen)?;
+            let node = if val.is_data_view() {
+                WireNode::DataView {
+                    buf_node,
+                    byte_offset: off,
+                    byte_len: blen,
+                }
+            } else {
+                let kind = Self::detect_typed_array_kind(val).unwrap_or(TypedArrayKind::Uint8);
+                let bpe = kind.bytes_per_element();
+                WireNode::TypedArray {
+                    kind,
+                    buf_node,
+                    byte_offset: off,
+                    elem_len: blen / bpe,
+                }
+            };
+            let id = self.alloc_placeholder(node);
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+
+        // ArrayBuffer
+        if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
+            let id = self.encode_ab(scope, ab, seen)?;
+            return Some(WireVal::Node(id));
+        }
+
+        // OPFS FileSystemHandle
+        if let (Some(origin), Some(path), Some(kind)) = (
+            get_prop(scope, obj, "_opfsOrigin")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope)),
+            get_prop(scope, obj, "_opfsPath")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope)),
+            get_prop(scope, obj, "_opfsKind")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope)),
+        ) {
+            let id = self.alloc_placeholder(WireNode::OpfsHandle { origin, path, kind });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+
+        // File
+        if get_prop(scope, global, "File")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .is_some_and(|fc| val.instance_of(scope, fc.into()).unwrap_or(false))
+        {
+            let bytes: Arc<[u8]> = copy_u8_prop(scope, obj, "_bytes").into();
+            let mime = get_prop(scope, obj, "type")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let name = get_prop(scope, obj, "name")
+                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                .map(|s| read_wtf16(scope, s))
+                .unwrap_or_else(|| Arc::from([]));
+            let last_modified = get_prop(scope, obj, "lastModified")
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let id = self.alloc_placeholder(WireNode::File {
+                bytes,
+                mime,
+                name,
+                last_modified,
+            });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+
+        // Blob
+        if get_prop(scope, global, "Blob")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .is_some_and(|bc| val.instance_of(scope, bc.into()).unwrap_or(false))
+        {
+            let bytes: Arc<[u8]> = copy_u8_prop(scope, obj, "_bytes").into();
+            let mime = get_prop(scope, obj, "type")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let id = self.alloc_placeholder(WireNode::Blob { bytes, mime });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+
+        // Date
+        if let Ok(dt) = Local::<v8::Date>::try_from(val) {
+            let id = self.alloc_placeholder(WireNode::Date(dt.value_of()));
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+
+        // RegExp
+        if val.is_reg_exp() {
+            let source = get_prop(scope, obj, "source")
+                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                .map(|s| read_wtf16(scope, s))
+                .unwrap_or_else(|| Arc::from([]));
+            let flags = get_prop(scope, obj, "flags")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let id = self.alloc_placeholder(WireNode::RegExp { source, flags });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+
+        // ImageData
+        if get_prop(scope, global, "ImageData")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .is_some_and(|ic| val.instance_of(scope, ic.into()).unwrap_or(false))
+        {
+            let width = get_prop(scope, obj, "width")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(1);
+            let height = get_prop(scope, obj, "height")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(1);
+            let data = copy_u8_prop(scope, obj, "data");
+            let id = self.alloc_placeholder(WireNode::ImageData {
+                width,
+                height,
+                data,
+            });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+
+        // DOMException (must run before generic Error / EventTarget checks)
+        if get_prop(scope, global, "DOMException")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .is_some_and(|dc| val.instance_of(scope, dc).unwrap_or(false))
+        {
+            let name = get_prop(scope, obj, "name")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "Error".to_string());
+            let message = get_prop(scope, obj, "message")
+                .and_then(|v| v.to_string(scope))
+                .map(|s| read_wtf16(scope, s))
+                .unwrap_or_else(|| Arc::from([]));
+            let id = self.alloc_placeholder(WireNode::DomException { name, message });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+
+        // Reject Window, DOM Node, un-transferred MessagePort, and non-serializable WebIDL objects
+        if obj.strict_equals(global.into())
+            || get_prop(scope, obj, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+            || get_prop(scope, global, "Node")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_some_and(|nc| val.instance_of(scope, nc).unwrap_or(false))
+            || get_prop(scope, global, "MessagePort")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_some_and(|mc| val.instance_of(scope, mc).unwrap_or(false))
+            || crate::webidl::worker_net_d1m::is_uncloneable_platform_obj(scope, global, obj, val)
+        {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'postMessage': object could not be cloned.",
+                "DataCloneError",
+            );
+            return None;
+        }
+
+        // Map
+        if let Ok(src_map) = Local::<v8::Map>::try_from(val) {
+            let id = self.alloc_placeholder(WireNode::Map {
+                entries: Vec::new(),
+            });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            let pairs = src_map.as_array(scope);
+            let len = pairs.length();
+            let mut entries = Vec::with_capacity((len / 2) as usize);
+            let mut i = 0;
+            while i + 1 < len {
+                let k = pairs.get_index(scope, i)?;
+                let v = pairs.get_index(scope, i + 1)?;
+                let ck = self.encode_val(scope, global, k, seen)?;
+                let cv = self.encode_val(scope, global, v, seen)?;
+                entries.push((ck, cv));
+                i += 2;
+            }
+            self.nodes[id] = WireNode::Map { entries };
+            return Some(WireVal::Node(id));
+        }
+
+        // Set
+        if let Ok(src_set) = Local::<v8::Set>::try_from(val) {
+            let id = self.alloc_placeholder(WireNode::Set { items: Vec::new() });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            let arr = src_set.as_array(scope);
+            let mut items = Vec::with_capacity(arr.length() as usize);
+            for i in 0..arr.length() {
+                let v = arr.get_index(scope, i)?;
+                items.push(self.encode_val(scope, global, v, seen)?);
+            }
+            self.nodes[id] = WireNode::Set { items };
+            return Some(WireVal::Node(id));
+        }
+
+        // Boxed primitives
+        if val.is_boolean_object() {
+            let b = call_method(scope, obj, "valueOf", &[])
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(false);
+            let id = self.alloc_placeholder(WireNode::BoxedBool(b));
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+        if val.is_number_object() {
+            let n = call_method(scope, obj, "valueOf", &[])
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(f64::NAN);
+            let id = self.alloc_placeholder(WireNode::BoxedNumber(n));
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+        if val.is_string_object() {
+            let s = call_method(scope, obj, "valueOf", &[])
+                .and_then(|v| v.to_string(scope))
+                .map(|s| read_wtf16(scope, s))
+                .unwrap_or_else(|| Arc::from([]));
+            let id = self.alloc_placeholder(WireNode::BoxedString(s));
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+        if val.is_big_int_object() {
+            let (sign_bit, words) = call_method(scope, obj, "valueOf", &[])
+                .and_then(|v| Local::<v8::BigInt>::try_from(v).ok())
+                .map(|bi| {
+                    let mut w = vec![0u64; bi.word_count()];
+                    let (sb, _) = bi.to_words_array(&mut w);
+                    (sb, w)
+                })
+                .unwrap_or((false, Vec::new()));
+            let id = self.alloc_placeholder(WireNode::BoxedBigInt { sign_bit, words });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            return Some(WireVal::Node(id));
+        }
+
+        // Error
+        let is_err = val.is_native_error()
+            || get_prop(scope, global, "Error")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_some_and(|ec| val.instance_of(scope, ec).unwrap_or(false));
+        if is_err {
+            let nm_str = get_prop(scope, obj, "name")
+                .filter(|v| !v.is_undefined())
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "Error".to_string());
+            let ctor = match nm_str.as_str() {
+                "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError"
+                | "URIError" => nm_str,
+                _ => "Error".to_string(),
+            };
+            let id = self.alloc_placeholder(WireNode::Error {
+                ctor: ctor.clone(),
+                has_message: false,
+                message: Arc::from([]),
+                stack: None,
+                cause: None,
+            });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+
+            let mk = v8_str(scope, "message");
+            let has_own_msg = obj.has_own_property(scope, mk.into()).unwrap_or(false);
+            let msg_opt = get_prop(scope, obj, "message").filter(|v| !v.is_undefined());
+            let (has_message, message) = if has_own_msg {
+                let s = msg_opt
+                    .unwrap_or_else(|| v8_str(scope, "").into())
+                    .to_string(scope)?;
+                (true, read_wtf16(scope, s))
+            } else if let Some(mv) = msg_opt {
+                let s = mv.to_string(scope)?;
+                if s.length() == 0 {
+                    (false, Arc::from([]))
+                } else {
+                    (true, read_wtf16(scope, s))
+                }
+            } else {
+                (false, Arc::from([]))
+            };
+            let stack = get_prop(scope, obj, "stack")
+                .filter(|v| v.is_string())
+                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                .map(|s| read_wtf16(scope, s));
+            let ck = v8_str(scope, "cause");
+            let cause = if obj.has_own_property(scope, ck.into()).unwrap_or(false) {
+                let cv = obj.get(scope, ck.into())?;
+                Some(self.encode_val(scope, global, cv, seen)?)
+            } else {
+                None
+            };
+            self.nodes[id] = WireNode::Error {
+                ctor,
+                has_message,
+                message,
+                stack,
+                cause,
+            };
+            return Some(WireVal::Node(id));
+        }
+
+        // Array (preserves length, sparse holes, and expando own enumerable properties)
+        if let Ok(arr) = Local::<v8::Array>::try_from(val) {
+            let len = arr.length();
+            let id = self.alloc_placeholder(WireNode::Array {
+                len,
+                entries: Vec::new(),
+            });
+            let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+            let _ = seen.set(scope, val, id_v.into());
+            let args = v8::GetPropertyNamesArgsBuilder::new()
+                .mode(v8::KeyCollectionMode::OwnOnly)
+                .property_filter(v8::PropertyFilter::ONLY_ENUMERABLE)
+                .build();
+            let mut entries = Vec::new();
+            if let Some(keys) = obj.get_own_property_names(scope, args) {
+                for i in 0..keys.length() {
+                    let Some(kv) = keys.get_index(scope, i) else {
+                        continue;
+                    };
+                    if kv.is_symbol() {
+                        continue;
+                    }
+                    let ek = if kv.is_uint32() {
+                        WireVal::Number(kv.uint32_value(scope).unwrap_or(0) as f64)
+                    } else if let Some(ks) = kv.to_string(scope) {
+                        WireVal::Str(read_wtf16(scope, ks))
+                    } else {
+                        continue;
+                    };
+                    let ev = obj.get(scope, kv)?;
+                    let cev = self.encode_val(scope, global, ev, seen)?;
+                    entries.push((ek, cev));
+                }
+            }
+            self.nodes[id] = WireNode::Array { len, entries };
+            return Some(WireVal::Node(id));
+        }
+
+        // Plain Object
+        let id = self.alloc_placeholder(WireNode::Object { props: Vec::new() });
+        let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
+        let _ = seen.set(scope, val, id_v.into());
+        let args = v8::GetPropertyNamesArgsBuilder::new()
+            .mode(v8::KeyCollectionMode::OwnOnly)
+            .property_filter(v8::PropertyFilter::ONLY_ENUMERABLE)
+            .build();
+        let mut props = Vec::new();
+        if let Some(keys) = obj.get_own_property_names(scope, args) {
+            for i in 0..keys.length() {
+                let Some(kv) = keys.get_index(scope, i) else {
+                    continue;
+                };
+                if kv.is_symbol() {
+                    continue;
+                }
+                let Some(ks) = kv.to_string(scope) else {
+                    continue;
+                };
+                let pv = obj.get(scope, kv)?;
+                let cpv = self.encode_val(scope, global, pv, seen)?;
+                props.push((read_wtf16(scope, ks), cpv));
+            }
+        }
+        self.nodes[id] = WireNode::Object { props };
+        Some(WireVal::Node(id))
+    }
+}
+
+/// Serialize `value` + `transfer_or_opts` on the sender Isolate, committing
+/// `ArrayBuffer` detachment and `MessagePort` cross-thread bridging only once
+/// the entire graph passes structured-clone validation.
+pub fn serialize_wire_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    value: Local<'s, v8::Value>,
+    transfer_or_opts: Option<Local<'s, v8::Value>>,
+    allow_seq: bool,
+    forbid_ports: &[Local<'_, v8::Object>],
+) -> Option<WirePayload> {
+    let tx = parse_transfer_list(scope, global, transfer_or_opts, allow_seq, forbid_ports)?;
+    let seen = v8::Map::new(scope);
+    let mut enc = WireEncoder { nodes: Vec::new() };
+
+    // Pre-assign transferred MessagePorts in `seen` so references inside `value`
+    // (`{ port: ch.port2 }`) resolve to the exact `MessageEvent.ports[idx]` object.
+    for (port_idx, port_obj) in tx.ports.iter().enumerate() {
+        let node_id = enc.alloc_placeholder(WireNode::TransferredPort(port_idx));
+        let id_v = v8::Integer::new_from_unsigned(scope, node_id as u32);
+        let pv: Local<v8::Value> = (*port_obj).into();
+        let _ = seen.set(scope, pv, id_v.into());
+    }
+
+    let root = enc.encode_val(scope, global, value, seen)?;
+
+    // Ensure every transferred ArrayBuffer is detached even if not referenced inside `value`.
+    for ab in &tx.abs {
+        if ab.was_detached() {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'postMessage': ArrayBuffer in transfer list was detached during serialization.",
+                "DataCloneError",
+            );
+            return None;
+        }
+    }
+
+    // Bridge transferred MessagePorts into cross-thread endpoints (capturing any
+    // pre-transfer queued messages before neutering the sender ports).
+    let bridged_ports = crate::webidl::message_port_d1k::bridge_ports_for_cross_thread_transfer(
+        scope, global, &tx.ports,
+    )?;
+
+    // Commit ArrayBuffer detachment on sender Isolate.
+    for ab in tx.abs {
+        let _ = ab.detach(None);
+    }
+
+    Some(WirePayload {
+        nodes: enc.nodes,
+        root,
+        ports: bridged_ports,
+    })
+}
+
+/// Reconstruct a [`WirePayload`] inside the receiving Isolate, returning
+/// `(deserialized_data, received_ports_array)`.
+pub fn deserialize_wire_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    payload: WirePayload,
+) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Array>)> {
+    let mut built: Vec<Option<Local<'s, v8::Value>>> = vec![None; payload.nodes.len()];
+    let mut rx_ports: Vec<Local<'s, v8::Object>> = Vec::with_capacity(payload.ports.len());
+    for ep in &payload.ports {
+        let port_obj = crate::webidl::message_port_d1k::materialize_cross_thread_port(
+            scope,
+            global,
+            ep.clone(),
+        )?;
+        rx_ports.push(port_obj);
+    }
+
+    let root_val = decode_val(
+        scope,
+        global,
+        &payload.root,
+        &payload.nodes,
+        &rx_ports,
+        &mut built,
+    )?;
+    let ports_arr = v8::Array::new(scope, rx_ports.len() as i32);
+    for (i, p) in rx_ports.iter().enumerate() {
+        ports_arr.set_index(scope, i as u32, (*p).into());
+    }
+    Some((root_val, ports_arr))
+}
+
+fn decode_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    val: &WireVal,
+    nodes: &[WireNode],
+    rx_ports: &[Local<'s, v8::Object>],
+    built: &mut [Option<Local<'s, v8::Value>>],
+) -> Option<Local<'s, v8::Value>> {
+    match val {
+        WireVal::Undefined => Some(v8::undefined(scope).into()),
+        WireVal::Null => Some(v8::null(scope).into()),
+        WireVal::Bool(b) => Some(v8::Boolean::new(scope, *b).into()),
+        WireVal::Number(n) => Some(v8::Number::new(scope, *n).into()),
+        WireVal::BigInt { sign_bit, words } => {
+            if words.is_empty() {
+                Some(v8::BigInt::new_from_u64(scope, 0).into())
+            } else {
+                v8::BigInt::new_from_words(scope, *sign_bit, words).map(Into::into)
+            }
+        }
+        WireVal::Str(units) => Some(make_wtf16(scope, units).into()),
+        WireVal::Node(id) => decode_node(scope, global, *id, nodes, rx_ports, built),
+    }
+}
+
+fn decode_node<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    id: NodeId,
+    nodes: &[WireNode],
+    rx_ports: &[Local<'s, v8::Object>],
+    built: &mut [Option<Local<'s, v8::Value>>],
+) -> Option<Local<'s, v8::Value>> {
+    if let Some(existing) = built.get(id).and_then(|slot| *slot) {
+        return Some(existing);
+    }
+    let node = nodes.get(id)?;
+    match node {
+        WireNode::ArrayBuffer(bytes) => {
+            let ab: Local<v8::Value> = make_ab_from_bytes(scope, bytes).into();
+            built[id] = Some(ab);
+            Some(ab)
+        }
+        WireNode::TypedArray {
+            kind,
+            buf_node,
+            byte_offset,
+            elem_len,
+        } => {
+            let buf_v = decode_node(scope, global, *buf_node, nodes, rx_ports, built)?;
+            let ctor = get_prop(scope, global, kind.ctor_name())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let off_v = v8::Number::new(scope, *byte_offset as f64);
+            let len_v = v8::Number::new(scope, *elem_len as f64);
+            let inst: Local<v8::Value> = ctor
+                .new_instance(scope, &[buf_v, off_v.into(), len_v.into()])?
+                .into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::DataView {
+            buf_node,
+            byte_offset,
+            byte_len,
+        } => {
+            let buf_v = decode_node(scope, global, *buf_node, nodes, rx_ports, built)?;
+            let ctor = get_prop(scope, global, "DataView")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let off_v = v8::Number::new(scope, *byte_offset as f64);
+            let len_v = v8::Number::new(scope, *byte_len as f64);
+            let inst: Local<v8::Value> = ctor
+                .new_instance(scope, &[buf_v, off_v.into(), len_v.into()])?
+                .into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::BoxedBool(b) => {
+            let ctor = get_prop(scope, global, "Boolean")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let bv = v8::Boolean::new(scope, *b);
+            let inst: Local<v8::Value> = ctor.new_instance(scope, &[bv.into()])?.into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::BoxedNumber(n) => {
+            let ctor = get_prop(scope, global, "Number")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let nv = v8::Number::new(scope, *n);
+            let inst: Local<v8::Value> = ctor.new_instance(scope, &[nv.into()])?.into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::BoxedString(units) => {
+            let ctor = get_prop(scope, global, "String")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let sv = make_wtf16(scope, units);
+            let inst: Local<v8::Value> = ctor.new_instance(scope, &[sv.into()])?.into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::BoxedBigInt { sign_bit, words } => {
+            let bi: Local<v8::Value> = if words.is_empty() {
+                v8::BigInt::new_from_u64(scope, 0).into()
+            } else {
+                v8::BigInt::new_from_words(scope, *sign_bit, words)?.into()
+            };
+            let obj_fn = get_prop(scope, global, "Object")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let inst = obj_fn.call(scope, undef, &[bi])?;
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::Date(ms) => {
+            let inst: Local<v8::Value> = v8::Date::new(scope, *ms)?.into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::RegExp { source, flags } => {
+            let ctor = get_prop(scope, global, "RegExp")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let sv = make_wtf16(scope, source);
+            let fv = v8_str(scope, flags);
+            let inst: Local<v8::Value> = ctor.new_instance(scope, &[sv.into(), fv.into()])?.into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::Blob { bytes, mime } => {
+            let ctor = get_prop(scope, global, "Blob")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let ab = make_ab_from_bytes(scope, bytes);
+            let u8a = v8::Uint8Array::new(scope, ab, 0, bytes.len())?;
+            let parts = v8::Array::new_with_elements(scope, &[u8a.into()]);
+            let opts = v8::Object::new(scope);
+            let mv = v8_str(scope, mime);
+            set_prop(scope, opts, "type", mv.into());
+            let inst: Local<v8::Value> = ctor
+                .new_instance(scope, &[parts.into(), opts.into()])?
+                .into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::File {
+            bytes,
+            mime,
+            name,
+            last_modified,
+        } => {
+            let ctor = get_prop(scope, global, "File")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let ab = make_ab_from_bytes(scope, bytes);
+            let u8a = v8::Uint8Array::new(scope, ab, 0, bytes.len())?;
+            let parts = v8::Array::new_with_elements(scope, &[u8a.into()]);
+            let nm = make_wtf16(scope, name);
+            let opts = v8::Object::new(scope);
+            let mv = v8_str(scope, mime);
+            let lmv = v8::Number::new(scope, *last_modified);
+            set_prop(scope, opts, "type", mv.into());
+            set_prop(scope, opts, "lastModified", lmv.into());
+            let inst: Local<v8::Value> = ctor
+                .new_instance(scope, &[parts.into(), nm.into(), opts.into()])?
+                .into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::ImageData {
+            width,
+            height,
+            data,
+        } => {
+            let ctor = get_prop(scope, global, "ImageData")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let ab = make_ab_from_bytes(scope, data);
+            let u8c = v8::Uint8ClampedArray::new(scope, ab, 0, data.len())?;
+            let wv = v8::Integer::new_from_unsigned(scope, *width);
+            let hv = v8::Integer::new_from_unsigned(scope, *height);
+            let inst: Local<v8::Value> = ctor
+                .new_instance(scope, &[u8c.into(), wv.into(), hv.into()])?
+                .into();
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::DomException { name, message } => {
+            let msg_str = String::from_utf16_lossy(message);
+            let inst = new_dom_exception(scope, &msg_str, name);
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::Error {
+            ctor,
+            has_message,
+            message,
+            stack,
+            cause,
+        } => {
+            let ctor_fn = get_prop(scope, global, ctor)
+                .or_else(|| get_prop(scope, global, "Error"))
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+            let err_obj = if *has_message {
+                let ms = make_wtf16(scope, message);
+                ctor_fn.new_instance(scope, &[ms.into()])?
+            } else {
+                ctor_fn.new_instance(scope, &[])?
+            };
+            let err_v: Local<v8::Value> = err_obj.into();
+            built[id] = Some(err_v);
+            if let Some(st_units) = stack {
+                let sk = v8_str(scope, "stack");
+                let sv = make_wtf16(scope, st_units);
+                let mut d = v8::PropertyDescriptor::new_from_value_writable(sv.into(), true);
+                d.set_enumerable(false);
+                d.set_configurable(true);
+                let _ = err_obj.define_property(scope, sk.into(), &d);
+            }
+            if let Some(c_wire) = cause {
+                let cv = decode_val(scope, global, c_wire, nodes, rx_ports, built)?;
+                let ck = v8_str(scope, "cause");
+                let mut d = v8::PropertyDescriptor::new_from_value_writable(cv, true);
+                d.set_enumerable(false);
+                d.set_configurable(true);
+                let _ = err_obj.define_property(scope, ck.into(), &d);
+            }
+            Some(err_v)
+        }
+        WireNode::OpfsHandle { origin, path, kind } => {
+            let inst =
+                crate::webidl::opfs_d1q::mint_opfs_handle_value(scope, global, origin, path, kind)?;
+            built[id] = Some(inst);
+            Some(inst)
+        }
+        WireNode::Array { len, entries } => {
+            let arr = v8::Array::new(scope, 0);
+            let len_k = v8_str(scope, "length");
+            let len_v = v8::Integer::new_from_unsigned(scope, *len);
+            let _ = arr.set(scope, len_k.into(), len_v.into());
+            let arr_v: Local<v8::Value> = arr.into();
+            built[id] = Some(arr_v);
+            for (k_wire, v_wire) in entries {
+                let kv = decode_val(scope, global, k_wire, nodes, rx_ports, built)?;
+                let vv = decode_val(scope, global, v_wire, nodes, rx_ports, built)?;
+                if let WireVal::Number(idx_f) = k_wire {
+                    let _ = arr.set_index(scope, *idx_f as u32, vv);
+                } else {
+                    let _ = arr.set(scope, kv, vv);
+                }
+            }
+            Some(arr_v)
+        }
+        WireNode::Object { props } => {
+            let obj = v8::Object::new(scope);
+            let obj_v: Local<v8::Value> = obj.into();
+            built[id] = Some(obj_v);
+            for (k_units, v_wire) in props {
+                let kv = make_wtf16(scope, k_units);
+                let vv = decode_val(scope, global, v_wire, nodes, rx_ports, built)?;
+                if wtf16_equals_ascii(k_units, "__proto__") {
+                    let mut d = v8::PropertyDescriptor::new_from_value_writable(vv, true);
+                    d.set_enumerable(true);
+                    d.set_configurable(true);
+                    let _ = obj.define_property(scope, kv.into(), &d);
+                } else {
+                    let _ = obj.set(scope, kv.into(), vv);
+                }
+            }
+            Some(obj_v)
+        }
+        WireNode::Map { entries } => {
+            let m = v8::Map::new(scope);
+            let mv: Local<v8::Value> = m.into();
+            built[id] = Some(mv);
+            for (k_wire, v_wire) in entries {
+                let kv = decode_val(scope, global, k_wire, nodes, rx_ports, built)?;
+                let vv = decode_val(scope, global, v_wire, nodes, rx_ports, built)?;
+                let _ = m.set(scope, kv, vv);
+            }
+            Some(mv)
+        }
+        WireNode::Set { items } => {
+            let s = v8::Set::new(scope);
+            let sv: Local<v8::Value> = s.into();
+            built[id] = Some(sv);
+            for item_wire in items {
+                let iv = decode_val(scope, global, item_wire, nodes, rx_ports, built)?;
+                let _ = s.add(scope, iv);
+            }
+            Some(sv)
+        }
+        WireNode::TransferredPort(port_idx) => {
+            let pv: Local<v8::Value> = (*rx_ports.get(*port_idx)?).into();
+            built[id] = Some(pv);
+            Some(pv)
+        }
+    }
+}

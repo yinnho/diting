@@ -69,13 +69,18 @@ impl Page {
     pub(super) async fn settle_pending_work_until(
         &mut self,
         ceiling: Option<tokio::time::Instant>,
+        dynamic_cap_ms: Option<u64>,
     ) {
         let Some(js) = self.js.as_mut() else { return };
-        let dynamic_settle_ms = std::env::var("DITING_DYNAMIC_SCRIPT_SETTLE_MS")
+        let env_dynamic_ms = std::env::var("DITING_DYNAMIC_SCRIPT_SETTLE_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(3_000)
             .max(500);
+        let dynamic_settle_ms = match dynamic_cap_ms {
+            Some(cap) => env_dynamic_ms.min(cap.max(500)),
+            None => env_dynamic_ms,
+        };
         let started = tokio::time::Instant::now();
         if ceiling.is_some_and(|c| started >= c) {
             return;
@@ -98,7 +103,11 @@ impl Page {
             let pending_subwork = js.has_pending_module_load()
                 || js.has_pending_dynamic_scripts()
                 || js.has_pending_iframe_loads();
-            if now >= deadline && !import_pending && (now >= dynamic_deadline || !pending_subwork) {
+            // Bound lazy `import()` by `dynamic_deadline` too so a stalled
+            // background chunk cannot hold `Page.navigate` hostage until the
+            // outer 30s `nav_deadline` fires.
+            if now >= deadline && (now >= dynamic_deadline || (!import_pending && !pending_subwork))
+            {
                 break;
             }
             let slice_ms = ceiling

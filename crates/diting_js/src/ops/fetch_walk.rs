@@ -1440,27 +1440,16 @@ pub(crate) async fn fetch_url_walk(
     };
 
     if let Some(cbs) = callbacks.as_ref() {
-        if cbs.has_response_callbacks().await {
-            let info = diting_net::RequestInfo {
-                url: url::Url::parse(&current_url)
-                    .unwrap_or_else(|_| url::Url::parse("about:blank").unwrap()),
-                method: method.clone(),
-                headers: resp_headers.clone(),
-                resource_type: diting_net::ResourceType::Fetch,
-            };
-            let net_resp = diting_net::Response {
-                url: url::Url::parse(&current_url)
-                    .unwrap_or_else(|_| url::Url::parse("about:blank").unwrap()),
-                status,
-                headers: resp_headers.clone(),
-                body: resp_bytes.to_vec(),
-                redirected_from: Vec::new(),
-                redirect_hops: Vec::new(),
-                request_headers: event_request_headers.clone(),
-                from_cache: false,
-            };
-            cbs.fire_response(&info, &net_resp).await;
-        }
+        super::fetch_ops::notify_response_callbacks(
+            cbs,
+            &current_url,
+            &method,
+            status,
+            &resp_headers,
+            &event_request_headers,
+            &resp_bytes,
+        )
+        .await;
     }
 
     if manual_redirect_hit {

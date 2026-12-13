@@ -78,8 +78,6 @@ pub struct ResourceTimingRecord {
     pub render_blocking: bool,
 }
 
-/// Blob URL → (bytes, MIME) mirror shared with the module loader.
-pub(crate) type BlobStoreMap = HashMap<String, (Vec<u8>, String)>;
 /// (epoch, layout_rev, root_scroll_x/y, viewport_w/h, scroll_gen) key
 /// with the memoized sticky shifts — see the `sticky_shift_cache` field.
 #[cfg(feature = "screenshot")]
@@ -294,15 +292,7 @@ pub struct JsState {
     /// Window-global import-map state shared by parser-discovered scripts,
     /// dynamically inserted import maps, and the module loader.
     pub(crate) import_map: Rc<RefCell<crate::import_map::ImportMap>>,
-    /// Blob bodies mirrored from JS `URL.createObjectURL` (blob URL →
-    /// bytes + MIME), shared with the module loader so `import("blob:…")`
-    /// and `<script type=module src="blob:…">` resolve URLs no HTTP client
-    /// can fetch. Realm-scoped like the JS-side `__blobObjs`.
-    pub(crate) blob_store: Rc<RefCell<BlobStoreMap>>,
-    /// Registration order for `blob_store`: the cap evicts the OLDEST blob
-    /// URL (HashMap iteration order is arbitrary and could evict a live
-    /// one just registered). Revoke removes its id here too.
-    pub(crate) blob_order: RefCell<std::collections::VecDeque<String>>,
+
     /// In-flight dynamic `<script src>` fetches. Dynamic scripts fetch via the
     /// op-level client, invisible to the page-level http_client's
     /// active_requests() counter — without this, the post-script settle loop
@@ -808,8 +798,7 @@ impl JsState {
             mo_registry: RefCell::new(super::mo::MoRegistry::new()),
             already_started_scripts: RefCell::new(HashSet::new()),
             import_map: Rc::new(RefCell::new(crate::import_map::ImportMap::default())),
-            blob_store: Rc::new(RefCell::new(HashMap::new())),
-            blob_order: RefCell::new(std::collections::VecDeque::new()),
+
             dynamic_script_fetches: std::cell::Cell::new(0),
             callbacks: None,
             network_response_bodies: std::collections::HashMap::new(),

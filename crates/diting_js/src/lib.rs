@@ -7,6 +7,8 @@ pub mod runtime;
 pub mod security;
 pub mod sse;
 pub mod webapi;
+pub(crate) mod worker_fetch;
+pub(crate) mod worker_thread;
 pub mod ws;
 pub mod xpath_eval;
 
@@ -17,6 +19,7 @@ pub use document::Document;
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;
 pub use runtime::MarkdownStyle;
+pub use worker_thread::{set_worker_cpu_profiler_active, stop_and_harvest_worker_cpu_profiles};
 
 /// The snapshot's script sources as process-static UTF-16 buffers —
 /// same generated file the build script baked with (#276 memory

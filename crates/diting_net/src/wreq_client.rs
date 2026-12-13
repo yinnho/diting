@@ -438,14 +438,15 @@ impl StealthHttpClient {
                 Self::build_stealth_client_with_os(Some(p), os_override, emulation, None)
             }
         };
-        let proxied_client = proxy_url.map(&build_proxied);
+        let normalized_proxy = proxy_url.map(diting_env::env_knobs::normalize_proxy_url);
+        let proxied_client = normalized_proxy.as_deref().map(&build_proxied);
         let direct_client = Self::build_stealth_client_with_os(
             None,
             os_override,
             emulation,
             Some(allow_flag.clone()),
         );
-        let auto_proxied_client = if proxy_url.is_none() {
+        let auto_proxied_client = if normalized_proxy.is_none() {
             diting_env::env_knobs::proxy_from_env().map(|p| build_proxied(&p))
         } else {
             None
@@ -455,7 +456,7 @@ impl StealthHttpClient {
             proxied_client,
             auto_proxied_client,
             direct_client,
-            proxy_url: proxy_url.map(|s| s.to_string()),
+            proxy_url: normalized_proxy,
             cookie_jar,
             extra_headers: RwLock::new(HashMap::new()),
             user_agent: RwLock::new(
@@ -1224,6 +1225,7 @@ impl StealthHttpClient {
                 redirect_hops,
                 request_headers: wire_headers,
                 from_cache: false,
+                via_proxy: actual_via_proxy,
             });
         }
 

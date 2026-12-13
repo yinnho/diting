@@ -700,6 +700,17 @@ pub enum SessionCommand {
         scale: f32,
         reply: SubdocRasterReply,
     },
+    /// Dispatch a CDP `Runtime.evaluate` / `Runtime.callFunctionOn` expression
+    /// directly onto a Dedicated Worker's independent `v8::Isolate` thread without
+    /// blocking the owning Page's session actor.
+    StartWorkerEval {
+        wid: String,
+        expr: String,
+        is_call: bool,
+        args_json: String,
+        await_promise: bool,
+        reply: oneshot::Sender<Result<oneshot::Receiver<Result<String, String>>, String>>,
+    },
 }
 
 #[cfg(feature = "screenshot")]

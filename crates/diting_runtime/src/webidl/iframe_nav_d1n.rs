@@ -53,6 +53,24 @@ fn page_origin(
     global: Local<'_, v8::Object>,
     fallback: &str,
 ) -> String {
+    if get_prop(scope, global, "document").is_none_or(|v| v.is_null_or_undefined()) {
+        if let Some(orig) = get_prop(scope, global, "origin")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty())
+        {
+            return orig;
+        }
+        if let Some(loc_orig) = get_prop(scope, global, "location")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|l| get_prop(scope, l, "origin"))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty())
+        {
+            return loc_orig;
+        }
+    }
     let k = v8_str(scope, "document_url");
     let du = call_global(scope, global, "_domParse", &[k.into()])
         .filter(|v| v.boolean_value(scope))
@@ -122,6 +140,16 @@ pub(super) fn window_base_url(
             .filter(|s| s.contains("://"))
         {
             return wu;
+        }
+    } else if get_prop(scope, global, "document").is_none_or(|v| v.is_null_or_undefined()) {
+        if let Some(href) = get_prop(scope, global, "location")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|l| get_prop(scope, l, "href"))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty())
+        {
+            return href;
         }
     }
     call_global(scope, global, "_docBase", &[])

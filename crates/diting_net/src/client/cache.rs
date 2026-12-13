@@ -706,6 +706,7 @@ mod tests {
             redirect_hops: Vec::new(),
             request_headers: HashMap::new(),
             from_cache: false,
+            via_proxy: false,
         }
     }
 

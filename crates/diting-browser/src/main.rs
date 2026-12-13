@@ -34,7 +34,6 @@ mod har;
 mod host_guard;
 mod html_md;
 mod htmlq;
-mod legacy_data;
 mod page;
 mod panel;
 mod panic_guard;
@@ -296,14 +295,6 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("diting: unrecognized argument {bad:?} (see --help)");
         std::process::exit(2);
     }
-
-    // Compat bridge, the data half (v0.10.0 rename): carry the pre-rename
-    // cookie jar and localStorage into the new app-data directory once,
-    // before the server reads them. Server path only: the jar persists by
-    // rewriting the file from memory, so a CLI run (doctor) migrating under a
-    // live pre-upgrade server would be overwritten by that server's next
-    // persist — with the one-shot marker already set.
-    legacy_data::run();
 
     // The workflow directory is the agent's home for its own flows; a failure
     // here costs the manual on disk, not the server.
@@ -586,11 +577,19 @@ async fn main() -> anyhow::Result<()> {
     // implicit env matcher is pinned off on every engine client); make that
     // visible once at startup instead of letting a shell proxy look
     // "configured" while fetches go direct (obscura#491).
-    if config::proxy_from_env().is_none() {
-        if let Some(env) = config::standard_proxy_env() {
-            tracing::warn!(
-                "{env} is set but ignored — set DITING_PROXY to route engine traffic through a proxy"
+    match config::resolve_proxy() {
+        Some((p, config::ProxySource::LocalDefault)) => {
+            tracing::info!(
+                "proxy: auto-detected local default {p} for unified routing (set DITING_PROXY=none to disable)"
             );
+        }
+        Some(_) => {}
+        None => {
+            if let Some(env) = config::standard_proxy_env() {
+                tracing::warn!(
+                    "{env} is set but ignored — set DITING_PROXY to route engine traffic through a proxy"
+                );
+            }
         }
     }
 

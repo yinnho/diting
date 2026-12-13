@@ -4,10 +4,10 @@ Standalone out-of-process CDP runner for evaluating `diting` against both:
 1. **Official upstream `web-platform-tests/wpt` (`--upstream-wpt`)** — directly discovers and executes unmodified upstream WPT suites (`.html`, `.htm`, `.xhtml`, `.svg`, `.any.js`, `.window.js`, `.worker.js`, `// META: global/variant/timeout/script`, `<meta name="variant">`), launching official Python `wptserve` (`start_wptserve.py`) with zero `/etc/hosts` or checkout modifications (or falling back to a built-in Rust HTTP/HTTPS Axum server), and reporting both **Case Pass Rate** and **Subtest Pass Rate**.
 2. **`moli-wpt-compat` 1,311-case fixture corpus (`--fixtures-dir`)** — legacy compatibility regression mode.
 
-## Verified `v0.14.0` Baseline (`@ 645ac95d20`)
+## Verified `v0.15.0` Baseline (`@ 645ac95d20`)
 
-- **Official upstream `web-platform-tests` (18 core suites)**: **866 / 870 cases (99.54%)** and **65,659 / 65,663 subtests (99.99%)**, with **17 / 18 suites at 100.00% cases and 100.00% subtests** (`WebCryptoAPI` 183/183, `html/semantics/forms` 118/118, `dom` 80/80, `webmcp` 69/69, `fetch/api` 58/58, `FileAPI` 49/49, `url` 34/34, `xhr` 28/28, `html/webappapis/timers` 20/20, `webstorage` 18/18, `webmessaging` 12/12, `hr-time` 11/11, `html/semantics/scripting-1` 6/6, `css/css-properties-values-api` 4/4, `intersection-observer` 3/3, `content-security-policy` 1/1, `resource-timing` 1/1; `workers` 171/175).
-- **`moli-wpt-compat` (1,311 cases)**: **1,280 / 1,311 cases (97.64%)** and **139,122 / 139,199 subtests (99.94%)**.
+- **Official upstream `web-platform-tests` (18 core suites)**: **867 / 870 cases (99.66%)** and **65,660 / 65,664 subtests (99.99%)** — matching **100.00% of real Chrome 157's 867-case ceiling** — with **17 / 18 suites at 100.00% cases and 100.00% subtests** (`WebCryptoAPI` 183/183, `html/semantics/forms` 118/118, `dom` 80/80, `webmcp` 69/69, `fetch/api` 58/58, `FileAPI` 49/49, `url` 34/34, `xhr` 28/28, `html/webappapis/timers` 20/20, `webstorage` 18/18, `webmessaging` 12/12, `hr-time` 11/11, `html/semantics/scripting-1` 6/6, `css/css-properties-values-api` 4/4, `intersection-observer` 3/3, `content-security-policy` 1/1, `resource-timing` 1/1; `workers` 172/175, with `Worker_terminate_event_queue.htm` passing).
+- **`moli-wpt-compat` (1,311 cases)**: **1,281 / 1,311 cases (97.71%)** and **139,123 / 139,200 subtests (99.94%)**.
 
 ## 1. Run Official Upstream `web-platform-tests/wpt`
 

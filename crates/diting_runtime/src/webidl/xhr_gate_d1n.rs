@@ -412,19 +412,33 @@ pub(super) fn apply_local_xhr(
     {
         v8::tc_scope!(let tc, scope);
         if url.starts_with("blob:") {
-            if let Some(b) = get_prop(tc, global, "__blobObjs")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|m| get_prop(tc, m, url))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(bv) = get_prop(tc, b, "_bytes") {
-                    if bv.is_uint8_array() {
-                        if let Ok(bo) = Local::<v8::Object>::try_from(bv) {
-                            bytes_opt = Some(bo);
-                            ctype = get_prop(tc, b, "type")
-                                .filter(|v| v.boolean_value(tc))
-                                .map(|v| v.to_rust_string_lossy(tc))
-                                .unwrap_or_default();
+            if let Some(entry) = crate::worker_bridge::blob_registry_get(tc, url) {
+                let ab = v8::ArrayBuffer::new(tc, entry.bytes.len());
+                if !entry.bytes.is_empty() {
+                    let store = ab.get_backing_store();
+                    for (i, &byte) in entry.bytes.iter().enumerate() {
+                        store[i].set(byte);
+                    }
+                }
+                if let Some(u8a) = v8::Uint8Array::new(tc, ab, 0, entry.bytes.len()) {
+                    bytes_opt = Some(u8a.into());
+                    ctype = entry.mime;
+                }
+            } else if !crate::worker_bridge::has_realm_bridge(tc) {
+                if let Some(b) = get_prop(tc, global, "__blobObjs")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|m| get_prop(tc, m, url))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if let Some(bv) = get_prop(tc, b, "_bytes") {
+                        if bv.is_uint8_array() {
+                            if let Ok(bo) = Local::<v8::Object>::try_from(bv) {
+                                bytes_opt = Some(bo);
+                                ctype = get_prop(tc, b, "type")
+                                    .filter(|v| v.boolean_value(tc))
+                                    .map(|v| v.to_rust_string_lossy(tc))
+                                    .unwrap_or_default();
+                            }
                         }
                     }
                 }

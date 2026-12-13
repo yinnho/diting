@@ -20,7 +20,6 @@ use tokio::time::timeout;
 use url::Url;
 
 use crate::config::proxy_from_env;
-use crate::config::should_auto_proxy;
 use diting::diting_net::client::validate_url;
 use diting::diting_net::{CookieJar, HttpClient};
 
@@ -89,7 +88,10 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
     // DITING_ALLOW_PRIVATE_NETWORK is opted in. Never a request param.
     validate_url(&start_url, false)?;
 
-    let proxy = if req.use_proxy || should_auto_proxy(&req.url) {
+    // Only pin the client when the caller explicitly sets `use_proxy`;
+    // otherwise let `HttpClient::request_client` consult the unified top-level
+    // router (`decide_route`) on every redirect hop.
+    let proxy = if req.use_proxy {
         proxy_from_env()
     } else {
         None
@@ -100,7 +102,6 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
     }
     let mut client = HttpClient::with_full_options(jar.clone(), proxy.as_deref(), false);
     client.emulate_chrome = true;
-    let rc = client.request_client(&req.url).await;
     let ua = client.user_agent.read().await.clone();
 
     // Follow redirects manually so every hop passes the SSRF guard, and learn
@@ -112,6 +113,7 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
     let mut robots_hops: Vec<String> = Vec::new();
     let mut resp = None;
     for _ in 0..=MAX_REDIRECTS {
+        let rc = client.request_client(current.as_str()).await;
         let mut builder = rc.get(current.as_str());
         builder = builder.header(USER_AGENT, &ua).header(ACCEPT, "*/*");
         let cookie_header = jar.get_cookie_header(&current);
@@ -206,6 +208,7 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
         .map(|m| m.len());
     if req.resume {
         if let Some(len) = existing_len {
+            let rc = client.request_client(current.as_str()).await;
             let mut builder = rc.get(current.as_str());
             builder = builder
                 .header(USER_AGENT, &ua)

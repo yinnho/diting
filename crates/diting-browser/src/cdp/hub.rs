@@ -783,7 +783,11 @@ impl Hub {
             .as_ref()
             .is_some_and(|rec| rec.owner() == client)
         {
-            self.recording = None;
+            if let Some(rec) = self.recording.take() {
+                if rec.is_cpu_profiler() {
+                    diting::diting_js::set_worker_cpu_profiler_active(false);
+                }
+            }
         }
         let sessions: Vec<String> = self
             .sessions
@@ -1132,7 +1136,11 @@ impl Hub {
                         Some(gone.id.as_str())
                     })
             }) {
-                self.recording = None;
+                if let Some(rec) = self.recording.take() {
+                    if rec.is_cpu_profiler() {
+                        diting::diting_js::set_worker_cpu_profiler_active(false);
+                    }
+                }
             }
             let target = match &gone.attached {
                 Attached::Page(tid) | Attached::Tab(tid) => tid.clone(),

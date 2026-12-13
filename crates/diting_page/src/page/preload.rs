@@ -1139,6 +1139,7 @@ pub(super) async fn fetch_classic_script_wave(
                     redirect_hops: Vec::new(),
                     request_headers: HashMap::new(),
                     from_cache: false,
+                    via_proxy: false,
                 };
                 return Some((task.indices, task.url, Ok(resp), None, None));
             }

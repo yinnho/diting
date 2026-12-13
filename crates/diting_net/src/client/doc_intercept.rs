@@ -200,6 +200,7 @@ impl HttpClient {
                             redirect_hops,
                             request_headers: pause_headers,
                             from_cache: false,
+                            via_proxy: false,
                         });
                     }
                     InterceptResolution::Fail { reason } => {
@@ -250,6 +251,7 @@ impl HttpClient {
                 mut body_bytes,
                 mut wire_headers,
                 raw_headers_for_redir,
+                hop_via_proxy,
             ) = loop {
                 let (client, via_proxy) = self.get_client_for(&current_url).await;
                 let (headers, cookie_ctx) = self
@@ -371,6 +373,7 @@ impl HttpClient {
                                 redirect_hops,
                                 request_headers: initial_wire_headers.unwrap_or(wire_headers),
                                 from_cache: false,
+                                via_proxy: false,
                             });
                         }
                         _ => {
@@ -380,6 +383,7 @@ impl HttpClient {
                                 resp_bytes,
                                 initial_wire_headers.unwrap_or(wire_headers),
                                 raw_hdrs,
+                                via_proxy,
                             );
                         }
                     }
@@ -390,6 +394,7 @@ impl HttpClient {
                     resp_bytes,
                     initial_wire_headers.unwrap_or(wire_headers),
                     raw_hdrs,
+                    via_proxy,
                 );
             };
 
@@ -494,6 +499,7 @@ impl HttpClient {
                 redirect_hops,
                 request_headers: wire_headers,
                 from_cache: false,
+                via_proxy: hop_via_proxy,
             };
             if callbacks.has_response_callbacks().await {
                 let info = RequestInfo {

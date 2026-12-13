@@ -280,28 +280,41 @@ async fn parser_tail_settled(
     has_inflight_iframes: bool,
     pending_parser_media: Vec<(String, String)>,
 ) {
-    let engine = {
+    let (engine, any_dom_on) = {
         let guard = hub.lock().await;
         match guard.pages.get(target) {
             Some(page) if page.parser_tail_loader == Some(page.loader) => {
-                page.engine_session.clone()
+                let dom_on = guard
+                    .sessions
+                    .values()
+                    .any(|slot| slot.on(target) && slot.dom_on);
+                (page.engine_session.clone(), dom_on)
             }
             _ => return,
         }
     };
-    let calls = match send_command(&engine, |reply| SessionCommand::EvalRemote {
-        script: PARSER_TAIL_PUBLISH_JS.to_string(),
-        await_promise: false,
-        return_by_value: true,
-        timeout_ms: None,
-        reply,
-    })
-    .await
-    {
-        Ok((_, _, calls, _)) => calls,
-        Err(_) => Vec::new(),
+    // Only pay the V8 round-trips to sync the CDP DOM frontend registry when
+    // at least one attached session actually has `DOM.enable` on — otherwise
+    // an unbudgeted eval behind busy page timers stalls `DOMContentLoaded`
+    // indefinitely for clients waiting only on `Page` lifecycle events.
+    let calls = if any_dom_on {
+        let calls = match send_command(&engine, |reply| SessionCommand::EvalRemote {
+            script: PARSER_TAIL_PUBLISH_JS.to_string(),
+            await_promise: false,
+            return_by_value: true,
+            timeout_ms: Some(1_500),
+            reply,
+        })
+        .await
+        {
+            Ok((_, _, calls, _)) => calls,
+            Err(_) => Vec::new(),
+        };
+        super::reset_dom_registry_on_write_nav(&engine).await;
+        calls
+    } else {
+        Vec::new()
     };
-    super::reset_dom_registry_on_write_nav(&engine).await;
     let mut out = Out::default();
     let (loader, load_now) = {
         let mut guard = hub.lock().await;

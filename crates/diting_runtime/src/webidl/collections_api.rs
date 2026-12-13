@@ -301,6 +301,17 @@ fn slot_arr<'s>(
             .get(scope, ok.into())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
+            let global = scope.get_current_context().global(scope);
+            let stamp = if super::domcore_node_d2::nid_val(scope, owner).is_number() {
+                super::live_collections::live_cache_stamp(scope, global)
+            } else {
+                None
+            };
+            if let Some(s) = stamp {
+                if let Some(cached) = super::live_collections::read_cached_array(scope, st, s) {
+                    return Some(cached);
+                }
+            }
             if let Some(list) = call_method(scope, owner, "querySelectorAll", &[sel])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -314,6 +325,9 @@ fn slot_arr<'s>(
                     if let Some(el) = list.get_index(scope, i) {
                         out.set_index(scope, i, el);
                     }
+                }
+                if let Some(s) = stamp {
+                    super::live_collections::store_cached_array(scope, st, s, out);
                 }
                 return Some(out);
             }

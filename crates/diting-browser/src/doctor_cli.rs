@@ -210,13 +210,26 @@ fn env_checks() -> Vec<Check> {
         "bind",
         format!("{bind} (env DITING_BIND; prefer 127.0.0.1 behind a proxy)"),
     ));
-    match std::env::var("DITING_PROXY") {
-        Ok(p) if !p.is_empty() => out.push(check(Status::Info, "proxy", p)),
-        _ => {
+    match crate::config::resolve_proxy() {
+        Some((p, crate::config::ProxySource::Env)) => {
             out.push(check(
                 Status::Info,
                 "proxy",
-                "none — direct-first, auto-fallback per fetch",
+                format!("{p} (env DITING_PROXY)"),
+            ));
+        }
+        Some((p, crate::config::ProxySource::LocalDefault)) => {
+            out.push(check(
+                Status::Info,
+                "proxy",
+                format!("{p} (auto-detected local default; set DITING_PROXY=none to disable)"),
+            ));
+        }
+        None => {
+            out.push(check(
+                Status::Info,
+                "proxy",
+                "none — direct only (set DITING_PROXY or run local socks5 on 127.0.0.1:8800)",
             ));
             // The engine ignores standard proxy env vars (every client pins
             // the implicit matcher off); say so before a shell proxy looks
@@ -265,16 +278,6 @@ fn env_checks() -> Vec<Check> {
             }
         },
     ));
-    if let Some(old) = crate::legacy_data::pending() {
-        out.push(check(
-            Status::Warn,
-            "pre-rename data",
-            format!(
-                "{} still holds the pre-rename cookie jar/localStorage — the next `diting` server start merges it in",
-                old.display()
-            ),
-        ));
-    }
     out.push(check(
         Status::Info,
         "session restore",

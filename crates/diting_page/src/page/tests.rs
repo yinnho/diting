@@ -5836,6 +5836,7 @@ async fn round20_history_replace_state_structured_clone_location_replace_meta_re
             redirect_hops: Vec::new(),
             request_headers: std::collections::HashMap::new(),
             from_cache: false,
+            via_proxy: false,
         },
     );
     p.navigate(&pref_url).await.unwrap();
@@ -6720,6 +6721,7 @@ async fn round41_pre_parse_cn_geo_redirect_aborts_before_commit() {
         redirect_hops: Vec::new(),
         request_headers: std::collections::HashMap::new(),
         from_cache: false,
+        via_proxy: false,
     };
     p.set_prefetched_document("https://microsoft.com/".to_string(), resp);
 

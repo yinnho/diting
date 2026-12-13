@@ -231,6 +231,7 @@ pub(super) fn install_worker_csp_checker(
                         const p = origFetch.call(globalThis, endpointUrl, {
                             method: 'POST',
                             __diting_skip_doc_csp: true,
+                            __diting_skip_worker_csp: true,
                             headers: { 'Content-Type': 'application/reports+json' },
                             body: JSON.stringify(payload),
                         });
@@ -321,7 +322,7 @@ pub(super) fn install_worker_csp_checker(
 
 /// Invoke the installed `__diting_checkWorkerCsp(kind, targetUrl)` on `owner_or_surf`.
 /// Returns `true` if allowed, `false` if blocked by enforced CSP.
-pub(super) fn check_worker_csp_rust(
+pub(crate) fn check_worker_csp_rust(
     scope: &mut v8::PinScope<'_, '_>,
     owner_or_surf: Local<'_, v8::Object>,
     kind: &str,

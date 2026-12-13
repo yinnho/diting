@@ -802,6 +802,13 @@ fn mint_blob_url<'s>(
             .filter(|v| v.boolean_value(scope))
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                get_prop(scope, global, "origin")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| "null".to_string())
     });
 
@@ -828,6 +835,31 @@ fn mint_blob_url<'s>(
     }
     let full = format!("blob:{origin}/{u}");
     v8_str(scope, &full)
+}
+
+const MAX_LOCAL_BLOB_OBJS: u32 = 512;
+
+fn extract_blob_raw_bytes(
+    scope: &mut v8::PinScope<'_, '_>,
+    blob_obj: Local<'_, v8::Object>,
+) -> Vec<u8> {
+    let Some(bv) = get_prop(scope, blob_obj, "_bytes") else {
+        return Vec::new();
+    };
+    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv) {
+        let mut raw = vec![0u8; view.byte_length()];
+        view.copy_contents(&mut raw);
+        return raw;
+    }
+    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(bv) {
+        let store = ab.get_backing_store();
+        let mut raw = vec![0u8; store.byte_length()];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            *slot = store[i].get();
+        }
+        return raw;
+    }
+    Vec::new()
 }
 
 unsafe extern "C" fn cb_create_object_url(info: *const FunctionCallbackInfo) {
@@ -869,93 +901,49 @@ unsafe extern "C" fn cb_create_object_url(info: *const FunctionCallbackInfo) {
         );
         return;
     };
-    let text_fn =
-        get_prop(scope, blob_obj, "text").and_then(|v| Local::<v8::Function>::try_from(v).ok());
-    let Some(text_fn) = text_fn else {
+    let is_blob = get_prop(scope, blob_obj, "text").is_some_and(|v| v.is_function());
+    if !is_blob {
         throw_type_error(
             scope,
             "Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.",
         );
         return;
-    };
+    }
 
     let id = mint_blob_url(scope, global);
-    if let Some(objs_v) = get_prop(scope, global, "__blobObjs") {
-        if let Ok(objs) = Local::<v8::Object>::try_from(objs_v) {
-            let _ = objs.set(scope, id.into(), blob_val);
-        }
-    }
+    let id_rust = id.to_rust_string_lossy(scope);
 
-    let mut stored_sync = false;
+    if let Some(objs) =
+        get_prop(scope, global, "__blobObjs").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        v8::tc_scope!(let tc, scope);
-        let bytes_val = match get_prop(tc, blob_obj, "_bytes") {
-            Some(b) if b.is_uint8_array() => {
-                if let (Some(td_ctor), Some(store)) = (
-                    get_prop(tc, global, "TextDecoder")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                    get_prop(tc, global, "__blobStore")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                ) {
-                    let utf8 = v8_str(tc, "utf-8");
-                    if let Some(td) = td_ctor.new_instance(tc, &[utf8.into()]) {
-                        if let Some(txt) = call_method(tc, td, "decode", &[b]) {
-                            let _ = store.set(tc, id.into(), txt);
-                            stored_sync = true;
-                        }
-                    }
-                }
-                b
+        let fifo = get_prop(scope, global, "__blobFifo")
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .unwrap_or_else(|| {
+                let arr = v8::Array::new(scope, 0);
+                install_hidden_val(scope, global, "__blobFifo", arr.into());
+                arr
+            });
+        while fifo.length() >= MAX_LOCAL_BLOB_OBJS {
+            let Some(evicted) = call_method(scope, fifo.into(), "shift", &[]) else {
+                break;
+            };
+            if evicted.is_undefined() {
+                break;
             }
-            _ => {
-                let ab = v8::ArrayBuffer::new(tc, 0);
-                v8::Uint8Array::new(tc, ab, 0, 0).unwrap().into()
-            }
-        };
-        if let Some(ops_v) = get_prop(tc, global, "_OPS") {
-            if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
-                let ty_str = get_prop(tc, blob_obj, "type")
-                    .filter(|v| v.boolean_value(tc))
-                    .and_then(|v| v.to_string(tc))
-                    .unwrap_or_else(|| v8_str(tc, ""));
-                let _ = call_method(
-                    tc,
-                    ops,
-                    "op_blob_register",
-                    &[id.into(), bytes_val, ty_str.into()],
-                );
-            }
+            del_prop(scope, objs, evicted);
         }
-        if tc.has_caught() {
-            tc.reset();
-        }
+        let len = fifo.length();
+        fifo.set_index(scope, len, id.into());
+        let _ = objs.set(scope, id.into(), blob_val);
     }
 
-    if !stored_sync {
-        if let Some(prom_v) = text_fn.call(scope, blob_obj.into(), &[]) {
-            if let Ok(prom_obj) = Local::<v8::Object>::try_from(prom_v) {
-                if let Some(then_cb) = v8::Function::builder(
-                    |scope: &mut v8::PinScope<'_, '_>,
-                     args: v8::FunctionCallbackArguments<'_>,
-                     _rv: v8::ReturnValue<'_>| {
-                        let id_val = args.data();
-                        let text_val = args.get(0);
-                        let global = scope.get_current_context().global(scope);
-                        if let Some(store_v) = get_prop(scope, global, "__blobStore") {
-                            if let Ok(store) = Local::<v8::Object>::try_from(store_v) {
-                                let _ = store.set(scope, id_val, text_val);
-                            }
-                        }
-                    },
-                )
-                .data(id.into())
-                .build(scope)
-                {
-                    let _ = call_method(scope, prom_obj, "then", &[then_cb.into()]);
-                }
-            }
-        }
-    }
+    let raw_bytes = extract_blob_raw_bytes(scope, blob_obj);
+    let mime_rust = get_prop(scope, blob_obj, "type")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    crate::worker_bridge::blob_registry_insert(scope, &id_rust, raw_bytes, &mime_rust);
+
     rv.set(id.into());
 }
 
@@ -967,10 +955,9 @@ unsafe extern "C" fn cb_revoke_object_url(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let url = args.get(0);
 
-    if let Some(s) = get_prop(scope, global, "__blobStore") {
-        if let Ok(obj) = Local::<v8::Object>::try_from(s) {
-            del_prop(scope, obj, url);
-        }
+    if let Some(url_s) = url.to_string(scope) {
+        let url_rust = url_s.to_rust_string_lossy(scope);
+        crate::worker_bridge::blob_registry_remove(scope, &url_rust);
     }
     if let Some(s) = get_prop(scope, global, "__blobObjs") {
         if let Ok(obj) = Local::<v8::Object>::try_from(s) {
@@ -982,27 +969,12 @@ unsafe extern "C" fn cb_revoke_object_url(info: *const FunctionCallbackInfo) {
             del_prop(scope, obj, url);
         }
     }
-    {
-        v8::tc_scope!(let tc, scope);
-        if let Some(ops_v) = get_prop(tc, global, "_OPS") {
-            if let Ok(ops) = Local::<v8::Object>::try_from(ops_v) {
-                let _ = call_method(tc, ops, "op_blob_revoke", &[url]);
-            }
-        }
-        if tc.has_caught() {
-            tc.reset();
-        }
-    }
 }
 
 pub fn install_blob_urls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let null_v = v8::null(scope);
     set_prop(scope, global, "opener", null_v.into());
 
-    if !get_prop(scope, global, "__blobStore").is_some_and(|v| v.boolean_value(scope)) {
-        let obj = v8::Object::new(scope);
-        set_prop(scope, global, "__blobStore", obj.into());
-    }
     if !get_prop(scope, global, "__blobObjs").is_some_and(|v| v.boolean_value(scope)) {
         let obj = v8::Object::new(scope);
         set_prop(scope, global, "__blobObjs", obj.into());

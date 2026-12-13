@@ -158,6 +158,21 @@ fn mint_handle<'s>(
     Some(obj)
 }
 
+pub(crate) fn mint_opfs_handle_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    origin: &str,
+    path: &str,
+    kind: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let proto_name = if kind == "directory" {
+        "FileSystemDirectoryHandle"
+    } else {
+        "FileSystemFileHandle"
+    };
+    mint_handle(scope, global, proto_name, origin, path, kind).map(Into::into)
+}
+
 pub(crate) fn try_clone_opfs_handle<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -172,12 +187,7 @@ pub(crate) fn try_clone_opfs_handle<'s>(
     let kind = get_prop(scope, obj, "_opfsKind")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))?;
-    let proto_name = if kind == "directory" {
-        "FileSystemDirectoryHandle"
-    } else {
-        "FileSystemFileHandle"
-    };
-    mint_handle(scope, global, proto_name, &origin, &path, &kind).map(Into::into)
+    mint_opfs_handle_value(scope, global, &origin, &path, &kind)
 }
 
 fn handle_meta(
@@ -255,7 +265,14 @@ unsafe extern "C" fn cb_storage_get_directory(info: *const FunctionCallbackInfo)
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let origin = storage_origin(scope, global).unwrap_or_else(|| "null".to_string());
+    let origin = storage_origin(scope, global)
+        .or_else(|| {
+            get_prop(scope, global, "origin")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty() && s != "null")
+        })
+        .unwrap_or_else(|| "null".to_string());
     if origin == "null" {
         if let Some(p) = p_reject_dom(
             scope,
@@ -266,7 +283,9 @@ unsafe extern "C" fn cb_storage_get_directory(info: *const FunctionCallbackInfo)
         }
         return;
     }
-    if let Some(roots) = get_opfs_root_slot(scope, global, slot) {
+    if let Some(shared) = crate::worker_bridge::shared_opfs_of(scope) {
+        shared.ensure_origin(&origin);
+    } else if let Some(roots) = get_opfs_root_slot(scope, global, slot) {
         let _ = origin_store(scope, roots, &origin);
     }
     if let Some(h) = mint_handle(
@@ -382,15 +401,30 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
         }
         return;
     };
-    let Some(roots) = get_opfs_root_slot(scope, global, slot) else {
-        return;
+    let shared_opt = crate::worker_bridge::shared_opfs_of(scope);
+    let local_df = if shared_opt.is_none() {
+        let Some(roots) = get_opfs_root_slot(scope, global, slot) else {
+            return;
+        };
+        let st = origin_store(scope, roots, &origin);
+        get_dirs_files(scope, st)
+    } else {
+        None
     };
-    let st = origin_store(scope, roots, &origin);
-    let Some((dirs, files)) = get_dirs_files(scope, st) else {
+    if shared_opt.is_none() && local_df.is_none() {
         return;
+    }
+    let dir_exists = if let Some(ref shared) = shared_opt {
+        shared
+            .with_origin_read(&origin, |d| d.dirs.contains(&dir_path))
+            .unwrap_or(false)
+    } else if let Some((dirs, _)) = local_df {
+        let dp_v = v8_str(scope, &dir_path);
+        dirs.has(scope, dp_v.into()).unwrap_or(false)
+    } else {
+        false
     };
-    let dp_v = v8_str(scope, &dir_path);
-    if !dirs.has(scope, dp_v.into()).unwrap_or(false) && op != 3 {
+    if !dir_exists && op != 3 {
         if let Some(p) = p_reject_dom(scope, "Directory not found.", "NotFoundError") {
             rv.set(p);
         }
@@ -413,9 +447,21 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                 .and_then(|o| get_prop(scope, o, "create"))
                 .is_some_and(|v| v.boolean_value(scope));
             let target = join_path(&dir_path, &name);
-            let tv = v8_str(scope, &target);
-            let is_dir = dirs.has(scope, tv.into()).unwrap_or(false);
-            let is_file = files.has(scope, tv.into()).unwrap_or(false);
+            let (is_dir, is_file) = if let Some(ref shared) = shared_opt {
+                shared
+                    .with_origin_read(&origin, |d| {
+                        (d.dirs.contains(&target), d.files.contains_key(&target))
+                    })
+                    .unwrap_or((false, false))
+            } else if let Some((dirs, files)) = local_df {
+                let tv = v8_str(scope, &target);
+                (
+                    dirs.has(scope, tv.into()).unwrap_or(false),
+                    files.has(scope, tv.into()).unwrap_or(false),
+                )
+            } else {
+                (false, false)
+            };
             if op == 0 {
                 if is_file {
                     if let Some(p) =
@@ -434,7 +480,14 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                         }
                         return;
                     }
-                    let _ = dirs.add(scope, tv.into());
+                    if let Some(ref shared) = shared_opt {
+                        shared.with_origin_write(&origin, |d| {
+                            d.dirs.insert(target.clone());
+                        });
+                    } else if let Some((dirs, _)) = local_df {
+                        let tv = v8_str(scope, &target);
+                        let _ = dirs.add(scope, tv.into());
+                    }
                 }
                 if let Some(h) = mint_handle(
                     scope,
@@ -466,8 +519,15 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                         }
                         return;
                     }
-                    if let Some(empty) = v8_u8_from_slice(scope, &[]) {
-                        let _ = files.set(scope, tv.into(), empty.into());
+                    if let Some(ref shared) = shared_opt {
+                        shared.with_origin_write(&origin, |d| {
+                            d.files.insert(target.clone(), std::sync::Arc::from([]));
+                        });
+                    } else if let Some((_, files)) = local_df {
+                        let tv = v8_str(scope, &target);
+                        if let Some(empty) = v8_u8_from_slice(scope, &[]) {
+                            let _ = files.set(scope, tv.into(), empty.into());
+                        }
                     }
                 }
                 if let Some(h) = mint_handle(
@@ -500,6 +560,46 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                 .and_then(|o| get_prop(scope, o, "recursive"))
                 .is_some_and(|v| v.boolean_value(scope));
             let target = join_path(&dir_path, &name);
+            if let Some(ref shared) = shared_opt {
+                let outcome = shared.with_origin_write(&origin, |d| {
+                    if d.files.remove(&target).is_some() {
+                        return Ok(());
+                    }
+                    if !d.dirs.contains(&target) {
+                        return Err(("Entry not found.", "NotFoundError"));
+                    }
+                    let prefix = format!("{target}/");
+                    let has_children = d.dirs.iter().any(|k| k.starts_with(&prefix))
+                        || d.files.keys().any(|k| k.starts_with(&prefix));
+                    if !recursive && has_children {
+                        return Err((
+                            "The object can not be modified in this way.",
+                            "InvalidModificationError",
+                        ));
+                    }
+                    d.files.retain(|k, _| !k.starts_with(&prefix));
+                    d.dirs.retain(|k| k != &target && !k.starts_with(&prefix));
+                    Ok(())
+                });
+                match outcome {
+                    Some(Ok(())) => {
+                        let undef = v8::undefined(scope);
+                        if let Some(p) = p_resolve(scope, undef.into()) {
+                            rv.set(p);
+                        }
+                    }
+                    Some(Err((msg, code))) => {
+                        if let Some(p) = p_reject_dom(scope, msg, code) {
+                            rv.set(p);
+                        }
+                    }
+                    None => {}
+                }
+                return;
+            }
+            let Some((dirs, files)) = local_df else {
+                return;
+            };
             let tv = v8_str(scope, &target);
             if files.has(scope, tv.into()).unwrap_or(false) {
                 let _ = files.delete(scope, tv.into());
@@ -607,49 +707,84 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                 format!("{dir_path}/")
             };
             let mut entries: Vec<(String, Local<v8::Value>)> = Vec::new();
-            let d_arr = dirs.as_array(scope);
-            for i in 0..d_arr.length() {
-                if let Some(v) = d_arr.get_index(scope, i) {
-                    let s = v.to_rust_string_lossy(scope);
-                    if !s.is_empty() && s.starts_with(&prefix) {
-                        let rest = &s[prefix.len()..];
-                        if !rest.is_empty() && !rest.contains('/') {
-                            if let Some(h) = mint_handle(
-                                scope,
-                                global,
-                                "FileSystemDirectoryHandle",
-                                &origin,
-                                &s,
-                                "directory",
-                            ) {
-                                entries.push((rest.to_string(), h.into()));
+            if let Some(ref shared) = shared_opt {
+                let raw_list = shared
+                    .with_origin_read(&origin, |d| {
+                        let mut out = Vec::new();
+                        for s in &d.dirs {
+                            if !s.is_empty() && s.starts_with(&prefix) {
+                                let rest = &s[prefix.len()..];
+                                if !rest.is_empty() && !rest.contains('/') {
+                                    out.push((rest.to_string(), s.clone(), true));
+                                }
+                            }
+                        }
+                        for s in d.files.keys() {
+                            if s.starts_with(&prefix) {
+                                let rest = &s[prefix.len()..];
+                                if !rest.is_empty() && !rest.contains('/') {
+                                    out.push((rest.to_string(), s.clone(), false));
+                                }
+                            }
+                        }
+                        out
+                    })
+                    .unwrap_or_default();
+                for (rest, full_path, is_d) in raw_list {
+                    let (p_nm, k_nm) = if is_d {
+                        ("FileSystemDirectoryHandle", "directory")
+                    } else {
+                        ("FileSystemFileHandle", "file")
+                    };
+                    if let Some(h) = mint_handle(scope, global, p_nm, &origin, &full_path, k_nm) {
+                        entries.push((rest, h.into()));
+                    }
+                }
+            } else if let Some((dirs, files)) = local_df {
+                let d_arr = dirs.as_array(scope);
+                for i in 0..d_arr.length() {
+                    if let Some(v) = d_arr.get_index(scope, i) {
+                        let s = v.to_rust_string_lossy(scope);
+                        if !s.is_empty() && s.starts_with(&prefix) {
+                            let rest = &s[prefix.len()..];
+                            if !rest.is_empty() && !rest.contains('/') {
+                                if let Some(h) = mint_handle(
+                                    scope,
+                                    global,
+                                    "FileSystemDirectoryHandle",
+                                    &origin,
+                                    &s,
+                                    "directory",
+                                ) {
+                                    entries.push((rest.to_string(), h.into()));
+                                }
                             }
                         }
                     }
                 }
-            }
-            let f_arr = files.as_array(scope);
-            let mut i = 0;
-            while i < f_arr.length() {
-                if let Some(k) = f_arr.get_index(scope, i) {
-                    let s = k.to_rust_string_lossy(scope);
-                    if s.starts_with(&prefix) {
-                        let rest = &s[prefix.len()..];
-                        if !rest.is_empty() && !rest.contains('/') {
-                            if let Some(h) = mint_handle(
-                                scope,
-                                global,
-                                "FileSystemFileHandle",
-                                &origin,
-                                &s,
-                                "file",
-                            ) {
-                                entries.push((rest.to_string(), h.into()));
+                let f_arr = files.as_array(scope);
+                let mut i = 0;
+                while i < f_arr.length() {
+                    if let Some(k) = f_arr.get_index(scope, i) {
+                        let s = k.to_rust_string_lossy(scope);
+                        if s.starts_with(&prefix) {
+                            let rest = &s[prefix.len()..];
+                            if !rest.is_empty() && !rest.contains('/') {
+                                if let Some(h) = mint_handle(
+                                    scope,
+                                    global,
+                                    "FileSystemFileHandle",
+                                    &origin,
+                                    &s,
+                                    "file",
+                                ) {
+                                    entries.push((rest.to_string(), h.into()));
+                                }
                             }
                         }
                     }
+                    i += 2;
                 }
-                i += 2;
             }
             let out = v8::Array::new(scope, entries.len() as i32);
             for (idx, (nm, h)) in entries.into_iter().enumerate() {
@@ -704,15 +839,32 @@ unsafe extern "C" fn cb_fs_file_method(info: *const FunctionCallbackInfo) {
         }
         return;
     };
-    let Some(roots) = get_opfs_root_slot(scope, global, slot) else {
-        return;
-    };
-    let st = origin_store(scope, roots, &origin);
-    let Some((_, files)) = get_dirs_files(scope, st) else {
-        return;
-    };
-    let pv = v8_str(scope, &path);
-    if !files.has(scope, pv.into()).unwrap_or(false) {
+    let stored_opt: Option<Vec<u8>> =
+        if let Some(shared) = crate::worker_bridge::shared_opfs_of(scope) {
+            shared
+                .with_origin_read(&origin, |d| d.files.get(&path).map(|b| b.to_vec()))
+                .flatten()
+        } else {
+            let Some(roots) = get_opfs_root_slot(scope, global, slot) else {
+                return;
+            };
+            let st = origin_store(scope, roots, &origin);
+            let Some((_, files)) = get_dirs_files(scope, st) else {
+                return;
+            };
+            let pv = v8_str(scope, &path);
+            if files.has(scope, pv.into()).unwrap_or(false) {
+                Some(
+                    files
+                        .get(scope, pv.into())
+                        .and_then(|v| u8_bytes_from_v8(scope, v))
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            }
+        };
+    let Some(stored) = stored_opt else {
         if let Some(p) = p_reject_dom(
             scope,
             "A requested file or directory could not be found at the time an operation was processed.",
@@ -721,11 +873,8 @@ unsafe extern "C" fn cb_fs_file_method(info: *const FunctionCallbackInfo) {
             rv.set(p);
         }
         return;
-    }
-    let stored = files
-        .get(scope, pv.into())
-        .and_then(|v| u8_bytes_from_v8(scope, v))
-        .unwrap_or_default();
+    };
+    let pv = v8_str(scope, &path);
 
     if op == 0 {
         let Some(u8_copy) = v8_u8_from_slice(scope, &stored) else {
@@ -940,7 +1089,12 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
             let path = get_prop(scope, this, "_opfsPath")
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            if let Some(roots) = get_opfs_root_slot(scope, global, slot) {
+            if let Some(shared) = crate::worker_bridge::shared_opfs_of(scope) {
+                let arc_buf: std::sync::Arc<[u8]> = buf.into();
+                shared.with_origin_write(&origin, |d| {
+                    d.files.insert(path.clone(), arc_buf);
+                });
+            } else if let Some(roots) = get_opfs_root_slot(scope, global, slot) {
                 let st = origin_store(scope, roots, &origin);
                 if let Some((_, files)) = get_dirs_files(scope, st) {
                     let pv = v8_str(scope, &path);

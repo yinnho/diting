@@ -70,6 +70,25 @@ fn get_bs_state<'s>(
     read_patch_slot(scope, slot_v).and_then(|v| Local::<v8::Array>::try_from(v).ok())
 }
 
+pub(crate) fn current_mutation_epoch(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> f64 {
+    if let Some(st) = get_bs_state(scope, global) {
+        if let Some(n) = st
+            .get_index(scope, 1)
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+        {
+            return n;
+        }
+    }
+    get_prop(scope, global, "_ditingMutationEpoch")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0)
+}
+
 pub(crate) fn bump_mutation_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if let Some(st) = get_bs_state(scope, global) {
         let cur = st

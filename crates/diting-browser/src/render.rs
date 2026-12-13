@@ -42,22 +42,26 @@ fn is_content_sufficient(html: &str) -> bool {
     // (gongkaoleida class) instead of deferring to Tier 2.
     let stripped = strip_non_content(html);
     let text_only: String = strip_html_tags(&stripped);
+    let text_chars = text_only.chars().count();
 
     // <noscript> with a JS-required hint → defer ONLY when the static page
     // itself is short (SPA shell). Full SSR articles frequently embed a
     // Disqus/widget `<noscript>Please enable JavaScript...</noscript>` footer
     // alongside thousands of characters of real prose and must NOT be rejected.
-    if lower.contains("<noscript") && lower.contains("enable javascript") && text_only.len() < 400 {
+    if lower.contains("<noscript") && lower.contains("enable javascript") && text_chars < 400 {
         return false;
     }
 
-    // SPA framework shells: a mount point with near-empty body text. We only
-    // flag it when the visible text is very short, which is the SPA signature.
+    // SPA framework shells: a mount point with near-empty body text. Count
+    // Unicode scalar values rather than UTF-8 bytes so a 65-character CJK
+    // navbar shell (≈200 bytes) doesn't masquerade as rendered content.
     let has_spa_mount = lower.contains(r#"id="app""#)
         || lower.contains(r#"id='app'"#)
         || lower.contains(r#"id="root""#)
-        || lower.contains(r#"id='root'"#);
-    if has_spa_mount && text_only.len() < 200 {
+        || lower.contains(r#"id='root'"#)
+        || lower.contains(r#"id="__next""#)
+        || lower.contains(r#"id="__nuxt""#);
+    if has_spa_mount && text_chars < 200 {
         return false;
     }
 
@@ -71,7 +75,7 @@ fn is_content_sufficient(html: &str) -> bool {
     // Too little visible text to be a real page (challenge stubs, redirects).
     // Many legit small pages exist, so the bar is low here — we only defer
     // when there's essentially nothing readable.
-    if text_only.len() < 64 {
+    if text_chars < 64 {
         return false;
     }
 
@@ -640,12 +644,66 @@ pub(crate) fn has_embedded_same_origin_iframe(html: &str, page_url: &url::Url) -
 enum Tier1Outcome {
     Served {
         response: FetchResponse,
-        via_proxy_rescue: bool,
     },
     Upgrade {
         prefetched: Option<diting::diting_net::Response>,
         force_proxy: bool,
+        rewrite_url: Option<String>,
     },
+}
+
+/// Compute a `www.` fallback URL for a bare apex domain on `/fetch` (e.g.
+/// `https://haodf.com/` -> `Some("https://www.haodf.com/")`,
+/// `https://zol.com.cn/news` -> `Some("https://www.zol.com.cn/news")`).
+///
+/// Uses the PSL-backed `diting_net::registrable_domain` check (`host == eTLD+1`)
+/// so apex domains under any multi-label public suffix (`.com.cn`, `.co.uk`,
+/// etc.) qualify without duplicating suffix tables, while non-apex subdomains
+/// (`api.github.com`), IPs, `localhost`/`.local`/`.invalid`, and hosts already
+/// starting with `www.` return `None`.
+/// Strictly for `/fetch` (Agent acquisition) — never used by CDP/WPT.
+pub(crate) fn www_fallback_url(raw: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.starts_with("www.")
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".invalid")
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    if diting::diting_net::registrable_domain(&host) != host {
+        return None;
+    }
+    parsed.set_host(Some(&format!("www.{host}"))).ok()?;
+    Some(parsed.to_string())
+}
+
+/// True when an error string indicates a transport / DNS / TLS / pre-commit
+/// failure where retrying `www.<apex>` makes sense (never HTTP 4xx/5xx or
+/// robots policy refusals).
+fn is_transport_or_tls_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("resolve")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("cert")
+        || lower.contains("handshake")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("refused")
+        || lower.contains("reset")
+        || lower.contains("eof")
+        || lower.contains("sendrequest")
+        || lower.contains("error sending request")
+        || lower.contains("network error")
 }
 
 /// Tier 1: fetch via plain HTTP and return if the content is sufficient.
@@ -691,14 +749,18 @@ async fn http_fetch_inner(
     share_jar: bool,
     defer_for_iframes: bool,
 ) -> Result<Tier1Outcome, String> {
-    let parsed = match url::Url::parse(url) {
+    let mut parsed = match url::Url::parse(url) {
         Ok(u) => u,
         Err(e) => return Err(format!("invalid url: {e}")),
     };
+    let mut rewrite_url: Option<String> = None;
 
-    // Proxy decision mirrors config.rs::should_auto_proxy + use_proxy.
-    let use_proxy = use_proxy || crate::config::should_auto_proxy(url);
-    let proxy = if use_proxy { proxy_url } else { None };
+    // Only pin the whole HttpClient when the caller explicitly requested
+    // `use_proxy`. Otherwise leave `proxy_url` unset so `HttpClient::fetch`
+    // routes every hop (document + redirects) per-host through the unified
+    // `diting_env::routing::decide_route` + hedged racing / failover pipeline
+    // (mirroring `server::browser::build_browser_with_jar`).
+    let explicit_proxy = if use_proxy { proxy_url } else { None };
 
     let jar = if share_jar {
         crate::server::shared_cookie_jar()
@@ -714,32 +776,62 @@ async fn http_fetch_inner(
         }
     }
 
-    let mut client = HttpClient::with_full_options(jar.clone(), proxy, false);
+    let mut client = HttpClient::with_full_options(jar.clone(), explicit_proxy, false);
     client.emulate_chrome = true;
-    let mut resp = client.fetch(&parsed).await.map_err(|e| e.to_string())?;
-    let mut proxy_rescued = false;
+    let mut resp = match client.fetch(&parsed).await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.to_string();
+            if is_transport_or_tls_error(&msg) {
+                if let Some(www) = www_fallback_url(parsed.as_str()) {
+                    if let Ok(www_parsed) = url::Url::parse(&www) {
+                        tracing::info!(
+                            url = %parsed,
+                            fallback = %www_parsed,
+                            "http_fetch: bare apex transport/TLS error ({msg}); retrying with www."
+                        );
+                        match client.fetch(&www_parsed).await {
+                            Ok(r) => {
+                                parsed = www_parsed;
+                                rewrite_url = Some(www);
+                                r
+                            }
+                            Err(_) => return Err(msg),
+                        }
+                    } else {
+                        return Err(msg);
+                    }
+                } else {
+                    return Err(msg);
+                }
+            } else {
+                return Err(msg);
+            }
+        }
+    };
+    let mut proxy_rescued = resp.via_proxy;
 
-    // CN-IP geo-redirect rescue at Tier 1: if a direct/auto plain-HTTP fetch
-    // of a global URL was redirected to `.cn`, `/zh-cn`, or `/zh-hans` while a
+    // CN-IP geo-redirect rescue at Tier 1: if a direct plain-HTTP fetch of a
+    // global URL was redirected to `.cn`, `/zh-cn`, or `/zh-hans` while a
     // proxy is configured, pin every foreign host along the redirect chain and
     // immediately re-fetch once via proxy instead of serving or caching the
     // localized CN response.
-    if !use_proxy
+    if !resp.via_proxy
         && proxy_url.is_some()
-        && diting::routing::is_cn_geo_redirect(url, resp.url.as_str())
+        && diting::routing::is_cn_geo_redirect(parsed.as_str(), resp.url.as_str())
     {
         tracing::info!(
-            url = %url,
+            url = %parsed,
             landed = %resp.url,
             "http_fetch: CN geo-redirect detected; retrying through proxy"
         );
         crate::server::route_fallback::note_proxy_hosts(
-            std::iter::once(url)
+            std::iter::once(parsed.as_str())
                 .chain(resp.redirected_from.iter().map(url::Url::as_str))
                 .chain(std::iter::once(resp.url.as_str())),
             true,
         );
-        let mut proxy_client = HttpClient::with_full_options(jar, proxy_url, false);
+        let mut proxy_client = HttpClient::with_full_options(jar.clone(), proxy_url, false);
         proxy_client.emulate_chrome = true;
         resp = proxy_client
             .fetch(&parsed)
@@ -748,7 +840,7 @@ async fn http_fetch_inner(
         proxy_rescued = true;
         if resp.status == 200 {
             crate::server::route_fallback::note_proxy_hosts(
-                std::iter::once(url)
+                std::iter::once(parsed.as_str())
                     .chain(resp.redirected_from.iter().map(url::Url::as_str))
                     .chain(std::iter::once(resp.url.as_str())),
                 false,
@@ -756,16 +848,54 @@ async fn http_fetch_inner(
         }
     }
 
+    // Direct-leg geo-block / access-denied rescue (mit.edu, netflix.com,
+    // yahoo.com class): when a direct fetch gets 403/451 while a proxy is
+    // configured, probe once via proxy at plain-HTTP cost before escalating
+    // to V8. If the proxy leg returns 200, pin the host and serve at Tier 1.
+    if !resp.via_proxy && !use_proxy && proxy_url.is_some() && matches!(resp.status, 403 | 451) {
+        tracing::info!(
+            url = %parsed,
+            status = resp.status,
+            "http_fetch: direct leg returned {}; probing once via proxy",
+            resp.status
+        );
+        let mut proxy_client = HttpClient::with_full_options(jar, proxy_url, false);
+        proxy_client.emulate_chrome = true;
+        if let Ok(Ok(presp)) = tokio::time::timeout(
+            std::time::Duration::from_millis(4_500),
+            proxy_client.fetch(&parsed),
+        )
+        .await
+        {
+            if presp.status == 200 {
+                crate::server::route_fallback::note_proxy_hosts(
+                    std::iter::once(parsed.as_str())
+                        .chain(presp.redirected_from.iter().map(url::Url::as_str))
+                        .chain(std::iter::once(presp.url.as_str())),
+                    false,
+                );
+                resp = presp;
+                proxy_rescued = true;
+            }
+        }
+    }
+
     // Non-200 → let Tier 2 try (it handles redirects/challenges differently).
+    // Hand over HTTP 202 HTML challenge stubs (AWS WAF / EdgeOne) as
+    // `prefetched` so Tier 2 doesn't pay a duplicate 3-5s network round-trip
+    // before running the challenge JS. Never prefetch 403 responses: Tier 2's
+    // browser session frequently receives 200 on a fresh navigation.
     if resp.status != 200 {
         tracing::debug!(
             "http_fetch: status {} for {}, deferring to Tier 2",
             resp.status,
-            url
+            parsed
         );
+        let prefetched = (resp.is_html() && resp.status == 202).then_some(resp);
         return Ok(Tier1Outcome::Upgrade {
-            prefetched: None,
+            prefetched,
             force_proxy: proxy_rescued,
+            rewrite_url,
         });
     }
 
@@ -773,11 +903,12 @@ async fn http_fetch_inner(
     if !resp.is_html() {
         tracing::debug!(
             "http_fetch: non-HTML content-type for {}, deferring to Tier 2",
-            url
+            parsed
         );
         return Ok(Tier1Outcome::Upgrade {
             prefetched: None,
             force_proxy: proxy_rescued,
+            rewrite_url,
         });
     }
 
@@ -790,11 +921,12 @@ async fn http_fetch_inner(
     {
         tracing::debug!(
             "http_fetch: antispider redirect for {}, deferring to Tier 2",
-            url
+            parsed
         );
         return Ok(Tier1Outcome::Upgrade {
             prefetched: None,
             force_proxy: proxy_rescued,
+            rewrite_url,
         });
     }
 
@@ -804,11 +936,12 @@ async fn http_fetch_inner(
     if is_byte_waf_challenge_html(&html) {
         tracing::debug!(
             "http_fetch: byte-WAF challenge stub for {}, deferring to Tier 2",
-            url
+            parsed
         );
         return Ok(Tier1Outcome::Upgrade {
             prefetched: Some(resp),
             force_proxy: proxy_rescued,
+            rewrite_url,
         });
     }
 
@@ -817,11 +950,12 @@ async fn http_fetch_inner(
         tracing::debug!(
             "http_fetch: content insufficient (len={}) for {}, deferring to Tier 2",
             html.len(),
-            url
+            parsed
         );
         return Ok(Tier1Outcome::Upgrade {
             prefetched: Some(resp),
             force_proxy: proxy_rescued,
+            rewrite_url,
         });
     }
 
@@ -830,11 +964,12 @@ async fn http_fetch_inner(
     if defer_for_iframes && has_embedded_same_origin_iframe(&html, &resp.url) {
         tracing::debug!(
             "http_fetch: same-origin/srcdoc iframe in {}, deferring to Tier 2",
-            url
+            parsed
         );
         return Ok(Tier1Outcome::Upgrade {
             prefetched: Some(resp),
             force_proxy: proxy_rescued,
+            rewrite_url,
         });
     }
 
@@ -874,11 +1009,12 @@ async fn http_fetch_inner(
     if content.trim().is_empty() {
         tracing::debug!(
             "http_fetch: converted content empty for {}, deferring to Tier 2",
-            url
+            parsed
         );
         return Ok(Tier1Outcome::Upgrade {
             prefetched: Some(resp),
             force_proxy: proxy_rescued,
+            rewrite_url,
         });
     }
 
@@ -928,7 +1064,6 @@ async fn http_fetch_inner(
             layout: None,
             resources: Vec::new(),
         },
-        via_proxy_rescue: proxy_rescued,
     })
 }
 
@@ -946,20 +1081,6 @@ fn extract_selector_html(html: &str, selector: &str) -> String {
         .join("\n")
 }
 
-/// Hosts that serve a plausible-looking bot-stub to plain HTTP clients —
-/// a body that passes the content-sufficiency gate but isn't the real page
-/// (WeChat article URLs return an ~18KB shell with no `js_content` over
-/// HTTP; only the JS browser gets the article). Auto tiering skips Tier 1
-/// for these instead of trusting the gate (v0.3.1 Windows report P1-3).
-/// Explicit `render_tier:"http"` still goes direct — the caller asked for
-/// exactly what HTTP sees.
-fn tier1_host_blocklisted(url: &str) -> bool {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h == "mp.weixin.qq.com"))
-        .unwrap_or(false)
-}
-
 /// Decide whether Tier 1 (HTTP) should be attempted at all for this request.
 fn tier1_eligible(req: &crate::FetchRequest) -> bool {
     // capture_xhr reads script-initiated requests — they only exist after
@@ -970,11 +1091,7 @@ fn tier1_eligible(req: &crate::FetchRequest) -> bool {
     if req.capture_xhr.is_some() || req.layout || req.resources {
         return false;
     }
-    match req.render_tier {
-        RenderTier::Browser => false,
-        RenderTier::Auto => !tier1_host_blocklisted(&req.url),
-        RenderTier::Http => true,
-    }
+    !matches!(req.render_tier, RenderTier::Browser)
 }
 
 /// Dispatch a fetch through the tiered strategy.
@@ -992,10 +1109,29 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
     // Tier 1: HTTP direct (only when not forced to the browser).
     if tier1_eligible(&req) {
         let proxy_url = crate::config::proxy_from_env();
-        let was_direct =
-            !(req.use_proxy || crate::config::should_auto_proxy(&req.url)) || proxy_url.is_none();
+        let pure_direct = proxy_url.is_none()
+            || (!req.use_proxy
+                && matches!(
+                    diting::routing::decide_route(&req.url),
+                    diting::routing::RouteDecision::Direct
+                ));
         let tier1_budget_ms = match req.render_tier {
-            RenderTier::Auto => req.timeout_ms.unwrap_or(6_000).clamp(500, 6_000),
+            RenderTier::Auto => {
+                if pure_direct {
+                    req.timeout_ms
+                        .map(|t| (t / 3).clamp(2_000, 3_800))
+                        .unwrap_or(3_800)
+                } else {
+                    // Hosts that route via proxy or hedged-race pay tunnel RTT;
+                    // give Tier 1 up to 8s (enough for single-shot HTTP wins on
+                    // slower proxied sites like coursera/linkedin/washingtonpost
+                    // and direct-403 -> proxy-200 rescue) while still leaving
+                    // Tier 2 >= 7s on a 15s request.
+                    req.timeout_ms
+                        .map(|t| (t * 2 / 3).clamp(5_000, 8_000))
+                        .unwrap_or(8_000)
+                }
+            }
             RenderTier::Http => req.timeout_ms.unwrap_or(30_000).max(500),
             RenderTier::Browser => 6_000,
         };
@@ -1024,24 +1160,14 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
         };
         let tier1_elapsed_ms = t0.elapsed().as_millis() as u64;
 
-        if proxy_url.is_some() && was_direct {
-            let proxy_rescued = matches!(
-                &tier1_res,
-                Ok(Tier1Outcome::Served {
-                    via_proxy_rescue: true,
-                    ..
-                }) | Ok(Tier1Outcome::Upgrade {
-                    force_proxy: true,
-                    ..
-                })
-            );
+        // Successful Tier 1 fetches already recorded their true winning leg
+        // inside `diting_net::hedge::record_hop_outcome` (never overwrite a
+        // hedged proxy win with `note_direct(true)` here). Only record a hard
+        // direct-leg failure / timeout so Tier 2 starts proxy-first.
+        if proxy_url.is_some() && pure_direct && tier1_res.is_err() {
             if let Some(host) = diting::route_table::host_of(&req.url) {
-                if tier1_res.is_ok() && !proxy_rescued {
-                    diting::route_table::note_direct(&host, true);
-                } else if tier1_res.is_err() {
-                    diting::route_table::note_direct(&host, false);
-                    diting::route_table::note_proxy_pending(&host);
-                }
+                diting::route_table::note_direct(&host, false);
+                diting::route_table::note_proxy_pending(&host);
             }
         }
 
@@ -1056,10 +1182,14 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
             Ok(Tier1Outcome::Upgrade {
                 prefetched,
                 force_proxy,
+                rewrite_url,
             }) => {
                 prefetched_doc = prefetched;
                 if force_proxy {
                     req.use_proxy = true;
+                }
+                if let Some(www) = rewrite_url {
+                    req.url = www;
                 }
                 tracing::info!(
                     "smart_fetch: Tier 1 deferred {} to Tier 2 (reuse_doc={}, force_proxy={})",
@@ -1092,23 +1222,61 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
         ));
     }
 
+    let tier2_t0 = std::time::Instant::now();
+    let www_candidate = www_fallback_url(&req.url);
+    let req_backup = www_candidate.as_ref().map(|_| req.clone());
+
     tracing::info!("smart_fetch: Tier 2 (browser) for {}", req.url);
-    match tokio::task::spawn_blocking(move || {
+    let tier2_res = match tokio::task::spawn_blocking(move || {
         crate::server::do_fetch_with_prefetch(req, prefetched_doc)
     })
     .await
     {
+        Ok(res) => res,
+        Err(e) => Err(anyhow::anyhow!("Tier 2 fetch task panicked: {}", e)),
+    };
+
+    match tier2_res {
         // Same redirect-hop re-check as Tier 1 (#175). The browser tier
         // reports no hops, but `resp.url` is the post-redirect effective URL,
         // which is where the content came from.
-        Ok(Ok(resp)) => {
+        Ok(resp) => {
             crate::robots::assert_allowed_walk(&resp.url, &resp.redirected_from)
                 .await
                 .map_err(anyhow::Error::msg)?;
             Ok(resp)
         }
-        Ok(res) => res,
-        Err(e) => Err(anyhow::anyhow!("Tier 2 fetch task panicked: {}", e)),
+        Err(e) => {
+            // Explicit `render_tier: "browser"` (or Tier 2 pre-commit failure)
+            // on a bare apex domain: retry once with `www.` if budget remains.
+            if let (Some(www_url), Some(mut retry_req)) = (www_candidate, req_backup) {
+                let err_msg = e.to_string();
+                let rem_ms = retry_req
+                    .timeout_ms
+                    .map(|t| t.saturating_sub(tier2_t0.elapsed().as_millis() as u64));
+                if is_transport_or_tls_error(&err_msg) && rem_ms.is_none_or(|m| m >= 2_500) {
+                    tracing::info!(
+                        url = %retry_req.url,
+                        fallback = %www_url,
+                        "smart_fetch: Tier 2 bare apex failed ({err_msg}); retrying with www."
+                    );
+                    retry_req.url = www_url;
+                    if let Some(rem) = rem_ms {
+                        retry_req.timeout_ms = Some(rem);
+                    }
+                    let resp = tokio::task::spawn_blocking(move || {
+                        crate::server::do_fetch_with_prefetch(retry_req, None)
+                    })
+                    .await
+                    .map_err(|je| anyhow::anyhow!("Tier 2 www fallback task panicked: {je}"))??;
+                    crate::robots::assert_allowed_walk(&resp.url, &resp.redirected_from)
+                        .await
+                        .map_err(anyhow::Error::msg)?;
+                    return Ok(resp);
+                }
+            }
+            Err(e)
+        }
     }
 }
 
@@ -1301,24 +1469,13 @@ mod tests {
         }
     }
 
-    // v0.3.1 Windows report P1-3: WeChat signed article URLs fetched over
-    // HTTP return a bot-stub that passes the sufficiency gate — auto must
-    // skip Tier 1 there, while every other host and explicit tiers behave
-    // as before.
     #[test]
-    fn weixin_urls_never_take_tier1_on_auto() {
+    fn tier1_eligibility_follows_render_tier_without_host_hardcoding() {
         use crate::RenderTier;
-        let wx = "https://mp.weixin.qq.com/s?src=11&timestamp=1&signature=x";
-        assert!(!tier1_eligible(&tier_req(wx, RenderTier::Auto)));
-        assert!(
-            tier1_eligible(&tier_req(wx, RenderTier::Http)),
-            "explicit http is the caller's call"
-        );
-        assert!(!tier1_eligible(&tier_req(wx, RenderTier::Browser)));
-        assert!(tier1_eligible(&tier_req(
-            "https://example.com/a",
-            RenderTier::Auto
-        )));
+        let url = "https://example.com/a";
+        assert!(tier1_eligible(&tier_req(url, RenderTier::Auto)));
+        assert!(tier1_eligible(&tier_req(url, RenderTier::Http)));
+        assert!(!tier1_eligible(&tier_req(url, RenderTier::Browser)));
     }
 
     /// #279: the cost knobs need engine machinery (the layout pass, the
@@ -1769,5 +1926,21 @@ mod tests {
             is_content_sufficient(docs_with_code),
             "documentation articles with template syntax inside <code>/<pre> must stay on Tier 1"
         );
+    }
+
+    #[test]
+    fn www_fallback_url_matches_bare_apex_only() {
+        assert_eq!(
+            www_fallback_url("https://haodf.com/"),
+            Some("https://www.haodf.com/".to_string())
+        );
+        assert_eq!(
+            www_fallback_url("https://zol.com.cn/news?a=1#top"),
+            Some("https://www.zol.com.cn/news?a=1#top".to_string())
+        );
+        assert_eq!(www_fallback_url("https://www.haodf.com/"), None);
+        assert_eq!(www_fallback_url("https://api.github.com/repos"), None);
+        assert_eq!(www_fallback_url("http://localhost:8080/"), None);
+        assert_eq!(www_fallback_url("http://127.0.0.1:8080/"), None);
     }
 }

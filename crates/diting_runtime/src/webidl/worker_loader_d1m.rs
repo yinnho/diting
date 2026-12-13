@@ -9,7 +9,6 @@ use super::worker_d1m::{
     run_worker_message, unpack_op, unpack_slot, unpack_step_data,
 };
 pub(super) use super::worker_module_d1m::is_worker_js_mime;
-use super::worker_module_d1m::{evaluate_worker_module_source, handle_worker_dynamic_import};
 use super::worker_scope_d1m::{
     build_worker_surface, make_import_scripts_fn, mask_main_thread_globals, worker_scope_chain,
 };
@@ -156,15 +155,11 @@ pub(super) fn worker_source_for<'s>(
             let r = make_source_res(scope, null_v, null_v, null_v);
             return promise_resolve(scope, global, r.into());
         }
-        if let Some(bs) = get_prop(scope, global, "__blobStore")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(text) = get_prop(scope, bs, &url) {
-                if !text.is_undefined() {
-                    let r = make_source_res(scope, text, null_v, null_v);
-                    return promise_resolve(scope, global, r.into());
-                }
-            }
+        if let Some(entry) = crate::worker_bridge::blob_registry_get(scope, &url) {
+            let text_s = String::from_utf8_lossy(&entry.bytes);
+            let text_v = v8_str(scope, &text_s);
+            let r = make_source_res(scope, text_v.into(), null_v, null_v);
+            return promise_resolve(scope, global, r.into());
         }
         if let Some(bo) = get_prop(scope, global, "__blobObjs")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -946,127 +941,6 @@ pub(super) unsafe extern "C" fn cb_async_step(info: *const FunctionCallbackInfo)
                 return;
             }
             let _ = call_method(scope, worker, "dispatchEvent", &[ev]);
-        }
-        40 => {
-            if let Ok(imp_ctx) = Local::<v8::Array>::try_from(payload) {
-                if let Some(p) = handle_worker_dynamic_import(scope, global, imp_ctx, args.get(0)) {
-                    rv.set(p);
-                }
-            }
-        }
-        41 => {
-            let base_s = payload.to_rust_string_lossy(scope);
-            let Some(spec_js) = args.get(0).to_string(scope) else {
-                return;
-            };
-            let spec_s = spec_js.to_rust_string_lossy(scope);
-            if let Some(uct) =
-                get_prop(scope, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            {
-                let sv = v8_str(scope, &spec_s);
-                let bv = v8_str(scope, &base_s);
-                if let Some(u) = uct.new_instance(scope, &[sv.into(), bv.into()]) {
-                    if let Some(h) = get_prop(scope, u, "href") {
-                        rv.set(h);
-                    }
-                }
-            }
-        }
-        42 => {
-            let Ok(r) = Local::<v8::Object>::try_from(args.get(0)) else {
-                return;
-            };
-            if !get_prop(scope, r, "ok").is_some_and(|v| v.boolean_value(scope)) {
-                let u = payload.to_rust_string_lossy(scope);
-                let msg = v8_str(
-                    scope,
-                    &format!("Failed to fetch dynamically imported module: {u}"),
-                );
-                let err = v8::Exception::type_error(scope, msg);
-                scope.throw_exception(err);
-                return;
-            }
-            let ct = get_prop(scope, r, "headers")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|h| {
-                    let k = v8_str(scope, "content-type");
-                    call_method(scope, h, "get", &[k.into()])
-                })
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            if !ct.is_empty() && !is_worker_js_mime(&ct) {
-                let msg = v8_str(scope, "Invalid module MIME type");
-                let err = v8::Exception::type_error(scope, msg);
-                scope.throw_exception(err);
-                return;
-            }
-            if let Some(tp) = call_method(scope, r, "text", &[]) {
-                rv.set(tp);
-            }
-        }
-        43 => {
-            let Ok(ctx) = Local::<v8::Array>::try_from(payload) else {
-                return;
-            };
-            let (Some(shim), Some(wself), Some(wself_raw), Some(uv)) = (
-                ctx.get_index(scope, 0)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                ctx.get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                ctx.get_index(scope, 2)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                ctx.get_index(scope, 3),
-            ) else {
-                return;
-            };
-            let u = uv.to_rust_string_lossy(scope);
-            let code_s = args.get(0).to_rust_string_lossy(scope);
-            if let Some(p) =
-                evaluate_worker_module_source(scope, global, shim, wself, wself_raw, &u, &code_s)
-            {
-                rv.set(p);
-            }
-        }
-        44 => {
-            if let Ok(wctx) = Local::<v8::Array>::try_from(payload) {
-                let slot = wctx
-                    .get_index(scope, 0)
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
-                if let Some(worker) = wctx
-                    .get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let t = v8::Boolean::new(scope, true);
-                    set_prop(scope, worker, "_moduleReady", t.into());
-                    drain_worker_pending_messages(scope, global, slot, worker);
-                }
-            }
-        }
-        45 => {
-            if let Ok(wctx) = Local::<v8::Array>::try_from(payload) {
-                if let Some(worker) = wctx
-                    .get_index(scope, 1)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let t = v8::Boolean::new(scope, true);
-                    set_prop(scope, worker, "_moduleReady", t.into());
-                    let err = args.get(0);
-                    log_console_error(scope, global, err);
-                    fire_worker_error(scope, global, worker, err);
-                }
-            }
-        }
-        46 => {
-            if let Ok(inst) = Local::<v8::Object>::try_from(payload) {
-                super::clone_worker_d1h::sw_drain_pending_ports(scope, global, inst);
-            }
-        }
-        47 => {
-            if let Ok(inst) = Local::<v8::Object>::try_from(payload) {
-                super::clone_worker_d1h::sw_fire_clients_error(scope, global, inst);
-            }
         }
         _ => {}
     }

@@ -128,31 +128,11 @@ fn site_bucket(host: &str) -> String {
     registrable_domain(host)
 }
 
-/// The registrable domain (eTLD+1 without a public-suffix list) of a host:
-/// last two labels, widened to three for the common multi-part suffixes.
-/// Shared with import-curl, which needs the same "which subdomains is this
-/// site really one site" answer for cookie scoping.
+/// The registrable domain (eTLD+1) of a host, backed by the official PSL in
+/// `diting_net::site`. Shared with import-curl for cookie scoping.
 pub(crate) fn registrable_domain(host: &str) -> String {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 {
-        return host;
-    }
-    let last_two = labels[labels.len() - 2..].join(".");
-    if TWO_PART_SUFFIXES.contains(&last_two.as_str()) && labels.len() >= 3 {
-        labels[labels.len() - 3..].join(".")
-    } else {
-        last_two
-    }
+    diting::diting_net::registrable_domain(host)
 }
-
-/// Common multi-part public suffixes where last-two-labels bucketing would
-/// merge unrelated sites into one budget.
-const TWO_PART_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "co.jp", "or.jp", "ne.jp", "com.cn", "net.cn",
-    "org.cn", "gov.cn", "edu.cn", "ac.cn", "com.au", "net.au", "org.au", "com.br", "com.mx",
-    "com.ar", "co.in", "co.nz", "co.za", "co.kr", "com.sg", "com.hk", "com.tw", "com.tr", "com.ru",
-];
 
 #[cfg(test)]
 mod tests {

@@ -79,6 +79,18 @@ impl Page {
             .map_err(crate::error::navigation)
     }
 
+    /// Navigate to URL with an explicit lifecycle readiness condition.
+    pub async fn goto_with_wait(
+        &mut self,
+        url: &str,
+        wait_until: diting::diting_browser::lifecycle::WaitUntil,
+    ) -> Result<(), Error> {
+        self.inner
+            .navigate_with_wait(url, wait_until)
+            .await
+            .map_err(crate::error::navigation)
+    }
+
     /// Get current URL.
     pub fn url(&self) -> String {
         self.inner.url_string()
@@ -91,6 +103,16 @@ impl Page {
     pub async fn process_pending_navigation(&mut self) -> Result<bool, Error> {
         self.inner
             .process_pending_navigation()
+            .await
+            .map_err(crate::error::navigation)
+    }
+
+    pub async fn process_pending_navigation_with_wait(
+        &mut self,
+        wait_until: diting::diting_browser::lifecycle::WaitUntil,
+    ) -> Result<bool, Error> {
+        self.inner
+            .process_pending_navigation_with_wait(wait_until)
             .await
             .map_err(crate::error::navigation)
     }

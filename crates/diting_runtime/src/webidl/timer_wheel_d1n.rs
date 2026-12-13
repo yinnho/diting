@@ -505,6 +505,10 @@ pub(super) fn timer_wake(
                     let cc = tc.can_continue();
                     let ex = if tc.has_caught() {
                         let ex = tc.exception();
+                        let msg = tc.message();
+                        if let Some(e) = ex {
+                            super::worker_isolate_d1r::stamp_direct_script_err_loc(tc, e, msg, "");
+                        }
                         tc.reset();
                         ex
                     } else {
@@ -555,6 +559,10 @@ pub(super) fn timer_wake(
             let cc = tc.can_continue();
             let ex = if tc.has_caught() {
                 let ex = tc.exception();
+                let msg = tc.message();
+                if let Some(e) = ex {
+                    super::worker_isolate_d1r::stamp_direct_script_err_loc(tc, e, msg, "");
+                }
                 tc.reset();
                 ex
             } else {
@@ -1067,6 +1075,10 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
         let cc = tc.can_continue();
         let ex = if tc.has_caught() {
             let ex = tc.exception();
+            let msg = tc.message();
+            if let Some(e) = ex {
+                super::worker_isolate_d1r::stamp_direct_script_err_loc(tc, e, msg, "");
+            }
             tc.reset();
             ex
         } else {

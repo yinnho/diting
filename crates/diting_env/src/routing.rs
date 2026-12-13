@@ -1,26 +1,24 @@
-//! Proxy routing policy (`DITING_PROXY_MODE`), `NO_PROXY` bypass matching,
-//! domestic-CN direct classification, and CN geo-redirect detection.
+//! Dynamic proxy routing policy (`DITING_PROXY_MODE`), `NO_PROXY` bypass
+//! matching, and geo-redirect detection. Zero hardcoded domain lists — every
+//! deployment learns its own direct/proxy routes dynamically into
+//! `route-table.json` (plus optional user overrides in `proxy-rules.json`).
 
 use std::net::IpAddr;
 
-/// Concrete routing decision for a single HTTP request when `DITING_PROXY` is
+/// Concrete routing decision for a single HTTP request when a proxy is
 /// available and no explicit per-context proxy was forced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteDecision {
     /// Route directly (loopback, `NO_PROXY`, `ProxyMode::Direct`, explicit
-    /// direct rule, learned direct win, or domestic CN host).
+    /// direct rule, or dynamically learned direct win).
     Direct,
-    /// Route via proxy (explicit proxy rule, `ProxyMode::All`, known-blocked
-    /// host, or learned proxy sentence/win).
+    /// Route via proxy (explicit proxy rule, `ProxyMode::All`, or dynamically
+    /// learned proxy win/sentence).
     Proxy,
-    /// Unknown host in `Auto` mode (or explicit `race` rule): start direct,
-    /// hedge proxy in parallel if headers don't arrive within
-    /// `route_hedge_ms()` or connect fails.
-    RacePreferDirect,
-    /// Unknown foreign host in `Foreign` mode: start proxy at t=0 (avoiding
-    /// CN geo-redirects), hedge direct in parallel if proxy stalls beyond
-    /// `route_hedge_ms()` or fails to connect.
-    RacePreferProxy,
+    /// Unknown host (or explicit `race` rule): start direct, hedge proxy in
+    /// parallel if headers don't arrive within `route_hedge_ms()` or connect
+    /// fails, and persist the winner into `route_table`.
+    Race,
 }
 
 /// Default delay (ms) before launching the backup leg in a hedged race.
@@ -35,19 +33,14 @@ pub fn route_hedge_ms() -> u64 {
         .unwrap_or(DEFAULT_ROUTE_HEDGE_MS)
 }
 
-/// Unified per-request routing policy, consulted by both transports
-/// (`StealthHttpClient` and `HttpClient`) on every hop.
+/// Unified per-request routing policy, consulted by every transport on every hop.
 ///
 /// Precedence:
 /// 1. Loopback / private IP / `NO_PROXY` → `Direct`
-/// 2. User priority rules (`proxy_rules`) → `Direct` / `Proxy` / `RacePreferDirect`
+/// 2. User priority rules (`proxy-rules.json` / `DITING_PROXY_RULES`) → `Direct` / `Proxy` / `Race`
 /// 3. `ProxyMode::Direct` → `Direct`; `ProxyMode::All` → `Proxy`
-/// 4. Known-blocked / geo-walled hosts → `Proxy`
-/// 5. Learned `route_table` memory → `Direct` / `Proxy`
-/// 6. Mode default for unknown hosts:
-///    - CN domestic hosts → `Direct`
-///    - `Foreign` → `RacePreferProxy`
-///    - `Auto` → `RacePreferDirect`
+/// 4. Local learned `route_table` memory (`route-table.json`) → `Direct` / `Proxy`
+/// 5. Unknown host → `Race` (direct first, hedge proxy after 600ms, learn winner)
 pub fn decide_route(url: &str) -> RouteDecision {
     let Ok(parsed) = url::Url::parse(url) else {
         return RouteDecision::Direct;
@@ -62,17 +55,13 @@ pub fn decide_route(url: &str) -> RouteDecision {
         return match action {
             crate::proxy_rules::RuleAction::Direct => RouteDecision::Direct,
             crate::proxy_rules::RuleAction::Proxy => RouteDecision::Proxy,
-            crate::proxy_rules::RuleAction::Race => RouteDecision::RacePreferDirect,
+            crate::proxy_rules::RuleAction::Race => RouteDecision::Race,
         };
     }
-    let mode = proxy_mode();
-    match mode {
+    match proxy_mode() {
         ProxyMode::Direct => return RouteDecision::Direct,
         ProxyMode::All => return RouteDecision::Proxy,
-        ProxyMode::Auto | ProxyMode::Foreign => {}
-    }
-    if crate::env_knobs::is_known_proxy_domain(url) {
-        return RouteDecision::Proxy;
+        ProxyMode::Auto => {}
     }
     if let Some(learned) = crate::route_table::learned_route(host) {
         return match learned {
@@ -80,31 +69,14 @@ pub fn decide_route(url: &str) -> RouteDecision {
             crate::route_table::LearnedRoute::Direct => RouteDecision::Direct,
         };
     }
-    if is_cn_direct_host(host) {
-        return RouteDecision::Direct;
-    }
-    match mode {
-        ProxyMode::Foreign => RouteDecision::RacePreferProxy,
-        ProxyMode::Auto => RouteDecision::RacePreferDirect,
-        ProxyMode::Direct | ProxyMode::All => unreachable!(),
-    }
+    RouteDecision::Race
 }
 
-/// Like [`decide_route`], additionally considering the initiating document's
-/// URL for subresource requests.
-///
-/// When a subresource targets an unlearned non-CN, non-`NO_PROXY` host
-/// (`RouteDecision::RacePreferDirect | RouteDecision::RacePreferProxy`) and its
-/// initiating document routes strictly via proxy (`RouteDecision::Proxy`), keep
-/// the subresource egress-coherent with the parent document (`Proxy`) so
-/// blocked/proxy-sentenced origins never hedge their CDN JS/CSS/WASM onto a
-/// body-throttled direct CN leg.
+/// Like [`decide_route`], keeping unlearned subresources egress-coherent with
+/// a proxied initiating document (`RouteDecision::Proxy`).
 pub fn decide_route_with_initiator(url: &str, initiator_url: Option<&str>) -> RouteDecision {
     let decision = decide_route(url);
-    if matches!(
-        decision,
-        RouteDecision::RacePreferDirect | RouteDecision::RacePreferProxy
-    ) {
+    if decision == RouteDecision::Race {
         if let Some(init) = initiator_url.filter(|s| !s.is_empty()) {
             if decide_route(init) == RouteDecision::Proxy {
                 return RouteDecision::Proxy;
@@ -114,24 +86,18 @@ pub fn decide_route_with_initiator(url: &str, initiator_url: Option<&str>) -> Ro
     decision
 }
 
-/// Operator-controlled routing policy when `DITING_PROXY` is set.
+/// Operator-controlled routing mode when a proxy is available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyMode {
-    /// Default backward-compatible mode: known-blocked hosts + learned
-    /// `route_table` sentences use the proxy; other hosts try direct first
-    /// with starvation bail + fallback.
+    /// Dynamic learning + 600ms hedged racing on unknown hosts (default).
     Auto,
-    /// Domestic CN hosts and loopback/private hosts go direct; all other
-    /// (foreign) hosts route through `DITING_PROXY` from t=0, eliminating
-    /// CN-IP geo-redirects and 12s direct starvation tails.
-    Foreign,
-    /// Route every non-loopback, non-`NO_PROXY` host through `DITING_PROXY`.
+    /// Route every non-loopback, non-`NO_PROXY` host through the proxy.
     All,
     /// Never auto-proxy unless the caller explicitly sets `use_proxy: true`.
     Direct,
 }
 
-/// Parse `DITING_PROXY_MODE` (`auto` | `foreign` / `direct-cn` | `all` | `direct`).
+/// Parse `DITING_PROXY_MODE` (`auto` | `all` | `direct`).
 pub fn proxy_mode() -> ProxyMode {
     let raw = std::env::var("DITING_PROXY_MODE").unwrap_or_default();
     parse_proxy_mode(&raw)
@@ -139,7 +105,6 @@ pub fn proxy_mode() -> ProxyMode {
 
 pub fn parse_proxy_mode(raw: &str) -> ProxyMode {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "foreign" | "direct-cn" | "direct_cn" | "cn-direct" => ProxyMode::Foreign,
         "all" | "always" => ProxyMode::All,
         "direct" | "off" | "none" => ProxyMode::Direct,
         _ => ProxyMode::Auto,
@@ -177,7 +142,6 @@ pub fn matches_no_proxy_list(host_lower: &str, list: &str) -> bool {
         if pat == "*" {
             return true;
         }
-        // Strip optional :port suffix from pattern.
         let pat = pat.split(':').next().unwrap_or("");
         let clean = pat.trim_start_matches('.');
         if clean.is_empty() {
@@ -194,96 +158,9 @@ pub fn matches_no_proxy_list(host_lower: &str, list: &str) -> bool {
     false
 }
 
-/// True for domestic CN hosts that should stay direct under `ProxyMode::Foreign`:
-/// all `.cn` TLDs plus major domestic CN apex domains.
-pub fn is_cn_direct_host(host: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    if h.ends_with(".cn") {
-        return true;
-    }
-    const CN_APEX_DOMAINS: &[&str] = &[
-        "baidu.com",
-        "qq.com",
-        "weixin.qq.com",
-        "163.com",
-        "126.com",
-        "taobao.com",
-        "tmall.com",
-        "1688.com",
-        "alicdn.com",
-        "aliyun.com",
-        "alipay.com",
-        "jd.com",
-        "weibo.com",
-        "sina.com",
-        "sohu.com",
-        "bilibili.com",
-        "zhihu.com",
-        "douban.com",
-        "douyin.com",
-        "doubao.com",
-        "toutiao.com",
-        "feishu.cn",
-        "dingtalk.com",
-        "douyu.com",
-        "huya.com",
-        "eastmoney.com",
-        "hao123.com",
-        "360.com",
-        "so.com",
-        "qianwen.com",
-        "volcengine.com",
-        "yuque.com",
-        "sspai.com",
-        "csdn.net",
-        "cnblogs.com",
-        "jianshu.com",
-        "mi.com",
-        "xiaomi.com",
-        "meituan.com",
-        "ctrip.com",
-        "pinduoduo.com",
-        "xiaohongshu.com",
-        "kuaishou.com",
-        "iqiyi.com",
-        "youku.com",
-        "mgtv.com",
-        "12306.cn",
-        "3dmgame.com",
-        "wedoany.com",
-        "cctv.com",
-        "2345.com",
-        "cnki.net",
-        // Major domestic CN static/image/video CDNs so Foreign mode routes
-        // their subresources direct at t=0 without paying a 1.2s hedge delay.
-        "zhimg.com",
-        "hdslb.com",
-        "bdstatic.com",
-        "gtimg.com",
-        "byteimg.com",
-        "bytedstatic.com",
-        "pstatp.com",
-        "qhimg.com",
-        "sinaimg.cn",
-        "qpic.cn",
-        "aliyuncs.com",
-        "myqcloud.com",
-        "baidustatic.com",
-        "360buyimg.com",
-        "tbcdn.cn",
-        "mmcdn.cn",
-    ];
-    CN_APEX_DOMAINS.iter().any(|d| {
-        h == *d
-            || h.strip_suffix(d)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    })
-}
-
-/// Detect CN-IP geo-redirect on a direct leg: the caller requested a non-`.cn`
-/// URL (without `/zh-cn`), and the server 30x-redirected to a `.cn` host or
-/// `/zh-cn` path (e.g. `microsoft.com` -> `www.microsoft.com/zh-cn`,
-/// `canva.com` -> `www.canva.cn`, `elsevier.com/en-us` -> `www.elsevier.cn`).
+/// Detect a regional geo-redirect on a direct leg: the caller requested a
+/// non-`.cn` URL (without `/zh-cn`), and the server redirected to a `.cn` host
+/// or `/zh-cn` / `/zh-hans` path.
 pub fn is_cn_geo_redirect(requested_url: &str, final_url: &str) -> bool {
     let (Ok(req), Ok(fin)) = (url::Url::parse(requested_url), url::Url::parse(final_url)) else {
         return false;
@@ -293,7 +170,7 @@ pub fn is_cn_geo_redirect(requested_url: &str, final_url: &str) -> bool {
     };
     let req_h = req_host.to_ascii_lowercase();
     let fin_h = fin_host.to_ascii_lowercase();
-    if req_h.ends_with(".cn") || is_cn_direct_host(&req_h) {
+    if req_h.ends_with(".cn") {
         return false;
     }
     let req_path = req.path().to_ascii_lowercase();
@@ -304,7 +181,7 @@ pub fn is_cn_geo_redirect(requested_url: &str, final_url: &str) -> bool {
     {
         return false;
     }
-    if fin_h.ends_with(".cn") && !req_h.ends_with(".cn") {
+    if fin_h.ends_with(".cn") {
         return true;
     }
     let fin_path = fin.path().to_ascii_lowercase();
@@ -323,8 +200,7 @@ mod tests {
     #[test]
     fn parses_proxy_modes() {
         assert_eq!(parse_proxy_mode(""), ProxyMode::Auto);
-        assert_eq!(parse_proxy_mode("foreign"), ProxyMode::Foreign);
-        assert_eq!(parse_proxy_mode("direct-cn"), ProxyMode::Foreign);
+        assert_eq!(parse_proxy_mode("auto"), ProxyMode::Auto);
         assert_eq!(parse_proxy_mode("all"), ProxyMode::All);
         assert_eq!(parse_proxy_mode("direct"), ProxyMode::Direct);
     }
@@ -340,16 +216,6 @@ mod tests {
         ));
         assert!(matches_no_proxy_list("foo.bar", "foo.bar:8080"));
         assert!(!matches_no_proxy_list("notfoo.bar", "foo.bar"));
-    }
-
-    #[test]
-    fn classifies_cn_direct_hosts() {
-        assert!(is_cn_direct_host("www.kdocs.cn"));
-        assert!(is_cn_direct_host("s.weibo.com"));
-        assert!(is_cn_direct_host("1688.com"));
-        assert!(!is_cn_direct_host("www.microsoft.com"));
-        assert!(!is_cn_direct_host("www.canva.com"));
-        assert!(!is_cn_direct_host("www.elsevier.com"));
     }
 
     #[test]
@@ -385,28 +251,35 @@ mod tests {
     }
 
     #[test]
-    fn subresource_inherits_proxy_from_proxied_initiator_except_cn_and_loopback() {
+    fn subresource_inherits_proxy_from_learned_proxied_initiator() {
+        let init_host = "proxied-init.invalid";
+        let direct_cdn = "learned-direct-cdn.invalid";
+        crate::route_table::note_proxy_win(init_host);
+        crate::route_table::note_route_win(direct_cdn, false, 20);
+
         assert_eq!(
             decide_route_with_initiator(
-                "https://cdn-unknown.example.org/app.js",
-                Some("https://gemini.google.com/"),
+                "https://unknown-cdn.invalid/app.js",
+                Some(&format!("https://{init_host}/")),
             ),
             RouteDecision::Proxy
         );
-        // Domestic CN CDNs and loopback stay Direct even under a proxied initiator.
+        // Learned-direct CDN and loopback stay Direct even under a proxied initiator.
         assert_eq!(
             decide_route_with_initiator(
-                "https://g.alicdn.com/lib.js",
-                Some("https://gemini.google.com/"),
+                &format!("https://{direct_cdn}/lib.js"),
+                Some(&format!("https://{init_host}/")),
             ),
             RouteDecision::Direct
         );
         assert_eq!(
             decide_route_with_initiator(
                 "http://127.0.0.1:8080/local.js",
-                Some("https://gemini.google.com/"),
+                Some(&format!("https://{init_host}/")),
             ),
             RouteDecision::Direct
         );
+
+        crate::route_table::note_route_win(init_host, false, 20);
     }
 }

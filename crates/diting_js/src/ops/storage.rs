@@ -11,56 +11,6 @@ use diting_runtime::state::OpState;
 use super::JsState;
 use super::SharedState;
 
-/// Mirror a `URL.createObjectURL` registration into the Rust-side blob
-/// table. The JS-side `__blobObjs` map is unreachable from the module
-/// loader (which resolves outside the realm), so `import("blob:…")` and
-/// `<script type=module src="blob:…">` resolve through this mirror.
-#[diting_op]
-pub(super) fn op_blob_register(
-    state: &OpState,
-    #[string] id: String,
-    #[buffer] bytes: &[u8],
-    #[string] mime: String,
-) {
-    const MAX_BLOBS: usize = 512;
-    const MAX_BLOB_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-    if bytes.len() > MAX_BLOB_TOTAL_BYTES {
-        return;
-    }
-    let shared = state.borrow::<SharedState>().clone();
-    let gs = shared.borrow();
-    let mut store = gs.blob_store.borrow_mut();
-    let mut order = gs.blob_order.borrow_mut();
-    // Re-registering an id moves it to the young end.
-    if store.remove(&id).is_some() {
-        order.retain(|k| k != &id);
-    }
-    let mut total_bytes: usize = store.values().map(|(b, _)| b.len()).sum();
-    while store.len() >= MAX_BLOBS || total_bytes.saturating_add(bytes.len()) > MAX_BLOB_TOTAL_BYTES
-    {
-        // Oldest first; ids revoked meanwhile are already gone from `order`,
-        // and any stray (not in the store) is just skipped.
-        let Some(evict) = order.pop_front() else {
-            break;
-        };
-        if let Some((old, _)) = store.remove(&evict) {
-            total_bytes = total_bytes.saturating_sub(old.len());
-        }
-    }
-    store.insert(id.clone(), (bytes.to_vec(), mime));
-    order.push_back(id);
-}
-
-/// Drop a mirrored blob registration (`URL.revokeObjectURL`).
-#[diting_op]
-pub(super) fn op_blob_revoke(state: &OpState, #[string] id: String) {
-    let shared = state.borrow::<SharedState>().clone();
-    let gs = shared.borrow();
-    if gs.blob_store.borrow_mut().remove(&id).is_some() {
-        gs.blob_order.borrow_mut().retain(|k| k != &id);
-    }
-}
-
 /// Record a local fetch failure (such as fetching a revoked `blob:` URL) into
 /// `js_network_events` so CDP observers receive `Network.requestWillBeSent` +
 /// `Network.loadingFailed` matching Chromium.

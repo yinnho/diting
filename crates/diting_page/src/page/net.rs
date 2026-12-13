@@ -928,6 +928,7 @@ impl Page {
                                 redirect_hops: Vec::new(),
                                 request_headers: std::collections::HashMap::new(),
                                 from_cache: false,
+                                via_proxy: false,
                             });
                         }
                         Ok(Ok(diting_js::ops::InterceptResolution::Fail { reason })) => {

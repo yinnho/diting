@@ -232,16 +232,25 @@ fn socks5_rewrites_to_socks5h_with_colon_intact() {
     // The old off-by-one produced "socks5h//h:1080" — empty hostname,
     // silent DNS failure in the connect chain.
     assert_eq!(
-        normalize_socks5h("socks5://h.example:1080"),
+        diting::env_knobs::normalize_proxy_url("socks5://h.example:1080"),
         "socks5h://h.example:1080"
     );
 }
 
 #[test]
 fn non_socks5_schemes_pass_through() {
-    assert_eq!(normalize_socks5h("socks5h://h:1080"), "socks5h://h:1080");
-    assert_eq!(normalize_socks5h("http://h:8080"), "http://h:8080");
-    assert_eq!(normalize_socks5h("https://h:8443"), "https://h:8443");
+    assert_eq!(
+        diting::env_knobs::normalize_proxy_url("socks5h://h:1080"),
+        "socks5h://h:1080"
+    );
+    assert_eq!(
+        diting::env_knobs::normalize_proxy_url("http://h:8080"),
+        "http://h:8080"
+    );
+    assert_eq!(
+        diting::env_knobs::normalize_proxy_url("https://h:8443"),
+        "https://h:8443"
+    );
 }
 
 // ---- CJK query heuristic ----
@@ -257,28 +266,18 @@ fn cjk_heavy_detects_chinese_medical_query() {
 }
 
 #[test]
-fn overseas_hosts_auto_proxy_for_search() {
-    // Mirrors env_knobs::should_auto_proxy — search relies on this list
-    // for proxy-first overseas engines.
-    assert!(crate::config::should_auto_proxy(
-        "https://html.duckduckgo.com/html/"
-    ));
-    assert!(crate::config::should_auto_proxy(
-        "https://huggingface.co/api/models"
-    ));
-    assert!(crate::config::should_auto_proxy(
-        "https://api.github.com/search/repositories"
-    ));
-    assert!(crate::config::should_auto_proxy(
-        "https://export.arxiv.org/api/query"
-    ));
-    assert!(crate::config::should_auto_proxy(
-        "https://pypi.org/pypi/requests/json"
-    ));
-    assert!(!crate::config::should_auto_proxy("https://www.baidu.com/s"));
-    assert!(!crate::config::should_auto_proxy(
-        "https://www.sogou.com/web"
-    ));
+fn learned_proxy_hosts_auto_proxy_for_search() {
+    let host = "search-learned-proxy.invalid";
+    let direct_host = "search-learned-direct.invalid";
+    diting::route_table::note_proxy_win(host);
+    diting::route_table::note_route_win(direct_host, false, 20);
+    assert!(crate::config::should_auto_proxy(&format!(
+        "https://{host}/search"
+    )));
+    assert!(!crate::config::should_auto_proxy(&format!(
+        "https://{direct_host}/search"
+    )));
+    diting::route_table::note_route_win(host, false, 20);
 }
 
 #[test]

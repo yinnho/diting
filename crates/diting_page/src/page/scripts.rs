@@ -79,7 +79,11 @@ impl Page {
         dropped
     }
 
-    pub(super) async fn execute_scripts(&mut self, nav_deadline: tokio::time::Instant) {
+    pub(super) async fn execute_scripts(
+        &mut self,
+        nav_deadline: tokio::time::Instant,
+        wait_until: crate::lifecycle::WaitUntil,
+    ) {
         tracing::info!(
             "execute_scripts called, js runtime exists: {}",
             self.js.is_some()
@@ -88,7 +92,7 @@ impl Page {
         let document_base = self.resolve_base_url();
         // Soft deadline on the fetch phase of script execution. Heavy SPAs
         // (GitHub, Linear, CodeSandbox) ship 50+ scripts and our serial
-        // fetch + execute loop can blow past a 25s Puppeteer goto timeout.
+        // fetch + execute loop can blow past a 15-25s goto timeout.
         // Override via DITING_SCRIPT_DEADLINE_MS for slow networks.
         // The execution phase gets its own bounded budget armed after the
         // fetch phase (#79), while sharing `nav_deadline` (Moli `FetchDeadline`
@@ -97,7 +101,7 @@ impl Page {
         let script_deadline_ms: u64 = std::env::var("DITING_SCRIPT_DEADLINE_MS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(10_000);
+            .unwrap_or(6_000);
         let rem_before = |reserve_ms: u64| -> u64 {
             (nav_deadline
                 .saturating_duration_since(tokio::time::Instant::now())
@@ -1312,10 +1316,18 @@ impl Page {
             js.disarm_watchdog(dcl_wd);
         }
 
+        if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            // Caller explicitly asked for DOMContentLoaded: flush immediate
+            // microtasks / DCL callbacks briefly and return without blocking
+            // on pre-load settle, `window.load`, or post-load settle.
+            self.settle_until_idle(50).await;
+            return;
+        }
+
         // (#44) Give dynamically-inserted scripts their landing window before
         // load fires, bounded so `load` still fires inside `nav_deadline`.
         let pre_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(300));
-        self.settle_pending_work_until(pre_load_ceil).await;
+        self.settle_pending_work_until(pre_load_ceil, None).await;
 
         if self.pending_parser_media.is_empty() {
             if let Some(js) = &mut self.js {
@@ -1338,13 +1350,12 @@ impl Page {
 
             // Load handlers routinely kick off their own async work: the
             // byte-WAF PoW spins a setInterval from `<body onload="readygo()">`
-            // that ends in a location.reload(), analytics fire fetches. Before
-            // the #44 reorder this work was pumped by the settle loop above
-            // (load fired first); now it needs its own bounded window or the
-            // JS-triggered navigation chain started from a load handler never
-            // lands before the navigation call returns.
+            // that ends in a location.reload(), analytics fire fetches. Bound
+            // this post-load window tighter (1s dynamic cap) so lazy telemetry
+            // chunks never double-bill navigation time after `load` already fired.
             let post_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
-            self.settle_pending_work_until(post_load_ceil).await;
+            self.settle_pending_work_until(post_load_ceil, Some(1_000))
+                .await;
         }
     }
 }

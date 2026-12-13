@@ -226,6 +226,7 @@ impl SessionActor {
         if let Some(js) = self.page.inner.js.as_mut() {
             let realm_id = js.realm_id();
             if self.last_registered_realm != Some(realm_id) {
+                super::super::pause_eval::clear_session_worker_handles(&self.session_id);
                 let (handle, active_js, cdp_terminated) = js.isolate_interrupt_state();
                 let inspector = js.inspector_interrupt_handle();
                 super::super::pause_eval::register_isolate_handle(
@@ -236,6 +237,20 @@ impl SessionActor {
                     cdp_terminated,
                     inspector,
                 );
+                let sid = self.session_id.clone();
+                js.set_worker_isolate_hook(Some(std::sync::Arc::new(move |wid, state| {
+                    let key = format!("{sid}#worker:{wid}");
+                    match state {
+                        Some((wh, wactive, wcdp)) => {
+                            super::super::pause_eval::register_isolate_handle(
+                                &key, 1, wh, wactive, wcdp, None,
+                            );
+                        }
+                        None => {
+                            super::super::pause_eval::clear_isolate_handle(&key);
+                        }
+                    }
+                })));
                 self.last_registered_realm = Some(realm_id);
             }
         }

@@ -93,6 +93,26 @@ pub fn import_module_dynamically<'s, 'i>(
         }
     };
 
+    let global = scope.get_current_context().global(scope);
+    if !crate::webidl::worker_csp_d1m::check_worker_csp_rust(
+        scope,
+        global,
+        "script-elem",
+        resolved_spec.as_str(),
+    ) {
+        let msg = v8::String::new(
+            scope,
+            &format!(
+                "Failed to fetch dynamically imported module: {resolved_spec} (violates Content Security Policy)"
+            ),
+        )
+        .unwrap();
+        resolver
+            .reject(scope, v8::Exception::type_error(scope, msg))
+            .unwrap();
+        return Some(promise);
+    }
+
     // Fast path: the module is already loaded and fully evaluated — settle
     // synchronously, no async machinery. A module still under TLA
     // evaluation parks the resolver as a waiter instead.
@@ -132,6 +152,7 @@ pub fn import_module_dynamically<'s, 'i>(
         .borrow_mut()
         .insert(load.id(), v8::Global::new(scope, resolver));
     map.pending_dynamic_loads.borrow_mut().push(load);
+    map.wake();
     Some(promise)
 }
 
@@ -185,62 +206,64 @@ impl ModuleMap {
             // miss — probed). Popping keeps the rest owned by `loads`.
             while !loads.is_empty() {
                 let mut load = loads.remove(0);
-                match load.poll_next(cx) {
-                    Poll::Pending => keep.push(load),
-                    Poll::Ready(Some(Ok(item))) => {
-                        v8::tc_scope!(let tc, scope);
-                        match load.register(tc, &item) {
-                            Ok(_) => keep.push(load),
-                            Err(ModuleError::Exception(exception)) => {
-                                let exception = v8::Local::new(tc, exception);
-                                self.dynamic_import_reject(tc, load.id(), exception);
-                            }
-                            Err(ModuleError::Loader(e)) => {
-                                self.dynamic_import_reject_loader(tc, load.id(), &e);
-                            }
-                            Err(ModuleError::Terminated) => {
-                                // The dead load's user promise can never
-                                // settle — drop its bookkeeping so the
-                                // host loop's pending count doesn't pump
-                                // forever (the promise hangs; the interrupt
-                                // is reported through the host error face).
-                                self.dynamic_import_map.borrow_mut().remove(&load.id());
-                                break 'terminated true;
-                            }
+                loop {
+                    match load.poll_next(cx) {
+                        Poll::Pending => {
+                            keep.push(load);
+                            break;
                         }
-                    }
-                    Poll::Ready(Some(Err(e))) => {
-                        v8::tc_scope!(let tc, scope);
-                        self.dynamic_import_reject_loader(tc, load.id(), &e);
-                    }
-                    Poll::Ready(None) => {
-                        // Graph complete: instantiate, then evaluate.
-                        let root = load.root_module_id().expect("root registered before Done");
-                        v8::tc_scope!(let tc, scope);
-                        if let Err(e) = self.instantiate_module(tc, root) {
-                            match e {
-                                ModuleError::Exception(exception) => {
+                        Poll::Ready(Some(Ok(item))) => {
+                            v8::tc_scope!(let tc, scope);
+                            match load.register(tc, &item) {
+                                Ok(_) => continue,
+                                Err(ModuleError::Exception(exception)) => {
                                     let exception = v8::Local::new(tc, exception);
                                     self.dynamic_import_reject(tc, load.id(), exception);
+                                    break;
                                 }
-                                ModuleError::Terminated | ModuleError::Loader(_) => {
+                                Err(ModuleError::Loader(e)) => {
+                                    self.dynamic_import_reject_loader(tc, load.id(), &e);
+                                    break;
+                                }
+                                Err(ModuleError::Terminated) => {
                                     self.dynamic_import_map.borrow_mut().remove(&load.id());
                                     break 'terminated true;
                                 }
                             }
-                            continue;
                         }
-                        let state_resolver =
-                            self.dynamic_import_map.borrow().get(&load.id()).cloned();
-                        if let Some(resolver) = state_resolver {
-                            if self
-                                .dynamic_import_module_evaluate(tc, root, load.id(), resolver)
-                                .is_err()
-                            {
-                                // Only Terminated lands here — same law as
-                                // above: re-queue the survivors, surface.
-                                break 'terminated true;
+                        Poll::Ready(Some(Err(e))) => {
+                            v8::tc_scope!(let tc, scope);
+                            self.dynamic_import_reject_loader(tc, load.id(), &e);
+                            break;
+                        }
+                        Poll::Ready(None) => {
+                            // Graph complete: instantiate, then evaluate.
+                            let root = load.root_module_id().expect("root registered before Done");
+                            v8::tc_scope!(let tc, scope);
+                            if let Err(e) = self.instantiate_module(tc, root) {
+                                match e {
+                                    ModuleError::Exception(exception) => {
+                                        let exception = v8::Local::new(tc, exception);
+                                        self.dynamic_import_reject(tc, load.id(), exception);
+                                    }
+                                    ModuleError::Terminated | ModuleError::Loader(_) => {
+                                        self.dynamic_import_map.borrow_mut().remove(&load.id());
+                                        break 'terminated true;
+                                    }
+                                }
+                                break;
                             }
+                            let state_resolver =
+                                self.dynamic_import_map.borrow().get(&load.id()).cloned();
+                            if let Some(resolver) = state_resolver {
+                                if self
+                                    .dynamic_import_module_evaluate(tc, root, load.id(), resolver)
+                                    .is_err()
+                                {
+                                    break 'terminated true;
+                                }
+                            }
+                            break;
                         }
                     }
                 }

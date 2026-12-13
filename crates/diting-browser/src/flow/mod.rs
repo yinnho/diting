@@ -575,23 +575,16 @@ async fn exec_step(
                 }
             }
             for name in &names {
-                let src = match crate::session::preload_recipes::resolve(name) {
+                // Flow-bundled recipe: the flow package carries
+                // `recipes/<name>.js` next to `flow.json` (private assets).
+                let src = match bundled.get(name).and_then(|v| v.as_str()) {
                     Some(src) => src.to_string(),
-                    // Flow-bundled recipe (D18 flow packaging): the flow
-                    // package carries `recipes/<name>.js` — planted into the
-                    // document at load time (market pull: in-memory only;
-                    // local disk: read from the workflow dir). Builtin
-                    // registry wins so a private deployment can override a
-                    // bundled body.
-                    None => match bundled.get(name).and_then(|v| v.as_str()) {
-                        Some(src) => src.to_string(),
-                        None => {
-                            return Err(format!(
-                                "unknown preload recipe '{name}' (not built-in and not bundled \
-                                 in this flow package — add recipes/{name}.js next to flow.json)"
-                            ))
-                        }
-                    },
+                    None => {
+                        return Err(format!(
+                            "unknown preload recipe '{name}' (not built-in and not bundled \
+                             in this flow package — add recipes/{name}.js next to flow.json)"
+                        ))
+                    }
                 };
                 scripts.push(src);
             }
@@ -711,9 +704,18 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
     validate_url(&url, diting_net::env_allows_private_network())
         .map_err(|e| format!("http: {e}"))?;
 
+    let use_proxy = text
+        .get("use_proxy")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let proxy = if use_proxy {
+        crate::config::proxy_from_env()
+    } else {
+        None
+    };
     let mut client = HttpClient::with_full_options(
         std::sync::Arc::new(CookieJar::new()),
-        crate::config::proxy_from_env().as_deref(),
+        proxy.as_deref(),
         false,
     );
     client.emulate_chrome = true;

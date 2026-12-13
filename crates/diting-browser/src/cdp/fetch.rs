@@ -437,20 +437,27 @@ pub(super) async fn resolve(
         }
         _ => return Err(Failure::NotFound(method.to_string())),
     };
-    let (pending, intercept_responses, context_jar) = {
+    let (pending, intercept_responses, patterns_arc, context_jar) = {
         let hub = hub.lock().await;
         let page = page_of(&hub, session)?;
         let jar = hub.context_jars.get(&page.context).cloned();
-        let (pending, intercept_responses) = page
+        let (pending, intercept_responses, patterns_arc) = page
             .fetch
             .as_ref()
-            .map(|slot| (slot.pending.clone(), slot.intercept_responses.clone()))
+            .map(|slot| {
+                (
+                    slot.pending.clone(),
+                    slot.intercept_responses.clone(),
+                    slot.patterns.clone(),
+                )
+            })
             .ok_or_else(|| Failure::from("Invalid InterceptionId.".to_string()))?;
-        (pending, intercept_responses, jar)
+        (pending, intercept_responses, patterns_arc, jar)
     };
     let request = pending.lock().await.remove(request_id);
     match request {
         Some(request) => {
+            let mut resolution = resolution;
             if let (InterceptResolution::Fulfill { headers, .. }, Some(jar)) =
                 (&resolution, context_jar.as_ref())
             {
@@ -467,6 +474,31 @@ pub(super) async fn resolve(
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(request.request_id.clone());
+            }
+            let has_response_pattern = patterns_arc
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|p| p.request_stage.eq_ignore_ascii_case("Response"));
+            if request.response_status.is_none()
+                && (want_intercept_response || has_response_pattern)
+            {
+                if let InterceptResolution::Continue {
+                    ref mut headers, ..
+                } = resolution
+                {
+                    match headers {
+                        Some(h) => {
+                            h.insert("__diting_intercept_response".to_string(), "1".to_string());
+                        }
+                        None => {
+                            *headers = Some(HashMap::from([
+                                ("__diting_intercept_response".to_string(), "1".to_string()),
+                                ("__diting_headers_unspecified".to_string(), "1".to_string()),
+                            ]));
+                        }
+                    }
+                }
             }
             let _ = request.resolver.send(resolution);
             Ok(ack(id, session))
@@ -686,10 +718,20 @@ fn drain(
             if !matched {
                 // Not this client's business: continue untouched, without
                 // ever announcing a pause Chrome would not have sent.
+                let auto_headers = (!is_response_stage
+                    && pats
+                        .iter()
+                        .any(|p| p.request_stage.eq_ignore_ascii_case("Response")))
+                .then(|| {
+                    HashMap::from([
+                        ("__diting_intercept_response".to_string(), "1".to_string()),
+                        ("__diting_headers_unspecified".to_string(), "1".to_string()),
+                    ])
+                });
                 let _ = request.resolver.send(InterceptResolution::Continue {
                     url: None,
                     method: None,
-                    headers: None,
+                    headers: auto_headers,
                     body: None,
                 });
                 continue;

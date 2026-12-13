@@ -43,6 +43,9 @@ impl super::JsRuntime {
     /// `window_ms` (see `__diting_settle_quiet`). Any failure reads as "not
     /// quiet" so the settle loop keeps its full budget.
     pub fn settle_quiet(&mut self, window_ms: u64) -> bool {
+        if self.worker_supervisor.has_active_work() {
+            return false;
+        }
         self.evaluate(&format!("globalThis.__diting_settle_quiet({window_ms})"))
             .map(|v| v == serde_json::Value::Bool(true))
             .unwrap_or(false)
@@ -56,10 +59,11 @@ impl super::JsRuntime {
             .unwrap_or(false)
     }
 
-    /// Probe the JS timer wheel (`armedIn`, `heap`), macrotask/fetch quiescence,
+    /// Probe the JS timer-wheel (`armedIn`, `heap`), macrotask/fetch quiescence,
     /// and `document.readyState` in one compact call for `wait_dom_stable` and
     /// `wait_network_idle`.
     pub fn probe_settle_timers(&mut self) -> SettleTimerProbe {
+        let worker_active = self.worker_supervisor.has_active_work();
         const EXPR: &str = "(function(){\
             var rs=(typeof document!=='undefined'&&document&&document.readyState)||'complete';\
             var stage=rs==='complete'?2:(rs==='interactive'?1:0);\
@@ -87,7 +91,7 @@ impl super::JsRuntime {
         };
         let stage = as_i64(0).unwrap_or(2).clamp(0, 2) as u8;
         let has_any_timer = as_i64(1).unwrap_or(0) != 0;
-        let completely_quiet = as_i64(2).unwrap_or(0) != 0;
+        let completely_quiet = !worker_active && (as_i64(2).unwrap_or(0) != 0);
         let ms_to_next_timeout = as_i64(3).filter(|&v| v >= 0).map(|v| v as u64);
         SettleTimerProbe {
             ms_to_next_timeout,
@@ -97,11 +101,7 @@ impl super::JsRuntime {
         }
     }
 
-    /// Collect all JS-realm readiness signals in a single evaluation:
-    /// pending dynamic `<script>` / stylesheet / `import()` loads, timer/macrotask
-    /// quiescence within `soon_window_ms`, small delayed one-shot `setTimeout`
-    /// wheels (`1..=4` timers within `delayed_max_ms`, no intervals), and
-    /// in-flight `<iframe>` subdocument loads.
+    /// Collect all JS-realm readiness signals in a single evaluation.
     pub fn probe_runtime_readiness(
         &mut self,
         soon_window_ms: u64,
@@ -133,10 +133,10 @@ impl super::JsRuntime {
             .unwrap_or(1);
         RuntimeReadiness {
             pending_module,
-            quiet_within_window: (mask & 1) != 0,
+            quiet_within_window: !self.worker_supervisor.has_active_work() && ((mask & 1) != 0),
             delayed_oneshot: (mask & 2) != 0,
             pending_iframe_loads: (mask & 4) != 0,
-            intervals_only: (mask & 8) != 0,
+            intervals_only: !self.worker_supervisor.has_active_work() && ((mask & 8) != 0),
         }
     }
 
@@ -147,9 +147,6 @@ impl super::JsRuntime {
         self.v8_to_json(result)
     }
 
-    /// Like [`Self::evaluate`] but bounded by a V8 watchdog, so a `--eval`
-    /// expression that loops forever (or awaits a promise that never settles in
-    /// synchronous form) cannot hang the process.
     pub fn evaluate_with_timeout(
         &mut self,
         expression: &str,
@@ -181,8 +178,6 @@ impl super::JsRuntime {
         &mut self,
         result: v8::Global<v8::Value>,
     ) -> Result<serde_json::Value, String> {
-        // Our Vm's handle-scope face (with_scope) — the deno_core::scope!
-        // rebuild of 0.411, now ours.
         self.runtime.with_scope(|scope| {
             let local = v8::Local::new(scope, result);
 

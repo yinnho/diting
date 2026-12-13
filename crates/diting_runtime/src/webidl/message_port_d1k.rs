@@ -71,7 +71,7 @@ fn mp_rec<'s>(
     wm_get(scope, wm, port.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
 }
 
-pub(super) fn is_port_neutered(
+pub(crate) fn is_port_neutered(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     port: Local<'_, v8::Object>,
@@ -84,6 +84,107 @@ pub(super) fn is_port_neutered(
     };
     rec.get_index(scope, 11)
         .is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(crate) use super::worker_port_bc_d1r::{
+    bridge_ports_for_cross_thread_transfer, materialize_cross_thread_port,
+};
+
+pub(super) fn mp_rec_for_port<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    port: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    let slot = mp_slot_of(scope, global)?;
+    mp_rec(scope, global, slot, port)
+}
+
+pub(super) fn mp_unregister_port(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    port: Local<'_, v8::Object>,
+) {
+    if let Some(reg) = mp_slot_of(scope, global)
+        .and_then(|slot| mp_state(scope, global, slot))
+        .and_then(|st| st.get_index(scope, 1))
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        let _ = reg.delete(scope, port.into());
+    }
+}
+
+pub(super) fn mp_mint_fresh_port<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let slot = mp_slot_of(scope, global)?;
+    let st = mp_state(scope, global, slot)?;
+    let mint = st.get_index(scope, 4)?;
+    let deliver: Local<v8::Value> =
+        if get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
+            make_native_fn(scope, cb_mp_macrotask_deliver, "", 1, None)?.into()
+        } else {
+            make_native_fn(scope, cb_mp_default_deliver, "", 1, None)?.into()
+        };
+    let mp_ctor = get_prop(scope, global, "MessagePort")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let port = mp_ctor.new_instance(scope, &[mint, deliver])?;
+    if let Some(reg) = st
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        let _ = reg.add(scope, port.into());
+    }
+    Some(port)
+}
+
+pub(super) fn mp_enqueue_on_port(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    port: Local<'_, v8::Object>,
+    rec: Local<'_, v8::Array>,
+    data: Local<'_, v8::Value>,
+    ports: Local<'_, v8::Value>,
+) {
+    mp_enqueue(scope, global, port, rec, data, ports);
+}
+
+pub(super) fn mp_schedule_remote_close_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    port: Local<'_, v8::Object>,
+    rec: Local<'_, v8::Array>,
+) {
+    if rec
+        .get_index(scope, 5)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    let tv = v8::Boolean::new(scope, true);
+    if let Some(ev_ctor) =
+        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let ty = v8_str(scope, "close");
+        if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
+            if let Some(st) = crate::native::event::state_of(scope, ev) {
+                st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
+            }
+            if let Some(dis_fn) = get_prop(scope, port, "dispatchEvent")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(bound) = call_method(scope, dis_fn, "bind", &[port.into(), ev.into()]) {
+                    if let Some(deliver) = rec
+                        .get_index(scope, 0)
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    {
+                        let undef: Local<v8::Value> = v8::undefined(scope).into();
+                        let _ = deliver.call(scope, undef, &[bound]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn mint_transferred_port<'s>(
@@ -894,6 +995,7 @@ pub(super) fn close_port_internal(
     let Some(rec) = mp_rec(scope, global, slot, port) else {
         return;
     };
+    super::worker_port_bc_d1r::notify_remote_port_close(scope, global, port);
     mp_close_rec(scope, global, slot, rec);
 }
 
@@ -986,6 +1088,16 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             let tx_opt = (args.length() >= 2).then(|| args.get(1));
+            if super::worker_port_bc_d1r::try_remote_port_post_message(
+                scope,
+                global,
+                this,
+                rec,
+                args.get(0),
+                tx_opt,
+            ) {
+                return;
+            }
             let other_opt = rec
                 .get_index(scope, 3)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
@@ -1040,7 +1152,10 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
         // 1: start()
         1 => mp_start(scope, global, this, rec),
         // 2: close()
-        2 => mp_close_rec(scope, global, slot, rec),
+        2 => {
+            super::worker_port_bc_d1r::notify_remote_port_close(scope, global, this);
+            mp_close_rec(scope, global, slot, rec);
+        }
         _ => {}
     }
 }

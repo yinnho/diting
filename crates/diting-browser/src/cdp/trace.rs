@@ -35,6 +35,10 @@ impl Recording {
     pub(super) fn level_is(&self, level: Option<&str>) -> bool {
         self.level.as_deref() == level
     }
+
+    pub(super) fn is_cpu_profiler(&self) -> bool {
+        self.cpu_profiler
+    }
 }
 
 fn wants_cpu_profiler(params: &Value) -> bool {
@@ -226,6 +230,9 @@ pub(super) async fn handle(
                     Vec::new()
                 }
             };
+            if cpu_profiler {
+                diting::diting_js::set_worker_cpu_profiler_active(true);
+            }
             for target_id in open_targets {
                 maybe_start_page_profiler(&hub, &target_id).await;
             }
@@ -241,11 +248,12 @@ pub(super) async fn handle(
             Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
         }
         "Tracing.end" => {
-            let (profiled, streams) = {
+            let (was_cpu_profiler, profiled, streams) = {
                 let guard = hub.lock().await;
                 let level = guard.level(session);
                 match guard.recording.as_ref() {
                     Some(rec) if rec.client == client && rec.level == level => (
+                        rec.cpu_profiler,
                         if rec.cpu_profiler {
                             rec.profiled_targets.iter().cloned().collect::<Vec<_>>()
                         } else {
@@ -268,6 +276,21 @@ pub(super) async fn handle(
                 {
                     if let Some(profile) = res.get("profile") {
                         harvested.extend(cpu_profile_to_trace_events(profile, (idx + 1) as u64));
+                    }
+                }
+            }
+            if was_cpu_profiler {
+                let worker_raw = diting::diting_js::stop_and_harvest_worker_cpu_profiles().await;
+                for (w_idx, raw_json) in worker_raw.iter().enumerate() {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
+                        if let Some(profile) = parsed
+                            .get("result")
+                            .and_then(|r| r.get("profile"))
+                            .or_else(|| parsed.get("profile"))
+                        {
+                            harvested
+                                .extend(cpu_profile_to_trace_events(profile, 100 + w_idx as u64));
+                        }
                     }
                 }
             }

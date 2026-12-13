@@ -26,13 +26,13 @@ impl DuckDuckGoEngine {
         }
     }
 
-    /// Proxied stealth client resolved per request via [`super::search_proxy_url`]
-    /// (DITING_PROXY or live local :8800) so a late-starting stunnel
-    /// still gets used.
+    /// Proxied stealth client resolved per request via the unified top-level
+    /// proxy resolver (`crate::config::proxy_from_env`) so a late-starting
+    /// local stunnel still gets used.
     fn stealth_proxied(
         &self,
     ) -> Option<std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>> {
-        let proxy = super::search_proxy_url()?;
+        let proxy = crate::config::proxy_from_env()?;
         let cookie_jar = std::sync::Arc::new(diting::diting_net::cookies::CookieJar::new());
         Some(std::sync::Arc::new(
             diting::diting_net::wreq_client::StealthHttpClient::with_proxy(

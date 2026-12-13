@@ -67,6 +67,8 @@ mod tests;
 pub struct NavProgress {
     /// The main document HTTP response has arrived (before HTML parse/scripts).
     doc_received: std::sync::atomic::AtomicBool,
+    /// True when the committed document response arrived through the proxy leg.
+    doc_via_proxy: std::sync::atomic::AtomicBool,
     /// The realm swap (`realm_epoch` catching up) has happened: the
     /// requested document is the live page.
     doc_committed: std::sync::atomic::AtomicBool,
@@ -82,6 +84,8 @@ impl NavProgress {
     fn reset(&self) {
         self.doc_received
             .store(false, std::sync::atomic::Ordering::Release);
+        self.doc_via_proxy
+            .store(false, std::sync::atomic::Ordering::Release);
         self.doc_committed
             .store(false, std::sync::atomic::Ordering::Release);
         self.script_total
@@ -89,7 +93,9 @@ impl NavProgress {
         self.script_arrived
             .store(0, std::sync::atomic::Ordering::Release);
     }
-    fn note_doc_received(&self) {
+    fn note_doc_received(&self, via_proxy: bool) {
+        self.doc_via_proxy
+            .store(via_proxy, std::sync::atomic::Ordering::Release);
         self.doc_received
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -110,6 +116,11 @@ impl NavProgress {
 
     pub fn doc_received(&self) -> bool {
         self.doc_received.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn doc_via_proxy(&self) -> bool {
+        self.doc_via_proxy
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Did the requested document commit? (The realm swap happened.)

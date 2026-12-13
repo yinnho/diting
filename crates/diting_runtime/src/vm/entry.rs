@@ -15,7 +15,7 @@ use crate::modules::load::RecursiveLoad;
 use crate::modules::map::ModuleMap;
 use crate::modules::{ModuleError, ModuleId};
 
-use super::{LoopError, Triplet};
+use super::{IsolateEnterGuard, LoopError, Triplet};
 
 /// Drive multiple side ESM dependency graphs concurrently over one shared
 /// [`ModuleMap`], instantiating each root as soon as its transitive static
@@ -54,13 +54,14 @@ pub(super) async fn drive_side_es_modules_batch(
                         progressed = true;
                     }
                     Poll::Ready(Some(Ok(item))) => {
-                        unsafe { isolate.enter() };
-                        let r = {
-                            v8::scope_with_context!(cs, isolate, context);
-                            load.register(cs, &item)
+                        let err = {
+                            let _enter = IsolateEnterGuard::new(isolate);
+                            let r = {
+                                v8::scope_with_context!(cs, isolate, context);
+                                load.register(cs, &item)
+                            };
+                            r.err().map(|e| module_error_to_eval(isolate, context, e))
                         };
-                        let err = r.err().map(|e| module_error_to_eval(isolate, context, e));
-                        unsafe { isolate.exit() };
                         if let Some(e) = err {
                             outcomes[idx] = Some(Err(e));
                             loads[idx] = None;
@@ -69,16 +70,17 @@ pub(super) async fn drive_side_es_modules_batch(
                     }
                     Poll::Ready(None) => {
                         let root = load.root_module_id().expect("root registered before Done");
-                        unsafe { isolate.enter() };
-                        let r = {
-                            v8::scope_with_context!(cs, isolate, context);
-                            map.instantiate_module(cs, root)
+                        let outcome = {
+                            let _enter = IsolateEnterGuard::new(isolate);
+                            let r = {
+                                v8::scope_with_context!(cs, isolate, context);
+                                map.instantiate_module(cs, root)
+                            };
+                            match r {
+                                Ok(()) => Ok(root),
+                                Err(e) => Err(module_error_to_eval(isolate, context, e)),
+                            }
                         };
-                        let outcome = match r {
-                            Ok(()) => Ok(root),
-                            Err(e) => Err(module_error_to_eval(isolate, context, e)),
-                        };
-                        unsafe { isolate.exit() };
                         outcomes[idx] = Some(outcome);
                         loads[idx] = None;
                         progressed = true;

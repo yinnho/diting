@@ -199,6 +199,7 @@ pub(super) fn finish_fulfilled_fetch(
     state: &Rc<RefCell<OpState>>,
     settle_key: &str,
     intercept_row_id: Option<&str>,
+    worker_wid: Option<&str>,
     redirect_mode: &str,
     url: String,
     method: String,
@@ -227,6 +228,7 @@ pub(super) fn finish_fulfilled_fetch(
             post_data,
         },
     );
+    tag_row_worker_wid(&state.borrow(), &recorded, worker_wid);
     if let Some(pre) = intercept_row_id {
         rekey_js_network_row(&state.borrow(), &recorded, pre);
     }

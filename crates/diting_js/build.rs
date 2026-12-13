@@ -249,7 +249,9 @@ fn main() {
         diting_runtime::webidl::apply_global_surface(cs, global, &webapi_finalize::SURFACE);
         diting_runtime::webidl::install_media_late(cs, global);
         diting_runtime::webidl::install_canvas_face(cs, global);
+        diting_runtime::v8::V8::set_flags_from_string("--allow-natives-syntax");
         diting_runtime::webidl::apply_interface_sweep(cs, global);
+        diting_runtime::v8::V8::set_flags_from_string("--no-allow-natives-syntax");
         diting_runtime::webidl::install_css_rules(cs, global);
         diting_runtime::webidl::install_adopted_sheets(cs, global);
         diting_runtime::webidl::install_web_api_gaps(cs, global);
@@ -300,6 +302,7 @@ fn main() {
         diting_runtime::webidl::install_reorder_window_fn(cs, global);
         diting_runtime::webidl::apply_native_final_sweep(cs, global);
     })];
+    diting_runtime::v8::V8::set_flags_from_string("--no-freeze-flags-after-init");
     let output =
         diting_runtime::vm::create_snapshot_with_hooks(SNAPSHOT_SCRIPTS, &bake_consts, hooks);
 

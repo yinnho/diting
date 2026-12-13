@@ -47,6 +47,7 @@ pub(crate) fn maybe_block_tracker(
         redirect_hops: Vec::new(),
         request_headers: HashMap::new(),
         from_cache: false,
+        via_proxy: false,
     })
 }
 

@@ -187,6 +187,14 @@ impl Page {
     }
 
     pub async fn process_pending_navigation(&mut self) -> Result<bool, PageError> {
+        self.process_pending_navigation_with_wait(crate::lifecycle::WaitUntil::Load)
+            .await
+    }
+
+    pub async fn process_pending_navigation_with_wait(
+        &mut self,
+        wait_until: crate::lifecycle::WaitUntil,
+    ) -> Result<bool, PageError> {
         // Session-history jump (history.back/forward past this document's
         // boundaries — obscura#1105): navigate to the EXISTING entry, never
         // append. A stale or out-of-range target (hostile page, raced CDP
@@ -209,13 +217,7 @@ impl Page {
             // the jump MOVES the session history instead of appending.
             self.history_index = t;
             let result = self
-                .navigate_with_wait_post_ref(
-                    &url,
-                    crate::lifecycle::WaitUntil::Load,
-                    "GET_TRAVERSE",
-                    "",
-                    "",
-                )
+                .navigate_with_wait_post_ref(&url, wait_until, "GET_TRAVERSE", "", "")
                 .await;
             if result.is_err() {
                 // The outgoing document is still live (obscura#920 failed-nav
@@ -238,14 +240,8 @@ impl Page {
                     })
                 })
                 .unwrap_or_default();
-            self.navigate_with_wait_post_ref(
-                &url,
-                crate::lifecycle::WaitUntil::Load,
-                &method,
-                &body,
-                &source_url,
-            )
-            .await?;
+            self.navigate_with_wait_post_ref(&url, wait_until, &method, &body, &source_url)
+                .await?;
             Ok(true)
         } else {
             // A page that routed itself through history has still navigated
@@ -579,6 +575,7 @@ impl Page {
                 redirect_hops: Vec::new(),
                 request_headers: std::collections::HashMap::new(),
                 from_cache: false,
+                via_proxy: false,
             })
         } else if let Some(boundary) = method.strip_prefix("POST_MULTIPART:") {
             let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
@@ -695,8 +692,9 @@ impl Page {
             PageError::from(e)
         })?;
         let fetch_ms = t_fetch.elapsed().as_micros();
-        self.nav_progress.note_doc_received();
+        self.nav_progress.note_doc_received(response.via_proxy);
         if self.abort_on_cn_geo_redirect
+            && !response.via_proxy
             && diting_env::routing::is_cn_geo_redirect(url.as_str(), response.url.as_str())
         {
             let mut redirect_chain: Vec<String> = response
@@ -1033,7 +1031,7 @@ impl Page {
                 let rem_ms = nav_deadline
                     .saturating_duration_since(tokio::time::Instant::now())
                     .as_millis() as u64;
-                (rem_ms / 2).clamp(1_000, 10_000)
+                (rem_ms / 2).clamp(1_000, 4_000)
             });
         // Shared navigation subresource scheduler (48 concurrent HTTP/2 streams,
         // matching `scripts.rs` and `prefetch_module_sources`): render-blocking

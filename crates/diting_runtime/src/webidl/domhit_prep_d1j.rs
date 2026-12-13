@@ -78,15 +78,28 @@ unsafe extern "C" fn cb_style_load_timer(info: *const FunctionCallbackInfo) {
         let allowed = get_prop(scope, global, "_OPS")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|ops| {
-                let nk = v8_str(scope, "nonce");
-                let nonce = call_method(scope, el, "getAttribute", &[nk.into()])
+                let nonce_s = get_prop(scope, el, "nonce")
                     .filter(|v| v.is_string())
-                    .unwrap_or_else(|| v8_str(scope, "").into());
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let nk = v8_str(scope, "nonce");
+                        call_method(scope, el, "getAttribute", &[nk.into()])
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                    })
+                    .unwrap_or_default();
+                let nonce = v8_str(scope, &nonce_s);
                 let txt = get_prop(scope, el, "textContent")
                     .filter(|v| v.is_string())
                     .unwrap_or_else(|| v8_str(scope, "").into());
                 let kv = v8_str(scope, "style");
-                call_method(scope, ops, "op_csp_allows_inline", &[kv.into(), nonce, txt])
+                call_method(
+                    scope,
+                    ops,
+                    "op_csp_allows_inline",
+                    &[kv.into(), nonce.into(), txt],
+                )
             })
             .is_none_or(|v| v.boolean_value(scope));
         fire_link_event(scope, global, el, if allowed { "load" } else { "error" });
@@ -540,9 +553,15 @@ fn prepare_stylesheet_link(
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let nonce_s = get_prop(scope, prep, "nonce")
+    let nonce_s = get_prop(scope, link, "nonce")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            get_prop(scope, prep, "nonce")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
         .unwrap_or_default();
     let integrity_s = get_prop(scope, prep, "integrity")
         .filter(|v| v.is_string())

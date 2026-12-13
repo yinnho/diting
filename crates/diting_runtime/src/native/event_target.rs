@@ -717,6 +717,40 @@ impl<'a> EventView<'a> {
     }
 }
 
+fn stamp_caught_err_loc<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    err: Local<'a, v8::Value>,
+    msg_opt: Option<Local<'a, v8::Message>>,
+) {
+    let (Ok(err_obj), Some(m)) = (Local::<v8::Object>::try_from(err), msg_opt) else {
+        return;
+    };
+    let fk = private(scope, "diting#err_file");
+    if err_obj
+        .get_private(scope, fk)
+        .is_some_and(|v| v.is_string() && v.boolean_value(scope))
+    {
+        return;
+    }
+    if let Some(res) = m
+        .get_script_resource_name(scope)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty() && s != "<anonymous>" && s != "undefined")
+    {
+        let fv = s(scope, &res);
+        let _ = err_obj.set_private(scope, fk, fv.into());
+    }
+    let line = (m.get_line_number(scope).unwrap_or(1) as i32).max(1);
+    let col = (m.get_start_column() as i32 + 1).max(1);
+    let lk = private(scope, "diting#err_line");
+    let ck = private(scope, "diting#err_col");
+    let lv = v8::Integer::new(scope, line);
+    let cv = v8::Integer::new(scope, col);
+    let _ = err_obj.set_private(scope, lk, lv.into());
+    let _ = err_obj.set_private(scope, ck, cv.into());
+}
+
 fn report<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     h: Option<Local<'a, v8::Object>>,
@@ -812,6 +846,8 @@ fn invoke<'a>(
                     }
                     if tc.has_caught() && !tc.has_terminated() {
                         if let Some(exc) = tc.exception() {
+                            let msg = tc.message();
+                            stamp_caught_err_loc(tc, exc, msg);
                             report(tc, h, exc);
                         }
                         tc.reset();
@@ -908,6 +944,8 @@ fn invoke<'a>(
             }
             if tc.has_caught() && !tc.has_terminated() {
                 if let Some(exc) = tc.exception() {
+                    let msg = tc.message();
+                    stamp_caught_err_loc(tc, exc, msg);
                     report(tc, h, exc);
                 }
                 tc.reset();

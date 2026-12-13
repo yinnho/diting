@@ -1,7 +1,7 @@
 // Guards no data, so every taker recovers from poison (#336): one panic
 // during construction must not leave the process unable to build another
 // isolate, and the Drop-side taker panicking mid-unwind would abort.
-pub(super) static ISOLATE_CONSTRUCT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ISOLATE_CONSTRUCT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use diting_runtime::vm::Vm;
 
@@ -23,8 +23,8 @@ use diting_runtime::vm::Vm;
 /// with the lock held and destroys the inner runtime explicitly; the
 /// compiler's own field drop is suppressed, so teardown happens exactly
 /// once, inside the guard.
-pub(super) struct SerializedDropRuntime {
-    pub(super) vm: std::mem::ManuallyDrop<Vm>,
+pub(crate) struct SerializedDropRuntime {
+    pub(crate) vm: std::mem::ManuallyDrop<Vm>,
     /// #332: set by `JsRuntime::drop` when a watchdog cancel ceremony wedged
     /// — the wedged thread holds the isolate handle's rusty_v8 mutex inside
     /// `terminate_execution()`, and `IsolateHandle::dispose()` takes that
@@ -49,7 +49,7 @@ impl std::ops::DerefMut for SerializedDropRuntime {
 }
 
 impl SerializedDropRuntime {
-    pub(super) fn new(vm: Vm) -> Self {
+    pub(crate) fn new(vm: Vm) -> Self {
         Self {
             vm: std::mem::ManuallyDrop::new(vm),
             leak_isolate: false,
@@ -57,7 +57,7 @@ impl SerializedDropRuntime {
     }
 
     /// #332: arm the leak-degrade path (see `leak_isolate`).
-    pub(super) fn mark_isolate_wedged(&mut self) {
+    pub(crate) fn mark_isolate_wedged(&mut self) {
         self.leak_isolate = true;
     }
 }

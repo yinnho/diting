@@ -243,7 +243,7 @@ impl Page {
         // listeners never registered, frameworks never bootstrapped,
         // page.click() handlers were no-ops. Now scripts run regardless
         // of waitUntil and DCL means "DOM parsed AND scripts executed".
-        self.execute_scripts(nav_deadline).await;
+        self.execute_scripts(nav_deadline, wait_until).await;
         let scripts_ms = t_scripts.elapsed().as_micros();
 
         // One structured line per navigation (DITING_NAV_TIMING). The

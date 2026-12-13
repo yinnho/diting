@@ -42,6 +42,10 @@ impl JsRuntime {
     /// sibling isolates (obscura #778 hazard). Intl locale-argument
     /// binding follows via the bootstrap wrapper reading this same global.
     pub fn set_navigator_language(&mut self, lang: &str) {
+        let lang_opt = (!lang.is_empty()).then(|| lang.to_string());
+        self.worker_supervisor
+            .update_env(|e| e.navigator_lang = lang_opt);
+        self.worker_supervisor.broadcast_env_overrides();
         let escaped = lang.replace('\\', "\\\\").replace('\'', "\\'");
         let _ = self.runtime.execute_script(
             "<set-lang>",

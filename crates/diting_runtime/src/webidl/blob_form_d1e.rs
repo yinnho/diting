@@ -51,7 +51,7 @@ pub(crate) fn blob_form_d1e_external_refs() -> [RawCb; 20] {
 // ============================================================================
 
 #[inline]
-pub(super) fn v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
+pub(crate) fn v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
     if s.len() <= 32 && s.is_ascii() {
         v8::String::new_from_one_byte(scope, s.as_bytes(), v8::NewStringType::Internalized).unwrap()
     } else if let Some(st) = v8::String::new(scope, s) {
@@ -65,7 +65,7 @@ pub(super) fn v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s,
 }
 
 #[inline]
-pub(super) fn get_prop<'s>(
+pub(crate) fn get_prop<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
@@ -75,7 +75,7 @@ pub(super) fn get_prop<'s>(
 }
 
 #[inline]
-pub(super) fn set_prop(
+pub(crate) fn set_prop(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
@@ -86,7 +86,7 @@ pub(super) fn set_prop(
 }
 
 #[inline]
-pub(super) fn call_method<'s>(
+pub(crate) fn call_method<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     recv: Local<'_, v8::Object>,
     name: &str,

@@ -39,6 +39,160 @@ pub(super) fn next_worker_wid(prefix: &str) -> String {
 }
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
+pub(super) struct ParsedWorkerOptions {
+    pub(super) name: String,
+    pub(super) worker_type: String,
+    pub(super) credentials: String,
+}
+
+pub(super) fn parse_worker_options(
+    scope: &mut v8::PinScope<'_, '_>,
+    raw_opt: Option<Local<'_, v8::Value>>,
+    allow_string_name: bool,
+    iface_name: &str,
+) -> Option<ParsedWorkerOptions> {
+    let Some(raw) = raw_opt.filter(|v| !v.is_undefined()) else {
+        return Some(ParsedWorkerOptions {
+            name: String::new(),
+            worker_type: "classic".to_string(),
+            credentials: "same-origin".to_string(),
+        });
+    };
+    if raw.is_null() {
+        return Some(ParsedWorkerOptions {
+            name: String::new(),
+            worker_type: "classic".to_string(),
+            credentials: "same-origin".to_string(),
+        });
+    }
+    if allow_string_name && !raw.is_object() {
+        let nm = raw.to_string(scope)?.to_rust_string_lossy(scope);
+        return Some(ParsedWorkerOptions {
+            name: nm,
+            worker_type: "classic".to_string(),
+            credentials: "same-origin".to_string(),
+        });
+    }
+    let Ok(obj) = Local::<v8::Object>::try_from(raw) else {
+        super::convert::throw_type_error(
+            scope,
+            &format!(
+                "Failed to construct '{iface_name}': parameter 2 ('options') is not an object."
+            ),
+        );
+        return None;
+    };
+    let k_name = v8_str(scope, "name");
+    let nv = obj.get(scope, k_name.into())?;
+    let name = if nv.is_undefined() {
+        String::new()
+    } else {
+        nv.to_string(scope)?.to_rust_string_lossy(scope)
+    };
+    let k_type = v8_str(scope, "type");
+    let tv = obj.get(scope, k_type.into())?;
+    let worker_type = if tv.is_undefined() {
+        "classic".to_string()
+    } else {
+        let ts = tv.to_string(scope)?.to_rust_string_lossy(scope);
+        if ts != "classic" && ts != "module" {
+            super::convert::throw_type_error(
+                scope,
+                &format!(
+                    "Failed to construct '{iface_name}': The provided value '{ts}' is not a valid enum value of type WorkerType."
+                ),
+            );
+            return None;
+        }
+        ts
+    };
+    let k_creds = v8_str(scope, "credentials");
+    let cv = obj.get(scope, k_creds.into())?;
+    let credentials = if cv.is_undefined() {
+        "same-origin".to_string()
+    } else {
+        let cs = cv.to_string(scope)?.to_rust_string_lossy(scope);
+        if !matches!(cs.as_str(), "omit" | "same-origin" | "include") {
+            super::convert::throw_type_error(
+                scope,
+                &format!(
+                    "Failed to construct '{iface_name}': The provided value '{cs}' is not a valid enum value of type RequestCredentials."
+                ),
+            );
+            return None;
+        }
+        cs
+    };
+    Some(ParsedWorkerOptions {
+        name,
+        worker_type,
+        credentials,
+    })
+}
+
+pub(super) fn context_partition_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> (String, String) {
+    let wp_pk = v8::String::new_from_one_byte(
+        scope,
+        b"diting:worker_part_key",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    let wp_priv = v8::Private::for_api(scope, Some(wp_pk));
+    if global.has_private(scope, wp_priv) == Some(true) {
+        if let Some(arr) = global
+            .get_private(scope, wp_priv)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            if let (Some(o), Some(p)) = (arr.get_index(scope, 0), arr.get_index(scope, 1)) {
+                return (o.to_rust_string_lossy(scope), p.to_rust_string_lossy(scope));
+            }
+        }
+    }
+    let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global);
+    let win = inc.unwrap_or(global);
+    if super::storage_partition_d1p::check_win_storage_access(scope, win).is_err() {
+        let pk = v8::String::new_from_one_byte(
+            scope,
+            b"diting:opaque_ctx_id",
+            v8::NewStringType::Internalized,
+        )
+        .unwrap();
+        let priv_k = v8::Private::for_api(scope, Some(pk));
+        let id = if win.has_private(scope, priv_k) == Some(true) {
+            win.get_private(scope, priv_k)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(1)
+        } else {
+            let seq_pk = v8::String::new_from_one_byte(
+                scope,
+                b"diting:opaque_ctx_seq",
+                v8::NewStringType::Internalized,
+            )
+            .unwrap();
+            let seq_priv = v8::Private::for_api(scope, Some(seq_pk));
+            let seq = global
+                .get_private(scope, seq_priv)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0)
+                + 1;
+            let sv = v8::Integer::new(scope, seq);
+            let _ = global.set_private(scope, seq_priv, sv.into());
+            let _ = win.set_private(scope, priv_k, sv.into());
+            seq
+        };
+        return ("null".to_string(), format!("opaque:{id}"));
+    }
+    if let Some((orig, skey)) =
+        super::storage_partition_d1p::win_storage_identity(scope, global, win)
+    {
+        return (orig, skey);
+    }
+    ("null".to_string(), "top-local".to_string())
+}
+
 pub(super) fn alloc_slot(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
@@ -778,6 +932,21 @@ unsafe extern "C" fn cb_worker_ctor(info: *const FunctionCallbackInfo) {
     let wid_v = v8_str(scope, &wid_s);
     set_prop(scope, worker, "__diting_wid", wid_v.into());
 
+    if super::worker_threaded_d1r::try_construct_threaded_worker(
+        scope,
+        global,
+        worker,
+        &wid_s,
+        &resolved_ctor_url,
+        &opts.name,
+        &opts.worker_type,
+        &opts.credentials,
+    ) {
+        let _ = call_global(scope, global, "__hideOwn", &[worker.into()]);
+        rv.set(worker.into());
+        return;
+    }
+
     let wctx = v8::Array::new(scope, 2);
     let sv = v8::Integer::new(scope, slot);
     wctx.set_index(scope, 0, sv.into());
@@ -822,6 +991,9 @@ unsafe extern "C" fn cb_worker_method(info: *const FunctionCallbackInfo) {
 
     if op == 1 {
         let global = scope.get_current_context().global(scope);
+        if super::worker_threaded_d1r::try_threaded_worker_terminate(scope, global, worker) {
+            return;
+        }
         let t = v8::Boolean::new(scope, true);
         set_prop(scope, worker, "_terminated", t.into());
         set_prop(scope, worker, "_closing", t.into());
@@ -839,6 +1011,15 @@ unsafe extern "C" fn cb_worker_method(info: *const FunctionCallbackInfo) {
     }
     let global = scope.get_current_context().global(scope);
     let tx_opt = (args.length() >= 2).then(|| args.get(1));
+    if super::worker_threaded_d1r::try_threaded_worker_post_message(
+        scope,
+        global,
+        worker,
+        args.get(0),
+        tx_opt,
+    ) {
+        return;
+    }
     let Some((data, tx_ports)) = super::clone_worker_d1h::structured_clone_with_transfer_ports(
         scope,
         global,

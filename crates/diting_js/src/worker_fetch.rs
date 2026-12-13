@@ -1,0 +1,631 @@
+//! Top-level Worker script resolution (`blob:`, `data:`, `http(s):`) and
+//! synchronous `importScripts` helper (`v0.15.0`).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use diting_net::ResourceType;
+use diting_runtime::webidl::script_prep_d1l::decode_data_text_url_rust;
+use diting_runtime::webidl::worker_threaded_d1r::SyncImportFetcher;
+use diting_runtime::worker_bridge::WorkerSpawnSpec;
+
+use crate::module_loader::is_javascript_mime_essence;
+use crate::ops::{
+    cached_request_client, fetch_body_byte_limit, validate_fetch_url, InterceptResolution,
+    InterceptedRequest, JsNetworkEvent, StoredNetworkResponseBody, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+};
+use crate::worker_thread::{JsWorkerSupervisor, JsWorkerSupervisorHandle, ParentEnvSnapshot};
+
+pub(crate) struct ResolvedTopScript {
+    pub code: String,
+    pub effective_url: String,
+    pub resp_csp: Option<String>,
+    pub resp_csp_report_only: Option<String>,
+    pub resp_reporting_endpoints: Option<String>,
+    pub resp_report_to: Option<String>,
+    pub resp_referrer_policy: Option<String>,
+}
+
+fn preserve_redirect_fragment(requested_url: &str, final_url: &str) -> String {
+    if final_url.contains('#') {
+        return final_url.to_string();
+    }
+    if let Some(hash_idx) = requested_url.find('#') {
+        let mut combined = final_url.to_string();
+        combined.push_str(&requested_url[hash_idx..]);
+        return combined;
+    }
+    final_url.to_string()
+}
+
+fn is_url_blocked(url: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    patterns.iter().any(|pat| {
+        if pat.is_empty() {
+            return false;
+        }
+        if !pat.contains('*') {
+            return url.contains(pat);
+        }
+        let parts: Vec<&str> = pat.split('*').collect();
+        let mut rest = url;
+        for (idx, part) in parts.iter().enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            if idx == 0 && !pat.starts_with('*') {
+                let Some(after) = rest.strip_prefix(part) else {
+                    return false;
+                };
+                rest = after;
+            } else if let Some(pos) = rest.find(part) {
+                rest = &rest[pos + part.len()..];
+            } else {
+                return false;
+            }
+        }
+        pat.ends_with('*')
+            || parts
+                .last()
+                .is_none_or(|last| rest.is_empty() || last.is_empty())
+    })
+}
+
+fn header_ci(headers: &HashMap<String, String>, key: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn has_nosniff(headers: &HashMap<String, String>) -> bool {
+    header_ci(headers, "x-content-type-options").is_some_and(|v| {
+        v.split(',')
+            .any(|p| p.trim().eq_ignore_ascii_case("nosniff"))
+    })
+}
+
+/// WHATWG HTML §10.2.5: decode classic/module worker script bytes strictly as
+/// UTF-8 (stripping only a leading UTF-8 BOM `EF BB BF`, never sniffing UTF-16
+/// BOMs into valid JS text).
+fn decode_worker_script_utf8(bytes: &[u8]) -> String {
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(body).into_owned()
+}
+
+fn ensure_same_origin(caller_origin: Option<&str>, candidate_url: &str) -> Result<(), String> {
+    let Some(co) = caller_origin.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if co == "null" {
+        return Err("Opaque caller origin cannot load HTTP(S) DedicatedWorker".to_string());
+    }
+    let cand_origin = url::Url::parse(candidate_url)
+        .map_err(|e| format!("Invalid worker redirect URL: {e}"))?
+        .origin()
+        .ascii_serialization();
+    if cand_origin != co {
+        return Err(format!(
+            "Cross-origin DedicatedWorker script blocked ({cand_origin} != {co})"
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_worker_script_telemetry(
+    sup: &JsWorkerSupervisor,
+    wid: &str,
+    req_seq: u64,
+    req_url: &str,
+    final_url: &str,
+    status: u16,
+    resp_headers: HashMap<String, String>,
+    body_bytes: &[u8],
+    started: f64,
+    error: Option<String>,
+) {
+    let request_id = format!("fetch-{req_seq}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let mut req_headers = HashMap::new();
+    req_headers.insert("__diting_worker_wid".to_string(), wid.to_string());
+
+    let cdp_req = format!(
+        "\0__diting_cdp_ev__:{{\"method\":\"__diting_worker_req\",\"params\":{{\"wid\":{},\"requestId\":{},\"url\":{},\"method\":\"GET\",\"type\":\"Script\"}}}}",
+        serde_json::to_string(wid).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(req_url).unwrap_or_else(|_| "\"\"".into()),
+    );
+
+    let ct = header_ci(&resp_headers, "content-type");
+    let (decoded_body, base64_encoded) =
+        match diting_net::decode_devtools_body(body_bytes, ct.as_deref()) {
+            Some(text) => (text, false),
+            None => (BASE64.encode(body_bytes), true),
+        };
+    let ev = JsNetworkEvent {
+        request_id: request_id.clone(),
+        url: req_url.to_string(),
+        method: "GET".to_string(),
+        status,
+        response_headers: resp_headers,
+        request_headers: req_headers,
+        body_size: body_bytes.len(),
+        timestamp: now,
+        error,
+        failure: None,
+        final_url: final_url.to_string(),
+        redirects: Vec::new(),
+        started,
+        post_data: None,
+    };
+
+    sup.record_script_network_event(
+        cdp_req,
+        ev,
+        (status > 0).then_some((
+            request_id,
+            StoredNetworkResponseBody {
+                body: decoded_body,
+                base64_encoded,
+            },
+        )),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_worker_http_script(
+    sup: &JsWorkerSupervisor,
+    env: &ParentEnvSnapshot,
+    wid: &str,
+    req_url: &str,
+    referrer: &str,
+    require_js_mime_strict: bool,
+    same_origin_caller: Option<&str>,
+    worker_seq_base: u64,
+    seq_counter: &AtomicU64,
+) -> Result<ResolvedTopScript, String> {
+    let parsed = url::Url::parse(req_url).map_err(|e| format!("Invalid worker URL: {e}"))?;
+    validate_fetch_url(&parsed)?;
+    ensure_same_origin(same_origin_caller, req_url)?;
+    if is_url_blocked(req_url, &env.blocked_urls) {
+        return Err("Blocked by URL blocklist".to_string());
+    }
+
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let req_seq = worker_seq_base + seq_counter.fetch_add(1, Ordering::Relaxed);
+
+    let mut effective_req_url = req_url.to_string();
+    if env.intercept_enabled {
+        if let Some(ref tx) = env.intercept_tx {
+            let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+            let mut ireq_headers = HashMap::new();
+            ireq_headers.insert("__diting_worker_wid".to_string(), wid.to_string());
+            let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(Ordering::Relaxed);
+            let ireq = InterceptedRequest {
+                url: req_url.to_string(),
+                method: "GET".to_string(),
+                headers: ireq_headers,
+                post_data: None,
+                resource_type: "Script".to_string(),
+                request_id: format!("fetch-{req_seq}"),
+                initial_url: Some(req_url.to_string()),
+                redirect_hops: Vec::new(),
+                response_status: None,
+                response_headers: None,
+                response_body: None,
+                resolver: res_tx,
+            };
+            if tx.send(ireq).is_ok() {
+                if let Ok(Ok(resolution)) =
+                    tokio::time::timeout(Duration::from_millis(timeout_ms), res_rx).await
+                {
+                    match resolution {
+                        InterceptResolution::Fail { reason } => {
+                            let err_msg = format!("Intercepted and failed: {reason:?}");
+                            record_worker_script_telemetry(
+                                sup,
+                                wid,
+                                req_seq,
+                                req_url,
+                                req_url,
+                                0,
+                                HashMap::new(),
+                                &[],
+                                started,
+                                Some(err_msg.clone()),
+                            );
+                            return Err(err_msg);
+                        }
+                        InterceptResolution::Fulfill {
+                            status,
+                            headers,
+                            body,
+                        } => {
+                            let hdr_map: HashMap<String, String> = headers
+                                .into_iter()
+                                .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                                .collect();
+                            record_worker_script_telemetry(
+                                sup,
+                                wid,
+                                req_seq,
+                                req_url,
+                                req_url,
+                                status,
+                                hdr_map.clone(),
+                                &body,
+                                started,
+                                None,
+                            );
+                            if !(200..300).contains(&status) {
+                                return Err(format!("Worker script HTTP {status}"));
+                            }
+                            let ct = header_ci(&hdr_map, "content-type").unwrap_or_default();
+                            let nosniff = has_nosniff(&hdr_map);
+                            if require_js_mime_strict {
+                                if !is_javascript_mime_essence(&ct) {
+                                    return Err(format!("Invalid module worker MIME: {ct}"));
+                                }
+                            } else if (!ct.trim().is_empty() && !is_javascript_mime_essence(&ct))
+                                || (nosniff && !is_javascript_mime_essence(&ct))
+                            {
+                                return Err(format!("Invalid worker script MIME: {ct}"));
+                            }
+                            let code = decode_worker_script_utf8(&body);
+                            return Ok(ResolvedTopScript {
+                                code,
+                                effective_url: req_url.to_string(),
+                                resp_csp: header_ci(&hdr_map, "content-security-policy"),
+                                resp_csp_report_only: header_ci(
+                                    &hdr_map,
+                                    "content-security-policy-report-only",
+                                ),
+                                resp_reporting_endpoints: header_ci(
+                                    &hdr_map,
+                                    "reporting-endpoints",
+                                ),
+                                resp_report_to: header_ci(&hdr_map, "report-to"),
+                                resp_referrer_policy: header_ci(&hdr_map, "referrer-policy"),
+                            });
+                        }
+                        InterceptResolution::Continue { url, .. } => {
+                            if let Some(u) = url.filter(|s| !s.is_empty()) {
+                                effective_req_url = u;
+                            }
+                        }
+                        InterceptResolution::Auth { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let target_url = url::Url::parse(&effective_req_url)
+        .map_err(|e| format!("Invalid redirected worker URL: {e}"))?;
+    validate_fetch_url(&target_url)?;
+    ensure_same_origin(same_origin_caller, &effective_req_url)?;
+    let limit = fetch_body_byte_limit();
+
+    let (status, raw_final_url, hdr_map, body_bytes) = if let Some(ref hc) = env.http_client {
+        let fresh_client = hc.clone_fresh_pool();
+        let res_type = if require_js_mime_strict {
+            ResourceType::ModuleScript
+        } else {
+            ResourceType::Script
+        };
+        let resp = fresh_client
+            .fetch_with_callbacks(
+                &target_url,
+                env.callbacks.as_deref(),
+                res_type,
+                (!referrer.is_empty()).then_some(referrer),
+            )
+            .await
+            .map_err(|e| {
+                let msg = format!("Worker script fetch failed: {e}");
+                record_worker_script_telemetry(
+                    sup,
+                    wid,
+                    req_seq,
+                    req_url,
+                    &effective_req_url,
+                    0,
+                    HashMap::new(),
+                    &[],
+                    started,
+                    Some(msg.clone()),
+                );
+                msg
+            })?;
+        for prev_u in &resp.redirected_from {
+            ensure_same_origin(same_origin_caller, prev_u.as_str())?;
+        }
+        for hop in &resp.redirect_hops {
+            ensure_same_origin(same_origin_caller, &hop.url)?;
+        }
+        ensure_same_origin(same_origin_caller, resp.url.as_str())?;
+        let mut hmap = HashMap::with_capacity(resp.headers.len());
+        for (k, v) in &resp.headers {
+            let lk = k.to_ascii_lowercase();
+            hmap.entry(lk)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(v);
+                })
+                .or_insert_with(|| v.clone());
+        }
+        (resp.status, resp.url.to_string(), hmap, resp.body.to_vec())
+    } else {
+        let client = cached_request_client(env.proxy_url.as_deref())?;
+        let mut cur_url = target_url;
+        let mut hop_idx = 0usize;
+        loop {
+            let mut req_builder = client
+                .get(cur_url.as_str())
+                .header("Accept", "application/javascript, text/javascript, */*");
+            if let Some(ref jar) = env.cookie_jar {
+                let cookie_hdr = jar.get_cookie_header(&cur_url);
+                if !cookie_hdr.is_empty() {
+                    req_builder = req_builder.header("Cookie", cookie_hdr);
+                }
+            }
+            let mut resp = req_builder.send().await.map_err(|e| {
+                let msg = format!("Worker script fetch failed: {e}");
+                record_worker_script_telemetry(
+                    sup,
+                    wid,
+                    req_seq,
+                    req_url,
+                    cur_url.as_str(),
+                    0,
+                    HashMap::new(),
+                    &[],
+                    started,
+                    Some(msg.clone()),
+                );
+                msg
+            })?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc_str) = resp
+                    .headers()
+                    .get(diting_net::wire::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    hop_idx += 1;
+                    if hop_idx > 20 {
+                        return Err("Too many worker script redirects".to_string());
+                    }
+                    let next_u = cur_url
+                        .join(loc_str)
+                        .map_err(|e| format!("Invalid worker redirect Location: {e}"))?;
+                    validate_fetch_url(&next_u)?;
+                    ensure_same_origin(same_origin_caller, next_u.as_str())?;
+                    cur_url = next_u;
+                    continue;
+                }
+            }
+            let final_u = cur_url.to_string();
+            let mut hmap = HashMap::new();
+            for (k, v) in resp.headers().iter() {
+                if let Ok(vs) = v.to_str() {
+                    let lk = k.as_str().to_ascii_lowercase();
+                    hmap.entry(lk)
+                        .and_modify(|existing: &mut String| {
+                            existing.push_str(", ");
+                            existing.push_str(vs);
+                        })
+                        .or_insert_with(|| vs.to_string());
+                }
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("Failed reading worker body: {e}"))?
+            {
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() > limit {
+                    return Err("Worker script exceeded fetch body limit".to_string());
+                }
+            }
+            break (status, final_u, hmap, bytes);
+        }
+    };
+
+    if body_bytes.len() > limit {
+        return Err("Worker script exceeded fetch body limit".to_string());
+    }
+    let effective_url = preserve_redirect_fragment(req_url, &raw_final_url);
+    record_worker_script_telemetry(
+        sup,
+        wid,
+        req_seq,
+        req_url,
+        &effective_url,
+        status,
+        hdr_map.clone(),
+        &body_bytes,
+        started,
+        None,
+    );
+
+    if !(200..300).contains(&status) {
+        return Err(format!("Worker script HTTP {status}"));
+    }
+    let ct = header_ci(&hdr_map, "content-type").unwrap_or_default();
+    let nosniff = has_nosniff(&hdr_map);
+    if require_js_mime_strict {
+        if !is_javascript_mime_essence(&ct) {
+            return Err(format!("Refused module worker MIME: {ct}"));
+        }
+    } else if (!ct.trim().is_empty() && !is_javascript_mime_essence(&ct))
+        || (nosniff && !is_javascript_mime_essence(&ct))
+    {
+        return Err(format!("Refused classic worker MIME: {ct}"));
+    }
+
+    let code = decode_worker_script_utf8(&body_bytes);
+    Ok(ResolvedTopScript {
+        code,
+        effective_url,
+        resp_csp: header_ci(&hdr_map, "content-security-policy"),
+        resp_csp_report_only: header_ci(&hdr_map, "content-security-policy-report-only"),
+        resp_reporting_endpoints: header_ci(&hdr_map, "reporting-endpoints"),
+        resp_report_to: header_ci(&hdr_map, "report-to"),
+        resp_referrer_policy: header_ci(&hdr_map, "referrer-policy"),
+    })
+}
+
+pub(crate) async fn resolve_top_level_worker_script(
+    sup: &JsWorkerSupervisor,
+    env: &ParentEnvSnapshot,
+    spec: &WorkerSpawnSpec,
+    worker_seq_base: u64,
+    seq_counter: &AtomicU64,
+) -> Result<ResolvedTopScript, String> {
+    let lower = spec.script_url.to_ascii_lowercase();
+    if lower.starts_with("blob:") {
+        let entry = spec
+            .snapshotted_blob
+            .clone()
+            .or_else(|| sup.origin_ctx().blobs.get(&spec.script_url))
+            .ok_or_else(|| "Blob URL not found or revoked".to_string())?;
+        if !entry.mime.trim().is_empty()
+            && spec.is_module
+            && !is_javascript_mime_essence(&entry.mime)
+        {
+            return Err(format!("Invalid blob module MIME: {}", entry.mime));
+        }
+        let code = decode_worker_script_utf8(&entry.bytes);
+        return Ok(ResolvedTopScript {
+            code,
+            effective_url: spec.script_url.clone(),
+            resp_csp: None,
+            resp_csp_report_only: None,
+            resp_reporting_endpoints: None,
+            resp_report_to: None,
+            resp_referrer_policy: None,
+        });
+    }
+    if lower.starts_with("data:") {
+        let comma = spec
+            .script_url
+            .find(',')
+            .ok_or_else(|| "Invalid data: worker URL".to_string())?;
+        let meta = &spec.script_url[5..comma];
+        let raw_mime = meta.split(';').next().unwrap_or("").trim();
+        if spec.is_module && (raw_mime.is_empty() || !is_javascript_mime_essence(raw_mime)) {
+            return Err(format!("Invalid data: module worker MIME: {raw_mime}"));
+        }
+        let code = decode_data_text_url_rust(&spec.script_url)
+            .map_err(|e| format!("Invalid data: worker payload: {e}"))?;
+        return Ok(ResolvedTopScript {
+            code,
+            effective_url: spec.script_url.clone(),
+            resp_csp: None,
+            resp_csp_report_only: None,
+            resp_reporting_endpoints: None,
+            resp_report_to: None,
+            resp_referrer_policy: None,
+        });
+    }
+    if lower.starts_with("http:") || lower.starts_with("https:") {
+        let resolved = fetch_worker_http_script(
+            sup,
+            env,
+            &spec.wid,
+            &spec.script_url,
+            &spec.parent_href,
+            spec.is_module,
+            Some(spec.caller_origin.as_str()),
+            worker_seq_base,
+            seq_counter,
+        )
+        .await?;
+        return Ok(resolved);
+    }
+    Err(format!(
+        "Unsupported worker URL scheme: {}",
+        spec.script_url
+    ))
+}
+
+pub(crate) fn build_sync_import_fetcher(
+    sup: Arc<JsWorkerSupervisorHandle>,
+    wid: String,
+    terminated: Arc<AtomicBool>,
+    stale_term: Arc<AtomicBool>,
+    worker_seq_base: u64,
+    seq_counter: Arc<AtomicU64>,
+) -> SyncImportFetcher {
+    Arc::new(move |url: &str, _worker_origin: &str| {
+        if terminated.load(Ordering::SeqCst) || stale_term.load(Ordering::SeqCst) {
+            return Err("Worker terminated".to_string());
+        }
+        let env = sup.snapshot_env();
+        let url_owned = url.to_string();
+        let wid_owned = wid.clone();
+        let sup_cl = sup.clone();
+        let seq_cl = seq_counter.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("diting-wimp-{wid_owned}"))
+            .spawn(move || {
+                let res = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())
+                    .and_then(|rt| {
+                        rt.block_on(async move {
+                            fetch_worker_http_script(
+                                &sup_cl,
+                                &env,
+                                &wid_owned,
+                                &url_owned,
+                                &url_owned,
+                                false,
+                                None,
+                                worker_seq_base,
+                                &seq_cl,
+                            )
+                            .await
+                            .map(|r| (r.code, r.effective_url))
+                        })
+                    });
+                let _ = tx.send(res);
+            })
+            .map_err(|e| e.to_string())?;
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if terminated.load(Ordering::SeqCst) || stale_term.load(Ordering::SeqCst) {
+                return Err("Worker terminated".to_string());
+            }
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(res) => return res,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        return Err("importScripts network timeout".to_string());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("importScripts helper disconnected".to_string());
+                }
+            }
+        }
+    })
+}

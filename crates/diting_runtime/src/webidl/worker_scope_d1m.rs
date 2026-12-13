@@ -16,7 +16,7 @@ use super::worker_d1m::{
 use super::worker_module_d1m::is_worker_js_mime;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-const WORKER_MAIN_ONLY: &[&str] = &[
+pub(super) const WORKER_MAIN_ONLY: &[&str] = &[
     "document",
     "window",
     "top",
@@ -506,7 +506,7 @@ fn build_worker_iface_ctor<'s>(
     Some((ctor_obj, proto))
 }
 
-fn ensure_worker_ifaces<'s>(
+pub(super) fn ensure_worker_ifaces<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -1028,6 +1028,13 @@ fn load_import_script_sync<'s>(
 ) -> Option<(Local<'s, v8::Value>, String)> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("blob:") {
+        if let Some(entry) = crate::worker_bridge::blob_registry_get(scope, url) {
+            if !entry.mime.trim().is_empty() && !is_worker_js_mime(&entry.mime) {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&entry.bytes);
+            return Some((v8_str(scope, &s).into(), url.to_string()));
+        }
         if let Some(bo) = get_prop(scope, global, "__blobObjs")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|m| get_prop(scope, m, url))
@@ -1040,12 +1047,13 @@ fn load_import_script_sync<'s>(
             if !btype.trim().is_empty() && !is_worker_js_mime(&btype) {
                 return None;
             }
-        }
-        if let Some(bs) = get_prop(scope, global, "__blobStore")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(text) = get_prop(scope, bs, url).filter(|v| v.is_string()) {
-                return Some((text, url.to_string()));
+            if let Some(bv) = get_prop(scope, bo, "_bytes") {
+                if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv) {
+                    let mut raw = vec![0u8; view.byte_length()];
+                    view.copy_contents(&mut raw);
+                    let s = String::from_utf8_lossy(&raw);
+                    return Some((v8_str(scope, &s).into(), url.to_string()));
+                }
             }
         }
         return None;
@@ -1278,8 +1286,6 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
         };
         raw_urls.push(js_s.to_rust_string_lossy(scope));
     }
-    let blob_store =
-        get_prop(scope, global, "__blobStore").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let blob_objs =
         get_prop(scope, global, "__blobObjs").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     type ImportScriptTarget<'s> = (String, String, Option<Option<Local<'s, v8::Value>>>);
@@ -1296,19 +1302,32 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
             return;
         };
         let prepared_blob = if u.to_ascii_lowercase().starts_with("blob:") {
-            let mime_ok = blob_objs
-                .and_then(|bo| get_prop(scope, bo, &u))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|b| get_prop(scope, b, "type"))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .is_none_or(|t| t.trim().is_empty() || is_worker_js_mime(&t));
-            let snap = if mime_ok {
-                blob_store
-                    .and_then(|bs| get_prop(scope, bs, &u))
-                    .filter(|v| v.is_string())
+            let snap = if let Some(entry) = crate::worker_bridge::blob_registry_get(scope, &u) {
+                if entry.mime.trim().is_empty() || is_worker_js_mime(&entry.mime) {
+                    let s = String::from_utf8_lossy(&entry.bytes);
+                    Some(v8_str(scope, &s).into())
+                } else {
+                    None
+                }
             } else {
-                None
+                blob_objs
+                    .and_then(|bo| get_prop(scope, bo, &u))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|b| {
+                        let mime_ok = get_prop(scope, b, "type")
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .is_none_or(|t| t.trim().is_empty() || is_worker_js_mime(&t));
+                        if !mime_ok {
+                            return None;
+                        }
+                        let bv = get_prop(scope, b, "_bytes")?;
+                        let view = Local::<v8::ArrayBufferView>::try_from(bv).ok()?;
+                        let mut bytes = vec![0u8; view.byte_length()];
+                        view.copy_contents(&mut bytes);
+                        let s = String::from_utf8_lossy(&bytes);
+                        Some(v8_str(scope, &s).into())
+                    })
             };
             Some(snap)
         } else {

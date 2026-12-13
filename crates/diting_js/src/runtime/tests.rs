@@ -123,3 +123,6 @@ mod window;
 
 #[cfg(test)]
 mod workers;
+
+#[cfg(test)]
+mod workers_threaded;

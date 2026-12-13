@@ -1095,6 +1095,16 @@ pub(super) fn op_child_nodes(
 }
 
 #[diting_op]
+pub(super) fn op_dom_mutation_epoch(state: &OpState) -> f64 {
+    let gs = state.borrow::<SharedState>();
+    let gs = gs.borrow();
+    gs.dom
+        .as_ref()
+        .map(|d| d.mutation_epoch() as f64)
+        .unwrap_or(0.0)
+}
+
+#[diting_op]
 #[object]
 pub(super) fn op_element_children(
     state: &OpState,

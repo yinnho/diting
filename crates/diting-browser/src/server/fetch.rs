@@ -4,15 +4,15 @@
 //! (media / layout / resources facts), [`super::route_fallback`] (route seams).
 
 use super::browser::{build_browser, inject_cookies, run_on_local_runtime};
-use super::challenge::{maybe_bypass_anubis, maybe_bypass_byte_waf, maybe_bypass_challenge};
+use super::challenge::{maybe_bypass_byte_waf, maybe_bypass_challenge, ride_out_challenges};
 use super::fetch_documents::{binary_document_text, embedded_documents_text};
 use super::fetch_facts::{
     media_from_eval, parse_layout_facts, prefetch_resource_facts, MEDIA_PROBE,
 };
 use super::route_fallback::{
     effective_nav_ceiling_ms, nav_deadline_hit_before_commit, navigation_uses_direct,
-    note_direct_navigation_outcome, note_proxy_fallback_started, note_proxy_hosts,
-    proxy_retry_pair, remaining_retry_nav_ms, starve_bail_ms, wait_for_load_or_deadline,
+    note_direct_navigation_outcome, note_proxy_hosts, proxy_retry_pair, remaining_retry_nav_ms,
+    starve_bail_ms, wait_for_load_or_deadline,
 };
 use crate::browser::Browser;
 use crate::page::Page;
@@ -129,10 +129,7 @@ pub(crate) fn fetch_url_text_with_cookies(
             // Check if we landed on an antispider/CAPTCHA page.
             let final_url = page.url();
             tracing::info!("fetch_url_text: {} -> final_url={}", url, final_url);
-            let is_antispider = final_url.contains("/antispider")
-                || final_url.contains("wappass.baidu.com")
-                || final_url.contains("sorry.google.com")
-                || final_url.contains("challenge-platform");
+            let is_antispider = crate::render::is_antispider_url(&final_url);
             let mut content = page.export_rendered_text(None);
             // Search bodies always get the stripper — there is no per-item
             // knob to turn it off, and a result list is exactly where a
@@ -231,9 +228,9 @@ async fn failover_to_proxy(
     if note_direct_fail {
         note_direct_navigation_outcome(&req.url, direct_leg, false);
     }
-    note_proxy_fallback_started(&req.url, |host| {
-        diting::route_table::note_proxy_pending(host);
-    });
+    if let Some(host) = diting::route_table::host_of(&req.url) {
+        diting::route_table::note_proxy_pending(&host);
+    }
     drop(page);
     drop(browser);
     proxy_retry_pair(req, cause, started).await
@@ -257,21 +254,30 @@ async fn navigate_with_recovery(
         page.inner.set_prefetched_document(req.url.clone(), resp);
     }
 
-    let cn_direct_host = diting::route_table::host_of(&req.url)
-        .is_some_and(|h| diting::routing::is_cn_direct_host(&h));
     let base_starve_ms = starve_bail_ms(std::env::var("DITING_STARVE_BAIL_MS").ok().as_deref());
+    // `diting_net::hedge` already races/hedges every `Race` hop at 600ms and
+    // fails over transport errors inside a single browser. Only arm the upper
+    // starvation checkpoint when the caller gave enough budget to actually
+    // complete a second proxied navigation after `base_starve_ms`.
     let starve_ms = if direct_leg
         && proxy_configured
-        && !(cn_direct_host && diting::routing::proxy_mode() == diting::routing::ProxyMode::Foreign)
+        && base_starve_ms > 0
+        && req.timeout_ms.is_none_or(|t| t >= base_starve_ms + 7_000)
     {
         base_starve_ms
     } else {
         0
     };
+    let dcl_only = matches!(req.wait_until, Some(FetchWaitUntil::DomContentLoaded));
+    let nav_wait = if dcl_only {
+        diting::diting_browser::lifecycle::WaitUntil::DomContentLoaded
+    } else {
+        diting::diting_browser::lifecycle::WaitUntil::Load
+    };
     let nav_ceiling_ms = effective_nav_ceiling_ms(
         std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
-        &req.url,
         req.timeout_ms,
+        dcl_only,
     );
     page.inner.set_navigation_timeout(Some(nav_ceiling_ms));
     page.inner.set_pump_task_watchdog_ms(Some(8_000));
@@ -284,7 +290,7 @@ async fn navigate_with_recovery(
 
     let nav_progress = page.inner.nav_progress();
     let nav_result = if starve_ms > 0 {
-        let mut goto_fut = Box::pin(page.goto(&req.url));
+        let mut goto_fut = Box::pin(page.goto_with_wait(&req.url, nav_wait));
         match tokio::select! {
             r = goto_fut.as_mut() => Some(r),
             _ = tokio::time::sleep(std::time::Duration::from_millis(starve_ms)) => None,
@@ -312,8 +318,16 @@ async fn navigate_with_recovery(
             }
         }
     } else {
-        page.goto(&req.url).await
+        page.goto_with_wait(&req.url, nav_wait).await
     };
+
+    // Reconcile `direct_leg` with the transport's ground truth: if `diting_net`
+    // hedged or failed over onto the proxy leg during `goto_with_wait`, never
+    // overwrite the learned proxy win with `note_direct(true)` or re-run
+    // CN geo-redirect rescue on an already-proxied document.
+    if nav_progress.doc_via_proxy() {
+        direct_leg = false;
+    }
 
     if let Err(e) = nav_result {
         if let crate::error::Error::CnGeoRedirect {
@@ -349,7 +363,11 @@ async fn navigate_with_recovery(
                     )
                     .await;
                 }
-            } else if starve_ms > 0 && direct_leg && nav_deadline_hit_before_commit(&msg) {
+            } else if starve_ms > 0
+                && direct_leg
+                && nav_deadline_hit_before_commit(&msg)
+                && remaining_retry_nav_ms(started, req.timeout_ms).is_ok()
+            {
                 tracing::info!(url = %req.url, "fetch: direct leg starved before commit; retrying through proxy");
                 let cause = format!(
                     "direct navigation starved {starve_ms}ms before the document committed"
@@ -389,6 +407,7 @@ async fn navigate_with_recovery(
     // timeout budget is already nearly spent, sentence the hosts along the
     // redirect chain to proxy for future calls while keeping the committed page.
     if proxy_configured
+        && direct_leg
         && !req.use_proxy
         && diting::routing::is_cn_geo_redirect(&req.url, &page.url())
     {
@@ -500,11 +519,18 @@ pub fn do_fetch_with_prefetch(
                 ));
             }
 
-            // Auto-bypass interactive / PoW challenges only when explicitly enabled.
+            // Auto-bypass interactive / PoW / HTTP 202 WAF challenges within
+            // the caller's remaining timeout budget (never outrunning `timeout_ms`).
             if req.auto_bypass_challenge {
-                maybe_bypass_challenge(&mut page).await?;
-                maybe_bypass_byte_waf(&mut page).await?;
-                maybe_bypass_anubis(&mut page).await?;
+                let dcl_only = matches!(req.wait_until, Some(FetchWaitUntil::DomContentLoaded));
+                let challenge_budget = req
+                    .timeout_ms
+                    .map(|t| {
+                        t.saturating_sub(started.elapsed().as_millis() as u64)
+                            .saturating_sub(400)
+                    })
+                    .unwrap_or(22_000);
+                ride_out_challenges(&mut page, challenge_budget, dcl_only).await?;
             }
 
             // Geo-block stub (netflix class): the direct route landed a

@@ -298,6 +298,7 @@ pub(crate) async fn fetch_file_url(url: &Url) -> Result<super::Response, NetErro
         redirect_hops: Vec::new(),
         request_headers: std::collections::HashMap::new(),
         from_cache: false,
+        via_proxy: false,
     })
 }
 

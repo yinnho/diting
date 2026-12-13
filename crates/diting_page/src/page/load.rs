@@ -896,6 +896,7 @@ impl super::Page {
                 redirect_hops: Vec::new(),
                 request_headers: clean_req_headers,
                 from_cache: false,
+                via_proxy: true,
             });
         }
         Err(NetError::Network(

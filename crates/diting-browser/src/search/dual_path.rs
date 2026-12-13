@@ -1,6 +1,8 @@
-//! Direct-first proxy fallback with per-host failure memory
-//! (aginxos REQ #414 + search-captcha-challenge).
+//! Search GET wrapper riding the unified engine router (`diting_env::routing` +
+//! `diting_net::hedge`) plus search-specific semantic body validation
+//! (`body_ok`, CAPTCHA/geo-substitute proxy retry, dual-path challenge cooldown).
 
+use diting::diting_net::hedge::{self, HopPlan};
 use url::Url;
 
 use super::obs::{obs_inc, SEARCH_OBS};
@@ -9,13 +11,17 @@ use super::validate::{
     note_dual_path_challenge, CHALLENGE_PROXY_TIMEOUT_SECS,
 };
 use super::{
-    build_plain_client, classify_rejected_body, proxied_plain_client_timeout, BodyRejectClass,
-    SearchEngineError,
+    build_plain_client, classify_rejected_body, proxied_plain_client_timeout, SearchEngineError,
 };
 
-/// Flatten a transport error's source chain (hyper/tokio causes) into one
-/// string — the top-level Display alone hides whether a failure was
-/// connect/timeout/TLS, which is the one bit remote diagnosis needs.
+pub(crate) const DIRECT_PROBE_TIMEOUT_SECS: u64 = 4;
+
+#[cfg(test)]
+pub(crate) use diting::route_table::{
+    direct_skip_remaining, note_direct_outcome, DirectFailState, DIRECT_FAILS_CAP,
+    DIRECT_FAIL_THRESHOLD, DIRECT_SKIP_SECS,
+};
+
 fn err_chain(e: &diting::diting_net::wire::Error) -> String {
     let mut out = e.to_string();
     let mut src = std::error::Error::source(e);
@@ -27,43 +33,96 @@ fn err_chain(e: &diting::diting_net::wire::Error) -> String {
     out
 }
 
-/// Speculative direct-leg budget (aginxos REQ #414). The direct attempt is a
-/// probe — on a walled network it exists only to be failed — so it gets 4s,
-/// not the full fetch budget; the proxy retry keeps its own (longer) client
-/// timeout. Bounded the per-engine cost of a blocked host at 4s + proxy
-/// instead of 12s + proxy (device log 2026-09-28: single /search calls at
-/// 2m08s–2m18s, mostly waiting out direct timeouts that never succeed).
-pub(crate) const DIRECT_PROBE_TIMEOUT_SECS: u64 = 4;
+fn send_get(
+    client: &diting::diting_net::wire::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+) -> impl std::future::Future<
+    Output = Result<diting::diting_net::wire::Response, diting::diting_net::wire::Error>,
+> {
+    let mut req = client.get(url);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    req.send()
+}
 
-// The per-host route memory moved to the engine (diting_env::route_table,
-// 2026-11-22): one table shared by every transport — search, fetch, download
-// — and persisted under app_data_dir. Runtime code consults it through
-// diting::route_table directly; these re-exports keep the search-side tests
-// unchanged, so they exist in test builds only.
-#[cfg(test)]
-pub(crate) use diting::route_table::{
-    direct_skip_remaining, note_direct_outcome, DirectFailState, DIRECT_FAILS_CAP,
-    DIRECT_FAIL_THRESHOLD, DIRECT_SKIP_SECS,
-};
+/// Run the transport leg through the unified `diting_net::hedge` planner.
+async fn execute_routed_get(
+    url: &str,
+    host: Option<&str>,
+    headers: &[(&str, &str)],
+    plain: &diting::diting_net::wire::Client,
+    proxied: Option<&diting::diting_net::wire::Client>,
+    hop_plan: HopPlan,
+) -> Result<(diting::diting_net::wire::Response, bool), SearchEngineError> {
+    let (primary_via_proxy, hedge_delay, can_backup) = match hop_plan {
+        HopPlan::Single { via_proxy } => (via_proxy && proxied.is_some(), None, false),
+        HopPlan::FailoverOnly { primary_via_proxy } => (primary_via_proxy, None, proxied.is_some()),
+        HopPlan::Hedge {
+            primary_via_proxy,
+            hedge_delay,
+        } => (primary_via_proxy, Some(hedge_delay), proxied.is_some()),
+    };
 
-/// Fetch `url` with GET, **direct first**; retry through the proxy when the
-/// direct attempt fails at transport level (connect/timeout — the signature
-/// of a blocked target) OR when the returned body fails `body_ok` (the
-/// signature of a geo-substituted page, e.g. Bing News redirecting CN users
-/// to a portal). HTTP-level outcomes are otherwise not retried.
-///
-/// This makes blocked-source engines work for both deployment classes:
-/// overseas operators never configure a proxy and everything connects
-/// directly; CN operators set DITING_PROXY once and blocked targets
-/// automatically fall through to it. No per-request use_proxy flag needed.
-///
-/// On a walled network the direct leg is a *probe* — it exists to be failed
-/// — so it carries a short budget ([`DIRECT_PROBE_TIMEOUT_SECS`]) and a
-/// per-host failure memory: after [`DIRECT_FAIL_THRESHOLD`] consecutive
-/// unusable direct outcomes the host goes straight to the proxy for
-/// [`DIRECT_SKIP_SECS`] instead of re-paying the probe on every query
-/// (aginxos REQ #414: device /search calls ran 2m08s+ mostly waiting out
-/// direct timeouts that never succeed).
+    if can_backup {
+        let prox = proxied.expect("can_backup requires proxied");
+        let (primary_c, backup_c) = if primary_via_proxy {
+            (prox, plain)
+        } else {
+            (plain, prox)
+        };
+        return match hedge::race_or_failover(
+            primary_via_proxy,
+            hedge_delay,
+            send_get(primary_c, url, headers),
+            || send_get(backup_c, url, headers),
+            hedge::is_failover_worthy,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                hedge::record_hop_outcome(url, hop_plan, outcome.via_proxy, outcome.ttfb_ms);
+                Ok((outcome.value, outcome.via_proxy))
+            }
+            Err(e) => {
+                if let Some(h) = host {
+                    if !primary_via_proxy {
+                        diting::route_table::note_direct(h, false);
+                    } else if e.is_proxy_connect() || e.is_connect() {
+                        diting::route_table::note_proxy_fail(h);
+                    }
+                }
+                Err(SearchEngineError::Transient(format!(
+                    "dual-path transport failed: {}",
+                    err_chain(&e)
+                )))
+            }
+        };
+    }
+
+    let client = if primary_via_proxy {
+        proxied.unwrap_or(plain)
+    } else {
+        plain
+    };
+    send_get(client, url, headers)
+        .await
+        .map(|r| (r, primary_via_proxy))
+        .map_err(|e| {
+            if !primary_via_proxy {
+                if let Some(h) = host {
+                    diting::route_table::note_direct(h, false);
+                }
+            }
+            SearchEngineError::Transient(format!(
+                "{}: {}",
+                if primary_via_proxy { "proxy" } else { "direct" },
+                err_chain(&e)
+            ))
+        })
+}
+
 pub async fn get_direct_first<F>(
     url: &str,
     headers: &[(&str, &str)],
@@ -75,15 +134,6 @@ where
     get_direct_first_if(url, headers, build_proxied_client, |_| true).await
 }
 
-/// Same as [`get_direct_first`] with a body-validity predicate: when the
-/// direct response's body fails `body_ok`, the proxy retry runs even though
-/// the HTTP layer succeeded.
-///
-/// Challenge / geo-substitute / portal rejects are classified in the error
-/// string (not a single "body failed validation"). For those classes — and
-/// for bing_news infinitescroll URLs — the proxy retry uses a ≤2s budget; a
-/// dual-path challenge sentences the host so the next call fails immediately
-/// instead of re-paying both legs (aginxos REQ search-captcha-challenge).
 pub async fn get_direct_first_if<F>(
     url: &str,
     headers: &[(&str, &str)],
@@ -95,9 +145,8 @@ where
 {
     let host = Url::parse(url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
+        .and_then(|u| u.host_str().map(diting::route_table::normalize_host));
 
-    // Recent dual-path challenge: fail fast (no probe, no 12s proxy).
     if let Some(h) = host.as_deref() {
         let rem = challenge_skip_remaining(h, crate::now_secs());
         if rem > 0 {
@@ -107,132 +156,107 @@ where
         }
     }
 
-    // Built up front: the skip decision below needs to know whether a proxy
-    // exists at all — skipping the probe without a fallback would just fail.
     let proxied = build_proxied_client();
-    // Known-overseas hosts (should_auto_proxy) go proxy-first when a proxy
-    // is available — the direct leg on a CN box is a guaranteed timeout, and
-    // the operator asked for proxy-for-overseas rather than fail-fast/skip.
-    // Recent-failure memory still skips the probe for other hosts.
-    let skip_direct = proxied.is_some()
-        && host.as_deref().is_some_and(|h| {
-            let auto = crate::config::should_auto_proxy(&format!("https://{h}/"));
-            let sentenced = diting::route_table::skip_direct_remaining(h) > 0;
-            auto || sentenced
-        });
-
     let plain = build_plain_client(DIRECT_PROBE_TIMEOUT_SECS);
-    let last_err;
-    let mut direct_reject_class: Option<BodyRejectClass> = None;
+    let hop_plan = hedge::plan_auto_hop(url, true, proxied.is_some());
 
-    if skip_direct {
-        tracing::debug!(
-            "search: skipping direct probe for {} (auto-proxy host or recent failures; straight to proxy)",
-            host.as_deref().unwrap_or("?")
-        );
-        last_err = "direct skipped: overseas auto-proxy or recent-failure list".into();
-    } else {
-        // Attempt 1: direct.
-        let mut req = plain.get(url);
-        for (k, v) in headers {
-            req = req.header(*k, *v);
-        }
-        match req.send().await {
-            Ok(resp) => match resp.text().await {
-                Ok(body) => {
-                    if body_ok(&body) {
-                        if let Some(h) = &host {
-                            diting::route_table::note_direct(h, true);
-                        }
-                        return Ok(body);
-                    }
-                    let class = classify_rejected_body(&body);
-                    direct_reject_class = Some(class);
-                    log_rejected_body(url, "direct", &body, class);
-                    last_err = format!("direct: body failed validation ({})", class.as_str());
-                }
-                Err(_) => {
-                    last_err = "direct: read body failed".into();
-                }
-            },
-            Err(e) => {
-                last_err = format!("direct: {}", err_chain(&e));
+    let (resp, via_proxy) = execute_routed_get(
+        url,
+        host.as_deref(),
+        headers,
+        &plain,
+        proxied.as_ref(),
+        hop_plan,
+    )
+    .await?;
+    let leg = if via_proxy { "proxy" } else { "direct" };
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| SearchEngineError::Transient(format!("{leg}: read body failed: {e}")))?;
+
+    if body_ok(&body) {
+        if !via_proxy {
+            if let Some(h) = host.as_deref() {
+                diting::route_table::note_direct(h, true);
             }
         }
-        if let Some(h) = &host {
-            diting::route_table::note_direct(h, false);
-        }
+        return Ok(body);
     }
 
-    // Attempt 2: proxied retry, only when a proxy is configured.
-    if let Some(proxied) = proxied {
-        // Challenge/geo/portal (or bing_news infinitescroll) → ≤2s proxy budget.
-        let challenge_fast =
-            direct_reject_class.is_some_and(is_challenge_class) || looks_like_bing_news_url(url);
-        let client = if challenge_fast {
-            tracing::info!(
-                "search: direct fetch of {} unusable ({}); retrying via proxy (≤{}s challenge budget)",
-                url,
-                last_err,
-                CHALLENGE_PROXY_TIMEOUT_SECS
-            );
-            proxied_plain_client_timeout(CHALLENGE_PROXY_TIMEOUT_SECS).unwrap_or(proxied)
-        } else {
-            tracing::info!(
-                "search: direct fetch of {} unusable ({}); retrying via proxy",
-                url,
-                last_err
-            );
-            proxied
-        };
-        let mut req = client.get(url);
-        for (k, v) in headers {
-            req = req.header(*k, *v);
+    let class = classify_rejected_body(&body);
+    log_rejected_body(url, leg, &body, class);
+    if via_proxy {
+        if is_challenge_class(class) {
+            if let Some(h) = host.as_deref() {
+                note_dual_path_challenge(h);
+            }
         }
-        return match req.send().await {
-            Ok(resp) => match resp.text().await {
-                Ok(body) if body_ok(&body) => Ok(body),
-                Ok(body) => {
-                    let class = classify_rejected_body(&body);
-                    log_rejected_body(url, "proxy", &body, class);
-                    if is_challenge_class(class) {
-                        if let Some(h) = &host {
-                            note_dual_path_challenge(h);
-                        }
-                    }
-                    if looks_like_bing_news_url(url) {
-                        obs_inc(&SEARCH_OBS.bing_news_dual_path_fail_total);
-                    }
-                    Err(SearchEngineError::Transient(format!(
-                        "proxy: body failed validation too ({}; challenge/portal on both paths)",
-                        class.as_str()
-                    )))
+        if looks_like_bing_news_url(url) {
+            obs_inc(&SEARCH_OBS.bing_news_dual_path_fail_total);
+        }
+        return Err(SearchEngineError::Transient(format!(
+            "proxy: body failed validation ({})",
+            class.as_str()
+        )));
+    }
+
+    if let Some(h) = host.as_deref() {
+        diting::route_table::note_direct(h, false);
+    }
+    let last_err = format!("direct: body failed validation ({})", class.as_str());
+    let allow_retry = !matches!(hop_plan, HopPlan::Single { via_proxy: false });
+    let Some(proxied) = proxied.filter(|_| allow_retry) else {
+        return Err(SearchEngineError::Transient(last_err));
+    };
+
+    let challenge_fast = is_challenge_class(class) || looks_like_bing_news_url(url);
+    let client = if challenge_fast {
+        proxied_plain_client_timeout(CHALLENGE_PROXY_TIMEOUT_SECS).unwrap_or(proxied)
+    } else {
+        proxied
+    };
+    match send_get(&client, url, headers).await {
+        Ok(resp) => match resp.text().await {
+            Ok(body) if body_ok(&body) => {
+                if let Some(h) = host.as_deref() {
+                    diting::route_table::note_proxy_win(h);
                 }
-                Err(e) => Err(SearchEngineError::Transient(format!(
-                    "proxy: read body failed: {e}"
-                ))),
-            },
-            Err(e) => {
-                // Timed-out challenge budget still counts as dual-path fail for
-                // bing_news so the next call can skip via challenge memory.
-                if challenge_fast {
-                    if let Some(h) = &host {
+                Ok(body)
+            }
+            Ok(body) => {
+                let pclass = classify_rejected_body(&body);
+                log_rejected_body(url, "proxy", &body, pclass);
+                if is_challenge_class(pclass) {
+                    if let Some(h) = host.as_deref() {
                         note_dual_path_challenge(h);
                     }
-                    if looks_like_bing_news_url(url) {
-                        obs_inc(&SEARCH_OBS.bing_news_dual_path_fail_total);
-                    }
+                }
+                if looks_like_bing_news_url(url) {
+                    obs_inc(&SEARCH_OBS.bing_news_dual_path_fail_total);
                 }
                 Err(SearchEngineError::Transient(format!(
-                    "direct ({last_err}) + proxy: {}",
-                    err_chain(&e)
+                    "proxy: body failed validation too ({}; challenge/portal on both paths)",
+                    pclass.as_str()
                 )))
             }
-        };
+            Err(e) => Err(SearchEngineError::Transient(format!(
+                "proxy: read body failed: {e}"
+            ))),
+        },
+        Err(e) => {
+            if challenge_fast {
+                if let Some(h) = host.as_deref() {
+                    note_dual_path_challenge(h);
+                }
+                if looks_like_bing_news_url(url) {
+                    obs_inc(&SEARCH_OBS.bing_news_dual_path_fail_total);
+                }
+            }
+            Err(SearchEngineError::Transient(format!(
+                "direct ({last_err}) + proxy: {}",
+                err_chain(&e)
+            )))
+        }
     }
-
-    // No proxy configured — hand back the direct attempt's failure so
-    // engines can distinguish "wrong content" from "no connection" (a
-    // body that passed validation already returned above).
-    Err(SearchEngineError::Transient(last_err))
 }

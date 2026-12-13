@@ -28,7 +28,8 @@ mod heap_guard;
 mod pump;
 mod watchdog;
 
-use drop_serialized::{SerializedDropRuntime, ISOLATE_CONSTRUCT_LOCK};
+pub use crate::worker_thread::WorkerIsolateHook;
+pub(crate) use drop_serialized::{SerializedDropRuntime, ISOLATE_CONSTRUCT_LOCK};
 use heap_guard::{install_heap_limit_guard, HeapLimitState};
 pub use watchdog::{is_zombie_thread, set_zombie_thread_for_test, spawn_watchdog, WatchdogToken};
 
@@ -63,9 +64,24 @@ mod snapshot_blob {
 }
 use snapshot_blob::SNAPSHOT;
 
+pub(crate) fn snapshot_bytes() -> &'static [u8] {
+    SNAPSHOT
+}
+
+pub(crate) fn install_worker_heap_guard(
+    vm: &mut Vm,
+    isolate_handle: IsolateHandle,
+) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
+    let st = std::sync::Arc::new(HeapLimitState::default());
+    install_heap_limit_guard(vm, isolate_handle, st.clone());
+    st
+}
+
 pub struct JsRuntime {
     runtime: SerializedDropRuntime,
     state: Rc<RefCell<JsState>>,
+    pub(crate) worker_supervisor: std::sync::Arc<crate::worker_thread::JsWorkerSupervisorHandle>,
+    pub(crate) bridge_waker_notify: std::sync::Arc<tokio::sync::Notify>,
     object_store: HashMap<String, String>,
     object_counter: u64,
     /// Which realm this runtime is, as its object ids say — see
@@ -140,15 +156,13 @@ pub struct JsRuntime {
     module_loader: Rc<DitingModuleLoader>,
 }
 
-/// #332 leak-degrade: if any watchdog of this realm wedged (see
-/// [`crate::runtime::WatchdogToken`]'s cancel ceremony), the
-/// isolate handle's rusty_v8 mutex is still in the wedged thread's hands —
-/// the normal `SerializedDropRuntime` teardown would block on it forever,
-/// one step after the join already gave up. Mark the leak BEFORE the field
-/// drops run (`runtime` is the first field, so its Drop is the first to
-/// fire and cannot intervene itself).
+/// #332 leak-degrade: terminate and bounded-join Dedicated Worker threads up to
+/// `150 ms` first, then check whether any watchdog of this realm wedged before
+/// `SerializedDropRuntime` drops.
 impl Drop for JsRuntime {
     fn drop(&mut self) {
+        self.worker_supervisor
+            .shutdown_all_bounded(std::time::Duration::from_millis(150));
         if self
             .watchdog_wedge
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -182,44 +196,15 @@ fn enter_tokio_context() -> Option<tokio::runtime::EnterGuard<'static>> {
 
 /// V8 flag one-shots that MUST run before the process's first isolate:
 /// after V8 initializes, flag writes on frozen flags are a V8_Fatal.
-/// Called under `ISOLATE_CONSTRUCT_LOCK` by the realm constructor (the
-/// retired serve-start warmup was the other caller; every construction
-/// path sets these inside the lock, so deferring V8 init to the first
-/// session is race-free) — the statics live here so every caller
-/// shares the same process-wide `Once`s.
-fn v8_flags_before_first_isolate() {
-    // One-shot before the first isolate: raise V8's own JS stack
-    // ceiling. The default (~984 KB) is fine for hand-written code,
-    // but minified SPA bundles (juejin.cn class) recurse past it and
-    // the page dies with `RangeError: Maximum call stack size
-    // exceeded` before it renders. The flag is in KB; keep a 2 MB
-    // margin under the hosting thread's native stack, which callers
-    // size to match (config::js_stack_mb, default 32 MB).
+pub(crate) fn v8_flags_before_first_isolate() {
     static V8_STACK_FLAG: std::sync::Once = std::sync::Once::new();
     V8_STACK_FLAG.call_once(|| {
         let kb = env_knobs::js_stack_mb().saturating_sub(2).max(1) * 1024;
-        // Returns (); V8 itself logs to stderr if a flag is rejected,
-        // which would leave the default ~984 KB ceiling in place.
-        // Must precede V8 init: lets the document.all mint below flip
-        // --allow-natives-syntax on and off again (frozen flags make
-        // any later set_flags_from_string a V8_Fatal).
         v8::V8::set_flags_from_string("--no-freeze-flags-after-init");
-        // Chrome 157 ships Iterator.concat and stages Iterator.zip /
-        // zipKeyed. V8 installs both while restoring a context, and
-        // fatals if a snapshot script already owns the name. Leave
-        // the three names to V8; do not define them in tail_members.
         v8::V8::set_flags_from_string("--js-iterator-sequencing");
         v8::V8::set_flags_from_string("--js-joint-iteration");
         v8::V8::set_flags_from_string(&format!("--stack-size={kb}"));
     });
-    // #224: same one-shot shape for the old-space ceiling. V8's
-    // default (~1400MB) stood — doudian's publish boot crossed it
-    // mid-commit and the heap guard severed the form init chain
-    // (getCategoryDetail took 7 minutes to complete; getSchema
-    // retries lost their op deliveries entirely). Commerce-scale
-    // heaps are legal; raise the ceiling and let the pressure-GC
-    // escalation (#224 A1) handle a page that still won't fit.
-    // `DITING_JS_HEAP_MB=0` keeps V8's default.
     static V8_HEAP_FLAG: std::sync::Once = std::sync::Once::new();
     V8_HEAP_FLAG.call_once(|| {
         let mb = env_knobs::js_heap_mb();
@@ -227,10 +212,6 @@ fn v8_flags_before_first_isolate() {
             v8::V8::set_flags_from_string(&format!("--max-old-space-size={mb}"));
         }
     });
-    // Forensics escape hatch (#225): verbatim extra flags, applied
-    // before the first isolate like the two above. `--prof` is the
-    // one that motivated the knob — its sampler thread sees wedges
-    // that ignore interrupt checks.
     static V8_EXTRA_FLAG: std::sync::Once = std::sync::Once::new();
     V8_EXTRA_FLAG.call_once(|| {
         let extra = env_knobs::v8_extra_flags();
@@ -242,7 +223,6 @@ fn v8_flags_before_first_isolate() {
 
 impl JsRuntime {
     /// #276 idle shrink: full-GC the realm (delegates to Vm::shrink_heap).
-    /// Called by Page at idle command boundaries; see the knob doc.
     pub fn shrink_heap(&mut self) {
         self.runtime.shrink_heap();
     }
@@ -256,41 +236,30 @@ impl JsRuntime {
     }
 
     /// Construct a runtime whose ES-module loader routes dynamic imports
-    /// through `proxy_url` (#139). `None` is equivalent to `with_base_url`
-    /// (direct connection).
+    /// through `proxy_url` (#139).
     pub fn with_base_url_and_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
-        diting_css::props::clear_js(); // a new realm forgets script-registered properties
+        diting_css::props::clear_js();
         let state = Rc::new(RefCell::new(JsState::new()));
         let state_clone = state.clone();
         let import_map = state.borrow().import_map.clone();
-        let blob_store = state.borrow().blob_store.clone();
+        let origin_ctx = diting_runtime::worker_bridge::SharedOriginContext::new();
+        let bridge_waker_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let worker_supervisor = crate::worker_thread::JsWorkerSupervisor::new_shared(
+            origin_ctx.clone(),
+            bridge_waker_notify.clone(),
+            proxy_url.clone(),
+        );
 
         let module_loader = Rc::new(DitingModuleLoader::with_proxy_and_import_map(
             base_url,
             proxy_url,
             import_map.clone(),
-            blob_store,
+            origin_ctx.blobs.clone(),
         ));
 
-        // Our Vm spawns no V8-platform tasks of its own, but async op
-        // BODIES park on tokio (op_sleep guards with Handle::try_current;
-        // the fetch/ws futures need the reactor) — sync callers (tests)
-        // have no ambient runtime, so the ops would silently
-        // no-op. Enter a process-lifetime background runtime; the guard
-        // needs to outlive only the construction below, but keeping it to
-        // the end of the function costs nothing.
         let _tokio_context = enter_tokio_context();
 
-        // Realm-construction phase clocks (DITING_REALM_TIMING): permanent
-        // forensics for the realm-cost campaign — these are the numbers
-        // that decide what lazy-realm / context-reuse work is worth.
         let t_construct = std::time::Instant::now();
-        // Serialize isolate construction process-wide: V8's JSDispatchTable
-        // setup is not safe to run from several threads at once, and sessions
-        // plus one-shot ops each construct on their own thread concurrently
-        // (upstream obscura hit this under thread-per-connection, #430).
-        // Disposal serializes through the same lock — see
-        // `SerializedDropRuntime` (#108).
         let (mut runtime, lock_ms, restore_ms) = {
             let t_lock = std::time::Instant::now();
             let _construct_guard = ISOLATE_CONSTRUCT_LOCK
@@ -299,9 +268,6 @@ impl JsRuntime {
             let lock_ms = t_lock.elapsed().as_micros();
             let t_restore = std::time::Instant::now();
             v8_flags_before_first_isolate();
-            // #276 shared-source campaign: restore-side const mint (pure
-            // data — OneByteConst needs no isolate; the build script did
-            // the bake-side twin).
             diting_runtime::snapshot::ensure_script_consts(
                 crate::snapshot_sources::SNAPSHOT_SRC_ASCII,
             );
@@ -321,8 +287,6 @@ impl JsRuntime {
             let vm = Vm::from_snapshot(SNAPSHOT).expect("our snapshot container revives");
             (vm, lock_ms, t_restore.elapsed().as_micros())
         };
-        // #276 memory forensics: point A — the heap as the snapshot restore
-        // left it, before any init script runs.
         if env_knobs::realm_heap_stats() {
             let h = runtime.heap_statistics();
             tracing::info!(
@@ -333,17 +297,20 @@ impl JsRuntime {
             );
         }
 
-        // 10d law: the ops land INSIDE the Deno.core.ops namespace object the
-        // snapshot baked (bootstrap.js captured it as `const _OPS` — object
-        // identity survives the snapshot restore). Never on globalThis: op
-        // names as window properties would change the fingerprint face.
         let t_ops = std::time::Instant::now();
         let op_state = runtime.install_ops_under(our_decls(), &["Deno", "core", "ops"]);
-        op_state.borrow_mut().put(state_clone);
-        // #226: async fetch completion mirror — see FetchSettlements in ops.
-        op_state
-            .borrow_mut()
-            .put(crate::ops::FetchSettlements::default());
+        {
+            let mut ost = op_state.borrow_mut();
+            ost.put(state_clone);
+            ost.put(crate::ops::FetchSettlements::default());
+            let realm_bridge = diting_runtime::worker_bridge::RealmBridgeState::new(origin_ctx);
+            let notify_cl = bridge_waker_notify.clone();
+            realm_bridge.set_waker(std::sync::Arc::new(move || notify_cl.notify_one()));
+            ost.put(realm_bridge);
+            let host_slot: diting_runtime::worker_bridge::WorkerHostSlot =
+                worker_supervisor.clone();
+            ost.put(host_slot);
+        }
 
         runtime.install_modules(module_loader.clone());
         let ops_ms = t_ops.elapsed().as_micros();
@@ -351,16 +318,12 @@ impl JsRuntime {
         let t_init = std::time::Instant::now();
         runtime
             .execute_script(
-                "<anonymous>"  /* was diting:init; page-visible Error.stack */,
+                "<anonymous>",
                 "globalThis.__diting_objects = {}; globalThis.__diting_oid = 0; globalThis.__diting_init();",
             )
             .expect("init should not fail");
         let init_ms = t_init.elapsed().as_micros();
 
-        // WebCryptoAPI [SecureContext] gate: hide `crypto.subtle`, `SubtleCrypto`,
-        // and `CryptoKey` on explicitly non-trustworthy HTTP/WS origins (e.g.
-        // `http://0.0.0.0:...` or `http://example.com/...`) while preserving them
-        // on `about:blank` (direct test runtimes) and trustworthy origins.
         if let Ok(u) = url::Url::parse(base_url) {
             if matches!(u.scheme(), "http" | "ws") {
                 let h = u.host_str().unwrap_or("");
@@ -380,39 +343,15 @@ impl JsRuntime {
             }
         }
 
-        // document.all needs a real [[IsHTMLDDA]] object (typeof "undefined"
-        // yet indexable/callable); only V8's `%GetUndetectable()` can mint
-        // one. Natives syntax is on for exactly this one compile, under the
-        // construction lock, then switched off so page scripts never parse
-        // `%Foo()` (Chrome: SyntaxError).
         let t_natives = std::time::Instant::now();
-        {
-            let _natives_guard = ISOLATE_CONSTRUCT_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            v8::V8::set_flags_from_string("--allow-natives-syntax");
-            let minted = runtime.execute_script(
-                "<anonymous>",
-                "(function(){ const mk = () => %GetUndetectable(); globalThis.__diting_install_all(mk(), mk); })(); delete globalThis.__diting_install_all;",
-            );
-            v8::V8::set_flags_from_string("--no-allow-natives-syntax");
-            if let Err(e) = minted {
-                tracing::warn!("document.all undetectable object not installed: {}", e);
-            }
+        if let Err(e) = runtime.execute_script(
+            "<anonymous>",
+            "globalThis.__diting_install_all(); delete globalThis.__diting_install_all;",
+        ) {
+            tracing::warn!("document.all undetectable object not installed: {}", e);
         }
         let natives_ms = t_natives.elapsed().as_micros();
 
-        // #276 post-init shrink: REMOVED from the construction hot path.
-        // The full GC cost a measured ~4-5ms per realm build, and every
-        // navigation pays for a realm build. Its memory benefit only ever
-        // covered the first ~1s of a realm's life: the session actor
-        // already full-GCs parked realms after five quiet pump slices
-        // (the idle shrink, same `DITING_REALM_SHRINK` knob), and the
-        // >8-live-isolate concurrency gate meant bulk crawls never got
-        // the post-init shrink anyway.
-        // #276 memory forensics: point B — after ops install, init script,
-        // natives mint; this is the per-realm steady baseline a page starts
-        // from.
         if env_knobs::realm_heap_stats() {
             let h = runtime.heap_statistics();
             tracing::info!(
@@ -440,11 +379,6 @@ impl JsRuntime {
             );
         }
         let isolate_handle = runtime.isolate_handle();
-        // Sync XHR blocks this thread inside a channel wait. TerminateExecution
-        // cannot unwind that wait, and `is_execution_terminating()` stays
-        // false until V8 starts unwinding — which cannot happen until the
-        // op returns. The op polls `stale_termination`, set by the watchdog
-        // at the instant it fires.
         let stale_termination = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         op_state
             .borrow_mut()
@@ -460,6 +394,8 @@ impl JsRuntime {
         JsRuntime {
             runtime: SerializedDropRuntime::new(runtime),
             state,
+            worker_supervisor,
+            bridge_waker_notify,
             object_store: HashMap::new(),
             object_counter: 0,
             realm: remote_eval::take_realm_serial(),
@@ -490,70 +426,60 @@ impl JsRuntime {
     }
 
     /// [`Self::run_event_loop`] with a host check after EVERY loop pass:
-    /// `stop` returning true ends the run (`Ok(true)`). The eval wait uses it
-    /// so a settled result is seen at the next task boundary instead of after
-    /// whatever the page queued behind it (see `resolve_promises_until`).
+    /// `stop` returning true ends the run (`Ok(true)`).
     pub(crate) async fn run_event_loop_checked(
         &mut self,
         mut stop: Option<&mut dyn FnMut(&mut Self) -> bool>,
     ) -> Result<bool, String> {
+        use std::future::Future;
         self.recover_heap_limit();
         self.heal_termination_at_loop_entry();
-        // #50: the watchdog armed around an await window can fire while the
-        // session task is parked with no JS on the stack (in the captured
-        // repro the task was starved 14.65s past the wall-clock deadline).
-        // The terminate flag then sits stale on the isolate, and the first
-        // V8 entry after wake — usually our op-delivery settle — dies
-        // with "execution terminated", dropping the whole batch of
-        // already-popped op results: fetch promises never settle. Detection
-        // cannot ask V8: `is_execution_terminating()` only reports an
-        // ACTIVE termination (one propagating on the stack) — a fire that
-        // landed on a parked isolate leaves the flag pending and reads
-        // false. So the watchdog sets our own `stale_termination` flag at
-        // the instant of firing; a flag set at a poll boundary is
-        // necessarily stale (a genuine synchronous overrun unwinds with Err
-        // inside the poll that ran the JS — this heal already ran at the
-        // top of that poll). Clear both.
         let isolate = self.isolate_handle.clone();
         let stale = self.stale_termination.clone();
         let unwound_flag = self.termination_unwound.clone();
-        // Our host's loop face (10d): one `poll_event_loop` pass IS the
-        // reactor pass — async ops and module loads park on this waker
-        // (tokio's), settlement delivery and the microtask drain run inside.
-        // LoopActivity tells idle from busy: idle completes this future,
-        // busy parks in the poll_fn until the next wake.
+        let notify = self.bridge_waker_notify.clone();
+        let mut notified: std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> =
+            Box::pin(notify.notified());
+
         let result: Result<bool, String> = std::future::poll_fn(|cx| {
+            while matches!(notified.as_mut().poll(cx), std::task::Poll::Ready(())) {
+                notified.set(notify.notified());
+            }
             if stale.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 isolate.cancel_terminate_execution();
                 unwound_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 tracing::warn!("#50: cleared stale V8 termination before event-loop poll");
             }
-            // #66: time the poll itself. Ready tasks (timers, promise
-            // continuations, message handlers) execute INSIDE this call;
-            // a poll that finds nothing ready costs only reactor
-            // bookkeeping. Cumulative delta over a trailing window is the
-            // honest "how hot is this realm" signal — parked-waiting time
-            // doesn't count, so a page polling on a slow timer never trips
-            // the busy freeze while an under-budget interval burner does.
             let poll_t0 = std::time::Instant::now();
+            let _ = self.runtime.with_scope(|scope| {
+                diting_runtime::webidl::worker_threaded_d1r::poll_realm_worker_bridges(scope)
+            });
             let poll_result = self.runtime.poll_event_loop(cx);
             self.v8_active_ns
                 .set(self.v8_active_ns.get() + poll_t0.elapsed().as_nanos() as u64);
             match poll_result {
                 Ok(_) if stop.as_mut().is_some_and(|f| f(self)) => std::task::Poll::Ready(Ok(true)),
-                Ok(activity) if activity.idle() => std::task::Poll::Ready(Ok(false)),
+                Ok(activity) if activity.idle() => {
+                    let late_bridged = self.runtime.with_scope(|scope| {
+                        diting_runtime::webidl::worker_threaded_d1r::poll_realm_worker_bridges(
+                            scope,
+                        )
+                    });
+                    if late_bridged > 0 {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    } else if self.worker_supervisor.has_active_work() {
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(Ok(false))
+                    }
+                }
                 Ok(_) => std::task::Poll::Pending,
                 Err(e) => std::task::Poll::Ready(Err(e.to_string())),
             }
         })
         .await;
         if let Err(e) = &result {
-            // An event-loop error (e.g. an exception inside the settle
-            // delivery while resolving op promises) is the silent-loss
-            // surface of #50: results already popped from the completed-ops
-            // deque are dropped when the delivery aborts, and every pump
-            // wrapper (run_event_loop_until_idle / _bounded / `let _ =`)
-            // discards the Err. Log it here so the loss leaves a signature.
             tracing::warn!("event loop error (op results may be lost): {}", e);
         }
         result.map_err(|e| format!("Event loop error: {}", e))

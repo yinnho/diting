@@ -1310,15 +1310,34 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         return;
     }
 
-    // Local blob: URL
+    // Local blob: URL (shared cross-Isolate registry + local __blobObjs fallback)
     if url
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
     {
-        let blob = get_prop(scope, global, "__blobObjs")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|m| get_prop(scope, m, &url))
-            .unwrap_or_else(|| v8::undefined(scope).into());
+        let blob = if let Some(entry) = crate::worker_bridge::blob_registry_get(scope, &url) {
+            let b_obj = v8::Object::new(scope);
+            let ab = v8::ArrayBuffer::new(scope, entry.bytes.len());
+            if !entry.bytes.is_empty() {
+                let store = ab.get_backing_store();
+                for (i, &b) in entry.bytes.iter().enumerate() {
+                    store[i].set(b);
+                }
+            }
+            if let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, entry.bytes.len()) {
+                set_prop(scope, b_obj, "_bytes", u8a.into());
+            }
+            let mv = v8_str(scope, &entry.mime);
+            set_prop(scope, b_obj, "type", mv.into());
+            b_obj.into()
+        } else if !crate::worker_bridge::has_realm_bridge(scope) {
+            get_prop(scope, global, "__blobObjs")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|m| get_prop(scope, m, &url))
+                .unwrap_or_else(|| v8::undefined(scope).into())
+        } else {
+            v8::undefined(scope).into()
+        };
         let box_res = v8::Array::new(scope, 2);
         let Some(pctor) = get_prop(scope, global, "Promise")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())

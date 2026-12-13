@@ -813,13 +813,16 @@ fn ensure_module_graph_opts<'s>(
     }
 
     if lower.starts_with("blob:") {
-        let mime_opt = get_prop(scope, global, "__blobObjs")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|bo| get_prop(scope, bo, req_url))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|b| get_prop(scope, b, "type"))
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
+        let entry_opt = crate::worker_bridge::blob_registry_get(scope, req_url);
+        let mime_opt = entry_opt.as_ref().map(|e| e.mime.clone()).or_else(|| {
+            get_prop(scope, global, "__blobObjs")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|bo| get_prop(scope, bo, req_url))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|b| get_prop(scope, b, "type"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+        });
         let mime_ok = match mod_type {
             RequestedModuleType::JavaScript => mime_opt
                 .as_deref()
@@ -830,11 +833,19 @@ fn ensure_module_graph_opts<'s>(
             RequestedModuleType::Css => false,
         };
         let text_opt = if mime_ok {
-            get_prop(scope, global, "__blobStore")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|bs| get_prop(scope, bs, req_url))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
+            entry_opt
+                .map(|e| String::from_utf8_lossy(&e.bytes).into_owned())
+                .or_else(|| {
+                    let bo = get_prop(scope, global, "__blobObjs")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|m| get_prop(scope, m, req_url))
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                    let bv = get_prop(scope, bo, "_bytes")?;
+                    let view = Local::<v8::ArrayBufferView>::try_from(bv).ok()?;
+                    let mut raw = vec![0u8; view.byte_length()];
+                    view.copy_contents(&mut raw);
+                    Some(String::from_utf8_lossy(&raw).into_owned())
+                })
         } else {
             None
         };

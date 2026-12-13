@@ -15,7 +15,6 @@ use std::sync::Arc;
 /// navigation already counted this request).
 pub(super) async fn binary_document_text(url: &str, use_proxy: bool) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
-    let use_proxy = use_proxy || crate::config::should_auto_proxy(url);
     let proxy = if use_proxy {
         crate::config::proxy_from_env()
     } else {

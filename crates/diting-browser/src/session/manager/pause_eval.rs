@@ -124,6 +124,13 @@ pub(crate) fn clear_isolate_handle(engine_session: &str) {
     }
 }
 
+pub(crate) fn clear_session_worker_handles(engine_session: &str) {
+    let prefix = format!("{engine_session}#worker:");
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
+        map.retain(|k, _| !k.starts_with(&prefix));
+    }
+}
+
 pub(crate) fn is_active_js(engine_session: &str) -> bool {
     ISOLATE_INTERRUPTS
         .read()

@@ -15,10 +15,115 @@ pub fn stealth_enabled() -> bool {
     !matches!(std::env::var("DITING_STEALTH").ok().as_deref(), Some("0"))
 }
 
-/// The upstream proxy URL, read once per call site from the environment:
-/// `DITING_PROXY`.
+/// Default local SOCKS5 stunnel (`aginx-proxy`) probed when `DITING_PROXY` is
+/// unset. Unified at the top-level engine knob so `/search`, `/fetch`, CDP,
+/// `/session`, `/download`, `robots`, `flow`, and `ws` all share one
+/// proxy-resolution contract.
+pub const DEFAULT_LOCAL_SOCKS_ADDR: &str = "127.0.0.1:8800";
+
+/// Where the active upstream proxy URL came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySource {
+    /// Explicitly configured via `DITING_PROXY`.
+    Env,
+    /// Auto-detected local SOCKS5 stunnel at [`DEFAULT_LOCAL_SOCKS_ADDR`].
+    LocalDefault,
+}
+
+/// Rewrite `socks5://` to `socks5h://` so target hostnames always resolve at
+/// the proxy rather than local DNS (which fails or is poisoned on walled
+/// networks). Non-`socks5://` schemes pass through unchanged.
+pub fn normalize_proxy_url(proxy: &str) -> String {
+    let trimmed = proxy.trim();
+    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("socks5://") {
+        format!("socks5h://{}", &trimmed[9..])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_proxy_disabled_sentinel(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "none" | "off" | "direct" | "0" | "false"
+    )
+}
+
+/// Cached TCP probe for the local default SOCKS5 socket (30s TTL, 50ms connect
+/// timeout) so high-fanout fetches/searches do not pay a `connect()` per hop.
+fn local_socks_proxy_up(addr: &str) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    struct Cache {
+        addr: String,
+        up: bool,
+        checked_at: Instant,
+    }
+
+    static CACHE: OnceLock<Mutex<Option<Cache>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = guard.as_ref() {
+        if c.addr == addr && c.checked_at.elapsed() < Duration::from_secs(30) {
+            return c.up;
+        }
+    }
+    let sock_addr = addr
+        .parse()
+        .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 8800)));
+    let up = std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_millis(50)).is_ok();
+    *guard = Some(Cache {
+        addr: addr.to_string(),
+        up,
+        checked_at: Instant::now(),
+    });
+    up
+}
+
+fn resolve_proxy_with(
+    env_val: Option<&str>,
+    probe_local: impl FnOnce() -> bool,
+) -> Option<(String, ProxySource)> {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if is_proxy_disabled_sentinel(trimmed) {
+                return None;
+            }
+            return Some((normalize_proxy_url(trimmed), ProxySource::Env));
+        }
+    }
+    if probe_local() {
+        return Some((
+            format!("socks5h://{DEFAULT_LOCAL_SOCKS_ADDR}"),
+            ProxySource::LocalDefault,
+        ));
+    }
+    None
+}
+
+/// Resolve the engine-wide upstream proxy URL and its source.
+///
+/// Order:
+/// 1. `DITING_PROXY` (canonical knob; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
+///    are ignored by design). Set to `none`/`off`/`direct` to explicitly
+///    disable proxying including local auto-detection. `socks5://` is
+///    normalized to `socks5h://`.
+/// 2. Local default SOCKS5 stunnel at [`DEFAULT_LOCAL_SOCKS_ADDR`] when
+///    listening (30s cached TCP probe).
+pub fn resolve_proxy() -> Option<(String, ProxySource)> {
+    let env_val = std::env::var("DITING_PROXY").ok();
+    resolve_proxy_with(env_val.as_deref(), || {
+        local_socks_proxy_up(DEFAULT_LOCAL_SOCKS_ADDR)
+    })
+}
+
+/// The engine-wide upstream proxy URL (normalized `socks5h://`), resolved via
+/// [`resolve_proxy`]. Single source of truth consulted by every transport
+/// (`diting_net`, `/fetch`, CDP, `/search`, `/download`, `robots`, `flow`, `ws`).
 pub fn proxy_from_env() -> Option<String> {
-    std::env::var("DITING_PROXY").ok().filter(|p| !p.is_empty())
+    resolve_proxy().map(|(url, _)| url)
 }
 
 /// `DITING_SYNC_XHR_TIMEOUT_MS`: how long the synchronous-XHR op
@@ -35,141 +140,14 @@ pub fn sync_xhr_timeout_ms() -> u64 {
         .unwrap_or(120_000)
 }
 
-/// Check if a URL points to a known foreign/blocked domain that requires proxy.
-/// Uses suffix matching: `sub.github.com` matches `github.com`.
-/// Returns `false` if URL parsing fails (safe fallback).
-///
-/// Governs every transport's proxy routing, not just the /fetch endpoint: the
-/// net clients consult this per request when no explicit proxy was configured,
-/// so page/session/CDP navigations reach blocked origins the same way /fetch
-/// and download do.
+/// True when the unified router currently routes `url` via the upstream proxy
+/// (from explicit `proxy-rules.json`, `DITING_PROXY_MODE=all`, or dynamically
+/// learned `route-table.json` memory). Never relies on hardcoded domain lists.
 pub fn should_auto_proxy(url: &str) -> bool {
     matches!(
         crate::routing::decide_route(url),
-        crate::routing::RouteDecision::Proxy | crate::routing::RouteDecision::RacePreferProxy
+        crate::routing::RouteDecision::Proxy
     )
-}
-
-/// True for domains known to be blocked or geo-walled on direct CN egress
-/// (suffix-matched). Used both by `ProxyMode::Auto` and to prevent automatic
-/// proxy->direct starvation fallback from throwing known-blocked hosts onto
-/// an unreachable direct leg.
-pub fn is_known_proxy_domain(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    is_known_proxy_host(host)
-}
-
-fn is_known_proxy_host(host: &str) -> bool {
-    // Known foreign domains that are blocked in China.
-    // Suffix match: `raw.githubusercontent.com` matches `githubusercontent.com`.
-    const BLOCKED_DOMAINS: &[&str] = &[
-        "github.com",
-        "githubusercontent.com",
-        "githubassets.com",
-        "github.io",
-        "google.com",
-        "google.co.jp",
-        "googleapis.com",
-        "googleusercontent.com",
-        "wikipedia.org",
-        "stackoverflow.com",
-        "stackexchange.com",
-        "medium.com",
-        "x.com",
-        "twitter.com",
-        "twimg.com",
-        "youtube.com",
-        "reddit.com",
-        "openai.com",
-        "anthropic.com",
-        // Search engines / registries that time out from CN without a proxy
-        // (redfin diting.log 2026-10-12: duckduckgo / huggingface /
-        // github decode/timeout; /search used to miss the auto-proxy path).
-        "duckduckgo.com",
-        "huggingface.co",
-        "arxiv.org",
-        "export.arxiv.org",
-        "pypi.org",
-        "pythonhosted.org",
-        "npms.io",
-        "npmjs.com",
-        "npmjs.org",
-        "rubygems.org",
-        "openalex.org",
-        "developer.mozilla.org",
-        "ycombinator.com",
-        "algolia.com",
-        // Direct from CN the docs answer "Service unavailable in your
-        // region"; the article is on the other side of DITING_PROXY.
-        "lexmount.com",
-        // Scraping-practice sandbox on GCP ingress. Direct connect from CN
-        // timed out at the wire 10s budget twice (LexBench run3+run4,
-        // 2026-11-20, Connect/TimedOut) while both curl and the engine
-        // succeeded minutes later — the direct path flaps; the tunnel is
-        // stable (2.5s). Route it where the road is paved.
-        "toscrape.com",
-        // Geo-variant / geo-wall class (LexBench challenge column,
-        // 2026-11-21): the direct CN exit gets a localized or stub page
-        // and the proxy exit carries the real one — weather.com serves a
-        // 南京中文页, bing/amazon/yahoo give CN variants, shein answers
-        // "outOfService", nih.gov/indeed raise a Chinese Cloudflare
-        // challenge, paypal lands an 11-char shell, yandex a
-        // "temporarily turned off" wall, netflix a bare "Not Available"
-        // (also caught by the fetch-path geo-stub retry for unlisted
-        // hosts — this entry saves that wasted direct navigation).
-        "netflix.com",
-        "bing.com",
-        "yahoo.com",
-        "amazon.com",
-        "weather.com",
-        "paypal.com",
-        "indeed.com",
-        "shein.com",
-        "nih.gov",
-        "yandex.com",
-        // Docs-SPA family (LexBench dynamic column, 2026-11-21 evening peak):
-        // the direct CN exit can't feed these CDNs fast enough, so the SPA
-        // settles before the table renders — eui.elastic.co direct 25s/14.6k
-        // chars (table missing) vs proxy 27s/34.8k (rendered); quasar.dev
-        // 35.6s/14.6k vs 14.7s/21.6k; material.angular.dev 65.3s/8k vs
-        // 19.7s/37.1k. NOT here: arco.design renders complete on direct
-        // (71k) and the proxy leg answers with a 15-char stub; heroui and
-        // selenium.dev return identical content both ways — per-domain A/B
-        // or the routing poisons the working leg (microsoft/zoom lesson).
-        "eui.elastic.co",
-        "quasar.dev",
-        "material.angular.dev",
-        // Direct-leg in-flight walls (LexBench run14, 2026-11-22 both
-        // segments): the direct navigation sits at "document fetch in
-        // flight" — not even headers — at the 12s starvation deadline, so
-        // every fetch first burns the direct leg then retries through the
-        // tunnel at ~27s, past the worker's cut. chatgpt.com: tunnel curl
-        // 200 in ~6s; nytimes.com: tunnel curl 301 in ~1.5s (direct curl
-        // dead). Route them where the road exists from t=0. yahoo.com is
-        // already listed above — its run14 failure is an empty-body-on-
-        // proxy disease, not routing (do not "fix" it here).
-        "chatgpt.com",
-        "nytimes.com",
-        "fandom.com",
-        "namu.wiki",
-        "twitch.tv",
-    ];
-
-    for domain in BLOCKED_DOMAINS {
-        if host == *domain
-            || host
-                .strip_suffix(domain)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Locale-variant domains: the direct route works, but the site negotiates
@@ -444,35 +422,16 @@ mod tests {
         assert!(!en_variant_language("not a url"));
     }
 
-    // The list gates routing for every navigation now — pin the match shapes.
     #[test]
-    fn auto_proxy_matches_apex_and_subdomains_only() {
-        assert!(should_auto_proxy("https://en.wikipedia.org/wiki/Rust"));
-        assert!(should_auto_proxy("https://wikipedia.org/"));
-        assert!(should_auto_proxy("https://raw.githubusercontent.com/x/y"));
-        // github's static bundle host — a page whose HTML proxied but whose
-        // JS/CSS went direct arrives scriptless, same as the twimg case.
-        assert!(should_auto_proxy(
-            "https://github.githubassets.com/assets/some-bundle.js"
-        ));
-        // Twitter's CDN: every x.com page load pulls scripts/images from
-        // abs.twimg.com/pbs.twimg.com — a page whose HTML proxied but whose
-        // CDN assets went direct arrives scriptless.
-        assert!(should_auto_proxy(
-            "https://abs.twimg.com/client-web/main.js"
-        ));
-        assert!(should_auto_proxy("https://pbs.twimg.com/profile/x.jpg"));
-        assert!(should_auto_proxy("https://html.duckduckgo.com/html/"));
-        assert!(should_auto_proxy("https://huggingface.co/api/models"));
-        assert!(should_auto_proxy(
-            "https://api.github.com/search/repositories"
-        ));
-        assert!(should_auto_proxy("https://export.arxiv.org/api/query"));
-        assert!(should_auto_proxy(
-            "https://browser.lexmount.com/docs/webfetch/quickstart"
-        ));
-        assert!(!should_auto_proxy("https://notwikipedia.org/"));
-        assert!(!should_auto_proxy("https://example.com/"));
+    fn auto_proxy_follows_dynamic_route_table() {
+        let host = "dyn-learn-env.invalid";
+        let url = format!("https://{host}/page");
+        crate::route_table::note_route_win(host, false, 20);
+        assert!(!should_auto_proxy(&url));
+        crate::route_table::note_proxy_win(host);
+        assert!(should_auto_proxy(&url));
+        crate::route_table::note_route_win(host, false, 20);
+        assert!(!should_auto_proxy(&url));
         assert!(!should_auto_proxy("not a url"));
     }
 
@@ -508,5 +467,67 @@ mod tests {
             "path: {}",
             dir.display()
         );
+    }
+
+    #[test]
+    fn normalize_proxy_url_rewrites_socks5_only() {
+        assert_eq!(
+            super::normalize_proxy_url("socks5://h.example:1080"),
+            "socks5h://h.example:1080"
+        );
+        assert_eq!(
+            super::normalize_proxy_url("  SOCKS5://127.0.0.1:8800  "),
+            "socks5h://127.0.0.1:8800"
+        );
+        assert_eq!(
+            super::normalize_proxy_url("socks5h://h:1080"),
+            "socks5h://h:1080"
+        );
+        assert_eq!(super::normalize_proxy_url("http://h:8080"), "http://h:8080");
+        assert_eq!(
+            super::normalize_proxy_url("https://h:8443"),
+            "https://h:8443"
+        );
+    }
+
+    #[test]
+    fn resolve_proxy_precedence_and_opt_out() {
+        // Explicit env wins over local probe and normalizes socks5://.
+        let mut probed = false;
+        let got = super::resolve_proxy_with(Some("socks5://10.0.0.1:1080"), || {
+            probed = true;
+            true
+        });
+        assert!(!probed, "explicit DITING_PROXY must not probe local socket");
+        assert_eq!(
+            got,
+            Some((
+                "socks5h://10.0.0.1:1080".to_string(),
+                super::ProxySource::Env
+            ))
+        );
+
+        // Explicit opt-out sentinels disable local fallback too.
+        for sentinel in ["none", "OFF", "direct", "0", "false", "  None "] {
+            let mut probed = false;
+            let got = super::resolve_proxy_with(Some(sentinel), || {
+                probed = true;
+                true
+            });
+            assert!(!probed, "{sentinel:?} must suppress local probe");
+            assert_eq!(got, None, "{sentinel:?} must disable proxy");
+        }
+
+        // Unset or blank falls back to local default when listening.
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                super::resolve_proxy_with(unset, || true),
+                Some((
+                    format!("socks5h://{}", super::DEFAULT_LOCAL_SOCKS_ADDR),
+                    super::ProxySource::LocalDefault
+                ))
+            );
+            assert_eq!(super::resolve_proxy_with(unset, || false), None);
+        }
     }
 }

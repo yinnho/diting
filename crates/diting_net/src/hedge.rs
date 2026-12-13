@@ -61,10 +61,7 @@ pub fn plan_auto_hop_with_initiator(
     if !has_auto_proxy {
         return HopPlan::Single { via_proxy: false };
     }
-    let primary_via_proxy = matches!(
-        decision,
-        RouteDecision::Proxy | RouteDecision::RacePreferProxy
-    );
+    let primary_via_proxy = decision == RouteDecision::Proxy;
     if !is_idempotent {
         return HopPlan::Single {
             via_proxy: primary_via_proxy,
@@ -104,47 +101,27 @@ pub fn plan_auto_hop_with_initiator(
 
     let hedge_ms = route_hedge_ms();
     match decision {
-        RouteDecision::RacePreferDirect => {
+        RouteDecision::Race => {
             // A concurrent second GET would consume one-time credentials
             // twice (OAuth `?code=`, magic links, email confirms) and drop the
             // loser's Set-Cookie: such URLs only fail over, never race.
             if hedge_ms > 0 && !looks_single_use(url) {
                 HopPlan::Hedge {
-                    primary_via_proxy,
+                    primary_via_proxy: false,
                     hedge_delay: Duration::from_millis(hedge_ms),
                 }
             } else {
-                HopPlan::FailoverOnly { primary_via_proxy }
-            }
-        }
-        RouteDecision::RacePreferProxy => {
-            // Under `ProxyMode::Foreign`, keep foreign hosts on the proxy leg
-            // unless the proxy actually fails with a transport error before
-            // headers: launching a 600ms concurrent direct leg lets nearby
-            // domestic CDN edges win with a 40ms 302 `/zh-cn` or `/zh-hans`
-            // geo-redirect and sentence `route_table` to Direct.
-            HopPlan::FailoverOnly {
-                primary_via_proxy: true,
-            }
-        }
-        RouteDecision::Direct => {
-            // Known CN hosts or learned direct hosts: stay fast single-leg,
-            // only failing over to proxy if direct dies at connect/timeout.
-            HopPlan::FailoverOnly {
-                primary_via_proxy: false,
-            }
-        }
-        RouteDecision::Proxy => {
-            // Known-blocked domains (google/github/youtube) must not bounce
-            // onto a blocked direct leg during a brief proxy blip.
-            if diting_env::env_knobs::is_known_proxy_domain(url) {
-                HopPlan::Single { via_proxy: true }
-            } else {
                 HopPlan::FailoverOnly {
-                    primary_via_proxy: true,
+                    primary_via_proxy: false,
                 }
             }
         }
+        RouteDecision::Direct => HopPlan::FailoverOnly {
+            primary_via_proxy: false,
+        },
+        RouteDecision::Proxy => HopPlan::FailoverOnly {
+            primary_via_proxy: true,
+        },
     }
 }
 
@@ -187,9 +164,7 @@ pub fn enforce_redirect_proxy_coherence(
     }
     if let Ok(parsed) = url::Url::parse(url) {
         if let Some(host) = parsed.host_str() {
-            if diting_env::routing::is_no_proxy_host(host)
-                || diting_env::routing::is_cn_direct_host(host)
-            {
+            if diting_env::routing::is_no_proxy_host(host) {
                 return plan;
             }
         }
@@ -254,6 +229,15 @@ pub fn record_hop_outcome(url: &str, plan: HopPlan, outcome_via_proxy: bool, ttf
     }
 }
 
+fn make_outcome<T>(value: T, via_proxy: bool, started: Instant, switched: bool) -> RaceOutcome<T> {
+    RaceOutcome {
+        value,
+        via_proxy,
+        ttfb_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+        switched,
+    }
+}
+
 /// Execute `primary_fut` with optional concurrent hedging after `hedge_delay`
 /// or immediate fallback to `make_backup` on failover-worthy errors.
 pub async fn race_or_failover<T, E, F1, F2>(
@@ -272,39 +256,22 @@ where
 
     let Some(delay) = hedge_delay else {
         return match primary_fut.await {
-            Ok(value) => Ok(RaceOutcome {
-                value,
-                via_proxy: primary_via_proxy,
-                ttfb_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                switched: false,
-            }),
+            Ok(v) => Ok(make_outcome(v, primary_via_proxy, started, false)),
             Err(e1) if should_failover(&e1) => {
                 let b_started = Instant::now();
-                match make_backup().await {
-                    Ok(value) => Ok(RaceOutcome {
-                        value,
-                        via_proxy: !primary_via_proxy,
-                        ttfb_ms: b_started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                        switched: true,
-                    }),
-                    Err(_) => Err(e1),
-                }
+                make_backup()
+                    .await
+                    .map(|v| make_outcome(v, !primary_via_proxy, b_started, true))
+                    .map_err(|_| e1)
             }
             Err(e1) => Err(e1),
         };
     };
 
-    // Phase 1: give the primary leg a head-start up to `delay`.
+    // Phase 1: primary leg head-start up to `delay`.
     let primary_early_err = tokio::select! {
         res = &mut primary_fut => match res {
-            Ok(value) => {
-                return Ok(RaceOutcome {
-                    value,
-                    via_proxy: primary_via_proxy,
-                    ttfb_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                    switched: false,
-                });
-            }
+            Ok(v) => return Ok(make_outcome(v, primary_via_proxy, started, false)),
             Err(e1) => Some(e1),
         },
         _ = tokio::time::sleep(delay) => None,
@@ -315,57 +282,30 @@ where
             return Err(e1);
         }
         let b_started = Instant::now();
-        return match make_backup().await {
-            Ok(value) => Ok(RaceOutcome {
-                value,
-                via_proxy: !primary_via_proxy,
-                ttfb_ms: b_started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                switched: true,
-            }),
-            Err(_) => Err(e1),
-        };
+        return make_backup()
+            .await
+            .map(|v| make_outcome(v, !primary_via_proxy, b_started, true))
+            .map_err(|_| e1);
     }
 
-    // Phase 2: primary stalled past `delay` — launch backup concurrently and
-    // take whichever leg produces `Ok` first.
+    // Phase 2: primary stalled past `delay` — race backup concurrently.
     let b_started = Instant::now();
     let backup_fut = make_backup();
     tokio::pin!(backup_fut);
 
     tokio::select! {
         res = &mut primary_fut => match res {
-            Ok(value) => Ok(RaceOutcome {
-                value,
-                via_proxy: primary_via_proxy,
-                ttfb_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                switched: false,
-            }),
-            Err(e1) => match backup_fut.await {
-                Ok(value) => Ok(RaceOutcome {
-                    value,
-                    via_proxy: !primary_via_proxy,
-                    ttfb_ms: b_started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                    switched: true,
-                }),
-                Err(_) => Err(e1),
-            },
+            Ok(v) => Ok(make_outcome(v, primary_via_proxy, started, false)),
+            Err(e1) => backup_fut
+                .await
+                .map(|v| make_outcome(v, !primary_via_proxy, b_started, true))
+                .map_err(|_| e1),
         },
         res = &mut backup_fut => match res {
-            Ok(value) => Ok(RaceOutcome {
-                value,
-                via_proxy: !primary_via_proxy,
-                ttfb_ms: b_started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                switched: true,
-            }),
-            Err(_) => match primary_fut.await {
-                Ok(value) => Ok(RaceOutcome {
-                    value,
-                    via_proxy: primary_via_proxy,
-                    ttfb_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                    switched: false,
-                }),
-                Err(e1) => Err(e1),
-            },
+            Ok(v) => Ok(make_outcome(v, !primary_via_proxy, b_started, true)),
+            Err(_) => primary_fut
+                .await
+                .map(|v| make_outcome(v, primary_via_proxy, started, false)),
         },
     }
 }
@@ -468,9 +408,14 @@ mod tests {
 
     #[test]
     fn plan_auto_hop_keeps_subresources_coherent_with_proxied_initiator() {
+        let init_host = "hedge-proxied-init.invalid";
+        let direct_cdn = "hedge-direct-cdn.invalid";
+        diting_env::route_table::note_proxy_win(init_host);
+        diting_env::route_table::note_route_win(direct_cdn, false, 20);
+
         let plan = plan_auto_hop_with_initiator(
-            "https://cdn-unknown.example.org/chunk.js",
-            Some("https://gemini.google.com/"),
+            "https://cdn-unknown.invalid/chunk.js",
+            Some(&format!("https://{init_host}/")),
             true,
             true,
         );
@@ -480,28 +425,29 @@ mod tests {
                 primary_via_proxy: true
             }
         );
-        let cn_plan = plan_auto_hop_with_initiator(
-            "https://g.alicdn.com/chunk.js",
-            Some("https://gemini.google.com/"),
+        let direct_plan = plan_auto_hop_with_initiator(
+            &format!("https://{direct_cdn}/chunk.js"),
+            Some(&format!("https://{init_host}/")),
             true,
             true,
         );
         assert_eq!(
-            cn_plan,
+            direct_plan,
             HopPlan::FailoverOnly {
                 primary_via_proxy: false
             }
         );
+        diting_env::route_table::note_route_win(init_host, false, 20);
     }
 
     #[test]
-    fn redirect_proxy_coherence_keeps_subsequent_foreign_hops_on_proxy() {
+    fn redirect_proxy_coherence_keeps_subsequent_hops_on_proxy() {
         let direct_plan = HopPlan::FailoverOnly {
             primary_via_proxy: false,
         };
         assert_eq!(
             enforce_redirect_proxy_coherence(
-                "https://www.microsoft.com/",
+                "https://www.example.com/",
                 direct_plan,
                 true,
                 true,
@@ -513,7 +459,7 @@ mod tests {
         );
         assert_eq!(
             enforce_redirect_proxy_coherence(
-                "https://www.microsoft.com/api",
+                "https://www.example.com/api",
                 HopPlan::Single { via_proxy: false },
                 true,
                 false,
@@ -521,17 +467,7 @@ mod tests {
             ),
             HopPlan::Single { via_proxy: true }
         );
-        // CN domestic and loopback/NO_PROXY targets stay direct.
-        assert_eq!(
-            enforce_redirect_proxy_coherence(
-                "https://www.baidu.com/",
-                direct_plan,
-                true,
-                true,
-                true,
-            ),
-            direct_plan
-        );
+        // Loopback/NO_PROXY targets stay direct.
         assert_eq!(
             enforce_redirect_proxy_coherence(
                 "http://127.0.0.1:8080/next",
@@ -545,7 +481,7 @@ mod tests {
         // Without a prior proxied hop, the original plan is untouched.
         assert_eq!(
             enforce_redirect_proxy_coherence(
-                "https://www.microsoft.com/",
+                "https://www.example.com/",
                 direct_plan,
                 false,
                 true,

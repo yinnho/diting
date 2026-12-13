@@ -310,6 +310,46 @@ pub fn spawn_async_op(
     true
 }
 
+/// Panic-unwind-safe RAII guard around `v8::Isolate::enter()` / `exit()`.
+/// Guarantees TLS isolate entry stays balanced even if a callback or closure
+/// panics, preventing `Disposing the isolate that is entered by a thread`.
+pub(super) struct IsolateEnterGuard(*mut v8::Isolate);
+
+impl IsolateEnterGuard {
+    #[inline]
+    pub(super) fn new(isolate: &mut v8::OwnedIsolate) -> Self {
+        let ptr: *mut v8::Isolate = &mut **isolate;
+        // SAFETY: `isolate` outlives this stack guard; `Drop` calls `exit()`.
+        unsafe { (*ptr).enter() };
+        Self(ptr)
+    }
+}
+
+impl Drop for IsolateEnterGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: paired 1:1 with `IsolateEnterGuard::new`.
+        unsafe { (*self.0).exit() };
+    }
+}
+
+struct ActiveJsGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> ActiveJsGuard<'a> {
+    #[inline]
+    fn new(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for ActiveJsGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// A bare V8 isolate driven by our loop. Single-threaded by design, like
 /// everything that lives next to an isolate.
 pub struct Vm {
@@ -532,16 +572,13 @@ impl Vm {
             );
             self.inspector = Some(bridge);
         }
-        self.active_js
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         let res = {
+            let _active = ActiveJsGuard::new(&self.active_js);
             let bridge = self.inspector.as_ref().expect("just created");
             let r = bridge.dispatch(call_id, message);
             bridge.drain_interrupt_queue();
             r
         };
-        self.active_js
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         if self
             .cdp_terminated
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -593,13 +630,12 @@ impl Vm {
         let state = set.state();
         self.isolate
             .set_slot::<crate::webidl::OpStateSlot>(state.clone());
-        unsafe { self.isolate.enter() };
         {
+            let _enter = IsolateEnterGuard::new(&mut self.isolate);
             v8::scope_with_context!(cs, &mut self.isolate, &self.context);
             let global = cs.get_current_context().global(cs);
             set.install_onto(cs, global);
         }
-        unsafe { self.isolate.exit() };
         self.ops = Some(set);
         state
     }
@@ -628,8 +664,8 @@ impl Vm {
         let state = set.state();
         self.isolate
             .set_slot::<crate::webidl::OpStateSlot>(state.clone());
-        unsafe { self.isolate.enter() };
         {
+            let _enter = IsolateEnterGuard::new(&mut self.isolate);
             v8::scope_with_context!(cs, &mut self.isolate, &self.context);
             let mut target = cs.get_current_context().global(cs);
             for seg in path {
@@ -645,7 +681,6 @@ impl Vm {
             }
             set.install_onto(cs, target);
         }
-        unsafe { self.isolate.exit() };
         self.ops = Some(set);
         state
     }
@@ -654,10 +689,8 @@ impl Vm {
     /// isolate-level faces (near-heap-limit guard family) go through here.
     /// The closure must not run JS and must not stash the reference.
     pub fn with_isolate<R>(&mut self, f: impl FnOnce(&mut v8::OwnedIsolate) -> R) -> R {
-        unsafe { self.isolate.enter() };
-        let out = f(&mut self.isolate);
-        unsafe { self.isolate.exit() };
-        out
+        let _enter = IsolateEnterGuard::new(&mut self.isolate);
+        f(&mut self.isolate)
     }
 
     /// Install the module machinery: the map goes in the isolate slot,
@@ -713,29 +746,31 @@ impl Vm {
                         // Enter/exit per registration — see eval_string;
                         // awaits between passes mean the TLS slot cannot be
                         // held across the whole drive.
-                        unsafe { isolate.enter() };
-                        let r = {
-                            v8::scope_with_context!(cs, isolate, context);
-                            load.register(cs, &item)
+                        let err = {
+                            let _enter = IsolateEnterGuard::new(isolate);
+                            let r = {
+                                v8::scope_with_context!(cs, isolate, context);
+                                load.register(cs, &item)
+                            };
+                            r.err().map(|e| module_error_to_eval(isolate, context, e))
                         };
-                        let err = r.err().map(|e| module_error_to_eval(isolate, context, e));
-                        unsafe { isolate.exit() };
                         if let Some(e) = err {
                             return Poll::Ready(Err(e));
                         }
                     }
                     Poll::Ready(None) => {
                         let root = load.root_module_id().expect("root registered before Done");
-                        unsafe { isolate.enter() };
-                        let r = {
-                            v8::scope_with_context!(cs, isolate, context);
-                            map.instantiate_module(cs, root)
+                        let outcome = {
+                            let _enter = IsolateEnterGuard::new(isolate);
+                            let r = {
+                                v8::scope_with_context!(cs, isolate, context);
+                                map.instantiate_module(cs, root)
+                            };
+                            match r {
+                                Ok(()) => Ok(root),
+                                Err(e) => Err(module_error_to_eval(isolate, context, e)),
+                            }
                         };
-                        let outcome = match r {
-                            Ok(()) => Ok(root),
-                            Err(e) => Err(module_error_to_eval(isolate, context, e)),
-                        };
-                        unsafe { isolate.exit() };
                         return Poll::Ready(outcome);
                     }
                 }
@@ -774,13 +809,37 @@ impl Vm {
             .get_slot::<ModuleSlot>()
             .cloned()
             .expect("Vm::install_modules runs before module evaluation");
-        unsafe { self.isolate.enter() };
-        let fut = {
+        let _enter = IsolateEnterGuard::new(&mut self.isolate);
+        v8::scope_with_context!(cs, &mut self.isolate, &self.context);
+        map.mod_evaluate(cs, id)
+    }
+
+    /// Extract the uncaught V8 exception from a module that settled in
+    /// `v8::ModuleStatus::Errored`, removing any duplicate queued unhandled
+    /// rejection for the same exception value.
+    pub fn take_module_evaluation_exception(
+        &mut self,
+        id: ModuleId,
+    ) -> Option<v8::Global<v8::Value>> {
+        let map = self.isolate.get_slot::<ModuleSlot>().cloned()?;
+        let handle = map.get_handle(id)?;
+        let rej_slot = self.isolate.get_slot::<RejectionSlot>().cloned();
+        let exc = {
+            let _enter = IsolateEnterGuard::new(&mut self.isolate);
             v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-            map.mod_evaluate(cs, id)
+            let module = v8::Local::new(cs, handle);
+            if module.get_status() != v8::ModuleStatus::Errored {
+                return None;
+            }
+            v8::Global::new(cs, module.get_exception())
         };
-        unsafe { self.isolate.exit() };
-        fut
+        if let Some(rej_slot) = rej_slot {
+            rej_slot
+                .borrow_mut()
+                .pending
+                .retain(|(_, reason)| reason != &exc);
+        }
+        Some(exc)
     }
 
     /// True while a static module evaluation (TLA) is in flight — the
@@ -809,12 +868,11 @@ impl Vm {
         let Some(map) = self.isolate.get_slot::<ModuleSlot>().cloned() else {
             return Ok(());
         };
-        unsafe { self.isolate.enter() };
         let r = {
+            let _enter = IsolateEnterGuard::new(&mut self.isolate);
             v8::scope_with_context!(cs, &mut self.isolate, &self.context);
             map.poll_progress(cx, cs)
         };
-        unsafe { self.isolate.exit() };
         r.map_err(|e| match e {
             ModuleEvalError::Terminated => LoopError::Terminated,
             ModuleEvalError::Threw(m) => LoopError::TickThrew(m),
@@ -876,15 +934,13 @@ impl Vm {
             inspector,
             ..
         } = self;
-        active_js.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _active = ActiveJsGuard::new(active_js);
         // Enter/exit discipline — see eval_string.
-        unsafe { isolate.enter() };
+        let _enter = IsolateEnterGuard::new(isolate);
         let result = execute_script_impl(isolate, context, name, source);
         if let Some(ref bridge) = inspector {
             bridge.drain_interrupt_queue();
         }
-        unsafe { isolate.exit() };
-        active_js.store(false, std::sync::atomic::Ordering::SeqCst);
         result
     }
 
@@ -895,13 +951,9 @@ impl Vm {
     pub fn with_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R) -> R {
         let isolate = &mut self.isolate;
         // Enter/exit discipline — see eval_string.
-        unsafe { isolate.enter() };
-        let out = {
-            v8::scope_with_context!(cs, isolate, &self.context);
-            f(cs)
-        };
-        unsafe { isolate.exit() };
-        out
+        let _enter = IsolateEnterGuard::new(isolate);
+        v8::scope_with_context!(cs, isolate, &self.context);
+        f(cs)
     }
 
     /// One loop pass: drive async op futures (completions enter the
@@ -945,18 +997,24 @@ impl Vm {
         }
         // Enter/exit discipline — see eval_string. The early-return on a
         // parked batch must NOT skip the exit, so the drain moves inside.
-        unsafe { self.isolate.enter() };
-        // Pre-phase: drain foreground tasks (same law as poll_event_loop —
-        // the sync embedder parks between polls, so every queued post runs
-        // now or never).
-        let _ran_fg = crate::foreground::drain(&self.fg);
-        let delivered = self.deliver_round();
-        if delivered.is_ok() {
-            self.drain_microtasks();
-            self.dispatch_rejections()?;
-        }
-        unsafe { self.isolate.exit() };
-        delivered
+        let (delivered, rej_res) = {
+            let _enter = IsolateEnterGuard::new(&mut self.isolate);
+            // Pre-phase: drain foreground tasks (same law as poll_event_loop —
+            // the sync embedder parks between polls, so every queued post runs
+            // now or never).
+            let _ran_fg = crate::foreground::drain(&self.fg);
+            let delivered = self.deliver_round();
+            let rej_res = if delivered.is_ok() {
+                self.drain_microtasks();
+                self.dispatch_rejections()
+            } else {
+                Ok(())
+            };
+            (delivered, rej_res)
+        };
+        let d = delivered?;
+        rej_res?;
+        Ok(d)
     }
 
     /// The reactor face (10d): one pass driven by the CALLER's waker. Op
@@ -983,19 +1041,25 @@ impl Vm {
         crate::foreground::set_waker(&self.fg, cx.waker());
         self.poll_modules(cx)?;
         // Enter/exit discipline — see eval_string. The early-return on a
-        // parked batch must NOT skip the exit, so the drain moves inside.
-        unsafe { self.isolate.enter() };
-        // Pre-phase: drain foreground tasks (deno poll_event_loop phase 0).
-        // Runs BEFORE any delivery — an async wasm compile resolving here is
-        // what unblocks the promises this pass is about to settle.
-        let _ran_fg = crate::foreground::drain(&self.fg);
-        let delivered = self.deliver_round();
-        if delivered.is_ok() {
-            self.drain_microtasks();
-            self.dispatch_rejections()?;
-        }
-        unsafe { self.isolate.exit() };
+        // parked batch or rejection dispatch must NEVER skip `isolate.exit()`,
+        // or `OwnedIsolate::drop` will hit `Disposing the isolate that is entered by a thread`.
+        let (delivered, rej_res) = {
+            let _enter = IsolateEnterGuard::new(&mut self.isolate);
+            // Pre-phase: drain foreground tasks (deno poll_event_loop phase 0).
+            // Runs BEFORE any delivery — an async wasm compile resolving here is
+            // what unblocks the promises this pass is about to settle.
+            let _ran_fg = crate::foreground::drain(&self.fg);
+            let delivered = self.deliver_round();
+            let rej_res = if delivered.is_ok() {
+                self.drain_microtasks();
+                self.dispatch_rejections()
+            } else {
+                Ok(())
+            };
+            (delivered, rej_res)
+        };
         let delivered = delivered?;
+        rej_res?;
         let pending_rejections = self
             .isolate
             .get_slot::<RejectionSlot>()
@@ -1153,10 +1217,8 @@ impl Vm {
         // shell shape), flipping the entry back before our scopes open is
         // on us; ContextScope::new checks TLS current, not ownership.
         // Balanced around the whole call, callbacks included.
-        unsafe { isolate.enter() };
-        let result = eval_string_impl(isolate, context, source);
-        unsafe { isolate.exit() };
-        result
+        let _enter = IsolateEnterGuard::new(isolate);
+        eval_string_impl(isolate, context, source)
     }
 }
 
@@ -1666,5 +1728,21 @@ mod shrink_tests {
         let h = vm.heap_statistics();
         assert!(h.used_heap_size() <= h.total_heap_size());
         assert!(h.total_heap_size() > 0);
+    }
+
+    /// RAII IsolateEnterGuard pin: a Rust panic inside `with_scope` must exit
+    /// the isolate during stack unwind so `OwnedIsolate::drop` never hits
+    /// `Disposing the isolate that is entered by a thread`.
+    #[test]
+    fn panic_inside_with_scope_unwinds_and_drops_cleanly() {
+        let mut vm = Vm::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vm.with_scope(|_scope| {
+                panic!("simulated host callback panic");
+            });
+        }));
+        assert!(caught.is_err());
+        assert_eq!(vm.eval_string("40 + 2").unwrap(), "42");
+        drop(vm);
     }
 }

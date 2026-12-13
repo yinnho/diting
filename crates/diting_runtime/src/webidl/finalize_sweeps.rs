@@ -653,12 +653,29 @@ unsafe extern "C" fn cb_install_all(info: *const FunctionCallbackInfo) {
     let Some((_, p)) = get_proto(scope, global, "HTMLAllCollection") else {
         return;
     };
-    let Ok(u_obj) = Local::<v8::Object>::try_from(args.get(0)) else {
-        return;
-    };
+    let (u_obj, factory_val): (Local<v8::Object>, Local<v8::Value>) =
+        if args.length() >= 2 && args.get(0).is_object() {
+            let Ok(u) = Local::<v8::Object>::try_from(args.get(0)) else {
+                return;
+            };
+            (u, args.get(1))
+        } else {
+            let Some(mk_fn) = read_patch_slot(scope, args.data())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return;
+            };
+            let Some(u) = mk_fn
+                .call(scope, global.into(), &[])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            (u, mk_fn.into())
+        };
     let st = v8::Array::new(scope, 5);
     st.set_index(scope, 0, u_obj.into());
-    st.set_index(scope, 1, args.get(1));
+    st.set_index(scope, 1, factory_val);
     let wk = v8::String::new(scope, "WeakMap").unwrap();
     if let Some(wm_ctor) = global
         .get(scope, wk.into())
@@ -1098,8 +1115,17 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         }
     }
 
-    // 9. Expose native __diting_install_all for JsRuntime::new (%GetUndetectable).
-    if let Some(ia) = make_native_fn(scope, cb_install_all, "__diting_install_all", 1, None) {
+    // 9. Expose native __diting_install_all with a snapshot-baked undetectable
+    // factory so JsRuntime::new never toggles --allow-natives-syntax at runtime.
+    let mk_slot = {
+        v8::tc_scope!(let tc, scope);
+        let src = v8::String::new(tc, "(function(){return %GetUndetectable();})").unwrap();
+        v8::Script::compile(tc, src, None)
+            .and_then(|s| s.run(tc))
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .map(|mk_fn| alloc_patch_slot(tc, global, mk_fn.into()))
+    };
+    if let Some(ia) = make_native_fn(scope, cb_install_all, "__diting_install_all", 0, mk_slot) {
         let ik = v8::String::new(scope, "__diting_install_all").unwrap();
         let _ =
             global.define_own_property(scope, ik.into(), ia.into(), PropertyAttribute::DONT_ENUM);

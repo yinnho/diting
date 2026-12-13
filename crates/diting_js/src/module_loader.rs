@@ -99,11 +99,9 @@ pub struct DitingModuleLoader {
     /// Document import maps, shared with JsState and the runtime so parser
     /// scripts, dynamically inserted maps and this loader all see one map.
     pub(crate) import_map: Rc<RefCell<ImportMap>>,
-    /// Blob bodies mirrored from JS `URL.createObjectURL` (blob URL → bytes +
-    /// MIME), shared with JsState. The JS-side `__blobObjs` table is
-    /// unreachable from here, so createObjectURL mirrors each entry in via
-    /// `op_blob_register` and `import("blob:…")` resolves through this map.
-    pub blob_store: Rc<RefCell<crate::ops::BlobStoreMap>>,
+    /// Lossless cross-Isolate `blob:` URL registry shared across the main Page
+    /// Isolate and all Dedicated/Nested Worker Isolates (`v0.15.0`).
+    pub blob_store: diting_runtime::worker_bridge::SharedBlobRegistry,
     /// The page's context `HttpClient` (handles both plain and stealth pages,
     /// cookies, redirects, and auto-proxy routing). `None` only in standalone
     /// `JsRuntime` unit tests with no owning page.
@@ -119,7 +117,7 @@ impl DitingModuleLoader {
 
     pub fn with_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
         let import_map = Rc::new(RefCell::new(ImportMap::default()));
-        let blob_store = Rc::new(RefCell::new(HashMap::new()));
+        let blob_store = diting_runtime::worker_bridge::SharedBlobRegistry::new();
         Self::with_proxy_and_import_map(base_url, proxy_url, import_map, blob_store)
     }
 
@@ -127,7 +125,7 @@ impl DitingModuleLoader {
         base_url: &str,
         proxy_url: Option<String>,
         import_map: Rc<RefCell<ImportMap>>,
-        blob_store: Rc<RefCell<crate::ops::BlobStoreMap>>,
+        blob_store: diting_runtime::worker_bridge::SharedBlobRegistry,
     ) -> Self {
         DitingModuleLoader {
             base_url: base_url.to_string(),
@@ -524,30 +522,29 @@ fn data_module_source(
     )
 }
 
-/// Resolve a `blob:` module from the Rust-side mirror of
-/// `URL.createObjectURL`. Same MIME gate as data: (Chrome refuses blob
-/// modules whose type does not match the requested module type), and a
-/// revoked or unknown URL is a catchable rejection.
+/// Resolve a `blob:` module from the shared cross-Isolate `SharedBlobRegistry`.
+/// Same MIME gate as data: (Chrome refuses blob modules whose type does not
+/// match the requested module type), and a revoked or unknown URL is a
+/// catchable rejection.
 fn blob_module_source(
     _module_specifier: &ModuleSpecifier,
     url: &str,
-    blob_store: &RefCell<HashMap<String, (Vec<u8>, String)>>,
+    blob_store: &diting_runtime::worker_bridge::SharedBlobRegistry,
     module_type: RequestedModuleType,
 ) -> Result<ModuleSource, ModuleLoaderError> {
-    let entry = blob_store.borrow().get(url).cloned();
-    let (bytes, mime) = entry.ok_or_else(|| {
+    let entry = blob_store.get(url).ok_or_else(|| {
         io_err(format!(
             "Failed to fetch module {}: blob URL not found (revoked or never created)",
             url
         ))
     })?;
-    let code = String::from_utf8_lossy(&bytes).into_owned();
+    let code = String::from_utf8_lossy(&entry.bytes).into_owned();
     validate_and_synthesize_module_source(
         url,
         CachedModuleEntry {
             code,
             final_url: url.to_string(),
-            content_type: mime,
+            content_type: entry.mime,
         },
         module_type,
     )

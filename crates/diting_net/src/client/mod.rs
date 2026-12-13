@@ -187,6 +187,10 @@ pub struct Response {
     pub request_headers: HashMap<String, String>,
     /// True when this response was served from the bounded in-memory HTTP cache.
     pub from_cache: bool,
+    /// True when the final wire hop of this response was delivered via the
+    /// upstream proxy leg (explicit proxy, auto-proxy, hedge winner, or
+    /// failover). `false` for direct wire hops and synthesized responses.
+    pub via_proxy: bool,
 }
 
 impl Response {
@@ -321,7 +325,7 @@ impl HttpClient {
             client: tokio::sync::OnceCell::new(),
             direct_client: tokio::sync::OnceCell::new(),
             auto_proxy_client: tokio::sync::OnceCell::new(),
-            proxy_url: proxy_url.map(|s| s.to_string()),
+            proxy_url: proxy_url.map(diting_env::env_knobs::normalize_proxy_url),
             cookie_jar,
             user_agent: RwLock::new(
                 std::env::var("DITING_UA")
@@ -1153,6 +1157,7 @@ impl HttpClient {
                                     redirect_hops,
                                     request_headers: wire_headers,
                                     from_cache: false,
+                                    via_proxy: false,
                                 });
                             }
                             InterceptResolution::Fail { reason } => {
@@ -1366,6 +1371,7 @@ impl HttpClient {
                 redirect_hops,
                 request_headers: wire_headers,
                 from_cache: false,
+                via_proxy: actual_via_proxy,
             };
             if is_plain_get {
                 self.cache_store(

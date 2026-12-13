@@ -10,13 +10,12 @@ use diting_dom::DomTree;
 
 impl JsRuntime {
     pub fn set_cookie_jar(&self, jar: std::sync::Arc<diting_net::CookieJar>) {
+        self.worker_supervisor
+            .update_env(|e| e.cookie_jar = Some(jar.clone()));
         self.state.borrow_mut().cookie_jar = Some(jar);
     }
 
     /// Parse and merge an inline document import map (upstream 34373c3).
-    /// Rules which would alter already-observed module resolutions are
-    /// discarded while unrelated new rules remain available, matching
-    /// Chromium's multiple-map model.
     pub fn add_import_map(&self, source: &str, base_url: &str) -> Result<(), String> {
         let map = crate::import_map::ImportMap::parse(source, base_url)?;
         self.state
@@ -29,14 +28,12 @@ impl JsRuntime {
     }
 
     pub fn set_http_client(&self, client: std::sync::Arc<diting_net::HttpClient>) {
+        self.worker_supervisor
+            .update_env(|e| e.http_client = Some(client.clone()));
         self.module_loader.set_http_client(client.clone());
         self.state.borrow_mut().http_client = Some(client);
     }
 
-    /// Pre-populate the per-document ES module cache (used after parallel
-    /// `<script type=module>` and `<link rel=modulepreload>` prefetch so
-    /// subsequent `import` / `import()` edges resolve without duplicate wire
-    /// fetches).
     pub fn seed_module_cache(&self, url: String, code: String) {
         self.module_loader.seed_cache(url, code);
     }
@@ -73,16 +70,7 @@ impl JsRuntime {
         self.module_loader.clear_cache();
         let mut st = self.state.borrow_mut();
         st.dom = Some(dom);
-        // The xpath snapshot cache keys on (mutation epoch, root NodeId) —
-        // both collide across documents: a fresh tree restarts its epoch at
-        // small values and the document node is always slot 0. Drop it with
-        // the rest of the per-document state below.
         *st.xpath_snapshot_cache.borrow_mut() = None;
-        // New document: the previous page's scroll offset and image bodies
-        // mean nothing here (stale URLs would simply miss, but they'd hold
-        // memory until the entry cap evicts them). Transitions must be
-        // cleared outright: their node ids are per-document, and the new
-        // document reuses the same id space.
         #[cfg(feature = "screenshot")]
         {
             st.scroll_offset = (0.0, 0.0);
@@ -92,7 +80,7 @@ impl JsRuntime {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // used by suspend_js/resume_js lifecycle tests
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn take_dom(&self) -> Option<DomTree> {
         self.state.borrow_mut().dom.take()
     }
@@ -102,15 +90,6 @@ impl JsRuntime {
         state.dom.as_ref().map(f)
     }
 
-    /// Read access to the shared JS state (scroll offset mirror, image byte
-    /// table, viewport) for the band-paint frame paths. The closure must not
-    /// re-enter the runtime (same contract as `with_dom`).
-    /// document.currentScript's backing slot, written by the Rust script
-    /// runner around each parser script's eval. The typed face replaces
-    /// string-injected `globalThis.__currentScriptNid=…` evals — two full
-    /// script compilations per parser script just to poke one integer.
-    /// JS-side bracketing (dynamic scripts) and the getter read it through
-    /// op_current_script_swap/get; one store, no dual state.
     pub fn set_current_script(&self, nid: u32) {
         let state = self.state.borrow();
         *state.current_script.borrow_mut() = nid;
@@ -121,9 +100,6 @@ impl JsRuntime {
         f(&state)
     }
 
-    /// Mutating variant of [`with_state`]. Field writes that affect layout
-    /// (e.g. the image byte table) must also drop `layout_cache` —
-    /// `ops::store_image_bytes` already does.
     #[cfg(feature = "screenshot")]
     pub fn with_state_mut<R>(&self, f: impl FnOnce(&mut JsState) -> R) -> R {
         let mut state = self.state.borrow_mut();
@@ -134,22 +110,14 @@ impl JsRuntime {
         self.state.borrow().document.set_url(url);
     }
 
-    /// Commit this realm onto the page's document. Called after
-    /// construction (`__diting_init` has already run) so the swap matches
-    /// the old setter order: page scripts see the attached document, the
-    /// constructor's blank one does not leak out.
     pub fn attach_document(&self, document: std::rc::Rc<crate::Document>) {
         self.state.borrow_mut().document = document;
     }
 
-    /// Record the page's layout posture on a realm that has not painted yet.
-    /// `init_js` calls this after construction, so the direct-runtime default
-    /// (`OnDemand`) never reaches a `Page`.
     pub fn adopt_layout_policy(&self, policy: crate::LayoutPolicy) {
         self.state.borrow_mut().adopt_layout_policy(policy);
     }
 
-    /// Change the posture of a live realm and drop any memoized box tree.
     pub fn set_layout_policy(&self, policy: crate::LayoutPolicy) {
         self.state.borrow_mut().set_layout_policy(policy);
     }
@@ -158,9 +126,6 @@ impl JsRuntime {
         self.state.borrow().set_scrollbars_hidden(hidden);
     }
 
-    /// Take the session-history jump page JS queued (history.back/forward/
-    /// go crossing a document boundary) — an absolute entry index.
-    /// Non-consuming peek at [`Self::take_pending_history_jump`].
     pub fn has_pending_history_jump(&self) -> bool {
         self.state.borrow().pending_history_jump.is_some()
     }
@@ -169,15 +134,10 @@ impl JsRuntime {
         self.state.borrow_mut().pending_history_jump.take()
     }
 
-    /// Set the document's character encoding (WHATWG canonical name). Backs
-    /// `document.characterSet` and the `<a>`/`<area>` URL query encoding
-    /// override for legacy-charset documents.
     pub fn set_encoding(&self, encoding: &str) {
         self.state.borrow().document.set_encoding(encoding);
     }
 
-    /// Set the main response's MIME type (lowercased, no parameters). Backs
-    /// `document.contentType`. Empty = no Content-Type was delivered.
     pub fn set_content_type(&self, content_type: &str) {
         self.state.borrow().document.set_content_type(content_type);
     }
@@ -186,20 +146,17 @@ impl JsRuntime {
         self.state.borrow().document.set_title(title);
     }
 
-    /// Set the source document URL exposed as `document.referrer`
-    /// (navigation referrer semantics, upstream edb1785).
     pub fn set_referrer(&self, referrer: &str) {
         self.state.borrow().document.set_referrer(referrer);
     }
 
-    /// Set the Referrer Policy the main response delivered via its
-    /// `Referrer-Policy` header; it establishes the document's policy
-    /// outright, beating any <meta name=referrer> in the markup.
     pub fn set_referrer_policy(&self, policy: &str) {
         self.state.borrow().document.set_referrer_policy(policy);
     }
 
     pub fn set_blocked_urls(&self, patterns: Vec<String>) {
+        self.worker_supervisor
+            .update_env(|e| e.blocked_urls = patterns.clone());
         self.state.borrow_mut().blocked_urls = patterns;
     }
 
@@ -266,10 +223,14 @@ impl JsRuntime {
     }
 
     pub fn set_bypass_service_worker(&self, bypass: bool) {
+        self.worker_supervisor
+            .update_env(|e| e.bypass_service_worker = bypass);
         self.state.borrow().bypass_service_worker.set(bypass);
     }
 
     pub fn set_cache_disabled(&self, disabled: bool) {
+        self.worker_supervisor
+            .update_env(|e| e.cache_disabled = disabled);
         self.state.borrow().cache_disabled.set(disabled);
     }
 
@@ -286,17 +247,10 @@ impl JsRuntime {
         self.state.borrow().sw_registrations.replace(regs);
     }
 
-    /// External stylesheet bodies (absolute URL → CSS text) fetched during
-    /// navigation. The layout pipeline joins them into the cascade
-    /// (getComputedStyle/gBCR see the authored styles) and
-    /// `document.styleSheets` builds its rule lists from them.
     pub fn set_ext_sheets(&self, sheets: std::collections::HashMap<String, String>) {
         *self.state.borrow_mut().ext_sheets.borrow_mut() = sheets;
     }
 
-    /// Hand off document-scoped `<link rel="preload" as="script">` and parser
-    /// script background fetches into the realm so `<link rel="preload">` and
-    /// dynamic `<script src>` reuse the t=0 download instead of re-fetching.
     pub fn set_document_script_preloads(
         &self,
         preloads: std::collections::HashMap<
@@ -311,10 +265,6 @@ impl JsRuntime {
             .borrow_mut() = preloads;
     }
 
-    /// Append real per-request fetch timings for the JS resource-timing
-    /// buffer (#126). Called from the navigation pipeline as stylesheet
-    /// and script fetches complete; the page's fetch/XHR shims record
-    /// their own entries in-page, in the resource clock directly.
     pub fn push_resource_timings(&self, recs: Vec<crate::ops::ResourceTimingRecord>) {
         self.state
             .borrow_mut()
@@ -327,63 +277,39 @@ impl JsRuntime {
         self.state.borrow_mut().pending_navigation.take()
     }
 
-    /// Non-consuming peek at [`Self::take_pending_navigation`]: a settle loop
-    /// asks this before paying for a drain attempt, so quiet pages never
-    /// enter the navigation path at all.
     pub fn has_pending_navigation(&self) -> bool {
         self.state.borrow().pending_navigation.is_some()
     }
 
-    /// Whether page JS ran `document.write()` since the last drain (see
-    /// `JsState::pending_write_nav`).
     pub fn take_pending_write_nav(&self) -> bool {
         self.state.borrow_mut().pending_write_nav.replace(false)
     }
 
-    /// Whether any dynamic `<script src>` fetch is still in flight. Dynamic
-    /// scripts ride the op-level client cache, invisible to the page-level
-    /// http_client's active_requests() counter, so the settle loop asks here
-    /// before cutting a page short at its fast-path deadline (upstream
-    /// a6bb741).
     pub fn has_pending_dynamic_scripts(&self) -> bool {
         self.state.borrow().dynamic_script_fetches.get() > 0
     }
 
-    /// An ES `import()` whose graph is still loading or evaluating. The
-    /// module loader's fetches are not `__inflightFetches` and not the
-    /// classic `<script src>` counter, so a settle probe that only looks
-    /// at those two reports a SPA shell as quiet while the route chunk is
-    /// still on the wire (Arco's `/vue/component/table`).
     pub fn has_pending_dynamic_imports(&self) -> bool {
         self.runtime.has_pending_dynamic_imports()
     }
 
-    /// Classic dynamic scripts and ES `import()` graphs. Either one means
-    /// the page still owes a chunk; a shell read before it lands is the
-    /// nav, not the document.
     pub fn has_pending_module_load(&self) -> bool {
-        self.has_pending_dynamic_scripts() || self.has_pending_dynamic_imports()
+        self.has_pending_dynamic_scripts()
+            || self.has_pending_dynamic_imports()
+            || self.worker_supervisor.has_active_work()
     }
 
-    /// Monotonic counter of completed or failed script-initiated network
-    /// requests (`fetch()` / `XMLHttpRequest`) on this realm. Used by
-    /// `Page::wait_dom_stable` to reset the DOM quiet window when a background
-    /// response lands right before its state commit mutates the DOM.
     pub fn network_activity_epoch(&self) -> u64 {
         self.state.borrow().network_response_body_counter
+            + self.worker_supervisor.network_activity_epoch()
     }
 
-    /// Drain queued console calls (level, message, page URL at log time)
-    /// captured by `op_console_msg`. The CDP layer turns each into a
-    /// `Runtime.consoleAPICalled` event.
     pub fn take_pending_console_calls(&self) -> Vec<(String, String, String)> {
-        std::mem::take(&mut self.state.borrow_mut().pending_console_calls)
+        let mut out = std::mem::take(&mut self.state.borrow_mut().pending_console_calls);
+        out.extend(self.worker_supervisor.drain_console_calls());
+        out
     }
 
-    /// Session-side dialog policy for window.confirm/prompt (see
-    /// `JsState::dialog_accept`). `prompt_text` is what prompt() returns when
-    /// accepted; None leaves the stored text unchanged so callers can flip
-    /// the answer without retyping it.
     pub fn set_dialog_policy(&self, accept: bool, prompt_text: Option<String>) {
         let mut state = self.state.borrow_mut();
         state.dialog_accept = accept;
@@ -392,13 +318,11 @@ impl JsRuntime {
         }
     }
 
-    /// Current dialog policy: (accept, prompt_text).
     pub fn dialog_policy(&self) -> (bool, Option<String>) {
         let state = self.state.borrow();
         (state.dialog_accept, state.dialog_prompt_text.clone())
     }
 
-    /// Arm or disarm interactive CDP dialog interception on this realm.
     pub fn set_dialog_intercept(
         &self,
         tx: Option<tokio::sync::mpsc::UnboundedSender<crate::ops::DialogPause>>,
@@ -406,44 +330,51 @@ impl JsRuntime {
         self.state.borrow_mut().dialog_intercept = tx;
     }
 
-    /// Scope `localStorage` to a named partition (CDP BrowserContext isolation).
     pub fn set_storage_partition(&self, partition: Option<String>) {
+        self.worker_supervisor
+            .update_env(|e| e.storage_partition = partition.clone());
         self.state.borrow_mut().storage_partition = partition;
     }
 
-    /// Wire up the interception channel without enabling interception.
-    /// Use set_intercept_enabled separately. The two were entangled before
-    /// and every navigation auto-enabled interception, which made
-    /// `fetch()` from page JS hang forever waiting for a CDP client to
-    /// answer Fetch.requestPaused events that the client never asked for.
+    pub fn set_worker_isolate_hook(&self, hook: Option<crate::runtime::WorkerIsolateHook>) {
+        self.worker_supervisor.set_isolate_hook(hook);
+    }
+
+    pub fn eval_in_worker(
+        &self,
+        wid: &str,
+        expr: String,
+        is_call: bool,
+        args_json: String,
+        await_promise: bool,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<String, String>>, String> {
+        self.worker_supervisor
+            .eval_in_worker(wid, expr, is_call, args_json, await_promise)
+    }
+
     pub fn set_intercept_tx(
         &self,
         tx: tokio::sync::mpsc::UnboundedSender<crate::ops::InterceptedRequest>,
     ) {
+        self.worker_supervisor
+            .update_env(|e| e.intercept_tx = Some(tx.clone()));
         let mut state = self.state.borrow_mut();
         state.intercept_tx = Some(tx);
     }
 
-    /// Enable/disable interception for the wired channel. Kept separate from
-    /// `set_intercept_tx` on purpose: the two were entangled once and every
-    /// navigation auto-enabled interception, which made `fetch()` from page JS
-    /// hang forever waiting for a CDP client to answer Fetch.requestPaused
-    /// events the client never asked for. The CDP bridge now drives both —
-    /// but only after the client explicitly calls Fetch.enable.
     pub fn set_intercept_enabled(&self, enabled: bool) {
+        self.worker_supervisor
+            .update_env(|e| e.intercept_enabled = enabled);
         let mut state = self.state.borrow_mut();
         state.intercept_enabled = enabled;
     }
 
-    /// Attach the owning page's passive network-observer registry, so
-    /// script-initiated fetch()/XHR requests fire its on_request/on_response
-    /// callbacks (upstream #408). None detaches (bare runtimes).
     pub fn set_callbacks(&self, callbacks: std::sync::Arc<diting_net::CallbackRegistry>) {
+        self.worker_supervisor
+            .update_env(|e| e.callbacks = Some(callbacks.clone()));
         self.state.borrow_mut().callbacks = Some(callbacks);
     }
 
-    /// Retained response body for a script-initiated request, keyed by its
-    /// `fetch-{N}` id. See `JsState::network_response_bodies`.
     pub fn get_network_response_body(
         &self,
         request_id: &str,
@@ -453,6 +384,7 @@ impl JsRuntime {
             .network_response_bodies
             .get(request_id)
             .cloned()
+            .or_else(|| self.worker_supervisor.get_response_body(request_id))
     }
 
     pub fn clear_network_response_bodies(&self) {
@@ -460,20 +392,21 @@ impl JsRuntime {
         state.network_response_bodies.clear();
         state.network_response_body_order.clear();
         state.network_response_body_bytes = 0;
+        self.worker_supervisor.clear_response_bodies();
     }
 
-    /// Drain network events recorded for script-initiated requests into the
-    /// owning Page's event list. Idempotent (the queue is taken), so calling
-    /// repeatedly never duplicates events.
     pub fn take_js_network_events(&self) -> Vec<crate::ops::JsNetworkEvent> {
-        std::mem::take(&mut self.state.borrow_mut().js_network_events)
+        let mut out = std::mem::take(&mut self.state.borrow_mut().js_network_events);
+        out.extend(self.worker_supervisor.drain_network_events());
+        out
     }
 
-    /// Pin or clear the page timezone (`Emulation.setTimezoneOverride`).
-    /// The bootstrap reads `globalThis.__diting_tz` per call, so this takes
-    /// effect on the live realm without touching process-global ICU.
     pub fn set_timezone(&mut self, tz: Option<&str>) {
-        let source = match tz.filter(|tz| !tz.is_empty()) {
+        let clean = tz.filter(|tz| !tz.is_empty());
+        self.worker_supervisor
+            .update_env(|e| e.timezone = clean.map(str::to_string));
+        self.worker_supervisor.broadcast_env_overrides();
+        let source = match clean {
             Some(tz) => {
                 let escaped = tz.replace('\\', "\\\\").replace('\'', "\\'");
                 format!("globalThis.__diting_tz = '{escaped}';")
@@ -483,15 +416,12 @@ impl JsRuntime {
         let _ = self.runtime.execute_script("<set-tz>", &source);
     }
 
-    /// Pin or clear the page locale (`Emulation.setLocaleOverride`, #153).
-    /// The bootstrap's `__ditingLocaleArg` reads `globalThis.__diting_locale`
-    /// per call — the pin outranks the language `__ditingLangList` derives,
-    /// so this takes effect on the live realm without destroying the persona
-    /// or touching process-global ICU. It moves Intl's default locale and
-    /// nothing else: navigator.language reads `__diting_lang`
-    /// (`set_navigator_language`), as in Chrome where the two are separate.
     pub fn set_locale(&mut self, locale: Option<&str>) {
-        let source = match locale.filter(|l| !l.is_empty()) {
+        let clean = locale.filter(|l| !l.is_empty());
+        self.worker_supervisor
+            .update_env(|e| e.locale = clean.map(str::to_string));
+        self.worker_supervisor.broadcast_env_overrides();
+        let source = match clean {
             Some(locale) => {
                 let escaped = locale.replace('\\', "\\\\").replace('\'', "\\'");
                 format!("globalThis.__diting_locale = '{escaped}';")
@@ -501,17 +431,12 @@ impl JsRuntime {
         let _ = self.runtime.execute_script("<set-locale>", &source);
     }
 
-    /// Snapshot cascaded style flags per DOM element for `MarkdownDom`
-    /// visibility and layout-boundary projection. On `Mock`-policy pages this
-    /// runs only the CSS cascade (no taffy/swash box solve).
     pub fn export_markdown_styles(
         &self,
     ) -> Option<std::collections::HashMap<diting_dom::NodeId, MarkdownStyle>> {
         self.export_markdown_styles_with_frames(&[])
     }
 
-    /// Snapshot cascaded style flags for both the main document and any loaded
-    /// `<iframe>` subdocument roots `(doc_node, base_url)`.
     #[cfg(feature = "screenshot")]
     pub fn export_markdown_styles_with_frames(
         &self,
@@ -567,25 +492,14 @@ pub struct MarkdownStyle {
     pub own_visibility: bool,
     pub hides_contents: bool,
     pub opacity_zero: bool,
-    /// True when the element is visually clipped to zero/1px area (the WCAG
-    /// `.sr-only` / `.visually-hidden` pattern, `clip-path: inset(50%)`, or
-    /// zero-dimension `height: 0; overflow: hidden` measure rows).
     pub visually_clipped: bool,
-    /// True when an `inline-block` element has explicit width or non-zero
-    /// horizontal margin, visually separating it from adjacent inline text.
     pub inline_block_has_box_spacing: bool,
     pub margin_inline_start: bool,
     pub margin_inline_end: bool,
-    /// True when an in-flow `::before` / `::after` pseudo-element generates a
-    /// visible box (width/margin/padding/border) or separator token, separating
-    /// adjacent inline runs (e.g. dot/pipe separators `<span class="sep"></span>`).
     pub pseudo_before_separator: bool,
     pub pseudo_after_separator: bool,
     pub is_sup: bool,
     pub is_sub: bool,
-    /// True when an active stylesheet rule explicitly reveals this element
-    /// (`display` non-`none` or `visibility: visible`) via an ancestor or
-    /// preceding-sibling `:hover` / `:focus-within` trigger.
     pub hover_revealed: bool,
 }
 
@@ -596,7 +510,6 @@ fn clip_path_collapses(clip_path: Option<&str>) -> bool {
     };
     let s = raw.trim().to_ascii_lowercase();
     if let Some(inner) = s.strip_prefix("inset(").and_then(|r| r.strip_suffix(')')) {
-        // `inset(50%)` or `inset(50% 50%)` collapses width and/or height to 0.
         let mut pcts = Vec::new();
         for tok in inner.split_whitespace() {
             if tok == "round" {
@@ -703,10 +616,6 @@ impl MarkdownStyle {
         let overflow_y_clips = matches!(s.overflow_y, Some(Overflow::Hidden | Overflow::Clip));
         let overflow_clips = overflow_x_clips && overflow_y_clips;
         let is_border_box = s.box_sizing == Some(BoxSizing::BorderBox);
-        // CSS Overflow 3 §2.2: `overflow: hidden`/`clip` clips at the padding
-        // edge, so `height: 0; padding-bottom: 56.25%; overflow: hidden`
-        // (responsive aspect-ratio boxes) or boxes with positive `min-width` /
-        // `min-height` still have a non-empty padding box.
         let zero_width_clipped = is_zero(s.width)
             && overflow_x_clips
             && !has_positive_len(s.min_width)
@@ -739,9 +648,6 @@ impl MarkdownStyle {
                 || has_horiz_margin
                 || (display_inline_container
                     && (pos_len(s.padding.left) || pos_len(s.padding.right))));
-        // CSS Containment 2 §4: `content-visibility` does not apply to inline
-        // flow boxes, `display: contents`, `display: none`, or table-outer/row
-        // boxes (where size containment does not apply).
         let content_visibility_applies = !s.display_contents
             && !matches!(
                 display,

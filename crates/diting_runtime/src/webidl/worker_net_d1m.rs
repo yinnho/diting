@@ -81,7 +81,7 @@ pub(super) fn attach_worker_network_wrappers(
                         const next = init ? Object.assign({}, init) : {};
                         next.__diting_skip_doc_csp = true;
                         const targetUrlStr = isReq ? String(input.url || '') : String(target || '');
-                        if (typeof surf.__diting_checkWorkerCsp === 'function' && targetUrlStr) {
+                        if (!(init && init.__diting_skip_worker_csp) && typeof surf.__diting_checkWorkerCsp === 'function' && targetUrlStr) {
                             if (!surf.__diting_checkWorkerCsp('connect', targetUrlStr)) {
                                 return Promise.reject(new TypeError('Failed to fetch: Refused to connect because it violates Content Security Policy'));
                             }
@@ -474,7 +474,16 @@ pub(super) fn attach_worker_extra_surface(
                     if (origIdb && typeof origIdb.cmp === 'function') {
                         opaqueIdb.cmp = origIdb.cmp.bind(origIdb);
                     }
-                    surf.indexedDB = opaqueIdb;
+                    try {
+                        Object.defineProperty(surf, 'indexedDB', {
+                            value: opaqueIdb,
+                            configurable: true,
+                            enumerable: true,
+                            writable: true,
+                        });
+                    } catch (_) {
+                        surf.indexedDB = opaqueIdb;
+                    }
                 }
             "#;
             let params: [Local<v8::Value>; 4] = [
@@ -572,7 +581,7 @@ pub(super) fn try_clone_imagedata<'s>(
 /// Returns true if `obj` is a non-serializable WebIDL platform object
 /// (`FormData`, `WorkerNavigator`, `WorkerLocation`, `Navigator`, `Location`,
 /// `Worker`, `SharedWorker`, `XMLHttpRequest`, `MessageChannel`, `EventTarget`, etc.).
-pub(super) fn is_uncloneable_platform_obj(
+pub(crate) fn is_uncloneable_platform_obj(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,

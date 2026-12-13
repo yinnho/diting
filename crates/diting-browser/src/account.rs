@@ -603,39 +603,15 @@ pub async fn verify(
     }))
 }
 
-/// Mount host-matched anti-tear recipes before an account probe navigates
-/// (`taobao-block-everyhelp` on TB/tmall, `xhs-sign` logout fuse on XHS).
-/// Empty when the host has no known cookie-killing widget (PDD / doudian).
-async fn mount_probe_shields(sid: &str, url: &str) -> Result<Vec<&'static str>, String> {
-    let names = crate::session::preload_recipes::probe_shield_recipes(url);
-    if names.is_empty() {
-        return Ok(names);
-    }
-    let mut scripts = Vec::with_capacity(names.len());
-    for name in &names {
-        let src = crate::session::preload_recipes::resolve(name)
-            .ok_or_else(|| format!("probe shield recipe missing: {name}"))?;
-        scripts.push(src.to_string());
-    }
-    crate::session::send_command(sid, |reply| crate::session::SessionCommand::SetPreload {
-        scripts,
-        reply,
-    })
-    .await
-    .map_err(|e| format!("probe shield SetPreload: {e}"))?;
-    Ok(names)
-}
-
 /// Navigate the scratch session and evaluate the predicate, capturing both
 /// its truthiness and the page URL in one round-trip (the wrapped script
-/// returns `{v, url}`). Mounts [`mount_probe_shields`] first so the probe
-/// cannot silently tear the shared jar (everyhelp / XHS SSO logout).
+/// returns `{v, url}`).
 async fn run_verify_probe(
     sid: &str,
     url: &str,
     predicate: &str,
 ) -> Result<serde_json::Value, String> {
-    let probe_shields = mount_probe_shields(sid, url).await?;
+    let probe_shields: Vec<&'static str> = Vec::new();
     crate::session::send_command(sid, |reply| crate::session::SessionCommand::Navigate {
         url: url.to_string(),
         reply,
@@ -821,15 +797,7 @@ pub async fn login(
                 Some((owner.to_string(), name.to_string())),
             )
         };
-        // Same anti-tear stance as verify: TB everyhelp / XHS logout fuse
-        // must be document-start before the login page can revoke the jar.
-        let probe_shields = match mount_probe_shields(&sid, url).await {
-            Ok(s) => s,
-            Err(e) => {
-                crate::session::SESSIONS.lock().await.close(&sid);
-                return Err(e);
-            }
-        };
+        let probe_shields: Vec<&'static str> = Vec::new();
         if let Err(e) =
             crate::session::send_command(&sid, |reply| crate::session::SessionCommand::Navigate {
                 url: url.to_string(),

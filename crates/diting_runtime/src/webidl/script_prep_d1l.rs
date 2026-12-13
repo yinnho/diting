@@ -45,7 +45,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-pub(crate) fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
+pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
     let Some(comma) = url.find(',') else {
         return Err("Invalid dynamic script data URL");
     };
@@ -1034,9 +1034,20 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
     }
 
     let is_module = kind.starts_with("module");
-    let nonce_s = get_prop(scope, prep, "nonce")
+    // HTML5 §2.6.9 / CSP3 §6.6.1.1: read the element's `[[CryptographicNonce]]`
+    // IDL slot (`el.nonce`) first, falling back to the DOM `nonce` attribute
+    // (`prep.nonce`). Without this, scripts setting `a.nonce = "..."` (e.g.
+    // Cloudflare Turnstile, Webpack `__webpack_nonce__`, Next.js) pass an empty
+    // nonce to CSP and get silently blocked.
+    let nonce_s = get_prop(scope, script, "nonce")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            get_prop(scope, prep, "nonce")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
         .unwrap_or_default();
     let integrity_s = get_prop(scope, prep, "integrity")
         .filter(|v| v.is_string())

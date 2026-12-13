@@ -415,6 +415,67 @@ pub(super) fn on_worker_request_will_be_sent(hub: &mut Hub, parent_target: &str,
     }
 }
 
+/// Handle `__diting_worker_console`: emit `Runtime.consoleAPICalled` strictly
+/// on `Attached::Worker` CDP sessions with `Runtime.enable` active so Dedicated
+/// Worker console output never leaks onto the parent Page session.
+pub(super) fn on_worker_console(hub: &mut Hub, parent_target: &str, params: &Value) {
+    let wid = params.get("wid").and_then(Value::as_str).unwrap_or("");
+    let level = params.get("level").and_then(Value::as_str).unwrap_or("log");
+    let text = params.get("text").and_then(Value::as_str).unwrap_or("");
+    if wid.is_empty() {
+        return;
+    }
+    let Some(kind) = super::runtime::console_type(level) else {
+        return;
+    };
+    let matching: Vec<(String, i64)> = hub
+        .workers
+        .values()
+        .filter(|w| {
+            (w.parent_target == parent_target && w.wid == wid)
+                || w.client_wids.get(parent_target).is_some_and(|cw| cw == wid)
+        })
+        .map(|w| (w.target_id.clone(), w.world_id))
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    let ts = now_secs() * 1000.0;
+    let mut out = Out::default();
+    for (wtid, world_id) in matching {
+        let listeners: Vec<(u64, Option<String>)> = hub
+            .sessions
+            .values()
+            .filter(|s| {
+                s.runtime_on && matches!(&s.attached, Attached::Worker(tid) if tid == &wtid)
+            })
+            .map(|s| (s.client, hub.level(Some(&s.id))))
+            .collect();
+        if listeners.is_empty() {
+            continue;
+        }
+        let ev = json!({
+            "type": kind,
+            "args": [{ "type": "string", "value": text }],
+            "executionContextId": world_id,
+            "timestamp": ts,
+        });
+        for (cid, lvl) in listeners {
+            deliver(
+                hub,
+                &mut out,
+                0,
+                (cid, lvl),
+                "Runtime.consoleAPICalled",
+                ev.clone(),
+            );
+        }
+    }
+    for (outbox, frame) in out.spill {
+        let _ = outbox.send(frame);
+    }
+}
+
 /// Auto-attach every live `shared_worker` target to `client`/`session`.
 pub(super) fn attach_existing_shared_workers(
     hub: &mut Hub,
@@ -664,7 +725,7 @@ pub(super) async fn dispatch(
             eval_worker(hub, client, id, session, method, params).await
         }
         "Runtime.terminateExecution" => {
-            let engine = {
+            let target_key = {
                 let guard = hub.lock().await;
                 let tid = guard
                     .sessions
@@ -675,18 +736,23 @@ pub(super) async fn dispatch(
                     .workers
                     .get(&tid)
                     .ok_or_else(|| Failure::from("Worker target gone"))?;
-                guard
+                let engine = guard
                     .pages
                     .get(&w.parent_target)
                     .map(|p| p.engine_session.clone())
-                    .ok_or_else(|| Failure::from("Worker parent page gone"))?
+                    .ok_or_else(|| Failure::from("Worker parent page gone"))?;
+                if w.is_shared {
+                    engine
+                } else {
+                    format!("{engine}#worker:{}", w.wid)
+                }
             };
             // Delay termination by a few milliseconds so this IO ack frame
             // flushes onto the client WebSocket strictly ahead of the
             // terminated active evaluation and its queued Main followers.
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                crate::session::pause_eval::terminate_execution(&engine);
+                crate::session::pause_eval::terminate_execution(&target_key);
             });
             Ok(ack(id, session))
         }
@@ -782,23 +848,67 @@ async fn eval_worker(
         (decl, true, Value::Array(args))
     };
 
-    let wid_lit = serde_json::to_string(&worker.wid).unwrap_or_else(|_| "\"\"".into());
-    let expr_lit = serde_json::to_string(&expr).unwrap_or_else(|_| "\"\"".into());
-    let args_lit = serde_json::to_string(&args_json).unwrap_or_else(|_| "[]".into());
-    let script = format!(
-        "globalThis.__diting_worker_eval({wid_lit}, {expr_lit}, {is_call}, {args_lit}, {await_promise})"
-    );
-    let (outcome, _, _, _) = send_command(&engine, |reply| SessionCommand::EvalRemote {
-        script,
-        await_promise,
-        return_by_value: true,
-        timeout_ms: Some(10_000),
-        reply,
-    })
-    .await
-    .map_err(|err| super::runtime::engine_failure(super::session_msg(err)))?;
-
-    let payload = outcome.info.value.unwrap_or(Value::Null);
+    let payload = if !worker.is_shared {
+        let args_str = serde_json::to_string(&args_json).unwrap_or_else(|_| "[]".into());
+        let rx_res = send_command(&engine, |reply| SessionCommand::StartWorkerEval {
+            wid: worker.wid.clone(),
+            expr: expr.clone(),
+            is_call,
+            args_json: args_str,
+            await_promise,
+            reply,
+        })
+        .await;
+        match rx_res {
+            Ok(worker_rx) => {
+                match tokio::time::timeout(std::time::Duration::from_secs(10), worker_rx).await {
+                    Ok(Ok(Ok(json_str))) => {
+                        serde_json::from_str::<Value>(&json_str).unwrap_or(Value::Null)
+                    }
+                    Ok(Ok(Err(err_msg))) => json!({
+                        "ok": false,
+                        "error": err_msg,
+                        "logs": [],
+                    }),
+                    Ok(Err(_)) => json!({
+                        "ok": false,
+                        "error": "Worker terminated",
+                        "logs": [],
+                    }),
+                    Err(_) => json!({
+                        "ok": false,
+                        "error": "Worker evaluation timed out",
+                        "logs": [],
+                    }),
+                }
+            }
+            Err(err) => {
+                let msg = super::session_msg(err);
+                if msg == "Worker terminated" {
+                    json!({ "ok": false, "error": msg, "logs": [] })
+                } else {
+                    return Err(super::runtime::engine_failure(msg));
+                }
+            }
+        }
+    } else {
+        let wid_lit = serde_json::to_string(&worker.wid).unwrap_or_else(|_| "\"\"".into());
+        let expr_lit = serde_json::to_string(&expr).unwrap_or_else(|_| "\"\"".into());
+        let args_lit = serde_json::to_string(&args_json).unwrap_or_else(|_| "[]".into());
+        let script = format!(
+            "globalThis.__diting_worker_eval({wid_lit}, {expr_lit}, {is_call}, {args_lit}, {await_promise})"
+        );
+        let (outcome, _, _, _) = send_command(&engine, |reply| SessionCommand::EvalRemote {
+            script,
+            await_promise,
+            return_by_value: true,
+            timeout_ms: Some(10_000),
+            reply,
+        })
+        .await
+        .map_err(|err| super::runtime::engine_failure(super::session_msg(err)))?;
+        outcome.info.value.unwrap_or(Value::Null)
+    };
     let mut out = Out::default();
 
     // Emit worker console calls ONLY on worker sessions with Runtime.enable.

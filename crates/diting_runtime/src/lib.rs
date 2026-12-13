@@ -67,6 +67,8 @@ pub mod state;
 pub mod vm;
 pub mod webidl;
 pub mod webmcp;
+pub mod worker_bridge;
+pub mod worker_wire;
 
 pub use driver::{AfterTicks, OpDriver};
 pub use modules::{

@@ -30,7 +30,9 @@ mod tests;
 
 pub use dual_path::{get_direct_first, get_direct_first_if};
 pub use obs::search_obs_snapshot;
-pub use validate::{classify_rejected_body, BodyRejectClass};
+pub use validate::classify_rejected_body;
+#[cfg(test)]
+pub use validate::BodyRejectClass;
 
 use captcha::{
     bing_news_enabled, captcha_policy, captcha_suspend_duration, disabled_engines, CaptchaPolicy,
@@ -1054,63 +1056,11 @@ pub fn build_plain_client(timeout_secs: u64) -> diting::diting_net::wire::Client
     cached_search_client(timeout_secs, None)
 }
 
-/// Resolve the proxy URL used by search engines' retry / proxy-first legs.
-///
-/// Order:
-/// 1. `DITING_PROXY` (canonical knob; HTTPS_PROXY is ignored by design).
-/// 2. Local aginx-proxy stunnel at `127.0.0.1:8800` when that socket is
-///    listening — the CN device default (research / grok use the same
-///    `socks5h://127.0.0.1:8800`). Covers the historical redfin miss where
-///    the unit set no `DITING_PROXY` and duckduckgo/huggingface timed
-///    out with no fallback.
-pub(crate) fn search_proxy_url() -> Option<String> {
-    if let Some(proxy) = crate::config::proxy_from_env() {
-        return Some(normalize_socks5h(&proxy));
-    }
-    if local_socks_proxy_up("127.0.0.1:8800") {
-        return Some("socks5h://127.0.0.1:8800".into());
-    }
-    None
-}
-
-/// Cached TCP probe for the local socks listen socket. 30s TTL so a /search
-/// that fans out to a dozen engines does not pay a connect() each.
-fn local_socks_proxy_up(addr: &str) -> bool {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    struct Cache {
-        addr: String,
-        up: bool,
-        checked_at: Instant,
-    }
-    static CACHE: std::sync::OnceLock<Mutex<Option<Cache>>> = std::sync::OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = guard.as_ref() {
-        if c.addr == addr && c.checked_at.elapsed() < Duration::from_secs(30) {
-            return c.up;
-        }
-    }
-    let up = std::net::TcpStream::connect_timeout(
-        &addr
-            .parse()
-            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 8800))),
-        Duration::from_millis(50),
-    )
-    .is_ok();
-    *guard = Some(Cache {
-        addr: addr.to_string(),
-        up,
-        checked_at: Instant::now(),
-    });
-    up
-}
-
-/// Build a search client through [`search_proxy_url`] — the proxy-retry /
-/// proxy-first leg of [`get_direct_first_if`]. Returns None when no proxy is
-/// configured and the local 8800 stunnel is down. Shared by every
-/// direct-first engine (bing_news, duckduckgo, wikipedia, huggingface,
-/// github, arxiv, …).
+/// Build a search client through the unified top-level proxy resolver
+/// (`crate::config::proxy_from_env`) — the proxy-retry / proxy-first leg of
+/// [`get_direct_first_if`]. Returns `None` when no proxy is configured and
+/// the local default stunnel is down. Shared by every direct-first engine
+/// (bing_news, duckduckgo, wikipedia, huggingface, github, arxiv, …).
 pub(crate) fn proxied_plain_client() -> Option<diting::diting_net::wire::Client> {
     proxied_plain_client_timeout(12)
 }
@@ -1121,22 +1071,8 @@ pub(crate) fn proxied_plain_client() -> Option<diting::diting_net::wire::Client>
 pub(crate) fn proxied_plain_client_timeout(
     timeout_secs: u64,
 ) -> Option<diting::diting_net::wire::Client> {
-    search_proxy_url().map(|proxy_str| cached_search_client(timeout_secs, Some(&proxy_str)))
-}
-
-/// socks5:// resolves the TARGET hostname locally — on a walled box that
-/// fails before the proxy is ever reached — so rewrite to socks5h:// and let
-/// the proxy resolve. The scheme prefix is 9 bytes ("socks5://"); the
-/// original `format!("socks5h{}", &proxy[7..])` off-by-one produced
-/// `socks5h//host:port` (no colon), whose empty hostname surfaces only as
-/// "nodename nor servname provided" DNS errors deep in the connect chain —
-/// every engine's proxy-retry leg silently broken for socks5:// operators
-/// (socks5h:// operators, like the hosted instance, never saw it).
-fn normalize_socks5h(proxy: &str) -> String {
-    match proxy.strip_prefix("socks5://") {
-        Some(rest) => format!("socks5h://{rest}"),
-        None => proxy.to_string(),
-    }
+    crate::config::proxy_from_env()
+        .map(|proxy_str| cached_search_client(timeout_secs, Some(&proxy_str)))
 }
 
 /// Build a stealth wreq client, with DITING_PROXY when it is set and
@@ -1158,9 +1094,7 @@ pub fn build_stealth_client(
 }
 
 fn is_captcha_redirect_target(url: &str) -> bool {
-    url.contains("/antispider")
-        || url.contains("wappass.baidu.com")
-        || url.contains("sorry.google.com")
+    crate::render::is_antispider_url(url)
 }
 
 /// Fetch a URL via the stealth client, returning the decoded text and the

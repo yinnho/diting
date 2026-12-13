@@ -562,6 +562,7 @@ pub(super) unsafe extern "C" fn cb_bc_ctor(info: *const FunctionCallbackInfo) {
         };
         let _ = set.add(scope, this.into());
     }
+    super::worker_port_bc_d1r::on_bc_open(scope, global, reg_slot, &bucket_key);
     call_hide_own(scope, global, this.into());
     let hook_k = v8::String::new(scope, "__diting_onBroadcastOpen").unwrap();
     if let Some(hook) = global
@@ -722,6 +723,11 @@ pub(super) unsafe extern "C" fn cb_bc_post_message(info: *const FunctionCallback
     else {
         return;
     };
+    {
+        let bucket_rust = bucket_v.to_rust_string_lossy(scope);
+        let orig_rust = sender_orig.to_rust_string_lossy(scope);
+        super::worker_port_bc_d1r::on_bc_post(scope, global, &bucket_rust, &orig_rust, first_clone);
+    }
     let Some(set) = reg
         .get(scope, bucket_v)
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
@@ -827,6 +833,8 @@ pub(super) unsafe extern "C" fn cb_bc_close(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
+    let bucket_rust = bucket_v.to_rust_string_lossy(scope);
+    super::worker_port_bc_d1r::on_bc_close(scope, &bucket_rust);
     if let Some(set) = reg
         .get(scope, bucket_v)
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
@@ -845,6 +853,73 @@ pub(super) unsafe extern "C" fn cb_bc_close(info: *const FunctionCallbackInfo) {
         let _ = hook.call(tc, global.into(), &[this.into()]);
         if tc.has_caught() {
             tc.reset();
+        }
+    }
+}
+
+pub(super) fn deliver_remote_broadcast_to_realm<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    reg_slot: i32,
+    bucket_key: &str,
+    sender_origin: &str,
+    first_val: Local<'s, v8::Value>,
+) {
+    let Some(reg) =
+        read_patch_slot(scope, global, reg_slot).and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    else {
+        return;
+    };
+    let bucket_v = v8::String::new(scope, bucket_key).unwrap();
+    let Some(set) = reg
+        .get(scope, bucket_v.into())
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    else {
+        return;
+    };
+    let rmk = v8::String::new(scope, "_runAsMacrotask").unwrap();
+    let run_mt = global
+        .get(scope, rmk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let ck = v8::String::new(scope, "_closed").unwrap();
+    let sender_orig_v: Local<v8::Value> = v8::String::new(scope, sender_origin).unwrap().into();
+    let arr = set.as_array(scope);
+    let mut used_first = false;
+    for i in 0..arr.length() {
+        let Some(ch) = arr
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if ch
+            .get(scope, ck.into())
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let payload = if !used_first {
+            used_first = true;
+            first_val
+        } else {
+            super::clone_worker_d1h::structured_clone_value(scope, global, first_val)
+                .unwrap_or(first_val)
+        };
+        if let Some(rm) = run_mt {
+            let triple = v8::Array::new(scope, 3);
+            triple.set_index(scope, 0, ch.into());
+            triple.set_index(scope, 1, payload);
+            triple.set_index(scope, 2, sender_orig_v);
+            if let Some(cb) = v8::Function::builder_raw(cb_bc_deliver)
+                .data(triple.into())
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope)
+            {
+                let _ = rm.call(scope, global.into(), &[cb.into()]);
+            }
+        } else {
+            bc_fire(scope, global, ch, payload, Some(sender_orig_v));
         }
     }
 }
