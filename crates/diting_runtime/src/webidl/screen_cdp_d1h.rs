@@ -8,7 +8,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 pub(crate) fn screen_cdp_d1h_external_refs() -> [RawCb; 16] {
     [
@@ -31,13 +31,7 @@ pub(crate) fn screen_cdp_d1h_external_refs() -> [RawCb; 16] {
     ]
 }
 
-fn read_slot_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Object>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
+use super::v8_util::read_slot_obj;
 
 fn define_hidden_live_accessor<'s>(
     scope: &mut v8::PinScope<'s, '_>,

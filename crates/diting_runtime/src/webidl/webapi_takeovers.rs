@@ -38,25 +38,9 @@ pub(crate) fn webapi_takeovers_external_refs() -> [RawCb; 12] {
     ]
 }
 
-fn new_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, "WeakMap").unwrap();
-    let ctor = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
-    ctor.new_instance(scope, &[])
-}
+use super::v8_util::new_wm;
 
-fn get_proto<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, name).unwrap();
-    let ctor = Local::<v8::Object>::try_from(global.get(scope, k.into())?).ok()?;
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    Local::<v8::Object>::try_from(ctor.get(scope, pk.into())?).ok()
-}
+use super::v8_util::get_proto;
 
 fn make_ctor_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,

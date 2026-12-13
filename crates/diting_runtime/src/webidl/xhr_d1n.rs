@@ -61,27 +61,9 @@ fn read_op_wm<'s>(
     Some((wm, op))
 }
 
-fn mk_op<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: Local<'_, v8::Value>,
-    op: i32,
-) -> Local<'s, v8::Value> {
-    let a = v8::Array::new(scope, 2);
-    a.set_index(scope, 0, slot);
-    let ov = v8::Integer::new(scope, op);
-    a.set_index(scope, 1, ov.into());
-    alloc_patch_slot(scope, global, a.into())
-}
+use super::v8_util::mk_op;
 
-pub(super) fn lift_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    obj: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_liftSlot", &[obj.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
+pub(super) use super::v8_util::lift_slot;
 
 pub(super) fn xhr_bag<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -112,13 +94,7 @@ pub(super) fn throw_dom_exception(
     scope.throw_exception(e);
 }
 
-pub(super) fn date_now(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    get_prop(scope, global, "Date")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| call_method(scope, d, "now", &[]))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
-}
+pub(super) use super::v8_util::date_now;
 
 pub(super) fn perf_now(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
     get_prop(scope, global, "performance")

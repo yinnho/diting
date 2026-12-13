@@ -21,10 +21,7 @@ pub(crate) fn live_collections_external_refs() -> [RawCb; 7] {
     ]
 }
 
-fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let k = v8_str(scope, name);
-    v8::Private::for_api(scope, Some(k))
-}
+use super::v8_util::priv_key;
 
 fn parse_array_index(s: &str) -> Option<u32> {
     if s == "0" {

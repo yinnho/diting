@@ -1061,9 +1061,7 @@ pub(super) fn is_xo_allowed(prop: &str) -> bool {
     )
 }
 
-pub(super) fn is_ascii_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
+pub(super) use super::v8_util::is_ascii_digits;
 
 pub(super) fn throw_xo_sec_err(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let inc = active_incumbent_window(scope, global);

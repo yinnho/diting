@@ -254,13 +254,7 @@ fn append_guarded(
     }
 }
 
-fn ctx_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    Local::<v8::Object>::try_from(ctx.get_index(scope, idx)?).ok()
-}
+use super::v8_util::ctx_obj;
 
 fn list_push(scope: &mut v8::PinScope<'_, '_>, list: Local<v8::Array>, n: &str, v: &str) {
     let pair = v8::Array::new(scope, 2);

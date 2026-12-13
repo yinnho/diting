@@ -241,16 +241,7 @@ pub(super) fn object_create<'s>(
     Some(obj)
 }
 
-pub(super) fn call_method<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    recv: Local<'_, v8::Object>,
-    name: &str,
-    call_args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let k = v8::String::new(scope, name).unwrap();
-    let f = Local::<v8::Function>::try_from(recv.get(scope, k.into())?).ok()?;
-    f.call(scope, recv.into(), call_args)
-}
+pub(super) use super::blob_form_d1e::call_method;
 
 pub(super) fn build_sub_iface<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -36,37 +36,11 @@ pub(crate) fn htmlmedia_external_refs() -> [RawCb; 11] {
     ]
 }
 
-fn new_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, "WeakMap").unwrap();
-    let ctor = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
-    ctor.new_instance(scope, &[])
-}
+use super::v8_util::new_wm;
 
-fn get_proto<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, name).unwrap();
-    let ctor = Local::<v8::Object>::try_from(global.get(scope, k.into())?).ok()?;
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    Local::<v8::Object>::try_from(ctor.get(scope, pk.into())?).ok()
-}
+use super::v8_util::get_proto;
 
-fn object_create<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    proto: Local<v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let global = scope.get_current_context().global(scope);
-    let ok = v8::String::new(scope, "Object").unwrap();
-    let ck = v8::String::new(scope, "create").unwrap();
-    let oc = Local::<v8::Object>::try_from(global.get(scope, ok.into())?).ok()?;
-    let cf = Local::<v8::Function>::try_from(oc.get(scope, ck.into())?).ok()?;
-    Local::<v8::Object>::try_from(cf.call(scope, oc.into(), &[proto.into()])?).ok()
-}
+use super::v8_util::object_create;
 
 fn media_st<'s>(
     scope: &mut v8::PinScope<'s, '_>,

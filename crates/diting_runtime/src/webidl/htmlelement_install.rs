@@ -16,25 +16,9 @@ use super::stylemap_api::install_stylemap_api;
 use super::value_families::define_method_on;
 use v8::{Local, Name, PropertyAttribute};
 
-fn new_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, "WeakMap").unwrap();
-    let ctor = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
-    ctor.new_instance(scope, &[])
-}
+use super::v8_util::new_wm;
 
-fn get_proto<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, name).unwrap();
-    let ctor = Local::<v8::Object>::try_from(global.get(scope, k.into())?).ok()?;
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    Local::<v8::Object>::try_from(ctor.get(scope, pk.into())?).ok()
-}
+use super::v8_util::get_proto;
 
 fn tag_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,

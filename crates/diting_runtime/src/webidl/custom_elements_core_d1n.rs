@@ -2,7 +2,7 @@
 
 use super::blob_form_d1e::{call_global, get_prop, v8_str};
 use super::convert::throw_type_error;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::read_patch_slot;
 use v8::Local;
 
 pub(super) const CE_RESERVED: &[&str] = &[
@@ -45,15 +45,7 @@ pub(super) fn unpack_op(packed: i32) -> i32 {
     packed & 0x3F
 }
 
-pub(super) fn alloc_slot(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    val: Local<v8::Value>,
-) -> i32 {
-    alloc_patch_slot(scope, global, val)
-        .int32_value(scope)
-        .unwrap_or(0)
-}
+pub(super) use super::v8_util::alloc_slot;
 
 pub(super) fn get_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -63,26 +55,9 @@ pub(super) fn get_slot<'s>(
     read_patch_slot(scope, iv.into())
 }
 
-pub(super) fn mk_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    cb: RawCb,
-    name: &str,
-    len: i32,
-    data: i32,
-) -> Local<'s, v8::Function> {
-    let dv = v8::Integer::new(scope, data);
-    make_native_fn(scope, cb, name, len, Some(dv.into())).unwrap()
-}
+pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 
-pub(super) fn call_method<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-    args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let f = get_prop(scope, obj, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    f.call(scope, obj.into(), args)
-}
+pub(super) use super::blob_form_d1e::call_method;
 
 pub(super) fn get_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,

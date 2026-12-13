@@ -198,17 +198,7 @@ fn read_nid(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> Option
     u32::try_from(n).ok()
 }
 
-fn call_method<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    this: Local<v8::Object>,
-    name: &str,
-    argv: &[Local<v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let key = v8::String::new(scope, name).unwrap();
-    let f = this.get(scope, key.into())?;
-    let f = Local::<v8::Function>::try_from(f).ok()?;
-    f.call(scope, this.into(), argv)
-}
+use super::blob_form_d1e::call_method;
 
 fn set_attr(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, attr: &str, value: &str) {
     let k = v8::String::new(scope, attr).unwrap();

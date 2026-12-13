@@ -11,42 +11,18 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val as def_hidden_prop;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::RawCb;
 use super::navigator_subs_d1m::{
     cb_locks_then, cb_sub_method, cb_sw_reg_catch, cb_sw_reg_then, fp_rand, new_dom_exception,
     promise_reject, promise_resolve,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-pub(super) fn alloc_slot(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    val: Local<v8::Value>,
-) -> i32 {
-    alloc_patch_slot(scope, global, val)
-        .int32_value(scope)
-        .unwrap_or(0)
-}
+pub(super) use super::v8_util::alloc_slot;
 
-pub(super) fn get_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    _global: Local<'_, v8::Object>,
-    idx: i32,
-) -> Option<Local<'s, v8::Value>> {
-    let iv = v8::Integer::new(scope, idx);
-    read_patch_slot(scope, iv.into())
-}
+pub(super) use super::v8_util::get_slot;
 
-pub(super) fn mk_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    cb: RawCb,
-    name: &str,
-    len: i32,
-    data: i32,
-) -> Local<'s, v8::Function> {
-    let dv = v8::Integer::new(scope, data);
-    make_native_fn(scope, cb, name, len, Some(dv.into())).unwrap()
-}
+pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 
 // Anchor updated deterministically by `tools/apply_chrome_target.py` from `chrome-target.toml`.
 const DEFAULT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";

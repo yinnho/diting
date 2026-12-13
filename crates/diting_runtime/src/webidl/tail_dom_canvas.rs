@@ -108,14 +108,7 @@ pub(super) fn require_args(
     raw_require_args(scope, args.length(), need, &ctx)
 }
 
-pub(super) fn new_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, "WeakMap").unwrap();
-    let ctor = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
-    ctor.new_instance(scope, &[])
-}
+pub(super) use super::v8_util::new_wm;
 
 pub(super) fn obj_create_null<'s>(
     scope: &mut v8::PinScope<'s, '_>,

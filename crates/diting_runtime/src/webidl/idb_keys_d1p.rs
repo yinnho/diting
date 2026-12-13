@@ -60,11 +60,7 @@ pub(super) fn idb_wm<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
-pub(super) fn throw_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::type_error(scope, s);
-    scope.throw_exception(e);
-}
+pub(super) use super::convert::throw_type_error as throw_type_err;
 
 pub(super) fn idb_err<'s>(
     scope: &mut v8::PinScope<'s, '_>,

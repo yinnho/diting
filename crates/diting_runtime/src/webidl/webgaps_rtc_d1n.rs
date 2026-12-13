@@ -94,11 +94,7 @@ pub(crate) fn webgaps_rtc_external_refs() -> [RawCb; 7] {
     ]
 }
 
-fn throw_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::type_error(scope, s);
-    scope.throw_exception(e);
-}
+use super::convert::throw_type_error as throw_type_err;
 
 fn throw_dom_exc(
     scope: &mut v8::PinScope<'_, '_>,

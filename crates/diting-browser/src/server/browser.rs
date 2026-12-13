@@ -56,12 +56,14 @@ pub(crate) fn cookie_store_path() -> std::path::PathBuf {
     // STORAGE_DIR sits in the chain so an isolated instance (#203's
     // "private database" setup) doesn't import the shared cookie jar —
     // same isolation contract the local store honors for cache.db.
+    // Keep `DITING_COOKIE_STORE_DIR` winning over `DITING_STORAGE_DIR` when both are set.
     let dir = std::env::var("DITING_COOKIE_STORE_DIR")
         .ok()
-        .or_else(|| std::env::var("DITING_STORAGE_DIR").ok())
-        .or_else(|| crate::config::app_data_dir().map(|p| p.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| ".".to_string());
-    std::path::PathBuf::from(dir).join("cookie-store.json")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(diting::env_knobs::storage_data_dir)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    dir.join("cookie-store.json")
 }
 
 /// Persist the shared jar (best-effort; called after stateless requests).

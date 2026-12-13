@@ -126,13 +126,7 @@ pub(crate) fn extras_api_d1i_external_refs() -> [RawCb; 12] {
     ]
 }
 
-fn read_slot_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Object>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
+use super::v8_util::read_slot_obj;
 
 // ============================================================================
 // 1. canvas_face.js

@@ -75,12 +75,8 @@ fn db_path() -> PathBuf {
     // the shared store: session snapshots live here, and restore_all()
     // would otherwise revive foreign sessions — stale localStorage ghosts
     // included — straight into the "fresh" instance.
-    if let Ok(dir) =
-        std::env::var("DITING_STORAGE_DIR").or_else(|_| std::env::var("DITING_COOKIE_STORE_DIR"))
-    {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("cache.db");
-        }
+    if let Some(dir) = diting::env_knobs::data_dir_override() {
+        return dir.join("cache.db");
     }
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))

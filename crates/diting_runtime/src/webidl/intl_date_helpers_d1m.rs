@@ -106,9 +106,7 @@ fn strip_date_comments(s: &str) -> String {
     out
 }
 
-fn is_ascii_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
+use super::v8_util::is_ascii_digits;
 
 /// True iff `s` is an exact ISO-8601 date-only form (`YYYY`, `YYYY-MM`,
 /// `YYYY-MM-DD`, or `±YYYYYY`, `±YYYYYY-MM`, `±YYYYYY-MM-DD`) with NO
@@ -269,15 +267,7 @@ pub(crate) fn to_primitive_default<'s>(
     None
 }
 
-pub(crate) fn call_method<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-    args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let f = get_prop(scope, obj, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    f.call(scope, obj.into(), args)
-}
+pub(crate) use super::blob_form_d1e::call_method;
 
 fn is_canonical_arr_idx(s: &str) -> bool {
     !s.is_empty() && (s == "0" || (!s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())))

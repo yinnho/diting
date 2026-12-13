@@ -41,13 +41,7 @@ pub(crate) fn fetchapi_external_refs() -> [RawCb; 9] {
 
 const SPRE: &str = "Failed to construct 'Response'";
 
-pub(super) fn ctx_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    Local::<v8::Object>::try_from(ctx.get_index(scope, idx)?).ok()
-}
+pub(super) use super::v8_util::ctx_obj;
 
 pub(super) fn ctx_hctx<'s>(
     scope: &mut v8::PinScope<'s, '_>,

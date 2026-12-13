@@ -54,14 +54,7 @@ fn dispatch_ev(
     }
 }
 
-fn lift_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    obj: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_liftSlot", &[obj.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
+use super::v8_util::lift_slot;
 
 fn make_time_ranges<'s>(
     scope: &mut v8::PinScope<'s, '_>,

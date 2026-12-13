@@ -41,10 +41,7 @@ impl HistoryMeta {
 }
 
 fn origin_of(url: &str) -> Option<String> {
-    url::Url::parse(url)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .filter(|o| !o.is_empty() && o != "null")
+    super::url_origin(url).filter(|o| !o.is_empty() && o != "null")
 }
 
 fn build_entries(

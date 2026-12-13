@@ -52,13 +52,7 @@ unsafe extern "C" fn cb_em_d1f_u1(_info: *const FunctionCallbackInfo) {}
 unsafe extern "C" fn cb_em_d1f_u2(_info: *const FunctionCallbackInfo) {}
 unsafe extern "C" fn cb_em_d1f_u3(_info: *const FunctionCallbackInfo) {}
 
-fn mark_native(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) {
-    let _ = call_global(scope, global, "__diting_markNative", &[val]);
-}
+use super::v8_util::mark_native_val as mark_native;
 
 // ============================================================================
 // 1. element_internals.js

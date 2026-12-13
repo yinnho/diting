@@ -23,13 +23,7 @@ pub(crate) fn css_rects_d1f_external_refs() -> [RawCb; 5] {
     ]
 }
 
-fn mark_native(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) {
-    let _ = call_global(scope, global, "__diting_markNative", &[val]);
-}
+use super::v8_util::mark_native_val as mark_native;
 
 // ============================================================================
 // 1. css_register.js

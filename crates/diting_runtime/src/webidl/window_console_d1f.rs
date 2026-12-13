@@ -54,13 +54,7 @@ pub(crate) fn window_console_d1f_external_refs() -> [RawCb; 27] {
 
 unsafe extern "C" fn cb_wc_d1f_unused(_info: *const FunctionCallbackInfo) {}
 
-pub(super) fn mark_native(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) {
-    let _ = call_global(scope, global, "__diting_markNative", &[val]);
-}
+pub(super) use super::v8_util::mark_native_val as mark_native;
 
 pub(super) fn def_own_acc(
     scope: &mut v8::PinScope<'_, '_>,

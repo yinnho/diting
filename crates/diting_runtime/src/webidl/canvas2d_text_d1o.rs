@@ -70,11 +70,7 @@ pub(crate) fn canvas2d_text_external_refs() -> [RawCb; 6] {
     ]
 }
 
-fn throw_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::type_error(scope, s);
-    scope.throw_exception(e);
-}
+use super::convert::throw_type_error as throw_type_err;
 
 #[inline]
 fn r4(n: f64) -> f64 {

@@ -417,32 +417,8 @@ fn validate_and_synthesize_module_source(
     }
 }
 
-/// WHATWG percent-decoding with browser leniency: an invalid `%xx` escape
-/// passes through literally instead of failing the whole URL.
 fn percent_decode(payload: &str) -> Vec<u8> {
-    fn hex(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-    let bytes = payload.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push(hi * 16 + lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
+    diting_env::percent_decode_bytes(payload)
 }
 
 /// Decode a data: URL payload flagged `;base64`. Matches the Chromium shape

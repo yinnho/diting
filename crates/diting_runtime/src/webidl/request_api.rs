@@ -99,14 +99,7 @@ fn read_req_enum(
     Ok(Some(s))
 }
 
-fn get_prop<'s>(
-    sc: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Value>> {
-    let k = v8::String::new(sc, name).unwrap();
-    obj.get(sc, k.into())
-}
+use super::blob_form_d1e::get_prop;
 
 pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };

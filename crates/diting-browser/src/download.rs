@@ -532,27 +532,7 @@ fn parse_content_disposition(header: &str) -> Option<String> {
 }
 
 fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(b) = decode_hex_pair(bytes[i + 1], bytes[i + 2]) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn decode_hex_pair(hi: u8, lo: u8) -> Option<u8> {
-    let hi = (hi as char).to_digit(16)?;
-    let lo = (lo as char).to_digit(16)?;
-    Some((hi * 16 + lo) as u8)
+    diting::percent_decode_utf8(input)
 }
 
 #[cfg(test)]

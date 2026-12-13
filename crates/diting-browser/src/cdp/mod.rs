@@ -184,6 +184,13 @@ fn host_of(headers: &HeaderMap) -> String {
         .to_string()
 }
 
+/// Parse a URL's serialized security origin (returning `None` for unparseable URLs).
+pub(super) fn url_origin(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+}
+
 async fn version(headers: HeaderMap) -> Json<Value> {
     Json(json!({
         "Browser": product(),

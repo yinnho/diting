@@ -33,13 +33,7 @@ pub(crate) fn events_handlers_d1g_external_refs() -> [RawCb; 14] {
     ]
 }
 
-fn mark_native(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) {
-    let _ = call_global(scope, global, "__diting_markNative", &[val]);
-}
+use super::v8_util::mark_native_val as mark_native;
 
 // ============================================================================
 // 1. on_handlers.js

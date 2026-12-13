@@ -24,38 +24,14 @@ use super::css_rules_parse_d1m::{
 use super::css_rules_sheet_d1m::{
     cb_cs_get, cb_cs_set, cb_global_helper, cb_list_op, cb_media_list_op, cb_sheet_method,
 };
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::RawCb;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-pub(super) fn alloc_slot(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    val: Local<v8::Value>,
-) -> i32 {
-    alloc_patch_slot(scope, global, val)
-        .int32_value(scope)
-        .unwrap_or(0)
-}
+pub(super) use super::v8_util::alloc_slot;
 
-pub(super) fn get_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    _global: Local<'_, v8::Object>,
-    idx: i32,
-) -> Option<Local<'s, v8::Value>> {
-    let iv = v8::Integer::new(scope, idx);
-    read_patch_slot(scope, iv.into())
-}
+pub(super) use super::v8_util::get_slot;
 
-pub(super) fn mk_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    cb: RawCb,
-    name: &str,
-    len: i32,
-    data: i32,
-) -> Local<'s, v8::Function> {
-    let dv = v8::Integer::new(scope, data);
-    make_native_fn(scope, cb, name, len, Some(dv.into())).unwrap()
-}
+pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 
 // State array inside slot:
 // 0: WeakMap D (rule -> internal record object)
@@ -151,15 +127,7 @@ pub(super) fn get_rec<'s>(
     wm_get(scope, wm, rule)
 }
 
-pub(super) fn call_method<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-    args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let f = get_prop(scope, obj, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    f.call(scope, obj.into(), args)
-}
+pub(super) use super::blob_form_d1e::call_method;
 
 fn make_decl<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -31,11 +31,7 @@ pub(crate) fn perf_api_external_refs() -> [RawCb; 9] {
     ]
 }
 
-fn throw_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::type_error(scope, s);
-    scope.throw_exception(e);
-}
+use super::convert::throw_type_error as throw_type_err;
 
 fn throw_syntax_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     let s = v8_str(scope, msg);

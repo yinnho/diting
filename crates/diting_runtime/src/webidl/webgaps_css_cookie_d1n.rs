@@ -25,11 +25,7 @@ pub(crate) fn webgaps_css_cookie_external_refs() -> [RawCb; 8] {
     ]
 }
 
-fn throw_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::type_error(scope, s);
-    scope.throw_exception(e);
-}
+use super::convert::throw_type_error as throw_type_err;
 
 fn new_weak_set<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -512,25 +508,9 @@ unsafe extern "C" fn cb_css_style_val_tostr(info: *const FunctionCallbackInfo) {
 
 // ---- CookieStore ----
 
-fn promise_resolve<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let p =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, p, "resolve", &[val])
-}
+use super::v8_util::promise_resolve;
 
-fn promise_reject<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    err: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let p =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, p, "reject", &[err])
-}
+use super::v8_util::promise_reject;
 
 fn match_cookies<'s>(
     scope: &mut v8::PinScope<'s, '_>,

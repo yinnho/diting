@@ -43,11 +43,7 @@ pub(crate) fn webrtc_sats_external_refs() -> [RawCb; 11] {
 
 unsafe extern "C" fn cb_noop(_info: *const FunctionCallbackInfo) {}
 
-fn throw_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::type_error(scope, s);
-    scope.throw_exception(e);
-}
+use super::convert::throw_type_error as throw_type_err;
 
 unsafe extern "C" fn cb_sat_illegal_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };

@@ -116,36 +116,7 @@ pub(super) fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
         let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
         BASE64.decode(cleaned).ok()
     } else {
-        Some(percent_decode(payload))
-    }
-}
-
-pub(super) fn percent_decode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hi = hex_val(b[i + 1]);
-            let lo = hex_val(b[i + 2]);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    out
-}
-
-pub(super) fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+        Some(diting_env::percent_decode_bytes(payload))
     }
 }
 

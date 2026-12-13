@@ -9,7 +9,7 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val as def_hidden_prop;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::worker_classic_d1m::{
     attach_worker_timers, cb_worker_proto_get, cb_worker_timer_bridge, define_readonly_self,
     eval_classic_worker_script, report_worker_exception, stamp_err_loc, ClassicEvalResult,
@@ -193,35 +193,11 @@ pub(super) fn context_partition_key(
     ("null".to_string(), "top-local".to_string())
 }
 
-pub(super) fn alloc_slot(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    val: Local<v8::Value>,
-) -> i32 {
-    alloc_patch_slot(scope, global, val)
-        .int32_value(scope)
-        .unwrap_or(0)
-}
+pub(super) use super::v8_util::alloc_slot;
 
-pub(super) fn get_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    _global: Local<'_, v8::Object>,
-    idx: i32,
-) -> Option<Local<'s, v8::Value>> {
-    let iv = v8::Integer::new(scope, idx);
-    read_patch_slot(scope, iv.into())
-}
+pub(super) use super::v8_util::get_slot;
 
-pub(super) fn mk_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    cb: RawCb,
-    name: &str,
-    len: i32,
-    data: i32,
-) -> Local<'s, v8::Function> {
-    let dv = v8::Integer::new(scope, data);
-    make_native_fn(scope, cb, name, len, Some(dv.into())).unwrap()
-}
+pub(super) use super::v8_util::mk_i32_fn as mk_fn;
 
 pub(super) fn mk_step_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -284,35 +260,11 @@ pub(crate) fn worker_d1m_external_refs() -> [RawCb; 12] {
     ]
 }
 
-pub(super) fn call_method<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-    args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let f = get_prop(scope, obj, name).and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    f.call(scope, obj.into(), args)
-}
+pub(super) use super::blob_form_d1e::call_method;
 
-pub(super) fn promise_resolve<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    val: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let pc =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, pc, "resolve", &[val])
-}
+pub(super) use super::v8_util::promise_resolve;
 
-pub(super) fn promise_reject<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    err: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let pc =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, pc, "reject", &[err])
-}
+pub(super) use super::v8_util::promise_reject;
 
 fn try_resolve_url(
     scope: &mut v8::PinScope<'_, '_>,

@@ -51,14 +51,7 @@ fn abs_url_fallback(
         .unwrap_or_else(|| raw.to_string())
 }
 
-pub(super) fn rejected_promise<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    err: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let r = v8::PromiseResolver::new(scope)?;
-    let _ = r.reject(scope, err);
-    Some(r.get_promise(scope).into())
-}
+pub(super) use super::v8_util::rejected_promise;
 
 pub(super) fn resolved_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,

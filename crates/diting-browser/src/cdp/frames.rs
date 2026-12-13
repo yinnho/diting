@@ -104,10 +104,7 @@ fn origin_of(url: &str) -> String {
     if url.is_empty() || url == "about:blank" || url == "about:srcdoc" {
         return "://".to_string();
     }
-    url::Url::parse(url)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_else(|| "://".to_string())
+    super::url_origin(url).unwrap_or_else(|| "://".to_string())
 }
 
 pub(super) fn child_frame_object(f: &ChildFrame) -> Value {

@@ -6,13 +6,7 @@ use super::finalize_window::wm_set;
 use super::value_families::{call_method, object_create};
 use v8::Local;
 
-pub(crate) fn ctx_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    Local::<v8::Object>::try_from(ctx.get_index(scope, idx)?).ok()
-}
+pub(crate) use super::v8_util::ctx_obj;
 
 pub(crate) fn is_iter(t: i32) -> bool {
     t == 4 || t == 5

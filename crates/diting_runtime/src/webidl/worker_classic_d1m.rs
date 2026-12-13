@@ -375,10 +375,7 @@ const WLOC_PROPS: &[&str] = &[
     "href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash",
 ];
 
-fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let s = v8_str(scope, name);
-    v8::Private::for_api(scope, Some(s))
-}
+use super::v8_util::priv_key;
 
 pub(super) fn stamp_worker_priv_state(
     scope: &mut v8::PinScope<'_, '_>,

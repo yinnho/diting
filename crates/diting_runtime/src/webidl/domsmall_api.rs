@@ -45,25 +45,9 @@ fn is_obj(v: Local<v8::Value>) -> bool {
     v.is_object()
 }
 
-fn new_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, "WeakMap").unwrap();
-    let ctor = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
-    ctor.new_instance(scope, &[])
-}
+use super::v8_util::new_wm;
 
-fn get_proto<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Object>> {
-    let k = v8::String::new(scope, name).unwrap();
-    let ctor = Local::<v8::Object>::try_from(global.get(scope, k.into())?).ok()?;
-    let pk = v8::String::new(scope, "prototype").unwrap();
-    Local::<v8::Object>::try_from(ctor.get(scope, pk.into())?).ok()
-}
+use super::v8_util::get_proto;
 
 // ---- DOM mixin getters:
 // 0=CD.previousElementSibling, 1=CD.nextElementSibling,

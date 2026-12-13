@@ -30,10 +30,7 @@ pub use super::worker_isolate_d1r::{
     WorkerGlobalInit, WorkerSelfBridge,
 };
 
-pub(super) fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let s = v8_str(scope, name);
-    v8::Private::for_api(scope, Some(s))
-}
+pub(super) use super::v8_util::priv_key;
 
 fn threaded_wid_of(
     scope: &mut v8::PinScope<'_, '_>,

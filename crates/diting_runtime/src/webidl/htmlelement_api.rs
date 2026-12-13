@@ -299,15 +299,7 @@ pub(super) unsafe extern "C" fn cb_aria_swallow_set(_info: *const FunctionCallba
 //   [4] stylemap_sctx (Array)
 //   [5] native_matches (Function | undefined)
 
-fn ctx_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    htctx: Local<v8::Array>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    htctx
-        .get_index(scope, idx)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
+use super::v8_util::ctx_obj;
 
 fn call_m<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -368,14 +360,7 @@ fn freeze_val<'s>(
     val
 }
 
-fn rejected_promise<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    err: Local<v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let resolver = v8::PromiseResolver::new(scope)?;
-    resolver.reject(scope, err);
-    Some(resolver.get_promise(scope).into())
-}
+use super::v8_util::rejected_promise;
 
 fn new_dom_token_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,

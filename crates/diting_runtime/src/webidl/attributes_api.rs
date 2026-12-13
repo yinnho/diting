@@ -49,13 +49,7 @@ fn parse_index(s: &str) -> Option<u32> {
     (n < 4_294_967_295).then_some(n as u32)
 }
 
-fn ctx_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    Local::<v8::Object>::try_from(ctx.get_index(scope, idx)?).ok()
-}
+use super::v8_util::ctx_obj;
 
 fn ctx_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,

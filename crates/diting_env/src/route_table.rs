@@ -258,12 +258,8 @@ fn table_path() -> Option<PathBuf> {
     if crate::env_knobs::ephemeral() {
         return None;
     }
-    if let Ok(dir) =
-        std::env::var("DITING_STORAGE_DIR").or_else(|_| std::env::var("DITING_COOKIE_STORE_DIR"))
-    {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir).join("route-table.json"));
-        }
+    if let Some(dir) = crate::env_knobs::data_dir_override() {
+        return Some(dir.join("route-table.json"));
     }
     #[cfg(test)]
     {

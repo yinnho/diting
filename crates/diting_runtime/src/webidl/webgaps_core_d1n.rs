@@ -125,21 +125,9 @@ pub(crate) fn webgaps_core_external_refs() -> [RawCb; 20] {
 
 unsafe extern "C" fn cb_vt_noop(_info: *const FunctionCallbackInfo) {}
 
-fn throw_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::type_error(scope, s);
-    scope.throw_exception(e);
-}
+use super::convert::throw_type_error as throw_type_err;
 
-fn promise_reject<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    err: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let p =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, p, "reject", &[err])
-}
+use super::v8_util::promise_reject;
 
 fn abort_reason_or_exc<'s>(
     scope: &mut v8::PinScope<'s, '_>,

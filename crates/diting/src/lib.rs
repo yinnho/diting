@@ -13,7 +13,10 @@
 
 pub use diting_css;
 pub use diting_dom;
-pub use diting_env::{chrome_target, env_knobs, locale, proxy_rules, route_table, routing};
+pub use diting_env::{
+    chrome_target, env_knobs, locale, percent_decode_bytes, percent_decode_utf8, proxy_rules,
+    route_table, routing,
+};
 pub use diting_js;
 #[cfg(feature = "screenshot")]
 pub use diting_layout;

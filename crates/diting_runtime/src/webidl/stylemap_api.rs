@@ -46,27 +46,9 @@ pub(crate) fn stylemap_external_refs() -> [RawCb; 12] {
 //   [5] ro_proto (StylePropertyMapReadOnly.prototype)
 //   [6] mp_proto (StylePropertyMap.prototype)
 
-fn ctx_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    sctx: Local<v8::Array>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    sctx.get_index(scope, idx)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
+use super::v8_util::ctx_obj;
 
-fn object_create<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    proto: Local<v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let global = scope.get_current_context().global(scope);
-    let ok = v8::String::new(scope, "Object").unwrap();
-    let ck = v8::String::new(scope, "create").unwrap();
-    let obj_ctor = Local::<v8::Object>::try_from(global.get(scope, ok.into())?).ok()?;
-    let create_fn = Local::<v8::Function>::try_from(obj_ctor.get(scope, ck.into())?).ok()?;
-    let v = create_fn.call(scope, obj_ctor.into(), &[proto.into()])?;
-    Local::<v8::Object>::try_from(v).ok()
-}
+use super::v8_util::object_create;
 
 fn is_color_prop(prop: &str) -> bool {
     matches!(

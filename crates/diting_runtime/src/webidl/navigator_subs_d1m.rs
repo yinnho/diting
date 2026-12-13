@@ -6,29 +6,9 @@ use super::finalize_window::make_native_fn;
 use super::navigator_persona_d1m::mk_fn;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-pub(super) fn promise_resolve<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    val: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let p_ctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let res =
-        get_prop(scope, p_ctor, "resolve").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    res.call(scope, p_ctor.into(), &[val])
-}
+pub(super) use super::v8_util::promise_resolve;
 
-pub(super) fn promise_reject<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    err: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let p_ctor =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let rej =
-        get_prop(scope, p_ctor, "reject").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    rej.call(scope, p_ctor.into(), &[err])
-}
+pub(super) use super::v8_util::promise_reject;
 
 pub(super) fn new_dom_exception<'s>(
     scope: &mut v8::PinScope<'s, '_>,

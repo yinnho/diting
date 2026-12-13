@@ -10,7 +10,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::RawCb;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::tail_dom_canvas::alloc_patch_slot;
 
 pub(crate) fn forms_act_d1i_external_refs() -> [RawCb; 9] {
     [
@@ -29,13 +29,7 @@ pub(crate) fn forms_act_d1i_external_refs() -> [RawCb; 9] {
 const LABELABLE_SELECTOR: &str =
     "button,input:not([type=hidden]),meter,output,progress,select,textarea";
 
-fn read_slot_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Object>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
+use super::v8_util::read_slot_obj;
 
 fn elem_attr(
     scope: &mut v8::PinScope<'_, '_>,

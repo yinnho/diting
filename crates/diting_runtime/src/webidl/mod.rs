@@ -229,6 +229,7 @@ pub mod typedom_math_d1m;
 pub mod uievent_api;
 pub mod uievent_defs;
 pub mod url_doc_d1g;
+pub(crate) mod v8_util;
 pub mod value_families;
 pub mod videoframe_d1j;
 pub mod webapi_shims_d1c;

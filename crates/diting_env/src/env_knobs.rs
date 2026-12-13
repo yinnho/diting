@@ -305,6 +305,28 @@ pub fn ephemeral() -> bool {
     )
 }
 
+/// Explicit per-instance data directory override from `DITING_STORAGE_DIR` or
+/// `DITING_COOKIE_STORE_DIR` (non-empty). Shared across the route table,
+/// localStorage/IDB buckets, SQLite cache, and cookie store so isolated
+/// instances never read or write the shared default directory.
+pub fn data_dir_override() -> Option<std::path::PathBuf> {
+    std::env::var("DITING_STORAGE_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .or_else(|| {
+            std::env::var("DITING_COOKIE_STORE_DIR")
+                .ok()
+                .filter(|d| !d.is_empty())
+        })
+        .map(std::path::PathBuf::from)
+}
+
+/// Resolved persistent data directory: [`data_dir_override`] when set,
+/// otherwise [`app_data_dir`].
+pub fn storage_data_dir() -> Option<std::path::PathBuf> {
+    data_dir_override().or_else(app_data_dir)
+}
+
 /// Default on-disk home for credential-bearing state (the shared cookie
 /// jar, per-origin localStorage). The current working directory was the
 /// original default — which put live login cookies one careless

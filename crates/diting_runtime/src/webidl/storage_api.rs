@@ -456,16 +456,7 @@ unsafe extern "C" fn cb_storage_set_item(info: *const FunctionCallbackInfo) {
 
 // --- Storage Proxy traps ---
 
-fn reflect_call<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    method: &str,
-    call_args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let global = scope.get_current_context().global(scope);
-    let rk = v8::String::new(scope, "Reflect").unwrap();
-    let reflect = Local::<v8::Object>::try_from(global.get(scope, rk.into())?).ok()?;
-    call_method(scope, reflect, method, call_args)
-}
+use super::v8_util::reflect_call;
 
 fn is_named_storage_prop(
     scope: &mut v8::PinScope<'_, '_>,

@@ -11,7 +11,7 @@
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val as def_hidden_prop;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
+use super::finalize_window::RawCb;
 use super::intl_date_helpers_d1m::{
     call_method, cb_loc_snoop_get, cb_loc_snoop_has, cb_tz_opts_get, fix_intl_resolved_locale,
     format_zoned_with, icu_locale_to_bcp47, is_explicit_tz_date_str, locales_fell_back_to_default,
@@ -20,35 +20,11 @@ use super::intl_date_helpers_d1m::{
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-fn alloc_slot(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    val: Local<v8::Value>,
-) -> i32 {
-    alloc_patch_slot(scope, global, val)
-        .int32_value(scope)
-        .unwrap_or(0)
-}
+use super::v8_util::alloc_slot;
 
-fn get_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    _global: Local<'_, v8::Object>,
-    idx: i32,
-) -> Option<Local<'s, v8::Value>> {
-    let iv = v8::Integer::new(scope, idx);
-    read_patch_slot(scope, iv.into())
-}
+use super::v8_util::get_slot;
 
-fn mk_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    cb: RawCb,
-    name: &str,
-    len: i32,
-    data: i32,
-) -> Local<'s, v8::Function> {
-    let dv = v8::Integer::new(scope, data);
-    make_native_fn(scope, cb, name, len, Some(dv.into())).unwrap()
-}
+use super::v8_util::mk_i32_fn as mk_fn;
 
 const LANG_TZ_MAP: &[(&str, &str)] = &[
     ("zh", "Asia/Shanghai"),

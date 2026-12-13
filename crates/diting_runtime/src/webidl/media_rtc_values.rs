@@ -45,9 +45,7 @@ struct ParsedIceCandidate {
     related_port: Option<u32>,
 }
 
-fn is_ascii_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
+use super::v8_util::is_ascii_digits;
 
 fn parse_u64_digits(s: &str) -> Option<u64> {
     let trimmed = s.trim_start_matches('0');
@@ -691,16 +689,7 @@ fn decode_vtt_entities(s: &str) -> String {
     out
 }
 
-fn call_method<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    recv: Local<'_, v8::Object>,
-    name: &str,
-    call_args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let k = v8::String::new(scope, name).unwrap();
-    let f = Local::<v8::Function>::try_from(recv.get(scope, k.into())?).ok()?;
-    f.call(scope, recv.into(), call_args)
-}
+use super::blob_form_d1e::call_method;
 
 unsafe extern "C" fn cb_vttcue_html(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };

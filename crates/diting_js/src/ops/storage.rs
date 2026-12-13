@@ -127,11 +127,8 @@ fn origin_bucket_file(subdir: &str, origin: &str) -> Option<std::path::PathBuf> 
     if diting_env::env_knobs::ephemeral() {
         return None;
     }
-    let dir = std::env::var("DITING_STORAGE_DIR")
-        .ok()
-        .or_else(|| std::env::var("DITING_COOKIE_STORE_DIR").ok())
-        .or_else(|| diting_env::env_knobs::app_data_dir().map(|p| p.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| ".".to_string());
+    let dir =
+        diting_env::env_knobs::storage_data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     let mut sanitized = String::with_capacity(origin.len());
     for c in origin.chars() {
         if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
@@ -147,8 +144,7 @@ fn origin_bucket_file(subdir: &str, origin: &str) -> Option<std::path::PathBuf> 
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     Some(
-        std::path::Path::new(&dir)
-            .join(subdir)
+        dir.join(subdir)
             .join(format!("{sanitized}-{:016x}.json", hash)),
     )
 }

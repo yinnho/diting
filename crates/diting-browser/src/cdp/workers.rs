@@ -151,10 +151,7 @@ pub(super) fn attach_shared_worker(
 }
 
 fn origin_of(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default()
+    super::url_origin(url).unwrap_or_default()
 }
 
 fn now_secs() -> f64 {

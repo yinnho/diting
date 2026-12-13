@@ -27,27 +27,9 @@ pub(crate) fn webrtc_media_external_refs() -> [RawCb; 12] {
     ]
 }
 
-pub(super) fn lift_slot<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    obj: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_liftSlot", &[obj.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
+pub(super) use super::v8_util::lift_slot;
 
-pub(super) fn mk_op<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: Local<'_, v8::Value>,
-    op: i32,
-) -> Local<'s, v8::Value> {
-    let a = v8::Array::new(scope, 2);
-    a.set_index(scope, 0, slot);
-    let ov = v8::Integer::new(scope, op);
-    a.set_index(scope, 1, ov.into());
-    alloc_patch_slot(scope, global, a.into())
-}
+pub(super) use super::v8_util::mk_op;
 
 pub(super) fn read_op_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -60,11 +42,7 @@ pub(super) fn read_op_arr<'s>(
     Some((st, op))
 }
 
-fn throw_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::type_error(scope, s);
-    scope.throw_exception(e);
-}
+use super::convert::throw_type_error as throw_type_err;
 
 fn random_uid64(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
     const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -81,25 +59,9 @@ fn random_uid64(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>)
     out
 }
 
-fn promise_resolve<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let p =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, p, "resolve", &[val])
-}
+use super::v8_util::promise_resolve;
 
-fn promise_reject<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    err: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    let p =
-        get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    call_method(scope, p, "reject", &[err])
-}
+use super::v8_util::promise_reject;
 
 // ---- MediaStream ----
 

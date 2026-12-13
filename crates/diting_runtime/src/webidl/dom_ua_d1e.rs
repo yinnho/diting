@@ -34,31 +34,11 @@ pub(crate) fn dom_ua_d1e_external_refs() -> [RawCb; 12] {
 // Small local helpers
 // ============================================================================
 
-#[inline]
-fn v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
-    v8::String::new(scope, s).unwrap()
-}
+use super::blob_form_d1e::v8_str;
 
-#[inline]
-fn get_prop<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Value>> {
-    let k = v8_str(scope, name);
-    obj.get(scope, k.into())
-}
+use super::blob_form_d1e::get_prop;
 
-#[inline]
-fn set_prop(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-    val: Local<'_, v8::Value>,
-) {
-    let k = v8_str(scope, name);
-    let _ = obj.set(scope, k.into(), val);
-}
+use super::blob_form_d1e::set_prop;
 
 #[inline]
 fn del_prop(
@@ -69,17 +49,7 @@ fn del_prop(
     let _ = obj.delete(scope, key);
 }
 
-#[inline]
-fn call_method<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    recv: Local<'_, v8::Object>,
-    name: &str,
-    args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let f = get_prop(scope, recv, name)?;
-    let func = Local::<v8::Function>::try_from(f).ok()?;
-    func.call(scope, recv.into(), args)
-}
+use super::blob_form_d1e::call_method;
 
 #[inline]
 fn call_global<'s>(
