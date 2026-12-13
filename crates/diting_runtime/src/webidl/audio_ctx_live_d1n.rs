@@ -440,7 +440,7 @@ pub(super) unsafe extern "C" fn cb_oac_ctor_method(info: *const FunctionCallback
                                 .and_then(|v| v.number_value(tc))
                                 .unwrap_or(0.0);
                         }
-                        for i in 0..ch_len {
+                        let sample_at = |i: u32| -> f64 {
                             let t = (i as f64) / sr;
                             let mut s = 2.0 * (2.0 * ((t * 10000.0) % 1.0) - 1.0).abs() - 1.0;
                             s *= 0.25 + 0.15 * rands[(i & 255) as usize];
@@ -463,8 +463,38 @@ pub(super) unsafe extern "C" fn cb_oac_ctor_method(info: *const FunctionCallback
                                 };
                                 s = sign * out_a;
                             }
-                            let sv = v8::Number::new(tc, s);
-                            ch0.set_index(tc, i, sv.into());
+                            s
+                        };
+                        const MAX_RENDER_SAMPLES: u32 = 16 * 1024 * 1024;
+                        let render_len = ch_len.min(MAX_RENDER_SAMPLES);
+                        if let Ok(f32_arr) = Local::<v8::Float32Array>::try_from(ch0) {
+                            if let Some(ab) = f32_arr.buffer(tc) {
+                                let store = ab.get_backing_store();
+                                let base = f32_arr.byte_offset();
+                                let max_samples =
+                                    (f32_arr.byte_length() / 4).min(render_len as usize);
+                                for i in 0..max_samples {
+                                    if (i & 0xfff) == 0 && !tc.can_continue() {
+                                        break;
+                                    }
+                                    let bytes = (sample_at(i as u32) as f32).to_ne_bytes();
+                                    let off = base + i * 4;
+                                    if off + 3 < store.len() {
+                                        store[off].set(bytes[0]);
+                                        store[off + 1].set(bytes[1]);
+                                        store[off + 2].set(bytes[2]);
+                                        store[off + 3].set(bytes[3]);
+                                    }
+                                }
+                            }
+                        } else {
+                            for i in 0..render_len {
+                                if (i & 0x3ff) == 0 && !tc.can_continue() {
+                                    break;
+                                }
+                                let sv = v8::Number::new(tc, sample_at(i));
+                                ch0.set_index(tc, i, sv.into());
+                            }
                         }
                         let num_ch = get_prop(tc, buf, "numberOfChannels")
                             .and_then(|v| v.uint32_value(tc))

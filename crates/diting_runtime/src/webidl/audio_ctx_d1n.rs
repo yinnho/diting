@@ -259,14 +259,32 @@ unsafe extern "C" fn cb_analyser_method(info: *const FunctionCallbackInfo) {
     let Ok(arr) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
+    let op = args.data().int32_value(scope).unwrap_or(-1);
+    let this = args.this();
+    // Web Audio API §1.13: frequency methods copy min(array.length, frequencyBinCount)
+    // (<= 16,384); time-domain methods copy min(array.length, fftSize) (<= 32,768).
+    let max_bins = match op {
+        0 | 1 => get_prop(scope, this, "frequencyBinCount")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(1024)
+            .min(16_384),
+        2 | 3 => get_prop(scope, this, "fftSize")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(2048)
+            .min(32_768),
+        _ => return,
+    };
     let len = get_prop(scope, arr, "length")
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let op = args.data().int32_value(scope).unwrap_or(-1);
+        .unwrap_or(0)
+        .min(max_bins);
     match op {
         0 => {
             for i in 0..len {
-                let seed = v8::Integer::new_from_unsigned(scope, 600 + i);
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
+                let seed = v8::Integer::new_from_unsigned(scope, 600u32.wrapping_add(i));
                 let r = call_global(scope, global, "_fpRand", &[seed.into()])
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(0.0);
@@ -276,7 +294,10 @@ unsafe extern "C" fn cb_analyser_method(info: *const FunctionCallbackInfo) {
         }
         1 => {
             for i in 0..len {
-                let seed = v8::Integer::new_from_unsigned(scope, 700 + i);
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
+                let seed = v8::Integer::new_from_unsigned(scope, 700u32.wrapping_add(i));
                 let r = call_global(scope, global, "_fpRand", &[seed.into()])
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(0.0);
@@ -287,12 +308,18 @@ unsafe extern "C" fn cb_analyser_method(info: *const FunctionCallbackInfo) {
         2 => {
             let v128 = v8::Integer::new(scope, 128);
             for i in 0..len {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
                 arr.set_index(scope, i, v128.into());
             }
         }
         3 => {
             let v0 = v8::Integer::new(scope, 0);
             for i in 0..len {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
                 arr.set_index(scope, i, v0.into());
             }
         }

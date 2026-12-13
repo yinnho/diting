@@ -38,6 +38,12 @@ pub fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
     scope.throw_exception(e);
 }
 
+pub fn throw_range_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
+    let m = v8::String::new(scope, message).unwrap();
+    let e = v8::Exception::range_error(scope, m);
+    scope.throw_exception(e);
+}
+
 pub(crate) fn req_iface<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -466,8 +472,19 @@ pub fn sequence<'s>(
     let value_key = v8::String::new(scope, "value").unwrap();
     let done_key = v8::String::new(scope, "done").unwrap();
     let iter_recv: Local<v8::Value> = iter.into();
+    const MAX_WEBIDL_SEQUENCE_LEN: usize = 1_048_576;
     let mut out = Vec::new();
     loop {
+        if (out.len() & 0x3ff) == 0 && scope.is_execution_terminating() {
+            return None;
+        }
+        if out.len() >= MAX_WEBIDL_SEQUENCE_LEN {
+            throw_range_error(
+                scope,
+                &format!("{prefix}: Sequence length exceeds maximum supported limit."),
+            );
+            return None;
+        }
         let step = next.call(scope, iter_recv, &[])?;
         let Ok(step) = Local::<v8::Object>::try_from(step) else {
             fail(scope, "Iterator result is not an object", Some(prefix));

@@ -1186,9 +1186,12 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                     if let Some(ld) = get_prop(scope, attr_st, "lineDash")
                         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                     {
-                        let n = ld.length();
+                        let n = ld.length().min(16_384);
                         let copy_ld = v8::Array::new(scope, n as i32);
                         for i in 0..n {
+                            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                                break;
+                            }
                             if let Some(item) = ld.get_index(scope, i) {
                                 copy_ld.set_index(scope, i, item);
                             }
@@ -1266,9 +1269,12 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                         if let Some(ld) = get_prop(scope, saved_obj, "lineDash")
                             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                         {
-                            let n = ld.length();
+                            let n = ld.length().min(16_384);
                             let copy_ld = v8::Array::new(scope, n as i32);
                             for i in 0..n {
+                                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                                    break;
+                                }
                                 if let Some(item) = ld.get_index(scope, i) {
                                     copy_ld.set_index(scope, i, item);
                                 }

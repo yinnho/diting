@@ -885,7 +885,16 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
             else {
                 return;
             };
-            for i in 0..other_subs.length() {
+            const MAX_ADD_SUBS: u32 = 65_536;
+            const MAX_ADD_PTS_PER_SUB: u32 = 65_536;
+            const MAX_ADD_TOTAL_PTS: usize = 262_144;
+            let mut total_pts = 0usize;
+            for i in 0..other_subs.length().min(MAX_ADD_SUBS) {
+                if total_pts >= MAX_ADD_TOTAL_PTS
+                    || ((i & 0x3ff) == 0 && scope.is_execution_terminating())
+                {
+                    break;
+                }
                 let Some(sub) = other_subs
                     .get_index(scope, i)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -899,8 +908,15 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
                 };
                 let c_val = get_prop(scope, sub, "c")
                     .unwrap_or_else(|| v8::Boolean::new(scope, false).into());
-                let npts = v8::Array::new(scope, pts.length() as i32);
-                for j in 0..pts.length() {
+                let pt_len = pts
+                    .length()
+                    .min(MAX_ADD_PTS_PER_SUB)
+                    .min(MAX_ADD_TOTAL_PTS.saturating_sub(total_pts) as u32);
+                let npts = v8::Array::new(scope, pt_len as i32);
+                for j in 0..pt_len {
+                    if (j & 0x3ff) == 0 && scope.is_execution_terminating() {
+                        break;
+                    }
                     if let Some(pt) = pts
                         .get_index(scope, j)
                         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -923,6 +939,7 @@ unsafe extern "C" fn cb_p2d_method(info: *const FunctionCallbackInfo) {
                         npt.set_index(scope, 0, vx.into());
                         npt.set_index(scope, 1, vy.into());
                         npts.set_index(scope, j, npt.into());
+                        total_pts += 1;
                     }
                 }
                 let nsub = v8::Object::new(scope);

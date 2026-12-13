@@ -2328,6 +2328,32 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 badPath._subs = new Array(1_000_000_000);
                 ctx.fill(badPath);
 
+                // 12. Round 21: AnalyserNode huge-length, Path2D.addPath sparse, WebIDL sequence cap, AudioBuffer fast copy
+                const oac = new OfflineAudioContext(1, 64, 44100);
+                const an = oac.createAnalyser();
+                const fakeBins = { length: 0xFFFFFFFF };
+                an.getByteFrequencyData(fakeBins);
+                const anCappedOk = fakeBins[0] !== undefined && fakeBins[an.frequencyBinCount] === undefined;
+
+                const dstPath = new Path2D();
+                dstPath.addPath(badPath);
+
+                let infSeqErr = '';
+                try {
+                    ctx.setLineDash({
+                        [Symbol.iterator]() {
+                            return { next() { return { value: 1, done: false }; } };
+                        }
+                    });
+                } catch (e) {
+                    infSeqErr = e.name;
+                }
+
+                const rendered = await oac.startRendering();
+                const chOut = new Float32Array(4);
+                rendered.copyFromChannel(chOut, 0, 0);
+                const copyOk = chOut[0] === rendered.getChannelData(0)[0];
+
                 return JSON.stringify({
                     truncErr,
                     writeErr,
@@ -2342,6 +2368,9 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     deepXpathParenThrew,
                     deepXpathChainThrew,
                     imgDataMinLen: imgDataMin.data.length,
+                    anCappedOk,
+                    infSeqErr,
+                    copyOk,
                 });
             }"#,
             None,
@@ -2366,4 +2395,7 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["deepXpathParenThrew"], true, "{ov}");
     assert_eq!(ov["deepXpathChainThrew"], true, "{ov}");
     assert_eq!(ov["imgDataMinLen"], 64, "{ov}");
+    assert_eq!(ov["anCappedOk"], true, "{ov}");
+    assert_eq!(ov["infSeqErr"], "RangeError", "{ov}");
+    assert_eq!(ov["copyOk"], true, "{ov}");
 }

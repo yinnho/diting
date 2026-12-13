@@ -214,10 +214,18 @@ pub(crate) fn collect_string_sequence_from_iter(
         );
         return None;
     };
+    const MAX_STRING_SEQUENCE_LEN: usize = 1_048_576;
     let mut out = Vec::new();
     let mut steps = 0usize;
     loop {
         if (steps & 1023) == 1023 && scope.is_execution_terminating() {
+            return None;
+        }
+        if out.len() >= MAX_STRING_SEQUENCE_LEN {
+            super::convert::throw_range_error(
+                scope,
+                &format!("{err_prefix}: Sequence length exceeds maximum supported limit."),
+            );
             return None;
         }
         steps += 1;

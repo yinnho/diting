@@ -487,9 +487,36 @@ pub(super) unsafe extern "C" fn cb_ab_method(info: *const FunctionCallbackInfo) 
             let slen = get_prop(scope, src, "length")
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(0);
-            let n = dlen.min(slen.saturating_sub(off));
+            const MAX_AUDIO_COPY: u32 = 16 * 1024 * 1024;
+            let n = dlen.min(slen.saturating_sub(off)).min(MAX_AUDIO_COPY);
+            if let (Ok(d_arr), Ok(s_arr)) = (
+                Local::<v8::Float32Array>::try_from(dest),
+                Local::<v8::Float32Array>::try_from(src),
+            ) {
+                if let (Some(dab), Some(sab)) = (d_arr.buffer(scope), s_arr.buffer(scope)) {
+                    let dstore = dab.get_backing_store();
+                    let sstore = sab.get_backing_store();
+                    let db = d_arr.byte_offset();
+                    let sb = s_arr.byte_offset().saturating_add((off as usize) * 4);
+                    let copy_bytes = (n as usize)
+                        .saturating_mul(4)
+                        .min(dstore.len().saturating_sub(db))
+                        .min(sstore.len().saturating_sub(sb));
+                    let tmp: Vec<u8> = (0..copy_bytes).map(|k| sstore[sb + k].get()).collect();
+                    for (k, b) in tmp.into_iter().enumerate() {
+                        dstore[db + k].set(b);
+                    }
+                    return;
+                }
+            }
             for i in 0..n {
-                if let Some(v) = src.get_index(scope, off + i) {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
+                let Some(si) = off.checked_add(i) else {
+                    break;
+                };
+                if let Some(v) = src.get_index(scope, si) {
                     dest.set_index(scope, i, v);
                 }
             }
@@ -510,10 +537,37 @@ pub(super) unsafe extern "C" fn cb_ab_method(info: *const FunctionCallbackInfo) 
             let dlen = get_prop(scope, dst, "length")
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(0);
-            let n = slen.min(dlen.saturating_sub(off));
+            const MAX_AUDIO_COPY: u32 = 16 * 1024 * 1024;
+            let n = slen.min(dlen.saturating_sub(off)).min(MAX_AUDIO_COPY);
+            if let (Ok(s_arr), Ok(d_arr)) = (
+                Local::<v8::Float32Array>::try_from(src),
+                Local::<v8::Float32Array>::try_from(dst),
+            ) {
+                if let (Some(sab), Some(dab)) = (s_arr.buffer(scope), d_arr.buffer(scope)) {
+                    let sstore = sab.get_backing_store();
+                    let dstore = dab.get_backing_store();
+                    let sb = s_arr.byte_offset();
+                    let db = d_arr.byte_offset().saturating_add((off as usize) * 4);
+                    let copy_bytes = (n as usize)
+                        .saturating_mul(4)
+                        .min(sstore.len().saturating_sub(sb))
+                        .min(dstore.len().saturating_sub(db));
+                    let tmp: Vec<u8> = (0..copy_bytes).map(|k| sstore[sb + k].get()).collect();
+                    for (k, b) in tmp.into_iter().enumerate() {
+                        dstore[db + k].set(b);
+                    }
+                    return;
+                }
+            }
             for i in 0..n {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
+                let Some(di) = off.checked_add(i) else {
+                    break;
+                };
                 if let Some(v) = src.get_index(scope, i) {
-                    dst.set_index(scope, off + i, v);
+                    dst.set_index(scope, di, v);
                 }
             }
         }
