@@ -249,16 +249,8 @@ impl CookieJar {
                             }
                         }
                         "max-age" => {
-                            if let Ok(secs) = val.trim().parse::<i64>() {
-                                if secs <= 0 {
-                                    max_age_expires = Some(0);
-                                } else {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_secs();
-                                    max_age_expires = Some(now.saturating_add(secs as u64));
-                                }
+                            if let Some(exp) = parse_max_age_expires(val) {
+                                max_age_expires = Some(exp);
                             }
                         }
                         "samesite" => {
@@ -783,16 +775,8 @@ impl CookieJar {
                             }
                         }
                         "max-age" => {
-                            if let Ok(secs) = val.trim().parse::<i64>() {
-                                if secs <= 0 {
-                                    max_age_expires = Some(0);
-                                } else {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_secs();
-                                    max_age_expires = Some(now.saturating_add(secs as u64));
-                                }
+                            if let Some(exp) = parse_max_age_expires(val) {
+                                max_age_expires = Some(exp);
                             }
                         }
                         "samesite" => {
@@ -1267,6 +1251,30 @@ fn is_trustworthy_origin(url: &Url) -> bool {
             v6.is_loopback() || matches!(v6.to_ipv4_mapped(), Some(v4) if v4.is_loopback())
         }
         Err(_) => false,
+    }
+}
+
+/// Parse RFC 6265 §5.2.2 `Max-Age` attribute value into a unix expiry second.
+/// Only optional leading `-` followed by ASCII digits is valid (rejects `+`);
+/// positive overflow saturates to `u64::MAX` (later capped by 400-day ceiling)
+/// and negative overflow expires immediately (`0`).
+fn parse_max_age_expires(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match raw.parse::<i64>() {
+        Ok(secs) if secs <= 0 => Some(0),
+        Ok(secs) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            Some(now.saturating_add(secs as u64))
+        }
+        Err(_) if raw.starts_with('-') => Some(0),
+        Err(_) => Some(u64::MAX),
     }
 }
 

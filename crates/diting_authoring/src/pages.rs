@@ -567,6 +567,9 @@ pub fn pdf_of_pages(
         for op in text_ops {
             match op {
                 PdfOp::Clip { x, y, w: cw, h: ch } => {
+                    if !x.is_finite() || !y.is_finite() || !cw.is_finite() || !ch.is_finite() {
+                        continue;
+                    }
                     content.push_str(&format!(
                         "q {:.2} {:.2} {:.2} {:.2} re W n\n",
                         *x as f64 * PX_TO_PT,
@@ -583,6 +586,9 @@ pub fn pdf_of_pages(
                     }
                 }
                 PdfOp::Line(l) => {
+                    if !l.font_size.is_finite() || l.font_size <= 0.0 {
+                        continue;
+                    }
                     let [r, g, b, _] = l.color;
                     content.push_str(&format!(
                         "{:.3} {:.3} {:.3} rg\nBT\n",
@@ -592,6 +598,9 @@ pub fn pdf_of_pages(
                     ));
                     let mut cur: Option<PdfFace> = None;
                     for glyph in &l.glyphs {
+                        if !glyph.x.is_finite() || !glyph.y.is_finite() {
+                            continue;
+                        }
                         if cur != Some(glyph.face) {
                             content.push_str(&format!(
                                 "/{} {:.3} Tf\n",
@@ -610,6 +619,9 @@ pub fn pdf_of_pages(
                     content.push_str("ET\n");
                     let th = (l.font_size / 16.0).round().max(1.0) as f64;
                     for &(sx, sy, sw) in &l.strokes {
+                        if !sx.is_finite() || !sy.is_finite() || !sw.is_finite() {
+                            continue;
+                        }
                         content.push_str(&format!(
                             "{:.2} {:.2} {:.2} {:.2} re f\n",
                             sx as f64 * PX_TO_PT,
@@ -620,6 +632,9 @@ pub fn pdf_of_pages(
                     }
                 }
             }
+        }
+        for _ in 0..clip_depth {
+            content.push_str("Q\n");
         }
 
         offsets.push(out.len());

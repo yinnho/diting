@@ -277,8 +277,14 @@ fn decode_data_uri(url: &str) -> Option<Vec<u8>> {
     if !meta.to_ascii_lowercase().contains(";base64") {
         return None;
     }
+    // Bound encoded length before decoding so a huge inline data URI cannot
+    // bypass MAX_IMAGE_BYTES or allocate unbounded RAM.
+    if payload.len() > MAX_IMAGE_BYTES.saturating_mul(4) / 3 + 16 {
+        return None;
+    }
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    STANDARD.decode(payload).ok()
+    let bytes = STANDARD.decode(payload).ok()?;
+    (bytes.len() <= MAX_IMAGE_BYTES).then_some(bytes)
 }
 
 /// Magic-byte sniffing — the declared mime can lie; the bytes can't.
@@ -310,6 +316,9 @@ fn absolutize(src: &str, base: &str) -> String {
 
 /// CSS px → EMU (914400 per inch at 96 dpi).
 fn emu(px: f32) -> u64 {
+    if !px.is_finite() {
+        return 0;
+    }
     (px.max(0.0) * (crate::ooxml::PX_TO_EMU as f32)).round() as u64
 }
 
@@ -341,6 +350,9 @@ fn element_fill(bg: Option<&str>, bg_image: Option<&str>) -> Option<Fill> {
 /// from 3 o'clock). CSS 0deg points up; the conversion is
 /// `(90 - css) mod 360` — 135deg CSS → 315° → 18900000.
 fn drawingml_angle(css_deg: f32) -> u64 {
+    if !css_deg.is_finite() {
+        return 0;
+    }
     ((90.0 - css_deg).rem_euclid(360.0) * 60000.0).round() as u64
 }
 
@@ -350,6 +362,7 @@ fn hex_of(c: Color) -> String {
 
 /// `<a:srgbClr>` with an `<a:alpha>` child when combined alpha < 1.
 fn srgb_with_alpha(c: Color, alpha: f32) -> String {
+    let alpha = if alpha.is_finite() { alpha } else { 1.0 };
     let a = (c.3 as f32 / 255.0 * alpha).clamp(0.0, 1.0);
     if a >= 0.999 {
         format!(r#"<a:srgbClr val="{}"/>"#, hex_of(c))
@@ -391,7 +404,25 @@ fn fill_xml(fill: &Fill, opacity: f32) -> String {
 // XML builders.
 // ---------------------------------------------------------------------------
 
-use crate::docgen::shell::html_escape as xml_escape;
+/// Escape text for XML 1.0 content/attributes and strip illegal XML 1.0
+/// control characters (NUL, C0 controls other than HT/LF/CR, U+FFFE/U+FFFF)
+/// that make PowerPoint/Keynote reject the `.pptx` as corrupt.
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(ch),
+            '\x00'..='\x1f' | '\u{FFFE}' | '\u{FFFF}' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
 
 /// Geometry: `rect`, or `roundRect` with the DrawingML `adj` (0..50000)
 /// when the element carries a uniform corner radius.
@@ -458,8 +489,12 @@ fn text_shape(id: u64, e: &WalkedElement, fill: Option<&Fill>) -> String {
         .font_size
         .as_deref()
         .and_then(|s| s.trim_end_matches("px").trim().parse::<f32>().ok())
+        .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(16.0);
-    let sz = font_px * 75.0; // px → pt in hundredths
+    // DrawingML ST_TextFontSize requires an integer in 100..=400000 (hundredths
+    // of a point); a raw f32 writes decimals like `sz="1012.5"` on fractional
+    // CSS sizes (13.5px, 1.1rem), which Office/Keynote reject as corrupt XML.
+    let sz = (font_px * 75.0).round().clamp(100.0, 400_000.0) as u32;
     let bold = e
         .font_weight
         .as_deref()
@@ -484,17 +519,20 @@ fn text_shape(id: u64, e: &WalkedElement, fill: Option<&Fill>) -> String {
         let lh = lh.trim();
         if lh != "normal" {
             if let Ok(n) = lh.parse::<f32>() {
-                ln_spc = format!(
-                    r#"<a:lnSpc><a:spcPts val="{}"/></a:lnSpc>"#,
-                    (n * font_px * 75.0).round() as u32
-                );
+                if n.is_finite() && n > 0.0 {
+                    ln_spc = format!(
+                        r#"<a:lnSpc><a:spcPts val="{}"/></a:lnSpc>"#,
+                        (n * font_px * 75.0).round().clamp(100.0, 158_400.0) as u32
+                    );
+                }
             } else if let Some(px) = lh
                 .strip_suffix("px")
                 .and_then(|p| p.trim().parse::<f32>().ok())
+                .filter(|p| p.is_finite() && *p > 0.0)
             {
                 ln_spc = format!(
                     r#"<a:lnSpc><a:spcPts val="{}"/></a:lnSpc>"#,
-                    (px * 75.0).round() as u32
+                    (px * 75.0).round().clamp(100.0, 158_400.0) as u32
                 );
             }
         }
@@ -1099,6 +1137,46 @@ html,body{margin:0;padding:0}
         let mut page = EnginePage::new("pptx-native-page".into(), context);
         page.set_layout_policy(LayoutPolicy::OnDemand);
         page
+    }
+
+    #[test]
+    fn xml_escape_strips_xml10_control_chars_and_sz_is_integer() {
+        assert_eq!(
+            xml_escape("a\x00b\x0bc\x0cd\x1be\t\n<>&\"'"),
+            "abcde\t\n&lt;&gt;&amp;&quot;&apos;"
+        );
+        let el = WalkedElement {
+            tag: "P".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 40.0,
+            color: None,
+            bg: None,
+            bg_image: None,
+            font_family: None,
+            font_size: Some("13.5px".into()),
+            font_weight: None,
+            text_align: None,
+            opacity: None,
+            border_radius: None,
+            line_height: Some("1.35".into()),
+            pad_top: None,
+            pad_left: None,
+            pad_right: None,
+            pad_bottom: None,
+            text: Some("hi\x0bthere".into()),
+            img: None,
+        };
+        let xml = text_shape(2, &el, None);
+        assert!(
+            xml.contains(r#"sz="1013""#),
+            "fractional font_size must round to integer DrawingML sz: {xml}"
+        );
+        assert!(
+            xml.contains("<a:t>hithere</a:t>"),
+            "illegal XML 1.0 control char stripped: {xml}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

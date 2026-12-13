@@ -662,6 +662,42 @@ fn test_cookie_set_on_ip_host_stays_on_that_ip() {
     );
 }
 
+#[test]
+fn test_max_age_overflow_and_plus_prefix_rfc6265() {
+    let jar = CookieJar::new();
+    let url = Url::parse("https://example.com/").unwrap();
+    // Huge positive Max-Age must be persistent (capped to 400 days), not dropped to session.
+    jar.set_cookie("pos=1; Max-Age=999999999999999999999999999", &url);
+    let pos = jar
+        .get_all_cookies()
+        .into_iter()
+        .find(|c| c.name == "pos")
+        .expect("pos stored");
+    assert!(
+        pos.expires.is_some(),
+        "positive Max-Age overflow must remain persistent"
+    );
+
+    // Huge negative Max-Age must immediately expire/delete the cookie.
+    jar.set_cookie("pos=1; Max-Age=-999999999999999999999999999", &url);
+    assert!(
+        jar.get_cookie_header(&url).is_empty(),
+        "negative Max-Age overflow must delete cookie"
+    );
+
+    // Leading '+' is invalid per RFC 6265 §5.2.2 -> treated as session cookie.
+    jar.set_cookie("plus=1; Max-Age=+60", &url);
+    let plus = jar
+        .get_all_cookies()
+        .into_iter()
+        .find(|c| c.name == "plus")
+        .expect("plus stored as session");
+    assert!(
+        plus.expires.is_none(),
+        "Max-Age=+60 must be ignored (session)"
+    );
+}
+
 // #67: RFC 6265bis §4.1.3 cookie name prefixes, on both write paths.
 
 #[test]

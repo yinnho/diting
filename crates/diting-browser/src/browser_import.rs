@@ -117,10 +117,11 @@ pub fn import(
     };
     for r in rows {
         let host = r.host.trim_start_matches('.');
+        let host_lower = host.to_ascii_lowercase();
         if !domains.is_empty()
             && !domains.iter().any(|d| {
-                let d = d.trim_start_matches('.');
-                host == d || host.ends_with(&format!(".{d}"))
+                let d = d.trim_start_matches('.').to_ascii_lowercase();
+                host_lower == d || host_lower.ends_with(&format!(".{d}"))
             })
         {
             continue;
@@ -130,7 +131,14 @@ pub fn import(
             continue;
         }
         let bad = |s: &str| s.contains(';') || s.chars().any(|c| c.is_control());
-        if r.name.is_empty() || bad(&r.name) || bad(&r.value) || bad(&r.path) {
+        if host.is_empty()
+            || bad(host)
+            || r.name.is_empty()
+            || r.name.contains('=')
+            || bad(&r.name)
+            || bad(&r.value)
+            || bad(&r.path)
+        {
             out.skipped_invalid += 1;
             continue;
         }

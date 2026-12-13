@@ -121,7 +121,9 @@ fn parse_bing_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineError
 /// The `u` parameter, when starting with "a1", contains a base64url-encoded
 /// real URL.
 fn unwrap_bing_url(raw: &str) -> String {
-    if !raw.starts_with("https://www.bing.com/ck/a?") {
+    if !(raw.starts_with("https://www.bing.com/ck/a?")
+        || raw.starts_with("https://cn.bing.com/ck/a?"))
+    {
         return raw.to_string();
     }
 
@@ -195,6 +197,8 @@ mod tests {
         );
         let wrapped = format!("https://www.bing.com/ck/a?!&u=a1{encoded}&nto=1");
         assert_eq!(unwrap_bing_url(&wrapped), target);
+        let wrapped_cn = format!("https://cn.bing.com/ck/a?!&u=a1{encoded}&nto=1");
+        assert_eq!(unwrap_bing_url(&wrapped_cn), target);
     }
 
     #[test]
