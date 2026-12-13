@@ -195,6 +195,59 @@ pub(crate) fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Convert a JS iterable's `Symbol.iterator` function + receiver into a
+/// `Vec<String>` per WebIDL §3.2.21, throwing Chrome-shaped `TypeError`s on
+/// non-object iterator / non-callable `next` / non-object step result, and
+/// checking `scope.is_execution_terminating()` so infinite iterators honor
+/// the watchdog.
+pub(crate) fn collect_string_sequence_from_iter(
+    scope: &mut v8::PinScope<'_, '_>,
+    iter_fn: Local<'_, v8::Function>,
+    target: Local<'_, v8::Object>,
+    err_prefix: &str,
+) -> Option<Vec<String>> {
+    let iter_v = iter_fn.call(scope, target.into(), &[])?;
+    let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
+        super::convert::throw_type_error(
+            scope,
+            &format!("{err_prefix}: Iterator result is not an object."),
+        );
+        return None;
+    };
+    let mut out = Vec::new();
+    let mut steps = 0usize;
+    loop {
+        if (steps & 1023) == 1023 && scope.is_execution_terminating() {
+            return None;
+        }
+        steps += 1;
+        let next_fn_v = get_prop(scope, iter_obj, "next")?;
+        let Ok(next_fn) = Local::<v8::Function>::try_from(next_fn_v) else {
+            super::convert::throw_type_error(
+                scope,
+                &format!("{err_prefix}: Iterator next is not callable."),
+            );
+            return None;
+        };
+        let step_v = next_fn.call(scope, iter_obj.into(), &[])?;
+        let Ok(step_obj) = Local::<v8::Object>::try_from(step_v) else {
+            super::convert::throw_type_error(
+                scope,
+                &format!("{err_prefix}: Iterator result is not an object."),
+            );
+            return None;
+        };
+        let done_v = get_prop(scope, step_obj, "done")?;
+        if done_v.boolean_value(scope) {
+            break;
+        }
+        let val_v = get_prop(scope, step_obj, "value")?;
+        let val_s = val_v.to_string(scope)?;
+        out.push(val_s.to_rust_string_lossy(scope));
+    }
+    Some(out)
+}
+
 /// Read a patch slot holding a `v8::Array` (takes `slot: i32`).
 pub(crate) fn read_slot_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -266,7 +266,7 @@ fn list_push(scope: &mut v8::PinScope<'_, '_>, list: Local<v8::Array>, n: &str, 
 
 fn read_list(scope: &mut v8::PinScope<'_, '_>, list: Local<v8::Array>) -> Vec<(String, String)> {
     let len = list.length();
-    let mut out = Vec::with_capacity(len as usize);
+    let mut out = Vec::with_capacity((len as usize).min(4_096));
     for i in 0..len {
         let Some(p) = list
             .get_index(scope, i)
@@ -428,11 +428,24 @@ fn fill_headers(
         else {
             return false;
         };
+        let mut steps = 0usize;
         loop {
-            let Some(step_v) = call_method(scope, iter_o, "next", &[]) else {
+            if (steps & 1023) == 1023 && scope.is_execution_terminating() {
+                return false;
+            }
+            steps += 1;
+            let Some(next_fn_v) = super::blob_form_d1e::get_prop(scope, iter_o, "next") else {
+                return false;
+            };
+            let Ok(next_fn) = Local::<v8::Function>::try_from(next_fn_v) else {
+                fail(scope, "Iterator next is not callable.", Some(pre));
+                return false;
+            };
+            let Some(step_v) = next_fn.call(scope, iter_o.into(), &[]) else {
                 return false;
             };
             let Ok(step) = Local::<v8::Object>::try_from(step_v) else {
+                fail(scope, "Iterator result is not an object.", Some(pre));
                 return false;
             };
             if step

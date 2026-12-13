@@ -194,9 +194,13 @@ pub(super) fn read_bytes_from_val(
     if let Ok(obj) = Local::<v8::Object>::try_from(val) {
         let len = get_prop(scope, obj, "length")
             .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        let mut buf = Vec::with_capacity(len as usize);
+            .unwrap_or(0)
+            .min(64 * 1024 * 1024);
+        let mut buf = Vec::with_capacity((len as usize).min(65_536));
         for i in 0..len {
+            if (i & 1023) == 1023 && scope.is_execution_terminating() {
+                break;
+            }
             let b = obj
                 .get_index(scope, i)
                 .and_then(|v| v.uint32_value(scope))
@@ -317,9 +321,12 @@ unsafe extern "C" fn cb_concat_bytes(info: *const FunctionCallbackInfo) {
     let len = get_prop(scope, arrays, "length")
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    let mut chunks = Vec::with_capacity(len as usize);
+    let mut chunks = Vec::with_capacity((len as usize).min(4_096));
     let mut total = 0usize;
     for i in 0..len {
+        if (i & 1023) == 1023 && scope.is_execution_terminating() {
+            break;
+        }
         if let Some(el) = arrays.get_index(scope, i) {
             let b = read_bytes_from_val(scope, el);
             total += b.len();

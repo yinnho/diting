@@ -258,51 +258,16 @@ unsafe extern "C" fn cb_bchk_ctor(info: *const FunctionCallbackInfo) {
                             );
                             return;
                         };
-                        let Some(iter_v) = iter_fn.call(scope, pobj.into(), &[]) else {
-                            return;
-                        };
-                        let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
-                            throw_type_error(
-                                scope,
-                                "Failed to construct 'WebSocketStream': Iterator result is not an object.",
-                            );
+                        let Some(items) = super::v8_util::collect_string_sequence_from_iter(
+                            scope,
+                            iter_fn,
+                            pobj,
+                            "Failed to construct 'WebSocketStream'",
+                        ) else {
                             return;
                         };
                         let mut seen = std::collections::HashSet::new();
-                        loop {
-                            let Some(next_fn_v) = get_prop(scope, iter_obj, "next") else {
-                                return;
-                            };
-                            let Ok(next_fn) = Local::<v8::Function>::try_from(next_fn_v) else {
-                                throw_type_error(
-                                    scope,
-                                    "Failed to construct 'WebSocketStream': Iterator next is not callable.",
-                                );
-                                return;
-                            };
-                            let Some(step_v) = next_fn.call(scope, iter_obj.into(), &[]) else {
-                                return;
-                            };
-                            let Ok(step_obj) = Local::<v8::Object>::try_from(step_v) else {
-                                throw_type_error(
-                                    scope,
-                                    "Failed to construct 'WebSocketStream': Iterator result is not an object.",
-                                );
-                                return;
-                            };
-                            let Some(done_v) = get_prop(scope, step_obj, "done") else {
-                                return;
-                            };
-                            if done_v.boolean_value(scope) {
-                                break;
-                            }
-                            let Some(val_v) = get_prop(scope, step_obj, "value") else {
-                                return;
-                            };
-                            let Some(val_s) = val_v.to_string(scope) else {
-                                return;
-                            };
-                            let p = val_s.to_rust_string_lossy(scope);
+                        for p in items {
                             if !super::headers_api::is_http_token(&p) {
                                 super::convert::throw_dom_exception(
                                     scope,

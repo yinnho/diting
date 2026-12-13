@@ -891,7 +891,8 @@ unsafe extern "C" fn cb_usp_sort(info: *const FunctionCallbackInfo) {
         return;
     };
     let len = p.length();
-    let mut items: Vec<(Vec<u16>, Local<'_, v8::Value>)> = Vec::with_capacity(len as usize);
+    let mut items: Vec<(Vec<u16>, Local<'_, v8::Value>)> =
+        Vec::with_capacity((len as usize).min(4_096));
     for i in 0..len {
         if let Some(pair_v) = p.get_index(scope, i) {
             if let Ok(pair) = Local::<v8::Object>::try_from(pair_v) {

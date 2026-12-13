@@ -619,9 +619,13 @@ unsafe extern "C" fn cb_bytes_to_binary_string(info: *const FunctionCallbackInfo
     if let Ok(obj) = Local::<v8::Object>::try_from(val) {
         let len = get_prop(scope, obj, "length")
             .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        let mut units: Vec<u16> = Vec::with_capacity(len as usize);
+            .unwrap_or(0)
+            .min(64 * 1024 * 1024);
+        let mut units: Vec<u16> = Vec::with_capacity((len as usize).min(65_536));
         for i in 0..len {
+            if (i & 1023) == 1023 && scope.is_execution_terminating() {
+                break;
+            }
             let b = obj
                 .get_index(scope, i)
                 .and_then(|v| v.uint32_value(scope))

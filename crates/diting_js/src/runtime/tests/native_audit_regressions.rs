@@ -2093,6 +2093,21 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 const dt = new DataTransfer();
                 dt.items.add('first', 'text/plain');
                 dt.items.add('second', 'text/html');
+
+                // 3. structuredClone must preserve sparse array length & trailing holes (O(1))
+                const sparse = new Array(5);
+                sparse[1] = 'x';
+                const clonedSparse = structuredClone(sparse);
+
+                // 4. Headers / WebSocket / WebSocketStream must throw TypeError on bad iterators
+                const badNext = { [Symbol.iterator]() { return { next() { return 42; } }; } };
+                const noNext = { [Symbol.iterator]() { return { next: 123 }; } };
+                const catchName = fn => { try { fn(); return ''; } catch (e) { return e && e.name || String(e); } };
+                const hdrBadNext = catchName(() => new Headers(badNext));
+                const hdrNoNext = catchName(() => new Headers(noNext));
+                const wsBadNext = catchName(() => new WebSocket('wss://example.com', badNext));
+                const wssBadNext = catchName(() => new WebSocketStream('wss://example.com', { protocols: badNext }));
+
                 return JSON.stringify({
                     symErr,
                     cycErr,
@@ -2105,6 +2120,14 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     dt0: dt.items[0] ? dt.items[0].type : null,
                     dt01: dt.items['01'] === undefined,
                     dtDesc01: Object.getOwnPropertyDescriptor(dt.items, '01') === undefined,
+                    sparseLen: clonedSparse.length,
+                    sparseHole0: !(0 in clonedSparse),
+                    sparseVal1: clonedSparse[1],
+                    sparseHole4: !(4 in clonedSparse),
+                    hdrBadNext,
+                    hdrNoNext,
+                    wsBadNext,
+                    wssBadNext,
                 });
             })()"#,
         )
@@ -2125,4 +2148,12 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(v["dt0"], "text/plain", "{v}");
     assert_eq!(v["dt01"], true, "{v}");
     assert_eq!(v["dtDesc01"], true, "{v}");
+    assert_eq!(v["sparseLen"], 5, "{v}");
+    assert_eq!(v["sparseHole0"], true, "{v}");
+    assert_eq!(v["sparseVal1"], "x", "{v}");
+    assert_eq!(v["sparseHole4"], true, "{v}");
+    assert_eq!(v["hdrBadNext"], "TypeError", "{v}");
+    assert_eq!(v["hdrNoNext"], "TypeError", "{v}");
+    assert_eq!(v["wsBadNext"], "TypeError", "{v}");
+    assert_eq!(v["wssBadNext"], "TypeError", "{v}");
 }

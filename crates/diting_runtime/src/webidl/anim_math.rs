@@ -778,8 +778,11 @@ pub(super) fn parse_keyframes<'s>(
     let composites: Vec<String> = if cv.is_undefined() {
         Vec::new()
     } else if let Ok(arr) = Local::<v8::Array>::try_from(cv) {
-        let mut res = Vec::with_capacity(arr.length() as usize);
+        let mut res = Vec::with_capacity((arr.length() as usize).min(4_096));
         for i in 0..arr.length() {
+            if (i & 1023) == 1023 && scope.is_execution_terminating() {
+                return None;
+            }
             let item = arr.get_index(scope, i)?;
             let c = if item.is_null_or_undefined() {
                 "auto".to_string()
@@ -804,8 +807,11 @@ pub(super) fn parse_keyframes<'s>(
     let easings: Vec<String> = if ev.is_undefined() {
         Vec::new()
     } else if let Ok(arr) = Local::<v8::Array>::try_from(ev) {
-        let mut res = Vec::with_capacity(arr.length() as usize);
+        let mut res = Vec::with_capacity((arr.length() as usize).min(4_096));
         for i in 0..arr.length() {
+            if (i & 1023) == 1023 && scope.is_execution_terminating() {
+                return None;
+            }
             let item = arr.get_index(scope, i)?;
             res.push(kf_easing(scope, item, pre)?);
         }
@@ -818,8 +824,11 @@ pub(super) fn parse_keyframes<'s>(
     let offsets: Option<Vec<Option<f64>>> = if ov.is_null_or_undefined() {
         None
     } else if let Ok(arr) = Local::<v8::Array>::try_from(ov) {
-        let mut res = Vec::with_capacity(arr.length() as usize);
+        let mut res = Vec::with_capacity((arr.length() as usize).min(4_096));
         for i in 0..arr.length() {
+            if (i & 1023) == 1023 && scope.is_execution_terminating() {
+                return None;
+            }
             let x = arr.get_index(scope, i)?;
             if x.is_null_or_undefined() {
                 res.push(None);

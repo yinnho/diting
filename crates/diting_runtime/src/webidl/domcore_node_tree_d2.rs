@@ -40,8 +40,11 @@ pub(crate) fn collect_array_like<'s>(
     let len = get_prop(scope, list, "length")
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    let mut out = Vec::with_capacity(len as usize);
+    let mut out = Vec::with_capacity((len as usize).min(4_096));
     for i in 0..len {
+        if (i & 1023) == 1023 && scope.is_execution_terminating() {
+            break;
+        }
         if let Some(o) = list
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())

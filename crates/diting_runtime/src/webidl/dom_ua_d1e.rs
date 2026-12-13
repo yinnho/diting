@@ -202,8 +202,11 @@ unsafe extern "C" fn cb_parser_visible_ids(info: *const FunctionCallbackInfo) {
     let len = get_prop(scope, ids_obj, "length")
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    let mut out: Vec<Local<'_, v8::Value>> = Vec::with_capacity(len as usize);
+    let mut out: Vec<Local<'_, v8::Value>> = Vec::with_capacity((len as usize).min(4_096));
     for i in 0..len {
+        if (i & 1023) == 1023 && scope.is_execution_terminating() {
+            break;
+        }
         let Some(id_v) = ids_obj.get_index(scope, i) else {
             continue;
         };

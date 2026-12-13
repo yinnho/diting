@@ -545,9 +545,17 @@ fn structured_clone_rec<'s>(
         return Some(e.into());
     }
 
-    // Plain object or Array
-    let out: Local<v8::Object> = if value.is_array() {
-        v8::Array::new(scope, 0).into()
+    // Plain object or Array (preserving sparse array `length` in O(1) per HTML
+    // StructuredSerializeInternal).
+    let out: Local<v8::Object> = if let Ok(src_arr) = Local::<v8::Array>::try_from(value) {
+        let dst = v8::Array::new(scope, 0);
+        let src_len = src_arr.length();
+        if src_len > 0 {
+            let lk = v8_str(scope, "length");
+            let lv = v8::Integer::new_from_unsigned(scope, src_len);
+            let _ = dst.set(scope, lk.into(), lv.into());
+        }
+        dst.into()
     } else {
         v8::Object::new(scope)
     };

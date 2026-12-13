@@ -812,51 +812,15 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
                         );
                         return;
                     };
-                    let Some(iter_v) = iter_fn.call(scope, obj.into(), &[]) else {
+                    let Some(items) = super::v8_util::collect_string_sequence_from_iter(
+                        scope,
+                        iter_fn,
+                        obj,
+                        "Failed to construct 'WebSocket'",
+                    ) else {
                         return;
                     };
-                    let Ok(iter_obj) = Local::<v8::Object>::try_from(iter_v) else {
-                        throw_type_error(
-                            scope,
-                            "Failed to construct 'WebSocket': Iterator result is not an object.",
-                        );
-                        return;
-                    };
-                    loop {
-                        let Some(next_fn_v) = get_prop(scope, iter_obj, "next") else {
-                            return;
-                        };
-                        let Ok(next_fn) = Local::<v8::Function>::try_from(next_fn_v) else {
-                            throw_type_error(
-                                scope,
-                                "Failed to construct 'WebSocket': Iterator next is not callable.",
-                            );
-                            return;
-                        };
-                        let Some(step_v) = next_fn.call(scope, iter_obj.into(), &[]) else {
-                            return;
-                        };
-                        let Ok(step_obj) = Local::<v8::Object>::try_from(step_v) else {
-                            throw_type_error(
-                                scope,
-                                "Failed to construct 'WebSocket': Iterator result is not an object.",
-                            );
-                            return;
-                        };
-                        let Some(done_v) = get_prop(scope, step_obj, "done") else {
-                            return;
-                        };
-                        if done_v.boolean_value(scope) {
-                            break;
-                        }
-                        let Some(val_v) = get_prop(scope, step_obj, "value") else {
-                            return;
-                        };
-                        let Some(val_s) = val_v.to_string(scope) else {
-                            return;
-                        };
-                        list.push(val_s.to_rust_string_lossy(scope));
-                    }
+                    list.extend(items);
                     used_iter = true;
                 }
             }
