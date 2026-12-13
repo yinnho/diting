@@ -138,8 +138,12 @@ fn snapshot_navigator_init(
     if let Some(arr) =
         get_prop(scope, nav, "languages").and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        let mut langs = Vec::with_capacity(arr.length() as usize);
-        for i in 0..arr.length() {
+        let len = arr.length().min(256);
+        let mut langs = Vec::with_capacity((len as usize).min(32));
+        for i in 0..len {
+            if scope.is_execution_terminating() {
+                break;
+            }
             if let Some(item) = arr.get_index(scope, i).filter(|v| v.is_string()) {
                 langs.push(item.to_rust_string_lossy(scope));
             }

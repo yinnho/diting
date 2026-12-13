@@ -1119,10 +1119,22 @@ unsafe extern "C" fn cb_mo_observe(info: *const FunctionCallbackInfo) {
         return;
     }
     let subtree = opt_prop(scope, opts, "subtree").boolean_value(scope);
+    const MAX_ATTR_FILTER: u32 = 65_536;
     let filter_str = match af_arr {
         Some(arr) => {
-            let mut parts_s: Vec<String> = Vec::with_capacity(arr.length() as usize);
-            for i in 0..arr.length() {
+            let len = arr.length();
+            if len > MAX_ATTR_FILTER {
+                super::convert::throw_range_error(
+                    scope,
+                    "Failed to execute 'observe' on 'MutationObserver': 'attributeFilter' exceeds maximum length.",
+                );
+                return;
+            }
+            let mut parts_s: Vec<String> = Vec::with_capacity((len as usize).min(1_024));
+            for i in 0..len {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    return;
+                }
                 if let Some(el) = arr.get_index(scope, i) {
                     parts_s.push(el.to_rust_string_lossy(scope));
                 }
@@ -1359,8 +1371,12 @@ unsafe extern "C" fn cb_notify_mutation(info: *const FunctionCallbackInfo) {
         let Ok(arr) = Local::<v8::Array>::try_from(v) else {
             return String::new();
         };
-        let mut items: Vec<String> = Vec::with_capacity(arr.length() as usize);
-        for i in 0..arr.length() {
+        let len = arr.length().min(65_536);
+        let mut items: Vec<String> = Vec::with_capacity((len as usize).min(1_024));
+        for i in 0..len {
+            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                break;
+            }
             if let Some(el) = arr.get_index(scope, i) {
                 items.push(el.to_rust_string_lossy(scope));
             }

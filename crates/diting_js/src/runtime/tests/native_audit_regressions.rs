@@ -2423,6 +2423,24 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 const cycVisBool = typeof Element.prototype.checkVisibility.call(cycVis) === 'boolean';
                 Element.prototype.scrollIntoView.call(cycVis);
 
+                // 17. Round 29: sparse MutationObserver attributeFilter OOM & deep CSSGroupingRule cssText stack overflow
+                let moSparseErr = '';
+                try {
+                    new MutationObserver(() => {}).observe(document.body, {
+                        attributeFilter: new Array(1_000_000_000),
+                    });
+                } catch (e) {
+                    moSparseErr = e && e.name ? e.name : String(e);
+                }
+                const deepSheet = new CSSStyleSheet();
+                deepSheet.insertRule('@media all {}');
+                let curRule = deepSheet.cssRules[0];
+                for (let i = 0; i < 600; i++) {
+                    curRule.insertRule('@media all {}');
+                    curRule = curRule.cssRules[0];
+                }
+                const deepRuleCssLen = deepSheet.cssRules[0].cssText.length;
+
                 return JSON.stringify({
                     truncErr,
                     writeErr,
@@ -2452,6 +2470,8 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     cycNsNull,
                     cycNextNull,
                     cycVisBool,
+                    moSparseErr,
+                    deepRuleCssLen,
                 });
             }"#,
             None,
@@ -2491,4 +2511,6 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["cycNsNull"], true, "{ov}");
     assert_eq!(ov["cycNextNull"], true, "{ov}");
     assert_eq!(ov["cycVisBool"], true, "{ov}");
+    assert_eq!(ov["moSparseErr"], "RangeError", "{ov}");
+    assert!(ov["deepRuleCssLen"].as_u64().unwrap() > 0, "{ov}");
 }

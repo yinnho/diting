@@ -309,9 +309,13 @@ unsafe extern "C" fn cb_dtl_write(info: *const FunctionCallbackInfo) {
     };
     let len = get_prop(scope, arr, "length")
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let mut toks = Vec::with_capacity(len as usize);
+        .unwrap_or(0)
+        .min(65_536);
+    let mut toks = Vec::with_capacity((len as usize).min(1_024));
     for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         if let Some(v) = arr.get_index(scope, i) {
             if let Some(s) = v.to_string(scope) {
                 toks.push(s.to_rust_string_lossy(scope));

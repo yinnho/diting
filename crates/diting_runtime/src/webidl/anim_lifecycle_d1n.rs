@@ -693,7 +693,9 @@ fn drain_deferred_animation_checks(
         return;
     }
     st_set_bool(scope, state, ST_ANIM_DRAINING_DEFERRED, true);
-    loop {
+    let mut iters = 0usize;
+    while iters < 4_096 && !scope.is_execution_terminating() {
+        iters += 1;
         let arr = def.as_array(scope);
         if arr.length() == 0 {
             break;

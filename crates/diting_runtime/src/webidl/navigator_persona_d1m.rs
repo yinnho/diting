@@ -391,8 +391,12 @@ unsafe extern "C" fn cb_store_dynamic_get(info: *const FunctionCallbackInfo) {
             let Ok(arr) = Local::<v8::Array>::try_from(list_v) else {
                 return;
             };
-            let mut key_parts = Vec::with_capacity(arr.length() as usize);
-            for i in 0..arr.length() {
+            let len = arr.length().min(256);
+            let mut key_parts = Vec::with_capacity((len as usize).min(32));
+            for i in 0..len {
+                if scope.is_execution_terminating() {
+                    break;
+                }
                 let s = arr
                     .get_index(scope, i)
                     .map(|v| v.to_rust_string_lossy(scope))

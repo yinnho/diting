@@ -568,17 +568,30 @@ fn ser_kids(
     global: Local<v8::Object>,
     slot: i32,
     d_obj: Local<v8::Object>,
+    depth: usize,
 ) -> (usize, String) {
+    if depth >= MAX_CSS_RULE_DEPTH || scope.is_execution_terminating() {
+        return (0, String::new());
+    }
     let Some(arr) =
         get_prop(scope, d_obj, "children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {
         return (0, String::new());
     };
-    let len = arr.length() as usize;
-    let mut parts = Vec::with_capacity(len);
-    for i in 0..arr.length() {
+    let len = (arr.length() as usize).min(65_536);
+    let mut parts = Vec::with_capacity(len.min(1_024));
+    for i in 0..len as u32 {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         if let Some(k) = arr.get_index(scope, i) {
-            parts.push(indent_lines(&serialize_rule(scope, global, slot, k)));
+            parts.push(indent_lines(&serialize_rule_depth(
+                scope,
+                global,
+                slot,
+                k,
+                depth + 1,
+            )));
         }
     }
     (len, parts.join("\n"))
@@ -590,6 +603,19 @@ fn serialize_rule(
     slot: i32,
     rule: Local<v8::Value>,
 ) -> String {
+    serialize_rule_depth(scope, global, slot, rule, 0)
+}
+
+fn serialize_rule_depth(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    slot: i32,
+    rule: Local<v8::Value>,
+    depth: usize,
+) -> String {
+    if depth >= MAX_CSS_RULE_DEPTH || scope.is_execution_terminating() {
+        return String::new();
+    }
     let Some(d) = get_rec(scope, global, slot, rule) else {
         return String::new();
     };
@@ -614,7 +640,7 @@ fn serialize_rule(
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .map(|s| decl_text(scope, s))
                 .unwrap_or_default();
-            let (klen, kids) = ser_kids(scope, global, slot, d);
+            let (klen, kids) = ser_kids(scope, global, slot, d, depth);
             if klen == 0 {
                 if own.is_empty() {
                     format!("{sel} {{ }}")
@@ -631,11 +657,11 @@ fn serialize_rule(
             let cond = get_prop(scope, d, "cond")
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let (klen, kids) = ser_kids(scope, global, slot, d);
+            let (klen, kids) = ser_kids(scope, global, slot, d, depth);
             format_group(&format!("@{kind} {cond}"), klen, &kids)
         }
         "starting-style" => {
-            let (klen, kids) = ser_kids(scope, global, slot, d);
+            let (klen, kids) = ser_kids(scope, global, slot, d, depth);
             format_group("@starting-style", klen, &kids)
         }
         "layer" => {
@@ -647,7 +673,7 @@ fn serialize_rule(
             } else {
                 format!("@layer {name}")
             };
-            let (klen, kids) = ser_kids(scope, global, slot, d);
+            let (klen, kids) = ser_kids(scope, global, slot, d, depth);
             format_group(&head, klen, &kids)
         }
         "layerstmt" => {
@@ -655,7 +681,10 @@ fn serialize_rule(
             if let Some(arr) =
                 get_prop(scope, d, "names").and_then(|v| Local::<v8::Array>::try_from(v).ok())
             {
-                for i in 0..arr.length() {
+                for i in 0..arr.length().min(65_536) {
+                    if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                        break;
+                    }
                     if let Some(v) = arr.get_index(scope, i) {
                         names.push(v.to_rust_string_lossy(scope));
                     }
@@ -686,7 +715,7 @@ fn serialize_rule(
             let name = get_prop(scope, d, "name")
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let (_, kids) = ser_kids(scope, global, slot, d);
+            let (_, kids) = ser_kids(scope, global, slot, d, depth);
             format!("@keyframes {name} {{ \n{kids}\n}}")
         }
         "keyframe" => {
@@ -745,7 +774,7 @@ fn serialize_rule(
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .map(|s| decl_text(scope, s))
                 .unwrap_or_default();
-            let (klen, kids) = ser_kids(scope, global, slot, d);
+            let (klen, kids) = ser_kids(scope, global, slot, d, depth);
             let head = if prelude.is_empty() {
                 "@page".to_string()
             } else {

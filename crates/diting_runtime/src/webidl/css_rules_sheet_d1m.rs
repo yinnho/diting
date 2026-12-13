@@ -569,8 +569,12 @@ pub(super) unsafe extern "C" fn cb_media_list_op(info: *const FunctionCallbackIn
             rv.set(v8::null(scope).into());
         }
         2 => {
-            let mut parts = Vec::with_capacity(items.length() as usize);
-            for i in 0..items.length() {
+            let len = items.length().min(65_536);
+            let mut parts = Vec::with_capacity((len as usize).min(1_024));
+            for i in 0..len {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
                 if let Some(v) = items.get_index(scope, i) {
                     parts.push(v.to_rust_string_lossy(scope));
                 }
