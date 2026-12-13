@@ -4,22 +4,12 @@
 //! and the blur helper it calls.
 
 use super::band::box_blur_alpha;
+use super::geom::{
+    border_ring_contains, clamp_radii, clamp_radius, gradient_stop_color, mapped_bounds, mat_apply,
+    mat_inv, mat_mul, rounded_contains, sd_rounded_box, shadow_corner_radius,
+};
 use crate::text::TextRaster;
 use crate::Rect;
-
-#[inline]
-fn clamp_radius(r: f32, half: f32) -> f32 {
-    if r.is_finite() && half.is_finite() {
-        r.clamp(0.0, half.max(0.0))
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn clamp_radii(r: (f32, f32), w: f32, h: f32) -> (f32, f32) {
-    (clamp_radius(r.0, w / 2.0), clamp_radius(r.1, h / 2.0))
-}
 
 /// A straight-alpha RGBA8 image, row-major — our paint target.
 #[derive(Debug)]
@@ -475,8 +465,8 @@ impl Canvas {
         color: [u8; 4],
     ) {
         let (ax0, ay0, ax1, ay1) = self.allowed();
-        for gy in y.max(ay0).max(0)..(y + h).min(ay1).min(self.height as i64) {
-            for gx in x.max(ax0).max(0)..(x + w).min(ax1).min(self.width as i64) {
+        for gy in y.max(ay0).max(0)..y.saturating_add(h).min(ay1).min(self.height as i64) {
+            for gx in x.max(ax0).max(0)..x.saturating_add(w).min(ax1).min(self.width as i64) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
                 if !border_ring_contains(
                     x as f64, y as f64, w as f64, h as f64, widths, radii, cx, cy,
@@ -515,7 +505,15 @@ impl Canvas {
         h: f64,
         alpha: f32,
     ) {
-        if w <= 0.0 || h <= 0.0 || image.width == 0 || image.height == 0 {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || image.width == 0
+            || image.height == 0
+        {
             return;
         }
         let Some(m) = self.xf() else { return };
@@ -554,7 +552,10 @@ impl Canvas {
     /// `(ox, oy)`. Nearest sampling; transparent pixels skip — the affine
     /// twin of `blit_text`.
     pub(super) fn blit_rgba_affine(&mut self, src: &[u8], sw: usize, sh: usize, ox: f64, oy: f64) {
-        if sw == 0 || sh == 0 {
+        let Some(need) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if sw == 0 || sh == 0 || src.len() < need || !ox.is_finite() || !oy.is_finite() {
             return;
         }
         let Some(m) = self.xf() else { return };
@@ -588,9 +589,16 @@ impl Canvas {
     /// canvas and the clip stack. Opaque colors overwrite, matching how
     /// vello_cpu paints a solid blitz background over whatever is beneath.
     pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, color: [u8; 4]) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let (ax0, ay0, ax1, ay1) = self.allowed();
-        for gy in (y.max(0)).max(ay0)..(y + h).min(self.height as i64).min(ay1) {
-            for gx in (x.max(0)).max(ax0)..(x + w).min(self.width as i64).min(ax1) {
+        let y0 = y.max(0).max(ay0);
+        let y1 = y.saturating_add(h).min(self.height as i64).min(ay1);
+        let x0 = x.max(0).max(ax0);
+        let x1 = x.saturating_add(w).min(self.width as i64).min(ax1);
+        for gy in y0..y1 {
+            for gx in x0..x1 {
                 if !self.clip_accepts(gx as f64 + 0.5, gy as f64 + 0.5) {
                     continue;
                 }
@@ -620,24 +628,25 @@ impl Canvas {
             return;
         }
         let (ax0, ay0, ax1, ay1) = self.allowed();
+        let y0 = y.max(0).max(ay0);
+        let y1 = y.saturating_add(h).min(self.height as i64).min(ay1);
+        let x0 = x.max(0).max(ax0);
+        let x1 = x.saturating_add(w).min(self.width as i64).min(ax1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let src = &image.rgba;
         let (sw, sh) = (image.width as i64, image.height as i64);
-        for gy in 0..h {
-            let ty = y + gy;
-            if ty < ay0 || ty >= ay1 || ty < 0 || ty >= self.height as i64 {
-                continue;
-            }
+        for ty in y0..y1 {
+            let gy = ty - y;
             // Sample the texel covering this destination row/column's center.
-            let sy = (((gy as f64 + 0.5) * sh as f64 / h as f64) as i64).min(sh - 1);
-            for gx in 0..w {
-                let tx = x + gx;
-                if tx < ax0 || tx >= ax1 || tx < 0 || tx >= self.width as i64 {
-                    continue;
-                }
+            let sy = (((gy as f64 + 0.5) * sh as f64 / h as f64) as i64).clamp(0, sh - 1);
+            for tx in x0..x1 {
                 if !self.clip_accepts(tx as f64 + 0.5, ty as f64 + 0.5) {
                     continue;
                 }
-                let sx = (((gx as f64 + 0.5) * sw as f64 / w as f64) as i64).min(sw - 1);
+                let gx = tx - x;
+                let sx = (((gx as f64 + 0.5) * sw as f64 / w as f64) as i64).clamp(0, sw - 1);
                 let i = ((sy * sw + sx) * 4) as usize;
                 let a = if alpha >= 1.0 {
                     src[i + 3]
@@ -698,8 +707,8 @@ impl Canvas {
             (fx + fw - clamp_r(radii[2]).0, fy + fh - clamp_r(radii[2]).1),
             (fx + clamp_r(radii[3]).0, fy + fh - clamp_r(radii[3]).1),
         ];
-        for gy in y.max(0).max(ay0)..(y + h).min(self.height as i64).min(ay1) {
-            for gx in x.max(0).max(ax0)..(x + w).min(self.width as i64).min(ax1) {
+        for gy in y.max(0).max(ay0)..y.saturating_add(h).min(self.height as i64).min(ay1) {
+            for gx in x.max(0).max(ax0)..x.saturating_add(w).min(self.width as i64).min(ax1) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
                 // Which corner zone does the pixel sit in (edge band × edge
                 // band)? The cross-shaped middle is always inside; a corner
@@ -774,13 +783,13 @@ impl Canvas {
         let shape = rounded.then_some(ClipShape::Rounded {
             x0: x,
             y0: y,
-            x1: x + w,
-            y1: y + h,
+            x1: x.saturating_add(w),
+            y1: y.saturating_add(h),
             radii,
         });
-        for gy in y.max(0).max(ay0)..(y + h).min(self.height as i64).min(ay1) {
+        for gy in y.max(0).max(ay0)..y.saturating_add(h).min(self.height as i64).min(ay1) {
             let row_base = (gy as f64 + 0.5 - ccy) * duy / len + 0.5;
-            for gx in x.max(0).max(ax0)..(x + w).min(self.width as i64).min(ax1) {
+            for gx in x.max(0).max(ax0)..x.saturating_add(w).min(self.width as i64).min(ax1) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
                 if let Some(s) = &shape {
                     if !s.accepts(cx, cy) {
@@ -824,8 +833,8 @@ impl Canvas {
         let (fx, fy) = (x as f64, y as f64);
         let (fw, fh) = (w as f64, h as f64);
         let fr = r as f64;
-        for gy in y.max(0).max(ay0)..(y + h).min(self.height as i64).min(ay1) {
-            for gx in x.max(0).max(ax0)..(x + w).min(self.width as i64).min(ax1) {
+        for gy in y.max(0).max(ay0)..y.saturating_add(h).min(self.height as i64).min(ay1) {
+            for gx in x.max(0).max(ax0)..x.saturating_add(w).min(self.width as i64).min(ax1) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
                 // A pixel is outside only when it sits in a corner zone
                 // (edge band × edge band) beyond its quarter-circle arc;
@@ -873,7 +882,9 @@ impl Canvas {
         radii: [(f32, f32); 4],
         blur: f32,
     ) {
-        if !w.is_finite()
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
             || !h.is_finite()
             || !blur.is_finite()
             || w <= 0.0
@@ -900,6 +911,12 @@ impl Canvas {
         }
         let rw = (x1 - x0) as usize;
         let rh = (y1 - y0) as usize;
+        if rw
+            .checked_mul(rh)
+            .is_none_or(|px| px > super::band::MAX_SHADOW_SCRATCH_PX)
+        {
+            return;
+        }
         // Deinterleave the snapshot, then premultiply RGB by A so bright
         // pixels can't bleed across transparent ones.
         let mut planes: [Vec<u8>; 4] = [
@@ -986,7 +1003,9 @@ impl Canvas {
         spread: f32,
         inset: bool,
     ) {
-        if !rect.width.is_finite()
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
             || !rect.height.is_finite()
             || !dx.is_finite()
             || !dy.is_finite()
@@ -1095,7 +1114,9 @@ impl Canvas {
         spread: f32,
         inset: bool,
     ) {
-        if !rect.width.is_finite()
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
             || !rect.height.is_finite()
             || !dx.is_finite()
             || !dy.is_finite()
@@ -1181,33 +1202,40 @@ impl Canvas {
     /// Source-over composite of a text tile's straight-alpha pixels at
     /// integer offset `(x, y)`, clipped to the canvas and the clip stack.
     pub fn blit_text(&mut self, r: &TextRaster, x: i64, y: i64) {
-        if r.width == 0 || r.height == 0 {
+        let Some(need) = r.width.checked_mul(r.height).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if r.width == 0 || r.height == 0 || r.data.len() < need {
             return;
         }
         let (ax0, ay0, ax1, ay1) = self.allowed();
-        for gy in 0..r.height as i64 {
-            let ty = y + gy;
-            if ty < ay0 || ty >= ay1 || ty < 0 || ty >= self.height as i64 {
-                continue;
-            }
-            for gx in 0..r.width as i64 {
-                let tx = x + gx;
-                if tx < ax0 || tx >= ax1 || tx < 0 || tx >= self.width as i64 {
-                    continue;
-                }
+        let y0 = y.max(0).max(ay0);
+        let y1 = y
+            .saturating_add(r.height as i64)
+            .min(self.height as i64)
+            .min(ay1);
+        let x0 = x.max(0).max(ax0);
+        let x1 = x
+            .saturating_add(r.width as i64)
+            .min(self.width as i64)
+            .min(ax1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for ty in y0..y1 {
+            let gy = (ty - y) as usize;
+            let srow = gy * r.width;
+            for tx in x0..x1 {
                 if !self.clip_accepts(tx as f64 + 0.5, ty as f64 + 0.5) {
                     continue;
                 }
-                let a = r.data[(gy as usize * r.width + gx as usize) * 4 + 3];
+                let gx = (tx - x) as usize;
+                let si = (srow + gx) * 4;
+                let a = r.data[si + 3];
                 if a == 0 {
                     continue;
                 }
-                let src = [
-                    r.data[(gy as usize * r.width + gx as usize) * 4],
-                    r.data[(gy as usize * r.width + gx as usize) * 4 + 1],
-                    r.data[(gy as usize * r.width + gx as usize) * 4 + 2],
-                    a,
-                ];
+                let src = [r.data[si], r.data[si + 1], r.data[si + 2], a];
                 let i = (ty as usize * self.width + tx as usize) * 4;
                 over(&mut self.data[i..i + 4], src);
             }
@@ -1226,239 +1254,4 @@ fn over(dst: &mut [u8], src: [u8; 4]) {
         dst[c] = ((src[c] as u32 * a + dst[c] as u32 * (255 - a)) / 255) as u8;
     }
     dst[3] = 255.min(dst[3] as u32 + a * (255 - dst[3] as u32) / 255) as u8;
-}
-
-// --- 2D affine math (affine batch) — CSS matrix order throughout:
-// [a, b, c, d, e, f] maps x' = a·x + c·y + e, y' = b·x + d·y + f. ---
-
-/// Matrix product m∘n (apply n first, then m) in the CSS column convention —
-/// the same composition the collect walk's Xf::compose and the parse-time
-/// function-list accumulation use, in f64 for raster-side exactness.
-fn mat_mul(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
-    [
-        m[0] * n[0] + m[2] * n[1],
-        m[1] * n[0] + m[3] * n[1],
-        m[0] * n[2] + m[2] * n[3],
-        m[1] * n[2] + m[3] * n[3],
-        m[0] * n[4] + m[2] * n[5] + m[4],
-        m[1] * n[4] + m[3] * n[5] + m[5],
-    ]
-}
-
-/// Apply the map to a point.
-fn mat_apply(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
-    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
-}
-
-/// Inverse of the map, or None when the linear part is singular (a
-/// degenerate scale collapses the plane to a line — nothing to rasterize).
-fn mat_inv(m: [f64; 6]) -> Option<[f64; 6]> {
-    let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() < 1e-9 {
-        return None;
-    }
-    let ia = m[3] / det;
-    let ib = -m[1] / det;
-    let ic = -m[2] / det;
-    let id = m[0] / det;
-    Some([
-        ia,
-        ib,
-        ic,
-        id,
-        -(ia * m[4] + ic * m[5]),
-        -(ib * m[4] + id * m[5]),
-    ])
-}
-
-/// Canvas-space integer bbox of a local rect mapped through `m`: the four
-/// mapped corners' union, floored/ceiled outward — a conservative superset
-/// of the true mapped area (fill loops re-test every pixel anyway).
-fn mapped_bounds(m: [f64; 6], x: f64, y: f64, w: f64, h: f64) -> (i64, i64, i64, i64) {
-    let (x0, y0) = mat_apply(m, x, y);
-    let (x1, y1) = mat_apply(m, x + w, y);
-    let (x2, y2) = mat_apply(m, x, y + h);
-    let (x3, y3) = mat_apply(m, x + w, y + h);
-    let xs = [x0, x1, x2, x3];
-    let ys = [y0, y1, y2, y3];
-    (
-        xs.iter().copied().fold(f64::MAX, f64::min).floor() as i64,
-        ys.iter().copied().fold(f64::MAX, f64::min).floor() as i64,
-        xs.iter().copied().fold(f64::MIN, f64::max).ceil() as i64,
-        ys.iter().copied().fold(f64::MIN, f64::max).ceil() as i64,
-    )
-}
-
-/// LOCAL-space rounded-rect containment (the affine twin of
-/// [`ClipShape::Rounded::accepts`]): a pixel's inverse image lands in local
-/// coordinates, where the same zone/ellipse corner test runs against the
-/// rect's own radii (clamped to half the box per the CSS scale-down rule).
-/// Zero radii degenerate to the plain rect test.
-fn rounded_contains(
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    radii: [(f32, f32); 4],
-    lx: f64,
-    ly: f64,
-) -> bool {
-    if !(lx >= x && lx < x + w && ly >= y && ly < y + h) {
-        return false;
-    }
-    let clamp = |r: (f32, f32)| {
-        let (rx, ry) = clamp_radii(r, w as f32, h as f32);
-        (rx as f64, ry as f64)
-    };
-    let (rx0, ry0) = clamp(radii[0]);
-    let (rx1, ry1) = clamp(radii[1]);
-    let (rx2, ry2) = clamp(radii[2]);
-    let (rx3, ry3) = clamp(radii[3]);
-    let centers = [
-        (x + rx0, y + ry0),
-        (x + w - rx1, y + ry1),
-        (x + w - rx2, y + h - ry2),
-        (x + rx3, y + h - ry3),
-    ];
-    let zone = if lx < centers[0].0 && ly < centers[0].1 {
-        Some(0usize)
-    } else if lx > centers[1].0 && ly < centers[1].1 {
-        Some(1)
-    } else if lx > centers[2].0 && ly > centers[2].1 {
-        Some(2)
-    } else if lx < centers[3].0 && ly > centers[3].1 {
-        Some(3)
-    } else {
-        None
-    };
-    match zone {
-        None => true,
-        Some(i) => {
-            let rxs = [rx0, rx1, rx2, rx3];
-            let rys = [ry0, ry1, ry2, ry3];
-            if rxs[i] <= 0.0 || rys[i] <= 0.0 {
-                true
-            } else {
-                let dx = (lx - centers[i].0) / rxs[i];
-                let dy = (ly - centers[i].1) / rys[i];
-                dx * dx + dy * dy <= 1.0
-            }
-        }
-    }
-}
-
-/// Rounded-box signed distance (iq's formula, box-shadow v1): negative
-/// inside, zero on the edge, the distance in px outside. `b` is the
-/// half-extent MINUS the corner radius, `r` the radius.
-pub(super) fn sd_rounded_box(px: f64, py: f64, bx: f64, by: f64, r: f64) -> f64 {
-    let qx = px.abs() - bx;
-    let qy = py.abs() - by;
-    let (ox, oy) = (qx.max(0.0), qy.max(0.0));
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-/// Per-quadrant corner radius (CSS order TL TR BR BL) as the mean of the
-/// corner's (rx, ry): the SDF is circular, so an elliptical corner
-/// approximates to its mean — uniform radii (the overwhelming case) are
-/// exact. Quadrants read off the point's sign relative to the box center.
-fn shadow_corner_radius(radii: [(f32, f32); 4], qx: f64, qy: f64) -> f64 {
-    let i = if qx < 0.0 && qy < 0.0 {
-        0
-    } else if qx >= 0.0 && qy < 0.0 {
-        1
-    } else if qx >= 0.0 && qy >= 0.0 {
-        2
-    } else {
-        3
-    };
-    (radii[i].0 + radii[i].1) as f64 / 2.0
-}
-
-/// LOCAL-space border-ring containment (affine residuals batch): inside the
-/// outer rounded box AND outside the widths-inset inner rounded box — the
-/// CSS border shape. Inner radii shrink by the adjacent border widths per
-/// corner (TL: left/top, TR: right/top, …), floored at 0 — the corner-box
-/// approximation every raster browser uses. A degenerate inner box (the
-/// border thicker than the box on an axis) leaves a solid fill. Zero radii
-/// degenerate to the plain square ring.
-#[allow(clippy::too_many_arguments)]
-fn border_ring_contains(
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    widths: [f32; 4],
-    radii: [(f32, f32); 4],
-    lx: f64,
-    ly: f64,
-) -> bool {
-    let [t, r, b, l] = widths;
-    if !rounded_contains(x, y, w, h, radii, lx, ly) {
-        return false;
-    }
-    let (ix, iy) = (x + l as f64, y + t as f64);
-    let (iw, ih) = (
-        (w - l as f64 - r as f64).max(0.0),
-        (h - t as f64 - b as f64).max(0.0),
-    );
-    if iw <= 0.0 || ih <= 0.0 {
-        return true;
-    }
-    let inner_radii = [
-        ((radii[0].0 - l).max(0.0), (radii[0].1 - t).max(0.0)),
-        ((radii[1].0 - r).max(0.0), (radii[1].1 - t).max(0.0)),
-        ((radii[2].0 - r).max(0.0), (radii[2].1 - b).max(0.0)),
-        ((radii[3].0 - l).max(0.0), (radii[3].1 - b).max(0.0)),
-    ];
-    !rounded_contains(ix, iy, iw, ih, inner_radii, lx, ly)
-}
-
-/// Gradient stop color at position `t` (0..1). Stops are ascending; `t`
-/// outside the list clamps to the end stops. The ramp scan uses a strict
-/// upper bound, so a shared position (hard line, `blue 50%, green 50%`)
-/// falls through to the next ramp and the LATER stop's color owns the
-/// line itself — Chrome's behavior at the discontinuity.
-pub(crate) fn gradient_stop_color(stops: &[(f32, [u8; 4])], t: f32) -> [u8; 4] {
-    if t <= stops[0].0 {
-        return stops[0].1;
-    }
-    let last = stops.len() - 1;
-    if t >= stops[last].0 {
-        return stops[last].1;
-    }
-    for w in stops.windows(2) {
-        let (p0, c0) = w[0];
-        let (p1, c1) = w[1];
-        if t < p1 {
-            // Windows tile [p0, last) and the outer clamps pin t >= p0,
-            // so the selected window always has span > 0.
-            let k = (t - p0) / (p1 - p0);
-            return lerp_premultiplied(c0, c1, k);
-        }
-    }
-    stops[last].1
-}
-
-/// Interpolate two straight-alpha colors at `k` in premultiplied space:
-/// premultiply both endpoints, lerp, un-premultiply by the lerped alpha.
-/// A straight lerp of rgba() midpoints drags transparent colors toward
-/// gray (rgba(255,0,0,0)→rgba(0,0,255,255) at 0.5 would come out purple).
-pub(super) fn lerp_premultiplied(a: [u8; 4], b: [u8; 4], k: f32) -> [u8; 4] {
-    let out_a = a[3] as f32 + (b[3] as f32 - a[3] as f32) * k;
-    if out_a <= 0.0 {
-        return [0, 0, 0, 0];
-    }
-    let ch = |x: u8, y: u8| {
-        let px = x as f32 * a[3] as f32 / 255.0;
-        let py = y as f32 * b[3] as f32 / 255.0;
-        ((px + (py - px) * k) * 255.0 / out_a)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    [
-        ch(a[0], b[0]),
-        ch(a[1], b[1]),
-        ch(a[2], b[2]),
-        out_a.round().clamp(0.0, 255.0) as u8,
-    ]
 }

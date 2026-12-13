@@ -868,7 +868,7 @@ pub(super) const MAX_SHADOW_BLUR: f32 = 256.0;
 /// text line at the clamped 256-px radius still fits). Alpha plane + RGBA
 /// copy at this size stay under ~80 MB; anything bigger paints the
 /// unfeathered shadow instead of allocating.
-const MAX_SHADOW_SCRATCH_PX: usize = 16 * 1024 * 1024;
+pub(super) const MAX_SHADOW_SCRATCH_PX: usize = 16 * 1024 * 1024;
 
 /// One text-shadow layer stamped UNDER the glyphs (blitz#271 family):
 /// re-rasterize the run in the layer color (the RasterCache keys on color,

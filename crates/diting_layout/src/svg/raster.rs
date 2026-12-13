@@ -15,6 +15,9 @@ pub(super) fn fill_even_odd(polys: &[Vec<(f32, f32)>], color: [u8; 4], out: &mut
         for i in 0..poly.len() {
             let a = poly[i];
             let b = poly[(i + 1) % poly.len()];
+            if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+                continue;
+            }
             if (a.1 - b.1).abs() > f32::EPSILON {
                 edges.push((a, b));
                 min_y = min_y.min(a.1 as f64).min(b.1 as f64);
@@ -47,7 +50,7 @@ pub(super) fn fill_even_odd(polys: &[Vec<(f32, f32)>], color: [u8; 4], out: &mut
             let px0 = ((run.0 - 0.5).floor() + 1.0).max(0.0) as i64;
             let px1 = (run.1 - 0.5).ceil().min(out.width as f64) as i64;
             if px1 > px0 {
-                out.fill_rect(px0, gy, px1 - px0, 1, color);
+                out.fill_rect(px0, gy, px1.saturating_sub(px0), 1, color);
             }
         }
     }
@@ -175,6 +178,9 @@ pub(super) fn stroke_polyline(
     let cw = out.width as f32;
     let ch = out.height as f32;
     for (a, b) in segments_of(poly, closed) {
+        if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
+            continue;
+        }
         let len = (b.0 - a.0).hypot(b.1 - a.1);
         if !len.is_finite() || len <= 0.0 {
             continue;
@@ -195,7 +201,9 @@ pub(super) fn stroke_polyline(
             if in_on(dd) {
                 let cx = a.0 + (b.0 - a.0) * t - half;
                 let cy = a.1 + (b.1 - a.1) * t - half;
-                out.fill_rect(cx.round() as i64, cy.round() as i64, size, size, color);
+                if cx.is_finite() && cy.is_finite() {
+                    out.fill_rect(cx.round() as i64, cy.round() as i64, size, size, color);
+                }
             }
         }
         d += len;

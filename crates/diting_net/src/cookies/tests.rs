@@ -1134,3 +1134,45 @@ fn round21_psl_supercookie_rejection_max_age_precedence_path_fallback_and_orderi
     assert_eq!(parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"), Ok(0));
     assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Ok(0));
 }
+
+#[test]
+fn round36_cookies_reject_ctl_empty_oversize_insecure_js_samesite_none_and_enforce_caps() {
+    let jar = CookieJar::new();
+    let https = Url::parse("https://example.com/app").unwrap();
+
+    // 1. CTL / CRLF / NUL bytes in name, value, or path are rejected on both HTTP & JS paths.
+    for bad in [
+        "a=b\r\nX-Evil: 1",
+        "a\x00=1",
+        "a=1\x7f",
+        "a=1; Path=/foo\r\nbar",
+        "=",
+    ] {
+        jar.set_cookie(bad, &https);
+        jar.set_cookie_from_js(bad, &https);
+    }
+    assert!(jar.get_cookie_header(&https).is_empty());
+
+    // 2. SameSite=None without Secure is rejected on document.cookie just like HTTP Set-Cookie.
+    jar.set_cookie_from_js("s=1; SameSite=None", &https);
+    assert!(jar.get_cookie_header(&https).is_empty());
+    jar.set_cookie_from_js("s=1; SameSite=None; Secure", &https);
+    assert_eq!(jar.get_cookie_header(&https), "s=1");
+
+    // 3. Oversized single cookie (> 16 KiB) is rejected.
+    let huge = format!("big={}", "x".repeat(MAX_COOKIE_PAIR_BYTES + 1));
+    jar.set_cookie(&huge, &https);
+    jar.set_cookie_from_js(&huge, &https);
+    assert_eq!(jar.get_cookie_header(&https), "s=1");
+
+    // 4. Per-domain cookie cap evicts oldest creation_seq entries cleanly.
+    let cap_jar = CookieJar::new();
+    for i in 0..(MAX_COOKIES_PER_DOMAIN + 25) {
+        cap_jar.set_cookie_from_js(&format!("k{i}=v{i}; Path=/"), &https);
+    }
+    assert!(
+        cap_jar.get_all_cookies().len() <= MAX_COOKIES_PER_DOMAIN,
+        "per-domain cookie count exceeded cap: {}",
+        cap_jar.get_all_cookies().len()
+    );
+}

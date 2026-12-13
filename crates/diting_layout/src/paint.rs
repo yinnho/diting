@@ -285,6 +285,7 @@ pub(crate) fn alpha_color(c: [u8; 4], a: f32) -> [u8; 4] {
 // The colocated contract suite (batch 219: moved out with the file riding
 // the god-file ratchet cap — the layering audit exempts tests.rs).
 mod band;
+mod geom;
 mod pdf_text;
 mod text_deco;
 #[cfg(test)]
@@ -296,11 +297,11 @@ use text_deco::paint_text_decorations;
 mod canvas;
 #[cfg(test)]
 use band::MAX_SHADOW_BLUR;
-#[cfg(test)]
-use canvas::gradient_stop_color;
 pub use canvas::Canvas;
 #[cfg(test)]
-use canvas::{lerp_premultiplied, sd_rounded_box};
+use geom::gradient_stop_color;
+#[cfg(test)]
+use geom::{lerp_premultiplied, sd_rounded_box};
 mod blend;
 #[cfg(test)]
 mod tests;

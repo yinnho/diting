@@ -5,7 +5,8 @@
 
 use diting_css::{TextDecorations, WhiteSpace};
 
-use super::canvas::{gradient_stop_color, Canvas};
+use super::canvas::Canvas;
+use super::geom::gradient_stop_color;
 use crate::paint_items::TextGradient;
 use crate::text::{
     baseline_offset, greedy_wrap, last_line_offset, tokens_of, truncate_tokens, HanSlot,

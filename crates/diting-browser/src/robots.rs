@@ -341,6 +341,12 @@ async fn fetch_policy(origin: &str) -> Policy {
                     next.scheme()
                 ));
             }
+            if is_private_host(next.host_str().unwrap_or_default()) {
+                return Policy::DenyAll(format!(
+                    "robots.txt redirect ssrf: private/metadata host {}",
+                    next.host_str().unwrap_or_default()
+                ));
+            }
             if let Err(e) = diting::diting_net::client::validate_url(&next, false) {
                 return Policy::DenyAll(format!("robots.txt redirect ssrf: {e}"));
             }

@@ -2780,3 +2780,66 @@ fn blend_groups_nest_inside_out() {
     // inner: |240−200| = 40 over the group's 240 → 40; outer: 100·40/255 → 16
     assert_eq!(px(&c, 1, 1), [16, 16, 16, 255]);
 }
+
+#[test]
+fn round36_canvas_clips_giant_blit_image_and_guards_i64_max_and_nan_coords() {
+    let mut c = Canvas::new_transparent(8, 8);
+    let img = crate::image::DecodedImage::new(1, 1, vec![10, 20, 30, 255]);
+    // 10^9 x 10^9 destination rect must clip upfront in O(canvas) instead of looping 10^18 times.
+    c.blit_image(
+        &img,
+        -500_000_000,
+        -500_000_000,
+        1_000_000_000,
+        1_000_000_000,
+        1.0,
+    );
+    assert_eq!(px(&c, 4, 4), [10, 20, 30, 255]);
+
+    // i64::MAX positions must never panic with addition overflow.
+    c.fill_rect(i64::MAX - 2, i64::MAX - 2, 100, 100, [255, 0, 0, 255]);
+    c.fill_rounded_rect(i64::MAX - 2, i64::MAX - 2, 100, 100, 8.0, [255, 0, 0, 255]);
+    c.fill_corner_rect(
+        i64::MAX - 2,
+        i64::MAX - 2,
+        100,
+        100,
+        [(4.0, 4.0); 4],
+        [255, 0, 0, 255],
+    );
+    c.fill_gradient(
+        i64::MAX - 2,
+        i64::MAX - 2,
+        100,
+        100,
+        &[(0.0, [0, 0, 0, 255]), (1.0, [255, 255, 255, 255])],
+        45.0,
+        [(2.0, 2.0); 4],
+    );
+    c.blit_image(&img, i64::MAX - 2, i64::MAX - 2, 100, 100, 1.0);
+    let tile = crate::text::TextRaster {
+        width: 2,
+        height: 2,
+        baseline: 0.0,
+        top: 0.0,
+        data: vec![255; 16],
+    };
+    c.blit_text(&tile, i64::MAX - 1, i64::MAX - 1);
+    c.blur_backdrop(f32::NAN, 0.0, 4.0, 4.0, [(0.0, 0.0); 4], 4.0);
+    c.fill_box_shadow(
+        &Rect {
+            x: f32::NAN,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+        },
+        [0, 0, 0, 255],
+        [(0.0, 0.0); 4],
+        0.0,
+        0.0,
+        2.0,
+        0.0,
+        false,
+    );
+    assert_eq!(px(&c, 4, 4), [10, 20, 30, 255]);
+}

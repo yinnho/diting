@@ -2,9 +2,75 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use url::Url;
 
+mod parse;
+pub(crate) use parse::parse_http_date;
+use parse::{
+    cookie_prefix_ok, domain_matches, has_cookie_ctl, is_trustworthy_origin, normalize_same_site,
+    parse_max_age_expires, path_matches, resolve_cookie_domain,
+};
+pub use parse::{default_cookie_path, http_date};
+
 const DEFAULT_SAME_SITE: &str = "Lax";
 /// RFC 6265bis / Chromium 104+ maximum cookie lifetime: 400 days in seconds.
 pub const MAX_COOKIE_LIFETIME_SECS: u64 = 400 * 86_400;
+/// Practical byte cap for a single cookie's `name + value` (prevents multi-MB
+/// cookie-jar OOM bombs while keeping headroom above Chromium's 4096 B limit
+/// for real-world SSO tokens).
+const MAX_COOKIE_PAIR_BYTES: usize = 16 * 1024;
+/// Per-domain and jar-wide cookie count ceilings (RFC 6265 §6.1 / Chromium
+/// eviction posture: expired first, then oldest `creation_seq`).
+const MAX_COOKIES_PER_DOMAIN: usize = 256;
+const MAX_TOTAL_COOKIES: usize = 4096;
+
+fn evict_jar_to_caps(cookies: &mut HashMap<String, DomainCookies>, target_domain: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Some(dc) = cookies.get_mut(target_domain) {
+        if dc.len() > MAX_COOKIES_PER_DOMAIN {
+            dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
+            while dc.len() > MAX_COOKIES_PER_DOMAIN {
+                let Some(oldest) = dc
+                    .iter()
+                    .min_by_key(|(_, e)| e.creation_seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                dc.remove(&oldest);
+            }
+        }
+    }
+    let total: usize = cookies.values().map(HashMap::len).sum();
+    if total > MAX_TOTAL_COOKIES {
+        cookies.retain(|_, dc| {
+            dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
+            !dc.is_empty()
+        });
+        let mut total_after: usize = cookies.values().map(HashMap::len).sum();
+        while total_after > MAX_TOTAL_COOKIES {
+            let victim = cookies
+                .iter()
+                .flat_map(|(dom, dc)| dc.iter().map(move |(k, e)| (dom, k, e.creation_seq)))
+                .min_by_key(|(_, _, seq)| *seq)
+                .map(|(dom, k, _)| (dom.clone(), k.clone()));
+            let Some((dom, key)) = victim else {
+                break;
+            };
+            if let Some(dc) = cookies.get_mut(&dom) {
+                if dc.remove(&key).is_some() {
+                    total_after = total_after.saturating_sub(1);
+                }
+                if dc.is_empty() {
+                    cookies.remove(&dom);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 /// Cookies scoped to one domain, keyed by the (name, path) pair — RFC 6265
 /// identifies a cookie by the (name, domain, path) triple, so same-name
@@ -213,6 +279,13 @@ impl CookieJar {
             Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
             None => return,
         };
+        if (name.is_empty() && value.is_empty())
+            || name.len().saturating_add(value.len()) > MAX_COOKIE_PAIR_BYTES
+            || has_cookie_ctl(&name)
+            || has_cookie_ctl(&value)
+        {
+            return;
+        }
 
         let request_host = url.host_str().unwrap_or("").to_lowercase();
         let mut domain_attr: Option<String> = None;
@@ -266,6 +339,9 @@ impl CookieJar {
                     }
                 }
             }
+        }
+        if has_cookie_ctl(&path) {
+            return;
         }
         // RFC 6265 §5.3 step 3: Max-Age takes strict precedence over Expires
         // regardless of attribute order. Cap persistent lifetime at 400 days.
@@ -384,6 +460,7 @@ impl CookieJar {
                 .filter(|&seq| seq != 0)
                 .unwrap_or_else(|| self.alloc_creation_seq());
             dc.insert(key, entry.clone());
+            evict_jar_to_caps(&mut cookies, &domain);
             // Amortised sweep: expired cookies were only skipped on read, so
             // a long-lived shared jar grew forever and every request scanned
             // every dead domain. Sweep once the jar passes a size mark.
@@ -740,6 +817,13 @@ impl CookieJar {
             Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
             None => return,
         };
+        if (name.is_empty() && value.is_empty())
+            || name.len().saturating_add(value.len()) > MAX_COOKIE_PAIR_BYTES
+            || has_cookie_ctl(&name)
+            || has_cookie_ctl(&value)
+        {
+            return;
+        }
 
         let request_host = url.host_str().unwrap_or("").to_lowercase();
         let mut domain_attr: Option<String> = None;
@@ -792,12 +876,20 @@ impl CookieJar {
                 }
             }
         }
+        if has_cookie_ctl(&path) {
+            return;
+        }
         let now_cap = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
             .saturating_add(MAX_COOKIE_LIFETIME_SECS);
         let expires = max_age_expires.or(header_expires).map(|e| e.min(now_cap));
+
+        // SameSite=None without Secure is refused on document.cookie too (Chrome / RFC 6265bis).
+        if same_site == "None" && !secure {
+            return;
+        }
 
         let (domain, host_only) = match resolve_cookie_domain(&request_host, domain_attr.as_deref())
         {
@@ -847,6 +939,9 @@ impl CookieJar {
                 }
                 if let Some(domain_cookies) = cookies.get_mut(&domain) {
                     domain_cookies.remove(&(name.clone(), path.clone()));
+                    if domain_cookies.is_empty() {
+                        cookies.remove(&domain);
+                    }
                 }
                 drop(cookies);
                 self.record_trace(
@@ -898,6 +993,7 @@ impl CookieJar {
                 .entry(domain.clone())
                 .or_default()
                 .insert(key, entry.clone());
+            evict_jar_to_caps(&mut cookies, &domain);
         }
         self.record_trace("js", url.as_str(), &entry, false);
     }
@@ -1078,37 +1174,6 @@ pub struct CookieMetadata {
     pub host_only: bool,
 }
 
-/// Inverse of [`parse_http_date`] for the cookie export form: epoch
-/// seconds → "Wdy, DD Mon YYYY HH:MM:SS GMT". Dates outside the parser's
-/// accepted year range are `None`.
-pub fn http_date(secs: i64) -> Option<String> {
-    if !(0..=253_402_300_799).contains(&secs) {
-        return None;
-    }
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // civil_from_days (Hinnant): epoch-day → (year, month, day)
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if mth <= 2 { y + 1 } else { y };
-    // Day 0 of the epoch was a Thursday.
-    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
-    let mon = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ][(mth - 1) as usize];
-    Some(format!(
-        "{wd}, {d:02} {mon} {year:04} {h:02}:{m:02}:{s:02} GMT"
-    ))
-}
-
 /// RFC 6265 §5.4 step 2 cookie serialization order:
 /// 1. Cookies with longer `path` attributes are listed before shorter ones.
 /// 2. Among equal-length `path` attributes, cookies with earlier creation-times
@@ -1121,285 +1186,6 @@ fn sort_matching_cookies(matching: &mut [&CookieEntry]) {
             .then_with(|| a.creation_seq.cmp(&b.creation_seq))
             .then_with(|| a.name.cmp(&b.name))
     });
-}
-
-pub(crate) fn parse_http_date(s: &str) -> Result<u64, ()> {
-    let months = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ];
-
-    let s = s.replace('-', " ");
-    let parts: Vec<&str> = s.split_whitespace().collect();
-
-    if parts.len() < 5 {
-        return Err(());
-    }
-
-    let day: u64 = parts[1].parse().map_err(|_| ())?;
-    let month = months
-        .iter()
-        .position(|m| parts[2].to_lowercase().starts_with(m))
-        .ok_or(())? as u64
-        + 1;
-    let year: u64 = parts[3].parse().map_err(|_| ())?;
-
-    let time_parts: Vec<&str> = parts[4].split(':').collect();
-    let hour: u64 = time_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let minute: u64 = time_parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let second: u64 = time_parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-
-    // Range-check before any arithmetic (#69): Expires is untrusted header
-    // input. An unbounded year turned the accumulation loop below into a
-    // single-header CPU burn (~10^11 iterations for year 99999999999),
-    // day=0 underflowed `day - 1` into a far-future "permanent" cookie,
-    // and an out-of-range hour could overflow the final seconds product.
-    // Out-of-range rejects like any unparsable date — session-cookie
-    // semantics. Second allows 60 for the HTTP-date leap second.
-    if !(1..=31).contains(&day)
-        || !(1601..=9999).contains(&year)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return Err(());
-    }
-    if year < 1970 {
-        return Ok(0);
-    }
-
-    let mut days_total: u64 = 0;
-    for y in 1970..year {
-        days_total += if y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400)) {
-            366
-        } else {
-            365
-        };
-    }
-    let days_in_month = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let is_leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    for m in 1..month {
-        days_total += days_in_month[m as usize] + if m == 2 && is_leap { 1 } else { 0 };
-    }
-    days_total += day - 1;
-
-    Ok(days_total * 86400 + hour * 3600 + minute * 60 + second)
-}
-
-fn normalize_same_site(value: &str) -> String {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "strict" => "Strict",
-        "none" => "None",
-        _ => "Lax",
-    }
-    .to_string()
-}
-
-// RFC 6265bis §4.1.3 cookie name prefixes (#67): __Secure- demands the
-// Secure attribute; __Host- demands Secure, host-only scope (no effective
-// Domain attribute), and an *explicit* Path=/ attribute (#137, obscura
-// #1099) — a default-path of "/" derived from a root request URL does not
-// qualify, and an explicit Path=/ on a deep URL must be honored (the old
-// check read the request path and got both directions wrong). Prefix
-// matching is case-insensitive. A violating cookie is dropped like any
-// other invalid Set-Cookie — on both the HTTP and document.cookie paths.
-//
-// The Secure demands additionally require a trustworthy origin: Chromium
-// rejects Secure-flag cookies over plain HTTP even with the attribute
-// present, except on loopback (obscura#1107), where http://localhost is
-// treated as potentially trustworthy and the prefixes DO unlock.
-fn cookie_prefix_ok(
-    name: &str,
-    secure: bool,
-    trustworthy: bool,
-    host_only: bool,
-    path_attr: Option<&str>,
-) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.starts_with("__secure-") {
-        return secure && trustworthy;
-    }
-    if lower.starts_with("__host-") {
-        return secure && trustworthy && host_only && path_attr == Some("/");
-    }
-    true
-}
-
-/// True when the origin Chromium would consider potentially trustworthy for
-/// cookie purposes: HTTPS anywhere, or plain HTTP on a loopback host —
-/// "localhost" (and its subdomains), 127.0.0.0/8, [::1], and IPv4-mapped
-/// loopback (obscura#1107: Secure cookies are both set and sent over
-/// http://localhost in Chrome; any other plain-HTTP host is refused).
-/// IPv6 hosts arrive bracketed from `Url::host_str` serialization.
-fn is_trustworthy_origin(url: &Url) -> bool {
-    if url.scheme() == "https" {
-        return true;
-    }
-    if url.scheme() != "http" {
-        return false;
-    }
-    let host = url.host_str().unwrap_or("");
-    let h = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if h.eq_ignore_ascii_case("localhost") || h.ends_with(".localhost") {
-        return true;
-    }
-    match h.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            v6.is_loopback() || matches!(v6.to_ipv4_mapped(), Some(v4) if v4.is_loopback())
-        }
-        Err(_) => false,
-    }
-}
-
-/// Parse RFC 6265 §5.2.2 `Max-Age` attribute value into a unix expiry second.
-/// Only optional leading `-` followed by ASCII digits is valid (rejects `+`);
-/// positive overflow saturates to `u64::MAX` (later capped by 400-day ceiling)
-/// and negative overflow expires immediately (`0`).
-fn parse_max_age_expires(raw: &str) -> Option<u64> {
-    let raw = raw.trim();
-    let digits = raw.strip_prefix('-').unwrap_or(raw);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    match raw.parse::<i64>() {
-        Ok(secs) if secs <= 0 => Some(0),
-        Ok(secs) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            Some(now.saturating_add(secs as u64))
-        }
-        Err(_) if raw.starts_with('-') => Some(0),
-        Err(_) => Some(u64::MAX),
-    }
-}
-
-// RFC 6265 §5.1.3: the domain-match algorithm's suffix case applies only
-// when "the string is a host name (i.e., not an IP address)". IPv6 hosts
-// arrive bracketed from Url::host_str serialization, so strip the brackets
-// before asking std.
-fn is_ip_literal(host: &str) -> bool {
-    let h = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    h.parse::<std::net::IpAddr>().is_ok()
-}
-
-// Resolve the effective cookie domain per RFC 6265 5.3: a Domain attribute
-// that is not a parent domain of the request host is ignored and the cookie
-// falls back to host-only on the origin. Returns (domain, host_only).
-fn resolve_cookie_domain(origin_host: &str, domain_attr: Option<&str>) -> Option<(String, bool)> {
-    let origin = origin_host.trim().trim_start_matches('.').to_lowercase();
-    if origin.is_empty() {
-        return None;
-    }
-    let dom = match domain_attr {
-        None => return Some((origin, true)),
-        Some(raw) => raw.trim().trim_start_matches('.').to_lowercase(),
-    };
-    if dom.is_empty() {
-        return Some((origin, true));
-    }
-    // An IP-literal origin never widens (#68): suffix matching on the
-    // string "192.168.1.100" would let Domain=168.1.100 scope a cookie
-    // that domain_matches then sends to unrelated IPs like 10.168.1.100.
-    // Per RFC 6265 §5.1.3 & §5.3 step 6, an explicit Domain attribute on an
-    // IP host only matches if it equals the origin IP; any other Domain
-    // attribute is rejected.
-    if is_ip_literal(&origin) {
-        return if origin == dom {
-            Some((origin, true))
-        } else {
-            None
-        };
-    }
-    // RFC 6265 §5.3 step 5: reject public-suffix supercookies (e.g. Domain=com,
-    // Domain=co.uk, Domain=github.io) unless the origin host itself equals the
-    // public suffix, in which case ignore Domain and anchor host-only.
-    if crate::site::is_known_public_suffix(&dom) {
-        return if origin == dom {
-            Some((origin, true))
-        } else {
-            None
-        };
-    }
-    // RFC 6265 §5.3 step 6: an explicit Domain attribute must domain-match
-    // the request host; otherwise reject the cookie entirely.
-    if dom.contains('.') && (origin == dom || origin.ends_with(&format!(".{dom}"))) {
-        Some((dom, false))
-    } else if origin == dom {
-        Some((origin, true))
-    } else {
-        None
-    }
-}
-
-// RFC 6265 5.1.4 default-path: the directory of the request URI — everything
-// up to but not including the right-most '/'. Using the full request path
-// scopes a session cookie to the exact URL that set it, so a cookie set on
-// /app/login would not match /app/dashboard.
-pub fn default_cookie_path(request_path: &str) -> String {
-    if !request_path.starts_with('/') {
-        return "/".to_string();
-    }
-    match request_path.rfind('/') {
-        Some(0) | None => "/".to_string(),
-        Some(idx) => request_path[..idx].to_string(),
-    }
-}
-
-// RFC 6265 5.1.4 path-match: bare starts_with over-matches sibling paths that
-// share a string prefix (Path=/admin leaking to /administrator), so a prefix
-// match must end on a '/' boundary.
-fn path_matches(request_path: &str, cookie_path: &str) -> bool {
-    if request_path == cookie_path {
-        return true;
-    }
-    if !request_path.starts_with(cookie_path) {
-        return false;
-    }
-    cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
-}
-
-fn domain_matches(host: &str, domain: &str) -> bool {
-    // Avoid allocations on the hot path. Cookie lookup runs per fetch
-    // (every subresource on a page) and walks every domain in the jar.
-    // Previously this allocated 2 lowercase Strings + a "." prefix
-    // per (host, domain) pair.
-    let domain = domain.trim_start_matches('.');
-    // IP literals never suffix-match (#68): a cookie stored for
-    // 192.0.2.1 must not leak to a host whose string merely ends in
-    // that suffix (10.192.0.2.1). RFC 6265 §5.1.3 domain-match for an
-    // IP host is exact string identity.
-    if is_ip_literal(host) || is_ip_literal(domain) {
-        return host.eq_ignore_ascii_case(domain);
-    }
-    if host.len() < domain.len() {
-        return false;
-    }
-    // Exact match (case-insensitive)
-    if host.eq_ignore_ascii_case(domain) {
-        return true;
-    }
-    // Suffix match with a '.' boundary: host = "sub.example.com",
-    // domain = "example.com". The byte before the suffix in host
-    // must be '.'.
-    let prefix_len = host.len() - domain.len();
-    if prefix_len < 1 {
-        return false;
-    }
-    if !host.is_char_boundary(prefix_len) {
-        return false;
-    }
-    if host.as_bytes()[prefix_len - 1] != b'.' {
-        return false;
-    }
-    host[prefix_len..].eq_ignore_ascii_case(domain)
 }
 
 // The colocated contract suite — split out riding the god-file ratchet
