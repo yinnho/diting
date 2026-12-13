@@ -358,15 +358,15 @@ fn read_js_string_literal(src: &str, start: usize) -> Option<(String, usize)> {
     while i < b.len() {
         let ch = b[i];
         if ch == b'\\' && i + 1 < b.len() {
-            let next = b[i + 1];
-            match next {
-                b'\\' | b'"' | b'\'' => out.push(next as char),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                _ => out.push(next as char),
+            let next_ch = src[i + 1..].chars().next()?;
+            match next_ch {
+                '\\' | '"' | '\'' => out.push(next_ch),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
             }
-            i += 2;
+            i += 1 + next_ch.len_utf8();
             continue;
         }
         if ch == quote {
@@ -1633,5 +1633,16 @@ mod tests {
             );
             server.abort();
         });
+    }
+
+    #[test]
+    fn non_ascii_escapes_and_import_or_refresh_preludes_do_not_panic_on_utf8() {
+        // Previously panicked at &src[i..] after pushing 1st byte of '你' and i += 2.
+        let specs = extract_static_module_specifiers(r#"import x from "./\你.js";"#);
+        assert_eq!(specs, vec!["./你.js".to_string()]);
+
+        // Previously panicked in parse_meta_refresh_content on rest[..3].eq_ignore_ascii_case("url") with 4-byte emoji.
+        let parsed = crate::page::readiness::parse_meta_refresh_content("0; 😀");
+        assert!(parsed.is_some());
     }
 }

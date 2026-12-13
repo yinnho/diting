@@ -80,7 +80,11 @@ pub(super) fn parse_meta_refresh_content(content: &str) -> Option<(f64, Option<S
     }
     // Optional `url` + optional whitespace + `=` (only consumed when `=` is present,
     // so relative targets like `0; url-guide.html` stay intact).
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("url") {
+    if rest
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"url"))
+    {
         let after_url = rest[3..].trim_start_matches(|c: char| c.is_ascii_whitespace());
         if let Some(after_eq) = after_url.strip_prefix('=') {
             rest = after_eq.trim_start_matches(|c: char| c.is_ascii_whitespace());

@@ -284,7 +284,7 @@ pub fn eval_simple_calc(expr: &str) -> Option<(f32, &'static str)> {
         .strip_prefix("calc(")
         .or_else(|| {
             let low = expr.trim();
-            if low.len() > 6 && low[..5].eq_ignore_ascii_case("calc(") {
+            if low.len() > 6 && low.as_bytes()[..5].eq_ignore_ascii_case(b"calc(") {
                 Some(&low[5..])
             } else {
                 None

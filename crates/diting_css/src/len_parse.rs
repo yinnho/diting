@@ -505,7 +505,9 @@ pub(super) fn unitless_zero(tok: &str) -> bool {
 }
 
 pub(super) fn strip_unit<'a>(tok: &'a str, unit: &str) -> Option<&'a str> {
-    if tok.len() > unit.len() && tok[tok.len() - unit.len()..].eq_ignore_ascii_case(unit) {
+    if tok.len() > unit.len()
+        && tok.as_bytes()[tok.len() - unit.len()..].eq_ignore_ascii_case(unit.as_bytes())
+    {
         Some(&tok[..tok.len() - unit.len()])
     } else {
         None
@@ -516,7 +518,7 @@ pub(super) fn paren_fn_inner<'a>(tok: &'a str, name: &str) -> Option<&'a str> {
     if tok.len() > name.len() + 1
         && tok.as_bytes().get(name.len()) == Some(&b'(')
         && tok.ends_with(')')
-        && tok[..name.len()].eq_ignore_ascii_case(name)
+        && tok.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes())
     {
         Some(&tok[name.len() + 1..tok.len() - 1])
     } else {

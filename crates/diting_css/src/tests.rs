@@ -6240,4 +6240,25 @@ fn adversarial_css_utf8_nested_repeat_media_and_color_depth_guards() {
         ")".repeat(200)
     );
     assert!(parse_color(&deep_expr).is_none());
+
+    // 5. Non-ASCII CJK/emoji CSS values & @font-face rules must neither panic on UTF-8 boundaries nor mojibake.
+    let ff_css = r#"@a你你你 @font-face { font-family: "微软雅黑"; src: url("字体.woff2"); }"#;
+    let ff_rules = parse_font_face_rules(ff_css);
+    assert_eq!(ff_rules.len(), 1);
+    assert_eq!(ff_rules[0].family, "微软雅黑");
+    assert!(
+        ff_rules[0].src.contains("字体.woff2"),
+        "{:?}",
+        ff_rules[0].src
+    );
+
+    let mut s2 = ComputedStyle::default();
+    assert!(!apply_declarations(&mut s2, "grid-template-columns: 你好"));
+    assert!(!apply_declarations(
+        &mut s2,
+        "grid-template-columns: a你好(1)"
+    ));
+    let _ = parse_stylesheet(
+        r#"@property --u { syntax: "<url>"; inherits: false; initial-value: a😀(); }"#,
+    );
 }

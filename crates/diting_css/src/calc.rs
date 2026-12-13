@@ -768,8 +768,9 @@ fn px_normalize(expr: &str, fonts: &FontCtx) -> String {
             i = j;
             continue;
         }
-        out.push(c as char);
-        i += 1;
+        let ch = expr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }

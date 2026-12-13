@@ -24,7 +24,9 @@ enum DisplayEffect {
 
 fn strip_important(raw: &str) -> (&str, bool) {
     let trimmed = raw.trim();
-    if trimmed.len() >= 10 && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case("!important") {
+    if trimmed.len() >= 10
+        && trimmed.as_bytes()[trimmed.len() - 10..].eq_ignore_ascii_case(b"!important")
+    {
         (trimmed[..trimmed.len() - 10].trim_end(), true)
     } else {
         (trimmed, false)

@@ -414,8 +414,9 @@ impl<C> FlowTree<C> {
                 out.push_str(&raw[start..i]);
                 continue;
             }
-            out.push(bytes[i] as char);
-            i += 1;
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
         out
     }

@@ -35,16 +35,18 @@ fn strip_css_comments(css: &str) -> String {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
-                out.push(b as char);
-                out.push(bytes[i + 1] as char);
-                i += 2;
+                out.push('\\');
+                let next_ch = css[i + 1..].chars().next().unwrap();
+                out.push(next_ch);
+                i += 1 + next_ch.len_utf8();
                 continue;
             }
             if b == q {
                 quote = None;
             }
-            out.push(b as char);
-            i += 1;
+            let ch = css[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         if b == b'"' || b == b'\'' {
@@ -147,7 +149,10 @@ pub fn parse_font_face_rules(css: &str) -> Vec<CssFontFaceRule> {
             i += 1;
             continue;
         }
-        if b == b'@' && bytes.len() >= i + 10 && clean[i..i + 10].eq_ignore_ascii_case("@font-face")
+        if b == b'@'
+            && bytes
+                .get(i..i + 10)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"@font-face"))
         {
             let mut j = i + 10;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {

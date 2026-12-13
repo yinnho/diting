@@ -264,7 +264,11 @@ fn parse_css_import_prelude(prelude: &str) -> Option<(String, String)> {
         }
         return None;
     }
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+    if rest
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"url("))
+    {
         let mut j = 4;
         let mut quote = 0u8;
         while j < b.len() {

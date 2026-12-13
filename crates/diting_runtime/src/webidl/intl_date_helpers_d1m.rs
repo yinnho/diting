@@ -700,7 +700,7 @@ pub(crate) fn fix_intl_resolved_locale(
         None => (cur_s.as_str(), None),
     };
     if def_s.len() > cur_base.len()
-        && def_s[..cur_base.len()].eq_ignore_ascii_case(cur_base)
+        && def_s.as_bytes()[..cur_base.len()].eq_ignore_ascii_case(cur_base.as_bytes())
         && def_s.as_bytes()[cur_base.len()] == b'-'
     {
         let merged = match cur_ext {

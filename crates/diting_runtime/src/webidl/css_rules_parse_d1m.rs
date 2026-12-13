@@ -36,7 +36,7 @@ pub(crate) fn scan_css(input: &str) -> Vec<CssItem> {
         let b = bytes[i];
         if quote != 0 {
             if b == b'\\' {
-                i += 2;
+                i = (i + 2).min(bytes.len());
                 continue;
             } else if b == quote {
                 quote = 0;
@@ -90,7 +90,7 @@ pub(crate) fn scan_css(input: &str) -> Vec<CssItem> {
                 let d = bytes[j];
                 if q != 0 {
                     if d == b'\\' {
-                        j += 2;
+                        j = (j + 2).min(bytes.len());
                         continue;
                     } else if d == q {
                         q = 0;

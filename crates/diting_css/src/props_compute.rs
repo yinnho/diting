@@ -520,7 +520,7 @@ fn split_top_ws(s: &str) -> Vec<&str> {
 
 fn normalize_url_token(v: &str) -> Option<String> {
     let v = v.trim();
-    if v.len() < 5 || !v[..4].eq_ignore_ascii_case("url(") || !v.ends_with(')') {
+    if v.len() < 5 || !v.as_bytes()[..4].eq_ignore_ascii_case(b"url(") || !v.ends_with(')') {
         return None;
     }
     let inner = v[4..v.len() - 1].trim();

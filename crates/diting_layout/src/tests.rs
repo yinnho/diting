@@ -3836,5 +3836,8 @@ mod css_cascade_via_layout_tests {
             None,
         );
         assert!(!crects.is_empty());
+
+        // Non-ASCII calc() input previously panicked on low[..5].eq_ignore_ascii_case("calc(").
+        assert_eq!(crate::web_fonts::eval_simple_calc("你好吗)"), None);
     }
 }
