@@ -321,10 +321,16 @@ async fn runtime_patch_slots_and_mo_map_do_not_leak() {
                 const wUrl = new URL(URL.createObjectURL(wBlob));
                 const w = new Worker(wUrl);
                 const wOut = [];
-                w.onmessage = e => wOut.push(e.data);
+                const wDone = new Promise(resolve => {
+                    w.onmessage = e => {
+                        wOut.push(e.data);
+                        if (wOut.length >= 2) resolve();
+                    };
+                    setTimeout(resolve, 3000);
+                });
                 w.postMessage(3);
                 w.postMessage(5);
-                await new Promise(r => setTimeout(r, 30));
+                await wDone;
                 w.terminate();
 
                 // 7. Iframe creation, postMessage, and removal
@@ -1455,7 +1461,13 @@ async fn round12_worker_fetch_xhr_and_detached_document_contracts() {
                 `;
                 const w = new Worker('data:text/javascript,' + encodeURIComponent(wSrc));
                 const replies = [];
-                w.addEventListener('message', e => replies.push(e.data));
+                const wDone = new Promise(resolve => {
+                    w.addEventListener('message', e => {
+                        replies.push(e.data);
+                        resolve();
+                    });
+                    setTimeout(resolve, 3000);
+                });
                 const senderObj = { v: 7 };
                 const txBuf = new ArrayBuffer(3);
                 new Uint8Array(txBuf).set([4, 5, 6]);
@@ -1463,7 +1475,7 @@ async fn round12_worker_fetch_xhr_and_detached_document_contracts() {
                 w.postMessage(senderObj, [txBuf]);
                 const txDetached = txBuf.byteLength === 0;
                 senderObj.v = 123;
-                await new Promise(r => setTimeout(r, 30));
+                await wDone;
                 w.terminate();
 
                 // 2. structuredClone rejects DOM Nodes & 0 args
