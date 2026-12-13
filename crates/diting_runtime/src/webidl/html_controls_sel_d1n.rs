@@ -137,7 +137,12 @@ pub(crate) fn eval_select_options<'s>(
         let mut nested = false;
         let mut cur =
             get_prop(scope, opt, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let mut steps = 0usize;
         while let Some(p) = cur {
+            if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+                break;
+            }
+            steps += 1;
             if p.strict_equals(select_el.into()) {
                 break;
             }

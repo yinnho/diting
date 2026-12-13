@@ -122,17 +122,32 @@ fn build_index_map<'s>(
     let m = v8::Map::new(scope);
     let fk = v8::String::new(scope, "firstChild").unwrap();
     let nk = v8::String::new(scope, "nextSibling").unwrap();
+    const MAX_ORDER_NODES: i32 = 262_144;
     let mut stack: Vec<Local<v8::Object>> = vec![root];
     let mut idx = 0i32;
     while let Some(n) = stack.pop() {
+        if idx >= MAX_ORDER_NODES || ((idx & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        if m.has(scope, n.into()).unwrap_or(false) {
+            continue;
+        }
         let _ = m.set(scope, n.into(), v8::Integer::new(scope, idx).into());
         idx += 1;
         let mut kids: Vec<Local<v8::Object>> = Vec::new();
         let mut cur = n.get(scope, fk.into());
         while let Some(cv) = cur {
+            if kids.len() >= MAX_ORDER_NODES as usize
+                || ((kids.len() & 0x3ff) == 0 && scope.is_execution_terminating())
+            {
+                break;
+            }
             let Ok(co) = Local::<v8::Object>::try_from(cv) else {
                 break;
             };
+            if m.has(scope, co.into()).unwrap_or(false) {
+                break;
+            }
             kids.push(co);
             cur = co.get(scope, nk.into());
         }
@@ -150,10 +165,18 @@ fn root_of<'s>(
 ) -> Local<'s, v8::Object> {
     let pk = v8::String::new(scope, "parentNode").unwrap();
     let mut r = start;
+    let mut steps = 0usize;
     while let Some(po) = r
         .get(scope, pk.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        if steps >= 16_384
+            || po.strict_equals(r.into())
+            || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
+        {
+            break;
+        }
+        steps += 1;
         r = po;
     }
     r

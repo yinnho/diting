@@ -66,7 +66,12 @@ fn paint_rank_of(
     }
     let mut cur =
         get_prop(scope, el, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut steps = 0usize;
     while let Some(p) = cur {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         let pnid = get_prop(scope, p, "_nid")
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);

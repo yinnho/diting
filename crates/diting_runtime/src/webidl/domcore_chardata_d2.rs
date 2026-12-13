@@ -109,11 +109,20 @@ unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
+    const MAX_NORMALIZE_STEPS: usize = 262_144;
     let mut child_opt =
         get_prop(scope, this, "firstChild").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut steps = 0usize;
     while let Some(child) = child_opt {
+        if steps >= MAX_NORMALIZE_STEPS
+            || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
+        {
+            break;
+        }
+        steps += 1;
         let next = get_prop(scope, child, "nextSibling")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|n| !n.strict_equals(child.into()));
         let ct = get_prop(scope, child, "nodeType")
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
@@ -129,11 +138,20 @@ unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
             }
             let mut sib_opt = next;
             while let Some(sib) = sib_opt {
+                if steps >= MAX_NORMALIZE_STEPS
+                    || sib.strict_equals(child.into())
+                    || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
+                {
+                    sib_opt = None;
+                    break;
+                }
+                steps += 1;
                 if get_prop(scope, sib, "nodeType").and_then(|v| v.int32_value(scope)) != Some(3) {
                     break;
                 }
                 let after = get_prop(scope, sib, "nextSibling")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .filter(|n| !n.strict_equals(sib.into()) && !n.strict_equals(child.into()));
                 if let Some(sd) = get_prop(scope, sib, "data")
                     .and_then(|v| v.to_string(scope))
                     .filter(|s| s.length() > 0)

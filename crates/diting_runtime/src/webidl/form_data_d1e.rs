@@ -176,7 +176,14 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                     let mut in_datalist = false;
                     let mut anc = get_prop(scope, el, "parentNode")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    let mut steps = 0usize;
                     while let Some(p) = anc {
+                        if steps >= 16_384
+                            || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
+                        {
+                            break;
+                        }
+                        steps += 1;
                         if get_prop(scope, p, "localName")
                             .is_some_and(|v| v.to_rust_string_lossy(scope) == "datalist")
                         {

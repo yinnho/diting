@@ -247,7 +247,13 @@ unsafe extern "C" fn cb_tw_parent_node(info: *const FunctionCallbackInfo) {
         rv.set(v8::null(scope).into());
         return;
     };
+    const MAX_TW_STEPS: usize = 262_144;
+    let mut steps = 0usize;
     while !node.strict_equals(root.into()) {
+        if steps >= MAX_TW_STEPS || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         let Some(parent) = prop_node(scope, node, "parentNode") else {
             break;
         };
@@ -309,7 +315,12 @@ unsafe extern "C" fn cb_tw_traverse_children(info: *const FunctionCallbackInfo) 
         return;
     };
     let mut node_opt = prop_node(scope, cur, edge);
+    let mut steps = 0usize;
     while let Some(mut node) = node_opt {
+        if steps >= 262_144 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         let Some(v) = node_verdict(scope, st, node) else {
             return;
         };
@@ -390,9 +401,20 @@ unsafe extern "C" fn cb_tw_traverse_siblings(info: *const FunctionCallbackInfo) 
         rv.set(v8::null(scope).into());
         return;
     }
+    let mut steps = 0usize;
     loop {
+        if steps >= 262_144 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            rv.set(v8::null(scope).into());
+            return;
+        }
+        steps += 1;
         let mut sibling = prop_node(scope, node, step);
         while let Some(sib) = sibling {
+            if steps >= 262_144 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+                rv.set(v8::null(scope).into());
+                return;
+            }
+            steps += 1;
             node = sib;
             let Some(v) = node_verdict(scope, st, node) else {
                 return;
@@ -453,14 +475,29 @@ unsafe extern "C" fn cb_tw_prev_node(info: *const FunctionCallbackInfo) {
         rv.set(v8::null(scope).into());
         return;
     };
+    let mut steps = 0usize;
     while !node.strict_equals(root.into()) {
+        if steps >= 262_144 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         let mut sibling = prop_node(scope, node, "previousSibling");
         while let Some(sib) = sibling {
+            if steps >= 262_144 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+                rv.set(v8::null(scope).into());
+                return;
+            }
+            steps += 1;
             node = sib;
             let Some(mut v) = node_verdict(scope, st, node) else {
                 return;
             };
             while v != 2 {
+                if steps >= 262_144 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+                    rv.set(v8::null(scope).into());
+                    return;
+                }
+                steps += 1;
                 let Some(last) = prop_node(scope, node, "lastChild") else {
                     break;
                 };
@@ -528,7 +565,12 @@ unsafe extern "C" fn cb_tw_next_node(info: *const FunctionCallbackInfo) {
     };
     let global = scope.get_current_context().global(scope);
     let mut node_opt = call_dom_walk(scope, global, "next_in_subtree", root, cur);
+    let mut steps = 0usize;
     while let Some(node) = node_opt {
+        if steps >= 262_144 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         let Some(v) = node_verdict(scope, st, node) else {
             return;
         };

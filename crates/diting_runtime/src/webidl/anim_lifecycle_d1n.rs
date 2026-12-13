@@ -199,10 +199,15 @@ pub(super) fn anim_node_in_subtree(
     root: Local<'_, v8::Value>,
 ) -> bool {
     let mut cur = el;
+    let mut steps = 0usize;
     while let Ok(obj) = Local::<v8::Object>::try_from(cur) {
         if cur.strict_equals(root) {
             return true;
         }
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            return false;
+        }
+        steps += 1;
         match get_prop(scope, obj, "parentNode") {
             Some(p) if !p.is_null_or_undefined() => cur = p,
             _ => return false,

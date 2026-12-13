@@ -267,7 +267,12 @@ unsafe extern "C" fn cb_dialog_escape_close(info: *const FunctionCallbackInfo) {
     let mut cur = get_prop(scope, doc, "activeElement");
     let mut dlg: Option<Local<'_, v8::Object>> = None;
     let open_k = v8_str(scope, "open");
+    let mut steps = 0usize;
     while let Some(v) = cur {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         let Ok(el) = Local::<v8::Object>::try_from(v) else {
             break;
         };
@@ -332,7 +337,12 @@ fn is_element_hidden(
     el: Local<'_, v8::Object>,
 ) -> bool {
     let mut cur = Some(el);
+    let mut steps = 0usize;
     while let Some(n) = cur {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         let nt = get_prop(scope, n, "nodeType")
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);

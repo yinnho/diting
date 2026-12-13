@@ -602,7 +602,12 @@ unsafe extern "C" fn cb_el_get_client_rects(info: *const FunctionCallbackInfo) {
 
     if get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
         let mut cur = Some(this);
+        let mut steps = 0usize;
         while let Some(p) = cur {
+            if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+                break;
+            }
+            steps += 1;
             let nt = get_prop(scope, p, "nodeType")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
@@ -622,7 +627,8 @@ unsafe extern "C" fn cb_el_get_client_rects(info: *const FunctionCallbackInfo) {
                 }
             }
             cur = get_prop(scope, p, "parentElement")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .filter(|next| !next.strict_equals(p.into()));
         }
         if let Some(nid) = get_prop(scope, this, "_nid") {
             if !nid.is_null_or_undefined() {

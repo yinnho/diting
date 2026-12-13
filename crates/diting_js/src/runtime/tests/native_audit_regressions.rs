@@ -2370,6 +2370,23 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     appendChild() {},
                 });
 
+                // 14. Round 23: cyclic fake DOM objects in closest/normalize/after/getClientRects must terminate cleanly
+                const cycClosest = { nodeType: 1, matches() { return false; } };
+                cycClosest.parentNode = cycClosest;
+                const cycClosestRes = Element.prototype.closest.call(cycClosest, ':modal');
+
+                const cycText = { nodeType: 3, data: 'x' };
+                cycText.nextSibling = cycText;
+                Node.prototype.normalize.call({ firstChild: cycText, removeChild() {} });
+
+                const cycSib = { parentNode: { insertBefore() {}, removeChild() {} } };
+                cycSib.nextSibling = cycSib;
+                Element.prototype.after.call(cycSib, cycSib);
+
+                const cycRect = { isConnected: true, nodeType: 1 };
+                cycRect.parentElement = cycRect;
+                const cycRectLen = Element.prototype.getClientRects.call(cycRect).length;
+
                 return JSON.stringify({
                     truncErr,
                     writeErr,
@@ -2391,6 +2408,8 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     uspInfErr,
                     animInfErr,
                     rcCalls,
+                    cycClosestNull: cycClosestRes === null,
+                    cycRectLen,
                 });
             }"#,
             None,
@@ -2422,4 +2441,6 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["uspInfErr"], "RangeError", "{ov}");
     assert_eq!(ov["animInfErr"], "RangeError", "{ov}");
     assert_eq!(ov["rcCalls"], 1, "{ov}");
+    assert_eq!(ov["cycClosestNull"], true, "{ov}");
+    assert!(ov["cycRectLen"].as_u64().is_some(), "{ov}");
 }

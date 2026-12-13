@@ -405,7 +405,12 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
             .unwrap_or_default();
         if s_rust.contains(":popover-open") || s_rust.contains(":modal") {
             let mut cur = Some(this);
+            let mut steps = 0usize;
             while let Some(el) = cur {
+                if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+                    break;
+                }
+                steps += 1;
                 if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
                     && get_prop(scope, el, "matches").is_some_and(|v| v.is_function())
                 {
@@ -418,7 +423,8 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
                     }
                 }
                 cur = get_prop(scope, el, "parentNode")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .filter(|next| !next.strict_equals(el.into()));
             }
             rv.set_null();
             return;

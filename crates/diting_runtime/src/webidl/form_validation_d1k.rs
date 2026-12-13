@@ -102,7 +102,12 @@ fn will_validate(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) ->
     }
     let mut cur =
         get_prop(scope, el, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut steps = 0usize;
     while let Some(p) = cur {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         if elem_local_name(scope, p) == "datalist" {
             return false;
         }

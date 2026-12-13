@@ -452,10 +452,21 @@ pub(super) unsafe extern "C" fn cb_el_before_after_replace(info: *const Function
     } else {
         get_prop(scope, this, "nextSibling")
     };
+    let mut steps = 0usize;
+    let mut prev: Option<Local<v8::Value>> = None;
     while let Some(c) = cur.filter(|v| !v.is_null_or_undefined()) {
         if !in_conv(c) {
             break;
         }
+        if prev.is_some_and(|p| p.strict_equals(c))
+            || steps >= 65_536
+            || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
+        {
+            cur = None;
+            break;
+        }
+        prev = Some(c);
+        steps += 1;
         cur = Local::<v8::Object>::try_from(c)
             .ok()
             .and_then(|co| get_prop(scope, co, "nextSibling"));
