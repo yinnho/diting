@@ -3784,4 +3784,42 @@ mod css_cascade_via_layout_tests {
             ".sticky-container must sit below .header-top (y >= 48), got {sticky_r:?}"
         );
     }
+
+    #[test]
+    fn deep_dom_and_slot_trees_layout_without_stack_overflow() {
+        let deep_divs = format!(
+            "<!doctype html><html><body>{}hi{}</body></html>",
+            "<div>".repeat(500),
+            "</div>".repeat(500),
+        );
+        let tree = diting_dom::tree_sink::parse_html(&deep_divs);
+        let styles = crate::compute_styles(&tree, &[], (1280.0, 720.0));
+        let (rects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &tree,
+            &styles,
+            &crate::diting_fonts::font_book(),
+            1280.0,
+            720.0,
+            None,
+            None,
+        );
+        assert!(!rects.is_empty());
+
+        let deep_slots = format!(
+            "<!doctype html><html><body>{}hi{}</body></html>",
+            "<slot>".repeat(500),
+            "</slot>".repeat(500),
+        );
+        let stree = diting_dom::tree_sink::parse_html(&deep_slots);
+        let sstyles = crate::compute_styles(&stree, &[], (1280.0, 720.0));
+        let _ = crate::layout_dom_with_paint_order_and_images(
+            &stree,
+            &sstyles,
+            &crate::diting_fonts::font_book(),
+            1280.0,
+            720.0,
+            None,
+            None,
+        );
+    }
 }

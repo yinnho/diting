@@ -364,7 +364,13 @@ fn paint_with_text(
 /// Baseline JPEG has no alpha — the channels drop here — and the encoder is
 /// the house port of image 0.25.10's (#42 ④), so bytes match its output.
 pub fn jpeg_of(width: u32, height: u32, rgba: &[u8], quality: u8) -> Result<Vec<u8>, String> {
-    if rgba.len() != width as usize * height as usize * 4 {
+    let Some(expect) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Err("frame dimensions overflow".to_string());
+    };
+    if rgba.len() != expect {
         return Err("frame buffer size mismatch".to_string());
     }
     let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);

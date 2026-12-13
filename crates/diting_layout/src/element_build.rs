@@ -35,6 +35,19 @@ use crate::text_run::{
 };
 use crate::text_src::{self, trim_run_edge_whitespace};
 
+const MAX_BUILD_DEPTH: usize = 128;
+
+thread_local! {
+    static BUILD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct BuildDepthGuard;
+impl Drop for BuildDepthGuard {
+    fn drop(&mut self) {
+        BUILD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_element(
     tree: &DomTree,
@@ -48,6 +61,12 @@ pub(crate) fn build_element(
     run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
 ) -> Option<diting_taffy::tree::NodeId> {
+    let cur_depth = BUILD_DEPTH.with(|d| d.get());
+    if cur_depth >= MAX_BUILD_DEPTH {
+        return None;
+    }
+    BUILD_DEPTH.with(|d| d.set(cur_depth + 1));
+    let _depth_guard = BuildDepthGuard;
     // The float environment is a parent-to-child fact: inner reads what
     // the parent decided for THIS element and re-sets it for its own
     // children — restored here so a later sibling never inherits it.

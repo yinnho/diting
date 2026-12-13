@@ -637,7 +637,12 @@ fn encoded(image: DecodedImage) -> Result<String, String> {
 
 /// A white image of `cut`'s size.
 fn white_base64(cut: &Cut) -> Result<String, String> {
-    let rgba = vec![255; cut.width as usize * cut.height as usize * 4];
+    let byte_len = (cut.width as usize)
+        .checked_mul(cut.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&b| (b / 4) as u64 <= MAX_PIXELS)
+        .ok_or_else(|| "Unable to capture screenshot".to_string())?;
+    let rgba = vec![255; byte_len];
     encoded(DecodedImage::new(cut.width, cut.height, rgba))
 }
 
@@ -665,11 +670,22 @@ fn cut_out(image: &DecodedImage, cut: &Cut) -> DecodedImage {
         .height
         .saturating_sub(lead_y)
         .min(image.height.saturating_sub(y as u32)) as usize;
-    let mut rgba = vec![255; cut.width as usize * cut.height as usize * 4];
-    for row in 0..height {
-        let from = ((y + row) * image.width as usize + x) * 4;
-        let to = ((lead_y as usize + row) * cut.width as usize + lead_x as usize) * 4;
-        rgba[to..to + width * 4].copy_from_slice(&image.rgba[from..from + width * 4]);
+    let byte_len = (cut.width as usize)
+        .checked_mul(cut.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
+    let mut rgba = vec![255; byte_len];
+    let copy_bytes = width.saturating_mul(4);
+    if copy_bytes > 0 && height > 0 {
+        for row in 0..height {
+            let from = ((y + row) * image.width as usize + x) * 4;
+            let to = ((lead_y as usize + row) * cut.width as usize + lead_x as usize) * 4;
+            if from.saturating_add(copy_bytes) <= image.rgba.len()
+                && to.saturating_add(copy_bytes) <= rgba.len()
+            {
+                rgba[to..to + copy_bytes].copy_from_slice(&image.rgba[from..from + copy_bytes]);
+            }
+        }
     }
     DecodedImage::new(cut.width, cut.height, rgba)
 }
@@ -977,10 +993,17 @@ mod tests {
         assert_eq!(pixel(&taken, 1, 0), WHITE);
         assert_eq!(pixel(&taken, 0, 1), [0, 0, 0, 0]);
         assert_eq!(pixel(&taken, 1, 1), [1, 0, 0, 0]);
-        // Under none of it.
-        for rect in [cut(4, 0, 2, 2), cut(0, 3, 2, 2), cut(9, 9, 2, 2)] {
+        // Under none of it (including far past right/left edge on full-height cuts,
+        // which previously panicked with slice start > len).
+        for rect in [
+            cut(4, 0, 2, 2),
+            cut(5, 0, 2, 3),
+            cut(-5, 0, 2, 3),
+            cut(0, 3, 2, 2),
+            cut(9, 9, 2, 2),
+        ] {
             let taken = cut_out(&image(), &rect);
-            assert_eq!((taken.width, taken.height), (2, 2));
+            assert_eq!((taken.width, taken.height), (rect.width, rect.height));
             assert!(taken.rgba.chunks(4).all(|pixel| pixel == WHITE), "{rect:?}");
         }
     }

@@ -329,7 +329,9 @@ pub(super) async fn handle_page(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let stash_len = payload.get("stashLen").and_then(Value::as_u64).unwrap_or(0) as usize;
+            const MAX_LISTENER_STASH: usize = 4_096;
+            let stash_len = (payload.get("stashLen").and_then(Value::as_u64).unwrap_or(0) as usize)
+                .min(MAX_LISTENER_STASH);
 
             if let Some(group) = source_group {
                 let mut minted_remotes: Vec<Option<Value>> = Vec::with_capacity(stash_len);

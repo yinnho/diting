@@ -11,7 +11,16 @@ use diting_dom::tree::{DomTree, NodeId};
 /// nothing assigned, its own fallback children. The slot element itself
 /// never builds a box (display:contents equivalent). Everything else passes
 /// through unchanged; light-tree walks elsewhere must stay tree-scoped.
+const MAX_COMPOSED_DEPTH: usize = 256;
+
 pub(crate) fn render_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
+    render_children_depth(tree, id, 0)
+}
+
+fn render_children_depth(tree: &DomTree, id: NodeId, depth: usize) -> Vec<NodeId> {
+    if depth >= MAX_COMPOSED_DEPTH {
+        return Vec::new();
+    }
     let raw: Vec<NodeId> = match tree.shadow_root(id) {
         Some(root) => tree.children(root),
         None => tree.children(id),
@@ -21,7 +30,7 @@ pub(crate) fn render_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
         if tree.is_html_slot_element(child) {
             match tree.assigned_nodes(child) {
                 Some(assigned) if !assigned.is_empty() => out.extend(assigned),
-                _ => out.extend(render_children(tree, child)),
+                _ => out.extend(render_children_depth(tree, child, depth + 1)),
             }
         } else {
             out.push(child);
@@ -41,7 +50,11 @@ pub fn shadow_scoped_style_roots(
         id: diting_dom::NodeId,
         adopted_by_host: &std::collections::HashMap<u32, String>,
         raw_pairs: &mut Vec<(String, diting_dom::NodeId)>,
+        depth: usize,
     ) {
+        if depth >= MAX_COMPOSED_DEPTH {
+            return;
+        }
         if let Some(root) = tree.shadow_root(id) {
             for desc in tree.descendants(root) {
                 let is_style = tree
@@ -56,7 +69,7 @@ pub fn shadow_scoped_style_roots(
                     }
                 }
                 if tree.shadow_root(desc).is_some() {
-                    collect_into(tree, desc, adopted_by_host, raw_pairs);
+                    collect_into(tree, desc, adopted_by_host, raw_pairs, depth + 1);
                 }
             }
             if let Some(adopted) = adopted_by_host.get(&id.raw()) {
@@ -66,12 +79,12 @@ pub fn shadow_scoped_style_roots(
             }
         }
         for child in tree.children(id) {
-            collect_into(tree, child, adopted_by_host, raw_pairs);
+            collect_into(tree, child, adopted_by_host, raw_pairs, depth + 1);
         }
     }
 
     let mut raw_pairs: Vec<(String, diting_dom::NodeId)> = Vec::new();
-    collect_into(tree, tree.document(), adopted_by_host, &mut raw_pairs);
+    collect_into(tree, tree.document(), adopted_by_host, &mut raw_pairs, 0);
     if raw_pairs.is_empty() {
         return Vec::new();
     }

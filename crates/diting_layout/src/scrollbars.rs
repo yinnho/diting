@@ -335,6 +335,8 @@ struct Extent {
     bottom: f32,
 }
 
+const MAX_SCROLLBAR_WALK_DEPTH: usize = 256;
+
 #[allow(clippy::too_many_arguments)]
 fn walk(
     solved: &SolvedGeometry,
@@ -344,7 +346,11 @@ fn walk(
     oy: f32,
     transparent: &[Option<NodeId>; 2],
     ext: &mut Extent,
+    depth: usize,
 ) {
+    if depth >= MAX_SCROLLBAR_WALK_DEPTH {
+        return;
+    }
     let Ok(children) = solved.taffy_tree.children(node) else {
         return;
     };
@@ -363,7 +369,7 @@ fn walk(
         let clips = style.is_some_and(|s| s.clips_descendants())
             && !transparent.iter().any(|t| t.is_some() && *t == dom);
         if !clips {
-            walk(solved, styles, c, x, y, transparent, ext);
+            walk(solved, styles, c, x, y, transparent, ext, depth + 1);
         }
     }
 }
@@ -378,7 +384,7 @@ fn measure(
         right: 0.0,
         bottom: 0.0,
     };
-    walk(solved, styles, node, 0.0, 0.0, transparent, &mut ext);
+    walk(solved, styles, node, 0.0, 0.0, transparent, &mut ext, 0);
     ext
 }
 

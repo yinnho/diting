@@ -142,6 +142,8 @@ pub(crate) fn map_rect_arr(m: [f32; 6], r: Rect) -> Rect {
 /// paint item's `wrap_at` means), then map each line band to canvas —
 /// under rotation a horizontal line band is a vertical stripe, and the
 /// mapped bbox of each band is the closest an axis-aligned Bg can get.
+const MAX_SOLVE_WALK_DEPTH: usize = 256;
+
 pub(crate) fn expand_wrapped_leaves(
     node: diting_taffy::tree::NodeId,
     taffy_tree: &TaffyTree<TextLeaf>,
@@ -151,9 +153,35 @@ pub(crate) fn expand_wrapped_leaves(
     pieces: &mut Vec<Rect>,
     owners: &mut Vec<diting_taffy::tree::NodeId>,
 ) {
+    expand_wrapped_leaves_depth(
+        node,
+        taffy_tree,
+        wrapper_set,
+        local_by_node,
+        fonts,
+        pieces,
+        owners,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_wrapped_leaves_depth(
+    node: diting_taffy::tree::NodeId,
+    taffy_tree: &TaffyTree<TextLeaf>,
+    wrapper_set: &std::collections::HashSet<diting_taffy::tree::NodeId>,
+    local_by_node: &HashMap<diting_taffy::tree::NodeId, (Rect, [f32; 6])>,
+    fonts: &FontBook,
+    pieces: &mut Vec<Rect>,
+    owners: &mut Vec<diting_taffy::tree::NodeId>,
+    depth: usize,
+) {
+    if depth >= MAX_SOLVE_WALK_DEPTH {
+        return;
+    }
     if wrapper_set.contains(&node) {
         for c in taffy_tree.children(node).unwrap_or_default() {
-            expand_wrapped_leaves(
+            expand_wrapped_leaves_depth(
                 c,
                 taffy_tree,
                 wrapper_set,
@@ -161,6 +189,7 @@ pub(crate) fn expand_wrapped_leaves(
                 fonts,
                 pieces,
                 owners,
+                depth + 1,
             );
         }
         return;
@@ -261,7 +290,11 @@ fn subtree_last_baseline(
     shifts: &HashMap<diting_taffy::tree::NodeId, f32>,
     fonts: &FontBook,
     best: &mut Option<f32>,
+    depth: usize,
 ) {
+    if depth >= MAX_SOLVE_WALK_DEPTH {
+        return;
+    }
     let Ok(layout) = taffy_tree.layout(node) else {
         return;
     };
@@ -319,6 +352,7 @@ fn subtree_last_baseline(
             shifts,
             fonts,
             best,
+            depth + 1,
         );
     }
 }
@@ -460,7 +494,7 @@ fn item_baseline(
             if taffy_tree.children(child).map_or(0, |c| c.len()) > 0 {
                 // Atomic inline-level box: last in-flow line baseline.
                 let mut best = None;
-                subtree_last_baseline(taffy_tree, child, 0.0, shifts, fonts, &mut best);
+                subtree_last_baseline(taffy_tree, child, 0.0, shifts, fonts, &mut best, 0);
                 if let Some(b) = best {
                     return b;
                 }

@@ -366,9 +366,20 @@ fn rasterize_cue_tile(text: &str, w: u32, h: u32, fonts: &FontBook) -> CueTile {
         None,
         None,
     );
-    let width = white.width + pad * 2;
-    let height = white.height + pad * 2;
-    let mut data = vec![0u8; width * height * 4];
+    let width = white.width.saturating_add(pad.saturating_mul(2));
+    let height = white.height.saturating_add(pad.saturating_mul(2));
+    let Some(byte_len) = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&b| b <= 64 * 1024 * 1024)
+    else {
+        return CueTile {
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+    };
+    let mut data = vec![0u8; byte_len];
     let stroke_i64 = stroke as i64;
     for (dx, dy) in [
         (-stroke, 0),
@@ -563,7 +574,14 @@ pub async fn render_timeline_video(
     let mut phases = PumpPhases::default();
     let mut reuse = FrameReuse::default();
     let (w, h, mut first) = seek_and_paint(page, viewport, 0.0, &mut phases, &mut reuse).await?;
-    let expect = w as usize * h as usize * 4;
+    let expect = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(VideoError::FrameSizeMismatch {
+            expect: usize::MAX,
+            got: first.len(),
+            frame: 0,
+        })?;
 
     // MP4 muxing needs a seekable output, so the file goes to a temp path
     // (read back and removed below) while frames stream through stdin.

@@ -143,12 +143,12 @@ fn encode_frame(
     let src_h = image.height.max(1);
     let mut scale = 1.0f64;
     if let Some(mw) = max_width {
-        if src_w as i64 > mw {
+        if mw > 0 && src_w as i64 > mw {
             scale = scale.min(mw as f64 / src_w as f64);
         }
     }
     if let Some(mh) = max_height {
-        if src_h as i64 > mh {
+        if mh > 0 && src_h as i64 > mh {
             scale = scale.min(mh as f64 / src_h as f64);
         }
     }
@@ -158,7 +158,11 @@ fn encode_frame(
     let rgba: Vec<u8> = if dst_w == src_w && dst_h == src_h {
         image.rgba.as_ref().clone()
     } else {
-        let mut out = vec![255u8; (dst_w as usize) * (dst_h as usize) * 4];
+        let out_bytes = (dst_w as usize)
+            .checked_mul(dst_h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "screencast frame dimensions overflow".to_string())?;
+        let mut out = vec![255u8; out_bytes];
         for y in 0..dst_h {
             let sy =
                 (((y as u64) * (src_h as u64)) / (dst_h as u64)).min((src_h - 1) as u64) as usize;
@@ -167,7 +171,9 @@ fn encode_frame(
                     as usize;
                 let si = (sy * src_w as usize + sx) * 4;
                 let di = (y as usize * dst_w as usize + x as usize) * 4;
-                out[di..di + 4].copy_from_slice(&image.rgba[si..si + 4]);
+                if si + 4 <= image.rgba.len() && di + 4 <= out.len() {
+                    out[di..di + 4].copy_from_slice(&image.rgba[si..si + 4]);
+                }
             }
         }
         out

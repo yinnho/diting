@@ -33,6 +33,8 @@ fn translate_px(l: &Length, basis: f32) -> f32 {
     }
 }
 
+const MAX_ABS_RECT_DEPTH: usize = 256;
+
 pub(crate) fn collect(
     taffy_tree: &TaffyTree<TextLeaf>,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -42,6 +44,23 @@ pub(crate) fn collect(
     cb: (f32, f32),
     out: &mut HashMap<diting_taffy::tree::NodeId, Rect>,
 ) {
+    collect_depth(taffy_tree, styles, node_map, node, offset, cb, out, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_depth(
+    taffy_tree: &TaffyTree<TextLeaf>,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node: diting_taffy::tree::NodeId,
+    offset: (f32, f32),
+    cb: (f32, f32),
+    out: &mut HashMap<diting_taffy::tree::NodeId, Rect>,
+    depth: usize,
+) {
+    if depth >= MAX_ABS_RECT_DEPTH {
+        return;
+    }
     let Ok(layout) = taffy_tree.layout(node) else {
         return;
     };
@@ -75,8 +94,15 @@ pub(crate) fn collect(
     }
     let child_cb = if pos.is_positioned() { child_base } else { cb };
     for child in taffy_tree.children(node).unwrap_or_default() {
-        collect(
-            taffy_tree, styles, node_map, child, child_base, child_cb, out,
+        collect_depth(
+            taffy_tree,
+            styles,
+            node_map,
+            child,
+            child_base,
+            child_cb,
+            out,
+            depth + 1,
         );
     }
 }

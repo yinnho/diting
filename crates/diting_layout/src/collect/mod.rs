@@ -145,6 +145,8 @@ pub(crate) struct Out<'a> {
     pub(crate) paint_order: &'a mut Vec<NodeId>,
 }
 
+const MAX_COLLECT_DEPTH: usize = 128;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect(
     cx: &Ctx,
@@ -156,6 +158,24 @@ pub(crate) fn collect(
     alpha: f32,
     text_gradient: Option<&(TextGradient, [f32; 6])>,
 ) {
+    collect_depth(cx, out, escaped, node, offset, xf, alpha, text_gradient, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_depth(
+    cx: &Ctx,
+    out: &mut Out,
+    escaped: &mut Vec<ZEscape>,
+    node: diting_taffy::tree::NodeId,
+    offset: (f32, f32),
+    xf: Xf,
+    alpha: f32,
+    text_gradient: Option<&(TextGradient, [f32; 6])>,
+    depth: usize,
+) {
+    if depth >= MAX_COLLECT_DEPTH {
+        return;
+    }
     let Ctx {
         tree,
         taffy_tree,
@@ -672,7 +692,7 @@ pub(crate) fn collect(
     let mut below: Vec<ZEscape> = Vec::new();
     macro_rules! emit {
         ($n:expr, $o:expr, $x:expr, $a:expr, $g:expr) => {
-            collect(cx, out, &mut below, $n, $o, $x, $a, $g)
+            collect_depth(cx, out, &mut below, $n, $o, $x, $a, $g, depth + 1)
         };
     }
     for (_, i) in neg {
