@@ -7,11 +7,142 @@ use diting_selectors::context::QuirksMode;
 use diting_selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
 };
-use diting_selectors::Element;
+use diting_selectors::parser::ParseRelative;
+use diting_selectors::{Element, SelectorList};
 
-use super::{parse_selector_arc, DitingSelector, DomElement};
+use super::{DitingSelector, DitingSelectorParser, DomElement};
 use crate::tree::{DomTree, NodeId};
 use diting_html5ever::ns;
+
+// querySelector / querySelectorAll re-parses the selector string;
+// for batch-heavy DOM access (agent scraping a table, framework
+// repeatedly polling for elements) the parse cost adds up to tens
+// of ms per page. Cap of 256 entries fits a typical page's distinct
+// selectors without unbounded memory growth.
+thread_local! {
+    static SELECTOR_CACHE: std::cell::RefCell<
+        std::collections::HashMap<String, std::sync::Arc<SelectorList<DitingSelector>>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::with_capacity(64));
+}
+const SELECTOR_CACHE_CAP: usize = 256;
+const SELECTOR_CACHE_MAX_LEN: usize = 4096;
+const MAX_SELECTOR_NESTING_DEPTH: usize = 64;
+
+/// Reject pathologically nested selectors (e.g. `:is(:is(...))` × 4000) before
+/// entering `diting_selectors`'s recursive `parse_nested_block` parser so
+/// untrusted JS/CSS cannot overflow the native call stack.
+fn selector_exceeds_depth_limit(selector: &str) -> bool {
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' => {
+                depth += 1;
+                if depth > MAX_SELECTOR_NESTING_DEPTH {
+                    return true;
+                }
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_selector_uncached(selector: &str) -> Result<SelectorList<DitingSelector>, String> {
+    if selector_exceeds_depth_limit(selector) {
+        return Err(format!(
+            "Failed to parse selector: nesting depth exceeds {MAX_SELECTOR_NESTING_DEPTH}"
+        ));
+    }
+    // 0.38: ParserInput is gone — Parser::new borrows the &str directly.
+    let mut parser = diting_cssparser::Parser::new(selector);
+    SelectorList::parse(&DitingSelectorParser, &mut parser, ParseRelative::No)
+        .map_err(|e| format!("Failed to parse selector '{}': {:?}", selector, e))
+}
+
+pub(crate) fn parse_selector_arc(
+    selector: &str,
+) -> Result<std::sync::Arc<SelectorList<DitingSelector>>, String> {
+    // Hot path: Arc bump only, no deep clone of the parsed SelectorList.
+    if selector.len() <= SELECTOR_CACHE_MAX_LEN {
+        if let Some(cached) = SELECTOR_CACHE.with(|c| c.borrow().get(selector).cloned()) {
+            return Ok(cached);
+        }
+    }
+    let cached = std::sync::Arc::new(parse_selector_uncached(selector)?);
+    if selector.len() <= SELECTOR_CACHE_MAX_LEN {
+        SELECTOR_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            // Crude eviction: if at cap, dump the whole table. A real LRU
+            // would be more memory-friendly but selectors are small and 256
+            // is comfortably above a single page's distinct-selector count.
+            if cache.len() >= SELECTOR_CACHE_CAP {
+                cache.clear();
+            }
+            cache.insert(selector.to_string(), cached.clone());
+        });
+    }
+    Ok(cached)
+}
+
+pub fn parse_selector(selector: &str) -> Result<SelectorList<DitingSelector>, String> {
+    Ok((*parse_selector_arc(selector)?).clone())
+}
+
+/// A parsed rule selector reduced to its specificity — the only fact the
+/// cascade asks of a compiled rule today.
+pub struct CompiledSelector {
+    specificity: u32,
+}
+
+impl CompiledSelector {
+    pub fn specificity(&self) -> u32 {
+        self.specificity
+    }
+}
+
+impl DomTree {
+    /// Parse a single selector once and precompute its specificity — the
+    /// only fact the cascade asks of a compiled rule today. Returns `None`
+    /// if the selector fails to parse.
+    pub fn compile_rule_selector(&self, selector: &str) -> Option<CompiledSelector> {
+        let list = parse_selector(selector).ok()?;
+        Some(CompiledSelector {
+            specificity: list.slice().first()?.specificity(),
+        })
+    }
+}
 
 /// True when `selector` is a single bare ASCII type selector (e.g. `div`,
 /// `store-button`, `h1`) with no combinators, namespaces, escapes, or pseudos.

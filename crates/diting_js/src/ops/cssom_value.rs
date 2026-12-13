@@ -7,6 +7,29 @@ pub(crate) use super::cssom_used::{
     cb_inline_for, cb_pad_box, content_block_for, used_geometry, PlacedBox,
 };
 
+/// CSSOM §2.1 "serialize a string": wrap in `"..."`, escape `"` / `\`, replace
+/// NUL with U+FFFD, and escape C0/DEL control characters (including `\n`/`\r`)
+/// as `\<hex> `.
+#[cfg(feature = "screenshot")]
+fn serialize_css_string(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\0' => out.push('\u{FFFD}'),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x01'..='\x1f' | '\x7f' => {
+                let _ = write!(out, "\\{:x} ", ch as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Chrome's UA-sheet display for the tags whose CSSOM value differs from the
 /// Block bucket the layout engine gives them. Layout intentionally has no
 /// table/list box types, so `td` lays out as a block — but getComputedStyle
@@ -440,20 +463,18 @@ fn computed_box(
         // Strings stay quoted and counter() stays functional (#19). A bare
         // attr() quotes content_resolved; a host without it keeps attr(name).
         "content" => Some(match &s.content {
-            Some(ContentValue::Str(t)) => {
-                format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\""))
-            }
+            Some(ContentValue::Str(t)) => serialize_css_string(t),
             Some(ContentValue::Attr(name)) => match s.content_resolved.as_deref() {
-                Some(text) => format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")),
+                Some(text) => serialize_css_string(text),
                 None => format!("attr({})", name),
             },
             Some(ContentValue::Counter { name, style }) => {
                 format!("counter({}{})", name, counter_style_suffix(*style))
             }
             Some(ContentValue::Counters { name, sep, style }) => format!(
-                "counters({}, \"{}\"{})",
+                "counters({}, {}{})",
                 name,
-                sep.replace('\\', "\\\\").replace('"', "\\\""),
+                serialize_css_string(sep),
                 counter_style_suffix(*style)
             ),
             Some(ContentValue::OpenQuote) => "open-quote".into(),
@@ -468,17 +489,15 @@ fn computed_box(
             Some(ContentValue::List(parts)) => parts
                 .iter()
                 .map(|p| match p {
-                    ContentValue::Str(t) => {
-                        format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\""))
-                    }
+                    ContentValue::Str(t) => serialize_css_string(t),
                     ContentValue::Attr(name) => format!("attr({})", name),
                     ContentValue::Counter { name, style } => {
                         format!("counter({}{})", name, counter_style_suffix(*style))
                     }
                     ContentValue::Counters { name, sep, style } => format!(
-                        "counters({}, \"{}\"{})",
+                        "counters({}, {}{})",
                         name,
-                        sep.replace('\\', "\\\\").replace('"', "\\\""),
+                        serialize_css_string(sep),
                         counter_style_suffix(*style)
                     ),
                     ContentValue::OpenQuote => "open-quote".into(),

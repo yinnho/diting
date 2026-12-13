@@ -32,17 +32,101 @@ impl NamespaceResolver for Collecting {
     }
 }
 
+const MAX_XPATH_LEN: usize = 65_536;
+const MAX_XPATH_DEPTH: usize = 64;
+const MAX_XPATH_BINARY_OPS: usize = 512;
+
+/// Reject pathologically deep or operator-chain XPath expressions before
+/// entering vendored `diting_xpath`'s recursive parser / recursive AST Drop
+/// so untrusted page JS cannot overflow the native call stack.
+fn validate_xpath_complexity(expr: &str) -> Result<(), &'static str> {
+    if expr.len() > MAX_XPATH_LEN {
+        return Err("expression too long");
+    }
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut ops = 0usize;
+    let mut quote: Option<u8> = None;
+    'scan: while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                if depth > MAX_XPATH_DEPTH {
+                    return Err("nesting depth exceeded");
+                }
+                i += 1;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'|' | b'+' | b'-' | b'*' | b'=' | b'<' | b'>' => {
+                ops += 1;
+                if ops > MAX_XPATH_BINARY_OPS {
+                    return Err("expression complexity exceeded");
+                }
+                i += 1;
+            }
+            b'a' | b'o' | b'd' | b'm' => {
+                let prev_ident = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'_' | b'-' | b'.'));
+                if !prev_ident {
+                    for kw in [b"and".as_slice(), b"or", b"div", b"mod"] {
+                        let end = i + kw.len();
+                        let next_ident = end < bytes.len()
+                            && (bytes[end].is_ascii_alphanumeric()
+                                || matches!(bytes[end], b'_' | b'-' | b'.'));
+                        if bytes.get(i..end) == Some(kw) && !next_ident {
+                            ops += 1;
+                            if ops > MAX_XPATH_BINARY_OPS {
+                                return Err("expression complexity exceeded");
+                            }
+                            i = end;
+                            continue 'scan;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[diting_op]
 #[string]
 pub(super) fn op_xpath_prefixes(state: &OpState, #[string] expr: String) -> String {
     let _ = state;
-    let c = Collecting {
-        seen: std::rc::Rc::new(RefCell::new(Vec::new())),
-    };
-    match parse(&expr, Some(c.clone()), true) {
-        Ok(_) => serde_json::json!({ "ok": c.seen.borrow().clone() }).to_string(),
-        Err(e) => serde_json::json!({ "err": format!("{e:?}") }).to_string(),
+    if let Err(detail) = validate_xpath_complexity(&expr) {
+        return serde_json::json!({ "err": detail }).to_string();
     }
+    std::panic::catch_unwind(move || {
+        let c = Collecting {
+            seen: std::rc::Rc::new(RefCell::new(Vec::new())),
+        };
+        match parse(&expr, Some(c.clone()), true) {
+            Ok(_) => serde_json::json!({ "ok": c.seen.borrow().clone() }).to_string(),
+            Err(e) => serde_json::json!({ "err": format!("{e:?}") }).to_string(),
+        }
+    })
+    .unwrap_or_else(|_| serde_json::json!({ "err": "panic" }).to_string())
 }
 
 #[derive(Clone)]
@@ -77,6 +161,9 @@ fn op_xpath_eval_inner(
     resolutions: &str,
     attr_name: &str,
 ) -> String {
+    if let Err(detail) = validate_xpath_complexity(expr) {
+        return serde_json::json!({ "err": "syntax", "detail": detail }).to_string();
+    }
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     let Some(dom) = &gs.dom else {

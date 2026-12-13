@@ -397,7 +397,9 @@ pub fn decode_gif(bytes: &[u8]) -> Option<DecodedImage> {
 /// applies before handing `RasterImageData` to the painter.
 pub fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
     let mut decoder = diting_png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(diting_png::Transformations::EXPAND);
+    decoder.set_transformations(
+        diting_png::Transformations::EXPAND | diting_png::Transformations::STRIP_16,
+    );
     let mut reader = decoder.read_info().ok()?;
     {
         let info = reader.info();
@@ -405,9 +407,14 @@ pub fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
             return None;
         }
     }
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+    let out_len = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; out_len];
     let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
     let (w, h) = (info.width, info.height);
+    if !dims_within_budget(u64::from(w), u64::from(h)) {
+        return None;
+    }
     let rgba = match info.color_type {
         diting_png::ColorType::Rgba => buf,
         diting_png::ColorType::Rgb => {
@@ -433,6 +440,12 @@ pub fn decode_png(bytes: &[u8]) -> Option<DecodedImage> {
         }
         diting_png::ColorType::Indexed => return None, // EXPAND promised to remove this
     };
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    if rgba.len() != expected {
+        return None;
+    }
     Some(DecodedImage::new(w, h, rgba))
 }
 
@@ -769,6 +782,29 @@ mod tests {
         // through the byte table instead).
         let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
         assert!(decode_data_url_png(&format!("data:image/jpeg;base64,{b64}")).is_none());
+    }
+
+    #[test]
+    fn sixteen_bit_png_strips_to_rgba8() {
+        // 2x1 16-bit RGBA PNG (2 bytes per channel = 16 raw bytes): must strip
+        // to 8-bit RGBA (8 bytes) instead of returning a 2x-oversized buffer.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = diting_png::Encoder::new(&mut png_bytes, 2, 1);
+            enc.set_color(diting_png::ColorType::Rgba);
+            enc.set_depth(diting_png::BitDepth::Sixteen);
+            let mut writer = enc.write_header().unwrap();
+            let raw16: Vec<u8> = vec![
+                0xFF, 0x00, 0x80, 0x00, 0x40, 0x00, 0xFF, 0xFF, // pixel 0
+                0x10, 0x00, 0x20, 0x00, 0x30, 0x00, 0xFF, 0xFF, // pixel 1
+            ];
+            writer.write_image_data(&raw16).unwrap();
+        }
+        let img = decode_png(&png_bytes).expect("16-bit PNG decodes");
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.rgba.len(), 2 * 4);
+        assert_eq!(&img.rgba[0..4], &[0xFF, 0x80, 0x40, 0xFF]);
+        assert_eq!(&img.rgba[4..8], &[0x10, 0x20, 0x30, 0xFF]);
     }
 
     /// Progressive JPEG (SOF2): zune-jpeg decodes it like baseline. Real

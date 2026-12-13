@@ -1030,28 +1030,28 @@ impl Hub {
     }
 
     pub(super) fn record_object_ids(&mut self, session: &str, value: &serde_json::Value) {
-        fn walk(v: &serde_json::Value, out: &mut std::collections::HashSet<String>) {
-            match v {
-                serde_json::Value::Object(map) => {
-                    if let Some(oid) = map.get("objectId").and_then(serde_json::Value::as_str) {
-                        if !oid.is_empty() {
-                            out.insert(oid.to_string());
+        if let Some(slot) = self.sessions.get_mut(session) {
+            let mut stack = vec![value];
+            while let Some(v) = stack.pop() {
+                match v {
+                    serde_json::Value::Object(map) => {
+                        if let Some(oid) = map.get("objectId").and_then(serde_json::Value::as_str) {
+                            if !oid.is_empty() {
+                                slot.owned_objects.insert(oid.to_string());
+                            }
+                        }
+                        for child in map.values() {
+                            stack.push(child);
                         }
                     }
-                    for child in map.values() {
-                        walk(child, out);
+                    serde_json::Value::Array(arr) => {
+                        for child in arr {
+                            stack.push(child);
+                        }
                     }
+                    _ => {}
                 }
-                serde_json::Value::Array(arr) => {
-                    for child in arr {
-                        walk(child, out);
-                    }
-                }
-                _ => {}
             }
-        }
-        if let Some(slot) = self.sessions.get_mut(session) {
-            walk(value, &mut slot.owned_objects);
         }
     }
 

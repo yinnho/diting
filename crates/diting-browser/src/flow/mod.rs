@@ -163,6 +163,13 @@ pub(super) fn lookup_path<'a>(vars: &'a Map<String, Value>, path: &str) -> Optio
 /// error while `equals` silently reads false. Placeholders with text around
 /// them stay text semantics (same rule as [`json_interpolate`]).
 pub fn substitute(v: &Value, vars: &Map<String, Value>) -> Result<Value, String> {
+    substitute_depth(v, vars, 0)
+}
+
+fn substitute_depth(v: &Value, vars: &Map<String, Value>, depth: usize) -> Result<Value, String> {
+    if depth >= MAX_FLOW_JSON_DEPTH {
+        return Err("flow substitute exceeds maximum nesting depth".into());
+    }
     match v {
         Value::String(s) => {
             if let Some(path) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
@@ -201,13 +208,13 @@ pub fn substitute(v: &Value, vars: &Map<String, Value>) -> Result<Value, String>
         Value::Object(m) => {
             let mut out = Map::with_capacity(m.len());
             for (k, val) in m {
-                out.insert(k.clone(), substitute(val, vars)?);
+                out.insert(k.clone(), substitute_depth(val, vars, depth + 1)?);
             }
             Ok(Value::Object(out))
         }
         Value::Array(a) => a
             .iter()
-            .map(|x| substitute(x, vars))
+            .map(|x| substitute_depth(x, vars, depth + 1))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
         other => Ok(other.clone()),

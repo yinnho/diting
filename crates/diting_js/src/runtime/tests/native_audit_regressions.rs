@@ -2293,6 +2293,26 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     req.onerror = () => reject(req.error);
                 });
 
+                // 10. Round 17: deep XPath & CSS selector nesting must reject cleanly without stack overflow
+                let deepSelThrew = false;
+                try {
+                    document.querySelector(':is('.repeat(4000) + 'div' + ')'.repeat(4000));
+                } catch (e) {
+                    deepSelThrew = e && (e.name === 'SyntaxError' || e instanceof DOMException);
+                }
+                let deepXpathParenThrew = false;
+                try {
+                    document.evaluate('('.repeat(4000) + '1' + ')'.repeat(4000), document, null, 0, null);
+                } catch (e) {
+                    deepXpathParenThrew = true;
+                }
+                let deepXpathChainThrew = false;
+                try {
+                    document.evaluate('1' + '+1'.repeat(4000), document, null, 0, null);
+                } catch (e) {
+                    deepXpathChainThrew = true;
+                }
+
                 return JSON.stringify({
                     truncErr,
                     writeErr,
@@ -2303,6 +2323,9 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     fakeCsLen,
                     sparseFilesLen,
                     idbSparseKeys,
+                    deepSelThrew,
+                    deepXpathParenThrew,
+                    deepXpathChainThrew,
                 });
             }"#,
             None,
@@ -2323,4 +2346,7 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert!(ov["fakeCsLen"].as_u64().unwrap() > 0, "{ov}");
     assert_eq!(ov["sparseFilesLen"], 1, "{ov}");
     assert_eq!(ov["idbSparseKeys"], serde_json::json!([1, 1]), "{ov}");
+    assert_eq!(ov["deepSelThrew"], true, "{ov}");
+    assert_eq!(ov["deepXpathParenThrew"], true, "{ov}");
+    assert_eq!(ov["deepXpathChainThrew"], true, "{ov}");
 }

@@ -104,6 +104,7 @@ fn public_flat(pk: &rsa::RsaPublicKey) -> Result<Vec<u8>, deno_error::JsErrorBox
 /// format Chrome's own face (an empty DataError, or OperationError for a jwk
 /// public key).
 pub(crate) const RSA_MIN_BITS: usize = 512;
+pub(crate) const RSA_MAX_BITS: usize = 16_384;
 pub(crate) const RSA_TOO_SMALL: &str = "RSA modulus too small";
 /// Any PKCS#8 private / SPKI public RSA key Chrome 157 would refuse (malformed
 /// DER, trailing bytes, multi-prime, inconsistent n/e/d, CRT members that are
@@ -129,8 +130,17 @@ fn private_from_components(
     p: rsa::BoxedUint,
     q: rsa::BoxedUint,
 ) -> Result<rsa::RsaPrivateKey, deno_error::JsErrorBox> {
-    if (n.bits_vartime() as usize) < RSA_MIN_BITS {
+    let n_bits = n.bits_vartime() as usize;
+    if n_bits < RSA_MIN_BITS {
         return Err(crypto_err(RSA_TOO_SMALL));
+    }
+    if n_bits > RSA_MAX_BITS
+        || (e.bits_vartime() as usize) > RSA_MAX_BITS
+        || (d.bits_vartime() as usize) > RSA_MAX_BITS
+        || (p.bits_vartime() as usize) > RSA_MAX_BITS
+        || (q.bits_vartime() as usize) > RSA_MAX_BITS
+    {
+        return Err(crypto_err(RSA_KEY_INVALID));
     }
     rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q])
         .map_err(|_| crypto_err("invalid RSA private key components"))
@@ -156,6 +166,9 @@ fn os_rng() -> rsa::rand_core::UnwrapErr<getrandom::SysRng> {
 pub(crate) fn rsa_generate_flat(bits: u32, e: u32) -> Result<Vec<u8>, String> {
     if (bits as usize) < RSA_MIN_BITS {
         return Err(RSA_TOO_SMALL.to_string());
+    }
+    if (bits as usize) > RSA_MAX_BITS {
+        return Err(RSA_KEY_INVALID.to_string());
     }
     let exponent = rsa::BoxedUint::from_be_slice_vartime(&e.to_be_bytes());
     let sk = rsa::RsaPrivateKey::new_with_exp_unchecked(&mut os_rng(), bits as usize, exponent)
@@ -276,16 +289,24 @@ pub(crate) fn op_subtle_rsa_import_pkcs8(
         return Err(crypto_err(RSA_KEY_INVALID));
     }
     let u = |x: rsa::pkcs1::UintRef<'_>| rsa::BoxedUint::from_be_slice_vartime(x.as_bytes());
-    if (u(k.modulus).bits_vartime() as usize) < RSA_MIN_BITS {
+    let n = u(k.modulus);
+    let e = u(k.public_exponent);
+    let d = u(k.private_exponent);
+    let p1 = u(k.prime1);
+    let p2 = u(k.prime2);
+    let n_bits = n.bits_vartime() as usize;
+    if n_bits < RSA_MIN_BITS {
         return Err(crypto_err(RSA_TOO_SMALL));
     }
-    let sk = rsa::RsaPrivateKey::from_components(
-        u(k.modulus),
-        u(k.public_exponent),
-        u(k.private_exponent),
-        vec![u(k.prime1), u(k.prime2)],
-    )
-    .map_err(invalid)?;
+    if n_bits > RSA_MAX_BITS
+        || (e.bits_vartime() as usize) > RSA_MAX_BITS
+        || (d.bits_vartime() as usize) > RSA_MAX_BITS
+        || (p1.bits_vartime() as usize) > RSA_MAX_BITS
+        || (p2.bits_vartime() as usize) > RSA_MAX_BITS
+    {
+        return Err(crypto_err(RSA_KEY_INVALID));
+    }
+    let sk = rsa::RsaPrivateKey::from_components(n, e, d, vec![p1, p2]).map_err(invalid)?;
     let trim = |b: &[u8]| -> Vec<u8> { b.iter().skip_while(|x| **x == 0).copied().collect() };
     let (Some(dp), Some(dq), Some(qi)) = (sk.dp(), sk.dq(), sk.qinv()) else {
         return Err(crypto_err(RSA_KEY_INVALID));

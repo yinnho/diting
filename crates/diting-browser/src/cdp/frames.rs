@@ -497,20 +497,30 @@ pub(super) fn handle_frame_event(
             super::navigation::emit_deferred_load(hub, target_id, local, out);
         }
         "detached" => {
-            fn collect_subtree(root: &str, frames: &[ChildFrame], acc: &mut Vec<String>) {
+            fn collect_subtree(
+                root: &str,
+                frames: &[ChildFrame],
+                visited: &mut std::collections::HashSet<String>,
+                acc: &mut Vec<String>,
+                depth: usize,
+            ) {
+                if depth >= 64 || !visited.insert(root.to_string()) {
+                    return;
+                }
                 for child in frames {
-                    if child.parent_id == root && !acc.iter().any(|x| x == &child.id) {
-                        collect_subtree(&child.id, frames, acc);
+                    if child.parent_id == root && !visited.contains(child.id.as_str()) {
+                        collect_subtree(&child.id, frames, visited, acc, depth + 1);
                     }
                 }
-                if frames.iter().any(|f| f.id == root) && !acc.iter().any(|x| x == root) {
+                if frames.iter().any(|f| f.id == root) {
                     acc.push(root.to_string());
                 }
             }
             let mut detached_fids: Vec<String> = Vec::new();
             let mut destroyed_ids: Vec<i64> = Vec::new();
             if let Some(page) = hub.pages.get_mut(target_id) {
-                collect_subtree(fid, &page.child_frames, &mut detached_fids);
+                let mut visited = std::collections::HashSet::new();
+                collect_subtree(fid, &page.child_frames, &mut visited, &mut detached_fids, 0);
                 if !detached_fids.is_empty() {
                     page.child_frames
                         .retain(|f| !detached_fids.iter().any(|d| d == &f.id));

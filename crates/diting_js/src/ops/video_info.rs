@@ -162,7 +162,7 @@ fn mvhd_duration_secs(p: &[u8]) -> Option<f64> {
             p[dur_off + 6],
             p[dur_off + 7],
         ]);
-        if d == 0 || d >= u32::MAX as u64 {
+        if d == 0 || d == u64::MAX {
             return None;
         }
         d as f64
