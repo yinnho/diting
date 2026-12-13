@@ -33,31 +33,7 @@ pub(crate) fn screen_cdp_d1h_external_refs() -> [RawCb; 16] {
 
 use super::v8_util::read_slot_obj;
 
-fn define_hidden_live_accessor<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    name: &str,
-    get_cb: RawCb,
-    set_cb: RawCb,
-    data: Local<'s, v8::Value>,
-) {
-    let k = v8_str(scope, name);
-    if global.has_own_property(scope, k.into()).unwrap_or(false) {
-        return;
-    }
-    let g = mk_fn(scope, get_cb, &format!("get {name}"), 0, data);
-    let s = mk_fn(scope, set_cb, &format!("set {name}"), 1, data);
-    let mut desc = v8::PropertyDescriptor::new_from_get_set(g.into(), s.into());
-    desc.set_enumerable(false);
-    desc.set_configurable(true);
-    let _ = global.define_property(scope, k.into(), &desc);
-    if let Some(hl) = get_prop(scope, global, "__diting_hide_list")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        let idx = hl.length();
-        hl.set_index(scope, idx, k.into());
-    }
-}
+use super::v8_util::define_hidden_live_accessor;
 
 // ============================================================================
 // 2. screen_viewport.js

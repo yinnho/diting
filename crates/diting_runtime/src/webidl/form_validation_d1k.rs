@@ -42,21 +42,7 @@ fn fv_wm<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
-fn elem_attr(
-    scope: &mut v8::PinScope<'_, '_>,
-    el: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<String> {
-    let k = v8_str(scope, name);
-    call_method(scope, el, "getAttribute", &[k.into()])
-        .filter(|v| !v.is_null_or_undefined())
-        .map(|v| v.to_rust_string_lossy(scope))
-}
-
-fn elem_has(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, name: &str) -> bool {
-    let k = v8_str(scope, name);
-    call_method(scope, el, "hasAttribute", &[k.into()]).is_some_and(|v| v.boolean_value(scope))
-}
+use super::forms_act_d1i::{elem_attr, elem_has_attr as elem_has};
 
 fn elem_local_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
     get_prop(scope, el, "localName")
@@ -250,46 +236,10 @@ fn parse_num_str(s: &str) -> f64 {
     }
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = i64::from(m) + if m > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn cal_days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-fn cal_iso_weeks_in_year(y: i64) -> u32 {
-    let p =
-        |yy: i64| (yy + yy.div_euclid(4) - yy.div_euclid(100) + yy.div_euclid(400)).rem_euclid(7);
-    if p(y) == 4 || p(y - 1) == 3 {
-        53
-    } else {
-        52
-    }
-}
-
-fn cal_iso_week1_monday_ms(y: i64) -> i64 {
-    let jan4 = days_from_civil(y, 1, 4);
-    let dow = (jan4 + 3).rem_euclid(7);
-    (jan4 - dow) * 86_400_000
-}
+use super::dom_form_shims_d1c::{
+    days_from_civil, days_in_month as cal_days_in_month,
+    iso_week1_monday_ms as cal_iso_week1_monday_ms, iso_weeks_in_year as cal_iso_weeks_in_year,
+};
 
 fn parse_temporal(t: &str, s: &str) -> f64 {
     let b = s.as_bytes();

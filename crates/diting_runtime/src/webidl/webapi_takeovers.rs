@@ -42,31 +42,7 @@ use super::v8_util::new_wm;
 
 use super::v8_util::get_proto;
 
-fn make_ctor_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    cb: RawCb,
-    name: &str,
-    len: i32,
-    data: Option<Local<'s, v8::Value>>,
-) -> Option<Local<'s, v8::Function>> {
-    let b = v8::Function::builder_raw(cb)
-        .length(len)
-        .constructor_behavior(v8::ConstructorBehavior::Allow);
-    let b = match data {
-        Some(d) => b.data(d),
-        None => b,
-    };
-    let f = b.build(scope)?;
-    let nk = v8::String::new(scope, "name").unwrap();
-    let nv = v8::String::new(scope, name).unwrap();
-    let _ = f.define_own_property(
-        scope,
-        nk.into(),
-        nv.into(),
-        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-    );
-    Some(f)
-}
+use super::tail_chrome157::make_ctor as make_ctor_fn;
 
 // ---------------------------------------------------------------------------
 // 1. range_lift.js

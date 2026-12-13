@@ -51,17 +51,7 @@ fn del_prop(
 
 use super::blob_form_d1e::call_method;
 
-#[inline]
-fn call_global<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    name: &str,
-    args: &[Local<'_, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    let f = get_prop(scope, global, name)?;
-    let func = Local::<v8::Function>::try_from(f).ok()?;
-    func.call(scope, global.into(), args)
-}
+use super::blob_form_d1e::call_global;
 
 #[inline]
 fn js_parse_int_10(s: &str) -> Option<i64> {

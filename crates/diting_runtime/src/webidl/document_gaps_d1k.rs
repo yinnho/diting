@@ -8,7 +8,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::finalize_window::{make_native_fn, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::tail_dom_canvas::alloc_patch_slot;
 
 pub(crate) fn document_gaps_d1k_external_refs() -> [RawCb; 12] {
     [
@@ -131,13 +131,7 @@ const FP_ALLOWED: &[&str] = &[
 // 8: _svtOrig (Function | null)
 // 9: _bodyGetOrig (Function | null)
 
-fn dg_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
+use super::v8_util::read_slot_arr as dg_state;
 
 unsafe extern "C" fn cb_dg_prop_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };

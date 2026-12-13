@@ -40,7 +40,7 @@ pub(crate) type LayoutRun = (
 /// in the tree, resolved against the document URL; otherwise the document
 /// URL. Same rule as the commit-time sheet fetch.
 #[cfg(feature = "screenshot")]
-fn sheet_base_url(dom: &DomTree, doc_url: &str) -> Option<Url> {
+pub(super) fn sheet_base_url(dom: &DomTree, doc_url: &str) -> Option<Url> {
     let doc = Url::parse(doc_url).ok()?;
     let href = dom
         .query_selector_all("base")

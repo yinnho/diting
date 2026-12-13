@@ -37,17 +37,7 @@ pub(crate) fn attributes_external_refs() -> [RawCb; 15] {
     ]
 }
 
-fn parse_index(s: &str) -> Option<u32> {
-    if s == "0" {
-        return Some(0);
-    }
-    let b = s.as_bytes();
-    if b.is_empty() || b[0] == b'0' || !b.iter().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let n = s.parse::<u64>().ok()?;
-    (n < 4_294_967_295).then_some(n as u32)
-}
+use super::v8_util::parse_array_index as parse_index;
 
 use super::v8_util::ctx_obj;
 

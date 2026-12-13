@@ -154,12 +154,7 @@ fn origin_of(url: &str) -> String {
     super::url_origin(url).unwrap_or_default()
 }
 
-fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-}
+use super::now_secs;
 
 /// Attach `worker_tid` to a single parent page session, emitting
 /// `Target.attachedToTarget` on that parent session's level.

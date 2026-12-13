@@ -168,7 +168,7 @@ fn new_id() -> String {
 /// Event timestamps: seconds of the wall clock, as a float. Chrome counts
 /// monotonic time from an origin of its own; nothing reads the value but
 /// as "later is bigger".
-fn now_secs() -> f64 {
+pub(super) fn now_secs() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())

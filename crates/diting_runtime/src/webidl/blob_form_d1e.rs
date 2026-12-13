@@ -269,7 +269,7 @@ fn uint8_array_from_slice<'s>(
     v8::Uint8Array::new(scope, ab, 0, data.len()).unwrap()
 }
 
-fn copy_uint8_view_bytes(view: Local<'_, v8::ArrayBufferView>) -> Vec<u8> {
+pub(crate) fn copy_uint8_view_bytes(view: Local<'_, v8::ArrayBufferView>) -> Vec<u8> {
     let len = view.byte_length();
     let mut out = vec![0u8; len];
     if len > 0 {
@@ -278,7 +278,7 @@ fn copy_uint8_view_bytes(view: Local<'_, v8::ArrayBufferView>) -> Vec<u8> {
     out
 }
 
-fn copy_array_buffer_bytes(ab: Local<'_, v8::ArrayBuffer>) -> Vec<u8> {
+pub(crate) fn copy_array_buffer_bytes(ab: Local<'_, v8::ArrayBuffer>) -> Vec<u8> {
     let len = ab.byte_length();
     let bs = ab.get_backing_store();
     let mut out = Vec::with_capacity(len);

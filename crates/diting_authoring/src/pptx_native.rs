@@ -391,12 +391,7 @@ fn fill_xml(fill: &Fill, opacity: f32) -> String {
 // XML builders.
 // ---------------------------------------------------------------------------
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use crate::docgen::shell::html_escape as xml_escape;
 
 /// Geometry: `rect`, or `roundRect` with the DrawingML `adj` (0..50000)
 /// when the element carries a uniform corner radius.

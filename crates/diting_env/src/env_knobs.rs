@@ -327,6 +327,30 @@ pub fn storage_data_dir() -> Option<std::path::PathBuf> {
     data_dir_override().or_else(app_data_dir)
 }
 
+/// Maximum number of retained CDP/HAR network response bodies per page.
+pub fn network_body_entry_limit() -> usize {
+    std::env::var("DITING_NETWORK_BODY_BUFFER_ENTRIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128)
+}
+
+/// Maximum byte size of a single retained CDP/HAR network response body.
+pub fn network_body_byte_limit() -> usize {
+    std::env::var("DITING_NETWORK_BODY_BUFFER_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2 * 1024 * 1024)
+}
+
+/// Total byte budget for retained CDP/HAR network response bodies per page.
+pub fn network_body_total_byte_limit() -> usize {
+    std::env::var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16 * 1024 * 1024)
+}
+
 /// Default on-disk home for credential-bearing state (the shared cookie
 /// jar, per-origin localStorage). The current working directory was the
 /// original default — which put live login cookies one careless

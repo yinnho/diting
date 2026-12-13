@@ -21,7 +21,7 @@ fn is_pre_tag(tag: &str) -> bool {
     matches!(tag, "pre" | "textarea" | "listing")
 }
 
-fn is_block_tag(tag: &str) -> bool {
+pub fn is_block_tag(tag: &str) -> bool {
     matches!(
         tag,
         "address"

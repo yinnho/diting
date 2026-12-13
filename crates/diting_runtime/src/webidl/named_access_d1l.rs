@@ -10,7 +10,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::RawCb;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::tail_dom_canvas::alloc_patch_slot;
 
 pub(crate) fn named_access_d1l_external_refs() -> [RawCb; 8] {
     [
@@ -31,13 +31,7 @@ pub(crate) fn named_access_d1l_external_refs() -> [RawCb; 8] {
 // 2: _docInstalled Set (names owned on document)
 // 3: _namedPrimed Boolean
 
-fn na_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
+use super::v8_util::read_slot_arr as na_state;
 
 fn named_query<'s>(
     scope: &mut v8::PinScope<'s, '_>,

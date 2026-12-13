@@ -1221,13 +1221,7 @@ pub(crate) fn take_lifecycle_flag(
     had
 }
 
-fn now_epoch_ms(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    get_prop(scope, global, "Date")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| call_method(scope, d, "now", &[]))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
-}
+use super::v8_util::date_now as now_epoch_ms;
 
 pub(crate) fn stamp_page_lifecycle_timing(
     scope: &mut v8::PinScope<'_, '_>,

@@ -23,21 +23,7 @@ pub(crate) fn live_collections_external_refs() -> [RawCb; 7] {
 
 use super::v8_util::priv_key;
 
-fn parse_array_index(s: &str) -> Option<u32> {
-    if s == "0" {
-        return Some(0);
-    }
-    let b = s.as_bytes();
-    if b.is_empty() || b[0] == b'0' || !b.iter().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let n = s.parse::<u64>().ok()?;
-    if n < 4_294_967_295 {
-        Some(n as u32)
-    } else {
-        None
-    }
-}
+use super::v8_util::parse_array_index;
 
 pub(crate) fn is_html_document(scope: &mut v8::PinScope<'_, '_>, doc: Local<v8::Object>) -> bool {
     // DOM §4.5: only XML-typed documents (`text/xml`, `application/xml`,

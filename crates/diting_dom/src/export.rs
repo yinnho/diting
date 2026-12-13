@@ -408,59 +408,7 @@ fn inline_display_none(style: &str) -> bool {
     display.is_some_and(|(is_none, _)| is_none)
 }
 
-fn escape_text(s: &str, buf: &mut String) {
-    for c in s.chars() {
-        match c {
-            '&' => buf.push_str("&amp;"),
-            '<' => buf.push_str("&lt;"),
-            '>' => buf.push_str("&gt;"),
-            '\u{00A0}' => buf.push_str("&nbsp;"),
-            _ => buf.push(c),
-        }
-    }
-}
-
-fn escape_attr(s: &str, buf: &mut String) {
-    for c in s.chars() {
-        match c {
-            '&' => buf.push_str("&amp;"),
-            '"' => buf.push_str("&quot;"),
-            '\u{00A0}' => buf.push_str("&nbsp;"),
-            _ => buf.push(c),
-        }
-    }
-}
-
-fn is_void_element(tag: &str) -> bool {
-    matches!(
-        tag,
-        "area"
-            | "base"
-            | "basefont"
-            | "bgsound"
-            | "br"
-            | "col"
-            | "embed"
-            | "frame"
-            | "hr"
-            | "img"
-            | "input"
-            | "keygen"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
-}
-
-fn is_raw_text_element(tag: &str, scripting_enabled: bool) -> bool {
-    matches!(
-        tag,
-        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
-    ) || (tag == "noscript" && scripting_enabled)
-}
+use crate::serialize::{escape_attr, escape_text, is_raw_text_element, is_void_element};
 
 #[cfg(test)]
 mod tests {

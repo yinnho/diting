@@ -37,13 +37,7 @@ pub fn dimensions(size: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Escape for safe embedding in generated markup.
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use super::shell::html_escape as esc;
 
 /// The safe band WeChat's center crop keeps on a 1024×1024 upload:
 /// crop height = 1024 / 2.35 ≈ 436px centered → y ∈ [294, 730].

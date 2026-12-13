@@ -15,7 +15,7 @@ use super::finalize_window::{
     alloc_patch_slot as alloc_patch_val, make_native_fn, read_patch_slot as read_patch_val, RawCb,
 };
 use super::iframe_runner_d1l::cb_run_srcdoc_cb;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::tail_dom_canvas::alloc_patch_slot;
 
 pub(crate) fn iframe_registry_d1l_external_refs() -> [RawCb; 11] {
     [
@@ -39,13 +39,7 @@ pub(crate) fn iframe_registry_d1l_external_refs() -> [RawCb; 11] {
 // 2: _framesById Map (frameId -> iframeEl)
 // 3: _OPS Object (Deno.core.ops captured at install time)
 
-pub(super) fn ir_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
+pub(super) use super::v8_util::read_slot_arr as ir_state;
 
 fn frame_id_of(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
     if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
@@ -799,29 +793,7 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     install_hidden_val(scope, global, "_runSrcdocScripts", f_srcdoc.into());
 }
 
-fn dom_raw_arr<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    op: &str,
-    a1: &str,
-    a2: &str,
-) -> Option<Local<'s, v8::Array>> {
-    let op_s = v8_str(scope, op);
-    let s1 = v8_str(scope, a1);
-    let s2 = v8_str(scope, a2);
-    let raw = call_global(
-        scope,
-        global,
-        "_domRaw",
-        &[op_s.into(), s1.into(), s2.into()],
-    )?;
-    let val = if let Ok(s) = Local::<v8::String>::try_from(raw) {
-        v8::json::parse(scope, s)?
-    } else {
-        raw
-    };
-    Local::<v8::Array>::try_from(val).ok()
-}
+use super::v8_util::dom_raw_parse_arr as dom_raw_arr;
 
 fn iframe_doc_of_el<'s>(
     scope: &mut v8::PinScope<'s, '_>,

@@ -38,12 +38,7 @@ pub(super) fn spawn_media_load(hub: SharedHub, target_id: String, params: Value)
     });
 }
 
-fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-}
+use super::now_secs;
 
 fn broadcast_net(hub: &Hub, target: &str, method: &str, params: Value) {
     let mut out = Out::default();

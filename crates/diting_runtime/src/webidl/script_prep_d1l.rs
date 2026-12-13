@@ -12,7 +12,7 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::fetch_helpers_d1j::{decode_base64_clean, encode_base64};
 use super::finalize_window::RawCb;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::tail_dom_canvas::alloc_patch_slot;
 
 pub(crate) fn script_prep_d1l_external_refs() -> [RawCb; 4] {
     [
@@ -28,22 +28,7 @@ pub(crate) fn script_prep_d1l_external_refs() -> [RawCb; 4] {
 // 1: _OPS Object (Deno.core.ops captured at install time)
 // 2: dynImport Function (`new Function('u', 'return import(u)')`)
 
-fn sp_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
+use super::v8_util::read_slot_arr as sp_state;
 
 pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
     let Some(comma) = url.find(',') else {
@@ -100,27 +85,8 @@ pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
         return Ok(String::from_utf8_lossy(&decoded).into_owned());
     }
 
-    let mut out = Vec::with_capacity(payload.len());
-    let chars: Vec<char> = payload.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '%' && i + 2 < chars.len() {
-            let c1 = chars[i + 1] as u32;
-            let c2 = chars[i + 2] as u32;
-            if c1 < 128 && c2 < 128 {
-                if let (Some(hi), Some(lo)) = (hex_val(c1 as u8), hex_val(c2 as u8)) {
-                    out.push(hi * 16 + lo);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        let mut buf = [0u8; 4];
-        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-        i += 1;
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    let decoded = super::fetch_helpers_d1j::percent_decode_to_bytes(payload);
+    Ok(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 unsafe extern "C" fn cb_decode_data_script_url(info: *const FunctionCallbackInfo) {

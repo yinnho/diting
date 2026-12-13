@@ -269,7 +269,7 @@ fn is_leap(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
-fn days_in_month(y: i64, m: u32) -> u32 {
+pub(crate) fn days_in_month(y: i64, m: u32) -> u32 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -285,7 +285,7 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 }
 
 // Howard Hinnant civil_from_days / days_from_civil (exact UTC epoch days).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -317,14 +317,14 @@ fn utc_ms(y: i64, m: u32, d: u32, h: u32, mi: u32, s: u32, ms: u32) -> f64 {
         + i64::from(ms)) as f64
 }
 
-fn iso_week1_monday_ms(y: i64) -> i64 {
+pub(crate) fn iso_week1_monday_ms(y: i64) -> i64 {
     let jan4_days = days_from_civil(y, 1, 4);
     // 1970-01-01 was Thursday (dow=3 when Mon=0..Sun=6).
     let dow = (jan4_days + 3).rem_euclid(7);
     (jan4_days - dow) * 86_400_000
 }
 
-fn iso_weeks_in_year(y: i64) -> u32 {
+pub(crate) fn iso_weeks_in_year(y: i64) -> u32 {
     let p =
         |yy: i64| (yy + yy.div_euclid(4) - yy.div_euclid(100) + yy.div_euclid(400)).rem_euclid(7);
     if p(y) == 4 || p(y - 1) == 3 {

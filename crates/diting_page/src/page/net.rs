@@ -82,26 +82,11 @@ pub struct StoredResponseBody {
     pub base64_encoded: bool,
 }
 
-fn response_body_entry_limit() -> usize {
-    std::env::var("DITING_NETWORK_BODY_BUFFER_ENTRIES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(128)
-}
-
-fn response_body_byte_limit() -> usize {
-    std::env::var("DITING_NETWORK_BODY_BUFFER_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2 * 1024 * 1024)
-}
-
-fn response_body_total_byte_limit() -> usize {
-    std::env::var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16 * 1024 * 1024)
-}
+use diting_env::env_knobs::{
+    network_body_byte_limit as response_body_byte_limit,
+    network_body_entry_limit as response_body_entry_limit,
+    network_body_total_byte_limit as response_body_total_byte_limit,
+};
 
 /// One navigation's request log, copied out so the caller can keep using
 /// the page (response bodies, the URL) while it formats the log.

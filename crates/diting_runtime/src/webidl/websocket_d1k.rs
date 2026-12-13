@@ -11,7 +11,7 @@ use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::fetch_helpers_d1j::read_bytes_from_val;
 use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 pub(crate) fn websocket_d1k_external_refs() -> [RawCb; 8] {
     [
@@ -30,13 +30,7 @@ pub(crate) fn websocket_d1k_external_refs() -> [RawCb; 8] {
 // 0: ws_state WeakMap (WebSocket -> Array[url, readyState, bufferedAmount, binaryType, extensions, protocol, onopen, onmessage, onerror, onclose, id, terminal, sendQueue, cdpId])
 // 1: cdpSeq (i32)
 
-fn ws_slot_arr<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
+use super::v8_util::read_slot_arr as ws_slot_arr;
 
 fn ws_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -708,29 +702,7 @@ unsafe extern "C" fn cb_ws_open_kick(info: *const FunctionCallbackInfo) {
     let _ = call_method(scope, op_p, "then", &[ok_cb.into(), err_cb.into()]);
 }
 
-fn is_valid_subprotocol_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
+use super::headers_api::is_http_token as is_valid_subprotocol_token;
 
 unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };

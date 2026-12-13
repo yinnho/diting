@@ -31,7 +31,7 @@ const LABELABLE_SELECTOR: &str =
 
 use super::v8_util::read_slot_obj;
 
-fn elem_attr(
+pub(crate) fn elem_attr(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
     name: &str,
@@ -42,11 +42,13 @@ fn elem_attr(
         .map(|v| v.to_rust_string_lossy(scope))
 }
 
-fn elem_has_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, name: &str) -> bool {
+pub(crate) fn elem_has_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    name: &str,
+) -> bool {
     let k = v8_str(scope, name);
-    call_method(scope, el, "hasAttribute", &[k.into()])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
+    call_method(scope, el, "hasAttribute", &[k.into()]).is_some_and(|v| v.boolean_value(scope))
 }
 
 fn elem_tag(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {

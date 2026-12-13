@@ -10,7 +10,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::{make_native_fn, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::tail_dom_canvas::alloc_patch_slot;
 
 pub(crate) fn fingerprint_init_d1j_external_refs() -> [RawCb; 12] {
     [
@@ -289,13 +289,7 @@ fn fp_platform_str(
     }
 }
 
-fn fp_state_arr<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
+use super::v8_util::read_slot_arr as fp_state_arr;
 
 fn read_seed(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, slot: i32) -> i32 {
     fp_state_arr(scope, global, slot)
@@ -975,13 +969,7 @@ fn js_math_random(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object
         .unwrap_or(0.5)
 }
 
-fn js_date_now(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    get_prop(scope, global, "Date")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| call_method(scope, d, "now", &[]))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
-}
+use super::v8_util::date_now as js_date_now;
 
 fn call_fp_rand(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, salt: i32) -> f64 {
     let s = v8::Integer::new(scope, salt);

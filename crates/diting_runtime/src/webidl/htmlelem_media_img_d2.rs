@@ -62,34 +62,7 @@ unsafe extern "C" fn cb_media_unused_2(_: *const FunctionCallbackInfo) {}
 unsafe extern "C" fn cb_media_unused_3(_: *const FunctionCallbackInfo) {}
 unsafe extern "C" fn cb_media_unused_4(_: *const FunctionCallbackInfo) {}
 
-pub(super) fn base64_encode_u8(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n =
-            (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push(T[(n & 63) as usize] as char);
-        i += 3;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = u32::from(bytes[i]) << 16;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push_str("==");
-    } else if rem == 2 {
-        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push('=');
-    }
-    out
-}
+pub(super) use super::fetch_helpers_d1j::encode_base64 as base64_encode_u8;
 
 pub(super) fn dispatch_simple_ev(
     scope: &mut v8::PinScope<'_, '_>,

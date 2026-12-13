@@ -1014,35 +1014,7 @@ unsafe extern "C" fn cb_gl_tex_elem_sub(info: *const FunctionCallbackInfo) {
     }
 }
 
-fn def_accessor(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    proto: Local<v8::Object>,
-    name: &str,
-    getter: Local<v8::Function>,
-    setter: Option<Local<v8::Function>>,
-) {
-    let Some(obj_ctor) =
-        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let desc = v8::Object::new(scope);
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, desc, "get", getter.into());
-    if let Some(sf) = setter {
-        set_prop(scope, desc, "set", sf.into());
-    }
-    set_prop(scope, desc, "enumerable", tr.into());
-    set_prop(scope, desc, "configurable", tr.into());
-    let k = v8_str(scope, name);
-    let _ = call_method(
-        scope,
-        obj_ctor,
-        "defineProperty",
-        &[proto.into(), k.into(), desc.into()],
-    );
-}
+use super::v8_util::def_acc_prop as def_accessor;
 
 fn make_gl_method<'s>(
     scope: &mut v8::PinScope<'s, '_>,

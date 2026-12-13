@@ -226,7 +226,7 @@ fn map_subtree(
     }
 }
 
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
         return false;
     }

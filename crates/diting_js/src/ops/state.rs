@@ -594,26 +594,11 @@ pub struct StoredNetworkResponseBody {
     pub base64_encoded: bool,
 }
 
-pub(crate) fn response_body_entry_limit() -> usize {
-    std::env::var("DITING_NETWORK_BODY_BUFFER_ENTRIES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(128)
-}
-
-pub(crate) fn response_body_byte_limit() -> usize {
-    std::env::var("DITING_NETWORK_BODY_BUFFER_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2 * 1024 * 1024)
-}
-
-pub(crate) fn response_body_total_byte_limit() -> usize {
-    std::env::var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16 * 1024 * 1024)
-}
+pub(crate) use diting_env::env_knobs::{
+    network_body_byte_limit as response_body_byte_limit,
+    network_body_entry_limit as response_body_entry_limit,
+    network_body_total_byte_limit as response_body_total_byte_limit,
+};
 
 /// Hard ceiling on a single JS fetch()/XHR response body (upstream #581).
 /// Unlike the two limits above — which bound what is *retained* for CDP —

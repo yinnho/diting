@@ -39,18 +39,7 @@ fn bump_joint_history(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
     set_prop(scope, global, "__diting_jointHistDelta", nv.into());
 }
 
-fn fnav_schedule_macrotask(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    cb: Local<'_, v8::Function>,
-) {
-    if get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
-        let _ = call_global(scope, global, "_runAsMacrotask", &[cb.into()]);
-    } else {
-        let z = v8::Integer::new(scope, 0);
-        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
-    }
-}
+use super::history_mo_d1i::hist_schedule_macrotask as fnav_schedule_macrotask;
 
 fn fnav_meta_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,

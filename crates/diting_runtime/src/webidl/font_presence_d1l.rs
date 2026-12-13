@@ -263,43 +263,7 @@ fn generic_font_scale(name: &str) -> Option<(f64, f64)> {
     }
 }
 
-fn parse_js_float_prefix(s: &str) -> f64 {
-    let bytes = s.trim_start().as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let mut has_digit = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        has_digit = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            has_digit = true;
-            i += 1;
-        }
-    }
-    if !has_digit {
-        return f64::NAN;
-    }
-    let save = i;
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let exp_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == exp_start {
-            i = save;
-        }
-    }
-    s.trim_start()[..i].parse::<f64>().unwrap_or(f64::NAN)
-}
+use super::v8_util::parse_js_float_prefix;
 
 fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
@@ -572,29 +536,7 @@ unsafe extern "C" fn cb_iframe_doc(info: *const FunctionCallbackInfo) {
     }
 }
 
-fn dom_raw_parse_arr<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    op: &str,
-    a1: &str,
-    a2: &str,
-) -> Option<Local<'s, v8::Array>> {
-    let op_s = v8_str(scope, op);
-    let s1 = v8_str(scope, a1);
-    let s2 = v8_str(scope, a2);
-    let raw = call_global(
-        scope,
-        global,
-        "_domRaw",
-        &[op_s.into(), s1.into(), s2.into()],
-    )?;
-    let val = if let Ok(s) = Local::<v8::String>::try_from(raw) {
-        v8::json::parse(scope, s)?
-    } else {
-        raw
-    };
-    Local::<v8::Array>::try_from(val).ok()
-}
+use super::v8_util::dom_raw_parse_arr;
 
 fn dom_raw_parse_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,

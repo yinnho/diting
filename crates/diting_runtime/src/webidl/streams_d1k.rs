@@ -16,7 +16,7 @@ use super::streams_wt_d1k::{
     cb_rs_reader_method, cb_ws_ctor, cb_ws_ctrl_ctor, cb_ws_ctrl_error, cb_ws_locked, cb_ws_method,
     handle_tee_runtime_cb, install_writable_transform,
 };
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 pub(crate) fn streams_d1k_external_refs() -> [RawCb; 16] {
     [
@@ -66,13 +66,7 @@ pub(crate) fn is_rs_disturbed(
         .is_some_and(|v| v.boolean_value(scope))
 }
 
-fn st_arr<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
+use super::v8_util::read_slot_arr as st_arr;
 
 pub(crate) fn st_wm<'s>(
     scope: &mut v8::PinScope<'s, '_>,

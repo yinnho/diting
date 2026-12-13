@@ -9,7 +9,7 @@ use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 pub(crate) fn videoframe_d1j_external_refs() -> [RawCb; 4] {
     [cb_vf_ctor, cb_vf_getter, cb_vf_method, cb_vf_copy_then]
@@ -158,13 +158,7 @@ fn vf_ull(
     Some(n)
 }
 
-pub(super) fn vf_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Object>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
+pub(super) use super::v8_util::read_slot_obj as vf_wm;
 
 fn vf_guard<'s>(
     scope: &mut v8::PinScope<'s, '_>,

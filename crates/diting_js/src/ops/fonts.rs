@@ -155,26 +155,7 @@ impl WebFontRegistry {
 }
 
 #[cfg(feature = "screenshot")]
-fn doc_base_url(dom: &DomTree, doc_url: &str) -> Option<Url> {
-    let doc = Url::parse(doc_url).ok()?;
-    let href = dom
-        .query_selector_all("base")
-        .ok()
-        .into_iter()
-        .flatten()
-        .find_map(|nid| {
-            dom.with_node(nid, |n| {
-                n.get_attribute("href")
-                    .map(|s| s.to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .flatten()
-        });
-    match href {
-        Some(href) => doc.join(&href).ok().or(Some(doc)),
-        None => Some(doc),
-    }
-}
+use super::layout_run::sheet_base_url as doc_base_url;
 
 #[cfg(feature = "screenshot")]
 fn collect_doc_sheets(gs: &JsState, dom: &DomTree, doc_nid: u32) -> Vec<(String, String, String)> {

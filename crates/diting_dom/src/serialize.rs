@@ -273,7 +273,7 @@ impl DomTree {
     }
 }
 
-fn escape_text(s: &str, buf: &mut String) {
+pub(crate) fn escape_text(s: &str, buf: &mut String) {
     for c in s.chars() {
         match c {
             '&' => buf.push_str("&amp;"),
@@ -285,7 +285,7 @@ fn escape_text(s: &str, buf: &mut String) {
     }
 }
 
-fn escape_attr(s: &str, buf: &mut String) {
+pub(crate) fn escape_attr(s: &str, buf: &mut String) {
     for c in s.chars() {
         match c {
             '&' => buf.push_str("&amp;"),
@@ -296,7 +296,7 @@ fn escape_attr(s: &str, buf: &mut String) {
     }
 }
 
-fn is_void_element(tag: &str) -> bool {
+pub(crate) fn is_void_element(tag: &str) -> bool {
     matches!(
         tag,
         "area"
@@ -320,7 +320,7 @@ fn is_void_element(tag: &str) -> bool {
     )
 }
 
-fn is_raw_text_element(tag: &str, scripting_enabled: bool) -> bool {
+pub(crate) fn is_raw_text_element(tag: &str, scripting_enabled: bool) -> bool {
     matches!(
         tag,
         "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"

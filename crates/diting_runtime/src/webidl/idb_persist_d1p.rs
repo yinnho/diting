@@ -26,24 +26,9 @@ fn make_ab_from_bytes<'s>(
     ab
 }
 
-fn copy_ab_bytes(ab: Local<'_, v8::ArrayBuffer>) -> Vec<u8> {
-    let len = ab.byte_length();
-    let bs = ab.get_backing_store();
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        out.push(bs[i].get());
-    }
-    out
-}
-
-fn copy_view_bytes(view: Local<'_, v8::ArrayBufferView>) -> Vec<u8> {
-    let len = view.byte_length();
-    let mut out = vec![0u8; len];
-    if len > 0 {
-        view.copy_contents(&mut out);
-    }
-    out
-}
+use super::blob_form_d1e::{
+    copy_array_buffer_bytes as copy_ab_bytes, copy_uint8_view_bytes as copy_view_bytes,
+};
 
 fn tuple2<'s>(
     scope: &mut v8::PinScope<'s, '_>,

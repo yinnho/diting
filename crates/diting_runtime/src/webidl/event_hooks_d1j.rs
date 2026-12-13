@@ -7,7 +7,7 @@ use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnVal
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 pub(crate) fn event_hooks_d1j_external_refs() -> [RawCb; 11] {
     [
@@ -32,13 +32,7 @@ const DEAD_HANDLERS: &[&str] = &[
     "onwebkittransitionend",
 ];
 
-pub(super) fn read_arr<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
+pub(super) use super::v8_util::read_slot_arr as read_arr;
 
 pub(super) fn is_instance_of_ctor(
     scope: &mut v8::PinScope<'_, '_>,

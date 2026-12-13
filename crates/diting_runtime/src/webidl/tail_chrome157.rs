@@ -37,7 +37,7 @@ pub(crate) fn tail_chrome157_external_refs() -> [RawCb; 16] {
     ]
 }
 
-pub(super) fn make_ctor<'s>(
+pub(crate) fn make_ctor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     cb: RawCb,
     name: &str,

@@ -11,7 +11,7 @@ use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 pub(crate) fn media_queries_d1l_external_refs() -> [RawCb; 8] {
     [
@@ -117,13 +117,7 @@ const MQ_TOUCH_TABLE: &[(&str, &[(&str, bool)])] = &[
 // 0: mql_state WeakMap (MediaQueryList -> Array[query_str, last_bool])
 // 1: mql_registry Array (tracked MediaQueryList instances)
 
-fn mq_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
+use super::v8_util::read_slot_arr as mq_state;
 
 fn build_bool_table<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -141,43 +135,7 @@ fn build_bool_table<'s>(
     root
 }
 
-fn parse_js_float_prefix(s: &str) -> f64 {
-    let bytes = s.trim_start().as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let mut has_digit = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        has_digit = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            has_digit = true;
-            i += 1;
-        }
-    }
-    if !has_digit {
-        return f64::NAN;
-    }
-    let save = i;
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let exp_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == exp_start {
-            i = save;
-        }
-    }
-    s.trim_start()[..i].parse::<f64>().unwrap_or(f64::NAN)
-}
+use super::v8_util::parse_js_float_prefix;
 
 fn mq_parse_px(value: &str) -> f64 {
     let s = value.trim().to_ascii_lowercase();

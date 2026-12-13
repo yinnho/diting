@@ -4,7 +4,8 @@
 
 use v8::{self, Local};
 
-use super::blob_form_d1e::{call_global, call_method, get_prop};
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::dom_wrap_sel_d1h::mk_fn as mk_val_fn;
 use super::finalize_window::{
     alloc_patch_slot as raw_alloc_patch_slot, make_native_fn,
     read_patch_slot as raw_read_patch_slot, RawCb,
@@ -192,4 +193,150 @@ pub(crate) fn rejected_promise<'s>(
 /// True when `s` is non-empty and every byte is an ASCII decimal digit.
 pub(crate) fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Read a patch slot holding a `v8::Array` (takes `slot: i32`).
+pub(crate) fn read_slot_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+) -> Option<Local<'s, v8::Array>> {
+    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
+/// Canonical WebIDL / ES `Array` index parser (`"0"` or `[1-9][0-9]*` `< 2^32 - 1`).
+pub(crate) fn parse_array_index(s: &str) -> Option<u32> {
+    if s == "0" {
+        return Some(0);
+    }
+    let b = s.as_bytes();
+    if b.is_empty() || b[0] == b'0' || !b.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = s.parse::<u64>().ok()?;
+    (n < 4_294_967_295).then_some(n as u32)
+}
+
+/// ES `parseFloat` prefix scanner: trims leading whitespace, parses `[+-]?` +
+/// decimal mantissa + optional valid `[eE][+-]?\d+`, returning `NaN` on empty.
+pub(crate) fn parse_js_float_prefix(s: &str) -> f64 {
+    let trimmed = s.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return f64::NAN;
+    }
+    let save = i;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        }
+    }
+    trimmed[..i].parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// Define an enumerable, configurable accessor property via `Object.defineProperty`.
+pub(crate) fn def_acc_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    proto: Local<'_, v8::Object>,
+    name: &str,
+    getter: Local<'_, v8::Function>,
+    setter: Option<Local<'_, v8::Function>>,
+) {
+    let Some(obj_ctor) =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let desc = v8::Object::new(scope);
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, desc, "get", getter.into());
+    if let Some(sf) = setter {
+        set_prop(scope, desc, "set", sf.into());
+    }
+    set_prop(scope, desc, "enumerable", tr.into());
+    set_prop(scope, desc, "configurable", tr.into());
+    let k = v8_str(scope, name);
+    let _ = call_method(
+        scope,
+        obj_ctor,
+        "defineProperty",
+        &[proto.into(), k.into(), desc.into()],
+    );
+}
+
+/// Define a non-enumerable live accessor on `global` and register `name` in `__diting_hide_list`.
+pub(crate) fn define_hidden_live_accessor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+    get_cb: RawCb,
+    set_cb: RawCb,
+    data: Local<'s, v8::Value>,
+) {
+    let k = v8_str(scope, name);
+    if global.has_own_property(scope, k.into()).unwrap_or(false) {
+        return;
+    }
+    let g = mk_val_fn(scope, get_cb, &format!("get {name}"), 0, data);
+    let s = mk_val_fn(scope, set_cb, &format!("set {name}"), 1, data);
+    let mut desc = v8::PropertyDescriptor::new_from_get_set(g.into(), s.into());
+    desc.set_enumerable(false);
+    desc.set_configurable(true);
+    let _ = global.define_property(scope, k.into(), &desc);
+    if let Some(hl) = get_prop(scope, global, "__diting_hide_list")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        let idx = hl.length();
+        hl.set_index(scope, idx, k.into());
+    }
+}
+
+/// Call `_domRaw(op, a1, a2)`, parse any JSON string result, and return as `v8::Array`.
+pub(crate) fn dom_raw_parse_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    op: &str,
+    a1: &str,
+    a2: &str,
+) -> Option<Local<'s, v8::Array>> {
+    let op_s = v8_str(scope, op);
+    let s1 = v8_str(scope, a1);
+    let s2 = v8_str(scope, a2);
+    let raw = call_global(
+        scope,
+        global,
+        "_domRaw",
+        &[op_s.into(), s1.into(), s2.into()],
+    )?;
+    let val = if let Ok(s) = Local::<v8::String>::try_from(raw) {
+        v8::json::parse(scope, s)?
+    } else {
+        raw
+    };
+    Local::<v8::Array>::try_from(val).ok()
 }

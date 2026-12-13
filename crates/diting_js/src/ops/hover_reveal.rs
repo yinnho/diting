@@ -79,14 +79,7 @@ fn declarations_reveal_element(declarations: &str) -> bool {
     matches!(display, Some((DisplayEffect::Reveal, _))) || matches!(visibility, Some((true, _)))
 }
 
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
-        return false;
-    }
-    haystack
-        .windows(needle_lower.len())
-        .any(|w| w.eq_ignore_ascii_case(needle_lower))
-}
+use crate::write_stream::contains_ascii_ci;
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80

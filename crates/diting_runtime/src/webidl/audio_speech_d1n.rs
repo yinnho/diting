@@ -442,13 +442,7 @@ fn speech_lift<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
-fn now_ms(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    get_prop(scope, global, "Date")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| call_method(scope, d, "now", &[]))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
-}
+use super::v8_util::date_now as now_ms;
 
 fn speech_fire(
     scope: &mut v8::PinScope<'_, '_>,

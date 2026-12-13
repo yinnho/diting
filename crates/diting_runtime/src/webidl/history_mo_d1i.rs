@@ -35,7 +35,7 @@ pub(crate) fn history_mo_d1i_external_refs() -> [RawCb; 18] {
     ]
 }
 
-fn hist_schedule_macrotask(
+pub(crate) fn hist_schedule_macrotask(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     cb: Local<'_, v8::Function>,

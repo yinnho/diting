@@ -9,7 +9,7 @@ use super::clone_worker_d1h::structured_clone_with_transfer_ports;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
 pub(crate) fn message_port_d1k_external_refs() -> [RawCb; 12] {
     [
@@ -51,13 +51,7 @@ fn mp_slot_of(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -
         .and_then(|v| v.int32_value(scope))
 }
 
-fn mp_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Array>> {
-    read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-}
+use super::v8_util::read_slot_arr as mp_state;
 
 fn mp_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,

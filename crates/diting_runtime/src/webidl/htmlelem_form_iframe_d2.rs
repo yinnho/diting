@@ -120,34 +120,7 @@ pub(crate) fn collect_form_associated_controls<'s>(
     out
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n =
-            (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push(T[(n & 63) as usize] as char);
-        i += 3;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = u32::from(bytes[i]) << 16;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push_str("==");
-    } else if rem == 2 {
-        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push('=');
-    }
-    out
-}
+use super::fetch_helpers_d1j::encode_base64 as base64_encode;
 
 fn form_url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -1065,17 +1038,7 @@ impl Drop for FormPxGuard {
     }
 }
 
-fn parse_form_idx(s: &str) -> Option<u32> {
-    if s == "0" {
-        return Some(0);
-    }
-    let b = s.as_bytes();
-    if b.is_empty() || b[0] == b'0' || !b.iter().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let n = s.parse::<u64>().ok()?;
-    (n < 4_294_967_295).then_some(n as u32)
-}
+use super::v8_util::parse_array_index as parse_form_idx;
 
 fn form_named_lookup<'s>(
     scope: &mut v8::PinScope<'s, '_>,

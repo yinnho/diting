@@ -19,9 +19,5 @@ pub(super) fn fitted_font(text: &str, available: i32, preferred: i32, minimum: i
 
 /// XML-escape text after flattening control whitespace to spaces.
 pub(super) fn esc(s: &str) -> String {
-    let flat = s.replace(['\n', '\r', '\t'], " ");
-    flat.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    super::shell::html_escape(&s.replace(['\n', '\r', '\t'], " "))
 }
