@@ -100,14 +100,11 @@ async fn search_and_resolve(
         cookie_header.len()
     );
 
-    let html = match resp.text().await {
+    let html = match super::read_search_text(resp).await {
         Ok(t) => t,
         Err(e) => {
-            tracing::warn!("sogou_wechat: search read body failed: {}", e);
-            return Err(SearchEngineError::Transient(format!(
-                "read body failed: {}",
-                e
-            )));
+            tracing::warn!("sogou_wechat: search read body failed: {:?}", e);
+            return Err(e);
         }
     };
 
@@ -197,7 +194,7 @@ async fn search_and_resolve(
                     }
                 } else if status.is_success() {
                     // 200 with HTML — might contain meta/JS redirect.
-                    if let Ok(body) = resp.text().await {
+                    if let Ok(body) = super::read_search_text(resp).await {
                         if let Some(real_url) = extract_weixin_url_from_html(&body) {
                             tracing::debug!(
                                 "sogou_wechat: resolved (200) {} -> {}",

@@ -7,12 +7,26 @@
 
 use v8::Local;
 
+/// Build a V8 string for an error message without ever panicking on oversized
+/// strings (e.g. a formatted message embedding a 500 MB JS string) or isolate
+/// termination.
+fn safe_err_v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
+    if let Some(v) = v8::String::new(scope, s) {
+        return v;
+    }
+    let mut end = s.len().min(1024);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    v8::String::new(scope, &s[..end]).unwrap_or_else(|| v8::String::empty(scope))
+}
+
 /// Throw a Chrome-shaped `TypeError`: constructed with the undecorated
 /// `message`, then redefined as an enumerable own property carrying
 /// `"<prefix>: <message>"` when `prefix` is provided (matches Blink's
 /// `ExceptionState::ThrowTypeError`).
 pub fn fail(scope: &mut v8::PinScope<'_, '_>, message: &str, prefix: Option<&str>) {
-    let m = v8::String::new(scope, message).unwrap();
+    let m = safe_err_v8_str(scope, message);
     let e = v8::Exception::type_error(scope, m);
     if let Some(prefix) = prefix {
         if let Ok(obj) = Local::<v8::Object>::try_from(e) {
@@ -21,8 +35,8 @@ pub fn fail(scope: &mut v8::PinScope<'_, '_>, message: &str, prefix: Option<&str
             } else {
                 format!("{prefix}: {message}")
             };
-            let key = v8::String::new(scope, "message").unwrap();
-            let val = v8::String::new(scope, &decorated).unwrap();
+            let key = safe_err_v8_str(scope, "message");
+            let val = safe_err_v8_str(scope, &decorated);
             obj.define_own_property(scope, key.into(), val.into(), v8::PropertyAttribute::NONE);
         }
     }
@@ -33,13 +47,13 @@ pub fn fail(scope: &mut v8::PinScope<'_, '_>, message: &str, prefix: Option<&str
 /// (no enumerable redefinition — matches Blink direct `TypeError` throws
 /// such as `Illegal invocation` and `Illegal constructor`).
 pub fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
-    let m = v8::String::new(scope, message).unwrap();
+    let m = safe_err_v8_str(scope, message);
     let e = v8::Exception::type_error(scope, m);
     scope.throw_exception(e);
 }
 
 pub fn throw_range_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
-    let m = v8::String::new(scope, message).unwrap();
+    let m = safe_err_v8_str(scope, message);
     let e = v8::Exception::range_error(scope, m);
     scope.throw_exception(e);
 }
@@ -106,15 +120,15 @@ pub fn new_dom_exception<'s>(
     name: &str,
 ) -> Local<'s, v8::Value> {
     let global = scope.get_current_context().global(scope);
-    let key = v8::String::new(scope, "DOMException").unwrap();
-    let msg_v: Local<v8::Value> = v8::String::new(scope, message).unwrap().into();
-    let name_v: Local<v8::Value> = v8::String::new(scope, name).unwrap().into();
+    let key = safe_err_v8_str(scope, "DOMException");
+    let msg_v: Local<v8::Value> = safe_err_v8_str(scope, message).into();
+    let name_v: Local<v8::Value> = safe_err_v8_str(scope, name).into();
     if let Some(ctor_v) = global.get(scope, key.into()) {
         if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
             if let Some(obj) = ctor.new_instance(scope, &[msg_v, name_v]) {
                 if name == "QuotaExceededError" {
-                    let qk = v8::String::new(scope, "QuotaExceededError").unwrap();
-                    let pk = v8::String::new(scope, "prototype").unwrap();
+                    let qk = safe_err_v8_str(scope, "QuotaExceededError");
+                    let pk = safe_err_v8_str(scope, "prototype");
                     if let Some(q_proto) = global
                         .get(scope, qk.into())
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -128,7 +142,7 @@ pub fn new_dom_exception<'s>(
             }
         }
     }
-    let fallback = v8::String::new(scope, &format!("{name}: {message}")).unwrap();
+    let fallback = safe_err_v8_str(scope, &format!("{name}: {message}"));
     v8::Exception::error(scope, fallback)
 }
 

@@ -2441,6 +2441,18 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 }
                 const deepRuleCssLen = deepSheet.cssRules[0].cssText.length;
 
+                // 18. Round 31: CSS.escape CSSOM §2.1 contract (leading digits, -digit, lone '-', NUL, C0, non-ASCII, 0-arg TypeError)
+                let cssEsc0ArgErr = '';
+                try { CSS.escape(); } catch (e) { cssEsc0ArgErr = e.name; }
+                const cssEscOk = CSS.escape('0abc') === '\\30 abc'
+                    && CSS.escape('-0abc') === '-\\30 abc'
+                    && CSS.escape('-') === '\\-'
+                    && CSS.escape('--') === '--'
+                    && CSS.escape('\x00') === '\uFFFD'
+                    && CSS.escape('\x01\x7f') === '\\1 \\7f '
+                    && CSS.escape('中文') === '中文'
+                    && CSS.escape('a.b:c') === 'a\\.b\\:c';
+
                 return JSON.stringify({
                     truncErr,
                     writeErr,
@@ -2472,6 +2484,8 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     cycVisBool,
                     moSparseErr,
                     deepRuleCssLen,
+                    cssEsc0ArgErr,
+                    cssEscOk,
                 });
             }"#,
             None,
@@ -2513,4 +2527,6 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["cycVisBool"], true, "{ov}");
     assert_eq!(ov["moSparseErr"], "RangeError", "{ov}");
     assert!(ov["deepRuleCssLen"].as_u64().unwrap() > 0, "{ov}");
+    assert_eq!(ov["cssEsc0ArgErr"], "TypeError", "{ov}");
+    assert_eq!(ov["cssEscOk"], true, "{ov}");
 }

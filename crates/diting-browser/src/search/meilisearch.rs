@@ -84,10 +84,7 @@ impl SearchEngine for MeilisearchEngine {
                 resp.status()
             )));
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| SearchEngineError::Transient(format!("read error: {e}")))?;
+        let body = super::read_search_text(resp).await?;
         parse_meili_json(&body)
     }
 }

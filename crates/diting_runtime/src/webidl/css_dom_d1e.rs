@@ -145,7 +145,7 @@ unsafe extern "C" fn cb_css_camel_to_kebab(info: *const FunctionCallbackInfo) {
         return;
     };
     let out = camel_to_kebab(&s.to_rust_string_lossy(scope));
-    let vs = v8::String::new(scope, &out).unwrap();
+    let vs = super::blob_form_d1e::v8_str(scope, &out);
     ReturnValue::from_function_callback_info(info).set(vs.into());
 }
 
@@ -158,7 +158,7 @@ unsafe extern "C" fn cb_css_kebab_to_camel(info: *const FunctionCallbackInfo) {
         return;
     };
     let out = kebab_to_camel(&s.to_rust_string_lossy(scope));
-    let vs = v8::String::new(scope, &out).unwrap();
+    let vs = super::blob_form_d1e::v8_str(scope, &out);
     ReturnValue::from_function_callback_info(info).set(vs.into());
 }
 

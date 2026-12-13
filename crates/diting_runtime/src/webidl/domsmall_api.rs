@@ -598,7 +598,7 @@ unsafe extern "C" fn cb_dt_get_data(info: *const FunctionCallbackInfo) {
                 Ok(u) => u.to_string(),
                 Err(_) => String::new(),
             };
-            rv.set(v8::String::new(scope, &out).unwrap().into());
+            rv.set(super::blob_form_d1e::v8_str(scope, &out).into());
             return;
         }
         rv.set(v8::String::empty(scope).into());

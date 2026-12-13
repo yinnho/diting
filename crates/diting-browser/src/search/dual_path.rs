@@ -170,10 +170,9 @@ where
     )
     .await?;
     let leg = if via_proxy { "proxy" } else { "direct" };
-    let body = resp
-        .text()
+    let body = super::read_search_text(resp)
         .await
-        .map_err(|e| SearchEngineError::Transient(format!("{leg}: read body failed: {e}")))?;
+        .map_err(|e| SearchEngineError::Transient(format!("{leg}: {e:?}")))?;
 
     if body_ok(&body) {
         if !via_proxy {
@@ -217,7 +216,7 @@ where
         proxied
     };
     match send_get(&client, url, headers).await {
-        Ok(resp) => match resp.text().await {
+        Ok(resp) => match super::read_search_text(resp).await {
             Ok(body) if body_ok(&body) => {
                 if let Some(h) = host.as_deref() {
                     diting::route_table::note_proxy_win(h);
@@ -241,7 +240,7 @@ where
                 )))
             }
             Err(e) => Err(SearchEngineError::Transient(format!(
-                "proxy: read body failed: {e}"
+                "proxy: read body failed: {e:?}"
             ))),
         },
         Err(e) => {

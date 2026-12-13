@@ -82,13 +82,8 @@ impl SearchEngine for SogouEngine {
             )));
         }
 
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| SearchEngineError::Transient(format!("read body: {e}")))?;
-
-        // Decode with charset detection (Sogou may return GBK).
-        let html = diting::diting_net::encoding::decode_non_html(&bytes, None);
+        // Read with size cap and decode with HTTP/meta charset detection (Sogou may return GBK).
+        let html = super::read_search_text(resp).await?;
 
         // Check for CAPTCHA indicators in the HTML body.
         if looks_walled(&html) {

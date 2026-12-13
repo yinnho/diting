@@ -1145,6 +1145,56 @@ const JSON_SEARCH_HEADERS: &[(&str, &str)] = &[
     ("User-Agent", diting::chrome_target::UA_DEFAULT),
 ];
 
+/// Hard cap on any single search engine HTTP response body so a hostile
+/// captive portal or upstream gzip bomb cannot OOM `/search`.
+const MAX_SEARCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) async fn read_search_bytes(
+    mut resp: diting::diting_net::wire::Response,
+) -> Result<Vec<u8>, SearchEngineError> {
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_SEARCH_RESPONSE_BYTES as u64 {
+            return Err(SearchEngineError::Transient(format!(
+                "response body exceeded {MAX_SEARCH_RESPONSE_BYTES} bytes"
+            )));
+        }
+    }
+    let init_cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl).ok())
+        .map(|cl| cl.min(MAX_SEARCH_RESPONSE_BYTES).min(256 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(init_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| SearchEngineError::Transient(format!("read body failed: {e}")))?
+    {
+        if out.len().saturating_add(chunk.len()) > MAX_SEARCH_RESPONSE_BYTES {
+            return Err(SearchEngineError::Transient(format!(
+                "response body exceeded {MAX_SEARCH_RESPONSE_BYTES} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+pub(super) async fn read_search_text(
+    resp: diting::diting_net::wire::Response,
+) -> Result<String, SearchEngineError> {
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = read_search_bytes(resp).await?;
+    Ok(diting::diting_net::encoding::decode_response(
+        &bytes,
+        ct.as_deref(),
+    ))
+}
+
 /// Perform a JSON GET on `client` with standard browser UA + JSON `Accept`,
 /// mapping transport and non-2xx responses to `SearchEngineError::Transient`.
 pub(super) async fn fetch_json_text(
@@ -1165,9 +1215,7 @@ pub(super) async fn fetch_json_text(
             resp.status()
         )));
     }
-    resp.text()
-        .await
-        .map_err(|e| SearchEngineError::Transient(format!("read error: {e}")))
+    read_search_text(resp).await
 }
 
 /// Fetch a URL via a one-shot search client, returning the decoded text. Handles
@@ -1197,17 +1245,20 @@ pub async fn plain_fetch(
                         captcha_type: crate::captcha::detect_captcha_type(loc, None),
                     });
                 }
-                // Normal redirect — follow it.
-                current_url = if loc.starts_with("http") {
-                    loc.to_string()
-                } else {
-                    // Relative redirect.
-                    let base = url::Url::parse(&current_url)
-                        .map_err(|e| SearchEngineError::Transient(format!("bad url: {e}")))?;
-                    base.join(loc)
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|_| loc.to_string())
-                };
+                // Normal redirect — resolve and SSRF-validate before following.
+                let base = url::Url::parse(&current_url)
+                    .map_err(|e| SearchEngineError::Transient(format!("bad url: {e}")))?;
+                let next = base
+                    .join(loc.trim())
+                    .map_err(|e| SearchEngineError::Transient(format!("bad redirect url: {e}")))?;
+                if !matches!(next.scheme(), "http" | "https")
+                    || diting::diting_net::client::validate_url(&next, false).is_err()
+                {
+                    return Err(SearchEngineError::Transient(format!(
+                        "blocked redirect target: {next}"
+                    )));
+                }
+                current_url = next.to_string();
                 continue;
             }
             return Err(SearchEngineError::Transient(
@@ -1215,15 +1266,8 @@ pub async fn plain_fetch(
             ));
         }
 
-        // Non-redirect response — read body.
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| SearchEngineError::Transient(format!("read body error: {e}")))?;
-
-        // Decode with charset detection (handles GBK/GB2312 from Baidu/Sogou).
-        let text = diting::diting_net::encoding::decode_non_html(&bytes, None);
-        return Ok(text);
+        // Non-redirect response — read body with cap and decode with HTTP/meta charset detection.
+        return read_search_text(resp).await;
     }
 
     Err(SearchEngineError::Transient("too many redirects".into()))
