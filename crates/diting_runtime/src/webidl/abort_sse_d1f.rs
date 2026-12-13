@@ -276,26 +276,16 @@ unsafe extern "C" fn cb_as_static_any(info: *const FunctionCallbackInfo) {
         return;
     };
     let signals_arg = args.get(0);
-    let list_v: Local<'_, v8::Value> = if signals_arg.boolean_value(scope) {
-        signals_arg
+    let items: Vec<Local<'_, v8::Value>> = if signals_arg.boolean_value(scope) {
+        let Some(v) = super::blob_form_d1e::collect_iterable(scope, signals_arg) else {
+            return;
+        };
+        v
     } else {
-        v8::Array::new(scope, 0).into()
-    };
-    let arr_ctor_v = get_prop(scope, global, "Array");
-    let arr_v = arr_ctor_v
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|o| call_method(scope, o, "from", &[list_v]));
-    let Some(arr_v) = arr_v else {
-        return;
-    };
-    let Ok(arr) = Local::<v8::Array>::try_from(arr_v) else {
-        return;
+        Vec::new()
     };
     let ab_k = v8_str(scope, "abort");
-    for i in 0..arr.length() {
-        let s = arr
-            .get_index(scope, i)
-            .unwrap_or_else(|| v8::undefined(scope).into());
+    for s in items {
         if !s.is_object() || s.is_null() {
             throw_type_error(scope, "Argument 1 can not be converted to a sequence");
             return;

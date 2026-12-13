@@ -3,7 +3,7 @@
 
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::crypto_asym_d1p::{
     ec_material, ec_usages_for, kem_ct_len, kem_pub_len, rsa_face, rsa_material,
 };
@@ -465,7 +465,7 @@ pub(super) unsafe extern "C" fn cb_sc_decapsulate_key(info: *const FunctionCallb
 
 fn read_usage_sequence<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     method: &str,
     value: Local<'_, v8::Value>,
 ) -> Result<Vec<String>, Local<'s, v8::Value>> {
@@ -476,50 +476,54 @@ fn read_usage_sequence<'s>(
             &format!("{pre}The provided value cannot be converted to a sequence."),
         ));
     }
-    let Some(ac) =
-        get_prop(scope, global, "Array").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return Ok(Vec::new());
-    };
-    let seq_v = {
+    let collected: Result<Vec<String>, Result<v8::Global<v8::Value>, ()>> = {
         v8::tc_scope!(let tc, scope);
-        match call_method(tc, ac, "from", &[value]) {
-            Some(v) if !tc.has_caught() => Ok(v),
+        match super::blob_form_d1e::collect_iterable(tc, value) {
+            Some(items) if !tc.has_caught() => {
+                let mut out = Vec::with_capacity(items.len());
+                let mut err: Option<v8::Global<v8::Value>> = None;
+                for el in items {
+                    if !el.is_string() {
+                        let e = sc_type_err(tc, &format!("{pre}Invalid keyUsages argument"));
+                        err = Some(v8::Global::new(tc, e));
+                        break;
+                    }
+                    let s = el.to_rust_string_lossy(tc);
+                    if !KNOWN_USAGES.contains(&s.as_str()) {
+                        let e = sc_type_err(tc, &format!("{pre}Invalid keyUsages argument"));
+                        err = Some(v8::Global::new(tc, e));
+                        break;
+                    }
+                    out.push(s);
+                }
+                match err {
+                    Some(g) => Err(Ok(g)),
+                    None => Ok(out),
+                }
+            }
             _ => {
+                let ex = tc.exception();
+                let is_range = ex
+                    .and_then(|e| Local::<v8::Object>::try_from(e).ok())
+                    .and_then(|o| get_prop(tc, o, "name"))
+                    .is_some_and(|n| n.to_rust_string_lossy(tc) == "RangeError");
+                let g = ex.filter(|_| is_range).map(|e| v8::Global::new(tc, e));
                 tc.reset();
-                Err(())
+                match g {
+                    Some(rg) => Err(Ok(rg)),
+                    None => Err(Err(())),
+                }
             }
         }
-    }
-    .map_err(|()| {
-        sc_type_err(
+    };
+    match collected {
+        Ok(out) => Ok(out),
+        Err(Ok(g)) => Err(v8::Local::new(scope, g)),
+        Err(Err(())) => Err(sc_type_err(
             scope,
             &format!("{pre}The object must have a callable @@iterator property."),
-        )
-    })?;
-    let mut out = Vec::new();
-    if let Ok(arr) = Local::<v8::Array>::try_from(seq_v) {
-        for i in 0..arr.length() {
-            let el = arr
-                .get_index(scope, i)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            if !el.is_string() {
-                return Err(sc_type_err(
-                    scope,
-                    &format!("{pre}Invalid keyUsages argument"),
-                ));
-            }
-            let s = el.to_rust_string_lossy(scope);
-            if !KNOWN_USAGES.contains(&s.as_str()) {
-                return Err(sc_type_err(
-                    scope,
-                    &format!("{pre}Invalid keyUsages argument"),
-                ));
-            }
-            out.push(s);
-        }
+        )),
     }
-    Ok(out)
 }
 
 pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallbackInfo) {

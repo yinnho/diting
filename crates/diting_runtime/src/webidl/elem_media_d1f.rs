@@ -632,13 +632,14 @@ unsafe extern "C" fn cb_ei_aria_ref_set(info: *const FunctionCallbackInfo) {
             && !v.is_string()
             && has_symbol_iterator(scope, v));
     let stored: Local<'_, v8::Value> = if should_copy {
-        let arr_from = get_prop(scope, global, "Array")
-            .and_then(|a| Local::<v8::Object>::try_from(a).ok())
-            .and_then(|a| call_method(scope, a, "from", &[v]));
-        match arr_from {
-            Some(a) => a,
-            None => return,
+        let Some(items) = super::blob_form_d1e::collect_iterable(scope, v) else {
+            return;
+        };
+        let arr = v8::Array::new(scope, items.len() as i32);
+        for (i, item) in items.into_iter().enumerate() {
+            arr.set_index(scope, i as u32, item);
         }
+        arr.into()
     } else {
         v8::null(scope).into()
     };

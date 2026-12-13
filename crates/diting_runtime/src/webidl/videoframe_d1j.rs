@@ -568,15 +568,18 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
             let mut out = vec![0u8; out_len];
             let packed = matches!(fmt.as_str(), "RGBA" | "RGBX" | "BGRA" | "BGRX");
             for i in 0..dst_p.len() {
-                let sub = !packed && i > 0 && fmt != "I444" && fmt != "NV12";
+                let is_nv12_uv = i > 0 && fmt == "NV12";
+                let sub = !packed && i > 0 && fmt != "I444" && !is_nv12_uv;
                 let x_off = if packed {
                     sx * 4
+                } else if is_nv12_uv {
+                    sx & !1
                 } else if sub {
                     sx >> 1
                 } else {
                     sx
                 };
-                let y_off = if sub { sy >> 1 } else { sy };
+                let y_off = if sub || is_nv12_uv { sy >> 1 } else { sy };
                 let rows = dst_p[i].n.checked_div(dst_p[i].s).unwrap_or(0);
                 for r in 0..rows {
                     let from = src_p[i].o + x_off + (y_off + r) * src_p[i].s;

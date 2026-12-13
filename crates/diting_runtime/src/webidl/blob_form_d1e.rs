@@ -198,11 +198,13 @@ unsafe extern "C" fn cb_const_tag_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-/// Collect all values from a JS iterable (`val[Symbol.iterator]()`).
-/// Returns `None` if an exception was thrown during iteration.
-pub(super) fn collect_iterable<'s>(
+/// Collect all values from a JS iterable (`val[Symbol.iterator]()`), capped at
+/// `max_items` items (throwing `RangeError` if exceeded). Returns `None` if an
+/// exception was thrown during iteration.
+pub(super) fn collect_iterable_capped<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Local<'_, v8::Value>,
+    max_items: usize,
 ) -> Option<Vec<Local<'s, v8::Value>>> {
     let obj = val.to_object(scope)?;
     let sym = v8::Symbol::get_iterator(scope);
@@ -224,13 +226,12 @@ pub(super) fn collect_iterable<'s>(
         throw_type_error(scope, "The iterator's 'next' property is not callable.");
         return None;
     };
-    const MAX_ITER_ITEMS: usize = 65_536;
     let mut items = Vec::new();
     loop {
         if (items.len() & 0x3ff) == 0 && scope.is_execution_terminating() {
             return None;
         }
-        if items.len() >= MAX_ITER_ITEMS {
+        if items.len() >= max_items {
             super::convert::throw_range_error(
                 scope,
                 "Sequence length exceeds maximum supported limit.",
@@ -250,6 +251,15 @@ pub(super) fn collect_iterable<'s>(
         items.push(item);
     }
     Some(items)
+}
+
+/// Collect all values from a JS iterable (`val[Symbol.iterator]()`).
+/// Returns `None` if an exception was thrown during iteration.
+pub(super) fn collect_iterable<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<Vec<Local<'s, v8::Value>>> {
+    collect_iterable_capped(scope, val, 65_536)
 }
 
 pub(super) fn has_symbol_iterator(

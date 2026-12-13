@@ -2530,3 +2530,89 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["cssEsc0ArgErr"], "TypeError", "{ov}");
     assert_eq!(ov["cssEscOk"], true, "{ov}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round35_webidl_infinite_iterators_sparse_adopted_sheets_and_nv12_crop() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const mkInf = (val) => ({
+                    [Symbol.iterator]() {
+                        return { next: () => ({ done: false, value: val }) };
+                    }
+                });
+                const catchName = (fn) => {
+                    try { fn(); return "NONE"; } catch (e) { return e && e.name ? e.name : String(e); }
+                };
+
+                const hdrOuter = catchName(() => new Headers(mkInf(["a", "b"])));
+                const hdrInner = catchName(() => new Headers([mkInf("x")]));
+                const hdrBadLen = catchName(() => new Headers([["a", "b", "c"]]));
+                const ioInf = catchName(() => new IntersectionObserver(() => {}, { threshold: mkInf(0.5) }));
+                const asInf = catchName(() => AbortSignal.any(mkInf(new AbortController().signal)));
+                const notifActInf = catchName(() => new Notification("hi", { actions: mkInf({}) }));
+                const notifVibInf = catchName(() => new Notification("hi", { vibrate: mkInf(10) }));
+                const ecInf = catchName(() => new EditContext().updateCharacterBounds(0, mkInf(new DOMRect())));
+                const selInf = catchName(() => getSelection().getComposedRanges({ shadowRoots: mkInf(null) }));
+
+                // Sparse adoptedStyleSheets must not OOM Rust Vec::with_capacity(1_000_000_000).
+                const sparseSheets = [];
+                sparseSheets.length = 1_000_000_000;
+                document._adoptedStyleSheets = sparseSheets;
+                document.adoptedStyleSheets = [];
+                const adoptedCleared = document.adoptedStyleSheets.length === 0;
+
+                // NV12 visibleRect crop: 4x4 Y plane (16 bytes) + 4x2 interleaved UV plane (8 bytes).
+                // Bottom-right 2x2 tile (x=2, y=2, w=2, h=2) corresponds to UV row 1, bytes 2..4 = [77, 88].
+                const nv12 = new Uint8Array(24);
+                nv12.fill(10, 0, 16);
+                nv12[16] = 11; nv12[17] = 22; nv12[18] = 33; nv12[19] = 44; // UV row 0
+                nv12[20] = 55; nv12[21] = 66; nv12[22] = 77; nv12[23] = 88; // UV row 1
+                const vf = new VideoFrame(nv12, {
+                    format: "NV12",
+                    codedWidth: 4,
+                    codedHeight: 4,
+                    timestamp: 0,
+                    visibleRect: { x: 2, y: 2, width: 2, height: 2 },
+                });
+                const cropped = new Uint8Array(vf.allocationSize());
+                await vf.copyTo(cropped);
+                vf.close();
+                const nv12Uv = [cropped[4], cropped[5]];
+
+                return JSON.stringify({
+                    hdrOuter,
+                    hdrInner,
+                    hdrBadLen,
+                    ioInf,
+                    asInf,
+                    notifActInf,
+                    notifVibInf,
+                    ecInf,
+                    selInf,
+                    adoptedCleared,
+                    nv12Uv,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["hdrOuter"], "RangeError", "{v}");
+    assert_eq!(v["hdrInner"], "RangeError", "{v}");
+    assert_eq!(v["hdrBadLen"], "TypeError", "{v}");
+    assert_eq!(v["ioInf"], "RangeError", "{v}");
+    assert_eq!(v["asInf"], "RangeError", "{v}");
+    assert_eq!(v["notifActInf"], "RangeError", "{v}");
+    assert_eq!(v["notifVibInf"], "RangeError", "{v}");
+    assert_eq!(v["ecInf"], "RangeError", "{v}");
+    assert_eq!(v["selInf"], "RangeError", "{v}");
+    assert_eq!(v["adoptedCleared"], true, "{v}");
+    assert_eq!(v["nv12Uv"], serde_json::json!([77, 88]), "{v}");
+}

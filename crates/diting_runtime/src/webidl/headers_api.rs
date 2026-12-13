@@ -420,17 +420,17 @@ fn fill_headers(
         };
         let dk = v8::String::new(scope, "done").unwrap();
         let vk = v8::String::new(scope, "value").unwrap();
-        let global = scope.get_current_context().global(scope);
-        let ak = v8::String::new(scope, "Array").unwrap();
-        let Some(arr_ctor) = global
-            .get(scope, ak.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            return false;
-        };
+        const MAX_HEADER_ENTRIES: usize = 65_536;
         let mut steps = 0usize;
         loop {
             if (steps & 1023) == 1023 && scope.is_execution_terminating() {
+                return false;
+            }
+            if steps >= MAX_HEADER_ENTRIES {
+                super::convert::throw_range_error(
+                    scope,
+                    "Headers sequence length exceeds maximum supported limit.",
+                );
                 return false;
             }
             steps += 1;
@@ -472,29 +472,23 @@ fn fill_headers(
                 );
                 return false;
             }
-            let Some(p_v) = call_method(scope, arr_ctor, "from", &[pair]) else {
+            // A header entry tuple must have 2 elements; cap iteration so an
+            // infinite inner iterator stops cleanly while any finite wrong-length
+            // tuple still throws TypeError("Invalid value") per WebIDL.
+            let Some(p) = super::blob_form_d1e::collect_iterable_capped(scope, pair, 1024) else {
                 return false;
             };
-            let Ok(p) = Local::<v8::Array>::try_from(p_v) else {
-                return false;
-            };
-            if p.length() != 2 {
+            if p.len() != 2 {
                 fail(scope, "Invalid value", Some(pre));
                 return false;
             }
-            let Some(p0) = p.get_index(scope, 0) else {
-                return false;
-            };
-            let Some(p1) = p.get_index(scope, 1) else {
-                return false;
-            };
-            let Some(ns) = byte_string_hdr(scope, p0, pre) else {
+            let Some(ns) = byte_string_hdr(scope, p[0], pre) else {
                 return false;
             };
             let Some(n) = check_name(scope, &ns, pre) else {
                 return false;
             };
-            let Some(vs) = byte_string_hdr(scope, p1, pre) else {
+            let Some(vs) = byte_string_hdr(scope, p[1], pre) else {
                 return false;
             };
             let Some(v) = check_value(scope, &vs, pre) else {

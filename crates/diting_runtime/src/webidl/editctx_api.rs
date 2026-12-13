@@ -392,30 +392,17 @@ unsafe extern "C" fn cb_editctx_update_char_bounds(info: *const FunctionCallback
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let ak = v8::String::new(scope, "Array").unwrap();
-    let Some(arr_ctor) = global
-        .get(scope, ak.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
+    let Some(list) = super::blob_form_d1e::collect_iterable(scope, args.get(1)) else {
         return;
     };
-    let Some(list_v) = call_method(scope, arr_ctor, "from", &[args.get(1)]) else {
-        return;
-    };
-    let Ok(list) = Local::<v8::Array>::try_from(list_v) else {
-        return;
-    };
-    let copied = v8::Array::new(scope, list.length() as i32);
-    for i in 0..list.length() {
-        let Some(r) = list.get_index(scope, i) else {
-            return;
-        };
+    let copied = v8::Array::new(scope, list.len() as i32);
+    for (i, r) in list.into_iter().enumerate() {
         if !is_instance_of_global(scope, global, r, "DOMRect") {
             fail(scope, "Failed to convert value to 'DOMRect'.", Some(PRE));
             return;
         }
         if let Some(c) = copy_dom_rect(scope, global, r) {
-            copied.set_index(scope, i, c);
+            copied.set_index(scope, i as u32, c);
         }
     }
     let rk = v8::String::new(scope, "characterBoundsRangeStart").unwrap();
@@ -734,27 +721,14 @@ unsafe extern "C" fn cb_tfue_ctor(info: *const FunctionCallbackInfo) {
             return;
         };
         if !raw.is_undefined() {
-            let ak = v8::String::new(scope, "Array").unwrap();
-            let Some(arr_ctor) = global
-                .get(scope, ak.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
-            let Some(list_v) = call_method(scope, arr_ctor, "from", &[raw]) else {
-                return;
-            };
-            let Ok(list) = Local::<v8::Array>::try_from(list_v) else {
+            let Some(list) = super::blob_form_d1e::collect_iterable(scope, raw) else {
                 return;
             };
             let ik = v8::String::new(scope, "__diting_isTextFormat").unwrap();
             let is_tf = global
                 .get(scope, ik.into())
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-            for i in 0..list.length() {
-                let Some(f) = list.get_index(scope, i) else {
-                    return;
-                };
+            for (i, f) in list.into_iter().enumerate() {
                 let ok = is_tf
                     .and_then(|fn_v| fn_v.call(scope, global.into(), &[f]))
                     .map(|r| r.boolean_value(scope))
@@ -769,7 +743,7 @@ unsafe extern "C" fn cb_tfue_ctor(info: *const FunctionCallbackInfo) {
                     );
                     return;
                 }
-                formats.set_index(scope, i, f);
+                formats.set_index(scope, i as u32, f);
             }
         }
     }

@@ -301,19 +301,10 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
             return;
         };
         if !v.is_undefined() {
-            let ak = v8::String::new(scope, "Array").unwrap();
-            let Some(arr_ctor) = global
-                .get(scope, ak.into())
-                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-            else {
+            let Some(items) = super::blob_form_d1e::collect_iterable(scope, v) else {
                 return;
             };
-            let Some(from_res) = call_method(scope, arr_ctor, "from", &[v]) else {
-                return;
-            };
-            if let Ok(a) = Local::<v8::Array>::try_from(from_res) {
-                actions_len = a.length();
-            }
+            actions_len = items.len() as u32;
         }
 
         let k = v8::String::new(scope, "badge").unwrap();
@@ -443,25 +434,14 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
                 false
             };
             if is_iter {
-                let ak = v8::String::new(scope, "Array").unwrap();
-                let Some(arr_ctor) = global
-                    .get(scope, ak.into())
-                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                else {
+                let Some(items) = super::blob_form_d1e::collect_iterable(scope, v) else {
                     return;
                 };
-                let Some(from_res) = call_method(scope, arr_ctor, "from", &[v]) else {
-                    return;
-                };
-                if let Ok(a) = Local::<v8::Array>::try_from(from_res) {
-                    for i in 0..a.length() {
-                        if let Some(el) = a.get_index(scope, i) {
-                            let Some(u) = unsigned_long(scope, el, &rd("vibrate")) else {
-                                return;
-                            };
-                            pat.push(u as u32);
-                        }
-                    }
+                for el in items {
+                    let Some(u) = unsigned_long(scope, el, &rd("vibrate")) else {
+                        return;
+                    };
+                    pat.push(u as u32);
                 }
             } else {
                 let Some(u) = unsigned_long(scope, v, &rd("vibrate")) else {

@@ -619,20 +619,20 @@ fn make_transition<'s>(
             if let Some(tv) =
                 get_prop(scope, uo, "types").filter(|v| !v.is_null_or_undefined() && !v.is_string())
             {
-                if let Some(arr_ctor) = get_prop(scope, global, "Array")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                let mut collected = Vec::new();
                 {
-                    if let Some(items) = call_method(scope, arr_ctor, "from", &[tv])
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
-                        for i in 0..items.length() {
-                            if let Some(it) = items.get_index(scope, i) {
-                                let s = it.to_rust_string_lossy(scope);
-                                let sv = v8_str(scope, &s);
-                                let _ = types.add(scope, sv.into());
-                            }
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(items) = super::blob_form_d1e::collect_iterable(tc, tv) {
+                        for it in items {
+                            collected.push(it.to_rust_string_lossy(tc));
                         }
+                    } else {
+                        tc.reset();
                     }
+                }
+                for s in collected {
+                    let sv = v8_str(scope, &s);
+                    let _ = types.add(scope, sv.into());
                 }
             }
         }

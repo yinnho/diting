@@ -464,32 +464,35 @@ pub(super) fn read_usages_arg<'s>(
     if val.is_null_or_undefined() {
         return Ok(Vec::new());
     }
-    let global = scope.get_current_context().global(scope);
-    let Some(ac) =
-        get_prop(scope, global, "Array").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return Ok(Vec::new());
-    };
-    let arr_v = {
+    let collected = {
         v8::tc_scope!(let tc, scope);
-        match call_method(tc, ac, "from", &[val]) {
-            Some(v) if !tc.has_caught() => Ok(v),
+        match super::blob_form_d1e::collect_iterable(tc, val) {
+            Some(items) if !tc.has_caught() => {
+                let mut out = Vec::with_capacity(items.len());
+                let mut err_g: Option<v8::Global<v8::Value>> = None;
+                for el in items {
+                    match val_to_str(tc, el) {
+                        Ok(s) => out.push(s),
+                        Err(e) => {
+                            err_g = Some(v8::Global::new(tc, e));
+                            break;
+                        }
+                    }
+                }
+                match err_g {
+                    Some(g) => Err(g),
+                    None => Ok(out),
+                }
+            }
             _ => {
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                let g = v8::Global::new(tc, ex);
                 tc.reset();
-                Err(ex)
+                Err(g)
             }
         }
-    }?;
-    let mut out = Vec::new();
-    if let Ok(arr) = Local::<v8::Array>::try_from(arr_v) {
-        for i in 0..arr.length() {
-            if let Some(el) = arr.get_index(scope, i) {
-                out.push(val_to_str(scope, el)?);
-            }
-        }
-    }
-    Ok(out)
+    };
+    collected.map_err(|g| v8::Local::new(scope, g))
 }
 
 // ============================================================================

@@ -3,7 +3,7 @@
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
 use super::audio_nodes_d1n::def_acc_on;
-use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, wm_get, RawCb};
 use super::idb_cursor_d1p::{idb_idx_rows, idb_list, idb_open_cursor, idb_query_args};
 use super::idb_keys_d1p::{
@@ -372,23 +372,14 @@ unsafe extern "C" fn cb_db_transaction(info: *const FunctionCallbackInfo) {
             .get(scope, sym_it.into())
             .is_some_and(|v| v.is_function());
         if has_it {
-            if let Some(ac) =
-                get_prop(scope, global, "Array").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let Some(arr_v) = call_method(scope, ac, "from", &[so.into()]) else {
+            let Some(items) = super::blob_form_d1e::collect_iterable(scope, so.into()) else {
+                return;
+            };
+            for el in items {
+                let Some(s) = js_to_string(scope, el) else {
                     return;
                 };
-                if let Ok(arr) = Local::<v8::Array>::try_from(arr_v) {
-                    for i in 0..arr.length() {
-                        let el = arr
-                            .get_index(scope, i)
-                            .unwrap_or_else(|| v8::undefined(scope).into());
-                        let Some(s) = js_to_string(scope, el) else {
-                            return;
-                        };
-                        names.push(s);
-                    }
-                }
+                names.push(s);
             }
         } else {
             let Some(s) = js_to_string(scope, sn_arg) else {

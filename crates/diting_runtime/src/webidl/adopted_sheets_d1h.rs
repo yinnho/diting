@@ -749,8 +749,9 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
     let prev_items: Vec<Local<v8::Value>> = get_prop(scope, owner, "_adoptedStyleSheets")
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         .map(|a| {
-            let mut v = Vec::with_capacity(a.length() as usize);
-            for i in 0..a.length() {
+            let capped = a.length().min(65_536);
+            let mut v = Vec::with_capacity(capped.min(1024) as usize);
+            for i in 0..capped {
                 if let Some(el) = a.get_index(scope, i) {
                     v.push(el);
                 }

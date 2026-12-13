@@ -12,7 +12,7 @@ use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
     wm_set, RawCb,
 };
-use super::value_families::{call_method, define_method_on, push_hide_list};
+use super::value_families::{define_method_on, push_hide_list};
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
 };
@@ -72,28 +72,15 @@ unsafe extern "C" fn cb_ce_capture(info: *const FunctionCallbackInfo) {
             return;
         };
         if !oa.is_undefined() {
-            let global = scope.get_current_context().global(scope);
-            let ak = v8::String::new(scope, "Array").unwrap();
-            let sk = v8::String::new(scope, "String").unwrap();
-            let (Some(arr_ctor), Some(str_fn)) = (
-                global
-                    .get(scope, ak.into())
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                global.get(scope, sk.into()),
-            ) else {
-                return;
-            };
-            let Some(from_v) = call_method(scope, arr_ctor, "from", &[oa, str_fn]) else {
-                return;
-            };
-            let Ok(from_arr) = Local::<v8::Array>::try_from(from_v) else {
+            let Some(items) = super::blob_form_d1e::collect_iterable(scope, oa) else {
                 return;
             };
             let obs_set = v8::Set::new(scope);
-            for i in 0..from_arr.length() {
-                if let Some(item) = from_arr.get_index(scope, i) {
-                    let _ = obs_set.add(scope, item);
-                }
+            for item in items {
+                let Some(s) = item.to_string(scope) else {
+                    return;
+                };
+                let _ = obs_set.add(scope, s.into());
             }
             if obs_set.size() > 0 {
                 let entry = v8::Array::new(scope, 2);

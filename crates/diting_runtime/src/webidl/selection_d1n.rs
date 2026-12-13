@@ -392,20 +392,11 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                                 );
                                 return;
                             }
-                            let Some(arr_ctor) = get_prop(scope, global, "Array")
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            let Some(items) = super::blob_form_d1e::collect_iterable(scope, sr)
                             else {
                                 return;
                             };
-                            let Some(arr) = call_method(scope, arr_ctor, "from", &[sr])
-                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                            else {
-                                return;
-                            };
-                            for i in 0..arr.length() {
-                                let item = arr
-                                    .get_index(scope, i)
-                                    .unwrap_or_else(|| v8::undefined(scope).into());
+                            for item in items {
                                 if !is_instance_of_global(scope, global, item, "ShadowRoot") {
                                     throw_type_error(
                                         scope,

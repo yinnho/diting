@@ -781,18 +781,10 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let Some(arr_ctor) = get_prop(scope, global, "Array")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(items) = super::blob_form_d1e::collect_iterable(scope, bufs) else {
                 return;
             };
-            let Some(arr_val) = call_method(scope, arr_ctor, "from", &[bufs]) else {
-                return;
-            };
-            let Ok(arr) = Local::<v8::Array>::try_from(arr_val) else {
-                return;
-            };
-            let len = arr.length();
+            let len = items.len();
             if len == 0 {
                 set_err(scope, xst, 1282);
                 return;
@@ -801,10 +793,7 @@ unsafe extern "C" fn cb_gl_ext_call(info: *const FunctionCallbackInfo) {
                 set_err(scope, xst, 1280);
                 return;
             }
-            let e = arr
-                .get_index(scope, 0)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+            let e = items[0].uint32_value(scope).unwrap_or(0);
             if e != 1029 && e != 0 {
                 set_err(scope, xst, 1282);
             }

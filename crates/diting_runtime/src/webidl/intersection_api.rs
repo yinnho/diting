@@ -743,25 +743,9 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
                         })
                         .is_some_and(|f| f.is_function());
                     if is_iter {
-                        let ak = v8::String::new(scope, "Array").unwrap();
-                        let Some(arr_ctor) = global
-                            .get(scope, ak.into())
-                            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-                        else {
+                        let Some(out) = super::blob_form_d1e::collect_iterable(scope, v) else {
                             return;
                         };
-                        let Some(from_v) = call_method(scope, arr_ctor, "from", &[v]) else {
-                            return;
-                        };
-                        let Ok(a) = Local::<v8::Array>::try_from(from_v) else {
-                            return;
-                        };
-                        let mut out = Vec::with_capacity(a.length() as usize);
-                        for i in 0..a.length() {
-                            if let Some(el) = a.get_index(scope, i) {
-                                out.push(el);
-                            }
-                        }
                         out
                     } else {
                         vec![v]
