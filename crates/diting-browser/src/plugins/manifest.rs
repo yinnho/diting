@@ -11,6 +11,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 5000;
+pub const MAX_STARTUP_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -335,6 +336,15 @@ pub fn validate_manifest(
         let digest = Sha256::digest(&bytes);
         digest[..6].iter().map(|b| format!("{b:02x}")).collect()
     });
+
+    if manifest.startup_timeout_ms == 0 {
+        manifest.startup_timeout_ms = DEFAULT_STARTUP_TIMEOUT_MS;
+    } else if manifest.startup_timeout_ms > MAX_STARTUP_TIMEOUT_MS {
+        return Err(format!(
+            "plugin '{}': startup_timeout_ms {} exceeds max {}",
+            manifest.id, manifest.startup_timeout_ms, MAX_STARTUP_TIMEOUT_MS
+        ));
+    }
 
     for route in &mut manifest.routes {
         if !route.path.starts_with('/') {

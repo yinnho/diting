@@ -252,7 +252,7 @@ async fn stream_io(
         return Err(Failure::from("Invalid stream handle"));
     };
     let start = offset.unwrap_or(*cursor).min(bytes.len());
-    let end = (start + size).min(bytes.len());
+    let end = start.saturating_add(size).min(bytes.len());
     let chunk = &bytes[start..end];
     *cursor = end;
     let eof = end >= bytes.len();

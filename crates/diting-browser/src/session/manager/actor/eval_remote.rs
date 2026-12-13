@@ -115,11 +115,15 @@ impl SessionActor {
             &mut self.console_subs,
         );
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        let now0 = Instant::now();
+        let deadline = now0
+            .checked_add(Duration::from_millis(timeout_ms.min(86_400_000)))
+            .unwrap_or(now0);
         self.pending_awaits.push(PendingAwait {
             id: await_id,
             realm_id,
             return_by_value,
-            deadline: Instant::now() + Duration::from_millis(timeout_ms),
+            deadline,
             reply,
         });
         None

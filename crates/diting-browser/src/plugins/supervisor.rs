@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -324,8 +324,15 @@ impl PluginManager {
             });
         }
 
-        let deadline =
-            Instant::now() + Duration::from_millis(slot.spec.manifest.startup_timeout_ms);
+        let startup_ms = slot
+            .spec
+            .manifest
+            .startup_timeout_ms
+            .min(super::manifest::MAX_STARTUP_TIMEOUT_MS);
+        let now0 = Instant::now();
+        let deadline = now0
+            .checked_add(Duration::from_millis(startup_ms))
+            .unwrap_or(now0);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
                 slot.record_exit_status(status).await;
@@ -434,8 +441,12 @@ async fn probe_health(port: u16, token: &str, expected_id: &str) -> bool {
     if !resp.status().is_success() {
         return false;
     }
-    let Ok(Ok(collected)) =
-        tokio::time::timeout(Duration::from_millis(500), resp.into_body().collect()).await
+    const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
+    let Ok(Ok(collected)) = tokio::time::timeout(
+        Duration::from_millis(500),
+        Limited::new(resp.into_body(), MAX_HEALTH_BODY_BYTES).collect(),
+    )
+    .await
     else {
         return false;
     };

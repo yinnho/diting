@@ -25,13 +25,30 @@ pub(super) async fn print_to_pdf(
     }
     let paper_w_in = optional_number(params, "paperWidth")?.unwrap_or(8.5);
     let paper_h_in = optional_number(params, "paperHeight")?.unwrap_or(11.0);
-    if paper_w_in <= 0.0 || paper_h_in <= 0.0 {
+    if !paper_w_in.is_finite()
+        || !paper_h_in.is_finite()
+        || paper_w_in <= 0.0
+        || paper_h_in <= 0.0
+        || paper_w_in > 1_000.0
+        || paper_h_in > 1_000.0
+    {
         return Err(invalid("paperWidth and paperHeight must be positive"));
     }
     let margin_top = optional_number(params, "marginTop")?.unwrap_or(0.4);
     let margin_bottom = optional_number(params, "marginBottom")?.unwrap_or(0.4);
-    let _margin_left = optional_number(params, "marginLeft")?.unwrap_or(0.4);
-    let _margin_right = optional_number(params, "marginRight")?.unwrap_or(0.4);
+    let margin_left = optional_number(params, "marginLeft")?.unwrap_or(0.4);
+    let margin_right = optional_number(params, "marginRight")?.unwrap_or(0.4);
+    if !margin_top.is_finite()
+        || !margin_bottom.is_finite()
+        || !margin_left.is_finite()
+        || !margin_right.is_finite()
+        || margin_top < 0.0
+        || margin_bottom < 0.0
+        || margin_left < 0.0
+        || margin_right < 0.0
+    {
+        return Err(invalid("margins must be non-negative"));
+    }
     let page_ranges = optional_string(params, "pageRanges")?.unwrap_or("");
     let transfer_mode = optional_string(params, "transferMode")?.unwrap_or("ReturnAsBase64");
 

@@ -758,3 +758,24 @@ server.serve_forever()
 
     mgr.shutdown_all().await;
 }
+
+#[test]
+fn round33_manifest_bounds_startup_timeout_ms() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut m: PluginManifest = serde_json::from_value(json!({
+        "protocol_version": 1,
+        "id": "demo_timeout",
+        "version": "0.1.0",
+        "command": "echo",
+        "startup_timeout_ms": u64::MAX
+    }))
+    .unwrap();
+    assert!(validate_manifest(m.clone(), tmp.path(), None).is_err());
+
+    m.startup_timeout_ms = 0;
+    let loaded = validate_manifest(m, tmp.path(), None).unwrap();
+    assert_eq!(
+        loaded.manifest.startup_timeout_ms,
+        super::manifest::DEFAULT_STARTUP_TIMEOUT_MS
+    );
+}

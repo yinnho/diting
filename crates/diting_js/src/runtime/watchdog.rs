@@ -249,6 +249,13 @@ pub(super) fn watchdog_terminate(handle: &IsolateHandle) {
 /// `stale` (the runtime's `stale_termination` flag) is set at the instant of
 /// firing — BEFORE `terminate_execution()` — so `run_event_loop`'s poll-boundary
 /// heal can tell a pending termination from V8 internals it cannot observe.
+const MAX_WATCHDOG_DURATION: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+fn safe_deadline(base: std::time::Instant, dur: std::time::Duration) -> std::time::Instant {
+    let clamped = dur.min(MAX_WATCHDOG_DURATION);
+    base.checked_add(clamped).unwrap_or(base)
+}
+
 pub fn spawn_watchdog(
     handle: IsolateHandle,
     budget: std::time::Duration,
@@ -291,7 +298,7 @@ pub fn spawn_watchdog(
         let mut cancelled = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut deadline = base + budget;
+        let mut deadline = safe_deadline(base, budget);
         loop {
             // Check first: stop() may have set this (and notified into the void)
             // before this thread even started, which happens constantly for fast
@@ -304,7 +311,7 @@ pub fn spawn_watchdog(
             let mut remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 let p = pushed_c.load(std::sync::atomic::Ordering::SeqCst);
-                let later = base + std::time::Duration::from_nanos(p);
+                let later = safe_deadline(base, std::time::Duration::from_nanos(p));
                 if p != 0 && later > deadline {
                     deadline = later;
                     remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -558,7 +565,8 @@ impl WatchdogToken {
     /// one-shot wall-clock budget into "this long of CONTINUOUS work": the
     /// eval patience watchdog is pushed at every pump tick (#69).
     pub fn push_deadline(&self, from_now: std::time::Duration) {
-        let at = (std::time::Instant::now() + from_now).saturating_duration_since(self.base);
+        let at =
+            safe_deadline(std::time::Instant::now(), from_now).saturating_duration_since(self.base);
         let nanos = u64::try_from(at.as_nanos()).unwrap_or(u64::MAX).max(1);
         self.pushed
             .fetch_max(nanos, std::sync::atomic::Ordering::SeqCst);
@@ -590,7 +598,8 @@ impl super::JsRuntime {
     /// already waits that long, so a legitimate long synchronous script must
     /// not be killed earlier than the budget its caller explicitly set.
     pub(crate) fn eval_watchdog_duration(await_budget_ms: u64) -> std::time::Duration {
-        std::time::Duration::from_millis(await_budget_ms).max(std::time::Duration::from_secs(10))
+        std::time::Duration::from_millis(await_budget_ms)
+            .clamp(std::time::Duration::from_secs(10), MAX_WATCHDOG_DURATION)
     }
 
     /// Arm a hard wall-clock backstop on synchronous V8 work. A page stuck in a
@@ -1031,6 +1040,18 @@ mod cancel_grace_tests {
             began.elapsed() < std::time::Duration::from_millis(40),
             "ten healthy watchdog cancels took {:?}",
             began.elapsed()
+        );
+    }
+
+    #[test]
+    fn round33_watchdog_deadline_and_eval_duration_clamp_u64_max() {
+        let now = std::time::Instant::now();
+        let d = safe_deadline(now, std::time::Duration::MAX);
+        assert!(d >= now);
+        assert!(d.duration_since(now) <= MAX_WATCHDOG_DURATION);
+        assert_eq!(
+            super::super::JsRuntime::eval_watchdog_duration(u64::MAX),
+            MAX_WATCHDOG_DURATION
         );
     }
 }

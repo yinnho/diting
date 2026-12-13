@@ -104,8 +104,25 @@ fn queue_task(key: usize, task: v8::Task) {
     queue(QueuedTask { task, due: None }, key);
 }
 
+/// Maximum delayed-task horizon accepted from V8 (1 year). Prevents
+/// `Duration::from_secs_f64` and `Instant::now() + ...` from panicking across
+/// the `extern "C"` V8 Platform boundary on `+Inf` or astronomical delays.
+const MAX_DELAYED_TASK_SECS: f64 = 365.0 * 86_400.0;
+
+fn safe_delayed_due(now: Instant, delay_in_seconds: f64) -> Instant {
+    let secs = if delay_in_seconds.is_finite() && delay_in_seconds > 0.0 {
+        delay_in_seconds.min(MAX_DELAYED_TASK_SECS)
+    } else if delay_in_seconds.is_infinite() && delay_in_seconds.is_sign_positive() {
+        MAX_DELAYED_TASK_SECS
+    } else {
+        0.0
+    };
+    let dur = std::time::Duration::from_secs_f64(secs);
+    now.checked_add(dur).unwrap_or(now)
+}
+
 fn queue_delayed(key: usize, task: v8::Task, delay_in_seconds: f64) {
-    let due = Instant::now() + std::time::Duration::from_secs_f64(delay_in_seconds.max(0.0));
+    let due = safe_delayed_due(Instant::now(), delay_in_seconds);
     queue(
         QueuedTask {
             task,
@@ -224,4 +241,28 @@ pub(crate) fn has_pending(entry: &ForegroundEntry) -> bool {
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .any(|qt| qt.due.is_none_or(|d| d <= now))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_delayed_due_never_panics_on_non_finite_or_huge_delays() {
+        let now = Instant::now();
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -10.0,
+            1e30,
+            f64::MAX,
+        ] {
+            let due = safe_delayed_due(now, bad);
+            assert!(due >= now);
+        }
+        assert_eq!(safe_delayed_due(now, -5.0), now);
+        assert_eq!(safe_delayed_due(now, f64::NAN), now);
+        assert!(safe_delayed_due(now, 5.0) > now);
+    }
 }

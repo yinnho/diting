@@ -46,6 +46,14 @@ fn modifier_flags(modifiers: u64) -> (bool, bool, bool, bool) {
 // so the JS lives here rather than duplicated per layer. `modifiers` is the
 // CDP Input.Modifier bitfield (Alt=1, Ctrl=2, Meta=4, Shift=8).
 
+fn js_coord(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v}")
+    } else {
+        "NaN".to_string()
+    }
+}
+
 pub(crate) fn mouse_down_js(
     x: f64,
     y: f64,
@@ -55,6 +63,7 @@ pub(crate) fn mouse_down_js(
     modifiers: u64,
 ) -> String {
     let (alt_key, ctrl_key, meta_key, shift_key) = modifier_flags(modifiers);
+    let (x, y) = (js_coord(x), js_coord(y));
     format!(
         "(function() {{\
             if ({button_code} === 0 && globalThis.__diting_scrollbarMouseDown && globalThis.__diting_scrollbarMouseDown({x},{y})) {{\
@@ -91,6 +100,7 @@ pub(crate) fn mouse_down_js(
 
 pub(crate) fn mouse_move_js(x: f64, y: f64, buttons: u64, modifiers: u64) -> String {
     let (alt_key, ctrl_key, meta_key, shift_key) = modifier_flags(modifiers);
+    let (x, y) = (js_coord(x), js_coord(y));
     format!(
         "(function() {{\
             var cap = globalThis.__diting_pointerCaptureFor ? globalThis.__diting_pointerCaptureFor(1) : null;\
@@ -124,6 +134,7 @@ pub(crate) fn mouse_up_js(
     modifiers: u64,
 ) -> String {
     let (alt_key, ctrl_key, meta_key, shift_key) = modifier_flags(modifiers);
+    let (x, y) = (js_coord(x), js_coord(y));
     format!(
         "(function() {{\
             var cap = globalThis.__diting_pointerCaptureFor ? globalThis.__diting_pointerCaptureFor(1) : null;\
@@ -202,6 +213,7 @@ pub(crate) async fn click_xy(
 
 const MAX_DRAG_STEPS: u32 = 1_000;
 const MAX_DRAG_DELAY_MS: u64 = 5_000;
+const MAX_TOTAL_DRAG_MS: u64 = 30_000;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn drag_xy(
@@ -219,6 +231,7 @@ pub(crate) async fn drag_xy(
     eval_interaction(page, INPUT_HELPERS).map_err(|e| format!("helpers: {e}"))?;
     eval_interaction(page, &mouse_down_js(from_x, from_y, 0, 1, 1, 0))
         .map_err(|e| format!("mouse_down: {e}"))?;
+    let mut slept_ms: u64 = 0;
     if humanize {
         let plan = humanized_drag_plan(
             from_x,
@@ -230,20 +243,27 @@ pub(crate) async fn drag_xy(
             &mut XorShift64::from_entropy(),
         );
         for pt in &plan.points {
-            if pt.delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(pt.delay_ms)).await;
+            let sleep_for = pt.delay_ms.min(MAX_TOTAL_DRAG_MS.saturating_sub(slept_ms));
+            if sleep_for > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(sleep_for)).await;
+                slept_ms = slept_ms.saturating_add(sleep_for);
             }
             eval_interaction(page, &mouse_move_js(pt.x, pt.y, 1, 0))
                 .map_err(|e| format!("mouse_move: {e}"))?;
         }
-        if plan.settle_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(plan.settle_ms)).await;
+        let settle_for = plan
+            .settle_ms
+            .min(MAX_TOTAL_DRAG_MS.saturating_sub(slept_ms));
+        if settle_for > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(settle_for)).await;
         }
     } else {
         let n = steps as f64;
         for i in 1..=steps {
-            if delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            let sleep_for = delay_ms.min(MAX_TOTAL_DRAG_MS.saturating_sub(slept_ms));
+            if sleep_for > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(sleep_for)).await;
+                slept_ms = slept_ms.saturating_add(sleep_for);
             }
             let k = i as f64 / n;
             let x = from_x + (to_x - from_x) * k;
@@ -310,11 +330,11 @@ pub(super) fn humanized_drag_plan(
 ) -> DragPlan {
     let dx = to_x - from_x;
     let dy = to_y - from_y;
-    let dist = (dx * dx + dy * dy).sqrt();
-    let (ux, uy) = if dist > f64::EPSILON {
-        (dx / dist, dy / dist)
+    let dist = dx.hypot(dy);
+    let (ux, uy, dist) = if dist.is_finite() && dist > f64::EPSILON {
+        (dx / dist, dy / dist, dist)
     } else {
-        (1.0, 0.0)
+        (1.0, 0.0, 0.0)
     };
     let (px, py) = (-uy, ux);
     let mean = mean_ms.min(MAX_DRAG_DELAY_MS) as f64;
@@ -645,5 +665,25 @@ mod tests {
             plan.points.len()
         );
         assert!(plan.points.iter().all(|p| p.delay_ms <= 60_000));
+    }
+
+    #[test]
+    fn round33_mouse_js_never_emits_bare_inf_and_drag_handles_huge_coords() {
+        for js in [
+            mouse_down_js(f64::INFINITY, f64::NEG_INFINITY, 0, 1, 1, 0),
+            mouse_move_js(f64::NAN, f64::INFINITY, 1, 0),
+            mouse_up_js(f64::NEG_INFINITY, 0.0, 0, 1, 0),
+        ] {
+            assert!(!js.contains("inf"), "must not emit bare Rust inf: {js}");
+            assert!(js.contains("NaN"), "non-finite coord maps to NaN: {js}");
+        }
+        let mut rng = XorShift64(7);
+        let plan = humanized_drag_plan(-1e308, 0.0, 1e308, 0.0, 5, 10, &mut rng);
+        assert!(
+            plan.points
+                .iter()
+                .all(|p| p.x.is_finite() && p.y.is_finite()),
+            "overflowing delta must not produce NaN drag waypoints"
+        );
     }
 }

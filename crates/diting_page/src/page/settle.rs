@@ -205,7 +205,10 @@ impl Page {
         if max_ms == 0 {
             return;
         }
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(max_ms);
+        let now0 = tokio::time::Instant::now();
+        let deadline = now0
+            .checked_add(tokio::time::Duration::from_millis(max_ms.min(86_400_000)))
+            .unwrap_or(now0);
         let mut first_pass = true;
         loop {
             if self.has_pending_navigation() {
@@ -287,7 +290,10 @@ impl Page {
         if tail == 0 {
             return;
         }
-        let cap = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tail);
+        let now0 = tokio::time::Instant::now();
+        let cap = now0
+            .checked_add(tokio::time::Duration::from_millis(tail.min(86_400_000)))
+            .unwrap_or(now0);
         let quiet_target = tokio::time::Duration::from_millis(NETWORK_IDLE_QUIET_WINDOW_MS);
         let mut observed_activity_epoch: Option<u64> = None;
         let mut quiet_since: Option<tokio::time::Instant> = None;
@@ -417,7 +423,10 @@ impl Page {
         if tail == 0 {
             return;
         }
-        let cap = tokio::time::Instant::now() + tokio::time::Duration::from_millis(tail);
+        let now0 = tokio::time::Instant::now();
+        let cap = now0
+            .checked_add(tokio::time::Duration::from_millis(tail.min(86_400_000)))
+            .unwrap_or(now0);
         let base_window_ms = mode.base_window_ms();
         let runtime_window_ms = mode.runtime_window_ms();
         let slice_ms = mode.poll_slice_ms();

@@ -20,7 +20,11 @@ impl Page {
         if ms == 0 {
             return;
         }
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(ms);
+        let clamped_ms = ms.min(86_400_000);
+        let now0 = tokio::time::Instant::now();
+        let deadline = now0
+            .checked_add(tokio::time::Duration::from_millis(clamped_ms))
+            .unwrap_or(now0);
         if self.busy_frozen {
             // Token-bucket weighting of the command probe (11f). The probe
             // used to lift the freeze outright until the trailing window

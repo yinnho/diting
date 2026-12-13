@@ -1251,7 +1251,7 @@ pub(super) fn op_fetch_url_sync(
     let abandon_url = deps.url.clone();
     let abandon_method = deps.method.clone();
     let abandon_started = deps.started_unix;
-    let mut timeout_ms = sync_xhr_timeout_ms();
+    let mut timeout_ms = sync_xhr_timeout_ms().min(86_400_000);
     if let Some(cap) = timeout_cap_ms {
         timeout_ms = timeout_ms.min(cap);
     }

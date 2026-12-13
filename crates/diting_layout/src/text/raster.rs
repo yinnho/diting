@@ -452,45 +452,71 @@ impl FontBook {
                     else {
                         continue;
                     };
-                    let ox = pen_x.round() as i64 + img.placement.left as i64;
-                    let oy = (baseline + dy).round() as i64 - img.placement.top as i64;
-                    let color_px = matches!(img.content, Content::Color)
-                        && color_layer.as_ref().is_some_and(|l| !l.is_empty());
-                    for gy in 0..img.placement.height as i64 {
-                        let Some(ty) = (oy + gy)
-                            .checked_sub(0)
-                            .and_then(|v| usize::try_from(v).ok())
+                    if !pen_x.is_finite() || !baseline.is_finite() || !dy.is_finite() {
+                        continue;
+                    }
+                    let Some(ox) = (pen_x.round() as i64).checked_add(img.placement.left as i64)
+                    else {
+                        continue;
+                    };
+                    let Some(oy) =
+                        ((baseline + dy).round() as i64).checked_sub(img.placement.top as i64)
+                    else {
+                        continue;
+                    };
+                    let is_color = matches!(img.content, Content::Color);
+                    let gw = img.placement.width as usize;
+                    let gh = img.placement.height as usize;
+                    let px_stride = if is_color { 4usize } else { 1usize };
+                    let expected_len = gw.checked_mul(gh).and_then(|n| n.checked_mul(px_stride));
+                    if expected_len.is_none_or(|need| img.data.len() < need) {
+                        continue;
+                    }
+                    let color_px = is_color
+                        && color_layer
+                            .as_ref()
+                            .is_some_and(|l| l.len() >= width * height * 4);
+                    for gy in 0..gh as i64 {
+                        let Some(ty) = oy.checked_add(gy).and_then(|v| usize::try_from(v).ok())
                         else {
                             continue;
                         };
                         if ty >= height {
                             continue;
                         }
-                        for gx in 0..img.placement.width as i64 {
-                            let Some(tx) = usize::try_from(ox + gx).ok() else {
+                        let row_base = (gy as usize) * gw;
+                        for gx in 0..gw as i64 {
+                            let Some(tx) = ox.checked_add(gx).and_then(|v| usize::try_from(v).ok())
+                            else {
                                 continue;
                             };
                             if tx >= width {
                                 continue;
                             }
+                            let src_px = row_base + gx as usize;
                             if color_px {
-                                let si = ((gy * img.placement.width as i64 + gx) * 4) as usize;
+                                let si = src_px * 4;
                                 let a = img.data[si + 3];
                                 if a == 0 {
                                     continue;
                                 }
                                 let di = (ty * width + tx) * 4;
-                                let layer = color_layer.as_mut().unwrap();
-                                if a >= layer[di + 3] {
-                                    layer[di..di + 4].copy_from_slice(&[
-                                        img.data[si],
-                                        img.data[si + 1],
-                                        img.data[si + 2],
-                                        a,
-                                    ]);
+                                if let Some(layer) = color_layer.as_deref_mut() {
+                                    if a >= layer[di + 3] {
+                                        layer[di..di + 4].copy_from_slice(&[
+                                            img.data[si],
+                                            img.data[si + 1],
+                                            img.data[si + 2],
+                                            a,
+                                        ]);
+                                    }
                                 }
                             } else {
-                                let cov = img.data[(gy * img.placement.width as i64 + gx) as usize];
+                                let cov = if is_color {
+                                    img.data[src_px * 4 + 3]
+                                } else {
+                                    img.data[src_px]
+                                };
                                 let slot = &mut alpha[ty * width + tx];
                                 *slot = (*slot).max(cov);
                             }

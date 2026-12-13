@@ -181,10 +181,48 @@ impl Default for TimelineVideoOptions {
 /// Audio bodies get their own, larger cap — a three-minute 128 kbps MP3 is
 /// already ~2.8 MB, so the image cap would reject ordinary music files.
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NARRATION_CLIPS: usize = 32;
 const AUDIO_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// Inline SRT cap: subtitle text is kilobytes; anything past this is a
 /// caller bug, not a track.
 const MAX_SUBTITLE_BYTES: usize = 64 * 1024;
+
+/// RAII cleanup for temp files staged during a video render so early errors
+/// (subtitle validation, ffmpeg spawn failure, mid-render error) never leak
+/// multi-MB temp audio/mp4/srt artifacts in `std::env::temp_dir()`.
+struct TempFilesGuard(Vec<std::path::PathBuf>);
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn sanitize_audio_volume(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 2.0)
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_clip_delay_ms(start_secs: f64, total_secs: f64) -> u64 {
+    if !start_secs.is_finite() || start_secs <= 0.0 {
+        return 0;
+    }
+    (start_secs.min(total_secs) * 1000.0).round() as u64
+}
+
+fn sanitize_subtitle_lang(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
 
 /// Per-phase pump timings for the DITING_VIDEO_TRACE knob: where the
 /// frame budget goes — JS seek, band paint (any relayout inside
@@ -622,6 +660,14 @@ pub async fn render_timeline_video(
     let seq = PUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let out_path =
         std::env::temp_dir().join(format!("diting-pump-{}-{seq}.mp4", std::process::id()));
+    let mut temp_guard = TempFilesGuard(vec![out_path.clone()]);
+
+    if opts.narration.len() > MAX_NARRATION_CLIPS {
+        return Err(VideoError::AudioFetchFailed(format!(
+            "too many narration clips ({}, cap {MAX_NARRATION_CLIPS})",
+            opts.narration.len()
+        )));
+    }
 
     // Audio, when requested: BGM track plus narration clips all become the
     // same shape (fetched bytes + a place on the timeline), parked in temp
@@ -633,30 +679,29 @@ pub async fn render_timeline_video(
         audio_inputs.push((
             fetch_audio(page, &a.url).await?,
             0,
-            a.volume.clamp(0.0, 2.0),
+            sanitize_audio_volume(a.volume),
             a.loop_audio,
         ));
-        fade_out = (a.fade_out_secs.max(0.0) as f64).min(total);
+        if a.fade_out_secs.is_finite() {
+            fade_out = (a.fade_out_secs.max(0.0) as f64).min(total);
+        }
     }
     for clip in &opts.narration {
         audio_inputs.push((
             fetch_audio(page, &clip.url).await?,
-            (clip.start_secs.max(0.0) * 1000.0).round() as u64,
-            clip.volume.clamp(0.0, 2.0),
+            sanitize_clip_delay_ms(clip.start_secs, total),
+            sanitize_audio_volume(clip.volume),
             false,
         ));
     }
-    let audio_paths: Vec<std::path::PathBuf> = audio_inputs
-        .iter()
-        .enumerate()
-        .map(|(i, (bytes, ..))| {
-            let p =
-                std::env::temp_dir().join(format!("diting-pump-{}-{seq}.a{i}", std::process::id()));
-            std::fs::write(&p, bytes)
-                .map_err(|e| VideoError::AudioFetchFailed(format!("audio temp write: {e}")))
-                .map(|_| p)
-        })
-        .collect::<Result<_, _>>()?;
+    let mut audio_paths: Vec<std::path::PathBuf> = Vec::with_capacity(audio_inputs.len());
+    for (i, (bytes, ..)) in audio_inputs.iter().enumerate() {
+        let p = std::env::temp_dir().join(format!("diting-pump-{}-{seq}.a{i}", std::process::id()));
+        std::fs::write(&p, bytes)
+            .map_err(|e| VideoError::AudioFetchFailed(format!("audio temp write: {e}")))?;
+        temp_guard.0.push(p.clone());
+        audio_paths.push(p);
+    }
 
     // Subtitles, two layers from the same SRT: staged as the last input and
     // muxed as a soft mov_text track (a text codec ffmpeg carries natively —
@@ -693,6 +738,7 @@ pub async fn render_timeline_video(
                 std::env::temp_dir().join(format!("diting-pump-{}-{seq}.srt", std::process::id()));
             std::fs::write(&p, srt)
                 .map_err(|e| VideoError::SubtitleStaging(format!("subtitle temp write: {e}")))?;
+            temp_guard.0.push(p.clone());
             Ok(p)
         })
         .transpose()?;
@@ -797,7 +843,11 @@ pub async fn render_timeline_video(
                 .arg(format!("{}:s:0", 1 + audio_inputs.len()));
         }
         cmd.arg("-c:s").arg("mov_text");
-        if let Some(lang) = opts.subtitles_language.as_deref().filter(|l| !l.is_empty()) {
+        if let Some(lang) = opts
+            .subtitles_language
+            .as_deref()
+            .and_then(sanitize_subtitle_lang)
+        {
             cmd.arg("-metadata:s:s:0").arg(format!("language={lang}"));
         }
     }
@@ -846,41 +896,53 @@ pub async fn render_timeline_video(
     });
 
     let mut written: u32 = 0;
-    let t_send = Instant::now();
-    tx.send(first)
-        .map_err(|e| VideoError::FfmpegFailed(format!("writer died: {e}")))?;
-    phases.write += t_send.elapsed();
-    written += 1;
     let pump_wall = Instant::now();
-    for i in 1..frames {
-        let t = i as f64 / fps;
-        let (_, _, mut rgba) = seek_and_paint(page, viewport, t, &mut phases, &mut reuse).await?;
-        if let Some(fonts) = &hardsub_fonts {
-            hardsub.burn(&mut rgba, w, h, t, fonts);
-        }
+    let pump_res: Result<(), VideoError> = async {
         let t_send = Instant::now();
-        tx.send(rgba)
+        tx.send(first)
             .map_err(|e| VideoError::FfmpegFailed(format!("writer died: {e}")))?;
         phases.write += t_send.elapsed();
         written += 1;
+        for i in 1..frames {
+            let t = i as f64 / fps;
+            let (_, _, mut rgba) =
+                seek_and_paint(page, viewport, t, &mut phases, &mut reuse).await?;
+            if let Some(fonts) = &hardsub_fonts {
+                hardsub.burn(&mut rgba, w, h, t, fonts);
+            }
+            let t_send = Instant::now();
+            tx.send(rgba)
+                .map_err(|e| VideoError::FfmpegFailed(format!("writer died: {e}")))?;
+            phases.write += t_send.elapsed();
+            written += 1;
+        }
+        Ok(())
     }
+    .await;
     // Closing the channel drops the writer's stdin — ffmpeg's end-of-stream
-    // signal; the MP4 trailer lands in the temp file after that.
+    // signal; the MP4 trailer lands in the temp file after that. On pump error
+    // we also kill & reap ffmpeg so no zombie encoder outlives this call.
     drop(tx);
-    writer
+    let writer_res = writer
         .join()
-        .map_err(|_| VideoError::FfmpegFailed("writer panicked".into()))??;
+        .map_err(|_| VideoError::FfmpegFailed("writer panicked".into()));
+    if let Err(err) = pump_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = err_reader.join();
+        return Err(err);
+    }
+    if let Err(err) = writer_res.and_then(|r| r) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = err_reader.join();
+        return Err(err);
+    }
     let status = child
         .wait()
         .map_err(|e| VideoError::FfmpegFailed(e.to_string()))?;
     let mp4 = std::fs::read(&out_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&out_path);
-    for p in &audio_paths {
-        let _ = std::fs::remove_file(p);
-    }
-    if let Some(p) = &subtitles_path {
-        let _ = std::fs::remove_file(p);
-    }
+    drop(temp_guard);
     if !status.success() {
         let tail: String = err_reader
             .join()
@@ -1936,5 +1998,36 @@ html,body{margin:0;padding:0;width:800px;height:450px;background:#ffffff}
         };
         let err = render_timeline_video(&mut page, &opts).await.unwrap_err();
         assert!(matches!(err, VideoError::NoTimelines), "{err}");
+    }
+
+    #[test]
+    fn round33_video_sanitizers_and_temp_guard() {
+        assert_eq!(sanitize_audio_volume(f32::NAN), 1.0);
+        assert_eq!(sanitize_audio_volume(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_audio_volume(-1.0), 0.0);
+        assert_eq!(sanitize_audio_volume(9.0), 2.0);
+
+        assert_eq!(sanitize_clip_delay_ms(f64::NAN, 10.0), 0);
+        assert_eq!(sanitize_clip_delay_ms(f64::INFINITY, 10.0), 0);
+        assert_eq!(sanitize_clip_delay_ms(1e30, 10.0), 10_000);
+        assert_eq!(sanitize_clip_delay_ms(1.25, 10.0), 1250);
+
+        assert_eq!(sanitize_subtitle_lang("eng"), Some("eng".to_string()));
+        assert_eq!(
+            sanitize_subtitle_lang("zh-Hans\n;bad"),
+            Some("zh-Hansbad".to_string())
+        );
+        assert_eq!(sanitize_subtitle_lang("   !!!   "), None);
+
+        let p = std::env::temp_dir().join(format!("diting-r33-guard-{}.tmp", std::process::id()));
+        std::fs::write(&p, b"temp").unwrap();
+        assert!(p.exists());
+        {
+            let _guard = TempFilesGuard(vec![p.clone()]);
+        }
+        assert!(
+            !p.exists(),
+            "TempFilesGuard must remove staged temp files on drop"
+        );
     }
 }

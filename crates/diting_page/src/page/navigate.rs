@@ -321,9 +321,12 @@ impl Page {
         // one slow primary GET plus one slow JS-redirect chain step. Override
         // with `DITING_NAV_TIMEOUT_MS=NN`, or set a page-scoped deadline when
         // the automation request already has an explicit timeout.
-        let nav_timeout = self.navigation_timeout();
+        let nav_timeout = self
+            .navigation_timeout()
+            .min(std::time::Duration::from_secs(86_400));
         let nav_timeout_ms = nav_timeout.as_millis() as u64;
-        let nav_deadline = tokio::time::Instant::now() + nav_timeout;
+        let now0 = tokio::time::Instant::now();
+        let nav_deadline = now0.checked_add(nav_timeout).unwrap_or(now0);
         let epoch_before_call = self.navigation_epoch;
         // Fresh progress cell contents for this attempt: the observer (the
         // /fetch starvation checkpoint) may have cloned the Arc before

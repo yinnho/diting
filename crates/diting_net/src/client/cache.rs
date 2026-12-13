@@ -221,6 +221,13 @@ impl HttpCache {
 
         let mut stored = response.clone();
         stored.from_cache = false;
+        if let Some(origin) = req_origin {
+            if get_header_ci(&stored.request_headers, "origin").is_none() {
+                stored
+                    .request_headers
+                    .insert("origin".to_string(), origin.to_string());
+            }
+        }
         map.entry(url.to_string()).or_default().push(CachedEntry {
             response: stored,
             expires_at,
@@ -229,6 +236,28 @@ impl HttpCache {
         });
         self.total_bytes.fetch_add(body_len, Ordering::Relaxed);
         self.entry_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn evict_matching_variant(&self, url: &str, req_headers: Option<&HashMap<String, String>>) {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(variants) = map.get_mut(url) else {
+            return;
+        };
+        if let Some(idx) = variants.iter().position(|entry| {
+            vary_matches(&entry.vary_snapshot, req_headers)
+                && cors_origin_compatible(&entry.response, req_headers)
+        }) {
+            let removed = variants.remove(idx);
+            self.total_bytes
+                .fetch_sub(removed.body_len, Ordering::Relaxed);
+            self.entry_count.fetch_sub(1, Ordering::Relaxed);
+            if variants.is_empty() {
+                map.remove(url);
+            }
+        }
     }
 
     pub(crate) fn fulfill_not_modified(
@@ -243,7 +272,13 @@ impl HttpCache {
         if !wire_request_headers.is_empty() {
             cached.request_headers = wire_request_headers;
         }
-        self.maybe_store_with_req(url, req_headers, &cached);
+        let policy = parse_response_cache_policy(&cached.headers);
+        let vary_ok = parse_vary_header_names(&cached.headers).is_some();
+        if !policy.store || !vary_ok || get_header_ci(&cached.headers, "set-cookie").is_some() {
+            self.evict_matching_variant(url, req_headers);
+        } else {
+            self.maybe_store_with_req(url, req_headers, &cached);
+        }
         cached.from_cache = true;
         cached
             .request_headers
@@ -488,7 +523,12 @@ fn compute_expires_at(policy: &ParsedCachePolicy, now_unix: u64) -> Option<Insta
             return None;
         }
         let lifetime = exp_secs - base_secs;
-        let fresh_secs = lifetime.saturating_sub(policy.age_secs);
+        let apparent_age = policy
+            .date_secs
+            .map(|d| now_unix.saturating_sub(d))
+            .unwrap_or(0);
+        let resp_age = apparent_age.max(policy.age_secs);
+        let fresh_secs = lifetime.saturating_sub(resp_age);
         if fresh_secs == 0 {
             return None;
         }
@@ -749,8 +789,8 @@ mod tests {
             &make_resp(
                 u_exp,
                 &[
-                    ("date", "Wed, 01 Jan 2025 00:00:00 GMT"),
-                    ("expires", "Wed, 01 Jan 2025 01:00:00 GMT"),
+                    ("date", "Thu, 01 Jan 2099 00:00:00 GMT"),
+                    ("expires", "Thu, 01 Jan 2099 01:00:00 GMT"),
                     ("age", "60"),
                 ],
                 b"from-expires",
@@ -885,6 +925,73 @@ mod tests {
         assert!(matches!(
             cache.lookup(u_cors, Some(&req_nocors)),
             CacheLookup::Fresh(r) if r.body == b"nocors"
+        ));
+    }
+
+    #[test]
+    fn round33_cache_expires_apparent_age_304_nostore_eviction_and_cors_origin_record() {
+        let cache = HttpCache::new();
+
+        // 1. Historical Date/Expires already in the past must compute apparent_age
+        // per RFC 9111 §4.2.3 and NOT be cached as fresh.
+        let u_old = "https://cdn.example.com/expired-2020.js";
+        cache.maybe_store_with_req(
+            u_old,
+            None,
+            &make_resp(
+                u_old,
+                &[
+                    ("date", "Wed, 01 Jan 2020 00:00:00 GMT"),
+                    ("expires", "Thu, 02 Jan 2020 00:00:00 GMT"),
+                ],
+                b"ancient",
+            ),
+        );
+        assert!(matches!(cache.lookup(u_old, None), CacheLookup::Miss));
+
+        // 2. A 304 response carrying Cache-Control: no-store must evict the stale
+        // cached representation rather than leaving it parked in the cache.
+        let u_evict = "https://cdn.example.com/revoked.json";
+        cache.maybe_store_with_req(
+            u_evict,
+            None,
+            &make_resp(
+                u_evict,
+                &[("cache-control", "no-cache"), ("etag", "\"v1\"")],
+                b"secret-v1",
+            ),
+        );
+        let cached = match cache.lookup(u_evict, None) {
+            CacheLookup::Revalidate { cached, .. } => cached,
+            _ => panic!("expected Revalidate before 304 no-store"),
+        };
+        let mut nm_nostore = HashMap::new();
+        nm_nostore.insert("cache-control".to_string(), "no-store".to_string());
+        let _ = cache.fulfill_not_modified(u_evict, None, cached, &nm_nostore, HashMap::new());
+        assert!(matches!(cache.lookup(u_evict, None), CacheLookup::Miss));
+
+        // 3. Storing with req_headers containing Origin records Origin even when
+        // response.request_headers was initially empty.
+        let u_origin = "https://api.example.com/cors-data";
+        let mut req_a = HashMap::new();
+        req_a.insert("origin".to_string(), "https://a.example".to_string());
+        let mut req_b = HashMap::new();
+        req_b.insert("origin".to_string(), "https://b.example".to_string());
+        let resp_a = make_resp(
+            u_origin,
+            &[
+                ("cache-control", "max-age=600"),
+                ("access-control-allow-origin", "https://a.example"),
+            ],
+            b"for-a",
+        );
+        cache.maybe_store_with_req(u_origin, Some(&req_a), &resp_a);
+        assert!(
+            matches!(cache.lookup(u_origin, Some(&req_a)), CacheLookup::Fresh(r) if r.body == b"for-a")
+        );
+        assert!(matches!(
+            cache.lookup(u_origin, Some(&req_b)),
+            CacheLookup::Miss
         ));
     }
 }

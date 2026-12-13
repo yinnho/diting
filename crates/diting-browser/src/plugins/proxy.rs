@@ -10,7 +10,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
@@ -264,17 +264,21 @@ pub async fn search_via_plugin(
         .header(HDR_PLUGIN_TOKEN, &slot.plugin_token)
         .body(Full::new(Bytes::from(payload)))
         .map_err(|e| e.to_string())?;
-    let resp = tokio::time::timeout(Duration::from_secs(30), sender.send_request(req))
+    const MAX_PLUGIN_SEARCH_BODY_BYTES: usize = 16 * 1024 * 1024;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let resp = tokio::time::timeout_at(deadline, sender.send_request(req))
         .await
         .map_err(|_| format!("plugin '{}' search timed out", slot.spec.manifest.id))?
         .map_err(|e| format!("plugin '{}' search error: {e}", slot.spec.manifest.id))?;
     let status = resp.status();
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| e.to_string())?
-        .to_bytes();
+    let bytes = tokio::time::timeout_at(
+        deadline,
+        Limited::new(resp.into_body(), MAX_PLUGIN_SEARCH_BODY_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| format!("plugin '{}' search body timed out", slot.spec.manifest.id))?
+    .map_err(|e| format!("plugin '{}' search body error: {e}", slot.spec.manifest.id))?
+    .to_bytes();
     if !status.is_success() {
         return Err(format!(
             "plugin '{}' search returned HTTP {status}",
