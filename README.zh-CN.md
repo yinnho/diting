@@ -1,3 +1,5 @@
+![Diting，为 agent 而生的信息引擎。一个 Rust 二进制，自有 V8，无 Chromium。](web/brand/social-preview-diting.png)
+
 <p align="center"><img src="web/brand/icon.svg" width="160" alt="Diting"></p>
 
 # Diting

@@ -1,3 +1,5 @@
+![Diting, the information engine built for agents. One Rust binary, own V8, no Chromium.](web/brand/social-preview-diting.png)
+
 # Diting
 
 **The information engine built for agents.** One Rust binary, zero Chromium, zero Docker. See, read, find, act, remember.
