@@ -301,6 +301,11 @@ fn decode_stream(raw: &[u8], dict: Option<&PdfDict>) -> Option<Vec<u8>> {
     }
 }
 
+/// Hard cap on any single inflated PDF FlateDecode stream so a crafted
+/// zip-bomb PDF cannot OOM the server during `/fetch` text extraction.
+const MAX_PDF_INFLATE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PDF_PARSE_DEPTH: usize = 64;
+
 /// Inflate everything the decoder manages before any corruption; `None`
 /// only when not a byte came out.
 fn inflate_best_effort(raw: &[u8]) -> Option<Vec<u8>> {
@@ -308,7 +313,12 @@ fn inflate_best_effort(raw: &[u8]) -> Option<Vec<u8>> {
     let mut z = flate2::read::ZlibDecoder::new(raw);
     let mut buf = [0u8; 16384];
     loop {
-        match z.read(&mut buf) {
+        let remaining = MAX_PDF_INFLATE_BYTES.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let want = buf.len().min(remaining);
+        match z.read(&mut buf[..want]) {
             Ok(0) => break,
             Ok(n) => out.extend_from_slice(&buf[..n]),
             Err(_) => break,
@@ -333,15 +343,20 @@ fn expand_object_streams(objects: &mut HashMap<u32, PdfObj>) {
         })
         .filter_map(|(num, o)| {
             let d = o.dict.as_ref()?;
-            let n = d.num("N")? as usize;
-            let first = d.num("First")? as usize;
+            let n_f = d.num("N")?;
+            let first_f = d.num("First")?;
+            if !n_f.is_finite() || n_f < 0.0 || !first_f.is_finite() || first_f < 0.0 {
+                return None;
+            }
             let s = o.stream.as_ref()?;
+            let n = (n_f as usize).min(s.len());
+            let first = first_f as usize;
             Some((*num, s.clone(), n, first))
         })
         .collect();
     for (_num, body, count, first) in streams {
         let mut lex = Lexer { b: &body, pos: 0 };
-        let mut placements = Vec::with_capacity(count);
+        let mut placements = Vec::with_capacity(count.min(4_096));
         for _ in 0..count {
             let Some(Value::Num(onum)) = lex.parse_value() else {
                 break;
@@ -349,13 +364,16 @@ fn expand_object_streams(objects: &mut HashMap<u32, PdfObj>) {
             let Some(Value::Num(off)) = lex.parse_value() else {
                 break;
             };
+            if !onum.is_finite() || onum < 0.0 || !off.is_finite() || off < 0.0 {
+                break;
+            }
             placements.push((onum as u32, off as usize));
         }
         for (onum, off) in placements {
-            let mut sub = Lexer {
-                b: &body,
-                pos: first + off,
+            let Some(pos) = first.checked_add(off).filter(|&p| p < body.len()) else {
+                continue;
             };
+            let mut sub = Lexer { b: &body, pos };
             if let Some(v) = sub.parse_value() {
                 let dict = match v {
                     Value::Dict(d) => Some(d),
@@ -406,14 +424,21 @@ impl<'a> Lexer<'a> {
     }
 
     fn starts_with(&self, kw: &[u8]) -> bool {
-        self.b[self.pos..].starts_with(kw)
+        self.b.get(self.pos..).is_some_and(|s| s.starts_with(kw))
     }
 
     pub(super) fn parse_value(&mut self) -> Option<Value> {
+        self.parse_value_depth(0)
+    }
+
+    fn parse_value_depth(&mut self, depth: usize) -> Option<Value> {
+        if depth >= MAX_PDF_PARSE_DEPTH {
+            return None;
+        }
         self.skip_ws();
         let c = *self.b.get(self.pos)?;
         match c {
-            b'<' if self.b.get(self.pos + 1) == Some(&b'<') => self.parse_dict(),
+            b'<' if self.b.get(self.pos + 1) == Some(&b'<') => self.parse_dict(depth + 1),
             b'<' => self.parse_hex_string(),
             b'(' => self.parse_literal_string(),
             b'[' => {
@@ -426,7 +451,7 @@ impl<'a> Lexer<'a> {
                             self.pos += 1;
                             return Some(Value::Array(items));
                         }
-                        Some(_) => items.push(self.parse_value()?),
+                        Some(_) => items.push(self.parse_value_depth(depth + 1)?),
                         None => return Some(Value::Array(items)),
                     }
                 }
@@ -441,7 +466,10 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn parse_dict(&mut self) -> Option<Value> {
+    fn parse_dict(&mut self, depth: usize) -> Option<Value> {
+        if depth >= MAX_PDF_PARSE_DEPTH {
+            return None;
+        }
         self.pos += 2; // <<
         let mut d = PdfDict::default();
         loop {
@@ -458,7 +486,7 @@ impl<'a> Lexer<'a> {
                     };
                     // A value may be absent (malformed); treat as Null.
                     let before = self.pos;
-                    let v = self.parse_value().unwrap_or(Value::Null);
+                    let v = self.parse_value_depth(depth + 1).unwrap_or(Value::Null);
                     if matches!(v, Value::Null) && before == self.pos {
                         self.pos += 1;
                     }
@@ -499,7 +527,9 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
         }
         let hex = &self.b[start..self.pos];
-        self.pos += 1; // >
+        if self.pos < self.b.len() {
+            self.pos += 1; // >
+        }
         let mut out = Vec::with_capacity(hex.len() / 2 + 1);
         let mut nib: Option<u8> = None;
         for &h in hex {
@@ -944,5 +974,37 @@ mod tests {
             compact.contains("attentionisallyouneed"),
             "title missing in compact form"
         );
+    }
+
+    #[test]
+    fn malformed_pdfs_do_not_panic_oom_or_overflow() {
+        // 1. Unclosed hex string at EOF previously pushed `pos` past `b.len()` and panicked in `starts_with`.
+        assert!(pdf_to_text(b"%PDF-1.4\n1 0 obj\n<abc").is_none());
+
+        // 2. Deeply nested arrays/dicts previously overflowed the native stack.
+        let mut deep = b"%PDF-1.4\n1 0 obj\n".to_vec();
+        deep.extend(std::iter::repeat_n(b'[', 4096));
+        deep.extend(std::iter::repeat_n(b']', 4096));
+        assert!(pdf_to_text(&deep).is_none());
+
+        // 3. Adversarial ObjStm /N count previously OOM-preallocated 32GB+.
+        let objstm = b"%PDF-1.4\n1 0 obj\n<< /Type /ObjStm /N 2147483647 /First 0 /Length 4 >>\nstream\n1 0\nendstream\nendobj\n";
+        assert!(pdf_to_text(objstm).is_none());
+
+        // 4. ToUnicode CMap bfrange near u32::MAX previously panicked on overflow.
+        let cmap = "beginbfrange\n<0000> <0002> <FFFFFFFF>\nendbfrange\n";
+        let pdf = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+             2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+             3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n\
+             4 0 obj\n<< /Length 25 >>\nstream\nBT /F1 12 Tf <0001> Tj ET\nendstream\nendobj\n\
+             5 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 6 0 R >>\nendobj\n\
+             6 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n\
+             trailer\n<< /Root 1 0 R >>\n%%EOF\n",
+            cmap.len(),
+            cmap
+        )
+        .into_bytes();
+        let _ = pdf_to_text(&pdf);
     }
 }

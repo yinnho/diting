@@ -2142,6 +2142,20 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 ss.replaceSync(deepCss);
                 const deepCssOk = ss.cssRules.length >= 1;
 
+                // 6. VideoFrame / AudioBuffer / Canvas2D extreme dimensions & coordinates must
+                //    not overflow or OOM-abort.
+                const vfOomErr = catchName(() => new VideoFrame({ width: 0x10000000, height: 0x10000000 }, { timestamp: 0 }));
+                const abOomErr = catchName(() => new AudioBuffer({ numberOfChannels: 100000000, length: 16, sampleRate: 44100 }));
+                const cvs = document.createElement('canvas');
+                cvs.width = 4; cvs.height = 4;
+                const ctx = cvs.getContext('2d');
+                const im = ctx.createImageData(2, 2);
+                ctx.putImageData(im, -1e10, -1e10);
+                ctx.putImageData(im, 1e10, 1e10);
+                ctx.fillText('hi', 1e10, 1e10);
+                ctx.fillText('hi', -1e10, -1e10);
+                const btoaVal = btoa('hello world');
+
                 return JSON.stringify({
                     symErr,
                     cycErr,
@@ -2171,6 +2185,9 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     deepMathOk,
                     cycXmlOk,
                     deepCssOk,
+                    vfOomErr,
+                    abOomErr,
+                    btoaVal,
                 });
             })()"#,
         )
@@ -2208,4 +2225,33 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(v["deepMathOk"], true, "{v}");
     assert_eq!(v["cycXmlOk"], true, "{v}");
     assert_eq!(v["deepCssOk"], true, "{v}");
+    assert_eq!(v["vfOomErr"], "TypeError", "{v}");
+    assert_eq!(v["abOomErr"], "NotSupportedError", "{v}");
+    assert_eq!(v["btoaVal"], "aGVsbG8gd29ybGQ=", "{v}");
+
+    // 7. OPFS writable truncate/write beyond quota must reject with QuotaExceededError (no 4GB OOM)
+    let opfs = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const root = await navigator.storage.getDirectory();
+                const fh = await root.getFileHandle('q.bin', { create: true });
+                const w = await fh.createWritable();
+                let truncErr = '';
+                try { await w.truncate(0xFFFFFFFF); } catch (e) { truncErr = e && e.name || String(e); }
+                let writeErr = '';
+                try { await w.write({ type: 'write', position: 0xFFFFFFFF, data: 'a' }); } catch (e) { writeErr = e && e.name || String(e); }
+                await w.close();
+                return JSON.stringify({ truncErr, writeErr });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let ov: serde_json::Value =
+        serde_json::from_str(opfs.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(ov["truncErr"], "QuotaExceededError", "{ov}");
+    assert_eq!(ov["writeErr"], "QuotaExceededError", "{ov}");
 }

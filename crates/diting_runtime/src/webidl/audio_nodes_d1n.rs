@@ -339,6 +339,29 @@ pub(super) unsafe extern "C" fn cb_ab_ctor(info: *const FunctionCallbackInfo) {
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let f32_ctor = get_prop(scope, global, "Float32Array")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    const MAX_AUDIO_CHANNELS: u32 = 32;
+    const MAX_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+    if nc > MAX_AUDIO_CHANNELS {
+        super::convert::throw_dom_exception(
+            scope,
+            &format!(
+                "Failed to construct 'AudioBuffer': The number of channels provided ({nc}) is outside the range [1, {MAX_AUDIO_CHANNELS}]."
+            ),
+            "NotSupportedError",
+        );
+        return;
+    }
+    let total_bytes = (nc as usize)
+        .checked_mul(len as usize)
+        .and_then(|n| n.checked_mul(4));
+    if total_bytes.is_none_or(|b| b > MAX_AUDIO_BYTES) {
+        super::convert::throw_dom_exception(
+            scope,
+            "Failed to construct 'AudioBuffer': Requested AudioBuffer size exceeds maximum.",
+            "NotSupportedError",
+        );
+        return;
+    }
     let chs = v8::Array::new(scope, nc as i32);
     if let Some(fc) = f32_ctor {
         let lv = v8::Integer::new_from_unsigned(scope, len);

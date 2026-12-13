@@ -1016,6 +1016,7 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
                     }
                 }
             }
+            const MAX_OPFS_FILE_BYTES: usize = 64 * 1024 * 1024;
             match mode.as_str() {
                 "seek" => {
                     if let Some(p) = opt_pos {
@@ -1024,6 +1025,17 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
                 }
                 "truncate" => {
                     let sz = opt_size.unwrap_or(0);
+                    if sz > MAX_OPFS_FILE_BYTES {
+                        let err = new_dom_exception(
+                            scope,
+                            "Requested OPFS file size exceeds quota.",
+                            "QuotaExceededError",
+                        );
+                        if let Some(p) = p_reject(scope, err) {
+                            rv.set(p);
+                        }
+                        return;
+                    }
                     buf.resize(sz, 0);
                     if pos > sz {
                         pos = sz;
@@ -1034,7 +1046,20 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
                         pos = p;
                     }
                     let chunk = u8_bytes_from_v8(scope, data_val).unwrap_or_default();
-                    let end = pos.saturating_add(chunk.len());
+                    let Some(end) = pos
+                        .checked_add(chunk.len())
+                        .filter(|&e| e <= MAX_OPFS_FILE_BYTES)
+                    else {
+                        let err = new_dom_exception(
+                            scope,
+                            "Requested OPFS write exceeds quota.",
+                            "QuotaExceededError",
+                        );
+                        if let Some(p) = p_reject(scope, err) {
+                            rv.set(p);
+                        }
+                        return;
+                    };
                     if end > buf.len() {
                         buf.resize(end, 0);
                     }
@@ -1064,7 +1089,19 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
         }
         2 => {
             // truncate(size)
+            const MAX_OPFS_FILE_BYTES: usize = 64 * 1024 * 1024;
             let sz = args.get(0).uint32_value(scope).unwrap_or(0) as usize;
+            if sz > MAX_OPFS_FILE_BYTES {
+                let err = new_dom_exception(
+                    scope,
+                    "Requested OPFS file size exceeds quota.",
+                    "QuotaExceededError",
+                );
+                if let Some(p) = p_reject(scope, err) {
+                    rv.set(p);
+                }
+                return;
+            }
             buf.resize(sz, 0);
             if pos > sz {
                 pos = sz;

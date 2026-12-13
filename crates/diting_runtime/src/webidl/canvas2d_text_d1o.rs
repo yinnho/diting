@@ -678,18 +678,18 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                             "right" | "end" => x - tw as f64,
                             _ => x,
                         };
-                        let x0 = js_round(left) as i32;
-                        let y0 = js_round(top) as i32;
+                        let x0 = js_round(left) as i64;
+                        let y0 = js_round(top) as i64;
                         let store = ab.get_backing_store();
                         let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
                         for ty in 0..th {
-                            let py = y0 + ty;
-                            if py < 0 || py >= h {
+                            let py = y0.saturating_add(ty as i64);
+                            if py < 0 || py >= h as i64 {
                                 continue;
                             }
                             for tx in 0..tw {
-                                let px_i = x0 + tx;
-                                if px_i < 0 || px_i >= w {
+                                let px_i = x0.saturating_add(tx as i64);
+                                if px_i < 0 || px_i >= w as i64 {
                                     continue;
                                 }
                                 let si = ((ty * tw + tx) * 4) as usize;
@@ -700,8 +700,8 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                                         w,
                                         h,
                                         g_alpha,
-                                        px_i,
-                                        py,
+                                        px_i as i32,
+                                        py as i32,
                                         [td[si], td[si + 1], td[si + 2], td[si + 3]],
                                     );
                                 }

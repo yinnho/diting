@@ -729,7 +729,19 @@ unsafe extern "C" fn cb_vf_ctor(info: *const FunctionCallbackInfo) {
         vh = ch;
         dw = cw;
         dh = ch;
-        let mut bgra = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        const MAX_VIDEO_FRAME_BYTES: usize = 64 * 1024 * 1024;
+        let Some(byte_len) = (cw as usize)
+            .checked_mul(ch as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n <= MAX_VIDEO_FRAME_BYTES)
+        else {
+            throw_type_error(
+                scope,
+                "Failed to construct 'VideoFrame': Requested frame size exceeds maximum.",
+            );
+            return;
+        };
+        let mut bgra = vec![0u8; byte_len];
         if get_prop(scope, img_obj, "getContext").is_some_and(|v| v.is_function()) {
             let s2d = v8_str(scope, "2d");
             if let Some(ctx) = call_method(scope, img_obj, "getContext", &[s2d.into()])
@@ -1003,7 +1015,7 @@ unsafe extern "C" fn cb_vf_copy_then(info: *const FunctionCallbackInfo) {
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(0);
             let vo = v8::Integer::new_from_unsigned(scope, o);
-            let ve = v8::Integer::new_from_unsigned(scope, o + n);
+            let ve = v8::Integer::new_from_unsigned(scope, o.saturating_add(n));
             if let Some(sub) = call_method(scope, src, "subarray", &[vo.into(), ve.into()]) {
                 let _ = call_method(scope, out, "set", &[sub, vo.into()]);
             }

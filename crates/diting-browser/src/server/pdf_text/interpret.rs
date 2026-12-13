@@ -141,7 +141,7 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
         if let (Some(h1), Some(h2)) = (seg.find('<'), seg.find('>')) {
             let _ = h2;
             let digits = seg[h1 + 1..].chars().take_while(|c| *c != '>').count();
-            if digits % 4 == 0 {
+            if (4..=8).contains(&digits) && digits % 4 == 0 {
                 code_len = digits / 2;
             }
         }
@@ -188,7 +188,9 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
                         }
                     } else if let Some(base) = hex_to_u32(&third) {
                         for c in lo..=hi.min(lo.saturating_add(65535)) {
-                            map.insert(c, char_from_u32(base + (c - lo)));
+                            if let Some(cp) = base.checked_add(c - lo) {
+                                map.insert(c, char_from_u32(cp));
+                            }
                         }
                     }
                 }

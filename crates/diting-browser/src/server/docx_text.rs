@@ -86,13 +86,18 @@ pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// Hard cap on any inflated DOCX XML part so a crafted zip-bomb `.docx`
+/// cannot OOM the server during `/fetch` text extraction.
+const MAX_DOCX_INFLATE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Raw DEFLATE (zip's method 8 — no zlib wrapper).
 fn raw_inflate(raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    flate2::read::DeflateDecoder::new(raw)
+    let n = flate2::read::DeflateDecoder::new(raw)
+        .take(MAX_DOCX_INFLATE_BYTES + 1)
         .read_to_end(&mut out)
         .ok()?;
-    if out.is_empty() {
+    if out.is_empty() || (n as u64) > MAX_DOCX_INFLATE_BYTES {
         None
     } else {
         Some(out)

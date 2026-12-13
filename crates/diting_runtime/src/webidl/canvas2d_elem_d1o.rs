@@ -309,36 +309,6 @@ pub(super) fn parse_css_color(raw: &str) -> [u8; 4] {
     parse_named_color(&css)
 }
 
-fn b64_encode(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n =
-            (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push(T[(n & 63) as usize] as char);
-        i += 3;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = u32::from(bytes[i]) << 16;
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rem == 2 {
-        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
-        out.push(T[((n >> 18) & 63) as usize] as char);
-        out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(T[((n >> 6) & 63) as usize] as char);
-        out.push('=');
-    }
-    out
-}
-
 pub(super) fn get_ops_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -817,8 +787,18 @@ unsafe extern "C" fn cb_canvas_to_data_url_raw(info: *const FunctionCallbackInfo
     let global = scope.get_current_context().global(scope);
     if let Some(enc) = encode_canvas_bytes(scope, global, args.this(), args.get(0), args.get(1)) {
         let s = match enc {
-            EncodedCanvas::Jpeg(b) => format!("data:image/jpeg;base64,{}", b64_encode(&b)),
-            EncodedCanvas::Png(b) => format!("data:image/png;base64,{}", b64_encode(&b)),
+            EncodedCanvas::Jpeg(b) => {
+                format!(
+                    "data:image/jpeg;base64,{}",
+                    super::fetch_helpers_d1j::encode_base64(&b)
+                )
+            }
+            EncodedCanvas::Png(b) => {
+                format!(
+                    "data:image/png;base64,{}",
+                    super::fetch_helpers_d1j::encode_base64(&b)
+                )
+            }
         };
         rv.set(v8_str(scope, &s).into());
         return;

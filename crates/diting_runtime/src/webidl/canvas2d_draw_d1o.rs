@@ -529,8 +529,8 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
-            let dx = js_round(dxf) as i32;
-            let dy = js_round(dyf) as i32;
+            let dx = js_round(dxf) as i64;
+            let dy = js_round(dyf) as i64;
             let iw = get_prop(scope, im, "width")
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(0);
@@ -547,16 +547,19 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
                 return;
             };
             let dst = dst_ab.get_backing_store();
-            let iw = iw.max(0);
-            let ih = ih.max(0);
-            let py_lo = (-dy).clamp(0, ih);
-            let py_hi = (h - dy).clamp(0, ih);
-            let px_lo = (-dx).clamp(0, iw);
-            let px_hi = (w - dx).clamp(0, iw);
+            let iw = iw.max(0) as i64;
+            let ih = ih.max(0) as i64;
+            let py_lo = dy.saturating_neg().clamp(0, ih);
+            let py_hi = (h as i64).saturating_sub(dy).clamp(0, ih);
+            let px_lo = dx.saturating_neg().clamp(0, iw);
+            let px_hi = (w as i64).saturating_sub(dx).clamp(0, iw);
             for py in py_lo..py_hi {
                 for px in px_lo..px_hi {
                     let x = dx + px;
                     let y = dy + py;
+                    if x < 0 || x >= w as i64 || y < 0 || y >= h as i64 {
+                        continue;
+                    }
                     let si = ((py as usize) * (iw as usize) + (px as usize)) * 4;
                     let di = ((y as usize) * (w as usize) + (x as usize)) * 4;
                     if si + 3 < src_bytes.len() && di + 3 < dst.len() {

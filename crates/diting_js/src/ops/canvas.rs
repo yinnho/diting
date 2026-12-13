@@ -201,7 +201,12 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 /// RGBA, 8-bit, non-interlaced). Decodable by any decoder — verified
 /// round-trip in tests via the dev-dependency `png` crate.
 pub(crate) fn canvas_png_encode(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let expect = width as usize * height as usize * 4;
+    let Some(expect) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Err(format!("canvas dimensions overflow: {width}x{height}"));
+    };
     if width == 0 || height == 0 || rgba.len() != expect {
         return Err(format!(
             "canvas buffer is {len} bytes, expected {expect} for {width}x{height}",
@@ -556,8 +561,16 @@ pub(crate) fn canvas_jpeg_encode(
     rgba: &[u8],
     quality: f64,
 ) -> Result<Vec<u8>, String> {
-    let expect = width as usize * height as usize * 4;
-    if width == 0 || height == 0 || rgba.len() != expect {
+    if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err(format!("invalid jpeg dimensions: {width}x{height}"));
+    }
+    let Some(expect) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Err(format!("canvas dimensions overflow: {width}x{height}"));
+    };
+    if rgba.len() != expect {
         return Err(format!(
             "canvas buffer is {len} bytes, expected {expect} for {width}x{height}",
             len = rgba.len()

@@ -430,8 +430,6 @@ pub fn install_network_information(scope: &mut v8::PinScope<'_, '_>, global: Loc
 // 6. btoa / atob (btoa_atob.js)
 // ---------------------------------------------------------------------------
 
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 unsafe extern "C" fn cb_btoa(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -454,27 +452,10 @@ unsafe extern "C" fn cb_btoa(info: *const FunctionCallbackInfo) {
         }
         bytes.push(cp as u8);
     }
-    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < bytes.len() {
-        let a = bytes[i];
-        let b = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
-        let c = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
-        out.push(B64[(a >> 2) as usize]);
-        out.push(B64[(((a & 3) << 4) | (b >> 4)) as usize]);
-        out.push(if i + 1 < bytes.len() {
-            B64[(((b & 15) << 2) | (c >> 6)) as usize]
-        } else {
-            b'='
-        });
-        out.push(if i + 2 < bytes.len() {
-            B64[(c & 63) as usize]
-        } else {
-            b'='
-        });
-        i += 3;
-    }
-    if let Some(vs) = v8::String::new_from_one_byte(scope, &out, v8::NewStringType::Normal) {
+    let encoded = super::fetch_helpers_d1j::encode_base64(&bytes);
+    if let Some(vs) =
+        v8::String::new_from_one_byte(scope, encoded.as_bytes(), v8::NewStringType::Normal)
+    {
         ReturnValue::from_function_callback_info(info).set(vs.into());
     }
 }
