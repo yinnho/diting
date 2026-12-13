@@ -16,11 +16,16 @@ use tokio::sync::Mutex;
 
 use crate::session::{close_session_and_wait, send_command, SessionCommand, SESSIONS};
 
+const MAX_WD_SESSIONS: usize = 64;
+const MAX_WD_WINDOWS: usize = 64;
+
 struct WdSession {
     windows: HashMap<String, String>,
     order: Vec<String>,
     active: String,
     timeouts: (u64, u64, u64),
+    cookie_jar: Arc<diting::diting_net::CookieJar>,
+    http_cache: Arc<diting::diting_net::HttpCache>,
 }
 
 type WdHub = Arc<Mutex<HashMap<String, WdSession>>>;
@@ -104,21 +109,14 @@ fn wd_err(status: StatusCode, error: &str, message: &str) -> Response {
         .into_response()
 }
 
-async fn create_engine_tab() -> Result<String, String> {
+async fn create_engine_tab(
+    cookie_jar: Arc<diting::diting_net::CookieJar>,
+    http_cache: Arc<diting::diting_net::HttpCache>,
+) -> Result<String, String> {
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
-        mgr.create(
-            Some("about:blank"),
-            false,
-            Vec::new(),
-            None,
-            None,
-            None,
-            true,
-            false,
-            None,
-        )
+        mgr.create_with_cookie_jar(Some("about:blank"), Some(cookie_jar), Some(http_cache))
     };
     if let Err(err) =
         send_command(&engine, |reply| SessionCommand::InitialNavigation { reply }).await
@@ -158,12 +156,39 @@ async fn active_engine(hub: &WdHub, sid: &str) -> Result<String, Response> {
 }
 
 #[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
-async fn eval_val(engine: &str, script: String) -> Result<Value, Response> {
+async fn active_engine_and_script_timeout(
+    hub: &WdHub,
+    sid: &str,
+) -> Result<(String, u64), Response> {
+    let guard = hub.lock().await;
+    let sess = guard.get(sid).ok_or_else(|| {
+        wd_err(
+            StatusCode::NOT_FOUND,
+            "invalid session id",
+            "session not found",
+        )
+    })?;
+    let engine = sess.windows.get(&sess.active).cloned().ok_or_else(|| {
+        wd_err(
+            StatusCode::NOT_FOUND,
+            "no such window",
+            "active window closed",
+        )
+    })?;
+    Ok((engine, sess.timeouts.0.clamp(1, 300_000)))
+}
+
+#[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
+async fn eval_val_with_timeout(
+    engine: &str,
+    script: String,
+    timeout_ms: Option<u64>,
+) -> Result<Value, Response> {
     let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemote {
         script,
         await_promise: false,
         return_by_value: true,
-        timeout_ms: None,
+        timeout_ms,
         reply,
     })
     .await
@@ -184,8 +209,22 @@ async fn eval_val(engine: &str, script: String) -> Result<Value, Response> {
     Ok(outcome.info.value.unwrap_or(Value::Null))
 }
 
+#[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
+async fn eval_val(engine: &str, script: String) -> Result<Value, Response> {
+    eval_val_with_timeout(engine, script, None).await
+}
+
 async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Response {
-    let engine = match create_engine_tab().await {
+    if hub.lock().await.len() >= MAX_WD_SESSIONS {
+        return wd_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "session not created",
+            "maximum WebDriver sessions reached",
+        );
+    }
+    let cookie_jar = Arc::new(diting::diting_net::CookieJar::new());
+    let http_cache = Arc::new(diting::diting_net::HttpCache::new());
+    let engine = match create_engine_tab(cookie_jar.clone(), http_cache.clone()).await {
         Ok(e) => e,
         Err(msg) => {
             return wd_err(
@@ -203,17 +242,13 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
         sid.clone(),
         WdSession {
             windows,
-            order: vec![handle],
-            active: uuid::Uuid::nil().simple().to_string(),
+            order: vec![handle.clone()],
+            active: handle,
             timeouts: (30_000, 300_000, 0),
+            cookie_jar,
+            http_cache,
         },
     );
-    {
-        let mut guard = hub.lock().await;
-        if let Some(s) = guard.get_mut(&sid) {
-            s.active = s.order[0].clone();
-        }
-    }
     let version = format!("diting/{}", env!("CARGO_PKG_VERSION"));
     let platform = if cfg!(target_os = "macos") {
         "mac"
@@ -472,7 +507,25 @@ async fn new_window(
     Json(body): Json<Value>,
 ) -> Response {
     let kind = body.get("type").and_then(Value::as_str).unwrap_or("tab");
-    let engine = match create_engine_tab().await {
+    let (cookie_jar, http_cache) = {
+        let guard = hub.lock().await;
+        let Some(s) = guard.get(&sid) else {
+            return wd_err(
+                StatusCode::NOT_FOUND,
+                "invalid session id",
+                "session not found",
+            );
+        };
+        if s.windows.len() >= MAX_WD_WINDOWS {
+            return wd_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown error",
+                "maximum WebDriver windows reached",
+            );
+        }
+        (s.cookie_jar.clone(), s.http_cache.clone())
+    };
+    let engine = match create_engine_tab(cookie_jar, http_cache).await {
         Ok(e) => e,
         Err(msg) => return wd_err(StatusCode::INTERNAL_SERVER_ERROR, "unknown error", &msg),
     };
@@ -487,6 +540,15 @@ async fn new_window(
             "session not found",
         );
     };
+    if s.windows.len() >= MAX_WD_WINDOWS {
+        drop(guard);
+        close_session_and_wait(&engine).await;
+        return wd_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unknown error",
+            "maximum WebDriver windows reached",
+        );
+    }
     s.windows.insert(handle.clone(), engine);
     s.order.push(handle.clone());
     wd_ok(json!({ "handle": handle, "type": kind }))
@@ -507,8 +569,16 @@ async fn close_window(State(hub): State<WdHub>, Path(sid): Path<String>) -> Resp
         s.order.retain(|h| h != &active);
         if let Some(next) = s.order.first() {
             s.active = next.clone();
+        } else {
+            s.active.clear();
         }
-        (engine, s.order.clone())
+        let remaining = s.order.clone();
+        // Per W3C WebDriver §11.3, closing the last top-level browsing context
+        // terminates the session instead of leaving a dead entry in the hub.
+        if remaining.is_empty() {
+            guard.remove(&sid);
+        }
+        (engine, remaining)
     };
     if let Some(e) = engine {
         close_session_and_wait(&e).await;
@@ -524,20 +594,48 @@ function __wdReg(el) {\
     if (!id) { id = 'el-' + (__wd.next++); __wd.map[id] = el; __wd.rev.set(el, id); }\
     return { 'element-6066-11e4-a52e-4f735466cecf': id };\
 }\
-function __wdGet(id) { return __wd.map[id] || null; }\
-function __wdUnwrap(v) {\
-    if (Array.isArray(v)) return v.map(__wdUnwrap);\
+function __wdGet(id) {\
+    var el = __wd.map[id] || null;\
+    if (el && el.isConnected === false) return null;\
+    return el;\
+}\
+function __wdUnwrap(v, depth) {\
+    var d = depth || 0;\
+    if (d > 64) return null;\
+    if (Array.isArray(v)) return v.map(function(x){ return __wdUnwrap(x, d + 1); });\
     if (v && typeof v === 'object') {\
         if (typeof v['element-6066-11e4-a52e-4f735466cecf'] === 'string') return __wdGet(v['element-6066-11e4-a52e-4f735466cecf']);\
-        var out = {}; for (var k in v) out[k] = __wdUnwrap(v[k]); return out;\
+        var out = {};\
+        var keys = Object.keys(v);\
+        for (var i = 0; i < keys.length; i++) {\
+            var k = keys[i];\
+            Object.defineProperty(out, k, { value: __wdUnwrap(v[k], d + 1), enumerable: true, configurable: true, writable: true });\
+        }\
+        return out;\
     }\
     return v;\
 }\
-function __wdWrap(v) {\
+function __wdWrap(v, seen, depth) {\
+    var d = depth || 0;\
+    if (d > 64) return null;\
     if (v instanceof Node && v.nodeType === 1) return __wdReg(v);\
-    if (Array.isArray(v)) return v.map(__wdWrap);\
     if (v && typeof v === 'object') {\
-        var out = {}; for (var k in v) out[k] = __wdWrap(v[k]); return out;\
+        var s = seen || new WeakSet();\
+        if (s.has(v)) return null;\
+        s.add(v);\
+        var res;\
+        if (Array.isArray(v)) {\
+            res = v.map(function(x){ return __wdWrap(x, s, d + 1); });\
+        } else {\
+            res = {};\
+            var keys = Object.keys(v);\
+            for (var i = 0; i < keys.length; i++) {\
+                var k = keys[i];\
+                Object.defineProperty(res, k, { value: __wdWrap(v[k], s, d + 1), enumerable: true, configurable: true, writable: true });\
+            }\
+        }\
+        s.delete(v);\
+        return res;\
     }\
     return v === undefined ? null : v;\
 }";
@@ -547,18 +645,34 @@ async fn execute_sync(
     Path(sid): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let engine = match active_engine(&hub, &sid).await {
-        Ok(e) => e,
+    let (engine, script_timeout_ms) = match active_engine_and_script_timeout(&hub, &sid).await {
+        Ok(pair) => pair,
         Err(r) => return r,
     };
-    let script_src = body.get("script").and_then(Value::as_str).unwrap_or("");
-    let args = body.get("args").cloned().unwrap_or_else(|| json!([]));
+    let Some(script_src) = body.get("script").and_then(Value::as_str) else {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "missing script",
+        );
+    };
+    let args = match body.get("args") {
+        None => json!([]),
+        Some(v) if v.is_array() => v.clone(),
+        Some(_) => {
+            return wd_err(
+                StatusCode::BAD_REQUEST,
+                "invalid argument",
+                "args must be an array",
+            )
+        }
+    };
     let src_lit = serde_json::to_string(script_src).unwrap_or_else(|_| "\"\"".into());
     let args_lit = serde_json::to_string(&args).unwrap_or_else(|_| "[]".into());
     let js = format!(
         "(function(){{ {WD_REGISTRY_JS} var __fn = new Function({src_lit}); var __args = __wdUnwrap({args_lit}); return __wdWrap(__fn.apply(null, __args)); }})()"
     );
-    match eval_val(&engine, js).await {
+    match eval_val_with_timeout(&engine, js, Some(script_timeout_ms)).await {
         Ok(v) => wd_ok(v),
         Err(r) => r,
     }
@@ -569,12 +683,28 @@ async fn execute_async(
     Path(sid): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let engine = match active_engine(&hub, &sid).await {
-        Ok(e) => e,
+    let (engine, script_timeout_ms) = match active_engine_and_script_timeout(&hub, &sid).await {
+        Ok(pair) => pair,
         Err(r) => return r,
     };
-    let script_src = body.get("script").and_then(Value::as_str).unwrap_or("");
-    let args = body.get("args").cloned().unwrap_or_else(|| json!([]));
+    let Some(script_src) = body.get("script").and_then(Value::as_str) else {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "missing script",
+        );
+    };
+    let args = match body.get("args") {
+        None => json!([]),
+        Some(v) if v.is_array() => v.clone(),
+        Some(_) => {
+            return wd_err(
+                StatusCode::BAD_REQUEST,
+                "invalid argument",
+                "args must be an array",
+            )
+        }
+    };
     let src_lit = serde_json::to_string(script_src).unwrap_or_else(|_| "\"\"".into());
     let args_lit = serde_json::to_string(&args).unwrap_or_else(|_| "[]".into());
     let js = format!(
@@ -584,7 +714,7 @@ async fn execute_async(
         script: js,
         await_promise: true,
         return_by_value: true,
-        timeout_ms: Some(15_000),
+        timeout_ms: Some(script_timeout_ms),
         reply,
     })
     .await
@@ -623,7 +753,23 @@ async fn find_impl(
         .get("using")
         .and_then(Value::as_str)
         .unwrap_or("css selector");
-    let value = body.get("value").and_then(Value::as_str).unwrap_or("");
+    if !matches!(
+        using,
+        "css selector" | "tag name" | "xpath" | "link text" | "partial link text"
+    ) {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            &format!("unsupported locator strategy: {using}"),
+        );
+    }
+    let Some(value) = body.get("value").and_then(Value::as_str) else {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "missing locator value",
+        );
+    };
     let using_lit = serde_json::to_string(using).unwrap_or_else(|_| "\"css selector\"".into());
     let val_lit = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
     let root_js = match root_eid {
@@ -802,10 +948,10 @@ async fn element_value(
     let text_lit = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into());
     let script = format!(
         "if (typeof el.focus === 'function') el.focus();\
-        var __s = {text_lit};\
+        var __s = Array.from({text_lit});\
         for (var i = 0; i < __s.length; i++) {{\
             var ch = __s[i];\
-            var code = ch.charCodeAt(0);\
+            var code = ch.codePointAt(0);\
             if (code === 0xE007 || code === 0xE006) {{\
                 var ev = new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }});\
                 el.dispatchEvent(ev);\
@@ -824,7 +970,9 @@ async fn element_value(
             }} else if (code === 0xE003) {{\
                 el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8, bubbles: true, cancelable: true }}));\
                 if ('value' in el && el.value.length > 0) {{\
-                    el.value = el.value.slice(0, -1);\
+                    var cps = Array.from(el.value);\
+                    cps.pop();\
+                    el.value = cps.join('');\
                     el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
                 }}\
                 el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8, bubbles: true }}));\
@@ -975,14 +1123,70 @@ async fn add_cookie(
             "missing cookie",
         );
     };
-    let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+    let Some(name) = c
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "cookie name must be a non-empty string",
+        );
+    };
     let value = c.get("value").and_then(Value::as_str).unwrap_or("");
     let path = c.get("path").and_then(Value::as_str).unwrap_or("/");
-    let pair = serde_json::to_string(&format!("{name}={value}; path={path}"))
-        .unwrap_or_else(|_| "\"\"".into());
-    match eval_val(&engine, format!("document.cookie = {pair}; null")).await {
+    let cur_href = eval_val(&engine, "location.href".into())
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let domain = c
+        .get("domain")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            url::Url::parse(&cur_href)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+        })
+        .unwrap_or_default();
+    if domain.is_empty() {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid cookie domain",
+            "cannot set cookie without an active HTTP(S) document or explicit domain",
+        );
+    }
+    let expires = c.get("expiry").and_then(Value::as_i64);
+    let info = diting::diting_net::cookies::CookieInfo {
+        name: name.to_string(),
+        value: value.to_string(),
+        domain,
+        path: path.to_string(),
+        secure: c.get("secure").and_then(Value::as_bool).unwrap_or(false),
+        http_only: c.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
+        same_site: c
+            .get("sameSite")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        expires,
+        expires_f64: expires.map(|e| e as f64),
+    };
+    let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
+        op: crate::session::CdpCookieOp::SetOne(info),
+        reply,
+    })
+    .await;
+    match res {
         Ok(_) => wd_ok(Value::Null),
-        Err(r) => r,
+        Err(e) => wd_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unable to set cookie",
+            &format!("{e:?}"),
+        ),
     }
 }
 
@@ -994,13 +1198,28 @@ async fn delete_cookie(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let expired = serde_json::to_string(&format!(
-        "{name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/"
-    ))
-    .unwrap_or_else(|_| "\"\"".into());
-    match eval_val(&engine, format!("document.cookie = {expired}; null")).await {
+    let cur_href = eval_val(&engine, "location.href".into())
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
+        op: crate::session::CdpCookieOp::Delete {
+            name,
+            url: cur_href,
+            domain: None,
+            path: None,
+        },
+        reply,
+    })
+    .await;
+    match res {
         Ok(_) => wd_ok(Value::Null),
-        Err(r) => r,
+        Err(e) => wd_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unknown error",
+            &format!("{e:?}"),
+        ),
     }
 }
 
@@ -1009,9 +1228,178 @@ async fn delete_all_cookies(State(hub): State<WdHub>, Path(sid): Path<String>) -
         Ok(e) => e,
         Err(r) => return r,
     };
-    let js = "(function(){ var cs = document.cookie.split(';'); for (var i = 0; i < cs.length; i++) { var n = cs[i].split('=')[0].trim(); if (n) document.cookie = n + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/'; } return null; })()";
-    match eval_val(&engine, js.into()).await {
+    let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
+        op: crate::session::CdpCookieOp::Clear,
+        reply,
+    })
+    .await;
+    match res {
         Ok(_) => wd_ok(Value::Null),
-        Err(r) => r,
+        Err(e) => wd_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unknown error",
+            &format!("{e:?}"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    async fn call_json(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let req_body = if let Some(b) = body {
+            builder = builder.header("content-type", "application/json");
+            Body::from(b.to_string())
+        } else {
+            Body::empty()
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(req_body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn webdriver_cyclic_wrap_stale_element_locator_validation_httponly_cookies_and_last_window_close(
+    ) {
+        let app = routes();
+        let (st, created) = call_json(&app, "POST", "/session", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let sid = created["value"]["sessionId"].as_str().unwrap().to_string();
+
+        // 1. Cyclic object returned from execute/sync must not stack-overflow __wdWrap.
+        let (st, cyc) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/execute/sync"),
+            Some(json!({
+                "script": "const a = { ok: 1 }; a.self = a; return a;",
+                "args": []
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cyc}");
+        assert_eq!(cyc["value"]["ok"], 1);
+        assert_eq!(cyc["value"]["self"], Value::Null);
+
+        // 2. Non-array args must return 400 invalid argument instead of throwing inside JS.
+        let (st, bad_args) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/execute/async"),
+            Some(json!({ "script": "arguments[0](1)", "args": "not-an-array" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_args}");
+        assert_eq!(bad_args["value"]["error"], "invalid argument");
+
+        // 3. Unknown locator strategy must return 400 invalid argument.
+        let (st, bad_loc) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/element"),
+            Some(json!({ "using": "bogus", "value": "div" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_loc}");
+        assert_eq!(bad_loc["value"]["error"], "invalid argument");
+
+        // 4. Detached element must report 404 stale element reference.
+        let _ = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/execute/sync"),
+            Some(json!({
+                "script": "const d = document.createElement('div'); d.id = 'gone'; document.body.appendChild(d);",
+                "args": []
+            })),
+        )
+        .await;
+        let (st, found) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/element"),
+            Some(json!({ "using": "css selector", "value": "#gone" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{found}");
+        let eid = found["value"]["element-6066-11e4-a52e-4f735466cecf"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _ = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/execute/sync"),
+            Some(json!({
+                "script": "document.getElementById('gone').remove();",
+                "args": []
+            })),
+        )
+        .await;
+        let (st, stale) = call_json(
+            &app,
+            "GET",
+            &format!("/session/{sid}/element/{eid}/text"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{stale}");
+        assert_eq!(stale["value"]["error"], "stale element reference");
+
+        // 5. HttpOnly cookie set via add_cookie and cleared via delete_all_cookies through CookieJar.
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/cookie"),
+            Some(json!({
+                "cookie": {
+                    "name": "sid_secret",
+                    "value": "a=b",
+                    "domain": "example.com",
+                    "path": "/",
+                    "httpOnly": true,
+                    "secure": true
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, got_c) = call_json(&app, "GET", &format!("/session/{sid}/cookie"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(got_c["value"].as_array().unwrap().len(), 1, "{got_c}");
+        assert_eq!(got_c["value"][0]["httpOnly"], true);
+        let (st, _) = call_json(&app, "DELETE", &format!("/session/{sid}/cookie"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, after_del) = call_json(&app, "GET", &format!("/session/{sid}/cookie"), None).await;
+        assert_eq!(
+            after_del["value"].as_array().unwrap().len(),
+            0,
+            "{after_del}"
+        );
+
+        // 6. Closing the last window must remove the session from the hub.
+        let (st, rem) = call_json(&app, "DELETE", &format!("/session/{sid}/window"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(rem["value"], json!([]));
+        let (st, dead) = call_json(&app, "GET", &format!("/session/{sid}/url"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{dead}");
+        assert_eq!(dead["value"]["error"], "invalid session id");
     }
 }

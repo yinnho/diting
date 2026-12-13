@@ -378,7 +378,9 @@ impl SessionManager {
                 let Some((victim, victim_persistent)) = self
                     .sessions
                     .iter()
-                    .min_by_key(|(_, s)| (s.keepalive, s.last_active))
+                    .min_by_key(|(_, s)| {
+                        (s.nav_frame.in_flight.load(Ordering::Relaxed), s.last_active)
+                    })
                     .map(|(id, s)| (id.clone(), s.persistent))
                 else {
                     break;
