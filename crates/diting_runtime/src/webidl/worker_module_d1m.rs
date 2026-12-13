@@ -280,7 +280,16 @@ fn try_parse_static_import(src: &str, start: usize) -> Option<(String, String, u
     ))
 }
 
+const MAX_PATTERN_DEPTH: usize = 128;
+
 fn extract_pattern_names(pat: &str, names: &mut Vec<String>) {
+    extract_pattern_names_rec(pat, names, 0);
+}
+
+fn extract_pattern_names_rec(pat: &str, names: &mut Vec<String>, depth: usize) {
+    if depth >= MAX_PATTERN_DEPTH {
+        return;
+    }
     let trimmed = pat.trim();
     if trimmed.is_empty() {
         return;
@@ -294,7 +303,7 @@ fn extract_pattern_names(pat: &str, names: &mut Vec<String>) {
     let bytes = trimmed.as_bytes();
     if bytes.first() == Some(&b'{') && bytes.last() == Some(&b'}') {
         let inner = &trimmed[1..trimmed.len() - 1];
-        let mut depth = 0i32;
+        let mut depth_b = 0i32;
         let mut start = 0usize;
         let ib = inner.as_bytes();
         let mut i = 0usize;
@@ -302,8 +311,8 @@ fn extract_pattern_names(pat: &str, names: &mut Vec<String>) {
             let at_end = i == ib.len();
             if !at_end {
                 match ib[i] {
-                    b'(' | b'[' | b'{' => depth += 1,
-                    b')' | b']' | b'}' => depth = (depth - 1).max(0),
+                    b'(' | b'[' | b'{' => depth_b += 1,
+                    b')' | b']' | b'}' => depth_b = (depth_b - 1).max(0),
                     b'\'' | b'"' => {
                         if let Some((_, next)) = parse_string_lit(inner, i) {
                             i = next;
@@ -313,7 +322,7 @@ fn extract_pattern_names(pat: &str, names: &mut Vec<String>) {
                     _ => {}
                 }
             }
-            if (at_end || ib[i] == b',') && depth == 0 {
+            if (at_end || ib[i] == b',') && depth_b == 0 {
                 let mut seg = inner[start..i].trim();
                 if let Some(rest) = seg.strip_prefix("...") {
                     seg = rest.trim();
@@ -325,14 +334,14 @@ fn extract_pattern_names(pat: &str, names: &mut Vec<String>) {
                 } else {
                     seg
                 };
-                extract_pattern_names(target, names);
+                extract_pattern_names_rec(target, names, depth + 1);
                 start = i + 1;
             }
             i += 1;
         }
     } else if bytes.first() == Some(&b'[') && bytes.last() == Some(&b']') {
         let inner = &trimmed[1..trimmed.len() - 1];
-        let mut depth = 0i32;
+        let mut depth_b = 0i32;
         let mut start = 0usize;
         let ib = inner.as_bytes();
         let mut i = 0usize;
@@ -340,8 +349,8 @@ fn extract_pattern_names(pat: &str, names: &mut Vec<String>) {
             let at_end = i == ib.len();
             if !at_end {
                 match ib[i] {
-                    b'(' | b'[' | b'{' => depth += 1,
-                    b')' | b']' | b'}' => depth = (depth - 1).max(0),
+                    b'(' | b'[' | b'{' => depth_b += 1,
+                    b')' | b']' | b'}' => depth_b = (depth_b - 1).max(0),
                     b'\'' | b'"' => {
                         if let Some((_, next)) = parse_string_lit(inner, i) {
                             i = next;
@@ -351,13 +360,13 @@ fn extract_pattern_names(pat: &str, names: &mut Vec<String>) {
                     _ => {}
                 }
             }
-            if (at_end || ib[i] == b',') && depth == 0 {
+            if (at_end || ib[i] == b',') && depth_b == 0 {
                 let mut seg = inner[start..i].trim();
                 if let Some(rest) = seg.strip_prefix("...") {
                     seg = rest.trim();
                 }
                 let target = split_top_level_char(seg, b'=').0.trim();
-                extract_pattern_names(target, names);
+                extract_pattern_names_rec(target, names, depth + 1);
                 start = i + 1;
             }
             i += 1;

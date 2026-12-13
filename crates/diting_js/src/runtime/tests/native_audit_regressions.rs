@@ -2108,6 +2108,40 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 const wsBadNext = catchName(() => new WebSocket('wss://example.com', badNext));
                 const wssBadNext = catchName(() => new WebSocketStream('wss://example.com', { protocols: badNext }));
 
+                // 5. Deeply nested JS structures must fail/return gracefully (no native stack overflow)
+                //    and Error with a Symbol `name` must not leak a TypeError into structuredClone.
+                let deep = { leaf: 1 };
+                for (let i = 0; i < 600; i++) deep = { next: deep };
+                const deepCloneErr = catchName(() => structuredClone(deep));
+
+                const symErrObj = new Error('boom');
+                symErrObj.name = Symbol('x');
+                const clonedSymErr = structuredClone(symErrObj);
+
+                const symMsgErr = new Error('orig');
+                symMsgErr.message = Symbol('m');
+                const clonedSymMsgErr = structuredClone(symMsgErr);
+
+                const deepMq = 'not ('.repeat(600) + 'min-width: 0px' + ')'.repeat(600);
+                const deepMqOk = typeof window.matchMedia(deepMq).matches === 'boolean';
+
+                let deepKey = 1;
+                for (let i = 0; i < 600; i++) deepKey = [deepKey];
+                const deepIdbErr = catchName(() => indexedDB.cmp(deepKey, deepKey));
+
+                let deepMath = CSS.px(1);
+                for (let i = 0; i < 200; i++) deepMath = new CSSMathNegate(deepMath);
+                const deepMathOk = typeof deepMath.toString() === 'string' && typeof deepMath.equals(deepMath) === 'boolean';
+
+                const cycDoc = { nodeType: 9 };
+                cycDoc.doctype = cycDoc;
+                const cycXmlOk = typeof new XMLSerializer().serializeToString(cycDoc) === 'string';
+
+                const deepCss = '@media all { '.repeat(200) + 'a { color: red; }' + ' }'.repeat(200);
+                const ss = new CSSStyleSheet();
+                ss.replaceSync(deepCss);
+                const deepCssOk = ss.cssRules.length >= 1;
+
                 return JSON.stringify({
                     symErr,
                     cycErr,
@@ -2128,6 +2162,15 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     hdrNoNext,
                     wsBadNext,
                     wssBadNext,
+                    deepCloneErr,
+                    clonedSymErrMsg: clonedSymErr && clonedSymErr.message,
+                    clonedSymErrName: clonedSymErr && clonedSymErr.name,
+                    clonedSymMsgOk: clonedSymMsgErr instanceof Error,
+                    deepMqOk,
+                    deepIdbErr,
+                    deepMathOk,
+                    cycXmlOk,
+                    deepCssOk,
                 });
             })()"#,
         )
@@ -2156,4 +2199,13 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(v["hdrNoNext"], "TypeError", "{v}");
     assert_eq!(v["wsBadNext"], "TypeError", "{v}");
     assert_eq!(v["wssBadNext"], "TypeError", "{v}");
+    assert_eq!(v["deepCloneErr"], "RangeError", "{v}");
+    assert_eq!(v["clonedSymErrMsg"], "boom", "{v}");
+    assert_eq!(v["clonedSymErrName"], "Error", "{v}");
+    assert_eq!(v["clonedSymMsgOk"], true, "{v}");
+    assert_eq!(v["deepMqOk"], true, "{v}");
+    assert_eq!(v["deepIdbErr"], "DataError", "{v}");
+    assert_eq!(v["deepMathOk"], true, "{v}");
+    assert_eq!(v["cycXmlOk"], true, "{v}");
+    assert_eq!(v["deepCssOk"], true, "{v}");
 }

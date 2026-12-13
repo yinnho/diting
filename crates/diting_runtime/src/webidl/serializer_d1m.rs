@@ -683,7 +683,16 @@ fn xml_esc_attr(s: &str) -> String {
     out
 }
 
-fn elem_is_xml_tree(scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Object>) -> bool {
+const MAX_XML_SERIALIZE_DEPTH: usize = 128;
+
+fn elem_is_xml_tree(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+    depth: usize,
+) -> bool {
+    if depth >= 16 {
+        return false;
+    }
     let nt = get_prop(scope, node, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -697,7 +706,7 @@ fn elem_is_xml_tree(scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Object
         if let Some(de) = get_prop(scope, node, "documentElement")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            return elem_is_xml_tree(scope, de);
+            return elem_is_xml_tree(scope, de, depth + 1);
         }
         return false;
     }
@@ -717,7 +726,11 @@ fn serialize_xml_node(
     node: Local<'_, v8::Object>,
     ns_stack: &mut Vec<(Option<String>, std::collections::HashMap<String, String>)>,
     out: &mut String,
+    depth: usize,
 ) {
+    if depth >= MAX_XML_SERIALIZE_DEPTH {
+        return;
+    }
     let nt = get_prop(scope, node, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -836,7 +849,7 @@ fn serialize_xml_node(
                             .get_index(scope, i)
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                         {
-                            serialize_xml_node(scope, ch, ns_stack, out);
+                            serialize_xml_node(scope, ch, ns_stack, out, depth + 1);
                         }
                     }
                 }
@@ -887,12 +900,12 @@ fn serialize_xml_node(
             if let Some(dt) =
                 get_prop(scope, node, "doctype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                out.push_str(&serialize_node_to_string(scope, dt));
+                out.push_str(&serialize_node_to_string(scope, dt, depth + 1));
             }
             if let Some(de) = get_prop(scope, node, "documentElement")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                serialize_xml_node(scope, de, ns_stack, out);
+                serialize_xml_node(scope, de, ns_stack, out, depth + 1);
             }
         }
         11 => {
@@ -907,7 +920,7 @@ fn serialize_xml_node(
                         .get_index(scope, i)
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     {
-                        serialize_xml_node(scope, ch, ns_stack, out);
+                        serialize_xml_node(scope, ch, ns_stack, out, depth + 1);
                     }
                 }
             }
@@ -919,7 +932,11 @@ fn serialize_xml_node(
 fn serialize_node_to_string(
     scope: &mut v8::PinScope<'_, '_>,
     node: Local<'_, v8::Object>,
+    depth: usize,
 ) -> String {
+    if depth >= MAX_XML_SERIALIZE_DEPTH {
+        return String::new();
+    }
     let nt = get_prop(scope, node, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -947,10 +964,10 @@ fn serialize_node_to_string(
         s.push('>');
         return s;
     }
-    if elem_is_xml_tree(scope, node) {
+    if elem_is_xml_tree(scope, node, 0) {
         let mut ns_stack = Vec::new();
         let mut out = String::new();
-        serialize_xml_node(scope, node, &mut ns_stack, &mut out);
+        serialize_xml_node(scope, node, &mut ns_stack, &mut out, depth);
         return out;
     }
     if let Some(oh) = get_prop(scope, node, "outerHTML").filter(|v| !v.is_undefined()) {
@@ -961,7 +978,7 @@ fn serialize_node_to_string(
         if let Some(dt) =
             get_prop(scope, node, "doctype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            s.push_str(&serialize_node_to_string(scope, dt));
+            s.push_str(&serialize_node_to_string(scope, dt, depth + 1));
         }
         if let Some(de) = get_prop(scope, node, "documentElement")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1007,7 +1024,7 @@ unsafe extern "C" fn cb_xml_serialize_to_string(info: *const FunctionCallbackInf
         rv.set(v8_str(scope, "").into());
         return;
     };
-    let s = serialize_node_to_string(scope, node);
+    let s = serialize_node_to_string(scope, node, 0);
     rv.set(v8_str(scope, &s).into());
 }
 

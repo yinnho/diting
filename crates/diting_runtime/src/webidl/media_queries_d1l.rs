@@ -281,14 +281,37 @@ fn strip_ci_prefix<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
 }
 
 fn mq_expr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, inner: &str) -> bool {
-    let trimmed = inner.trim();
-    if let Some(after_not) = strip_ci_prefix(trimmed, "not") {
+    let mut negate = false;
+    let mut trimmed = inner.trim();
+    // Unwrap nested `not (...)` iteratively so deeply nested media queries
+    // never overflow the native stack.
+    let mut wraps = 0usize;
+    while wraps < 512 {
+        let Some(after_not) = strip_ci_prefix(trimmed, "not") else {
+            break;
+        };
         let rest = after_not.trim_start();
-        if rest.starts_with('(') && trimmed.ends_with(')') {
-            let inside = &rest[1..rest.len() - 1];
-            return !mq_expr(scope, global, inside);
+        if rest.starts_with('(') && trimmed.ends_with(')') && rest.len() >= 2 {
+            negate = !negate;
+            trimmed = rest[1..rest.len() - 1].trim();
+            wraps += 1;
+        } else {
+            break;
         }
     }
+    let matched = mq_expr_atom(scope, global, trimmed);
+    if negate {
+        !matched
+    } else {
+        matched
+    }
+}
+
+fn mq_expr_atom(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    trimmed: &str,
+) -> bool {
     let vw = get_prop(scope, global, "innerWidth")
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n != 0.0)

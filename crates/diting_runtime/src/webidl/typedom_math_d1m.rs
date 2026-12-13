@@ -237,12 +237,15 @@ fn negate_val<'s>(
     mint_math(scope, global, "CSSMathNegate", &[x], false, None)
 }
 
+const MAX_MATH_DEPTH: usize = 128;
+
 fn ser_val(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     x: Local<'_, v8::Value>,
+    depth: usize,
 ) -> Option<String> {
-    if x.is_null_or_undefined() {
+    if depth >= MAX_MATH_DEPTH || x.is_null_or_undefined() {
         return None;
     }
     if let Ok(o) = Local::<v8::Object>::try_from(x) {
@@ -270,7 +273,7 @@ fn ser_val(
     let kids = kids_vec(scope, global, x);
     let ser_join = |sc: &mut v8::PinScope<'_, '_>, sep: &str| {
         kids.iter()
-            .map(|&k| ser_val(sc, global, k).unwrap_or_else(|| "undefined".to_string()))
+            .map(|&k| ser_val(sc, global, k, depth + 1).unwrap_or_else(|| "undefined".to_string()))
             .collect::<Vec<_>>()
             .join(sep)
     };
@@ -281,14 +284,14 @@ fn ser_val(
         "invert" => {
             let k0 = kids
                 .first()
-                .and_then(|&k| ser_val(scope, global, k))
+                .and_then(|&k| ser_val(scope, global, k, depth + 1))
                 .unwrap_or_else(|| "undefined".to_string());
             format!("calc(1 / {k0})")
         }
         "negate" => {
             let k0 = kids
                 .first()
-                .and_then(|&k| ser_val(scope, global, k))
+                .and_then(|&k| ser_val(scope, global, k, depth + 1))
                 .unwrap_or_else(|| "undefined".to_string());
             format!("calc(-{k0})")
         }
@@ -307,7 +310,7 @@ unsafe extern "C" fn cb_css_sv_to_string(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if let Some(s) = ser_val(scope, global, this.into()) {
+    if let Some(s) = ser_val(scope, global, this.into(), 0) {
         rv.set(v8_str(scope, &s).into());
         return;
     }
@@ -607,7 +610,11 @@ fn eq_vals(
     global: Local<'_, v8::Object>,
     a: Local<'_, v8::Value>,
     b: Local<'_, v8::Value>,
+    depth: usize,
 ) -> bool {
+    if depth >= MAX_MATH_DEPTH {
+        return false;
+    }
     if is_uv(scope, global, a) && is_uv(scope, global, b) {
         if let (Some((av, au)), Some((bv, bu))) = (uv_parts(scope, a), uv_parts(scope, b)) {
             return au == bu && av == bv;
@@ -632,7 +639,7 @@ fn eq_vals(
             && ka
                 .iter()
                 .zip(kb.iter())
-                .all(|(&x, &y)| eq_vals(scope, global, x, y));
+                .all(|(&x, &y)| eq_vals(scope, global, x, y, depth + 1));
     }
     false
 }
@@ -690,7 +697,11 @@ fn collect_type_map(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
     out: &mut HashMap<&'static str, i32>,
+    depth: usize,
 ) {
+    if depth >= MAX_MATH_DEPTH {
+        return;
+    }
     if is_uv(scope, global, val) {
         if let Some((_, tu)) = uv_parts(scope, val) {
             let from = if tu == "%" { "percent" } else { tu.as_str() };
@@ -702,7 +713,7 @@ fn collect_type_map(
         }
     } else {
         for k in kids_vec(scope, global, val) {
-            collect_type_map(scope, global, k, out);
+            collect_type_map(scope, global, k, out, depth + 1);
         }
     }
 }
@@ -847,7 +858,7 @@ unsafe extern "C" fn cb_cnv_method(info: *const FunctionCallbackInfo) {
                 let Some(a) = coerce_cnv(scope, global, args.get(i), "equals") else {
                     return;
                 };
-                if !eq_vals(scope, global, cur, a) {
+                if !eq_vals(scope, global, cur, a, 0) {
                     rv.set(v8::Boolean::new(scope, false).into());
                     return;
                 }
@@ -906,7 +917,7 @@ unsafe extern "C" fn cb_cnv_method(info: *const FunctionCallbackInfo) {
         // 9: type()
         9 => {
             let mut map = HashMap::new();
-            collect_type_map(scope, global, this, &mut map);
+            collect_type_map(scope, global, this, &mut map, 0);
             let o = v8::Object::new(scope);
             for (k, v) in map {
                 let iv = v8::Integer::new(scope, v);

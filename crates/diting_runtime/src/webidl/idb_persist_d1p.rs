@@ -99,7 +99,7 @@ pub(super) fn idb_serialize_value<'s>(
 ) -> Local<'s, v8::Value> {
     let seen = v8::Map::new(scope);
     let heap = v8::Array::new(scope, 0);
-    let root = ser_rec(scope, global, value, seen, heap);
+    let root = ser_rec(scope, global, value, seen, heap, 0);
     let out = v8::Array::new(scope, 2);
     out.set_index(scope, 0, root);
     out.set_index(scope, 1, heap.into());
@@ -133,14 +133,17 @@ fn is_ctor_instance(
         .unwrap_or(false)
 }
 
+const MAX_IDB_SER_DEPTH: usize = 128;
+
 fn ser_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     value: Local<'_, v8::Value>,
     seen: Local<'_, v8::Map>,
     heap: Local<'_, v8::Array>,
+    depth: usize,
 ) -> Local<'s, v8::Value> {
-    if value.is_undefined() {
+    if depth >= MAX_IDB_SER_DEPTH || value.is_undefined() {
         let a = v8::Array::new(scope, 1);
         let tv = v8_str(scope, "u");
         a.set_index(scope, 0, tv.into());
@@ -218,11 +221,11 @@ fn ser_rec<'s>(
         let off = view.byte_offset();
         let blen = view.byte_length();
         let buf_ref = if let Some(ab) = view.buffer(scope) {
-            ser_rec(scope, global, ab.into(), seen, heap)
+            ser_rec(scope, global, ab.into(), seen, heap, depth + 1)
         } else {
             let bytes = copy_view_bytes(view);
             let ab = make_ab_from_bytes(scope, &bytes);
-            ser_rec(scope, global, ab.into(), seen, heap)
+            ser_rec(scope, global, ab.into(), seen, heap, depth + 1)
         };
         if value.is_data_view() {
             let node = v8::Array::new(scope, 4);
@@ -434,8 +437,8 @@ fn ser_rec<'s>(
         let mut i = 0u32;
         while i + 1 < flat.length() {
             if let (Some(k), Some(v)) = (flat.get_index(scope, i), flat.get_index(scope, i + 1)) {
-                let sk = ser_rec(scope, global, k, seen, heap);
-                let sv = ser_rec(scope, global, v, seen, heap);
+                let sk = ser_rec(scope, global, k, seen, heap, depth + 1);
+                let sv = ser_rec(scope, global, v, seen, heap, depth + 1);
                 let pair = v8::Array::new(scope, 2);
                 pair.set_index(scope, 0, sk);
                 pair.set_index(scope, 1, sv);
@@ -455,7 +458,7 @@ fn ser_rec<'s>(
         let items = v8::Array::new(scope, flat.length() as i32);
         for i in 0..flat.length() {
             if let Some(v) = flat.get_index(scope, i) {
-                let sv = ser_rec(scope, global, v, seen, heap);
+                let sv = ser_rec(scope, global, v, seen, heap, depth + 1);
                 items.set_index(scope, i, sv);
             }
         }
@@ -474,7 +477,7 @@ fn ser_rec<'s>(
                 if let Some(k) = keys.get_index(scope, i) {
                     let ks = k.to_string(scope).unwrap_or_else(|| v8_str(scope, ""));
                     if let Some(v) = obj.get(scope, k) {
-                        let sv = ser_rec(scope, global, v, seen, heap);
+                        let sv = ser_rec(scope, global, v, seen, heap, depth + 1);
                         let pair = v8::Array::new(scope, 2);
                         pair.set_index(scope, 0, ks.into());
                         pair.set_index(scope, 1, sv);
@@ -502,7 +505,7 @@ fn ser_rec<'s>(
             if let Some(k) = keys.get_index(scope, i) {
                 let ks = k.to_string(scope).unwrap_or_else(|| v8_str(scope, ""));
                 if let Some(v) = obj.get(scope, k) {
-                    let sv = ser_rec(scope, global, v, seen, heap);
+                    let sv = ser_rec(scope, global, v, seen, heap, depth + 1);
                     let pair = v8::Array::new(scope, 2);
                     pair.set_index(scope, 0, ks.into());
                     pair.set_index(scope, 1, sv);

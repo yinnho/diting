@@ -383,6 +383,8 @@ pub(super) fn idb_rank(val: Local<'_, v8::Value>) -> u8 {
     }
 }
 
+const MAX_IDB_KEY_DEPTH: usize = 128;
+
 pub(super) fn idb_valid_key<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     k: Local<'s, v8::Value>,
@@ -401,7 +403,7 @@ pub(super) fn idb_valid_key<'s>(
         return true;
     }
     if let Ok(arr) = Local::<v8::Array>::try_from(k) {
-        if seen.iter().any(|s| s.strict_equals(arr.into())) {
+        if seen.len() >= MAX_IDB_KEY_DEPTH || seen.iter().any(|s| s.strict_equals(arr.into())) {
             return false;
         }
         seen.push(arr);
@@ -433,6 +435,18 @@ pub(super) fn idb_cmp(
     a: Local<'_, v8::Value>,
     b: Local<'_, v8::Value>,
 ) -> i32 {
+    idb_cmp_rec(scope, a, b, 0)
+}
+
+fn idb_cmp_rec(
+    scope: &mut v8::PinScope<'_, '_>,
+    a: Local<'_, v8::Value>,
+    b: Local<'_, v8::Value>,
+    depth: usize,
+) -> i32 {
+    if depth >= MAX_IDB_KEY_DEPTH {
+        return 0;
+    }
     let ra = idb_rank(a);
     let rb = idb_rank(b);
     if ra != rb {
@@ -508,7 +522,7 @@ pub(super) fn idb_cmp(
                 let eb = ab
                     .get_index(scope, i)
                     .unwrap_or_else(|| v8::undefined(scope).into());
-                let c = idb_cmp(scope, ea, eb);
+                let c = idb_cmp_rec(scope, ea, eb, depth + 1);
                 if c != 0 {
                     return c;
                 }
@@ -526,6 +540,13 @@ pub(super) fn idb_cmp(
 }
 
 pub(super) fn idb_enc(scope: &mut v8::PinScope<'_, '_>, k: Local<'_, v8::Value>) -> String {
+    idb_enc_rec(scope, k, 0)
+}
+
+fn idb_enc_rec(scope: &mut v8::PinScope<'_, '_>, k: Local<'_, v8::Value>, depth: usize) -> String {
+    if depth >= MAX_IDB_KEY_DEPTH {
+        return String::new();
+    }
     match idb_rank(k) {
         0 => {
             let n = k.number_value(scope).unwrap_or(0.0);
@@ -560,7 +581,7 @@ pub(super) fn idb_enc(scope: &mut v8::PinScope<'_, '_>, k: Local<'_, v8::Value>)
             if let Ok(arr) = Local::<v8::Array>::try_from(k) {
                 for i in 0..arr.length() {
                     if let Some(el) = arr.get_index(scope, i) {
-                        let es = idb_enc(scope, el);
+                        let es = idb_enc_rec(scope, el, depth + 1);
                         let v8e = v8_str(scope, &es);
                         if let Some(js) = v8::json::stringify(scope, v8e.into()) {
                             items.push(js.to_rust_string_lossy(scope));
@@ -577,6 +598,17 @@ pub(super) fn idb_clone_key<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     k: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
+    idb_clone_key_rec(scope, k, 0)
+}
+
+fn idb_clone_key_rec<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    k: Local<'s, v8::Value>,
+    depth: usize,
+) -> Local<'s, v8::Value> {
+    if depth >= MAX_IDB_KEY_DEPTH {
+        return k;
+    }
     match idb_rank(k) {
         1 => {
             let ms = Local::<v8::Date>::try_from(k)
@@ -599,7 +631,7 @@ pub(super) fn idb_clone_key<'s>(
                 let out = v8::Array::new(scope, len as i32);
                 for i in 0..len {
                     if let Some(el) = arr.get_index(scope, i) {
-                        let cl = idb_clone_key(scope, el);
+                        let cl = idb_clone_key_rec(scope, el, depth + 1);
                         out.set_index(scope, i, cl);
                     }
                 }
@@ -677,12 +709,25 @@ pub(super) fn idb_extract<'s>(
     kp: Local<'_, v8::Value>,
     value: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    idb_extract_rec(scope, global, kp, value, 0)
+}
+
+fn idb_extract_rec<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    kp: Local<'_, v8::Value>,
+    value: Local<'s, v8::Value>,
+    depth: usize,
+) -> Option<Local<'s, v8::Value>> {
+    if depth >= MAX_IDB_KEY_DEPTH {
+        return None;
+    }
     if let Ok(arr) = Local::<v8::Array>::try_from(kp) {
         let len = arr.length();
         let out = v8::Array::new(scope, len as i32);
         for i in 0..len {
             let sub = arr.get_index(scope, i)?;
-            let k = idb_extract(scope, global, sub, value)?;
+            let k = idb_extract_rec(scope, global, sub, value, depth + 1)?;
             if k.is_undefined() {
                 return None;
             }

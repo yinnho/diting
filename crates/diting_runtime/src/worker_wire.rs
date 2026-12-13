@@ -372,8 +372,11 @@ fn parse_transfer_list<'s>(
     Some(ParsedTransfers { abs, ports })
 }
 
+const MAX_WIRE_DEPTH: usize = 128;
+
 struct WireEncoder {
     nodes: Vec<WireNode>,
+    depth: usize,
 }
 
 impl WireEncoder {
@@ -442,6 +445,25 @@ impl WireEncoder {
     }
 
     fn encode_val<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        global: Local<'_, v8::Object>,
+        val: Local<'s, v8::Value>,
+        seen: Local<'_, v8::Map>,
+    ) -> Option<WireVal> {
+        if self.depth >= MAX_WIRE_DEPTH {
+            let msg = v8_str(scope, "Maximum call stack size exceeded");
+            let err = v8::Exception::range_error(scope, msg);
+            scope.throw_exception(err);
+            return None;
+        }
+        self.depth += 1;
+        let out = self.encode_val_inner(scope, global, val, seen);
+        self.depth -= 1;
+        out
+    }
+
+    fn encode_val_inner<'s>(
         &mut self,
         scope: &mut v8::PinScope<'s, '_>,
         global: Local<'_, v8::Object>,
@@ -768,8 +790,10 @@ impl WireEncoder {
         if is_err {
             let nm_str = get_prop(scope, obj, "name")
                 .filter(|v| !v.is_undefined())
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
+                .and_then(|v| {
+                    v8::tc_scope!(let tc, scope);
+                    v.to_string(tc).map(|s| s.to_rust_string_lossy(tc))
+                })
                 .unwrap_or_else(|| "Error".to_string());
             let ctor = match nm_str.as_str() {
                 "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError"
@@ -788,7 +812,8 @@ impl WireEncoder {
 
             let mk = v8_str(scope, "message");
             let has_own_msg = obj.has_own_property(scope, mk.into()).unwrap_or(false);
-            let msg_opt = get_prop(scope, obj, "message").filter(|v| !v.is_undefined());
+            let msg_opt =
+                get_prop(scope, obj, "message").filter(|v| !v.is_undefined() && !v.is_symbol());
             let (has_message, message) = if has_own_msg {
                 let s = msg_opt
                     .unwrap_or_else(|| v8_str(scope, "").into())
@@ -906,7 +931,10 @@ pub fn serialize_wire_value<'s>(
 ) -> Option<WirePayload> {
     let tx = parse_transfer_list(scope, global, transfer_or_opts, allow_seq, forbid_ports)?;
     let seen = v8::Map::new(scope);
-    let mut enc = WireEncoder { nodes: Vec::new() };
+    let mut enc = WireEncoder {
+        nodes: Vec::new(),
+        depth: 0,
+    };
 
     // Pre-assign transferred MessagePorts in `seen` so references inside `value`
     // (`{ port: ch.port2 }`) resolve to the exact `MessageEvent.ports[idx]` object.
@@ -974,6 +1002,7 @@ pub fn deserialize_wire_value<'s>(
         &payload.nodes,
         &rx_ports,
         &mut built,
+        0,
     )?;
     let ports_arr = v8::Array::new(scope, rx_ports.len() as i32);
     for (i, p) in rx_ports.iter().enumerate() {
@@ -989,7 +1018,14 @@ fn decode_val<'s>(
     nodes: &[WireNode],
     rx_ports: &[Local<'s, v8::Object>],
     built: &mut [Option<Local<'s, v8::Value>>],
+    depth: usize,
 ) -> Option<Local<'s, v8::Value>> {
+    if depth >= MAX_WIRE_DEPTH {
+        let msg = v8_str(scope, "Maximum call stack size exceeded");
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
+        return None;
+    }
     match val {
         WireVal::Undefined => Some(v8::undefined(scope).into()),
         WireVal::Null => Some(v8::null(scope).into()),
@@ -1003,7 +1039,7 @@ fn decode_val<'s>(
             }
         }
         WireVal::Str(units) => Some(make_wtf16(scope, units).into()),
-        WireVal::Node(id) => decode_node(scope, global, *id, nodes, rx_ports, built),
+        WireVal::Node(id) => decode_node(scope, global, *id, nodes, rx_ports, built, depth + 1),
     }
 }
 
@@ -1014,7 +1050,14 @@ fn decode_node<'s>(
     nodes: &[WireNode],
     rx_ports: &[Local<'s, v8::Object>],
     built: &mut [Option<Local<'s, v8::Value>>],
+    depth: usize,
 ) -> Option<Local<'s, v8::Value>> {
+    if depth >= MAX_WIRE_DEPTH {
+        let msg = v8_str(scope, "Maximum call stack size exceeded");
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
+        return None;
+    }
     if let Some(existing) = built.get(id).and_then(|slot| *slot) {
         return Some(existing);
     }
@@ -1031,7 +1074,7 @@ fn decode_node<'s>(
             byte_offset,
             elem_len,
         } => {
-            let buf_v = decode_node(scope, global, *buf_node, nodes, rx_ports, built)?;
+            let buf_v = decode_node(scope, global, *buf_node, nodes, rx_ports, built, depth + 1)?;
             let ctor = get_prop(scope, global, kind.ctor_name())
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
             let off_v = v8::Number::new(scope, *byte_offset as f64);
@@ -1047,7 +1090,7 @@ fn decode_node<'s>(
             byte_offset,
             byte_len,
         } => {
-            let buf_v = decode_node(scope, global, *buf_node, nodes, rx_ports, built)?;
+            let buf_v = decode_node(scope, global, *buf_node, nodes, rx_ports, built, depth + 1)?;
             let ctor = get_prop(scope, global, "DataView")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
             let off_v = v8::Number::new(scope, *byte_offset as f64);
@@ -1197,7 +1240,7 @@ fn decode_node<'s>(
                 let _ = err_obj.define_property(scope, sk.into(), &d);
             }
             if let Some(c_wire) = cause {
-                let cv = decode_val(scope, global, c_wire, nodes, rx_ports, built)?;
+                let cv = decode_val(scope, global, c_wire, nodes, rx_ports, built, depth + 1)?;
                 let ck = v8_str(scope, "cause");
                 let mut d = v8::PropertyDescriptor::new_from_value_writable(cv, true);
                 d.set_enumerable(false);
@@ -1220,8 +1263,8 @@ fn decode_node<'s>(
             let arr_v: Local<v8::Value> = arr.into();
             built[id] = Some(arr_v);
             for (k_wire, v_wire) in entries {
-                let kv = decode_val(scope, global, k_wire, nodes, rx_ports, built)?;
-                let vv = decode_val(scope, global, v_wire, nodes, rx_ports, built)?;
+                let kv = decode_val(scope, global, k_wire, nodes, rx_ports, built, depth + 1)?;
+                let vv = decode_val(scope, global, v_wire, nodes, rx_ports, built, depth + 1)?;
                 if let WireVal::Number(idx_f) = k_wire {
                     let _ = arr.set_index(scope, *idx_f as u32, vv);
                 } else {
@@ -1236,7 +1279,7 @@ fn decode_node<'s>(
             built[id] = Some(obj_v);
             for (k_units, v_wire) in props {
                 let kv = make_wtf16(scope, k_units);
-                let vv = decode_val(scope, global, v_wire, nodes, rx_ports, built)?;
+                let vv = decode_val(scope, global, v_wire, nodes, rx_ports, built, depth + 1)?;
                 if wtf16_equals_ascii(k_units, "__proto__") {
                     let mut d = v8::PropertyDescriptor::new_from_value_writable(vv, true);
                     d.set_enumerable(true);
@@ -1253,8 +1296,8 @@ fn decode_node<'s>(
             let mv: Local<v8::Value> = m.into();
             built[id] = Some(mv);
             for (k_wire, v_wire) in entries {
-                let kv = decode_val(scope, global, k_wire, nodes, rx_ports, built)?;
-                let vv = decode_val(scope, global, v_wire, nodes, rx_ports, built)?;
+                let kv = decode_val(scope, global, k_wire, nodes, rx_ports, built, depth + 1)?;
+                let vv = decode_val(scope, global, v_wire, nodes, rx_ports, built, depth + 1)?;
                 let _ = m.set(scope, kv, vv);
             }
             Some(mv)
@@ -1264,7 +1307,7 @@ fn decode_node<'s>(
             let sv: Local<v8::Value> = s.into();
             built[id] = Some(sv);
             for item_wire in items {
-                let iv = decode_val(scope, global, item_wire, nodes, rx_ports, built)?;
+                let iv = decode_val(scope, global, item_wire, nodes, rx_ports, built, depth + 1)?;
                 let _ = s.add(scope, iv);
             }
             Some(sv)

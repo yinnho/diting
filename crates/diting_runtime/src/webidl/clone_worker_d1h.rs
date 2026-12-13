@@ -199,7 +199,7 @@ pub(crate) fn structured_clone_with_transfer_ports<'s>(
         let _ = seen.set(scope, pv, new_port.into());
         port_pairs.push((*port, new_port));
     }
-    let cloned = structured_clone_rec(scope, global, value, seen)?;
+    let cloned = structured_clone_rec(scope, global, value, seen, 0)?;
     for ab in tx.abs {
         let _ = ab.detach(None);
     }
@@ -222,73 +222,74 @@ pub(crate) fn structured_clone_with_transfer<'s>(
         .map(|(c, _)| c)
 }
 
-fn structured_clone_rec<'s>(
+const MAX_CLONE_DEPTH: usize = 256;
+
+/// Non-recursive built-in leaf clone & uncloneable-platform-object rejection.
+/// Kept `#[inline(never)]` so recursive `structured_clone_rec` frames stay tiny
+/// and cannot exhaust the native stack before `MAX_CLONE_DEPTH`.
+/// Returns `None` if `value` is not handled here (fall through to Map/Set/Object),
+/// `Some(Some(v))` if cloned, or `Some(None)` if an exception was thrown.
+#[inline(never)]
+fn try_clone_builtin_leaf<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     value: Local<'s, v8::Value>,
+    obj: Local<'s, v8::Object>,
     seen: Local<'_, v8::Map>,
-) -> Option<Local<'s, v8::Value>> {
-    if value.is_function()
-        || value.is_symbol()
-        || value.is_proxy()
-        || value.is_promise()
-        || value.is_weak_map()
-        || value.is_weak_set()
-    {
-        throw_dom_exception(
-            scope,
-            "Failed to execute 'structuredClone': value could not be cloned.",
-            "DataCloneError",
-        );
-        return None;
-    }
-    if value.is_null() || !value.is_object() {
-        return Some(value);
-    }
-    if seen.has(scope, value).unwrap_or(false) {
-        return seen.get(scope, value);
-    }
-    let obj = Local::<v8::Object>::try_from(value).ok()?;
-
+) -> Option<Option<Local<'s, v8::Value>>> {
     // ArrayBufferView (DataView / TypedArray)
     if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(value) {
         let off = view.byte_offset();
         let blen = view.byte_length();
-        let cloned_buf: Local<v8::Value> = if let Some(ab) = view.buffer(scope) {
-            clone_array_buffer(scope, ab, seen)?
+        let Some(cloned_buf): Option<Local<v8::Value>> = (if let Some(ab) = view.buffer(scope) {
+            clone_array_buffer(scope, ab, seen)
         } else {
-            get_prop(scope, obj, "buffer").filter(|v| v.is_shared_array_buffer())?
+            get_prop(scope, obj, "buffer").filter(|v| v.is_shared_array_buffer())
+        }) else {
+            return Some(None);
         };
         let off_v = v8::Number::new(scope, off as f64);
         if value.is_data_view() {
             let len_v = v8::Number::new(scope, blen as f64);
-            let dv_ctor = get_prop(scope, global, "DataView")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-            let copy = dv_ctor.new_instance(scope, &[cloned_buf, off_v.into(), len_v.into()])?;
+            let Some(dv_ctor) = get_prop(scope, global, "DataView")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return Some(None);
+            };
+            let Some(copy) = dv_ctor.new_instance(scope, &[cloned_buf, off_v.into(), len_v.into()])
+            else {
+                return Some(None);
+            };
             let _ = seen.set(scope, value, copy.into());
-            return Some(copy.into());
+            return Some(Some(copy.into()));
         }
-        let ctor = get_prop(scope, obj, "constructor")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+        let Some(ctor) = get_prop(scope, obj, "constructor")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            return Some(None);
+        };
         let bpe = get_prop(scope, ctor.into(), "BYTES_PER_ELEMENT")
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(1)
             .max(1) as usize;
         let elem_len = v8::Number::new(scope, (blen / bpe) as f64);
-        let copy = ctor.new_instance(scope, &[cloned_buf, off_v.into(), elem_len.into()])?;
+        let Some(copy) = ctor.new_instance(scope, &[cloned_buf, off_v.into(), elem_len.into()])
+        else {
+            return Some(None);
+        };
         let _ = seen.set(scope, value, copy.into());
-        return Some(copy.into());
+        return Some(Some(copy.into()));
     }
 
     // ArrayBuffer
     if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(value) {
-        return clone_array_buffer(scope, ab, seen);
+        return Some(clone_array_buffer(scope, ab, seen));
     }
 
     // OPFS FileSystemHandle (FileSystemFileHandle / FileSystemDirectoryHandle)
     if let Some(cloned_h) = super::opfs_d1q::try_clone_opfs_handle(scope, global, obj) {
         let _ = seen.set(scope, value, cloned_h);
-        return Some(cloned_h);
+        return Some(Some(cloned_h));
     }
 
     // File
@@ -315,9 +316,11 @@ fn structured_clone_rec<'s>(
             if let Some(lm) = get_prop(scope, obj, "lastModified") {
                 set_prop(scope, opts, "lastModified", lm);
             }
-            let copy = file_ctor.new_instance(scope, &[parts.into(), nm, opts.into()])?;
+            let Some(copy) = file_ctor.new_instance(scope, &[parts.into(), nm, opts.into()]) else {
+                return Some(None);
+            };
             let _ = seen.set(scope, value, copy.into());
-            return Some(copy.into());
+            return Some(Some(copy.into()));
         }
     }
 
@@ -339,41 +342,50 @@ fn structured_clone_rec<'s>(
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .unwrap_or_else(|| v8_str(scope, "").into());
             set_prop(scope, opts, "type", tp);
-            let copy = blob_ctor.new_instance(scope, &[parts.into(), opts.into()])?;
+            let Some(copy) = blob_ctor.new_instance(scope, &[parts.into(), opts.into()]) else {
+                return Some(None);
+            };
             let _ = seen.set(scope, value, copy.into());
-            return Some(copy.into());
+            return Some(Some(copy.into()));
         }
     }
 
     // SharedArrayBuffer
     if value.is_shared_array_buffer() {
-        return Some(value);
+        return Some(Some(value));
     }
 
     // Date
     if let Ok(dt) = Local::<v8::Date>::try_from(value) {
         let ms = dt.value_of();
-        let copy = v8::Date::new(scope, ms)?;
+        let Some(copy) = v8::Date::new(scope, ms) else {
+            return Some(None);
+        };
         let _ = seen.set(scope, value, copy.into());
-        return Some(copy.into());
+        return Some(Some(copy.into()));
     }
 
     // RegExp
     if value.is_reg_exp() {
-        let re_ctor = get_prop(scope, global, "RegExp")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+        let Some(re_ctor) =
+            get_prop(scope, global, "RegExp").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            return Some(None);
+        };
         let src = get_prop(scope, obj, "source").unwrap_or_else(|| v8_str(scope, "").into());
         let fl = get_prop(scope, obj, "flags").unwrap_or_else(|| v8_str(scope, "").into());
-        let copy = re_ctor.new_instance(scope, &[src, fl])?;
+        let Some(copy) = re_ctor.new_instance(scope, &[src, fl]) else {
+            return Some(None);
+        };
         let _ = seen.set(scope, value, copy.into());
-        return Some(copy.into());
+        return Some(Some(copy.into()));
     }
 
     // ImageData
     if let Some(cloned_id) =
         super::worker_net_d1m::try_clone_imagedata(scope, global, obj, value, seen)
     {
-        return Some(cloned_id);
+        return Some(Some(cloned_id));
     }
 
     // Reject DOM Nodes, Window objects, un-transferred MessagePorts, and non-serializable platform objects
@@ -392,7 +404,215 @@ fn structured_clone_rec<'s>(
             "Failed to execute 'structuredClone': object could not be cloned.",
             "DataCloneError",
         );
+        return Some(None);
+    }
+
+    None
+}
+
+#[inline(never)]
+fn try_clone_hook_boxed_or_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    value: Local<'s, v8::Value>,
+    obj: Local<'s, v8::Object>,
+    seen: Local<'_, v8::Map>,
+    depth: usize,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    // Platform clone hooks (before Error so native DOMException hits its hook!)
+    let sym_tag = v8::Symbol::get_to_string_tag(scope);
+    if let Some(tag_v) = obj.get(scope, sym_tag.into()) {
+        if tag_v.is_string() {
+            if let Some(hooks) = get_prop(scope, global, "__diting_clone_hooks")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(hook) = hooks
+                    .get(scope, tag_v)
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    return Some(hook.call(scope, hooks.into(), &[value, seen.into()]));
+                }
+            }
+        }
+    }
+
+    // Boxed primitives (Boolean, Number, String, BigInt) per HTML StructuredSerialize
+    if value.is_boolean_object() {
+        let b = call_method(scope, obj, "valueOf", &[])
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        let bv = v8::Boolean::new(scope, b);
+        let Some(ctor) = get_prop(scope, global, "Boolean")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            return Some(None);
+        };
+        let Some(copy) = ctor.new_instance(scope, &[bv.into()]) else {
+            return Some(None);
+        };
+        let _ = seen.set(scope, value, copy.into());
+        return Some(Some(copy.into()));
+    }
+    if value.is_number_object() {
+        let n = call_method(scope, obj, "valueOf", &[])
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(f64::NAN);
+        let nv = v8::Number::new(scope, n);
+        let Some(ctor) =
+            get_prop(scope, global, "Number").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            return Some(None);
+        };
+        let Some(copy) = ctor.new_instance(scope, &[nv.into()]) else {
+            return Some(None);
+        };
+        let _ = seen.set(scope, value, copy.into());
+        return Some(Some(copy.into()));
+    }
+    if value.is_string_object() {
+        let s = call_method(scope, obj, "valueOf", &[])
+            .and_then(|v| v.to_string(scope))
+            .unwrap_or_else(|| v8_str(scope, ""));
+        let Some(ctor) =
+            get_prop(scope, global, "String").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            return Some(None);
+        };
+        let Some(copy) = ctor.new_instance(scope, &[s.into()]) else {
+            return Some(None);
+        };
+        let _ = seen.set(scope, value, copy.into());
+        return Some(Some(copy.into()));
+    }
+    if value.is_big_int_object() {
+        let bi = call_method(scope, obj, "valueOf", &[])
+            .unwrap_or_else(|| v8::BigInt::new_from_i64(scope, 0).into());
+        let Some(obj_fn) =
+            get_prop(scope, global, "Object").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            return Some(None);
+        };
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let Some(copy) = obj_fn.call(scope, undef, &[bi]) else {
+            return Some(None);
+        };
+        let _ = seen.set(scope, value, copy);
+        return Some(Some(copy));
+    }
+
+    // Error (HTML StructuredSerialize [[ErrorData]]: select standard intrinsic Error constructor)
+    let is_err = value.is_native_error()
+        || get_prop(scope, global, "Error")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .is_some_and(|ec| value.instance_of(scope, ec).unwrap_or(false));
+    if is_err {
+        let nm_str = get_prop(scope, obj, "name")
+            .filter(|v| !v.is_undefined())
+            .and_then(|v| {
+                v8::tc_scope!(let tc, scope);
+                v.to_string(tc).map(|s| s.to_rust_string_lossy(tc))
+            })
+            .unwrap_or_else(|| "Error".to_string());
+        let ctor_name = match nm_str.as_str() {
+            "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError"
+            | "URIError" => nm_str.as_str(),
+            _ => "Error",
+        };
+        let Some(ctor) = get_prop(scope, global, ctor_name)
+            .or_else(|| get_prop(scope, global, "Error"))
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            return Some(None);
+        };
+        let mk_str = v8_str(scope, "message");
+        let has_own_msg = obj.has_own_property(scope, mk_str.into()).unwrap_or(false);
+        let msg_opt =
+            get_prop(scope, obj, "message").filter(|v| !v.is_undefined() && !v.is_symbol());
+        let Some(e) = (if has_own_msg {
+            let Some(ms) = msg_opt
+                .unwrap_or_else(|| v8_str(scope, "").into())
+                .to_string(scope)
+            else {
+                return Some(None);
+            };
+            ctor.new_instance(scope, &[ms.into()])
+        } else if let Some(mv) = msg_opt {
+            let Some(ms) = mv.to_string(scope) else {
+                return Some(None);
+            };
+            if ms.length() == 0 {
+                ctor.new_instance(scope, &[])
+            } else {
+                ctor.new_instance(scope, &[ms.into()])
+            }
+        } else {
+            ctor.new_instance(scope, &[])
+        }) else {
+            return Some(None);
+        };
+        let _ = seen.set(scope, value, e.into());
+        if let Some(st) = get_prop(scope, obj, "stack").filter(|v| !v.is_undefined()) {
+            let sk = v8_str(scope, "stack");
+            let mut d = v8::PropertyDescriptor::new_from_value_writable(st, true);
+            d.set_enumerable(false);
+            d.set_configurable(true);
+            let _ = e.define_property(scope, sk.into(), &d);
+        }
+        let ck_str = v8_str(scope, "cause");
+        if obj.has_own_property(scope, ck_str.into()).unwrap_or(false) {
+            if let Some(cause) = obj.get(scope, ck_str.into()) {
+                let Some(cc) = structured_clone_rec(scope, global, cause, seen, depth + 1) else {
+                    return Some(None);
+                };
+                let mut d = v8::PropertyDescriptor::new_from_value_writable(cc, true);
+                d.set_enumerable(false);
+                d.set_configurable(true);
+                let _ = e.define_property(scope, ck_str.into(), &d);
+            }
+        }
+        return Some(Some(e.into()));
+    }
+
+    None
+}
+
+fn structured_clone_rec<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    value: Local<'s, v8::Value>,
+    seen: Local<'_, v8::Map>,
+    depth: usize,
+) -> Option<Local<'s, v8::Value>> {
+    if depth >= MAX_CLONE_DEPTH {
+        let msg = v8_str(scope, "Maximum call stack size exceeded");
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
         return None;
+    }
+    if value.is_function()
+        || value.is_symbol()
+        || value.is_proxy()
+        || value.is_promise()
+        || value.is_weak_map()
+        || value.is_weak_set()
+    {
+        throw_dom_exception(
+            scope,
+            "Failed to execute 'structuredClone': value could not be cloned.",
+            "DataCloneError",
+        );
+        return None;
+    }
+    if value.is_null() || !value.is_object() {
+        return Some(value);
+    }
+    if seen.has(scope, value).unwrap_or(false) {
+        return seen.get(scope, value);
+    }
+    let obj = Local::<v8::Object>::try_from(value).ok()?;
+
+    if let Some(res) = try_clone_builtin_leaf(scope, global, value, obj, seen) {
+        return res;
     }
 
     // Map
@@ -405,8 +625,8 @@ fn structured_clone_rec<'s>(
         while i + 1 < len {
             let k = pairs.get_index(scope, i)?;
             let v = pairs.get_index(scope, i + 1)?;
-            let ck = structured_clone_rec(scope, global, k, seen)?;
-            let cv = structured_clone_rec(scope, global, v, seen)?;
+            let ck = structured_clone_rec(scope, global, k, seen, depth + 1)?;
+            let cv = structured_clone_rec(scope, global, v, seen, depth + 1)?;
             let _ = m.set(scope, ck, cv);
             i += 2;
         }
@@ -420,129 +640,14 @@ fn structured_clone_rec<'s>(
         let items = src_set.as_array(scope);
         for i in 0..items.length() {
             let v = items.get_index(scope, i)?;
-            let cv = structured_clone_rec(scope, global, v, seen)?;
+            let cv = structured_clone_rec(scope, global, v, seen, depth + 1)?;
             let _ = s.add(scope, cv);
         }
         return Some(s.into());
     }
 
-    // Platform clone hooks (before Error so native DOMException hits its hook!)
-    let sym_tag = v8::Symbol::get_to_string_tag(scope);
-    if let Some(tag_v) = obj.get(scope, sym_tag.into()) {
-        if tag_v.is_string() {
-            if let Some(hooks) = get_prop(scope, global, "__diting_clone_hooks")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(hook) = hooks
-                    .get(scope, tag_v)
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
-                    return hook.call(scope, hooks.into(), &[value, seen.into()]);
-                }
-            }
-        }
-    }
-
-    // Boxed primitives (Boolean, Number, String, BigInt) per HTML StructuredSerialize
-    if value.is_boolean_object() {
-        let b = call_method(scope, obj, "valueOf", &[])
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
-        let bv = v8::Boolean::new(scope, b);
-        let ctor = get_prop(scope, global, "Boolean")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-        let copy = ctor.new_instance(scope, &[bv.into()])?;
-        let _ = seen.set(scope, value, copy.into());
-        return Some(copy.into());
-    }
-    if value.is_number_object() {
-        let n = call_method(scope, obj, "valueOf", &[])
-            .and_then(|v| v.number_value(scope))
-            .unwrap_or(f64::NAN);
-        let nv = v8::Number::new(scope, n);
-        let ctor = get_prop(scope, global, "Number")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-        let copy = ctor.new_instance(scope, &[nv.into()])?;
-        let _ = seen.set(scope, value, copy.into());
-        return Some(copy.into());
-    }
-    if value.is_string_object() {
-        let s = call_method(scope, obj, "valueOf", &[])
-            .and_then(|v| v.to_string(scope))
-            .unwrap_or_else(|| v8_str(scope, ""));
-        let ctor = get_prop(scope, global, "String")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-        let copy = ctor.new_instance(scope, &[s.into()])?;
-        let _ = seen.set(scope, value, copy.into());
-        return Some(copy.into());
-    }
-    if value.is_big_int_object() {
-        let bi = call_method(scope, obj, "valueOf", &[])
-            .unwrap_or_else(|| v8::BigInt::new_from_i64(scope, 0).into());
-        let obj_fn = get_prop(scope, global, "Object")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
-        let copy = obj_fn.call(scope, undef, &[bi])?;
-        let _ = seen.set(scope, value, copy);
-        return Some(copy);
-    }
-
-    // Error (HTML StructuredSerialize [[ErrorData]]: select standard intrinsic Error constructor)
-    let is_err = value.is_native_error()
-        || get_prop(scope, global, "Error")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .is_some_and(|ec| value.instance_of(scope, ec).unwrap_or(false));
-    if is_err {
-        let nm_str = get_prop(scope, obj, "name")
-            .filter(|v| !v.is_undefined())
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "Error".to_string());
-        let ctor_name = match nm_str.as_str() {
-            "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError"
-            | "URIError" => nm_str.as_str(),
-            _ => "Error",
-        };
-        let ctor = get_prop(scope, global, ctor_name)
-            .or_else(|| get_prop(scope, global, "Error"))
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-        let mk_str = v8_str(scope, "message");
-        let has_own_msg = obj.has_own_property(scope, mk_str.into()).unwrap_or(false);
-        let msg_opt = get_prop(scope, obj, "message").filter(|v| !v.is_undefined());
-        let e = if has_own_msg {
-            let ms = msg_opt
-                .unwrap_or_else(|| v8_str(scope, "").into())
-                .to_string(scope)?;
-            ctor.new_instance(scope, &[ms.into()])?
-        } else if let Some(mv) = msg_opt {
-            let ms = mv.to_string(scope)?;
-            if ms.length() == 0 {
-                ctor.new_instance(scope, &[])?
-            } else {
-                ctor.new_instance(scope, &[ms.into()])?
-            }
-        } else {
-            ctor.new_instance(scope, &[])?
-        };
-        let _ = seen.set(scope, value, e.into());
-        if let Some(st) = get_prop(scope, obj, "stack").filter(|v| !v.is_undefined()) {
-            let sk = v8_str(scope, "stack");
-            let mut d = v8::PropertyDescriptor::new_from_value_writable(st, true);
-            d.set_enumerable(false);
-            d.set_configurable(true);
-            let _ = e.define_property(scope, sk.into(), &d);
-        }
-        let ck_str = v8_str(scope, "cause");
-        if obj.has_own_property(scope, ck_str.into()).unwrap_or(false) {
-            if let Some(cause) = obj.get(scope, ck_str.into()) {
-                let cc = structured_clone_rec(scope, global, cause, seen)?;
-                let mut d = v8::PropertyDescriptor::new_from_value_writable(cc, true);
-                d.set_enumerable(false);
-                d.set_configurable(true);
-                let _ = e.define_property(scope, ck_str.into(), &d);
-            }
-        }
-        return Some(e.into());
+    if let Some(res) = try_clone_hook_boxed_or_error(scope, global, value, obj, seen, depth) {
+        return res;
     }
 
     // Plain object or Array (preserving sparse array `length` in O(1) per HTML
@@ -574,7 +679,7 @@ fn structured_clone_rec<'s>(
                 continue;
             }
             let val = obj.get(scope, kv)?;
-            let cloned = structured_clone_rec(scope, global, val, seen)?;
+            let cloned = structured_clone_rec(scope, global, val, seen, depth + 1)?;
             let ks = kv.to_rust_string_lossy(scope);
             if ks == "__proto__" {
                 let k_name = v8_str(scope, "__proto__");

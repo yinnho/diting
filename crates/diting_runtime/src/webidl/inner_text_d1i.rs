@@ -260,13 +260,19 @@ fn it_push_sep(scope: &mut v8::PinScope<'_, '_>, out: Local<'_, v8::Array>, sep:
     out.set_index(scope, len, item.into());
 }
 
+const MAX_INNER_TEXT_DEPTH: usize = 256;
+
 fn inner_text_collect_rec(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     node_val: Local<'_, v8::Value>,
     out: Local<'_, v8::Array>,
     st: Local<'_, v8::Object>,
+    depth: usize,
 ) {
+    if depth >= MAX_INNER_TEXT_DEPTH {
+        return;
+    }
     let Ok(node) = Local::<v8::Object>::try_from(node_val) else {
         return;
     };
@@ -476,7 +482,7 @@ fn inner_text_collect_rec(
             .unwrap_or(0);
         for i in 0..len {
             if let Some(child) = klist.get_index(scope, i) {
-                inner_text_collect_rec(scope, global, child, out, st);
+                inner_text_collect_rec(scope, global, child, out, st, depth + 1);
             }
         }
     }
@@ -529,7 +535,7 @@ unsafe extern "C" fn cb_inner_text_collect(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    inner_text_collect_rec(scope, global, args.get(0), out, st);
+    inner_text_collect_rec(scope, global, args.get(0), out, st, 0);
 }
 
 pub fn install_inner_text(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

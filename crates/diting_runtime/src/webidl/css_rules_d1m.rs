@@ -251,6 +251,8 @@ fn mk_rule<'s>(
     Some(r)
 }
 
+const MAX_CSS_RULE_DEPTH: usize = 128;
+
 pub(super) fn build_rule<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -259,7 +261,19 @@ pub(super) fn build_rule<'s>(
     parent: Local<'s, v8::Value>,
     sheet: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if item.head.is_empty() {
+    build_rule_rec(scope, global, slot, item, parent, sheet, 0)
+}
+
+fn build_rule_rec<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    slot: i32,
+    item: &CssItem,
+    parent: Local<'s, v8::Value>,
+    sheet: Local<'s, v8::Value>,
+    depth: usize,
+) -> Option<Local<'s, v8::Object>> {
+    if depth >= MAX_CSS_RULE_DEPTH || item.head.is_empty() {
         return None;
     }
     if !item.head.starts_with('@') {
@@ -291,7 +305,8 @@ pub(super) fn build_rule<'s>(
         let mut idx = 0u32;
         for x in &inner {
             if x.block {
-                if let Some(c) = build_rule(scope, global, slot, x, r.into(), sheet) {
+                if let Some(c) = build_rule_rec(scope, global, slot, x, r.into(), sheet, depth + 1)
+                {
                     kids.set_index(scope, idx, c.into());
                     idx += 1;
                 }
@@ -387,7 +402,7 @@ pub(super) fn build_rule<'s>(
         let r = mk_rule(scope, global, slot, cls, data)?;
         let mut idx = 0u32;
         for x in &scan_css(&item.body) {
-            if let Some(c) = build_rule(scope, global, slot, x, r.into(), sheet) {
+            if let Some(c) = build_rule_rec(scope, global, slot, x, r.into(), sheet, depth + 1) {
                 kids.set_index(scope, idx, c.into());
                 idx += 1;
             }
