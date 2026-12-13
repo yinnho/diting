@@ -153,13 +153,19 @@ fn css_prop(
         .and_then(|style| computed_style_value(style, prop, Some(tag), None))
 }
 
+const MAX_INNER_TEXT_DEPTH: usize = 256;
+
 fn collect(
     dom: &DomTree,
     styles: Option<&HashMap<NodeId, diting_css::ComputedStyle>>,
     nid: NodeId,
     out: &mut Vec<Piece>,
     st: &mut ItState,
+    depth: usize,
 ) {
+    if depth >= MAX_INNER_TEXT_DEPTH {
+        return;
+    }
     let Some((is_text, text, tag, style_attr, hidden_attr)) =
         dom.with_node(nid, |node| match &node.data {
             NodeData::Text { contents } => {
@@ -304,7 +310,7 @@ fn collect(
         dom.children(nid)
     };
     for child in kids {
-        collect(dom, styles, child, out, st);
+        collect(dom, styles, child, out, st, depth + 1);
     }
     if blockish {
         push_sep(out, sep);
@@ -423,7 +429,7 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
         dom.children(nid)
     };
     for child in root_kids {
-        collect(dom, styles, child, &mut out, &mut st);
+        collect(dom, styles, child, &mut out, &mut st, 0);
     }
     if out.is_empty() {
         return Some(String::new());

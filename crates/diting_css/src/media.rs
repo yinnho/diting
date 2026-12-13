@@ -173,10 +173,30 @@ fn and_chain(compact: &str) -> Vec<String> {
 /// height not below the width — the same reading the script face
 /// (`matchMedia`) gives, so the two cannot disagree.
 fn media_feature_applies(feature: &str, viewport: (f32, f32), overrides: &MediaOverrides) -> bool {
-    let feature = strip_outer_parens(feature.trim());
-    if let Some(negated) = feature.strip_prefix("not").filter(|r| r.starts_with('(')) {
-        return !media_feature_applies(negated, viewport, overrides);
+    let mut negate = false;
+    let mut cur = strip_outer_parens(feature.trim());
+    let mut wraps = 0usize;
+    while wraps < 512 {
+        let Some(negated) = cur.strip_prefix("not").filter(|r| r.starts_with('(')) else {
+            break;
+        };
+        negate = !negate;
+        cur = strip_outer_parens(negated.trim());
+        wraps += 1;
     }
+    let matched = media_feature_atom_applies(cur, viewport, overrides);
+    if negate {
+        !matched
+    } else {
+        matched
+    }
+}
+
+fn media_feature_atom_applies(
+    feature: &str,
+    viewport: (f32, f32),
+    overrides: &MediaOverrides,
+) -> bool {
     if let Some((name, value)) = feature.split_once(':') {
         let name = name.trim();
         let value = value.trim();

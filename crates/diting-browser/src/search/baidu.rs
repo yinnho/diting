@@ -210,31 +210,25 @@ fn baidu_snippet(item: &crate::htmlq::ElementRef) -> String {
 /// custom properties inside style strings arrive as `-\-bottom-gap`,
 /// which strict parsers reject whole-blob.
 fn repair_json_escapes(s: &str) -> String {
-    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + 8);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            let next = bytes.get(i + 1).copied();
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let next = chars.next();
             let legal = matches!(
                 next,
-                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') | Some(b'u')
+                Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u')
             );
             out.push('\\');
             if !legal {
                 out.push('\\'); // double it: a literal backslash was intended
             }
             if let Some(c) = next {
-                out.push(c as char);
-                i += 2;
-                continue;
+                out.push(c);
             }
-            i += 1;
             continue;
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
-        i += ch.len_utf8();
     }
     out
 }
@@ -318,6 +312,7 @@ mod tests {
         assert_eq!(repair_json_escapes(r#"-\-b"#), r#"-\\-b"#);
         assert_eq!(repair_json_escapes(r#"{"a":"b\n"}"#), r#"{"a":"b\n"}"#);
         assert_eq!(repair_json_escapes(r#"中 \q"#), r#"中 \\q"#);
+        assert_eq!(repair_json_escapes(r#"\中\😀"#), r#"\\中\\😀"#);
     }
 
     #[test]

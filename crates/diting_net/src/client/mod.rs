@@ -913,18 +913,16 @@ impl HttpClient {
                     HeaderValue::from_static(diting_env::locale::FALLBACK_ACCEPT_LANGUAGE)
                 }),
             );
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua"),
-                HeaderValue::from_str(&sec_ch_ua).unwrap(),
-            );
+            if let Ok(v) = HeaderValue::from_str(&sec_ch_ua) {
+                headers.insert(HeaderName::from_static("sec-ch-ua"), v);
+            }
             headers.insert(
                 HeaderName::from_static("sec-ch-ua-mobile"),
                 HeaderValue::from_static("?0"),
             );
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua-platform"),
-                HeaderValue::from_str(&platform).unwrap(),
-            );
+            if let Ok(v) = HeaderValue::from_str(&platform) {
+                headers.insert(HeaderName::from_static("sec-ch-ua-platform"), v);
+            }
             headers.insert(
                 HeaderName::from_static("sec-fetch-dest"),
                 HeaderValue::from_static(fetch_dest),

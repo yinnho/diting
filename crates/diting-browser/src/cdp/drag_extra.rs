@@ -484,31 +484,30 @@ fn infer_mime_type(path: &Path) -> &'static str {
     }
 }
 
-fn b64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+const MAX_DRAG_FS_DEPTH: usize = 32;
+const MAX_DRAG_FS_FILES: usize = 1_024;
+const MAX_DRAG_FS_BYTES: usize = 32 * 1024 * 1024;
+
+struct DragFsBudget {
+    visited_dirs: std::collections::HashSet<std::path::PathBuf>,
+    files: usize,
+    bytes: usize,
 }
 
 fn read_fs_entry(path: &Path) -> Option<Value> {
+    let mut budget = DragFsBudget {
+        visited_dirs: std::collections::HashSet::new(),
+        files: 0,
+        bytes: 0,
+    };
+    read_fs_entry_rec(path, 0, &mut budget)
+}
+
+fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Option<Value> {
+    use base64::Engine as _;
+    if depth >= MAX_DRAG_FS_DEPTH {
+        return None;
+    }
     let meta = std::fs::metadata(path).ok()?;
     let name = path
         .file_name()
@@ -516,6 +515,10 @@ fn read_fs_entry(path: &Path) -> Option<Value> {
         .unwrap_or_default()
         .to_string();
     if meta.is_dir() {
+        let canon = std::fs::canonicalize(path).ok()?;
+        if !budget.visited_dirs.insert(canon.clone()) {
+            return None;
+        }
         let mut entries: Vec<_> = std::fs::read_dir(path)
             .ok()?
             .filter_map(|e| e.ok())
@@ -523,17 +526,30 @@ fn read_fs_entry(path: &Path) -> Option<Value> {
         entries.sort_by_key(|e| e.file_name());
         let mut children = Vec::new();
         for entry in entries {
-            if let Some(child_v) = read_fs_entry(&entry.path()) {
+            if budget.files >= MAX_DRAG_FS_FILES || budget.bytes >= MAX_DRAG_FS_BYTES {
+                break;
+            }
+            if let Some(child_v) = read_fs_entry_rec(&entry.path(), depth + 1, budget) {
                 children.push(child_v);
             }
         }
+        budget.visited_dirs.remove(&canon);
         Some(json!({
             "isDirectory": true,
             "name": name,
             "children": children,
         }))
     } else {
+        if budget.files >= MAX_DRAG_FS_FILES {
+            return None;
+        }
+        let file_len = usize::try_from(meta.len()).ok()?;
+        if budget.bytes.saturating_add(file_len) > MAX_DRAG_FS_BYTES {
+            return None;
+        }
         let bytes = std::fs::read(path).ok()?;
+        budget.files += 1;
+        budget.bytes = budget.bytes.saturating_add(bytes.len());
         let last_modified = meta
             .modified()
             .ok()
@@ -543,7 +559,7 @@ fn read_fs_entry(path: &Path) -> Option<Value> {
             "isDirectory": false,
             "name": name,
             "mimeType": infer_mime_type(path),
-            "b64": b64_encode(&bytes),
+            "b64": base64::engine::general_purpose::STANDARD.encode(&bytes),
         });
         if let Some(lm) = last_modified {
             obj["lastModified"] = json!(lm);

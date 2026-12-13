@@ -588,20 +588,17 @@ fn split_top_level_and(text: &str) -> Vec<&str> {
         match bytes[i] {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => {
-                let rest = &text[i..];
-                if rest.len() >= 3 {
-                    let (word, tail) = rest.split_at(3);
-                    if word.eq_ignore_ascii_case("and")
-                        && tail.starts_with(|c: char| c.is_ascii_whitespace())
-                        && text[..i].ends_with(|c: char| c.is_ascii_whitespace())
-                    {
-                        parts.push(&text[start..i]);
-                        i += 3;
-                        start = i;
-                        continue;
-                    }
-                }
+            _ if depth == 0
+                && i > 0
+                && bytes[i - 1].is_ascii_whitespace()
+                && bytes.len() - i >= 4
+                && bytes[i..i + 3].eq_ignore_ascii_case(b"and")
+                && bytes[i + 3].is_ascii_whitespace() =>
+            {
+                parts.push(&text[start..i]);
+                i += 3;
+                start = i;
+                continue;
             }
             _ => {}
         }

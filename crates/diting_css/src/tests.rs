@@ -6192,3 +6192,52 @@ fn supports_webkit_blink_properties_and_compound_queries() {
         "Safari-only -webkit-touch-callout must stay false in Chrome/Blink posture: {sels:?}"
     );
 }
+
+#[test]
+fn adversarial_css_utf8_nested_repeat_media_and_color_depth_guards() {
+    // 1. Non-ASCII CJK / emoji @container preludes previously panicked on UTF-8 char boundaries in split_top_level_and.
+    let css = r#"
+        @container 你好 (min-width: 100px) and (max-width: 500px) { .a { color: red; } }
+        @container 😀 (min-width: 100px) { .b { color: blue; } }
+        @container (min-width: 100px) 你好 and (max-width: 500px) { .c { color: green; } }
+    "#;
+    let (_plain, _kf, containers) = parse_stylesheet_full(
+        css,
+        (1000.0, 800.0),
+        CssMediaType::Screen,
+        &MediaOverrides::default(),
+    );
+    assert_eq!(containers.len(), 1);
+    assert_eq!(containers[0].name.as_deref(), Some("你好"));
+    assert_eq!(containers[0].condition.as_ref().unwrap().0.len(), 2);
+
+    // 2. Nested repeat() is invalid per CSS Grid §7.2.3.1 (previously caused 1-billion-track OOM).
+    let mut s = ComputedStyle::default();
+    assert!(!apply_declarations(
+        &mut s,
+        "grid-template-columns: repeat(1000, repeat(1000, repeat(1000, 1fr)))"
+    ));
+    assert!(s.grid_template_columns.is_none());
+
+    // 3. Deeply nested @media not(...) previously overflowed the native stack.
+    let deep_mq = format!("{}min-width: 0px{}", "not(".repeat(1000), ")".repeat(1000));
+    let _ = media_query_applies(&deep_mq, (1280.0, 800.0), CssMediaType::Screen);
+
+    // 4. Deeply nested light-dark / color-mix / relative-color / channel calc parens must fail cleanly.
+    let deep_ld = format!("{}red{}", "light-dark(".repeat(200), ", blue)".repeat(200));
+    assert!(parse_color(&deep_ld).is_none());
+    let deep_mix = format!(
+        "{}red{}",
+        "color-mix(in srgb, ".repeat(200),
+        ", blue)".repeat(200)
+    );
+    assert!(parse_color(&deep_mix).is_none());
+    let deep_rel = format!("{}red{}", "rgb(from ".repeat(200), " r g b)".repeat(200));
+    assert!(parse_color(&deep_rel).is_none());
+    let deep_expr = format!(
+        "rgb(from red calc({}1{}) 0 0)",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    assert!(parse_color(&deep_expr).is_none());
+}

@@ -82,7 +82,13 @@ pub enum LaidTrack {
     },
 }
 
+const MAX_GRID_TRACKS: usize = 10_000;
+
 fn parse_named_tracks(v: &str, fonts: &FontCtx) -> Option<NamedTracks> {
+    parse_named_tracks_inner(v, fonts, false)
+}
+
+fn parse_named_tracks_inner(v: &str, fonts: &FontCtx, in_repeat: bool) -> Option<NamedTracks> {
     let mut rest = v.trim();
     if rest.is_empty() {
         return None;
@@ -97,6 +103,10 @@ fn parse_named_tracks(v: &str, fonts: &FontCtx) -> Option<NamedTracks> {
         }
         let (tok, tail) = next_track_token(rest)?;
         if let Some(inner) = paren_fn_inner(tok, "repeat") {
+            // CSS Grid §7.2.3.1: repeat() cannot be nested inside another repeat().
+            if in_repeat {
+                return None;
+            }
             let (count, list) = split_first_top_comma(inner)?;
             let kind = if let Some(n) = repeat_count(count) {
                 RepKind::Times(n)
@@ -107,7 +117,7 @@ fn parse_named_tracks(v: &str, fonts: &FontCtx) -> Option<NamedTracks> {
                     _ => return None,
                 }
             };
-            let inner = parse_named_tracks(list, fonts)?;
+            let inner = parse_named_tracks_inner(list, fonts, true)?;
             pieces.push(TrackPiece::Repeat {
                 kind,
                 inner_css: inner.css,
@@ -167,6 +177,10 @@ fn expand_track_pieces(pieces: &[TrackPiece]) -> Option<NamedTracks> {
                 };
                 push_css(&mut css, &format!("repeat({label}, {inner_css})"));
                 if let Some(count) = times {
+                    let added = count.saturating_mul(inner_tracks.len());
+                    if tracks.len().saturating_add(added) > MAX_GRID_TRACKS {
+                        return None;
+                    }
                     for _ in 0..count {
                         if let Some(first) = inner_names.first() {
                             if let Some(slot) = names.last_mut() {
@@ -394,12 +408,6 @@ pub(crate) fn specified_auto_tracks(v: &str, fonts: &FontCtx) -> Option<String> 
 fn specified_track_token(tok: &str, fonts: &FontCtx) -> Option<String> {
     if let Some(GridTrack::FitContent { percent, px }) = track_fit_content(tok, fonts) {
         return Some(fit_content_css(percent, px));
-    }
-    if let Some(inner) = paren_fn_inner(tok, "repeat") {
-        let (count, list) = split_first_top_comma(inner)?;
-        let count = repeat_count(count)?;
-        let inner = specified_track_list(list, fonts)?;
-        return Some(format!("repeat({count}, {inner})"));
     }
     if let Some(inner) = paren_fn_inner(tok, "minmax") {
         let (a, b) = split_first_top_comma(inner)?;

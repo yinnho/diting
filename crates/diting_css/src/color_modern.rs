@@ -628,6 +628,11 @@ fn channel(tok: &str, pct_scale: f32, hue: bool, vars: &[(&str, f32)]) -> Option
     t.parse::<f32>().ok()
 }
 
+/// Nesting cap for modern CSS color expressions (`light-dark`, `color-mix`,
+/// relative color `from`, and parenthesized channel arithmetic) so adversarial
+/// CSS cannot exhaust the native stack.
+const MAX_COLOR_DEPTH: usize = 32;
+
 /// `+ - * /`, parentheses, numbers (with `%` of `pct_scale`), and channel
 /// keywords — the arithmetic relative-colour channel expressions use.
 fn eval_expr(s: &str, pct_scale: f32, vars: &[(&str, f32)]) -> Option<f32> {
@@ -636,6 +641,7 @@ fn eval_expr(s: &str, pct_scale: f32, vars: &[(&str, f32)]) -> Option<f32> {
         i: usize,
         pct: f32,
         vars: &'a [(&'a str, f32)],
+        depth: usize,
     }
     impl P<'_> {
         fn ws(&mut self) {
@@ -680,8 +686,14 @@ fn eval_expr(s: &str, pct_scale: f32, vars: &[(&str, f32)]) -> Option<f32> {
         fn atom(&mut self) -> Option<f32> {
             self.ws();
             if self.b.get(self.i) == Some(&b'(') {
+                if self.depth >= MAX_COLOR_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
                 self.i += 1;
-                let v = self.expr()?;
+                let v = self.expr();
+                self.depth -= 1;
+                let v = v?;
                 self.ws();
                 if self.b.get(self.i) == Some(&b')') {
                     self.i += 1;
@@ -722,6 +734,7 @@ fn eval_expr(s: &str, pct_scale: f32, vars: &[(&str, f32)]) -> Option<f32> {
         i: 0,
         pct: pct_scale,
         vars,
+        depth: 0,
     };
     let v = p.expr()?;
     p.ws();
@@ -763,7 +776,10 @@ fn channel_names(name: &str) -> [&'static str; 3] {
     }
 }
 
-fn parse_function(name: &str, args: &str, ld: bool) -> Option<Col> {
+fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col> {
+    if depth >= MAX_COLOR_DEPTH {
+        return None;
+    }
     let toks = tokens(args);
     if let Some((space, scale, hue_idx)) = layout(name) {
         let mut it = toks.iter().peekable();
@@ -773,7 +789,7 @@ fn parse_function(name: &str, args: &str, ld: bool) -> Option<Col> {
         if it.peek().map(|t| t.eq_ignore_ascii_case("from")) == Some(true) {
             it.next();
             let base_tok = it.next()?;
-            let base = parse_col(base_tok, ld)?;
+            let base = parse_col_depth(base_tok, ld, depth + 1)?;
             let names = channel_names(name);
             let ch = from_srgb(space, to_srgb(&base));
             for (i, n) in names.iter().enumerate() {
@@ -861,14 +877,17 @@ fn parse_function(name: &str, args: &str, ld: bool) -> Option<Col> {
             // #18: the branch follows the element's used color-scheme
             // (own tokens, else the ancestor-resolved hint); `ld` is that
             // answer computed at the cascade entry.
-            parse_col(if ld { &toks[1] } else { &toks[0] }, ld)
+            parse_col_depth(if ld { &toks[1] } else { &toks[0] }, ld, depth + 1)
         }
-        "color-mix" => parse_mix(args, ld),
+        "color-mix" => parse_mix(args, ld, depth + 1),
         _ => None,
     }
 }
 
-fn parse_mix(args: &str, ld: bool) -> Option<Col> {
+fn parse_mix(args: &str, ld: bool, depth: usize) -> Option<Col> {
+    if depth >= MAX_COLOR_DEPTH {
+        return None;
+    }
     // "in <space> [<hue-method> hue], <color> [p%], <color> [p%]"
     let parts = split_commas(args);
     if parts.len() != 3 {
@@ -905,7 +924,7 @@ fn parse_mix(args: &str, ld: bool) -> Option<Col> {
                 color_tok.push(tok.clone());
             }
         }
-        Some((parse_col(&color_tok.join(" "), ld)?, pct))
+        Some((parse_col_depth(&color_tok.join(" "), ld, depth + 1)?, pct))
     };
     let (c1, p1) = item(&parts[1])?;
     let (c2, p2) = item(&parts[2])?;
@@ -1020,13 +1039,25 @@ fn split_commas(s: &str) -> Vec<String> {
 }
 
 fn parse_col(v: &str, ld: bool) -> Option<Col> {
+    parse_col_depth(v, ld, 0)
+}
+
+fn parse_col_depth(v: &str, ld: bool, depth: usize) -> Option<Col> {
+    if depth >= MAX_COLOR_DEPTH {
+        return None;
+    }
     let v = v.trim();
     let lower = v.to_ascii_lowercase();
     if let Some(open) = lower.find('(') {
         if !lower.ends_with(')') {
             return None;
         }
-        return parse_function(lower[..open].trim(), &v[open + 1..v.len() - 1], ld);
+        return parse_function(
+            lower[..open].trim(),
+            &v[open + 1..v.len() - 1],
+            ld,
+            depth + 1,
+        );
     }
     if lower == "transparent" {
         return Some(Col {
@@ -1158,6 +1189,17 @@ fn is_modern(v: &str) -> bool {
 /// `light-dark()` resolves to its branch first, and the pair returned is
 /// the BRANCH's — Chrome serializes the chosen branch's own spelling.
 pub(super) fn parse_with_scheme(v: &str, ld: bool) -> Option<(Color, Option<ModernColor>)> {
+    parse_with_scheme_depth(v, ld, 0)
+}
+
+fn parse_with_scheme_depth(
+    v: &str,
+    ld: bool,
+    depth: usize,
+) -> Option<(Color, Option<ModernColor>)> {
+    if depth >= MAX_COLOR_DEPTH {
+        return None;
+    }
     let trimmed = v.trim();
     let lower = trimmed.to_ascii_lowercase();
     if let Some(open) = lower.find('(') {
@@ -1166,12 +1208,12 @@ pub(super) fn parse_with_scheme(v: &str, ld: bool) -> Option<(Color, Option<Mode
             let branches = split_commas(&trimmed[open + 1..close]);
             if branches.len() == 2 {
                 let branch = branches[if ld { 1 } else { 0 }].trim();
-                return parse_with_scheme(branch, ld);
+                return parse_with_scheme_depth(branch, ld, depth + 1);
             }
             return None;
         }
     }
-    let col = parse_col(trimmed, ld)?;
+    let col = parse_col_depth(trimmed, ld, depth)?;
     let modern = is_modern(trimmed).then_some(ModernColor {
         space: col.space,
         c: col.c,

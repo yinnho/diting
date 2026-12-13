@@ -224,7 +224,20 @@ pub fn substitute(v: &Value, vars: &Map<String, Value>) -> Result<Value, String>
 /// A whole-leaf placeholder whose path misses is an error, keeping the
 /// fail-loudly contract (sending the literal `{{...}}` text instead would
 /// be a silent-corruption bug).
+const MAX_FLOW_JSON_DEPTH: usize = 64;
+
 fn json_interpolate(v: &Value, vars: &Map<String, Value>) -> Result<Value, String> {
+    json_interpolate_depth(v, vars, 0)
+}
+
+fn json_interpolate_depth(
+    v: &Value,
+    vars: &Map<String, Value>,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth >= MAX_FLOW_JSON_DEPTH {
+        return Err("flow json arg exceeds maximum nesting depth".into());
+    }
     match v {
         Value::String(s) => {
             if let Some(path) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
@@ -244,13 +257,13 @@ fn json_interpolate(v: &Value, vars: &Map<String, Value>) -> Result<Value, Strin
         Value::Object(m) => {
             let mut out = Map::with_capacity(m.len());
             for (k, x) in m {
-                out.insert(k.clone(), json_interpolate(x, vars)?);
+                out.insert(k.clone(), json_interpolate_depth(x, vars, depth + 1)?);
             }
             Ok(Value::Object(out))
         }
         Value::Array(a) => a
             .iter()
-            .map(|x| json_interpolate(x, vars))
+            .map(|x| json_interpolate_depth(x, vars, depth + 1))
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
         other => Ok(other.clone()),
