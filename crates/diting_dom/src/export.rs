@@ -389,7 +389,10 @@ impl DomTree {
     }
 }
 
-fn inline_display_none(style: &str) -> bool {
+/// Parses inline `style` `display` declarations with CSS cascade + `!important`
+/// precedence, returning `Some(true)` for `display: none`, `Some(false)` for an
+/// explicit non-`none` `display`, and `None` when `display` is not declared.
+pub fn inline_display_is_none(style: &str) -> Option<bool> {
     let mut display: Option<(bool, bool)> = None;
     for decl in style.split(';') {
         let Some((prop, val)) = decl.split_once(':') else {
@@ -401,11 +404,18 @@ fn inline_display_none(style: &str) -> bool {
         let lower = val.trim().to_ascii_lowercase();
         let important = lower.trim_end().ends_with("!important");
         let clean = lower.trim_end_matches("!important").trim();
+        if clean.is_empty() {
+            continue;
+        }
         if !display.is_some_and(|(_, prev_imp)| prev_imp && !important) {
             display = Some((clean == "none", important));
         }
     }
-    display.is_some_and(|(is_none, _)| is_none)
+    display.map(|(is_none, _)| is_none)
+}
+
+fn inline_display_none(style: &str) -> bool {
+    inline_display_is_none(style) == Some(true)
 }
 
 use crate::serialize::{escape_attr, escape_text, is_raw_text_element, is_void_element};

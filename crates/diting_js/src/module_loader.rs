@@ -141,18 +141,6 @@ impl DitingModuleLoader {
         *self.http_client.borrow_mut() = Some(client);
     }
 
-    pub(crate) fn seed_cache(&self, url: String, code: String) {
-        let final_url = url.clone();
-        self.cache.borrow_mut().ready.insert(
-            url,
-            CachedModuleEntry {
-                code,
-                final_url,
-                content_type: "application/javascript".to_string(),
-            },
-        );
-    }
-
     pub(crate) fn seed_cache_entry(&self, url: String, entry: CachedModuleEntry) {
         let mut cache = self.cache.borrow_mut();
         cache.preloaded.remove(&url);
@@ -866,7 +854,14 @@ mod tests {
     fn seeded_module_cache_serves_synchronously_and_clears() {
         let loader = DitingModuleLoader::new("https://example.com/page/");
         let spec = ModuleSpecifier::parse("https://example.com/_nuxt/chunk.js").unwrap();
-        loader.seed_cache(spec.to_string(), "export const x = 42;".to_string());
+        loader.seed_cache_entry(
+            spec.to_string(),
+            CachedModuleEntry {
+                code: "export const x = 42;".to_string(),
+                final_url: spec.to_string(),
+                content_type: "application/javascript".to_string(),
+            },
+        );
         match loader.load(&spec, None) {
             ModuleLoadResponse::Sync(Ok(src)) => assert_eq!(src.code, "export const x = 42;"),
             _ => panic!("expected synchronous cache hit"),

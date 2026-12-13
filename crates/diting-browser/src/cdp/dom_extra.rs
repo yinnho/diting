@@ -5,9 +5,7 @@ use serde_json::{json, Value};
 
 use super::params::{boolean, integer, optional_integer};
 use super::runtime::{engine_failure, side_value, value_of, words, NODE_JS, VERDICT};
-use super::{
-    local_of, ok, page_of, page_of_mut, session_msg, side_frames, Failure, Out, SharedHub,
-};
+use super::{local_of, ok, page_of, session_msg, side_frames, Failure, Out, SharedHub};
 use crate::session::{send_command, SessionCommand};
 
 pub(super) fn handles(method: &str) -> bool {
@@ -242,18 +240,7 @@ pub(super) async fn handle(
                 .await
                 .map_err(|err| engine_failure(session_msg(err)))?;
             let mut val = value_of(&outcome).map_err(words)?;
-            if let Some(next_id) = val
-                .as_object_mut()
-                .and_then(|o| o.remove("__next"))
-                .and_then(|v| v.as_i64())
-            {
-                let mut guard = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut guard, session) {
-                    if next_id > page.dom_next {
-                        page.dom_next = next_id;
-                    }
-                }
-            }
+            super::dom::bump_dom_next(&hub, session, &mut val).await;
             if let Some(err) = val.get("__err").and_then(Value::as_str) {
                 return Err(Failure::from(err.to_string()));
             }

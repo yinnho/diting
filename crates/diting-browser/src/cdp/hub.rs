@@ -476,7 +476,6 @@ pub(super) struct PageSlot {
     /// Target-local base offset for `Page.getNavigationHistory` entry IDs.
     pub(super) history_id_base: i64,
     pub(super) history_meta: super::history_meta::HistoryMeta,
-    pub(super) compiled_scripts: HashMap<String, String>,
     pub(super) object_groups: HashMap<String, Vec<String>>,
     pub(super) object_frames: HashMap<String, String>,
     pub(super) dom_front_pushed: bool,

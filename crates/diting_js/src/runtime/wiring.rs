@@ -34,10 +34,6 @@ impl JsRuntime {
         self.state.borrow_mut().http_client = Some(client);
     }
 
-    pub fn seed_module_cache(&self, url: String, code: String) {
-        self.module_loader.seed_cache(url, code);
-    }
-
     pub fn seed_module_cache_entry(
         &self,
         url: String,
@@ -174,22 +170,6 @@ impl JsRuntime {
             (csp_report_only, reporting_endpoints, report_to);
     }
 
-    pub fn add_csp_header(&self, header_value: &str) {
-        self.state
-            .borrow()
-            .csp
-            .borrow_mut()
-            .add_header_value(header_value);
-    }
-
-    pub fn add_csp_meta(&self, content: &str) {
-        self.state
-            .borrow()
-            .csp
-            .borrow_mut()
-            .add_meta_content(content);
-    }
-
     pub fn csp_allows_external_script(&self, script_url: &url::Url, nonce: Option<&str>) -> bool {
         let gs = self.state.borrow();
         let csp = gs.csp.borrow();
@@ -204,22 +184,6 @@ impl JsRuntime {
         let gs = self.state.borrow();
         let csp = gs.csp.borrow();
         csp.is_empty() || csp.allows_inline_script(code, nonce)
-    }
-
-    pub fn csp_allows_external_style(&self, style_url: &url::Url, nonce: Option<&str>) -> bool {
-        let gs = self.state.borrow();
-        let csp = gs.csp.borrow();
-        if csp.is_empty() {
-            return true;
-        }
-        let doc_url = url::Url::parse(&gs.document.url()).ok();
-        csp.allows_external_style(doc_url.as_ref(), style_url, nonce)
-    }
-
-    pub fn csp_allows_inline_style(&self, css: &str, nonce: Option<&str>) -> bool {
-        let gs = self.state.borrow();
-        let csp = gs.csp.borrow();
-        csp.is_empty() || csp.allows_inline_style(css, nonce)
     }
 
     pub fn set_bypass_service_worker(&self, bypass: bool) {

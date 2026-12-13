@@ -135,13 +135,10 @@ impl HttpClient {
                                 body_override = Some(b);
                             }
                             if let Some(u) = new_url {
-                                let parsed = Url::parse(&u).map_err(|e| {
-                                    NetError::Network(format!(
-                                        "Intercept rewrite to unparseable URL: {e}"
-                                    ))
-                                })?;
-                                validate_url(&parsed, self.allow_private_network)?;
-                                current_url = parsed;
+                                current_url = super::doc_intercept::parse_intercept_url(
+                                    &u,
+                                    self.allow_private_network,
+                                )?;
                             }
                         }
                         InterceptResolution::Auth { .. } => {}

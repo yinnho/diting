@@ -223,10 +223,6 @@ where
     pub fn new(inner: &'a D, hidden: HashSet<D::NodeId>) -> Self {
         Self { inner, hidden }
     }
-
-    pub fn is_identity(&self) -> bool {
-        self.hidden.is_empty()
-    }
 }
 
 impl<D: Dom + ?Sized> Dom for Pruned<'_, D>

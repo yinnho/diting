@@ -21,8 +21,6 @@ pub(super) fn is_handled(method: &str) -> bool {
             | "Emulation.setIdleOverride"
             | "Emulation.clearIdleOverride"
             | "Emulation.setHardwareConcurrencyOverride"
-            | "Input.dispatchTouchEvent"
-            | "Input.dispatchDragEvent"
             | "Input.synthesizeScrollGesture"
             | "Input.synthesizeTapGesture"
             | "Input.setIgnoreInputEvents"
@@ -30,9 +28,6 @@ pub(super) fn is_handled(method: &str) -> bool {
             | "Page.resetNavigationHistory"
             | "Page.stopLoading"
             | "Page.captureSnapshot"
-            | "Page.startScreencast"
-            | "Page.stopScreencast"
-            | "Page.screencastFrameAck"
             | "Page.getAppManifest"
             | "Page.setInterceptFileChooserDialog"
     )
@@ -235,64 +230,6 @@ pub(super) async fn handle_page(
             Ok(ack(id, session))
         }
         "Input.cancelDragging" => Ok(ack(id, session)),
-        "Input.dispatchTouchEvent" => {
-            let kind = string(params, "type")?;
-            let dom_type = match kind {
-                "touchStart" => "touchstart",
-                "touchEnd" => "touchend",
-                "touchMove" => "touchmove",
-                "touchCancel" => "touchcancel",
-                other => {
-                    return Err(Failure::Invalid(format!(
-                        "Invalid touch event type: {other}"
-                    )))
-                }
-            };
-            let points = params
-                .get("touchPoints")
-                .and_then(Value::as_array)
-                .ok_or_else(|| Failure::Invalid("touchPoints must be an array".to_string()))?;
-            let (engine, ignore) = {
-                let mut guard = hub.lock().await;
-                let page = page_of_mut(&mut guard, session)?;
-                match kind {
-                    "touchStart" => page.touch_active = true,
-                    "touchEnd" | "touchCancel" => {
-                        if !page.touch_active {
-                            return Err(Failure::Invalid(
-                                "Must send a TouchStart first to start a new touch.".to_string(),
-                            ));
-                        }
-                        page.touch_active = false;
-                    }
-                    _ => {}
-                }
-                (page.engine_session.clone(), page.ignore_input_events)
-            };
-            if !ignore {
-                let first_x = points
-                    .first()
-                    .and_then(|p| p.get("x"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                let first_y = points
-                    .first()
-                    .and_then(|p| p.get("y"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                let js = format!(
-                    r#"(function(){{
-  var el = (document.elementFromPoint && document.elementFromPoint({first_x}, {first_y})) || document.body || document.documentElement;
-  if (el) {{
-    var ev = new Event({dom_type:?}, {{ bubbles: true, cancelable: true }});
-    el.dispatchEvent(ev);
-  }}
-}})();"#
-                );
-                let _ = eval_silent(&engine, &js).await;
-            }
-            Ok(ack(id, session))
-        }
         "Input.synthesizeScrollGesture" => {
             let _x = number(params, "x")?;
             let _y = number(params, "y")?;
@@ -324,18 +261,6 @@ pub(super) async fn handle_page(
         }
         "Page.resetNavigationHistory" => {
             super::history_meta::reset_navigation_history(hub, session).await?;
-            Ok(ack(id, session))
-        }
-        "Input.dispatchDragEvent" => {
-            let kind = string(params, "type")?;
-            if !matches!(kind, "dragEnter" | "dragOver" | "drop" | "dragCancel") {
-                return Err(Failure::Invalid(format!("Invalid drag event type: {kind}")));
-            }
-            let _x = number(params, "x")?;
-            let _y = number(params, "y")?;
-            if !params.get("data").is_some_and(Value::is_object) {
-                return Err(Failure::Invalid("data must be an object".to_string()));
-            }
             Ok(ack(id, session))
         }
         "Input.synthesizeTapGesture" => {
@@ -386,42 +311,6 @@ pub(super) async fn handle_page(
                 "From: <Saved by Blink>\r\nSnapshot-Content-Location: {page_url}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n\ttype=\"text/html\";\r\n\tboundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: binary\r\nContent-Location: {page_url}\r\n\r\n{html}\r\n--{boundary}--\r\n"
             );
             Ok(Out::from_frames(vec![ok(id, on, json!({ "data": mhtml }))]))
-        }
-        "Page.startScreencast" => {
-            let _fmt = optional_string(params, "format")?;
-            let _q = optional_number(params, "quality")?;
-            let mut out = Out::default();
-            {
-                let mut guard = hub.lock().await;
-                let target_id = page_of(&guard, session)?.target_id.clone();
-                let visible = guard.active_target.is_none()
-                    || guard.active_target.as_deref() == Some(target_id.as_str());
-                if let Some(slot) = guard.sessions.get_mut(session) {
-                    slot.screencast_on = true;
-                }
-                let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
-                let level = guard.level(Some(session));
-                super::deliver(
-                    &guard,
-                    &mut out,
-                    local,
-                    (local, level),
-                    "Page.screencastVisibilityChanged",
-                    json!({ "visible": visible }),
-                );
-            }
-            out.frames.push(ok(id, on, json!({})));
-            Ok(out)
-        }
-        "Page.stopScreencast" => {
-            if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
-                slot.screencast_on = false;
-            }
-            Ok(ack(id, session))
-        }
-        "Page.screencastFrameAck" => {
-            let _sid = number(params, "sessionId")?;
-            Ok(ack(id, session))
         }
         "Page.stopLoading" => {
             let (target_id, engine, had_deferred_load, is_paused) = {

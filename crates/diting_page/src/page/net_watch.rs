@@ -17,10 +17,6 @@ pub struct NetWatchRule {
 }
 
 impl NetWatchRule {
-    pub fn from_json(v: &Value) -> Option<Self> {
-        Self::from_json_indexed(v, None)
-    }
-
     pub fn from_json_indexed(v: &Value, default_idx: Option<usize>) -> Option<Self> {
         let obj = v.as_object()?;
         let id = match obj

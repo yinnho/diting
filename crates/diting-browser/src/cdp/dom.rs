@@ -46,8 +46,6 @@ pub(super) fn handles(method: &str) -> bool {
             | "DOM.performSearch"
             | "DOM.getSearchResults"
             | "DOM.discardSearchResults"
-            | "DOM.hideHighlight"
-            | "DOM.highlightNode"
             | "CSS.enable"
             | "CSS.setStyleSheetText"
             | "CSS.getComputedStyleForNode"
@@ -200,9 +198,9 @@ async fn eval_dom(
     Ok((val, side))
 }
 
-/// Check `{ __err: ... }` / `{ __diting: ... }` sentinels returned by our DOM
-/// scripts and advance `page.dom_next` when `__next` is present.
-async fn finish_dom_val(hub: &SharedHub, session: &str, mut val: Value) -> Result<Value, Failure> {
+/// Remove `__next` from a DOM/Accessibility script result and advance
+/// `page.dom_next` monotonically when present.
+pub(super) async fn bump_dom_next(hub: &SharedHub, session: &str, val: &mut Value) {
     if let Some(next_id) = val
         .as_object_mut()
         .and_then(|o| o.remove("__next"))
@@ -215,6 +213,12 @@ async fn finish_dom_val(hub: &SharedHub, session: &str, mut val: Value) -> Resul
             }
         }
     }
+}
+
+/// Check `{ __err: ... }` / `{ __diting: ... }` sentinels returned by our DOM
+/// scripts and advance `page.dom_next` when `__next` is present.
+async fn finish_dom_val(hub: &SharedHub, session: &str, mut val: Value) -> Result<Value, Failure> {
+    bump_dom_next(hub, session, &mut val).await;
     if let Some(err) = val.get("__err").and_then(Value::as_str) {
         return Err(Failure::from(err.to_string()));
     }
@@ -254,9 +258,6 @@ pub(super) async fn handle(
     method: &str,
     params: &Value,
 ) -> Result<Out, Failure> {
-    if matches!(method, "DOM.hideHighlight" | "DOM.highlightNode") {
-        return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
-    }
     let (engine, local, frame_id, dom_next, include_ws, doc_published, dom_gen) = {
         let mut guard = hub.lock().await;
         let local = local_of(&guard, session);

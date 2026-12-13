@@ -774,7 +774,6 @@ async fn create_target(
         native_intl: None,
         history_id_base: super::hub::alloc_history_id_base(),
         history_meta: super::history_meta::HistoryMeta::default(),
-        compiled_scripts: std::collections::HashMap::new(),
         object_groups: std::collections::HashMap::new(),
         object_frames: std::collections::HashMap::new(),
         dom_front_pushed: false,

@@ -8,8 +8,6 @@
 //! - `DOMStorage`: `enable`, `disable`, `getDOMStorageItems`, `setDOMStorageItem`,
 //!   `removeDOMStorageItem`, `clear`
 
-use std::sync::atomic::Ordering;
-
 use diting::diting_net::cookies::CookieInfo;
 use serde_json::{json, Value};
 use url::Url;
@@ -20,10 +18,10 @@ use super::params::{
     invalid_params, kinds, object, optional_boolean, optional_integer, optional_number,
     optional_string, string, texts, Kind,
 };
-use super::runtime::{self, engine_failure, side_value, value_of, words};
+use super::runtime::{engine_failure, side_value, value_of, words};
 use super::{
     lifecycle, loader_of, local_of, now_secs, ok, page_of, page_of_mut, session_msg, side_frames,
-    to_sessions, Failure, Out, SharedHub, CONTEXT_ID, SCRIPT_IDS,
+    to_sessions, Failure, Out, SharedHub, CONTEXT_ID,
 };
 use crate::session::{send_command, CallOnRequest, CdpCookieOp, PageOp, SessionCommand};
 
@@ -36,8 +34,6 @@ pub(super) fn handles(method: &str) -> bool {
             | "Runtime.removeBinding"
             | "Runtime.releaseObjectGroup"
             | "Runtime.discardConsoleEntries"
-            | "Runtime.compileScript"
-            | "Runtime.runScript"
             | "Runtime.globalLexicalScopeNames"
             | "Network.getCookies"
             | "Network.getAllCookies"
@@ -571,107 +567,6 @@ pub(super) async fn handle(
                 .await;
             }
             (json!({}), None)
-        }
-        "Runtime.compileScript" => {
-            let expr = string(params, "expression")?;
-            let _source_url = string(params, "sourceURL")?;
-            let persist = optional_boolean(params, "persistScript")?.unwrap_or(false);
-            let _ctx_id = optional_integer(params, "executionContextId")?;
-            let expr_lit = serde_json::to_string(expr).map_err(|e| Failure::from(e.to_string()))?;
-            let check_js = format!(
-                "(function(){{\
-                    try {{ new Function({expr_lit}); return {{ ok: true }}; }}\
-                    catch (e) {{ return {{ ok: false, name: (e && e.name) || 'SyntaxError', message: (e && e.message) || String(e) }}; }}\
-                }})()"
-            );
-            let (outcome, _, calls, write_nav) =
-                send_command(&engine, |reply| SessionCommand::EvalRemote {
-                    script: check_js,
-                    await_promise: false,
-                    return_by_value: true,
-                    timeout_ms: None,
-                    reply,
-                })
-                .await
-                .map_err(|err| engine_failure(session_msg(err)))?;
-            let check = value_of(&outcome).map_err(words)?;
-            if check.get("ok").and_then(Value::as_bool) == Some(true) {
-                if persist {
-                    let sid = SCRIPT_IDS.fetch_add(1, Ordering::Relaxed).to_string();
-                    let mut guard = hub.lock().await;
-                    if let Ok(page) = page_of_mut(&mut guard, session) {
-                        page.compiled_scripts.insert(sid.clone(), expr.to_string());
-                    }
-                    (
-                        json!({ "scriptId": sid }),
-                        side_value(calls, write_nav, params),
-                    )
-                } else {
-                    (json!({}), side_value(calls, write_nav, params))
-                }
-            } else {
-                let err_name = check
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("SyntaxError");
-                let err_msg = check
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Unexpected syntax error");
-                let desc = format!("{err_name}: {err_msg}");
-                (
-                    json!({
-                        "exceptionDetails": {
-                            "exceptionId": 1,
-                            "text": "Uncaught",
-                            "lineNumber": 0,
-                            "columnNumber": 0,
-                            "exception": {
-                                "type": "object",
-                                "subtype": "error",
-                                "className": err_name,
-                                "description": desc
-                            }
-                        }
-                    }),
-                    side_value(calls, write_nav, params),
-                )
-            }
-        }
-        "Runtime.runScript" => {
-            let script_id = string(params, "scriptId")?;
-            let await_promise = optional_boolean(params, "awaitPromise")?.unwrap_or(false);
-            let return_by_value = optional_boolean(params, "returnByValue")?.unwrap_or(false);
-            kinds(
-                params,
-                &[
-                    ("executionContextId", Kind::Integer),
-                    ("objectGroup", Kind::Text),
-                    ("silent", Kind::Bool),
-                    ("includeCommandLineAPI", Kind::Bool),
-                    ("generatePreview", Kind::Bool),
-                ],
-            )?;
-            let source = {
-                let guard = hub.lock().await;
-                let page = page_of(&guard, session)?;
-                page.compiled_scripts
-                    .get(script_id)
-                    .cloned()
-                    .ok_or_else(|| Failure::from("No script with given id"))?
-            };
-            let (outcome, pre_info, calls, write_nav) =
-                send_command(&engine, |reply| SessionCommand::EvalRemote {
-                    script: source,
-                    await_promise,
-                    return_by_value,
-                    timeout_ms: None,
-                    reply,
-                })
-                .await
-                .map_err(|err| engine_failure(session_msg(err)))?;
-            let val = runtime::eval_result(outcome, pre_info)?;
-            (val, side_value(calls, write_nav, params))
         }
         "Runtime.globalLexicalScopeNames" => {
             let _ctx_id = optional_integer(params, "executionContextId")?;

@@ -232,48 +232,6 @@ impl BrowserContext {
     ) -> Self {
         Self::_new_inner(id, proxy_url, stealth, user_agent, None, false, None)
     }
-
-    /// Create a context with the same browser configuration but independent
-    /// mutable network state (claimed from upstream obscura-browser). Persistent
-    /// copies start with the template's current cookies; incognito copies start
-    /// empty and never write to the template's storage directory. Used by the
-    /// CDP bridge for `Target.createBrowserContext` and per-connection
-    /// isolation.
-    pub fn isolated_copy(&self, id: String, persistent: bool) -> Self {
-        let cookie_jar = Arc::new(CookieJar::new());
-        if persistent {
-            cookie_jar.set_cookies_from_cdp(self.cookie_jar.get_all_cookies());
-        }
-
-        let mut client = HttpClient::with_full_options(
-            cookie_jar.clone(),
-            self.proxy_url.as_deref(),
-            self.allow_private_network,
-        );
-        if self.stealth {
-            client.block_trackers = diting_net::blocklist::block_trackers_from_env();
-            // #116: the copy keeps the template's scripted-transport posture
-            // (see `_new_with_jar`) so a CDP-isolated context presents the
-            // same handshake on both document and script hops.
-            client.rides_stealth = true;
-            client.tls_fingerprint = self.tls_fingerprint.clone();
-        }
-        if let Ok(mut guard) = client.user_agent.try_write() {
-            *guard = self.user_agent.clone();
-        }
-
-        BrowserContext {
-            id,
-            cookie_jar,
-            http_client: Arc::new(client),
-            user_agent: self.user_agent.clone(),
-            proxy_url: self.proxy_url.clone(),
-            stealth: self.stealth,
-            storage_dir: persistent.then(|| self.storage_dir.clone()).flatten(),
-            allow_private_network: self.allow_private_network,
-            tls_fingerprint: self.tls_fingerprint.clone(),
-        }
-    }
 }
 
 #[cfg(test)]

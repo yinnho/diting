@@ -806,20 +806,7 @@ const AX_JS: &str = r"(function(dom, frameId) {
     };
 })";
 
-async fn bump_dom_next(hub: &SharedHub, session: &str, val: &mut Value) {
-    if let Some(next_id) = val
-        .as_object_mut()
-        .and_then(|o| o.remove("__next"))
-        .and_then(|v| v.as_i64())
-    {
-        let mut guard = hub.lock().await;
-        if let Ok(page) = page_of_mut(&mut guard, session) {
-            if next_id > page.dom_next {
-                page.dom_next = next_id;
-            }
-        }
-    }
-}
+use super::dom::bump_dom_next;
 
 pub(super) async fn handle(
     hub: SharedHub,

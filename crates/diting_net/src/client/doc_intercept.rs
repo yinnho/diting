@@ -94,6 +94,13 @@ async fn send_pause(
     }
 }
 
+pub(super) fn parse_intercept_url(raw: &str, allow_private_network: bool) -> Result<Url, NetError> {
+    let parsed = Url::parse(raw)
+        .map_err(|e| NetError::Network(format!("Intercept rewrite to unparseable URL: {e}")))?;
+    validate_url(&parsed, allow_private_network)?;
+    Ok(parsed)
+}
+
 impl HttpClient {
     /// Execute a top-level Document navigation with per-hop Request interception,
     /// 401 server auth challenge (`Fetch.authRequired`), and Response-stage
@@ -214,13 +221,7 @@ impl HttpClient {
                         body: new_body,
                     } => {
                         if let Some(u) = new_url {
-                            let parsed = Url::parse(&u).map_err(|e| {
-                                NetError::Network(format!(
-                                    "Intercept rewrite to unparseable URL: {e}"
-                                ))
-                            })?;
-                            validate_url(&parsed, self.allow_private_network)?;
-                            current_url = parsed;
+                            current_url = parse_intercept_url(&u, self.allow_private_network)?;
                         }
                         if let Some(m) = new_method {
                             if let Ok(parsed) = m.parse() {

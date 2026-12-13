@@ -76,22 +76,7 @@ pub(super) fn details_is_popup_menu<D: Dom<NodeId = NodeId>>(dom: &D, details: N
 }
 
 fn has_inline_display_none(style: &str) -> bool {
-    let mut display = None;
-    for decl in style.split(';') {
-        let Some((prop, val)) = decl.split_once(':') else {
-            continue;
-        };
-        if !prop.trim().eq_ignore_ascii_case("display") {
-            continue;
-        }
-        let lower = val.trim().to_ascii_lowercase();
-        let important = lower.trim_end().ends_with("!important");
-        let clean = lower.trim_end_matches("!important").trim();
-        if !display.is_some_and(|(_, prev_imp)| prev_imp && !important) {
-            display = Some((clean == "none", important));
-        }
-    }
-    display.is_some_and(|(is_none, _)| is_none)
+    diting_dom::export::inline_display_is_none(style) == Some(true)
 }
 
 /// True when `node` has no explicit author suppression (`[hidden]`,

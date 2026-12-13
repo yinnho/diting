@@ -275,30 +275,7 @@ impl<'a> LiveDom<'a> {
     }
 }
 
-/// Parses inline `style` `display` declarations with CSS cascade + `!important`
-/// precedence, returning `Some(true)` for `display: none`, `Some(false)` for an
-/// explicit non-`none` `display`, and `None` when `display` is not declared.
-fn inline_display_is_none(style: &str) -> Option<bool> {
-    let mut display: Option<(bool, bool)> = None;
-    for decl in style.split(';') {
-        let Some((prop, val)) = decl.split_once(':') else {
-            continue;
-        };
-        if !prop.trim().eq_ignore_ascii_case("display") {
-            continue;
-        }
-        let lower = val.trim().to_ascii_lowercase();
-        let important = lower.trim_end().ends_with("!important");
-        let clean = lower.trim_end_matches("!important").trim();
-        if clean.is_empty() {
-            continue;
-        }
-        if !display.is_some_and(|(_, prev_imp)| prev_imp && !important) {
-            display = Some((clean == "none", important));
-        }
-    }
-    display.map(|(is_none, _)| is_none)
-}
+use diting_dom::export::inline_display_is_none;
 
 fn static_url_attr_key(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("href") {
