@@ -199,19 +199,50 @@ pub(super) fn set_input_files_value<'s>(
     let Some(lv) = get_prop(scope, vo, "length").filter(|x| x.is_number()) else {
         return;
     };
+    const MAX_DENSE_FILES: u32 = 65_536;
     let len = lv.uint32_value(scope).unwrap_or(0);
     let out = v8::Array::new(scope, 0);
     let mut k = 0u32;
     let file_is_fn = get_prop(scope, global, "File")
         .map(|x| x.is_function())
         .unwrap_or(false);
-    for i in 0..len {
-        if let Some(item) = vo.get_index(scope, i) {
-            if file_is_fn
-                && super::value_families::is_instance_of_global(scope, global, item, "File")
+    if len <= MAX_DENSE_FILES {
+        for i in 0..len {
+            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                break;
+            }
+            if let Some(item) = vo.get_index(scope, i) {
+                if file_is_fn
+                    && super::value_families::is_instance_of_global(scope, global, item, "File")
+                {
+                    out.set_index(scope, k, item);
+                    k += 1;
+                }
+            }
+        }
+    } else if let Some(names) = vo.get_own_property_names(scope, Default::default()) {
+        let mut idxs = Vec::new();
+        for i in 0..names.length().min(MAX_DENSE_FILES) {
+            if let Some(idx) = names
+                .get_index(scope, i)
+                .and_then(|v| super::v8_util::parse_array_index(&v.to_rust_string_lossy(scope)))
+                .filter(|&idx| idx < len)
             {
-                out.set_index(scope, k, item);
-                k += 1;
+                idxs.push(idx);
+            }
+        }
+        idxs.sort_unstable();
+        for idx in idxs {
+            if scope.is_execution_terminating() {
+                break;
+            }
+            if let Some(item) = vo.get_index(scope, idx) {
+                if file_is_fn
+                    && super::value_families::is_instance_of_global(scope, global, item, "File")
+                {
+                    out.set_index(scope, k, item);
+                    k += 1;
+                }
             }
         }
     }

@@ -2256,7 +2256,54 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
 
                 // 8. document.getElementsByName with embedded newline must not throw CSS SyntaxError
                 const nlNewlineLen = document.getElementsByName('a\nb').length;
-                return JSON.stringify({ truncErr, writeErr, feErr, valErr, nlNewlineLen });
+
+                // 9. Round 16: sparse/huge-length JS objects must not OOM or hang WebIDL loops
+                const cv = document.createElement('canvas');
+                const ctx = cv.getContext('2d');
+                let roundRectSparseErr = '';
+                try { ctx.roundRect(0, 0, 10, 10, new Array(1_000_000_000)); } catch (e) { roundRectSparseErr = e.name; }
+
+                const fakeCsLen = getComputedStyle({ style: { length: 0xFFFFFFFF } }).length;
+
+                const finp = document.createElement('input');
+                finp.type = 'file';
+                const sparseFiles = { length: 0xFFFFFFFF };
+                sparseFiles[0] = new File(['ok'], 'a.txt');
+                finp.files = sparseFiles;
+                const sparseFilesLen = finp.files.length;
+
+                const idbSparseKeys = await new Promise((resolve, reject) => {
+                    const req = indexedDB.open('r16_sparse_multi', 1);
+                    req.onupgradeneeded = () => {
+                        const s = req.result.createObjectStore('items', { keyPath: 'id' });
+                        s.createIndex('tags', 'tags', { multiEntry: true });
+                    };
+                    req.onsuccess = () => {
+                        const db = req.result;
+                        const tx = db.transaction('items', 'readwrite');
+                        const s = tx.objectStore('items');
+                        const sparse = new Array(1_000_000_000);
+                        sparse[0] = 'alpha';
+                        sparse[500_000_000] = 'omega';
+                        s.put({ id: 1, tags: sparse });
+                        const gr = s.index('tags').getAllKeys();
+                        gr.onsuccess = () => { db.close(); resolve(gr.result); };
+                        gr.onerror = () => { db.close(); reject(gr.error); };
+                    };
+                    req.onerror = () => reject(req.error);
+                });
+
+                return JSON.stringify({
+                    truncErr,
+                    writeErr,
+                    feErr,
+                    valErr,
+                    nlNewlineLen,
+                    roundRectSparseErr,
+                    fakeCsLen,
+                    sparseFilesLen,
+                    idbSparseKeys,
+                });
             }"#,
             None,
             &[],
@@ -2272,4 +2319,8 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["feErr"], "getter-boom", "{ov}");
     assert_eq!(ov["valErr"], "getter-boom", "{ov}");
     assert_eq!(ov["nlNewlineLen"], 0, "{ov}");
+    assert_eq!(ov["roundRectSparseErr"], "RangeError", "{ov}");
+    assert!(ov["fakeCsLen"].as_u64().unwrap() > 0, "{ov}");
+    assert_eq!(ov["sparseFilesLen"], 1, "{ov}");
+    assert_eq!(ov["idbSparseKeys"], serde_json::json!([1, 1]), "{ov}");
 }

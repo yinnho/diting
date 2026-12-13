@@ -83,15 +83,50 @@ pub(super) fn idb_idx_keys<'s>(
     let multi = get_prop(scope, irec, "multiEntry").is_some_and(|v| v.boolean_value(scope));
     if multi {
         if let Ok(arr) = Local::<v8::Array>::try_from(k) {
+            const MAX_DENSE_MULTI: u32 = 65_536;
             let mut seen_enc = HashSet::new();
             let mut out = Vec::new();
-            for i in 0..arr.length() {
-                if let Some(x) = arr.get_index(scope, i) {
-                    let mut vs = Vec::new();
-                    if idb_valid_key(scope, x, &mut vs) {
-                        let e = idb_enc(scope, x);
-                        if seen_enc.insert(e) {
-                            out.push(x);
+            let len = arr.length();
+            if len <= MAX_DENSE_MULTI {
+                for i in 0..len {
+                    if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                        break;
+                    }
+                    if let Some(x) = arr.get_index(scope, i) {
+                        let mut vs = Vec::new();
+                        if idb_valid_key(scope, x, &mut vs) {
+                            let e = idb_enc(scope, x);
+                            if seen_enc.insert(e) {
+                                out.push(x);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(names) = arr.get_own_property_names(scope, Default::default()) {
+                let mut idxs = Vec::new();
+                for i in 0..names.length().min(MAX_DENSE_MULTI) {
+                    if let Some(idx) = names
+                        .get_index(scope, i)
+                        .and_then(|v| {
+                            super::v8_util::parse_array_index(&v.to_rust_string_lossy(scope))
+                        })
+                        .filter(|&idx| idx < len)
+                    {
+                        idxs.push(idx);
+                    }
+                }
+                idxs.sort_unstable();
+                for idx in idxs {
+                    if scope.is_execution_terminating() {
+                        break;
+                    }
+                    if let Some(x) = arr.get_index(scope, idx) {
+                        let mut vs = Vec::new();
+                        if idb_valid_key(scope, x, &mut vs) {
+                            let e = idb_enc(scope, x);
+                            if seen_enc.insert(e) {
+                                out.push(x);
+                            }
                         }
                     }
                 }

@@ -107,10 +107,15 @@ fn slot_walk<'s>(
                     if let Some(cn) = get_prop(scope, el, "childNodes")
                         .and_then(|x| Local::<v8::Object>::try_from(x).ok())
                     {
+                        const MAX_SLOT_FALLBACK_KIDS: u32 = 100_000;
                         let len = get_prop(scope, cn, "length")
                             .and_then(|x| x.uint32_value(scope))
-                            .unwrap_or(0);
+                            .unwrap_or(0)
+                            .min(MAX_SLOT_FALLBACK_KIDS);
                         for i in 0..len {
+                            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                                break;
+                            }
                             if let Some(co) = cn
                                 .get_index(scope, i)
                                 .and_then(|x| Local::<v8::Object>::try_from(x).ok())

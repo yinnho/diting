@@ -505,14 +505,19 @@ pub fn render_html_to_png_diting(
     }
 
     // One full-page canvas, then an RGBA window copy when cropping.
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.1, 8.0)
+    } else {
+        1.0
+    };
     let page_h = if full_page {
         content_h.max(height as f32).min(16000.0)
     } else {
         height as f32
     };
     let canvas_h = match crop {
-        Some((_, cy, _, ch)) => page_h.max(cy + ch),
-        None => page_h,
+        Some((_, cy, _, ch)) if cy.is_finite() && ch.is_finite() => page_h.max(cy + ch),
+        _ => page_h,
     }
     .clamp(1.0, MAX_CANVAS_DIM as f32);
     let canvas_w = width.max(1) as f32;
@@ -540,16 +545,20 @@ pub fn render_html_to_png_diting(
     // under scale, so the window maps through the same factor.
     let (out_w, out_h, buffer): (u32, u32, Vec<u8>) = match crop {
         Some((cx, cy, cw, ch)) => {
+            let cx = if cx.is_finite() { cx.max(0.0) } else { 0.0 };
+            let cy = if cy.is_finite() { cy.max(0.0) } else { 0.0 };
+            let cw = if cw.is_finite() { cw.max(0.0) } else { 0.0 };
+            let ch = if ch.is_finite() { ch.max(0.0) } else { 0.0 };
             let (x0, y0) = (
-                (cx.max(0.0) * scale) as usize,
-                (cy.max(0.0) * scale) as usize,
+                ((cx * scale) as usize).min(canvas.width),
+                ((cy * scale) as usize).min(canvas.height),
             );
             let (x1, y1) = (
-                (x0 + (cw * scale) as usize).min(canvas.width),
-                (y0 + (ch * scale) as usize).min(canvas.height),
+                x0.saturating_add((cw * scale) as usize).min(canvas.width),
+                y0.saturating_add((ch * scale) as usize).min(canvas.height),
             );
             let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-            let mut out = Vec::with_capacity(w * h * 4);
+            let mut out = Vec::with_capacity(w.saturating_mul(h).saturating_mul(4));
             if w > 0 {
                 for row in y0..y1 {
                     let start = (row * canvas.width + x0) * 4;

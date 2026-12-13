@@ -189,8 +189,13 @@ pub(super) unsafe extern "C" fn cb_ro_fire_for(info: *const FunctionCallbackInfo
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     if let Ok(arr) = Local::<v8::Array>::try_from(args.get(0)) {
-        let mut batch = Vec::with_capacity(arr.length() as usize);
-        for i in 0..arr.length() {
+        const MAX_RO_BATCH: u32 = 65_536;
+        let len = arr.length().min(MAX_RO_BATCH);
+        let mut batch = Vec::with_capacity(len.min(4096) as usize);
+        for i in 0..len {
+            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                break;
+            }
             if let Some(el) = arr
                 .get_index(scope, i)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())

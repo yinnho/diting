@@ -53,11 +53,16 @@ pub(super) fn collect_custom_props(
             .get_index(scope, 1)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
+            const MAX_STYLE_CUSTOM_SCAN: u32 = 16_384;
             v8::tc_scope!(let tc, scope);
             let len = get_prop(tc, target, "length")
                 .and_then(|v| v.uint32_value(tc))
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .min(MAX_STYLE_CUSTOM_SCAN);
             for i in 0..len {
+                if tc.has_caught() || !tc.can_continue() {
+                    break;
+                }
                 let iv = v8::Integer::new_from_unsigned(tc, i);
                 if let Some(pv) = call_method(tc, target, "item", &[iv.into()])
                     .or_else(|| target.get_index(tc, i))
@@ -67,7 +72,7 @@ pub(super) fn collect_custom_props(
                     }
                 }
             }
-            if tc.has_caught() {
+            if tc.has_caught() && tc.can_continue() {
                 tc.reset();
             }
         }

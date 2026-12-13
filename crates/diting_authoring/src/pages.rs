@@ -144,7 +144,7 @@ pub async fn render_page_set_with(
     let content_size = probe.content_size;
 
     let bands = match &opts.mode {
-        PageMode::Print => print_bands(page, w, page_h)?,
+        PageMode::Print => print_bands(page, w, page_h, opts.max_pages)?,
         PageMode::Slides(selector) => slide_bands(page, selector)?,
     };
     if bands.len() > opts.max_pages {
@@ -195,7 +195,15 @@ pub async fn render_page_set_with(
 /// `(y + 0.55·page_h, y + page_h]` — blocks taller than a page guillotine at
 /// the nominal boundary (v1 accepts cutting nested content inside an
 /// oversized top-level block).
-fn print_bands(page: &mut Page, page_w: f32, page_h: f32) -> Result<Vec<Band>, PageError> {
+fn print_bands(
+    page: &mut Page,
+    page_w: f32,
+    page_h: f32,
+    max_pages: usize,
+) -> Result<Vec<Band>, PageError> {
+    if !(page_w.is_finite() && page_w > 0.0 && page_h.is_finite() && page_h > 0.0) {
+        return Err(PageError::EmptyDocument);
+    }
     // Bottoms of body's direct children (document coords — gBCR reads the
     // same Rust layout cache the band paint uses), plus the scroll extent
     // and viewport height in one probe. Script/style and friends have no
@@ -252,7 +260,16 @@ fn print_bands(page: &mut Page, page_w: f32, page_h: f32) -> Result<Vec<Band>, P
 
     let mut bands: Vec<Band> = Vec::new();
     let mut y = 0.0f32;
+    // Allow one extra band before checking `max_pages` so a sub-MIN_TAIL tail
+    // page still gets a chance to merge into the preceding page (line below).
+    let loop_cap = max_pages.saturating_add(2);
     while y < content_h {
+        if bands.len() >= loop_cap {
+            return Err(PageError::PageCapExceeded {
+                asked: bands.len(),
+                cap: max_pages,
+            });
+        }
         let remaining = content_h - y;
         if remaining <= page_h {
             // Last page: short viewport makes the dy clamp land exactly on y.
@@ -273,6 +290,9 @@ fn print_bands(page: &mut Page, page_w: f32, page_h: f32) -> Result<Vec<Band>, P
             .find(|b| **b > floor && **b <= ceiling)
             .copied()
             .unwrap_or(ceiling);
+        if next <= y {
+            break;
+        }
         bands.push(Band {
             x: 0.0,
             y,

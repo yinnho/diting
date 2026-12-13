@@ -377,6 +377,11 @@ pub(crate) async fn screenshot_handler(
     // band paint, canvas): bound it at the edge.
     req.width = req.width.clamp(1, 16384);
     req.height = req.height.clamp(1, 16384);
+    req.scale = if req.scale.is_finite() && req.scale > 0.0 {
+        req.scale.clamp(0.1, 8.0)
+    } else {
+        1.0
+    };
     // Literal-HTML renders never touch the network — the robots contract
     // (autonomous fetching of a URL) can't apply and the data: URL would
     // trip the scheme gate anyway.
@@ -404,8 +409,26 @@ pub(crate) async fn screenshot_handler(
 /// /screenshot — V8 is !Send.
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
 pub(crate) async fn video_handler(
-    Json(req): Json<VideoRequest>,
+    Json(mut req): Json<VideoRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    req.width = req.width.clamp(2, 4096);
+    req.height = req.height.clamp(2, 4096);
+    req.fps = if req.fps.is_finite() && req.fps > 0.0 {
+        req.fps.clamp(1.0, 120.0)
+    } else {
+        24.0
+    };
+    req.hold_tail_secs = if req.hold_tail_secs.is_finite() {
+        req.hold_tail_secs.clamp(0.0, 60.0)
+    } else {
+        0.0
+    };
+    req.max_duration_secs = if req.max_duration_secs.is_finite() && req.max_duration_secs > 0.0 {
+        req.max_duration_secs.clamp(1.0, 600.0)
+    } else {
+        120.0
+    };
+    req.wait_timelines_ms = req.wait_timelines_ms.min(120_000);
     // Literal-HTML renders never touch the network — same exemption as
     // /screenshot's html mode.
     let html_mode = req.html.as_deref().is_some_and(|h| !h.trim().is_empty());
@@ -428,8 +451,11 @@ pub(crate) async fn video_handler(
 /// slides) and package as PDF / PNGs. Same threading pattern as /screenshot.
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
 pub(crate) async fn pdf_handler(
-    Json(req): Json<PdfRequest>,
+    Json(mut req): Json<PdfRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    req.width = req.width.clamp(1, 16384);
+    req.height = req.height.clamp(1, 16384);
+    req.max_pages = req.max_pages.clamp(1, 1000);
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;

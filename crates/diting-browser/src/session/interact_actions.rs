@@ -200,6 +200,9 @@ pub(crate) async fn click_xy(
     Ok(())
 }
 
+const MAX_DRAG_STEPS: u32 = 1_000;
+const MAX_DRAG_DELAY_MS: u64 = 5_000;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn drag_xy(
     page: &mut Page,
@@ -211,6 +214,8 @@ pub(crate) async fn drag_xy(
     delay_ms: u64,
     humanize: bool,
 ) -> Result<(), String> {
+    let steps = steps.min(MAX_DRAG_STEPS);
+    let delay_ms = delay_ms.min(MAX_DRAG_DELAY_MS);
     eval_interaction(page, INPUT_HELPERS).map_err(|e| format!("helpers: {e}"))?;
     eval_interaction(page, &mouse_down_js(from_x, from_y, 0, 1, 1, 0))
         .map_err(|e| format!("mouse_down: {e}"))?;
@@ -312,8 +317,8 @@ pub(super) fn humanized_drag_plan(
         (1.0, 0.0)
     };
     let (px, py) = (-uy, ux);
-    let mean = mean_ms as f64;
-    let n = steps.max(2) as usize;
+    let mean = mean_ms.min(MAX_DRAG_DELAY_MS) as f64;
+    let n = steps.clamp(2, MAX_DRAG_STEPS) as usize;
 
     let amp = 0.8 + rng.next_f64() * 1.7;
     let freq = 1.0 + rng.next_f64() * 1.5;
@@ -623,5 +628,22 @@ pub(super) async fn wait(
             return Err(msg);
         }
         page.pump_event_loop_slice(150).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn humanized_drag_plan_caps_huge_steps_and_delay() {
+        let mut rng = XorShift64(42);
+        let plan = humanized_drag_plan(0.0, 0.0, 100.0, 100.0, u32::MAX, u64::MAX, &mut rng);
+        assert!(
+            plan.points.len() <= (MAX_DRAG_STEPS as usize) + 2,
+            "got {} points",
+            plan.points.len()
+        );
+        assert!(plan.points.iter().all(|p| p.delay_ms <= 60_000));
     }
 }

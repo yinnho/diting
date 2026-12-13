@@ -1049,7 +1049,17 @@ unsafe extern "C" fn cb_ctx_round_rect(info: *const FunctionCallbackInfo) {
         raw_list.push(v8::Number::new(scope, 0.0).into());
     } else if r_arg.is_array() {
         if let Ok(arr) = Local::<v8::Array>::try_from(r_arg) {
-            for i in 0..arr.length() {
+            let len = arr.length();
+            if len == 0 || len > 4 {
+                throw_range_error(
+                    scope,
+                    &format!(
+                        "{PRE}: {len} radii provided. Between one and four radii are necessary."
+                    ),
+                );
+                return;
+            }
+            for i in 0..len {
                 if let Some(el) = arr.get_index(scope, i) {
                     raw_list.push(el);
                 }

@@ -127,7 +127,7 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
                 jar.set_cookie(s, &current);
             }
         }
-        if status.is_redirection() {
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = r.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
                 let next = current.join(loc)?;
                 ensure_http_scheme(&next)?;
@@ -214,6 +214,10 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
                 .header(USER_AGENT, &ua)
                 .header(ACCEPT, "*/*")
                 .header(RANGE, format!("bytes={}-", len));
+            let cookie_header = jar.get_cookie_header(&current);
+            if !cookie_header.is_empty() {
+                builder = builder.header(COOKIE, cookie_header);
+            }
             let rr = builder.send().await?;
             let rs = rr.status();
             if rs == diting::diting_net::wire::StatusCode::PARTIAL_CONTENT {
@@ -333,6 +337,10 @@ async fn stream_to_file(
                 let Some(chunk) = next.map_err(|e| anyhow!("body read failed: {e}"))? else {
                     break;
                 };
+                let next_total = total.saturating_add(chunk.len() as u64);
+                if start_offset.saturating_add(next_total) > MAX_FILE_BYTES {
+                    return Err(anyhow!("exceeds {}B hard limit", MAX_FILE_BYTES));
+                }
                 file.write_all(&chunk)
                     .await
                     .map_err(|e| anyhow!("disk write failed: {e}"))?;
@@ -340,10 +348,7 @@ async fn stream_to_file(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .update(&chunk);
-                total += chunk.len() as u64;
-                if start_offset + total > MAX_FILE_BYTES {
-                    return Err(anyhow!("exceeds {}B hard limit", MAX_FILE_BYTES));
-                }
+                total = next_total;
             }
             file.flush()
                 .await
@@ -489,13 +494,26 @@ fn sanitize_filename(name: &str) -> String {
     } else {
         component
     };
-    if component.chars().count() > MAX_FILENAME_LEN {
+    if component.len() > MAX_FILENAME_LEN || component.chars().count() > MAX_FILENAME_LEN {
         let ext: String = Path::new(&component)
             .extension()
             .map(|e| format!(".{}", e.to_string_lossy()))
+            .filter(|e| e.len() <= 32 && e.len() + 1 < MAX_FILENAME_LEN)
             .unwrap_or_default();
-        let stem_len = MAX_FILENAME_LEN.saturating_sub(ext.chars().count());
-        component.chars().take(stem_len).collect::<String>() + &ext
+        let stem_budget = MAX_FILENAME_LEN.saturating_sub(ext.len());
+        let mut stem = String::with_capacity(stem_budget);
+        for c in component.chars() {
+            if stem.len() + c.len_utf8() > stem_budget {
+                break;
+            }
+            stem.push(c);
+        }
+        let stem = stem.trim_end_matches('.');
+        if stem.is_empty() {
+            format!("{DEFAULT_FILENAME}{ext}")
+        } else {
+            format!("{stem}{ext}")
+        }
     } else {
         component
     }
@@ -506,7 +524,13 @@ fn sanitize_filename(name: &str) -> String {
 fn parse_content_disposition(header: &str) -> Option<String> {
     let lower = header.to_ascii_lowercase();
     if let Some(pos) = lower.find("filename*=") {
-        let rest = header[pos + "filename*=".len()..].trim();
+        let raw = header[pos + "filename*=".len()..].trim();
+        let rest = raw
+            .split(';')
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .trim_matches('"');
         // charset'lang'percent-encoded-value
         if let Some((_charset, remainder)) = rest.split_once('\'') {
             if let Some((_lang, encoded)) = remainder.split_once('\'') {
@@ -554,8 +578,19 @@ mod tests {
     fn sanitize_caps_length_keeping_extension() {
         let long = format!("{}.tar.gz", "x".repeat(300));
         let out = sanitize_filename(&long);
-        assert!(out.chars().count() <= MAX_FILENAME_LEN);
+        assert!(out.len() <= MAX_FILENAME_LEN);
         assert!(out.ends_with(".gz"));
+        // Multibyte CJK filename must be capped by UTF-8 byte length (not
+        // just char count) so `.part` stays under POSIX NAME_MAX=255.
+        let cjk = format!("{}.pdf", "文".repeat(120));
+        let out_cjk = sanitize_filename(&cjk);
+        assert!(out_cjk.len() <= MAX_FILENAME_LEN, "len={}", out_cjk.len());
+        assert!(out_cjk.ends_with(".pdf"));
+        // Overlong extension must not bypass MAX_FILENAME_LEN or turn into a dotfile.
+        let huge_ext = format!("a.{}", "x".repeat(300));
+        let out_ext = sanitize_filename(&huge_ext);
+        assert!(out_ext.len() <= MAX_FILENAME_LEN, "len={}", out_ext.len());
+        assert!(!out_ext.starts_with('.'));
     }
 
     #[test]
@@ -613,13 +648,20 @@ mod tests {
             parse_content_disposition("attachment; filename=%E6%8A%A5%E5%91%8A.pdf").as_deref(),
             Some("报告.pdf")
         );
-        // RFC 5987 wins over plain filename
+        // RFC 5987 wins over plain filename — including when filename*= comes first.
         assert_eq!(
             parse_content_disposition(
                 "attachment; filename=\"fallback.bin\"; filename*=UTF-8''%E7%9B%AE%E5%BD%95.zip"
             )
             .as_deref(),
             Some("目录.zip")
+        );
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; filename*=UTF-8''%E6%96%87%E6%A1%A3.pdf; filename=\"fallback.pdf\""
+            )
+            .as_deref(),
+            Some("文档.pdf")
         );
         assert_eq!(parse_content_disposition("inline"), None);
     }

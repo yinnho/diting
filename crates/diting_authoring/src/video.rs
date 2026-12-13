@@ -552,22 +552,44 @@ pub async fn render_timeline_video(
     if !timeline.is_finite() || timeline <= 0.0 {
         return Err(VideoError::ZeroDuration);
     }
-    let total = timeline + opts.hold_tail_secs;
-    if total > opts.max_duration_secs {
+    let fps = if opts.fps.is_finite() && opts.fps > 0.0 {
+        opts.fps.clamp(1.0, 120.0)
+    } else {
+        24.0
+    };
+    let hold_tail = if opts.hold_tail_secs.is_finite() {
+        opts.hold_tail_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let max_dur = if opts.max_duration_secs.is_finite() && opts.max_duration_secs > 0.0 {
+        opts.max_duration_secs
+    } else {
+        120.0
+    };
+    let total = timeline + hold_tail;
+    if !total.is_finite() || total > max_dur {
         return Err(VideoError::DurationCapped {
             asked: total,
-            cap: opts.max_duration_secs,
+            cap: max_dur,
         });
     }
-    let frames = ((total * opts.fps).ceil() as u64).max(1) as u32;
+    let frames = ((total * fps).ceil() as u64).max(1) as u32;
 
     // Even dimensions only: yuv420p chroma subsampling rejects odd sizes, so
     // the viewport floors to even before the first paint (and every later
     // frame must match what ffmpeg was sized with).
-    let viewport = (
-        ((opts.viewport.0.floor() as u32) & !1) as f32,
-        ((opts.viewport.1.floor() as u32) & !1) as f32,
-    );
+    let vw = if opts.viewport.0.is_finite() {
+        ((opts.viewport.0.clamp(2.0, 4096.0).floor() as u32) & !1).max(2)
+    } else {
+        1280
+    };
+    let vh = if opts.viewport.1.is_finite() {
+        ((opts.viewport.1.clamp(2.0, 4096.0).floor() as u32) & !1).max(2)
+    } else {
+        720
+    };
+    let viewport = (vw as f32, vh as f32);
 
     // Frame 0 first: it fixes the pixel size ffmpeg gets spawned with and
     // absorbs the one-time band-image fetch pass before encoding starts.
@@ -675,7 +697,7 @@ pub async fn render_timeline_video(
         .arg("-video_size")
         .arg(format!("{w}x{h}"))
         .arg("-framerate")
-        .arg(format!("{}", opts.fps))
+        .arg(format!("{fps}"))
         .arg("-i")
         .arg("pipe:0");
     for (path, (_, _, _, looped)) in audio_paths.iter().zip(&audio_inputs) {
@@ -820,7 +842,7 @@ pub async fn render_timeline_video(
     written += 1;
     let pump_wall = Instant::now();
     for i in 1..frames {
-        let t = i as f64 / opts.fps;
+        let t = i as f64 / fps;
         let (_, _, mut rgba) = seek_and_paint(page, viewport, t, &mut phases, &mut reuse).await?;
         if let Some(fonts) = &hardsub_fonts {
             hardsub.burn(&mut rgba, w, h, t, fonts);
