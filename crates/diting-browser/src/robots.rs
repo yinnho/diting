@@ -294,8 +294,10 @@ async fn fetch_policy(origin: &str) -> Policy {
     let Ok(mut current) = Url::parse(&format!("{origin}/robots.txt")) else {
         return Policy::DenyAll("invalid robots.txt origin".to_string());
     };
-    if let Err(e) = diting::diting_net::client::validate_url(&current, false) {
-        return Policy::DenyAll(format!("ssrf: {e}"));
+    if !is_private_host(current.host_str().unwrap_or_default()) {
+        if let Err(e) = diting::diting_net::client::validate_url(&current, false) {
+            return Policy::DenyAll(format!("ssrf: {e}"));
+        }
     }
 
     // Follow at most 5 redirects manually (RFC 9309 §2.3.1.2) so every hop —
@@ -787,6 +789,26 @@ mod tests {
         assert!(
             matches!(policy, Policy::Rules(_)),
             "robots fetch must skip the configured proxy for direct origins, got {policy:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn robots_fetch_blocks_redirect_to_private_or_metadata_ip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let policy = fetch_policy(&format!("http://127.0.0.1:{port}")).await;
+        assert!(
+            matches!(&policy, Policy::DenyAll(msg) if msg.contains("redirect ssrf")),
+            "expected redirect SSRF denial, got {policy:?}"
         );
     }
 
