@@ -209,17 +209,35 @@ pub(super) unsafe extern "C" fn cb_svg_root_xf_from_matrix(info: *const Function
     rv.set(t.into());
 }
 
+const MAX_SVG_WALK_DEPTH: usize = 256;
+
 fn walk_get_by_id<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     node: Local<'_, v8::Object>,
     id: &str,
 ) -> Option<Local<'s, v8::Object>> {
+    walk_get_by_id_depth(scope, node, id, 0)
+}
+
+fn walk_get_by_id_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'_, v8::Object>,
+    id: &str,
+    depth: usize,
+) -> Option<Local<'s, v8::Object>> {
+    if depth >= MAX_SVG_WALK_DEPTH || scope.is_execution_terminating() {
+        return None;
+    }
     let children =
         get_prop(scope, node, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let len = get_prop(scope, children, "length")
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(100_000);
     for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         let Some(c_obj) = children
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -229,7 +247,7 @@ fn walk_get_by_id<'s>(
         if el_get_attr(scope, c_obj, "id").as_deref() == Some(id) {
             return Some(c_obj);
         }
-        if let Some(found) = walk_get_by_id(scope, c_obj, id) {
+        if let Some(found) = walk_get_by_id_depth(scope, c_obj, id, depth + 1) {
             return Some(found);
         }
     }
@@ -486,6 +504,20 @@ fn walk_list_by<'s>(
     enclosure: bool,
     out: &mut Vec<Local<'s, v8::Object>>,
 ) {
+    walk_list_by_depth(scope, node, r, enclosure, out, 0);
+}
+
+fn walk_list_by_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'_, v8::Object>,
+    r: [f64; 4],
+    enclosure: bool,
+    out: &mut Vec<Local<'s, v8::Object>>,
+    depth: usize,
+) {
+    if depth >= MAX_SVG_WALK_DEPTH || scope.is_execution_terminating() {
+        return;
+    }
     let Some(children) =
         get_prop(scope, node, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -493,8 +525,12 @@ fn walk_list_by<'s>(
     };
     let len = get_prop(scope, children, "length")
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(100_000);
     for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         let Some(c_obj) = children
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -506,7 +542,7 @@ fn walk_list_by<'s>(
                 out.push(c_obj);
             }
         }
-        walk_list_by(scope, c_obj, r, enclosure, out);
+        walk_list_by_depth(scope, c_obj, r, enclosure, out, depth + 1);
     }
 }
 

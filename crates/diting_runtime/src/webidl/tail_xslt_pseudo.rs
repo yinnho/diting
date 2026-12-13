@@ -270,7 +270,6 @@ fn xslt_fill<'s>(
         }
     }
     ancestors.pop();
-    ancestors.pop();
 }
 
 fn xslt_produce<'s>(
@@ -691,37 +690,44 @@ unsafe extern "C" fn cb_iter_join(info: *const FunctionCallbackInfo) {
     let nk = v8::String::new(scope, "next").unwrap();
     let dk = v8::String::new(scope, "done").unwrap();
     let vk = v8::String::new(scope, "value").unwrap();
+    const MAX_JOIN_BYTES: usize = 64 * 1024 * 1024;
     let mut out = String::new();
     let mut utf16_len: usize = 0;
     let sep_u16 = sep.encode_utf16().count();
     let mut first = true;
+    let mut steps = 0usize;
     loop {
-        let Some(next_val) = this.get(scope, nk.into()) else {
+        if (steps & 0x3ff) == 0 && scope.is_execution_terminating() {
+            return;
+        }
+        steps += 1;
+        v8::scope!(let sub, scope);
+        let Some(next_val) = this.get(sub, nk.into()) else {
             return;
         };
         let Ok(next_fn) = Local::<v8::Function>::try_from(next_val) else {
-            fail(scope, "this.next is not a function");
+            fail(sub, "this.next is not a function");
             return;
         };
-        let Some(step_val) = next_fn.call(scope, this.into(), &[]) else {
+        let Some(step_val) = next_fn.call(sub, this.into(), &[]) else {
             return;
         };
         let Ok(step) = Local::<v8::Object>::try_from(step_val) else {
-            fail(scope, "Iterator result is not an object");
+            fail(sub, "Iterator result is not an object");
             return;
         };
-        let Some(done_v) = step.get(scope, dk.into()) else {
+        let Some(done_v) = step.get(sub, dk.into()) else {
             return;
         };
-        if done_v.boolean_value(scope) {
+        if done_v.boolean_value(sub) {
             break;
         }
-        let Some(val) = step.get(scope, vk.into()) else {
+        let Some(val) = step.get(sub, vk.into()) else {
             return;
         };
         let piece = if !val.is_null_or_undefined() {
             let v_res = {
-                v8::tc_scope!(let tc, scope);
+                v8::tc_scope!(let tc, sub);
                 match val.to_string(tc) {
                     Some(vs) => Ok(vs),
                     None => {
@@ -734,23 +740,27 @@ unsafe extern "C" fn cb_iter_join(info: *const FunctionCallbackInfo) {
             let vs = match v_res {
                 Ok(vs) => vs,
                 Err(ex) => {
-                    iter_close_suppress(scope, this.into());
+                    iter_close_suppress(sub, this.into());
                     if let Some(e) = ex {
-                        scope.throw_exception(e);
+                        sub.throw_exception(e);
                     }
                     return;
                 }
             };
-            Some((vs.length(), vs.to_rust_string_lossy(scope)))
+            Some((vs.length(), vs.to_rust_string_lossy(sub)))
         } else {
             None
         };
         let add_u16 = (if first { 0 } else { sep_u16 }) + piece.as_ref().map_or(0, |(n, _)| *n);
-        if utf16_len.saturating_add(add_u16) > v8::String::MAX_LENGTH {
-            iter_close_suppress(scope, this.into());
-            let msg = v8::String::new(scope, "Invalid string length").unwrap();
-            let err = v8::Exception::range_error(scope, msg);
-            scope.throw_exception(err);
+        let add_bytes =
+            (if first { 0 } else { sep.len() }) + piece.as_ref().map_or(0, |(_, s)| s.len());
+        if utf16_len.saturating_add(add_u16) > v8::String::MAX_LENGTH
+            || out.len().saturating_add(add_bytes) > MAX_JOIN_BYTES
+        {
+            iter_close_suppress(sub, this.into());
+            let msg = v8::String::new(sub, "Invalid string length").unwrap();
+            let err = v8::Exception::range_error(sub, msg);
+            sub.throw_exception(err);
             return;
         }
         if !first {
@@ -782,32 +792,38 @@ unsafe extern "C" fn cb_iter_includes(info: *const FunctionCallbackInfo) {
     let dk = v8::String::new(scope, "done").unwrap();
     let vk = v8::String::new(scope, "value").unwrap();
     let mut rv = ReturnValue::from_function_callback_info(info);
+    let mut steps = 0usize;
     loop {
-        let Some(next_val) = this.get(scope, nk.into()) else {
+        if (steps & 0x3ff) == 0 && scope.is_execution_terminating() {
+            return;
+        }
+        steps += 1;
+        v8::scope!(let sub, scope);
+        let Some(next_val) = this.get(sub, nk.into()) else {
             return;
         };
         let Ok(next_fn) = Local::<v8::Function>::try_from(next_val) else {
-            fail(scope, "this.next is not a function");
+            fail(sub, "this.next is not a function");
             return;
         };
-        let Some(step_val) = next_fn.call(scope, this.into(), &[]) else {
+        let Some(step_val) = next_fn.call(sub, this.into(), &[]) else {
             return;
         };
         let Ok(step) = Local::<v8::Object>::try_from(step_val) else {
-            fail(scope, "Iterator result is not an object");
+            fail(sub, "Iterator result is not an object");
             return;
         };
-        let Some(done_v) = step.get(scope, dk.into()) else {
+        let Some(done_v) = step.get(sub, dk.into()) else {
             return;
         };
-        if done_v.boolean_value(scope) {
+        if done_v.boolean_value(sub) {
             break;
         }
-        let Some(val) = step.get(scope, vk.into()) else {
+        let Some(val) = step.get(sub, vk.into()) else {
             return;
         };
         if val.same_value_zero(target) {
-            rv.set(v8::Boolean::new(scope, true).into());
+            rv.set(v8::Boolean::new(sub, true).into());
             return;
         }
     }

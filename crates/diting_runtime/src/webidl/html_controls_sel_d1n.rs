@@ -37,6 +37,18 @@ fn collect_option_text(
     node: Local<'_, v8::Object>,
     out: &mut String,
 ) {
+    collect_option_text_depth(scope, node, out, 0);
+}
+
+fn collect_option_text_depth(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+    out: &mut String,
+    depth: usize,
+) {
+    if depth >= 256 || scope.is_execution_terminating() {
+        return;
+    }
     let Some(cn) =
         get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -44,8 +56,12 @@ fn collect_option_text(
     };
     let len = get_prop(scope, cn, "length")
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(100_000);
     for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         let Some(child) = cn
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -76,7 +92,7 @@ fn collect_option_text(
                     continue;
                 }
             }
-            collect_option_text(scope, child, out);
+            collect_option_text_depth(scope, child, out, depth + 1);
         }
     }
 }

@@ -2387,6 +2387,29 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 cycRect.parentElement = cycRect;
                 const cycRectLen = Element.prototype.getClientRects.call(cycRect).length;
 
+                // 15. Round 24: deep DOM recursion guards (Range, DOMParser, SVG, Sanitizer, Option)
+                let deepSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                let curG = deepSvg;
+                for (let i = 0; i < 600; i++) {
+                    const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+                    curG.appendChild(g);
+                    curG = g;
+                }
+                const deepSvgFound = deepSvg.getElementById('missing') === null;
+                const deepHost = document.createElement('div');
+                deepHost.setHTML('<div>'.repeat(600) + 'ok' + '</div>'.repeat(600));
+                const deepOpt = document.createElement('option');
+                let curSp = deepOpt;
+                for (let i = 0; i < 600; i++) {
+                    const sp = document.createElement('span');
+                    curSp.appendChild(sp);
+                    curSp = sp;
+                }
+                const deepOptTextLen = deepOpt.text.length;
+                const deepRng = document.createRange();
+                deepRng.selectNodeContents(deepOpt);
+                const deepRngTextLen = deepRng.toString().length;
+
                 return JSON.stringify({
                     truncErr,
                     writeErr,
@@ -2410,6 +2433,9 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     rcCalls,
                     cycClosestNull: cycClosestRes === null,
                     cycRectLen,
+                    deepSvgFound,
+                    deepOptTextLen,
+                    deepRngTextLen,
                 });
             }"#,
             None,
@@ -2443,4 +2469,7 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["rcCalls"], 1, "{ov}");
     assert_eq!(ov["cycClosestNull"], true, "{ov}");
     assert!(ov["cycRectLen"].as_u64().is_some(), "{ov}");
+    assert_eq!(ov["deepSvgFound"], true, "{ov}");
+    assert_eq!(ov["deepOptTextLen"], 0, "{ov}");
+    assert_eq!(ov["deepRngTextLen"], 0, "{ov}");
 }

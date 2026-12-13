@@ -274,12 +274,21 @@ fn snapshot_child_nodes<'s>(
     out
 }
 
+const MAX_SANITIZE_DEPTH: usize = 256;
+
 fn sanitize_node(
     scope: &mut v8::PinScope<'_, '_>,
     node: Local<'_, v8::Object>,
     cfg: Local<'_, v8::Object>,
     keep_comments: bool,
+    depth: usize,
 ) {
+    if depth >= MAX_SANITIZE_DEPTH || scope.is_execution_terminating() {
+        // Fail closed for untrusted subtrees deeper than MAX_SANITIZE_DEPTH so
+        // unsanitized markup cannot survive beneath the recursion cap.
+        let _ = call_method(scope, node, "remove", &[]);
+        return;
+    }
     let nt = get_prop(scope, node, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -303,7 +312,7 @@ fn sanitize_node(
         let kid_vals: Vec<Local<v8::Value>> = kids.iter().map(|&k| k.into()).collect();
         let _ = call_method(scope, node, "replaceWith", &kid_vals);
         for kid in kids {
-            sanitize_node(scope, kid, cfg, false);
+            sanitize_node(scope, kid, cfg, false, depth + 1);
         }
         return;
     }
@@ -317,7 +326,8 @@ fn sanitize_node(
     {
         let alen = get_prop(scope, attrs, "length")
             .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(65_536);
         let mut to_remove = Vec::new();
         for i in 0..alen {
             if let Some(attr) = attrs
@@ -340,12 +350,12 @@ fn sanitize_node(
             let _ = call_method(scope, node, "removeAttribute", &[ks.into()]);
         }
     }
-    sanitize_children(scope, node, cfg, false);
+    sanitize_children_depth(scope, node, cfg, false, depth + 1);
     if ln == "template" {
         if let Some(content) =
             get_prop(scope, node, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            sanitize_children(scope, content, cfg, false);
+            sanitize_children_depth(scope, content, cfg, false, depth + 1);
         }
     }
 }
@@ -356,8 +366,21 @@ fn sanitize_children(
     cfg: Local<'_, v8::Object>,
     keep_comments: bool,
 ) {
+    sanitize_children_depth(scope, parent, cfg, keep_comments, 0);
+}
+
+fn sanitize_children_depth(
+    scope: &mut v8::PinScope<'_, '_>,
+    parent: Local<'_, v8::Object>,
+    cfg: Local<'_, v8::Object>,
+    keep_comments: bool,
+    depth: usize,
+) {
     for child in snapshot_child_nodes(scope, parent) {
-        sanitize_node(scope, child, cfg, keep_comments);
+        if scope.is_execution_terminating() {
+            break;
+        }
+        sanitize_node(scope, child, cfg, keep_comments, depth);
     }
 }
 

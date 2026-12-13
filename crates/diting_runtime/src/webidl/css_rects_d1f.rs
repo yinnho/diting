@@ -757,6 +757,26 @@ fn walk_range_rects<'s>(
     collapsed: bool,
     out: &mut Vec<Local<'s, v8::Value>>,
 ) {
+    walk_range_rects_depth(scope, global, n, root, sc, so, ec, eo, collapsed, out, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_range_rects_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    n: Local<'_, v8::Object>,
+    root: Local<'_, v8::Value>,
+    sc: Local<'_, v8::Value>,
+    so: i32,
+    ec: Local<'_, v8::Value>,
+    eo: i32,
+    collapsed: bool,
+    out: &mut Vec<Local<'s, v8::Value>>,
+    depth: usize,
+) {
+    if depth >= 256 || scope.is_execution_terminating() {
+        return;
+    }
     let nt = get_prop(scope, n, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -797,7 +817,8 @@ fn walk_range_rects<'s>(
                 if let Ok(rs) = Local::<v8::Object>::try_from(rs_v) {
                     let len = get_prop(scope, rs, "length")
                         .and_then(|v| v.uint32_value(scope))
-                        .unwrap_or(0);
+                        .unwrap_or(0)
+                        .min(65_536);
                     for i in 0..len {
                         if let Some(r) = rs.get_index(scope, i) {
                             out.push(r);
@@ -811,11 +832,27 @@ fn walk_range_rects<'s>(
         if let Ok(cn) = Local::<v8::Object>::try_from(cn_v) {
             let len = get_prop(scope, cn, "length")
                 .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .min(100_000);
             for i in 0..len {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
                 if let Some(c_v) = cn.get_index(scope, i) {
                     if let Ok(c) = Local::<v8::Object>::try_from(c_v) {
-                        walk_range_rects(scope, global, c, root, sc, so, ec, eo, collapsed, out);
+                        walk_range_rects_depth(
+                            scope,
+                            global,
+                            c,
+                            root,
+                            sc,
+                            so,
+                            ec,
+                            eo,
+                            collapsed,
+                            out,
+                            depth + 1,
+                        );
                     }
                 }
             }

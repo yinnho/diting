@@ -22,11 +22,25 @@ pub(crate) fn domparser_d1k_external_refs() -> [RawCb; 8] {
     ]
 }
 
+const MAX_DOMPARSER_WALK_DEPTH: usize = 256;
+
 fn walk_find_tag<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     node: Local<'s, v8::Object>,
     tag: &str,
 ) -> Option<Local<'s, v8::Object>> {
+    walk_find_tag_depth(scope, node, tag, 0)
+}
+
+fn walk_find_tag_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    tag: &str,
+    depth: usize,
+) -> Option<Local<'s, v8::Object>> {
+    if depth >= MAX_DOMPARSER_WALK_DEPTH || scope.is_execution_terminating() {
+        return None;
+    }
     if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
         && get_prop(scope, node, "tagName").is_some_and(|v| v.to_rust_string_lossy(scope) == tag)
     {
@@ -36,13 +50,17 @@ fn walk_find_tag<'s>(
         get_prop(scope, node, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let len = get_prop(scope, children, "length")
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(100_000);
     for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         if let Some(ch) = children
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(found) = walk_find_tag(scope, ch, tag) {
+            if let Some(found) = walk_find_tag_depth(scope, ch, tag, depth + 1) {
                 return Some(found);
             }
         }
@@ -56,6 +74,19 @@ fn walk_collect_by_name<'s>(
     needle: &str,
     out: &mut Vec<Local<'s, v8::Object>>,
 ) {
+    walk_collect_by_name_depth(scope, node, needle, out, 0);
+}
+
+fn walk_collect_by_name_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    needle: &str,
+    out: &mut Vec<Local<'s, v8::Object>>,
+    depth: usize,
+) {
+    if depth >= MAX_DOMPARSER_WALK_DEPTH || scope.is_execution_terminating() {
+        return;
+    }
     if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
         && get_prop(scope, node, "getAttribute").is_some_and(|v| v.is_function())
     {
@@ -74,13 +105,17 @@ fn walk_collect_by_name<'s>(
     };
     let len = get_prop(scope, children, "length")
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(100_000);
     for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         if let Some(ch) = children
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            walk_collect_by_name(scope, ch, needle, out);
+            walk_collect_by_name_depth(scope, ch, needle, out, depth + 1);
         }
     }
 }
@@ -90,6 +125,18 @@ fn walk_find_id<'s>(
     node: Local<'s, v8::Object>,
     needle: &str,
 ) -> Option<Local<'s, v8::Object>> {
+    walk_find_id_depth(scope, node, needle, 0)
+}
+
+fn walk_find_id_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    needle: &str,
+    depth: usize,
+) -> Option<Local<'s, v8::Object>> {
+    if depth >= MAX_DOMPARSER_WALK_DEPTH || scope.is_execution_terminating() {
+        return None;
+    }
     if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
         && get_prop(scope, node, "getAttribute").is_some_and(|v| v.is_function())
     {
@@ -105,13 +152,17 @@ fn walk_find_id<'s>(
         get_prop(scope, node, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let len = get_prop(scope, children, "length")
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(100_000);
     for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         if let Some(ch) = children
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(found) = walk_find_id(scope, ch, needle) {
+            if let Some(found) = walk_find_id_depth(scope, ch, needle, depth + 1) {
                 return Some(found);
             }
         }

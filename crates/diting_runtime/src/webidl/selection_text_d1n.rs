@@ -101,6 +101,21 @@ fn walk_sel_segments<'s>(
     end: (Local<'_, v8::Object>, u32),
     segs: &mut Vec<Seg<'s>>,
 ) {
+    walk_sel_segments_depth(scope, global, node, start, end, segs, 0);
+}
+
+fn walk_sel_segments_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'s, v8::Object>,
+    start: (Local<'_, v8::Object>, u32),
+    end: (Local<'_, v8::Object>, u32),
+    segs: &mut Vec<Seg<'s>>,
+    depth: usize,
+) {
+    if depth >= 256 || scope.is_execution_terminating() {
+        return;
+    }
     let (sc, so) = start;
     let (ec, eo) = end;
     let t = node_type(scope, node);
@@ -133,13 +148,17 @@ fn walk_sel_segments<'s>(
     {
         let len = get_prop(scope, kids, "length")
             .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(100_000);
         for i in 0..len {
+            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                break;
+            }
             if let Some(ch) = kids
                 .get_index(scope, i)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                walk_sel_segments(scope, global, ch, start, end, segs);
+                walk_sel_segments_depth(scope, global, ch, start, end, segs, depth + 1);
             }
         }
     }
