@@ -18,7 +18,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
@@ -204,10 +203,7 @@ fn split_cjk(text: &str) -> String {
 }
 
 fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    crate::now_secs() as i64
 }
 
 // ---------------------------------------------------------------------------

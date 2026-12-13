@@ -122,11 +122,7 @@ impl SessionManager {
         let Some((text, saved_at)) = self.snapshots.load(session_id) else {
             return false;
         };
-        let age = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64
-            - saved_at;
+        let age = (crate::now_secs() as i64) - saved_at;
         if age > SNAPSHOT_MAX_AGE_SECS {
             self.snapshots.delete(session_id);
             return false;
@@ -336,11 +332,7 @@ impl SessionManager {
         let Some((text, saved_at)) = self.snapshots.load(session_id) else {
             return false;
         };
-        let age = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64
-            - saved_at;
+        let age = (crate::now_secs() as i64) - saved_at;
         if age > SNAPSHOT_MAX_AGE_SECS {
             self.snapshots.delete(session_id);
             return false;

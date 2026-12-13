@@ -814,10 +814,7 @@ fn drain(
                     engine_row_id.clone()
                 };
                 if !network_id.is_empty() {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs_f64();
+                    let now = super::now_secs();
                     let worker_net_sessions = worker_wid
                         .as_deref()
                         .map(|wid| super::workers::worker_network_sessions(&hub, &target, wid))

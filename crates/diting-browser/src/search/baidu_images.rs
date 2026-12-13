@@ -5,8 +5,7 @@ use super::{ImageResult, RawSearchResult, SearchEngine, SearchEngineError, Searc
 /// Baidu Image search. Uses Baidu's `acjson` JSON image-search endpoint and
 /// returns binary direct image links (curl -o downloadable), not page URLs.
 pub struct BaiduImagesEngine {
-    stealth: Option<std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>>,
-    plain_client: diting::diting_net::wire::Client,
+    stealth: std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>,
     /// One-time warmup: hit the image.baidu.com homepage so its cookies
     /// (BAIDUID et al.) land in the client's jar before the first acjson
     /// call. From a cold jar Baidu answers acjson with antiFlag=1 (empty
@@ -16,26 +15,14 @@ pub struct BaiduImagesEngine {
 
 impl BaiduImagesEngine {
     pub fn new() -> Self {
-        let stealth = {
-            let s = super::build_stealth_client(false); // image.baidu.com is domestic.
-            Some(s)
-        };
-
         BaiduImagesEngine {
-            stealth,
-            plain_client: super::build_plain_client(10),
+            stealth: super::build_stealth_client(false), // image.baidu.com is domestic.
             warmed: tokio::sync::OnceCell::new(),
         }
     }
 
     async fn warm_up(&self) -> Result<(), SearchEngineError> {
-        let url = "https://image.baidu.com/";
-        if let Some(ref stealth) = self.stealth {
-            return super::stealth_fetch(stealth.as_ref(), url)
-                .await
-                .map(|_| ());
-        }
-        super::plain_fetch(&self.plain_client, url)
+        super::stealth_fetch(self.stealth.as_ref(), "https://image.baidu.com/")
             .await
             .map(|_| ())
     }
@@ -74,17 +61,7 @@ impl SearchEngine for BaiduImagesEngine {
             "https://image.baidu.com/search/acjson?tn=resultjson_com&ipn=rj&fp=result&queryWord={enc}&cl=2&lm=-1&ie=utf-8&oe=utf-8&word={enc}&pn={pn}&rn={rn}&st=-1&face=0&istype=2&nc=1"
         );
 
-        let text;
-        {
-            text = if let Some(ref stealth) = self.stealth {
-                match super::stealth_fetch(stealth.as_ref(), &url).await {
-                    Ok((t, _)) => t,
-                    Err(e) => return Err(e),
-                }
-            } else {
-                super::plain_fetch(&self.plain_client, &url).await?
-            };
-        }
+        let (text, _) = super::stealth_fetch(self.stealth.as_ref(), &url).await?;
 
         parse_baidu_images_json(&text)
     }

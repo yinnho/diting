@@ -327,6 +327,20 @@ pub fn storage_data_dir() -> Option<std::path::PathBuf> {
     data_dir_override().or_else(app_data_dir)
 }
 
+/// Resolved default `User-Agent`: `DITING_UA` when non-empty, otherwise
+/// [`crate::chrome_target::UA_DEFAULT`].
+pub fn default_user_agent() -> String {
+    std::env::var("DITING_UA")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::chrome_target::UA_DEFAULT.to_string())
+}
+
+/// True when the operator explicitly pinned `DITING_ACCEPT_LANGUAGE` in the environment.
+pub fn accept_language_pinned() -> bool {
+    std::env::var_os("DITING_ACCEPT_LANGUAGE").is_some()
+}
+
 /// Maximum number of retained CDP/HAR network response bodies per page.
 pub fn network_body_entry_limit() -> usize {
     std::env::var("DITING_NETWORK_BODY_BUFFER_ENTRIES")

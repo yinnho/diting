@@ -38,26 +38,7 @@ impl SearchEngine for MdnEngine {
         let locale = mdn_locale(&params.language);
         let url = search_url(query, &locale, params.pageno);
 
-        let resp = self
-            .client
-            .get(&url)
-            .header("Accept", "application/json")
-            .header("User-Agent", diting::chrome_target::UA_DEFAULT)
-            .send()
-            .await
-            .map_err(|e| SearchEngineError::Transient(format!("fetch error: {e}")))?;
-
-        if !resp.status().is_success() {
-            return Err(SearchEngineError::Transient(format!(
-                "HTTP {} from developer.mozilla.org",
-                resp.status()
-            )));
-        }
-
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| SearchEngineError::Transient(format!("read error: {e}")))?;
+        let body = super::fetch_json_text(&self.client, &url, "developer.mozilla.org").await?;
         parse_mdn_json(&body)
     }
 }

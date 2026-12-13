@@ -26,20 +26,13 @@ impl DuckDuckGoEngine {
         }
     }
 
-    /// Proxied stealth client resolved per request via the unified top-level
-    /// proxy resolver (`crate::config::proxy_from_env`) so a late-starting
-    /// local stunnel still gets used.
+    /// Proxied stealth client resolved via the unified top-level proxy
+    /// resolver (`super::build_stealth_client(true)`), which reuses the
+    /// process-global `STEALTH_POOLS` TLS/H2 connection pool.
     fn stealth_proxied(
         &self,
     ) -> Option<std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>> {
-        let proxy = crate::config::proxy_from_env()?;
-        let cookie_jar = std::sync::Arc::new(diting::diting_net::cookies::CookieJar::new());
-        Some(std::sync::Arc::new(
-            diting::diting_net::wreq_client::StealthHttpClient::with_proxy(
-                cookie_jar,
-                Some(proxy.as_str()),
-            ),
-        ))
+        crate::config::proxy_from_env().map(|_| super::build_stealth_client(true))
     }
 
     /// Direct first (stealth Chrome fingerprint); a body without result
@@ -49,39 +42,60 @@ impl DuckDuckGoEngine {
     async fn fetch_results_html(&self, url: &str) -> Result<String, SearchEngineError> {
         let mut rejected: Option<String> = None;
         let mut last_err: Option<SearchEngineError> = None;
-        // 4s cap on the direct attempt (parity with DIRECT_PROBE_TIMEOUT_SECS):
-        // GFW blackholes DDG SYNs; a short probe then falls through to the
-        // proxied stealth client (DITING_PROXY / local :8800).
-        let direct = tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            super::stealth_fetch(self.stealth.as_ref(), url),
-        )
-        .await;
-        match direct {
-            Ok(Ok((body, _))) if has_results(&body) => return Ok(body),
-            Ok(Ok((body, _))) => {
-                super::validate::log_rejected_body(
-                    url,
-                    "stealth-direct",
-                    &body,
-                    super::classify_rejected_body(&body),
-                );
-                rejected = Some(body);
-            }
-            Ok(Err(e)) => {
-                tracing::debug!("duckduckgo: direct stealth attempt failed: {e:?}");
-                last_err = Some(e);
-            }
-            Err(_) => {
-                last_err = Some(SearchEngineError::Transient(
-                    "direct attempt timed out (4s)".into(),
-                ));
+        // Skip the 4s direct probe when the unified route table / proxy rules
+        // already know `html.duckduckgo.com` routes via proxy.
+        let skip_direct = crate::config::proxy_from_env().is_some()
+            && matches!(
+                diting::routing::decide_route(url),
+                diting::routing::RouteDecision::Proxy
+            );
+        if !skip_direct {
+            let direct = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                super::stealth_fetch(self.stealth.as_ref(), url),
+            )
+            .await;
+            match direct {
+                Ok(Ok((body, _))) if has_results(&body) => {
+                    if let Some(h) = diting::route_table::host_of(url) {
+                        diting::route_table::note_direct(&h, true);
+                    }
+                    return Ok(body);
+                }
+                Ok(Ok((body, _))) => {
+                    super::validate::log_rejected_body(
+                        url,
+                        "stealth-direct",
+                        &body,
+                        super::classify_rejected_body(&body),
+                    );
+                    rejected = Some(body);
+                }
+                Ok(Err(e)) => {
+                    tracing::debug!("duckduckgo: direct stealth attempt failed: {e:?}");
+                    if let Some(h) = diting::route_table::host_of(url) {
+                        diting::route_table::note_direct(&h, false);
+                    }
+                    last_err = Some(e);
+                }
+                Err(_) => {
+                    if let Some(h) = diting::route_table::host_of(url) {
+                        diting::route_table::note_direct(&h, false);
+                    }
+                    last_err = Some(SearchEngineError::Transient(
+                        "direct attempt timed out (4s)".into(),
+                    ));
+                }
             }
         }
         if let Some(ref proxied) = self.stealth_proxied() {
             return match super::stealth_fetch(proxied.as_ref(), url).await {
                 Ok((body, _)) => {
-                    if !has_results(&body) {
+                    if has_results(&body) {
+                        if let Some(h) = diting::route_table::host_of(url) {
+                            diting::route_table::note_proxy_win(&h);
+                        }
+                    } else {
                         super::validate::log_rejected_body(
                             url,
                             "stealth-proxy",

@@ -1140,6 +1140,36 @@ pub async fn stealth_fetch(
     Ok((text, final_url))
 }
 
+const JSON_SEARCH_HEADERS: &[(&str, &str)] = &[
+    ("Accept", "application/json"),
+    ("User-Agent", diting::chrome_target::UA_DEFAULT),
+];
+
+/// Perform a JSON GET on `client` with standard browser UA + JSON `Accept`,
+/// mapping transport and non-2xx responses to `SearchEngineError::Transient`.
+pub(super) async fn fetch_json_text(
+    client: &diting::diting_net::wire::Client,
+    url: &str,
+    source_host: &str,
+) -> Result<String, SearchEngineError> {
+    let resp = client
+        .get(url)
+        .header(JSON_SEARCH_HEADERS[0].0, JSON_SEARCH_HEADERS[0].1)
+        .header(JSON_SEARCH_HEADERS[1].0, JSON_SEARCH_HEADERS[1].1)
+        .send()
+        .await
+        .map_err(|e| SearchEngineError::Transient(format!("fetch error: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(SearchEngineError::Transient(format!(
+            "HTTP {} from {source_host}",
+            resp.status()
+        )));
+    }
+    resp.text()
+        .await
+        .map_err(|e| SearchEngineError::Transient(format!("read error: {e}")))
+}
+
 /// Fetch a URL via a one-shot search client, returning the decoded text. Handles
 /// charset decoding for Chinese engines (GBK/GB2312). Follows non-CAPTCHA
 /// redirects up to `max_redirects` hops.
@@ -1147,27 +1177,12 @@ pub async fn plain_fetch(
     client: &diting::diting_net::wire::Client,
     url: &str,
 ) -> Result<String, SearchEngineError> {
-    plain_fetch_with(client, url, &[]).await
-}
-
-/// `plain_fetch` with per-request headers. Engines MUST send a browser UA
-/// (with `DITING_STEALTH=0` nothing else supplies one) — a headerless client
-/// is fingerprinted as a bot on sight (v0.3.2 Windows report: baidu walled
-/// the engine while /engines showed it healthy).
-pub async fn plain_fetch_with(
-    client: &diting::diting_net::wire::Client,
-    url: &str,
-    headers: &[(&str, &str)],
-) -> Result<String, SearchEngineError> {
     let mut current_url = url.to_string();
     let max_redirects = 5;
 
     for _ in 0..max_redirects {
-        let mut req = client.get(&current_url);
-        for (name, value) in headers {
-            req = req.header(*name, *value);
-        }
-        let resp = req
+        let resp = client
+            .get(&current_url)
             .send()
             .await
             .map_err(|e| SearchEngineError::Transient(format!("fetch error: {e}")))?;

@@ -637,10 +637,7 @@ async fn run_verify_probe(
     if let Some(err) = parsed["err"].as_str() {
         return Err(format!("predicate threw: {err}"));
     }
-    let checked_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let checked_at = crate::now_secs() as i64;
     Ok(serde_json::json!({
         "logged_in": json_truthy(&parsed["v"]),
         "url": parsed["url"].as_str().unwrap_or(url),

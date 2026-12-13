@@ -493,10 +493,7 @@ impl SessionActor {
             // the reading agent, so "zero in flight"
             // must read as an empty array, not silence.
             let in_flight = page.inner.scripted_in_flight();
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
+            let now_ms = crate::now_millis();
             payload["in_flight"] = json!(in_flight
                 .iter()
                 .map(|f| in_flight_row(f, now_ms))

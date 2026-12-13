@@ -62,32 +62,11 @@ impl SearchEngine for HnEngine {
         query: &str,
         params: SearchParams,
     ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = crate::now_secs() as i64;
         let cutoff = params.time_range.map(|tr| cutoff_for(tr, now));
         let url = search_url(query, params.pageno, cutoff);
 
-        let resp = self
-            .client
-            .get(&url)
-            .header("Accept", "application/json")
-            .header("User-Agent", diting::chrome_target::UA_DEFAULT)
-            .send()
-            .await
-            .map_err(|e| SearchEngineError::Transient(format!("fetch error: {e}")))?;
-
-        if !resp.status().is_success() {
-            return Err(SearchEngineError::Transient(format!(
-                "HTTP {} from hn.algolia.com",
-                resp.status()
-            )));
-        }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| SearchEngineError::Transient(format!("read error: {e}")))?;
+        let body = super::fetch_json_text(&self.client, &url, "hn.algolia.com").await?;
         parse_hn_json(&body)
     }
 }

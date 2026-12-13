@@ -138,10 +138,7 @@ pub(crate) fn drain_console(
     if calls.is_empty() {
         return calls;
     }
-    let ts_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let ts_ms = crate::now_millis();
     for (level, msg, log_url) in &calls {
         ring.push_back(serde_json::json!({
             "ts_ms": ts_ms, "level": level, "text": msg, "url": log_url,
@@ -406,10 +403,7 @@ impl SnapshotStore {
                 }
             }
             SnapshotStore::Memory(m) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
+                let now = crate::now_secs() as i64;
                 m.lock()
                     .expect("snapshot map poisoned")
                     .insert(id.to_string(), (snapshot.to_string(), now));
@@ -439,10 +433,7 @@ impl SnapshotStore {
         match self {
             SnapshotStore::Global => crate::store::purge_session_snapshots(max_age_secs),
             SnapshotStore::Memory(m) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
+                let now = crate::now_secs() as i64;
                 m.lock()
                     .expect("snapshot map poisoned")
                     .retain(|_, (_, at)| now - *at <= max_age_secs);

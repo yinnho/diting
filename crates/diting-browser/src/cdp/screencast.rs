@@ -7,8 +7,6 @@
 
 #[cfg(feature = "screenshot")]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "screenshot")]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -96,10 +94,7 @@ async fn start_screencast(
         {
             if let Ok(data) = encode_frame(&snap.image, format, quality, max_width, max_height) {
                 let frame_sid = NEXT_FRAME_SESSION_ID.fetch_add(1, Ordering::Relaxed) + 1;
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0);
+                let ts = super::now_secs();
                 let guard = hub.lock().await;
                 super::deliver(
                     &guard,

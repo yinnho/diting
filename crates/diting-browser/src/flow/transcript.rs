@@ -37,13 +37,7 @@ pub(super) async fn exec_transcript_frames_step(
                 .into(),
         );
     }
-    let dir = std::env::temp_dir().join(format!(
-        "diting-transcript-{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let dir = std::env::temp_dir().join(format!("diting-transcript-{:x}", crate::now_nanos()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("transcript_frames: tempdir: {e}"))?;
 
     // PTS is the timeline truth (#44's hard constraint), so sampling is
@@ -195,13 +189,7 @@ pub(super) async fn exec_transcript_audio_step(
         );
     }
     let asr_bin = std::env::var("DITING_ASR_BIN").unwrap_or_else(|_| "whisper-cli".to_string());
-    let wav = std::env::temp_dir().join(format!(
-        "diting-asr-{:x}.wav",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let wav = std::env::temp_dir().join(format!("diting-asr-{:x}.wav", crate::now_nanos()));
     let cleanup = || {
         let _ = std::fs::remove_file(&wav);
     };

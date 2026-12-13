@@ -206,10 +206,7 @@ pub(super) fn session_thread(
                             // page console output (feedback ⑦ family). The
                             // session stays alive; navigating elsewhere works.
                             tracing::warn!("session: initial navigation failed: {}", e);
-                            let ts_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or(0);
+                            let ts_ms = crate::now_millis();
                             console_ring.push_back(serde_json::json!({
                                 "ts_ms": ts_ms,
                                 "level": "error",

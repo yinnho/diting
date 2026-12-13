@@ -736,13 +736,7 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
         if parts.is_empty() {
             return Err("http: multipart must be a non-empty array".into());
         }
-        let boundary = format!(
-            "diting-flow-{:x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
+        let boundary = format!("diting-flow-{:x}", crate::now_nanos());
         let mut body: Vec<u8> = Vec::new();
         for (i, p) in parts.iter().enumerate() {
             let name = p

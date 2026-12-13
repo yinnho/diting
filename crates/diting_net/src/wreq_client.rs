@@ -459,12 +459,9 @@ impl StealthHttpClient {
             proxy_url: normalized_proxy,
             cookie_jar,
             extra_headers: RwLock::new(HashMap::new()),
-            user_agent: RwLock::new(
-                std::env::var("DITING_UA")
-                    .unwrap_or_else(|_| diting_env::chrome_target::UA_DEFAULT.to_string()),
-            ),
+            user_agent: RwLock::new(diting_env::env_knobs::default_user_agent()),
             accept_language: RwLock::new(diting_env::locale::default_accept_language()),
-            lang_pinned: AtomicBool::new(std::env::var_os("DITING_ACCEPT_LANGUAGE").is_some()),
+            lang_pinned: AtomicBool::new(diting_env::env_knobs::accept_language_pinned()),
             allow_private_network: allow_flag,
             block_trackers: crate::blocklist::block_trackers_from_env(),
             host_gate: Mutex::new(crate::host_gate::HostGate::new()),

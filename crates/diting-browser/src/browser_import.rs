@@ -102,9 +102,7 @@ pub fn import(
     profile: Option<&str>,
     domains: &[String],
 ) -> Result<Imported, String> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    let now = crate::now_secs() as i64;
     let (rows, undecryptable) = match browser {
         Browser::Firefox => (read_firefox(&locate(browser, profile)?)?, 0),
         Browser::Chrome => {

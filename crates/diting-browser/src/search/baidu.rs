@@ -2,42 +2,14 @@ use async_trait::async_trait;
 
 use super::{strip_tags, RawSearchResult, SearchEngine, SearchEngineError, SearchParams};
 
-/// The browser headers a plain (non-stealth) client must carry: without a
-/// User-Agent the engine is a bot on sight, and baidu walls headerless
-/// requests even before the TLS fingerprint question starts.
-const HEADERS: &[(&str, &str)] = &[
-    ("User-Agent", diting::chrome_target::UA_DEFAULT),
-    (
-        "Accept",
-        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    ),
-    ("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8"),
-];
-
-/// Baidu search engine. Parses the HTML SERP (`/s`).
-///
-/// The legacy `tn=json` API is wall-dead as of 2026-09: every vantage
-/// point we can test from (plain curl, the hosted stealth build, a
-/// Windows user box) receives the wappass captcha page for it, while the
-/// HTML SERP still serves plain requests with a browser UA. The wall
-/// arrives as a 200 whose body is just a captcha link — without the body
-/// check below, that parsed to zero results and read as "no hits" while
-/// `/engines` showed the engine healthy (v0.3.2 Windows report P1-1).
 pub struct BaiduEngine {
-    stealth: Option<std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>>,
-    plain_client: diting::diting_net::wire::Client,
+    stealth: std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>,
 }
 
 impl BaiduEngine {
     pub fn new() -> Self {
-        let stealth = {
-            let s = super::build_stealth_client(false); // Baidu direct (domestic)
-            Some(s)
-        };
-
         BaiduEngine {
-            stealth,
-            plain_client: super::build_plain_client(10),
+            stealth: super::build_stealth_client(false), // Baidu direct (domestic)
         }
     }
 }
@@ -68,17 +40,7 @@ impl SearchEngine for BaiduEngine {
             gpc.as_deref().unwrap_or(""),
         );
 
-        let html;
-        {
-            html = if let Some(ref stealth) = self.stealth {
-                match super::stealth_fetch(stealth.as_ref(), &url).await {
-                    Ok((text, _)) => text,
-                    Err(e) => return Err(e),
-                }
-            } else {
-                super::plain_fetch_with(&self.plain_client, &url, HEADERS).await?
-            };
-        }
+        let (html, _) = super::stealth_fetch(self.stealth.as_ref(), &url).await?;
 
         // The 200-body wall variant: the page is nothing but a captcha
         // link (wappass / static/captcha / 百度安全验证). The 302 variant is
@@ -287,10 +249,7 @@ pub(crate) fn baidu_gpc_window(tr: Option<crate::search::SearchTimeRange>) -> Op
         crate::search::SearchTimeRange::Month => 30,
         crate::search::SearchTimeRange::Year => 365,
     };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = crate::now_millis();
     let start_ms = now_ms.saturating_sub(days as u64 * 86_400_000);
     Some(format!(
         "&gpc={}",

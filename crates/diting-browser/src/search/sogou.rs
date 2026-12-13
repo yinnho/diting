@@ -14,13 +14,9 @@ pub struct SogouEngine {
 
 impl SogouEngine {
     pub fn new() -> Self {
-        let client = diting::diting_net::chrome_client_builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .redirect(diting::diting_net::wire::redirect::Policy::none())
-            .build()
-            .expect("failed to build sogou client");
-
-        SogouEngine { client }
+        SogouEngine {
+            client: super::build_plain_client(10),
+        }
     }
 }
 

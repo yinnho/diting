@@ -104,13 +104,7 @@ fn build_rank_url(sub: &str, offset: Option<&str>, session: &str) -> String {
         qs.push('&');
     }
     qs.push_str("_rticket=");
-    qs.push_str(
-        &std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-            .to_string(),
-    );
+    qs.push_str(&crate::now_millis().to_string());
     format!("https://{API_HOST}/reading/bookapi/bookmall/cell/change/v?{qs}")
 }
 

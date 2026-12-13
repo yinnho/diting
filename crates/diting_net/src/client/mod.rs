@@ -327,13 +327,10 @@ impl HttpClient {
             auto_proxy_client: tokio::sync::OnceCell::new(),
             proxy_url: proxy_url.map(diting_env::env_knobs::normalize_proxy_url),
             cookie_jar,
-            user_agent: RwLock::new(
-                std::env::var("DITING_UA")
-                    .unwrap_or_else(|_| diting_env::chrome_target::UA_DEFAULT.to_string()),
-            ),
+            user_agent: RwLock::new(diting_env::env_knobs::default_user_agent()),
             accept_language: RwLock::new(diting_env::locale::default_accept_language()),
             lang_pinned: std::sync::atomic::AtomicBool::new(
-                std::env::var_os("DITING_ACCEPT_LANGUAGE").is_some(),
+                diting_env::env_knobs::accept_language_pinned(),
             ),
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
