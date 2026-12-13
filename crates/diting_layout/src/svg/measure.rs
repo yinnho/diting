@@ -522,7 +522,7 @@ fn conic_seg(p0: (f32, f32), c: (f32, f32), p1: (f32, f32)) -> MeasSeg {
 pub fn build_path_measure(tag: &str, attr: &dyn Fn(&str) -> Option<String>) -> Option<PathMeasure> {
     let f = |name: &str, default: f32| -> f32 {
         attr(name)
-            .and_then(|v| v.trim().parse::<f32>().ok())
+            .and_then(|v| v.trim().parse::<f32>().ok().filter(|n| n.is_finite()))
             .unwrap_or(default)
     };
     let segs: Vec<MeasSeg> = match tag {
@@ -645,7 +645,7 @@ fn poly_points(raw: &str) -> Vec<(f32, f32)> {
     let nums: Vec<f32> = raw
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<f32>().ok())
+        .filter_map(|s| s.parse::<f32>().ok().filter(|n| n.is_finite()))
         .collect();
     nums.chunks(2)
         .filter_map(|c| c.first().zip(c.get(1)).map(|(a, b)| (*a, *b)))

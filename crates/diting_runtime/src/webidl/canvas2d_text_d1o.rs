@@ -721,7 +721,7 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
     let scale = (js_round(font_size as f64 / 10.0) as i32).clamp(1, 256);
     let mut cx = js_round(x) as i64;
     let y_base = js_round(y) as i64;
-    if y_base < 0 || y_base - 7 * (scale as i64) >= h as i64 {
+    if y_base < 0 || y_base.saturating_sub(7 * (scale as i64)) >= h as i64 {
         return;
     }
     let units: Vec<u16> = str_s.encode_utf16().collect();
@@ -729,8 +729,8 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
         if cx >= w as i64 {
             break;
         }
-        if cx + 6 * (scale as i64) < 0 {
-            cx += 6 * (scale as i64);
+        if cx.saturating_add(6 * (scale as i64)) < 0 {
+            cx = cx.saturating_add(6 * (scale as i64));
             continue;
         }
         let code = i32::from(code_u16);
@@ -748,12 +748,14 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                 if on {
                     let store = ab.get_backing_store();
                     let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-                    let bx = cx + (col * scale) as i64;
-                    let by = y_base - (7 * scale) as i64 + (row * scale) as i64;
-                    let sy_lo = (-by).clamp(0, scale as i64);
-                    let sy_hi = ((h as i64) - by).clamp(0, scale as i64);
-                    let sx_lo = (-bx).clamp(0, scale as i64);
-                    let sx_hi = ((w as i64) - bx).clamp(0, scale as i64);
+                    let bx = cx.saturating_add((col * scale) as i64);
+                    let by = y_base
+                        .saturating_sub((7 * scale) as i64)
+                        .saturating_add((row * scale) as i64);
+                    let sy_lo = by.saturating_neg().clamp(0, scale as i64);
+                    let sy_hi = (h as i64).saturating_sub(by).clamp(0, scale as i64);
+                    let sx_lo = bx.saturating_neg().clamp(0, scale as i64);
+                    let sx_hi = (w as i64).saturating_sub(bx).clamp(0, scale as i64);
                     for sy in sy_lo..sy_hi {
                         for sx in sx_lo..sx_hi {
                             c2d_set_pixel(
@@ -762,8 +764,8 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                                 w,
                                 h,
                                 g_alpha,
-                                (bx + sx) as i32,
-                                (by + sy) as i32,
+                                bx.saturating_add(sx) as i32,
+                                by.saturating_add(sy) as i32,
                                 [r, g, b, a],
                             );
                         }
@@ -771,7 +773,7 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                 }
             }
         }
-        cx += 6 * (scale as i64);
+        cx = cx.saturating_add(6 * (scale as i64));
     }
 }
 

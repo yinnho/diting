@@ -217,7 +217,7 @@ pub fn parse_view_box(v: &str) -> Option<(f32, f32, f32, f32)> {
     let nums: Vec<f32> = v
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|t| !t.is_empty())
-        .filter_map(|t| t.parse::<f32>().ok())
+        .filter_map(|t| t.parse::<f32>().ok().filter(|n| n.is_finite()))
         .collect();
     match nums.as_slice() {
         [x, y, w, h] if *w > 0.0 && *h > 0.0 => Some((*x, *y, *w, *h)),
@@ -518,7 +518,7 @@ fn walk(
                 attr_f(tree, id, "width").unwrap_or(0.0),
                 attr_f(tree, id, "height").unwrap_or(0.0),
             );
-            if w <= 0.0 || h <= 0.0 {
+            if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
                 return None;
             }
             let mut rx = attr_f(tree, id, "rx").unwrap_or(0.0);
@@ -529,8 +529,16 @@ fn walk(
             if rx == 0.0 && ry > 0.0 {
                 rx = ry;
             }
-            rx = rx.clamp(0.0, w / 2.0);
-            ry = ry.clamp(0.0, h / 2.0);
+            rx = if rx.is_finite() {
+                rx.clamp(0.0, w / 2.0)
+            } else {
+                0.0
+            };
+            ry = if ry.is_finite() {
+                ry.clamp(0.0, h / 2.0)
+            } else {
+                0.0
+            };
             let poly = rounded_rect_poly(x, y, w, h, rx, ry);
             let mapped = map_all(&poly);
             let bb = geom::pts_bbox(&mapped);
@@ -1007,11 +1015,15 @@ fn parse_transform(v: &str) -> Option<[f32; 6]> {
             break; // malformed; keep what composed so far
         }
         let name = rest[..open].trim().to_ascii_lowercase();
-        let args: Vec<f32> = rest[open + 1..close]
+        let args: Option<Vec<f32>> = rest[open + 1..close]
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|t| !t.is_empty())
-            .filter_map(|t| t.parse::<f32>().ok())
+            .map(|t| t.parse::<f32>().ok().filter(|n| n.is_finite()))
             .collect();
+        let Some(args) = args else {
+            rest = rest[close + 1..].trim_start();
+            continue;
+        };
         let m = match (name.as_str(), args.as_slice()) {
             ("translate", [tx]) => [1.0, 0.0, 0.0, 1.0, *tx, 0.0],
             ("translate", [tx, ty]) => [1.0, 0.0, 0.0, 1.0, *tx, *ty],
@@ -1042,7 +1054,7 @@ fn parse_points(v: &str) -> Vec<(f32, f32)> {
     let nums: Vec<f32> = v
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|t| !t.is_empty())
-        .filter_map(|t| t.parse::<f32>().ok())
+        .filter_map(|t| t.parse::<f32>().ok().filter(|n| n.is_finite()))
         .collect();
     nums.as_chunks::<2>()
         .0

@@ -2313,6 +2313,13 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     deepXpathChainThrew = true;
                 }
 
+                // 11. Round 19: Canvas2D extreme i64::MIN / non-finite coords must not panic
+                const imgDataMin = ctx.getImageData(-1e30, -1e30, 4, 4);
+                ctx.drawImage(cv, -1e30, -1e30, 4, 4);
+                ctx.drawImage(cv, -Infinity, 0, 4, 4);
+                ctx.fillText('ab', -1e30, -1e30);
+                ctx.fillText('ab', 1e30, 10);
+
                 return JSON.stringify({
                     truncErr,
                     writeErr,
@@ -2326,6 +2333,7 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     deepSelThrew,
                     deepXpathParenThrew,
                     deepXpathChainThrew,
+                    imgDataMinLen: imgDataMin.data.length,
                 });
             }"#,
             None,
@@ -2349,4 +2357,5 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["deepSelThrew"], true, "{ov}");
     assert_eq!(ov["deepXpathParenThrew"], true, "{ov}");
     assert_eq!(ov["deepXpathChainThrew"], true, "{ov}");
+    assert_eq!(ov["imgDataMinLen"], 64, "{ov}");
 }

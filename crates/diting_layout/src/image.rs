@@ -478,9 +478,9 @@ pub fn parse_srcset(srcset: &str) -> Vec<SrcsetCandidate> {
         let mut width = None;
         if let Some(desc) = tokens.next() {
             if let Some(n) = desc.strip_suffix('w') {
-                width = n.parse::<f32>().ok().filter(|w| *w > 0.0);
+                width = n.parse::<f32>().ok().filter(|w| w.is_finite() && *w > 0.0);
             } else if let Some(n) = desc.strip_suffix('x') {
-                density = n.parse::<f32>().ok().filter(|d| *d > 0.0);
+                density = n.parse::<f32>().ok().filter(|d| d.is_finite() && *d > 0.0);
             } else {
                 continue; // unknown descriptor unit → entry invalid per spec
             }

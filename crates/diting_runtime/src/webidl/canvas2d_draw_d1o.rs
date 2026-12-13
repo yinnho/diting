@@ -478,14 +478,14 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             {
                 let src = src_ab.get_backing_store();
                 let dst = dst_ab.get_backing_store();
-                let py_lo = (-y).clamp(0, rh as i64) as usize;
-                let py_hi = ((h as i64) - y).clamp(0, rh as i64) as usize;
-                let px_lo = (-x).clamp(0, rw as i64) as usize;
-                let px_hi = ((w as i64) - x).clamp(0, rw as i64) as usize;
+                let py_lo = y.saturating_neg().clamp(0, rh as i64) as usize;
+                let py_hi = (h as i64).saturating_sub(y).clamp(0, rh as i64) as usize;
+                let px_lo = x.saturating_neg().clamp(0, rw as i64) as usize;
+                let px_hi = (w as i64).saturating_sub(x).clamp(0, rw as i64) as usize;
                 for py in py_lo..py_hi {
                     for px in px_lo..px_hi {
-                        let sx = (x + px as i64) as usize;
-                        let sy = (y + py as i64) as usize;
+                        let sx = x.saturating_add(px as i64) as usize;
+                        let sy = y.saturating_add(py as i64) as usize;
                         let si = (sy * (w as usize) + sx) * 4;
                         let di = (py * rw + px) * 4;
                         if si + 3 < src.len() && di + 3 < dst.len() {
@@ -638,7 +638,12 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             let cap_dy = m[3] * dy + m[5];
             let cap_dw = (m[0] * dw).abs();
             let cap_dh = (m[3] * dh).abs();
-            if !cap_dw.is_finite() || cap_dw <= 0.0 || !cap_dh.is_finite() || cap_dh <= 0.0 {
+            if ![sx, sy, sw, sh, cap_dx, cap_dy, cap_dw, cap_dh]
+                .iter()
+                .all(|v| v.is_finite())
+                || cap_dw <= 0.0
+                || cap_dh <= 0.0
+            {
                 return;
             }
             let fx = sw / cap_dw;
@@ -664,10 +669,10 @@ unsafe extern "C" fn cb_c2d_draw_op(info: *const FunctionCallbackInfo) {
             let dh_lim = (cap_dh.ceil() as i64).clamp(0, i64::MAX);
             let x0_i64 = js_round(cap_dx) as i64;
             let y0_i64 = js_round(cap_dy) as i64;
-            let py_lo = (-y0_i64).clamp(0, dh_lim);
-            let py_hi = ((h as i64) - y0_i64).clamp(0, dh_lim);
-            let px_lo = (-x0_i64).clamp(0, dw_lim);
-            let px_hi = ((w as i64) - x0_i64).clamp(0, dw_lim);
+            let py_lo = y0_i64.saturating_neg().clamp(0, dh_lim);
+            let py_hi = (h as i64).saturating_sub(y0_i64).clamp(0, dh_lim);
+            let px_lo = x0_i64.saturating_neg().clamp(0, dw_lim);
+            let px_hi = (w as i64).saturating_sub(x0_i64).clamp(0, dw_lim);
             for py in py_lo..py_hi {
                 if (py as f64) >= cap_dh {
                     break;

@@ -7,6 +7,20 @@ use super::band::box_blur_alpha;
 use crate::text::TextRaster;
 use crate::Rect;
 
+#[inline]
+fn clamp_radius(r: f32, half: f32) -> f32 {
+    if r.is_finite() && half.is_finite() {
+        r.clamp(0.0, half.max(0.0))
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn clamp_radii(r: (f32, f32), w: f32, h: f32) -> (f32, f32) {
+    (clamp_radius(r.0, w / 2.0), clamp_radius(r.1, h / 2.0))
+}
+
 /// A straight-alpha RGBA8 image, row-major — our paint target.
 #[derive(Debug)]
 pub struct Canvas {
@@ -102,12 +116,7 @@ impl ClipShape {
                 if !(cx >= x0 as f64 && cx < x1 as f64 && cy >= y0 as f64 && cy < y1 as f64) {
                     return false;
                 }
-                let clamp = |r: (f32, f32), w: i64, h: i64| {
-                    (
-                        r.0.clamp(0.0, w as f32 / 2.0),
-                        r.1.clamp(0.0, h as f32 / 2.0),
-                    )
-                };
+                let clamp = |r: (f32, f32), w: i64, h: i64| clamp_radii(r, w as f32, h as f32);
                 let (rx0, ry0) = clamp(radii[0], x1 - x0, y1 - y0);
                 let (rx1, ry1) = clamp(radii[1], x1 - x0, y1 - y0);
                 let (rx2, ry2) = clamp(radii[2], x1 - x0, y1 - y0);
@@ -679,10 +688,8 @@ impl Canvas {
         let (fw, fh) = (w as f64, h as f64);
         // Clamp per-corner: rx ≤ half width, ry ≤ half height.
         let clamp_r = |r: (f32, f32)| {
-            (
-                r.0.clamp(0.0, w as f32 / 2.0) as f64,
-                r.1.clamp(0.0, h as f32 / 2.0) as f64,
-            )
+            let (rx, ry) = clamp_radii(r, w as f32, h as f32);
+            (rx as f64, ry as f64)
         };
         // Corner circle/ellipse centers.
         let centers: [(f64, f64); 4] = [
@@ -807,7 +814,7 @@ impl Canvas {
         if w <= 0 || h <= 0 {
             return;
         }
-        let r = radius.clamp(0.0, (w.min(h) as f32) / 2.0);
+        let r = clamp_radius(radius, (w.min(h) as f32) / 2.0);
         if r <= 0.0 {
             self.fill_rect(x, y, w, h, color);
             return;
@@ -1300,10 +1307,8 @@ fn rounded_contains(
         return false;
     }
     let clamp = |r: (f32, f32)| {
-        (
-            r.0.clamp(0.0, w as f32 / 2.0) as f64,
-            r.1.clamp(0.0, h as f32 / 2.0) as f64,
-        )
+        let (rx, ry) = clamp_radii(r, w as f32, h as f32);
+        (rx as f64, ry as f64)
     };
     let (rx0, ry0) = clamp(radii[0]);
     let (rx1, ry1) = clamp(radii[1]);

@@ -813,7 +813,7 @@ pub(crate) fn build_table(
                 // unparsed — no resolved table width to fold against.
                 let t = v.trim();
                 let t = t.strip_suffix("px").map(str::trim).unwrap_or(t);
-                t.parse::<f32>().ok().filter(|w| *w > 0.0)
+                t.parse::<f32>().ok().filter(|w| w.is_finite() && *w > 0.0)
             })
         };
         for cn in &col_nodes {
