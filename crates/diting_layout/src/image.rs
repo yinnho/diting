@@ -33,7 +33,11 @@ pub use jpeg_encode::encode_jpeg_rgb;
 /// Encode an 8-bit RGBA frame as PNG — the one encoder the full-page
 /// screenshot, the page pump and the session frame path share.
 pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((width as usize) * (height as usize));
+    let cap = (width as usize)
+        .checked_mul(height as usize)
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024);
+    let mut out = Vec::with_capacity(cap);
     {
         let mut encoder = diting_png::Encoder::new(std::io::Cursor::new(&mut out), width, height);
         encoder.set_color(diting_png::ColorType::Rgba);
@@ -359,15 +363,31 @@ pub fn decode_gif(bytes: &[u8]) -> Option<DecodedImage> {
     let (left, top) = (frame.left as usize, frame.top as usize);
     // Rows that hang off the canvas (broken files) clamp rather than panic.
     let copy = fw.min((w as usize).saturating_sub(left));
-    for row in 0..fh {
-        let dst_y = top + row;
-        if dst_y >= h as usize {
-            break;
+    let copy_bytes = copy.saturating_mul(4);
+    if copy_bytes > 0 {
+        for row in 0..fh {
+            let dst_y = top.saturating_add(row);
+            if dst_y >= h as usize {
+                break;
+            }
+            let Some(src_off) = row.checked_mul(fw).and_then(|n| n.checked_mul(4)) else {
+                break;
+            };
+            let Some(dst_off) = dst_y
+                .checked_mul(w as usize)
+                .and_then(|n| n.checked_add(left))
+                .and_then(|n| n.checked_mul(4))
+            else {
+                break;
+            };
+            if src_off.saturating_add(copy_bytes) > frame.buffer.len()
+                || dst_off.saturating_add(copy_bytes) > canvas.len()
+            {
+                break;
+            }
+            canvas[dst_off..dst_off + copy_bytes]
+                .copy_from_slice(&frame.buffer[src_off..src_off + copy_bytes]);
         }
-        let src_off = row * fw * 4;
-        let dst_off = (dst_y * w as usize + left) * 4;
-        canvas[dst_off..dst_off + copy * 4]
-            .copy_from_slice(&frame.buffer[src_off..src_off + copy * 4]);
     }
     Some(DecodedImage::new(w, h, canvas))
 }

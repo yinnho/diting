@@ -22,7 +22,7 @@ pub(super) fn fill_even_odd(polys: &[Vec<(f32, f32)>], color: [u8; 4], out: &mut
             }
         }
     }
-    if edges.is_empty() {
+    if edges.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
         return;
     }
     let y0 = (min_y.max(0.0).floor() as i64).max(0);
@@ -61,25 +61,48 @@ fn segments_of(poly: &[(f32, f32)], closed: bool) -> Vec<((f32, f32), (f32, f32)
     segs
 }
 
+/// Cap on emitted dash runs and stroke steps so adversarial SVGs
+/// (`stroke-dasharray="1e-10 1e-10"` or `x2="1e10"`) cannot hang or OOM.
+const MAX_DASH_RUNS: usize = 16_384;
+const MAX_STROKE_STEPS: usize = 16_384;
+
 /// On-distance runs of a dash pattern (odd-length patterns double up per
 /// spec). Distance 0 is always "on".
 fn dash_on_runs(poly: &[(f32, f32)], closed: bool, pattern: &[f32], phase: f32) -> Vec<(f32, f32)> {
-    let mut pat: Vec<f32> = pattern.to_vec();
+    let mut pat: Vec<f32> = pattern
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
+    if pat.is_empty() {
+        let total = polyline_length(poly, closed);
+        return vec![(0.0, total)];
+    }
     if pat.len() % 2 == 1 {
         let orig = pat.clone();
         pat.extend(orig);
     }
     let total = polyline_length(poly, closed);
     let period: f32 = pat.iter().sum();
-    if period <= 0.0 {
+    if !total.is_finite()
+        || !period.is_finite()
+        || period <= f32::EPSILON
+        || (total / period) > (MAX_DASH_RUNS as f32)
+    {
         return vec![(0.0, total)];
     }
-    let phase = phase.rem_euclid(period);
+    let phase = if phase.is_finite() {
+        phase.rem_euclid(period)
+    } else {
+        0.0
+    };
     let mut idx = 0usize;
     let mut pat_pos = phase;
-    while pat_pos >= pat[idx] && pat[idx] > 0.0 {
+    let mut advance_guard = 0usize;
+    while pat_pos >= pat[idx] && advance_guard < pat.len() * 2 {
         pat_pos -= pat[idx];
         idx = (idx + 1) % pat.len();
+        advance_guard += 1;
     }
     let mut runs = Vec::new();
     let mut d = 0.0f32;
@@ -90,19 +113,30 @@ fn dash_on_runs(poly: &[(f32, f32)], closed: bool, pattern: &[f32], phase: f32) 
     };
     for (a, b) in segments_of(poly, closed) {
         let mut remain = (b.0 - a.0).hypot(b.1 - a.1);
-        while remain > f32::EPSILON {
-            let chunk = remain.min(pat[idx] - pat_pos);
+        if !remain.is_finite() {
+            continue;
+        }
+        let mut seg_iters = 0usize;
+        while remain > f32::EPSILON && runs.len() < MAX_DASH_RUNS && seg_iters < MAX_DASH_RUNS * 4 {
+            seg_iters += 1;
+            let step_rem = (pat[idx] - pat_pos).max(0.0);
+            let chunk = remain.min(step_rem);
             if idx.is_multiple_of(2) {
                 on_start.get_or_insert(d);
             } else if let Some(s) = on_start.take() {
                 runs.push((s, d));
             }
+            let prev_remain = remain;
             d += chunk;
             pat_pos += chunk;
             remain -= chunk;
-            if pat_pos >= pat[idx] - f32::EPSILON {
+            if pat_pos >= pat[idx] - f32::EPSILON || chunk <= f32::EPSILON {
                 idx = (idx + 1) % pat.len();
                 pat_pos = 0.0;
+            }
+            if remain == prev_remain && step_rem > 0.0 {
+                // `chunk` was below f32 ULP of `remain` — bail out to solid.
+                return vec![(0.0, total)];
             }
         }
     }
@@ -124,10 +158,10 @@ pub(super) fn stroke_polyline(
     color: [u8; 4],
     out: &mut Canvas,
 ) {
-    if poly.len() < 2 {
+    if poly.len() < 2 || !width.is_finite() {
         return;
     }
-    let stamp_w = width.max(1.0);
+    let stamp_w = width.clamp(1.0, 2048.0);
     let half = stamp_w / 2.0;
     let size = stamp_w.ceil() as i64;
     let on_runs = dash.map(|pattern| dash_on_runs(poly, closed, pattern, dash_offset));
@@ -138,12 +172,23 @@ pub(super) fn stroke_polyline(
     };
 
     let mut d = 0.0f32;
+    let cw = out.width as f32;
+    let ch = out.height as f32;
     for (a, b) in segments_of(poly, closed) {
         let len = (b.0 - a.0).hypot(b.1 - a.1);
-        if len <= 0.0 {
+        if !len.is_finite() || len <= 0.0 {
             continue;
         }
-        let steps = ((len / 0.7).ceil() as i32).max(1);
+        // Skip segments whose expanded bounding box misses the canvas entirely.
+        if (a.0.max(b.0) + half) < 0.0
+            || (a.0.min(b.0) - half) > cw
+            || (a.1.max(b.1) + half) < 0.0
+            || (a.1.min(b.1) - half) > ch
+        {
+            d += len;
+            continue;
+        }
+        let steps = ((len / 0.7).ceil() as usize).clamp(1, MAX_STROKE_STEPS);
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
             let dd = d + len * t;

@@ -195,28 +195,34 @@ pub(crate) fn paint_text_decorations(
             let len = (bw as f64 * dux.abs() + bh as f64 * duy.abs()).max(1.0);
             let (ccx, ccy) = (bx as f64 + bw as f64 / 2.0, by as f64 + bh as f64 / 2.0);
             let row = (ly as f64 + thickness as f64 / 2.0 - ccy) * duy / len + 0.5;
+            const MAX_DECO_TILE_BYTES: usize = 16 * 1024 * 1024;
             let tw = w.round().max(1.0) as usize;
-            let th = thickness as usize;
-            let mut tile = vec![0u8; tw * th * 4];
-            for c in 0..tw {
-                let t = (((lx + c as f32) as f64 - ccx) * dux / len + row).clamp(0.0, 1.0);
-                let col = gradient_stop_color(&g.stops, t as f32);
-                for r in 0..th {
-                    tile[(r * tw + c) * 4..(r * tw + c) * 4 + 4].copy_from_slice(&col);
-                }
-            }
+            let th = (thickness as usize).max(1);
             if out.xf().is_some() {
+                let Some(byte_len) = tw
+                    .checked_mul(th)
+                    .and_then(|n| n.checked_mul(4))
+                    .filter(|&b| b <= MAX_DECO_TILE_BYTES)
+                else {
+                    return;
+                };
+                let mut tile = vec![0u8; byte_len];
+                for c in 0..tw {
+                    let t = (((lx + c as f32) as f64 - ccx) * dux / len + row).clamp(0.0, 1.0);
+                    let col = gradient_stop_color(&g.stops, t as f32);
+                    for r in 0..th {
+                        tile[(r * tw + c) * 4..(r * tw + c) * 4 + 4].copy_from_slice(&col);
+                    }
+                }
                 out.blit_rgba_affine(&tile, tw, th, lx as f64, ly as f64);
             } else {
                 let (x0, y0) = ((lx - dx).round() as i64, (ly - dy).round() as i64);
-                for c in 0..tw {
-                    out.fill_rect(
-                        x0 + c as i64,
-                        y0,
-                        1,
-                        th as i64,
-                        tile[c * 4..c * 4 + 4].try_into().unwrap(),
-                    );
+                let c_lo = (-x0).clamp(0, tw as i64) as usize;
+                let c_hi = (out.width as i64 - x0).clamp(0, tw as i64) as usize;
+                for c in c_lo..c_hi {
+                    let t = (((lx + c as f32) as f64 - ccx) * dux / len + row).clamp(0.0, 1.0);
+                    let col = gradient_stop_color(&g.stops, t as f32);
+                    out.fill_rect(x0 + c as i64, y0, 1, th as i64, col);
                 }
             }
             return;
@@ -224,9 +230,17 @@ pub(crate) fn paint_text_decorations(
         if out.xf().is_some() {
             // fill_rect paints raw canvas coords — under a transform bracket
             // the stroke needs the affine too, so blit a solid tile instead.
+            const MAX_DECO_TILE_BYTES: usize = 16 * 1024 * 1024;
             let tw = w.ceil().max(1.0) as usize;
-            let th = thickness as usize;
-            let mut tile = vec![0u8; tw * th * 4];
+            let th = (thickness as usize).max(1);
+            let Some(byte_len) = tw
+                .checked_mul(th)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&b| b <= MAX_DECO_TILE_BYTES)
+            else {
+                return;
+            };
+            let mut tile = vec![0u8; byte_len];
             for px in tile.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&color);
             }

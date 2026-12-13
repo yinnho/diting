@@ -329,8 +329,18 @@ fn compute_styles_impl(
     T_CHILDREN.with(|c| c.set(0));
     P_HITS.with(|c| c.set(0));
     P_MISSES.with(|c| c.set(0));
+    struct EnteredNode {
+        cs: Box<diting_css::ComputedStyle>,
+        pseudo_pair: Box<diting_css::PseudoPair>,
+        my_version: Option<u64>,
+        z: f32,
+        child_root_fs: f32,
+        walk: Vec<(NodeId, NodeId)>,
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn visit(
+    fn cascade_enter(
         tree: &DomTree,
         rules: &[diting_css::ParsedRule],
         node_rules: &RuleBuckets,
@@ -341,7 +351,6 @@ fn compute_styles_impl(
         nid: NodeId,
         parent: Option<&diting_css::ComputedStyle>,
         root_fs: f32,
-        out: &mut HashMap<NodeId, diting_css::ComputedStyle>,
         counters: &mut CounterState,
         depth: usize,
         gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
@@ -349,17 +358,10 @@ fn compute_styles_impl(
         zoom_accum: f32,
         memo: &mut Option<style_memo::MemoRun>,
         parent_version: Option<u64>,
-    ) {
-        const MAX_CASCADE_DEPTH: usize = 512;
-        if depth > MAX_CASCADE_DEPTH {
-            return;
-        }
-        let Some(tag) = tree
+    ) -> Option<EnteredNode> {
+        let tag = tree
             .with_node(nid, |n| n.as_element().map(|e| e.local.to_string()))
-            .flatten()
-        else {
-            return;
-        };
+            .flatten()?;
         let matched_idx: Vec<(usize, u32)> = node_rules
             .get(nid.index())
             .iter()
@@ -395,7 +397,7 @@ fn compute_styles_impl(
         let t_c = std::time::Instant::now();
         // A memo miss keeps one copy of the raw output for the record.
         let (mut cs, fresh) = match memo.as_ref().and_then(|m| m.lookup(tree, &key)) {
-            Some(remembered) => (remembered, None),
+            Some(remembered) => (Box::new(remembered), None),
             None => {
                 let matched: Vec<(&diting_css::ParsedRule, u32)> = matched_idx
                     .iter()
@@ -415,8 +417,8 @@ fn compute_styles_impl(
                     viewport,
                 );
                 match memo {
-                    Some(_) => (raw.clone(), Some(raw)),
-                    None => (raw, None),
+                    Some(_) => (Box::new(raw.clone()), Some(raw)),
+                    None => (Box::new(raw), None),
                 }
             }
         };
@@ -450,7 +452,7 @@ fn compute_styles_impl(
         // counter mutations interleave with the subtree walk (css-content-3
         // box order), so one-shot resolution would close quotes opened
         // before the children ever ran.
-        let mut pseudo_pair = diting_css::PseudoPair::default();
+        let mut pseudo_pair = Box::new(diting_css::PseudoPair::default());
         if has_pseudo {
             let t_p = std::time::Instant::now();
             pseudo_pair.before = pseudo_styles(
@@ -510,6 +512,150 @@ fn compute_styles_impl(
             w
         };
         T_CHILDREN.with(|c| c.set(c.get() + t_ch.elapsed().as_nanos() as u64));
+        Some(EnteredNode {
+            cs,
+            pseudo_pair,
+            my_version,
+            z,
+            child_root_fs,
+            walk,
+        })
+    }
+
+    #[inline(never)]
+    fn slot_parent_style(
+        out: &HashMap<NodeId, diting_css::ComputedStyle>,
+        inherit_from: NodeId,
+        fallback: &diting_css::ComputedStyle,
+    ) -> Box<diting_css::ComputedStyle> {
+        Box::new(
+            out.get(&inherit_from)
+                .cloned()
+                .unwrap_or_else(|| fallback.clone()),
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cascade_leave(
+        tree: &DomTree,
+        rules: &[diting_css::ParsedRule],
+        node_pseudo: &[RuleBuckets; 2],
+        has_pseudo: bool,
+        nid: NodeId,
+        mut cs: Box<diting_css::ComputedStyle>,
+        mut pseudo_pair: Box<diting_css::PseudoPair>,
+        my_version: Option<u64>,
+        root_fs: f32,
+        out: &mut HashMap<NodeId, diting_css::ComputedStyle>,
+        counters: &mut CounterState,
+        depth: usize,
+        gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
+        viewport: (f32, f32),
+        z: f32,
+        memo: &mut Option<style_memo::MemoRun>,
+    ) {
+        if has_pseudo {
+            let t_p = std::time::Instant::now();
+            pseudo_pair.after = pseudo_styles(
+                tree,
+                rules,
+                node_pseudo[1].get(nid.index()),
+                nid,
+                &cs,
+                root_fs,
+                counters,
+                depth,
+                gated,
+                viewport,
+                1,
+                memo,
+                my_version.unwrap_or(style_memo::ROOT_PARENT),
+            );
+            T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
+        }
+        if pseudo_pair.before.is_some() || pseudo_pair.after.is_some() {
+            cs.pseudos = Some(pseudo_pair);
+        }
+        pop_out_of_scope(counters, depth);
+        // #120 zoom: scale geometry px into display coordinates now that the
+        // whole subtree (children inherited unscaled values, pseudos cascaded
+        // against the unscaled host) has been walked. Pseudo boxes ride the
+        // host's factor — they have no children of their own. Off zoom
+        // subtrees (z == 1) nothing is cloned; the cascade output lands as-is.
+        if (z - 1.0).abs() > f32::EPSILON {
+            let mut scaled = *cs;
+            diting_css::scale_computed_px(&mut scaled, z);
+            if let Some(pp) = scaled.pseudos.as_mut() {
+                if let Some(before) = pp.before.as_mut() {
+                    diting_css::scale_computed_px(before, z);
+                }
+                if let Some(after) = pp.after.as_mut() {
+                    diting_css::scale_computed_px(after, z);
+                }
+            }
+            scaled.zoom_accum = z;
+            out.insert(nid, scaled);
+        } else {
+            cs.zoom_accum = 1.0;
+            out.insert(nid, *cs);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        tree: &DomTree,
+        rules: &[diting_css::ParsedRule],
+        node_rules: &RuleBuckets,
+        node_pseudo: &[RuleBuckets; 2],
+        has_pseudo: bool,
+        keyframes: &diting_css::KeyframesMap,
+        css_time: Option<f64>,
+        nid: NodeId,
+        parent: Option<&diting_css::ComputedStyle>,
+        root_fs: f32,
+        out: &mut HashMap<NodeId, diting_css::ComputedStyle>,
+        counters: &mut CounterState,
+        depth: usize,
+        gated: Option<(usize, &HashMap<usize, Vec<usize>>)>,
+        viewport: (f32, f32),
+        zoom_accum: f32,
+        memo: &mut Option<style_memo::MemoRun>,
+        parent_version: Option<u64>,
+    ) {
+        const MAX_CASCADE_DEPTH: usize = 512;
+        if depth > MAX_CASCADE_DEPTH {
+            return;
+        }
+        let Some(EnteredNode {
+            cs,
+            pseudo_pair,
+            my_version,
+            z,
+            child_root_fs,
+            walk,
+        }) = cascade_enter(
+            tree,
+            rules,
+            node_rules,
+            node_pseudo,
+            has_pseudo,
+            keyframes,
+            css_time,
+            nid,
+            parent,
+            root_fs,
+            counters,
+            depth,
+            gated,
+            viewport,
+            zoom_accum,
+            memo,
+            parent_version,
+        )
+        else {
+            return;
+        };
         // The common branch hands each child a borrow of THIS element's
         // style — a full ComputedStyle clone per child (7678 per pass on the
         // publish page) was pure overhead when cs outlives the whole loop
@@ -543,10 +689,7 @@ fn compute_styles_impl(
                 // subtree (#120: em folding against the scaled font size
                 // double-counts the factor there; zoom+slots hasn't shipped
                 // together in the wild yet).
-                let parent = out
-                    .get(&inherit_from)
-                    .cloned()
-                    .unwrap_or_else(|| cs.clone());
+                let slot_parent = slot_parent_style(out, inherit_from, &cs);
                 visit(
                     tree,
                     rules,
@@ -556,7 +699,7 @@ fn compute_styles_impl(
                     keyframes,
                     css_time,
                     child,
-                    Some(&parent),
+                    Some(&slot_parent),
                     child_root_fs,
                     out,
                     counters,
@@ -569,51 +712,24 @@ fn compute_styles_impl(
                 );
             }
         }
-        if has_pseudo {
-            let t_p = std::time::Instant::now();
-            pseudo_pair.after = pseudo_styles(
-                tree,
-                rules,
-                node_pseudo[1].get(nid.index()),
-                nid,
-                &cs,
-                root_fs,
-                counters,
-                depth,
-                gated,
-                viewport,
-                1,
-                memo,
-                my_version.unwrap_or(style_memo::ROOT_PARENT),
-            );
-            T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
-        }
-        if pseudo_pair.before.is_some() || pseudo_pair.after.is_some() {
-            cs.pseudos = Some(Box::new(pseudo_pair));
-        }
-        pop_out_of_scope(counters, depth);
-        // #120 zoom: scale geometry px into display coordinates now that the
-        // whole subtree (children inherited unscaled values, pseudos cascaded
-        // against the unscaled host) has been walked. Pseudo boxes ride the
-        // host's factor — they have no children of their own. Off zoom
-        // subtrees (z == 1) nothing is cloned; the cascade output lands as-is.
-        if (z - 1.0).abs() > f32::EPSILON {
-            let mut scaled = cs.clone();
-            diting_css::scale_computed_px(&mut scaled, z);
-            if let Some(pp) = scaled.pseudos.as_mut() {
-                if let Some(before) = pp.before.as_mut() {
-                    diting_css::scale_computed_px(before, z);
-                }
-                if let Some(after) = pp.after.as_mut() {
-                    diting_css::scale_computed_px(after, z);
-                }
-            }
-            scaled.zoom_accum = z;
-            out.insert(nid, scaled);
-        } else {
-            cs.zoom_accum = 1.0;
-            out.insert(nid, cs);
-        }
+        cascade_leave(
+            tree,
+            rules,
+            node_pseudo,
+            has_pseudo,
+            nid,
+            cs,
+            pseudo_pair,
+            my_version,
+            root_fs,
+            out,
+            counters,
+            depth,
+            gated,
+            viewport,
+            z,
+            memo,
+        );
     }
     // Pseudo-element rules (::before/::after) for one host: the caller hands
     // in the host's pre-bucketed pseudo matches (slot 0 = before, 1 = after;

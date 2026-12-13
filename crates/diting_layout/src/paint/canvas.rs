@@ -857,7 +857,7 @@ impl Canvas {
     /// has input OUTSIDE the box), separable box-blur it in premultiplied
     /// RGBA, and write the result back ONLY inside the rounded border
     /// shape — the blur may sample outside the box, the output may not.
-    pub(super) fn blur_backdrop(
+    pub(crate) fn blur_backdrop(
         &mut self,
         x: f32,
         y: f32,
@@ -866,15 +866,28 @@ impl Canvas {
         radii: [(f32, f32); 4],
         blur: f32,
     ) {
-        if w <= 0.0 || h <= 0.0 || self.width == 0 || self.height == 0 {
+        if !w.is_finite()
+            || !h.is_finite()
+            || !blur.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || blur <= 0.0
+            || self.width == 0
+            || self.height == 0
+        {
             return;
         }
+        let blur = blur.min(super::band::MAX_SHADOW_BLUR);
         let pad = blur.ceil() as i64;
         let radius = ((blur * 0.5).round() as usize).max(1);
-        let x0 = (x.floor() as i64 - pad).max(0);
-        let y0 = (y.floor() as i64 - pad).max(0);
-        let x1 = ((x + w).ceil() as i64 + pad).min(self.width as i64);
-        let y1 = ((y + h).ceil() as i64 + pad).min(self.height as i64);
+        let x0 = (x.floor() as i64).saturating_sub(pad).max(0);
+        let y0 = (y.floor() as i64).saturating_sub(pad).max(0);
+        let x1 = ((x + w).ceil() as i64)
+            .saturating_add(pad)
+            .min(self.width as i64);
+        let y1 = ((y + h).ceil() as i64)
+            .saturating_add(pad)
+            .min(self.height as i64);
         if x1 <= x0 || y1 <= y0 {
             return;
         }

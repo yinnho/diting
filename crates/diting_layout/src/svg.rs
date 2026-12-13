@@ -163,7 +163,7 @@ pub fn compile_svg_with_fonts(
         .flatten()
         .and_then(|v| parse_view_box(&v));
     let mut markers = HashMap::new();
-    collect_markers(tree, styles, root, &mut markers);
+    collect_markers(tree, styles, root, &mut markers, 0);
     let mut out = SvgRender {
         view_box,
         user_scale: if user_scale.is_finite() && user_scale > 0.0 {
@@ -207,6 +207,7 @@ pub fn compile_svg_with_fonts(
         &markers,
         &mut out.ops,
         &mut out.node_boxes,
+        0,
     );
     out
 }
@@ -305,6 +306,8 @@ fn rgba(p: SvgPaint, cs_color: Option<Color>) -> [u8; 4] {
     [c.0, c.1, c.2, c.3]
 }
 
+const MAX_SVG_DEPTH: usize = 64;
+
 #[allow(clippy::too_many_arguments)]
 fn walk(
     tree: &DomTree,
@@ -316,9 +319,13 @@ fn walk(
     markers: &HashMap<String, MarkerDef>,
     ops: &mut Vec<SvgOp>,
     node_boxes: &mut Vec<(NodeId, [f32; 4])>,
+    depth: usize,
 ) -> Option<[f32; 4]> {
-    let cs = styles.get(&id).cloned().unwrap_or_default();
-    if cs.display == Some(Display::None) {
+    if depth >= MAX_SVG_DEPTH {
+        return None;
+    }
+    let cs = styles.get(&id);
+    if cs.and_then(|s| s.display) == Some(Display::None) {
         return None;
     }
     let tag = tree
@@ -338,7 +345,7 @@ fn walk(
         .and_then(|t| parse_transform(&t))
         .unwrap_or(IDENTITY);
     let mut m = if id != root {
-        if let Some(css_t) = &cs.effective_transform() {
+        if let Some(css_t) = cs.and_then(|s| s.effective_transform()) {
             let ref_w = ctx.view_box_extent.map(|v| v.0).unwrap_or(0.0);
             let ref_h = ctx.view_box_extent.map(|v| v.1).unwrap_or(0.0);
             mul(&mul(&ctx.m, &tf), &css_t.to_matrix_with(ref_w, ref_h))
@@ -379,32 +386,32 @@ fn walk(
     // Paint priority per spec: own CSS declaration > presentation attr >
     // inherited. The CSS layer keeps svg_* NON-inherited precisely so an
     // "own declaration" stays distinguishable here.
-    let fill = cs.svg_fill.or_else(|| {
+    let fill = cs.and_then(|s| s.svg_fill).or_else(|| {
         tree.with_node(id, |n| n.get_attribute("fill").map(str::to_string))
             .flatten()
             .and_then(|v| attr_paint(&v))
     });
-    let stroke = cs.svg_stroke.or_else(|| {
+    let stroke = cs.and_then(|s| s.svg_stroke).or_else(|| {
         tree.with_node(id, |n| n.get_attribute("stroke").map(str::to_string))
             .flatten()
             .and_then(|v| attr_paint(&v))
     });
     let stroke_w = cs
-        .svg_stroke_width
+        .and_then(|s| s.svg_stroke_width)
         .or_else(|| {
             tree.with_node(id, |n| n.get_attribute("stroke-width").map(str::to_string))
                 .flatten()
                 .and_then(|v| geom::parse_svg_len_pct(&v, pct_diag))
         })
         .or(ctx.stroke_w);
-    let dash = cs.svg_dasharray.or_else(|| {
+    let dash = cs.and_then(|s| s.svg_dasharray.clone()).or_else(|| {
         tree.with_node(id, |n| {
             n.get_attribute("stroke-dasharray").map(str::to_string)
         })
         .flatten()
         .and_then(|v| geom::parse_svg_dasharray_pct(&v, pct_diag))
     });
-    let dash_offset = cs.svg_dashoffset.or_else(|| {
+    let dash_offset = cs.and_then(|s| s.svg_dashoffset).or_else(|| {
         tree.with_node(id, |n| {
             n.get_attribute("stroke-dashoffset").map(str::to_string)
         })
@@ -416,12 +423,11 @@ fn walk(
         .flatten()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|pl| pl.is_finite() && *pl > 0.0);
-    let cs_z = if cs.zoom_accum.is_finite() && cs.zoom_accum > 0.0 {
-        cs.zoom_accum
-    } else {
-        1.0
-    };
-    let unzoomed_cs_fs = cs.font_size.map(|fs| fs / cs_z);
+    let cs_z = cs
+        .map(|s| s.zoom_accum)
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .unwrap_or(1.0);
+    let unzoomed_cs_fs = cs.and_then(|s| s.font_size).map(|fs| fs / cs_z);
     let attr_fs = tree
         .with_node(id, |n| n.get_attribute("font-size").map(str::to_string))
         .flatten()
@@ -436,7 +442,7 @@ fn walk(
         })
         .flatten()
         .unwrap_or(false);
-    let bold = attr_bold || cs.font_weight.is_some_and(|w| w >= 600) || ctx.bold;
+    let bold = attr_bold || cs.and_then(|s| s.font_weight).is_some_and(|w| w >= 600) || ctx.bold;
 
     // Opacity: `opacity` composes down the subtree (accumulated in Ctx);
     // `fill-opacity`/`stroke-opacity` scale only this element's own paints.
@@ -444,7 +450,10 @@ fn walk(
     // CSS cascade wins over the presentation attr — the animation sampler
     // writes the interpolated value into ComputedStyle.opacity.
     let clamp01 = |v: Option<f32>| v.filter(|o| o.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
-    let group_op = clamp01(cs.opacity.or_else(|| attr_f(tree, id, "opacity")));
+    let group_op = clamp01(
+        cs.and_then(|s| s.opacity)
+            .or_else(|| attr_f(tree, id, "opacity")),
+    );
     let fill_op = clamp01(attr_f(tree, id, "fill-opacity"));
     let stroke_op = clamp01(attr_f(tree, id, "stroke-opacity"));
 
@@ -471,12 +480,13 @@ fn walk(
         c[3] = (c[3] as f32 * next.opacity * stroke_op).round() as u8;
         c
     };
+    let cs_color = cs.and_then(|s| s.color);
     let fill_rgba = Some(dim_fill(
         next.fill
-            .map(|p| rgba(p, cs.color))
+            .map(|p| rgba(p, cs_color))
             .unwrap_or([0, 0, 0, 255]),
     ));
-    let stroke_rgba = next.stroke.map(|p| rgba(p, cs.color)).map(dim_stroke);
+    let stroke_rgba = next.stroke.map(|p| rgba(p, cs_color)).map(dim_stroke);
     let sw = stroke_w.unwrap_or(1.0);
 
     let map_all = |pts: &[(f32, f32)]| pts.iter().map(|&p| apply(&m, p)).collect::<Vec<_>>();
@@ -659,7 +669,7 @@ fn walk(
                 Some("end") => TextAnchor::End,
                 _ => TextAnchor::Start,
             };
-            let content = collect_text(tree, id);
+            let content = collect_text(tree, id, 0);
             if content.trim().is_empty() {
                 return None;
             }
@@ -694,6 +704,7 @@ fn walk(
                     markers,
                     ops,
                     node_boxes,
+                    depth + 1,
                 ) {
                     acc = Some(geom::union_bbox(acc, cb));
                 }
@@ -786,7 +797,10 @@ fn emit_stroke_if_any(
 
 /// Concatenate the text content under a `<text>` element (tspans join inline;
 /// their x/y positioning is out of scope).
-fn collect_text(tree: &DomTree, id: NodeId) -> String {
+fn collect_text(tree: &DomTree, id: NodeId, depth: usize) -> String {
+    if depth >= MAX_SVG_DEPTH {
+        return String::new();
+    }
     let mut out = String::new();
     for child in tree.children(id) {
         if let Some(t) = tree
@@ -801,7 +815,7 @@ fn collect_text(tree: &DomTree, id: NodeId) -> String {
             .flatten()
             .unwrap_or(false)
         {
-            out.push_str(&collect_text(tree, child));
+            out.push_str(&collect_text(tree, child, depth + 1));
         }
     }
     out
@@ -825,7 +839,11 @@ fn collect_markers(
     styles: &HashMap<NodeId, ComputedStyle>,
     id: NodeId,
     out: &mut HashMap<String, MarkerDef>,
+    depth: usize,
 ) {
+    if depth >= MAX_SVG_DEPTH {
+        return;
+    }
     let tag = tree
         .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
         .flatten()
@@ -885,7 +903,7 @@ fn collect_markers(
         }
     }
     for child in tree.children(id) {
-        collect_markers(tree, styles, child, out);
+        collect_markers(tree, styles, child, out, depth + 1);
     }
 }
 
@@ -1920,5 +1938,41 @@ mod tests {
             "path emits stroke + marker: {:?}",
             r.ops
         );
+    }
+
+    #[test]
+    fn adversarial_svg_dash_huge_line_deep_nesting_and_extreme_blur_do_not_hang_or_panic() {
+        let fonts = crate::diting_fonts::font_book();
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        // 1. Sub-ULP dasharray previously spun in an infinite loop + OOM in dash_on_runs.
+        let r1 = compile_of(
+            r#"<svg viewBox="0 0 100 100"><line x1="0" y1="50" x2="100" y2="50" stroke="black" stroke-dasharray="1e-10 1e-10"/></svg>"#,
+        );
+        let mut c = Canvas::new_filled(100, 100, [255, 255, 255, 255]);
+        paint_svg(&r1, &rect, &fonts, &mut c, 0.0, 0.0, 1.0);
+
+        // 2. Huge coordinate line previously looped 2.1 billion times in stroke_polyline.
+        let r2 = compile_of(
+            r#"<svg viewBox="0 0 100 100"><line x1="0" y1="50" x2="1e10" y2="50" stroke="black"/></svg>"#,
+        );
+        paint_svg(&r2, &rect, &fonts, &mut c, 0.0, 0.0, 1.0);
+
+        // 3. Deeply nested <g> and <tspan> trees must not overflow the native stack.
+        let deep_svg = format!(
+            "<svg viewBox=\"0 0 100 100\">{}<text>{}hi{}</text>{}</svg>",
+            "<g>".repeat(250),
+            "<tspan>".repeat(250),
+            "</tspan>".repeat(250),
+            "</g>".repeat(250),
+        );
+        let _ = compile_of(&deep_svg);
+
+        // 4. Extreme backdrop blur previously panicked on i64 / usize overflow.
+        c.blur_backdrop(0.0, 0.0, 50.0, 50.0, [(0.0, 0.0); 4], 1e20);
     }
 }

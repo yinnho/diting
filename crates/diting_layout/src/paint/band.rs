@@ -1008,7 +1008,7 @@ pub(crate) fn box_blur_alpha(
             let row = y * w;
             for x in 0..w {
                 let lo = x.saturating_sub(r);
-                let hi = (x + r + 1).min(w);
+                let hi = x.saturating_add(r).saturating_add(1).min(w);
                 let mut sum = 0u32;
                 for k in lo..hi {
                     sum += src[row + k] as u32;
@@ -1020,7 +1020,7 @@ pub(crate) fn box_blur_alpha(
         for x in 0..w {
             for y in 0..h {
                 let lo = y.saturating_sub(r);
-                let hi = (y + r + 1).min(h);
+                let hi = y.saturating_add(r).saturating_add(1).min(h);
                 let mut sum = 0u32;
                 for k in lo..hi {
                     sum += src[k * w + x] as u32;
