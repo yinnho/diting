@@ -116,39 +116,44 @@ fn resolve_url_against_doc(
         .unwrap_or_default()
 }
 
-fn find_uncloneable(
-    scope: &mut v8::PinScope<'_, '_>,
-    v: Local<v8::Value>,
+fn find_uncloneable<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    v: Local<'s, v8::Value>,
     depth: u32,
+    seen: &mut Vec<Local<'s, v8::Object>>,
 ) -> Option<String> {
-    if v.is_function() || v.is_symbol() {
-        return v
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .or_else(|| {
-                if v.is_symbol() {
-                    let sk = v8::String::new(scope, "String").unwrap();
-                    let g = scope.get_current_context().global(scope);
-                    g.get(scope, sk.into())
-                        .and_then(|f| Local::<v8::Function>::try_from(f).ok())
-                        .and_then(|f| f.call(scope, g.into(), &[v]))
-                        .map(|s| s.to_rust_string_lossy(scope))
-                } else {
-                    None
-                }
-            });
+    if v.is_symbol() {
+        // Calling `v.to_string(scope)` on a Symbol throws TypeError into `scope`
+        // (ECMA-262 §7.1.17); format via `String(v)` inside a TryCatch so no
+        // stray exception leaks ahead of the caller's `DataCloneError`.
+        v8::tc_scope!(let tc, scope);
+        let sk = v8::String::new(tc, "String").unwrap();
+        let g = tc.get_current_context().global(tc);
+        return g
+            .get(tc, sk.into())
+            .and_then(|f| Local::<v8::Function>::try_from(f).ok())
+            .and_then(|f| f.call(tc, g.into(), &[v]))
+            .map(|s| s.to_rust_string_lossy(tc));
     }
-    if !v.is_object() || v.is_null() || depth > 8 {
+    if v.is_function() {
+        v8::tc_scope!(let tc, scope);
+        return v.to_string(tc).map(|s| s.to_rust_string_lossy(tc));
+    }
+    if !v.is_object() || v.is_null() || depth > 8 || seen.len() > 128 {
         return None;
     }
     let Ok(obj) = Local::<v8::Object>::try_from(v) else {
         return None;
     };
+    if seen.iter().any(|s| s.strict_equals(obj.into())) {
+        return None;
+    }
+    seen.push(obj);
     if let Ok(map) = Local::<v8::Map>::try_from(v) {
         let arr = map.as_array(scope);
         for i in 0..arr.length() {
             if let Some(el) = arr.get_index(scope, i) {
-                if let Some(bad) = find_uncloneable(scope, el, depth + 1) {
+                if let Some(bad) = find_uncloneable(scope, el, depth + 1, seen) {
                     return Some(bad);
                 }
             }
@@ -159,7 +164,7 @@ fn find_uncloneable(
         let arr = set.as_array(scope);
         for i in 0..arr.length() {
             if let Some(el) = arr.get_index(scope, i) {
-                if let Some(bad) = find_uncloneable(scope, el, depth + 1) {
+                if let Some(bad) = find_uncloneable(scope, el, depth + 1, seen) {
                     return Some(bad);
                 }
             }
@@ -169,7 +174,7 @@ fn find_uncloneable(
     if let Ok(arr) = Local::<v8::Array>::try_from(v) {
         for i in 0..arr.length() {
             if let Some(el) = arr.get_index(scope, i) {
-                if let Some(bad) = find_uncloneable(scope, el, depth + 1) {
+                if let Some(bad) = find_uncloneable(scope, el, depth + 1, seen) {
                     return Some(bad);
                 }
             }
@@ -180,7 +185,7 @@ fn find_uncloneable(
     for i in 0..keys.length() {
         if let Some(k) = keys.get_index(scope, i) {
             if let Some(el) = obj.get(scope, k) {
-                if let Some(bad) = find_uncloneable(scope, el, depth + 1) {
+                if let Some(bad) = find_uncloneable(scope, el, depth + 1, seen) {
                     return Some(bad);
                 }
             }
@@ -553,7 +558,8 @@ unsafe extern "C" fn cb_notif_ctor(info: *const FunctionCallbackInfo) {
         match cloned {
             Ok(v) => v,
             Err(fallback_msg) => {
-                let detail = match find_uncloneable(scope, data_raw, 0) {
+                let mut seen = Vec::new();
+                let detail = match find_uncloneable(scope, data_raw, 0, &mut seen) {
                     Some(bad) => format!("{bad} could not be cloned."),
                     None => fallback_msg,
                 };

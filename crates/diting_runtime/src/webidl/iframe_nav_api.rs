@@ -6,7 +6,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::nav_core_d1j::nav_uuid;
+use super::nav_core_d1j::nav_meta_in_slot;
 use super::tail_dom_canvas::new_wm;
 
 pub(crate) fn iframe_nav_api_external_refs() -> [RawCb; 7] {
@@ -47,26 +47,7 @@ fn fnav_meta_of<'s>(
     st: Local<'s, v8::Array>,
     entry: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let wm = st
-        .get_index(scope, 3)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
-    if let Some(m) =
-        wm_get(scope, wm, entry.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        return m;
-    }
-    let m = v8::Object::new(scope);
-    let k_s = nav_uuid(scope, global);
-    let k = v8_str(scope, &k_s);
-    let id_s = nav_uuid(scope, global);
-    let id = v8_str(scope, &id_s);
-    let undef = v8::undefined(scope);
-    set_prop(scope, m, "key", k.into());
-    set_prop(scope, m, "id", id.into());
-    set_prop(scope, m, "state", undef.into());
-    wm_set(scope, wm, entry.into(), m.into());
-    m
+    nav_meta_in_slot(scope, global, st, 3, entry)
 }
 
 fn fnav_mk_entry<'s>(

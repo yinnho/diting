@@ -70,20 +70,22 @@ pub(super) fn nav_history<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
-pub(super) fn nav_meta_of<'s>(
+pub(super) fn nav_meta_in_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     state: Local<'s, v8::Array>,
+    wm_idx: u32,
     entry: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let wm = state
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
-    if let Some(m) =
-        wm_get(scope, wm, entry.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        return m;
+    let wm_opt = state
+        .get_index(scope, wm_idx)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let Some(wm) = wm_opt {
+        if let Some(m) =
+            wm_get(scope, wm, entry.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return m;
+        }
     }
     let m = v8::Object::new(scope);
     let k_s = nav_uuid(scope, global);
@@ -94,8 +96,19 @@ pub(super) fn nav_meta_of<'s>(
     set_prop(scope, m, "key", k.into());
     set_prop(scope, m, "id", id.into());
     set_prop(scope, m, "state", undef.into());
-    wm_set(scope, wm, entry.into(), m.into());
+    if let Some(wm) = wm_opt {
+        wm_set(scope, wm, entry.into(), m.into());
+    }
     m
+}
+
+pub(super) fn nav_meta_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'s, v8::Array>,
+    entry: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    nav_meta_in_slot(scope, global, state, 0, entry)
 }
 
 pub(super) fn nav_loc_href(
@@ -199,12 +212,13 @@ pub(super) fn nav_mk_entry<'s>(
             &[w.into(), gsk.into(), desc.into()],
         );
     }
-    let e2s = state
+    wm_set(scope, wrappers, entry.into(), w.into());
+    if let Some(e2s) = state
         .get_index(scope, 2)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap();
-    wm_set(scope, wrappers, entry.into(), w.into());
-    wm_set(scope, e2s, w.into(), entry.into());
+    {
+        wm_set(scope, e2s, w.into(), entry.into());
+    }
     w.into()
 }
 

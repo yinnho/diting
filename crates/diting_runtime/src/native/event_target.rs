@@ -810,10 +810,12 @@ fn invoke<'a>(
     // Fallback for event handler IDL attributes (`target.onfoo` or inline
     // HTML attributes) that were not registered via `sync_on_handler_listener`.
     if !capture_pass && !has_synced_on_prop && !ev.truthy(scope, S_IMMEDIATE) {
-        if let Some(hf) = h.and_then(|h| hook_fn(scope, h, "handler")) {
+        if let Some((h_obj, hf)) =
+            h.and_then(|h_obj| hook_fn(scope, h_obj, "handler").map(|hf| (h_obj, hf)))
+        {
             let evv: Local<v8::Value> = ev.obj.into();
             if let Some(handler) = hf
-                .call(scope, h.unwrap().into(), &[target.into(), evv])
+                .call(scope, h_obj.into(), &[target.into(), evv])
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
                 let inc_override = handler_incumbent(scope, handler.into(), target);

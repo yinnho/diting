@@ -168,7 +168,10 @@ fn first_legend<'s>(
     None
 }
 
-fn fieldset_disabled(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+pub(crate) fn fieldset_disabled(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
     let mut cur = el;
     for _ in 0..256 {
         let Some(p) =

@@ -101,21 +101,27 @@ fn p2d_move_to(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, x: f6
     p2d_clear_lc(scope, st);
 }
 
-fn p2d_line_to(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, x: f64, y: f64) {
-    let cur = match st
+fn p2d_ensure_cur<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    st: Local<'_, v8::Array>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(c) = st
         .get_index(scope, 1)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .filter(|o| !o.is_null())
     {
-        Some(c) => c,
-        None => {
-            let cx = p2d_f64(scope, st, 2);
-            let cy = p2d_f64(scope, st, 3);
-            p2d_move_to(scope, st, cx, cy);
-            st.get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .unwrap()
-        }
+        return Some(c);
+    }
+    let cx = p2d_f64(scope, st, 2);
+    let cy = p2d_f64(scope, st, 3);
+    p2d_move_to(scope, st, cx, cy);
+    st.get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn p2d_line_to(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>, x: f64, y: f64) {
+    let Some(cur) = p2d_ensure_cur(scope, st) else {
+        return;
     };
     p2d_push_pt(scope, cur, x, y);
     let vx = v8::Number::new(scope, x);
@@ -156,20 +162,8 @@ fn p2d_bezier_to(
     x: f64,
     y: f64,
 ) {
-    let cur = match st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|o| !o.is_null())
-    {
-        Some(c) => c,
-        None => {
-            let cx = p2d_f64(scope, st, 2);
-            let cy = p2d_f64(scope, st, 3);
-            p2d_move_to(scope, st, cx, cy);
-            st.get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .unwrap()
-        }
+    let Some(cur) = p2d_ensure_cur(scope, st) else {
+        return;
     };
     let x0 = p2d_f64(scope, st, 2);
     let y0 = p2d_f64(scope, st, 3);
@@ -195,20 +189,8 @@ fn p2d_quad_to(
     x: f64,
     y: f64,
 ) {
-    let cur = match st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|o| !o.is_null())
-    {
-        Some(c) => c,
-        None => {
-            let ox = p2d_f64(scope, st, 2);
-            let oy = p2d_f64(scope, st, 3);
-            p2d_move_to(scope, st, ox, oy);
-            st.get_index(scope, 1)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .unwrap()
-        }
+    let Some(cur) = p2d_ensure_cur(scope, st) else {
+        return;
     };
     let x0 = p2d_f64(scope, st, 2);
     let y0 = p2d_f64(scope, st, 3);

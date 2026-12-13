@@ -2068,3 +2068,61 @@ fn ctor_ladder_and_element_minting_preserve_prototypes_and_scale() {
     assert_eq!(v["illegalSvg"], true, "{v}");
     assert_eq!(v["illegalMeNoArgs"], true, "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
+    let mut rt = setup_runtime(
+        "<!doctype html><html><body><div id='d' class='alpha beta'></div></body></html>",
+    );
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                // 1. Notification data: Symbol must throw DataCloneError (no leaked TypeError)
+                //    and cyclic object with a Symbol must terminate without blowup.
+                let symErr = '';
+                try { new Notification('t', { data: Symbol('x') }); } catch (e) { symErr = e && e.name; }
+                const cyc = { a: 1 };
+                cyc.self = cyc;
+                cyc.bad = Symbol('y');
+                let cycErr = '';
+                try { new Notification('t', { data: cyc }); } catch (e) { cycErr = e && e.name; }
+
+                // 2. DOMTokenList & DataTransferItemList must follow WebIDL array index rules:
+                //    leading-zero keys ("01", "00") are NOT array indices.
+                const cl = document.getElementById('d').classList;
+                const dt = new DataTransfer();
+                dt.items.add('first', 'text/plain');
+                dt.items.add('second', 'text/html');
+                return JSON.stringify({
+                    symErr,
+                    cycErr,
+                    cl0: cl[0],
+                    cl1: cl[1],
+                    cl01Undef: cl['01'] === undefined,
+                    cl00Undef: cl['00'] === undefined,
+                    has0: '0' in cl,
+                    has01: '01' in cl,
+                    dt0: dt.items[0] ? dt.items[0].type : null,
+                    dt01: dt.items['01'] === undefined,
+                    dtDesc01: Object.getOwnPropertyDescriptor(dt.items, '01') === undefined,
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(
+        res.as_str()
+            .unwrap_or_else(|| panic!("non-string eval: {res:?}")),
+    )
+    .unwrap();
+    assert_eq!(v["symErr"], "DataCloneError", "{v}");
+    assert_eq!(v["cycErr"], "DataCloneError", "{v}");
+    assert_eq!(v["cl0"], "alpha", "{v}");
+    assert_eq!(v["cl1"], "beta", "{v}");
+    assert_eq!(v["cl01Undef"], true, "{v}");
+    assert_eq!(v["cl00Undef"], true, "{v}");
+    assert_eq!(v["has0"], true, "{v}");
+    assert_eq!(v["has01"], false, "{v}");
+    assert_eq!(v["dt0"], "text/plain", "{v}");
+    assert_eq!(v["dt01"], true, "{v}");
+    assert_eq!(v["dtDesc01"], true, "{v}");
+}

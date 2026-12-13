@@ -151,23 +151,19 @@ fn console_emit(
         for &a in items {
             if a.is_object() && !a.is_null() {
                 let st = call_global(tc, global, "_peek", &[a, stack_k.into()]);
-                if let Some(sv) = st {
-                    if sv.is_string() {
-                        let s = sv.to_string(tc).unwrap().to_rust_string_lossy(tc);
-                        if !s.is_empty() {
-                            err_parts.push(s);
-                            continue;
-                        }
+                if let Some(sv) = st.and_then(|v| Local::<v8::String>::try_from(v).ok()) {
+                    let s = sv.to_rust_string_lossy(tc);
+                    if !s.is_empty() {
+                        err_parts.push(s);
+                        continue;
                     }
                 }
                 let m = call_global(tc, global, "_peek", &[a, msg_k.into()]);
-                if let Some(mv) = m {
-                    if mv.is_string() {
-                        let s = mv.to_string(tc).unwrap().to_rust_string_lossy(tc);
-                        if !s.is_empty() {
-                            err_parts.push(s);
-                            continue;
-                        }
+                if let Some(mv) = m.and_then(|v| Local::<v8::String>::try_from(v).ok()) {
+                    let s = mv.to_rust_string_lossy(tc);
+                    if !s.is_empty() {
+                        err_parts.push(s);
+                        continue;
                     }
                 }
                 err_parts.push(fmt_val_str(tc, global, a));

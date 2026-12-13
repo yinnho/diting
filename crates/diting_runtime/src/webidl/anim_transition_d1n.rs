@@ -570,42 +570,7 @@ fn split_top_commas(s: &str) -> Vec<&str> {
     out
 }
 
-pub(super) fn js_parse_float(s: &str) -> f64 {
-    let t = s.trim_start();
-    let bytes = t.as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let start_digits = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    if i == start_digits || (i == start_digits + 1 && bytes[start_digits] == b'.') {
-        return f64::NAN;
-    }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        let e_pos = i;
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let exp_digits = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == exp_digits {
-            i = e_pos;
-        }
-    }
-    t[..i].parse::<f64>().unwrap_or(f64::NAN)
-}
+pub(super) use super::v8_util::parse_js_float_prefix as js_parse_float;
 
 pub(super) fn css_seconds(raw: &str) -> f64 {
     let s = raw.trim();

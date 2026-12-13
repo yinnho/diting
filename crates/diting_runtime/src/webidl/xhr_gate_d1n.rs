@@ -968,71 +968,6 @@ pub(super) fn prepare_xhr_upload_body<'s>(
             c.is_function() && super::event_hooks_d1j::is_instance_of_ctor(scope, body, c)
         });
     if is_fd {
-        let mut parts = Vec::new();
-        if let Ok(fd_obj) = Local::<v8::Object>::try_from(body) {
-            if let Some(it) = call_method(scope, fd_obj, "entries", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                while let Some(step) = call_method(scope, it, "next", &[])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
-                        break;
-                    }
-                    let Some(pair) = get_prop(scope, step, "value")
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    else {
-                        continue;
-                    };
-                    let raw_k = pair
-                        .get_index(scope, 0)
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let norm_k = super::fetch_helpers_d1j::normalize_multipart_newlines(&raw_k);
-                    let escaped_name =
-                        super::fetch_helpers_d1j::escape_multipart_name(norm_k.as_bytes());
-                    let v = pair
-                        .get_index(scope, 1)
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    let blob_bytes = Local::<v8::Object>::try_from(v)
-                        .ok()
-                        .and_then(|o| get_prop(scope, o, "_bytes"))
-                        .filter(|b| b.is_uint8_array())
-                        .map(|b| super::fetch_helpers_d1j::read_bytes_from_val(scope, b));
-                    if let Some(bb) = blob_bytes {
-                        let vo = Local::<v8::Object>::try_from(v).unwrap();
-                        let fname = get_prop(scope, vo, "name")
-                            .filter(|x| !x.is_null_or_undefined())
-                            .map(|x| x.to_rust_string_lossy(scope))
-                            .unwrap_or_else(|| "blob".to_string());
-                        let escaped_filename =
-                            super::fetch_helpers_d1j::escape_multipart_name(fname.as_bytes());
-                        let ftype = get_prop(scope, vo, "type")
-                            .filter(|x| x.boolean_value(scope))
-                            .map(|x| x.to_rust_string_lossy(scope))
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "application/octet-stream".to_string());
-                        parts.push(super::fetch_helpers_d1j::MultipartPart {
-                            escaped_name,
-                            value: super::fetch_helpers_d1j::MultipartPartVal::Blob {
-                                escaped_filename,
-                                content_type: ftype,
-                                bytes: bb,
-                            },
-                        });
-                    } else {
-                        let vs = v.to_rust_string_lossy(scope);
-                        let norm_v = super::fetch_helpers_d1j::normalize_multipart_newlines(&vs);
-                        parts.push(super::fetch_helpers_d1j::MultipartPart {
-                            escaped_name,
-                            value: super::fetch_helpers_d1j::MultipartPartVal::Text(
-                                norm_v.into_bytes(),
-                            ),
-                        });
-                    }
-                }
-            }
-        }
         let base_boundary = format!(
             "----ditingFormBoundary{:x}",
             std::time::SystemTime::now()
@@ -1041,7 +976,7 @@ pub(super) fn prepare_xhr_upload_body<'s>(
                 .unwrap_or(1)
         );
         let (raw, boundary) =
-            super::fetch_helpers_d1j::serialize_multipart_parts(&parts, &base_boundary);
+            super::fetch_helpers_d1j::serialize_formdata_multipart(scope, body, &base_boundary);
         let total = raw.len();
         let u8a = super::fetch_helpers_d1j::vec_to_u8_array(scope, &raw);
         let ct = format!("multipart/form-data; boundary={boundary}");

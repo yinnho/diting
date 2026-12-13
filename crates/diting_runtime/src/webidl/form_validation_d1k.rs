@@ -90,42 +90,7 @@ fn type_of(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Strin
     }
 }
 
-pub(super) fn fieldset_disabled(
-    scope: &mut v8::PinScope<'_, '_>,
-    el: Local<'_, v8::Object>,
-) -> bool {
-    let mut cur =
-        get_prop(scope, el, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    while let Some(p) = cur {
-        if elem_local_name(scope, p) == "fieldset" && elem_has(scope, p, "disabled") {
-            let mut in_first_legend = false;
-            if let Some(ch) =
-                get_prop(scope, p, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, ch, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    if let Some(c) = ch
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if elem_local_name(scope, c) == "legend" {
-                            in_first_legend = call_method(scope, c, "contains", &[el.into()])
-                                .is_some_and(|v| v.boolean_value(scope));
-                            break;
-                        }
-                    }
-                }
-            }
-            if !in_first_legend {
-                return true;
-            }
-        }
-        cur = get_prop(scope, p, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    }
-    false
-}
+pub(super) use super::forms_act_d1i::fieldset_disabled;
 
 fn will_validate(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
     let n = elem_local_name(scope, el);

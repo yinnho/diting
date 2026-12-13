@@ -182,46 +182,7 @@ const NAMED_COLORS: &[(&str, [u8; 4])] = &[
     ("yellowgreen", [154, 205, 50, 255]),
 ];
 
-fn js_parse_float(raw: &str) -> f64 {
-    let s = raw.trim_start();
-    let b = s.as_bytes();
-    let mut i = 0;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        i += 1;
-    }
-    let mut has_d = false;
-    while i < b.len() && b[i].is_ascii_digit() {
-        has_d = true;
-        i += 1;
-    }
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        while i < b.len() && b[i].is_ascii_digit() {
-            has_d = true;
-            i += 1;
-        }
-    }
-    if !has_d {
-        return f64::NAN;
-    }
-    let mant_end = i;
-    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-        let mut j = i + 1;
-        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-            j += 1;
-        }
-        let exp_start = j;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > exp_start {
-            i = j;
-        } else {
-            i = mant_end;
-        }
-    }
-    s[..i].parse::<f64>().unwrap_or(f64::NAN)
-}
+use super::v8_util::parse_js_float_prefix as js_parse_float;
 
 fn parse_named_color(css: &str) -> [u8; 4] {
     NAMED_COLORS

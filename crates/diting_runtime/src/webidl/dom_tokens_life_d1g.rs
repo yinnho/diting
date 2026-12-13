@@ -179,20 +179,18 @@ unsafe extern "C" fn cb_dtl_proxy_get(info: *const FunctionCallbackInfo) {
     };
     let key = args.get(1);
     let receiver = args.get(2);
-    if key.is_string() {
-        let ks = key.to_string(scope).unwrap().to_rust_string_lossy(scope);
-        if !ks.is_empty() && ks.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(idx) = ks.parse::<u32>() {
-                let iv = v8::Integer::new_from_unsigned(scope, idx);
-                if let Some(res) = call_method(scope, target, "item", &[iv.into()]) {
-                    if res.is_null() {
-                        rv.set_undefined();
-                    } else {
-                        rv.set(res);
-                    }
+    if let Ok(ks_v) = Local::<v8::String>::try_from(key) {
+        let ks = ks_v.to_rust_string_lossy(scope);
+        if let Some(idx) = super::v8_util::parse_array_index(&ks) {
+            let iv = v8::Integer::new_from_unsigned(scope, idx);
+            if let Some(res) = call_method(scope, target, "item", &[iv.into()]) {
+                if res.is_null() {
+                    rv.set_undefined();
+                } else {
+                    rv.set(res);
                 }
-                return;
             }
+            return;
         }
     }
     let global = scope.get_current_context().global(scope);
@@ -215,16 +213,14 @@ unsafe extern "C" fn cb_dtl_proxy_has(info: *const FunctionCallbackInfo) {
         return;
     };
     let key = args.get(1);
-    if key.is_string() {
-        let ks = key.to_string(scope).unwrap().to_rust_string_lossy(scope);
-        if !ks.is_empty() && ks.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(idx) = ks.parse::<u32>() {
-                let len = get_prop(scope, target, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                rv.set_bool(idx < len);
-                return;
-            }
+    if let Ok(ks_v) = Local::<v8::String>::try_from(key) {
+        let ks = ks_v.to_rust_string_lossy(scope);
+        if let Some(idx) = super::v8_util::parse_array_index(&ks) {
+            let len = get_prop(scope, target, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            rv.set_bool(idx < len);
+            return;
         }
     }
     let global = scope.get_current_context().global(scope);

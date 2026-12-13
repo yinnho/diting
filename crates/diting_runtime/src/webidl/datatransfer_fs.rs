@@ -550,6 +550,24 @@ unsafe extern "C" fn cb_dtil_clear(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn dtil_item_at<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'s, v8::Object>,
+    idx: u32,
+) -> Option<Local<'s, v8::Object>> {
+    let dt = dtil_dt(scope, target)?;
+    if dt_mode(scope, dt) == "disabled" {
+        return None;
+    }
+    let items = Local::<v8::Array>::try_from(get_prop(scope, dt, "_dtItems")?).ok()?;
+    if idx >= items.length() {
+        return None;
+    }
+    let it = Local::<v8::Object>::try_from(items.get_index(scope, idx)?).ok()?;
+    let global = scope.get_current_context().global(scope);
+    Some(get_or_make_dt_item_face(scope, global, dt, it))
+}
+
 unsafe extern "C" fn cb_dtil_proxy_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -560,32 +578,13 @@ unsafe extern "C" fn cb_dtil_proxy_get(info: *const FunctionCallbackInfo) {
         return;
     };
     let key = args.get(1);
-    if key.is_string() {
-        let ks = key.to_string(scope).unwrap().to_rust_string_lossy(scope);
-        if !ks.is_empty() && ks.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(idx) = ks.parse::<u32>() {
-                if let Some(dt) = dtil_dt(scope, target) {
-                    if dt_mode(scope, dt) != "disabled" {
-                        if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-                            if let Ok(items) = Local::<v8::Array>::try_from(items_v) {
-                                if idx < items.length() {
-                                    if let Some(it_v) = items.get_index(scope, idx) {
-                                        if let Ok(it) = Local::<v8::Object>::try_from(it_v) {
-                                            let global = scope.get_current_context().global(scope);
-                                            rv.set(
-                                                get_or_make_dt_item_face(scope, global, dt, it)
-                                                    .into(),
-                                            );
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    if let Ok(ks_v) = Local::<v8::String>::try_from(key) {
+        let ks = ks_v.to_rust_string_lossy(scope);
+        if let Some(idx) = super::v8_util::parse_array_index(&ks) {
+            match dtil_item_at(scope, target, idx) {
+                Some(face) => rv.set(face.into()),
+                None => rv.set_undefined(),
             }
-            rv.set_undefined();
             return;
         }
     }
@@ -604,38 +603,21 @@ unsafe extern "C" fn cb_dtil_proxy_gopd(info: *const FunctionCallbackInfo) {
         return;
     };
     let key = args.get(1);
-    if key.is_string() {
-        let ks = key.to_string(scope).unwrap().to_rust_string_lossy(scope);
-        if !ks.is_empty() && ks.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(idx) = ks.parse::<u32>() {
-                if let Some(dt) = dtil_dt(scope, target) {
-                    if dt_mode(scope, dt) != "disabled" {
-                        if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-                            if let Ok(items) = Local::<v8::Array>::try_from(items_v) {
-                                if idx < items.length() {
-                                    if let Some(it_v) = items.get_index(scope, idx) {
-                                        if let Ok(it) = Local::<v8::Object>::try_from(it_v) {
-                                            let global = scope.get_current_context().global(scope);
-                                            let face =
-                                                get_or_make_dt_item_face(scope, global, dt, it);
-                                            let desc = v8::Object::new(scope);
-                                            let t = v8::Boolean::new(scope, true);
-                                            let f = v8::Boolean::new(scope, false);
-                                            set_prop(scope, desc, "value", face.into());
-                                            set_prop(scope, desc, "writable", f.into());
-                                            set_prop(scope, desc, "enumerable", t.into());
-                                            set_prop(scope, desc, "configurable", t.into());
-                                            rv.set(desc.into());
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    if let Ok(ks_v) = Local::<v8::String>::try_from(key) {
+        let ks = ks_v.to_rust_string_lossy(scope);
+        if let Some(idx) = super::v8_util::parse_array_index(&ks) {
+            if let Some(face) = dtil_item_at(scope, target, idx) {
+                let desc = v8::Object::new(scope);
+                let t = v8::Boolean::new(scope, true);
+                let f = v8::Boolean::new(scope, false);
+                set_prop(scope, desc, "value", face.into());
+                set_prop(scope, desc, "writable", f.into());
+                set_prop(scope, desc, "enumerable", t.into());
+                set_prop(scope, desc, "configurable", t.into());
+                rv.set(desc.into());
+            } else {
+                rv.set_undefined();
             }
-            rv.set_undefined();
             return;
         }
     }
