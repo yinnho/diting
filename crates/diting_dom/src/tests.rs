@@ -2365,5 +2365,46 @@ mod tree_tests {
                 vec![tree.get_element_by_id("plain_div").unwrap()]
             );
         }
+
+        #[test]
+        fn template_contents_host_cycle_rejected_and_clone_terminates() {
+            let tree =
+                parse_html(r#"<div id="wrap"><template id="t"><span>ok</span></template></div>"#);
+            let wrap = tree.get_element_by_id("wrap").unwrap();
+            let tpl = tree.get_element_by_id("t").unwrap();
+            let content = tree.template_contents(tpl).unwrap();
+
+            // Direct cycle: template.content.appendChild(template) must be rejected.
+            tree.append_child(content, tpl);
+            assert!(
+                !tree.children(content).contains(&tpl),
+                "template must not become a child of its own template_contents"
+            );
+
+            // Indirect host-including cycle: template.content.appendChild(ancestor).
+            tree.append_child(content, wrap);
+            assert!(
+                !tree.children(content).contains(&wrap),
+                "ancestor of template must not become a child of template_contents"
+            );
+
+            // Inserting template_contents itself into the light tree must be rejected.
+            tree.append_child(wrap, content);
+            assert!(
+                !tree.children(wrap).contains(&content),
+                "template_contents fragment must not be attached as an ordinary child"
+            );
+
+            // Cloning a valid template must still remap its template_contents cleanly.
+            let cloned = tree.clone_node(tpl, true).expect("clone succeeds");
+            assert_ne!(cloned, tpl);
+            let cloned_content = tree.template_contents(cloned).unwrap();
+            assert_ne!(cloned_content, content);
+            assert_eq!(tree.children(cloned_content).len(), 1);
+            assert_eq!(
+                tree.outer_html(cloned),
+                r#"<template id="t"><span>ok</span></template>"#
+            );
+        }
     }
 }

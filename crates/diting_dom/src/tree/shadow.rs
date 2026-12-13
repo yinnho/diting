@@ -301,11 +301,13 @@ impl DomTree {
             .and_then(|entry| entry.as_ref())
             .and_then(|entry| entry.parent)
             .or_else(|| inner.shadow_roots.get(&node).map(|root| root.host))
+            .or_else(|| inner.template_hosts_by_contents.get(&node).copied())
     }
 
     /// DOM insertion rejects a node when it is a host-including inclusive
     /// ancestor of the destination parent. Ordinary parent links are not enough
-    /// for this check because a ShadowRoot's parent is intentionally null.
+    /// for this check because a ShadowRoot's or `<template>` content fragment's
+    /// parent is intentionally null.
     pub(crate) fn would_create_host_including_cycle(
         inner: &DomTreeInner,
         parent: NodeId,
@@ -315,7 +317,16 @@ impl DomTree {
             .nodes
             .get(child.index())
             .and_then(|entry| entry.as_ref())
-            .is_some_and(|entry| entry.first_child.is_some())
+            .is_some_and(|entry| {
+                entry.first_child.is_some()
+                    || matches!(
+                        entry.data,
+                        super::NodeData::Element {
+                            template_contents: Some(_),
+                            ..
+                        }
+                    )
+            })
             || inner.shadow_roots_by_host.contains_key(&child);
         if !child_can_be_ancestor {
             return false;

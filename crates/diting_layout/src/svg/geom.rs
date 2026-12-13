@@ -151,7 +151,7 @@ pub(super) fn text_bbox(
     font_size: f32,
     bold: bool,
 ) -> [f32; 4] {
-    if font_size <= 0.0 || content.is_empty() {
+    if !font_size.is_finite() || font_size <= 0.0 || content.is_empty() {
         return [tx, ty, 0.0, 0.0];
     }
     let w = fonts.advance_width(content, font_size, bold, false, None);

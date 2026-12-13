@@ -255,9 +255,9 @@ pub const MAX_DECODED_PIXELS: u64 = 64 * 1024 * 1024;
 /// Per-side cap handed to zune-jpeg (its own header check).
 const MAX_JPEG_SIDE: usize = 16384;
 
-/// `true` when a `w × h` image fits the decode budget.
+/// `true` when a `w × h` image fits the decode budget (and has non-zero extent).
 fn dims_within_budget(w: u64, h: u64) -> bool {
-    w.checked_mul(h).is_some_and(|px| px <= MAX_DECODED_PIXELS)
+    w > 0 && h > 0 && w.checked_mul(h).is_some_and(|px| px <= MAX_DECODED_PIXELS)
 }
 
 /// Decode JPEG bytes to RGBA8 through zune-jpeg, mirroring image 0.25.10's
@@ -477,10 +477,19 @@ pub fn parse_srcset(srcset: &str) -> Vec<SrcsetCandidate> {
         let mut density = None;
         let mut width = None;
         if let Some(desc) = tokens.next() {
+            if tokens.next().is_some() {
+                continue; // multiple descriptors → entry invalid per HTML §4.8.4.3.9
+            }
             if let Some(n) = desc.strip_suffix('w') {
-                width = n.parse::<f32>().ok().filter(|w| w.is_finite() && *w > 0.0);
+                let Some(w) = n.parse::<f32>().ok().filter(|w| w.is_finite() && *w > 0.0) else {
+                    continue;
+                };
+                width = Some(w);
             } else if let Some(n) = desc.strip_suffix('x') {
-                density = n.parse::<f32>().ok().filter(|d| d.is_finite() && *d > 0.0);
+                let Some(d) = n.parse::<f32>().ok().filter(|d| d.is_finite() && *d > 0.0) else {
+                    continue;
+                };
+                density = Some(d);
             } else {
                 continue; // unknown descriptor unit → entry invalid per spec
             }
@@ -537,14 +546,14 @@ pub fn select_srcset_candidate(
             .filter(|c| c.density.unwrap_or(1.0) >= 1.0)
             .min_by(|a, b| {
                 a.density
-                    .partial_cmp(&b.density)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .unwrap_or(1.0)
+                    .total_cmp(&b.density.unwrap_or(1.0))
             })
             .or_else(|| {
                 candidates.iter().min_by(|a, b| {
                     a.density
-                        .partial_cmp(&b.density)
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .unwrap_or(1.0)
+                        .total_cmp(&b.density.unwrap_or(1.0))
                 })
             });
     }
@@ -978,5 +987,27 @@ mod tests {
             rects.len(),
             items.len()
         );
+    }
+
+    #[test]
+    fn zero_dim_images_rejected_and_srcset_invalid_descriptors_dropped() {
+        assert!(!dims_within_budget(0, 10));
+        assert!(!dims_within_budget(10, 0));
+        assert!(decode_bytes(&gif_bytes(0, 1)).is_none());
+        assert!(decode_bytes(&gif_bytes(1, 0)).is_none());
+
+        let parsed = parse_srcset("bad1.png -5w, bad2.png NaNx, bad3.png 1x 2x, good.png 2x");
+        assert_eq!(
+            parsed.len(),
+            1,
+            "invalid descriptors must be dropped: {parsed:?}"
+        );
+        assert_eq!(parsed[0].url, "good.png");
+        assert_eq!(parsed[0].density, Some(2.0));
+
+        // Implicit 1x (density: None) must compare as 1.0, not less than 0.5x.
+        let cands = parse_srcset("half.png 0.5x, bare.png, hi.png 2x");
+        let picked = select_srcset_candidate(&cands, 800.0).expect("picks 1x");
+        assert_eq!(picked.url, "bare.png");
     }
 }

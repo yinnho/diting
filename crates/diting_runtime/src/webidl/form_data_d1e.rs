@@ -73,25 +73,80 @@ fn form_data_coerce_val<'s>(
     Some(val.to_string(scope)?.into())
 }
 
+const MAX_FD_ENTRIES: usize = 65_536;
+const FD_DENSE_LIMIT: u32 = 4_096;
+
+/// Collect live `[name, value]` entries from FormData's `_d` array without
+/// iterating billions of holes or over-allocating if page JS mutated `_d.length`
+/// to a giant sparse value.
+fn fd_collect_entries<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    d: Local<'_, v8::Array>,
+) -> Vec<Local<'s, v8::Value>> {
+    let len = d.length();
+    if len <= FD_DENSE_LIMIT {
+        let mut out = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            if let Some(v) = d.get_index(scope, i) {
+                if !v.is_undefined() {
+                    out.push(v);
+                }
+            }
+        }
+        return out;
+    }
+    let Some(keys) = d.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) else {
+        return Vec::new();
+    };
+    let n = (keys.length() as usize).min(MAX_FD_ENTRIES);
+    let mut out = Vec::with_capacity(n.min(4_096));
+    for i in 0..n {
+        if (i & 1023) == 1023 && scope.is_execution_terminating() {
+            break;
+        }
+        let Some(k) = keys.get_index(scope, i as u32) else {
+            continue;
+        };
+        let ks = k.to_rust_string_lossy(scope);
+        let Ok(idx) = ks.parse::<u32>() else {
+            continue;
+        };
+        if idx >= len {
+            continue;
+        }
+        if let Some(v) = d.get_index(scope, idx) {
+            if !v.is_undefined() {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 fn clone_fd_pairs<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     src: Local<'_, v8::Array>,
 ) -> Local<'s, v8::Array> {
-    let len = src.length();
-    let out = v8::Array::new(scope, len as i32);
-    for i in 0..len {
-        if let Some(p_v) = src.get_index(scope, i) {
-            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
-                let k = p
-                    .get_index(scope, 0)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                let v = p
-                    .get_index(scope, 1)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                let pair = v8::Array::new_with_elements(scope, &[k, v]);
-                let _ = out.set_index(scope, i, pair.into());
-            }
+    let entries = fd_collect_entries(scope, src);
+    let out = v8::Array::new(scope, entries.len() as i32);
+    let mut out_i = 0u32;
+    for p_v in entries {
+        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+            let k = p
+                .get_index(scope, 0)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let v = p
+                .get_index(scope, 1)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let pair = v8::Array::new_with_elements(scope, &[k, v]);
+            let _ = out.set_index(scope, out_i, pair.into());
+            out_i += 1;
         }
+    }
+    if out_i < out.length() {
+        let lk = v8_str(scope, "length");
+        let lv = v8::Integer::new_from_unsigned(scope, out_i);
+        let _ = out.set(scope, lk.into(), lv.into());
     }
     out
 }
@@ -424,25 +479,23 @@ pub(super) unsafe extern "C" fn cb_fd_set(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    let len = d.length();
+    let entries = fd_collect_entries(scope, d);
     let mut replaced = false;
-    let mut kept = Vec::with_capacity(len as usize + 1);
-    for i in 0..len {
-        if let Some(p_v) = d.get_index(scope, i) {
-            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
-                if let Some(pk) = p.get_index(scope, 0) {
-                    if pk.to_rust_string_lossy(scope) == k_rs {
-                        if !replaced {
-                            let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
-                            kept.push(pair.into());
-                            replaced = true;
-                        }
-                        continue;
+    let mut kept = Vec::with_capacity(entries.len().min(4_096) + 1);
+    for p_v in entries {
+        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+            if let Some(pk) = p.get_index(scope, 0) {
+                if pk.to_rust_string_lossy(scope) == k_rs {
+                    if !replaced {
+                        let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
+                        kept.push(pair.into());
+                        replaced = true;
                     }
+                    continue;
                 }
             }
-            kept.push(p_v);
         }
+        kept.push(p_v);
     }
     if !replaced {
         let pair = v8::Array::new_with_elements(scope, &[k.into(), v]);
@@ -473,15 +526,13 @@ pub(super) unsafe extern "C" fn cb_fd_delete(info: *const FunctionCallbackInfo) 
         return;
     };
     let k_rs = ks.to_rust_string_lossy(scope);
-    let len = d.length();
-    let mut kept = Vec::new();
-    for i in 0..len {
-        if let Some(p_v) = d.get_index(scope, i) {
-            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
-                if let Some(pk) = p.get_index(scope, 0) {
-                    if pk.to_rust_string_lossy(scope) != k_rs {
-                        kept.push(p_v);
-                    }
+    let entries = fd_collect_entries(scope, d);
+    let mut kept = Vec::with_capacity(entries.len().min(4_096));
+    for p_v in entries {
+        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+            if let Some(pk) = p.get_index(scope, 0) {
+                if pk.to_rust_string_lossy(scope) != k_rs {
+                    kept.push(p_v);
                 }
             }
         }
@@ -511,15 +562,13 @@ pub(super) unsafe extern "C" fn cb_fd_get(info: *const FunctionCallbackInfo) {
         return;
     };
     let k_rs = ks.to_rust_string_lossy(scope);
-    for i in 0..d.length() {
-        if let Some(p_v) = d.get_index(scope, i) {
-            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
-                if let Some(pk) = p.get_index(scope, 0) {
-                    if pk.to_rust_string_lossy(scope) == k_rs {
-                        if let Some(pv) = p.get_index(scope, 1) {
-                            rv.set(pv);
-                            return;
-                        }
+    for p_v in fd_collect_entries(scope, d) {
+        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+            if let Some(pk) = p.get_index(scope, 0) {
+                if pk.to_rust_string_lossy(scope) == k_rs {
+                    if let Some(pv) = p.get_index(scope, 1) {
+                        rv.set(pv);
+                        return;
                     }
                 }
             }
@@ -545,14 +594,12 @@ pub(super) unsafe extern "C" fn cb_fd_get_all(info: *const FunctionCallbackInfo)
     };
     let k_rs = ks.to_rust_string_lossy(scope);
     let mut out = Vec::new();
-    for i in 0..d.length() {
-        if let Some(p_v) = d.get_index(scope, i) {
-            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
-                if let Some(pk) = p.get_index(scope, 0) {
-                    if pk.to_rust_string_lossy(scope) == k_rs {
-                        if let Some(pv) = p.get_index(scope, 1) {
-                            out.push(pv);
-                        }
+    for p_v in fd_collect_entries(scope, d) {
+        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+            if let Some(pk) = p.get_index(scope, 0) {
+                if pk.to_rust_string_lossy(scope) == k_rs {
+                    if let Some(pv) = p.get_index(scope, 1) {
+                        out.push(pv);
                     }
                 }
             }
@@ -577,14 +624,12 @@ pub(super) unsafe extern "C" fn cb_fd_has(info: *const FunctionCallbackInfo) {
         return;
     };
     let k_rs = ks.to_rust_string_lossy(scope);
-    for i in 0..d.length() {
-        if let Some(p_v) = d.get_index(scope, i) {
-            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
-                if let Some(pk) = p.get_index(scope, 0) {
-                    if pk.to_rust_string_lossy(scope) == k_rs {
-                        rv.set_bool(true);
-                        return;
-                    }
+    for p_v in fd_collect_entries(scope, d) {
+        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+            if let Some(pk) = p.get_index(scope, 0) {
+                if pk.to_rust_string_lossy(scope) == k_rs {
+                    rv.set_bool(true);
+                    return;
                 }
             }
         }
@@ -653,19 +698,16 @@ pub(super) unsafe extern "C" fn cb_fd_for_each(info: *const FunctionCallbackInfo
     let Some(d) = get_fd_array(scope, this) else {
         return;
     };
-    let len = d.length();
-    for i in 0..len {
-        if let Some(p_v) = d.get_index(scope, i) {
-            if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
-                let k = p
-                    .get_index(scope, 0)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                let v = p
-                    .get_index(scope, 1)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                if cb.call(scope, this_arg, &[v, k, this.into()]).is_none() {
-                    return;
-                }
+    for p_v in fd_collect_entries(scope, d) {
+        if let Ok(p) = Local::<v8::Object>::try_from(p_v) {
+            let k = p
+                .get_index(scope, 0)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let v = p
+                .get_index(scope, 1)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            if cb.call(scope, this_arg, &[v, k, this.into()]).is_none() {
+                return;
             }
         }
     }

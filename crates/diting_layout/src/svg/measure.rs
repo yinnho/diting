@@ -55,7 +55,9 @@ pub(super) fn lex_path(d: &str) -> Vec<Tok> {
         }
         let s: String = chars[start..i].iter().collect();
         if let Ok(v) = s.parse::<f32>() {
-            out.push(Tok::Num(v));
+            if v.is_finite() {
+                out.push(Tok::Num(v));
+            }
         }
         if i == start {
             i += 1; // unparseable junk: skip one char
@@ -571,27 +573,19 @@ pub fn build_path_measure(tag: &str, attr: &dyn Fn(&str) -> Option<String>) -> O
                     // Top edge → TR corner → right edge → BR corner → bottom →
                     // BL corner → left → TL corner (closes at the start point).
                     // Corner arcs are exact quarter-ellipse conics (Skia's own
-                    // rRect form) with the control at the cut-corner point.
+                    // rRect form) with the control at the outer rect corner.
                     segs.push(MeasSeg::Line([x + rx, y, x + w - rx, y]));
-                    segs.push(conic_seg(
-                        (x + w - rx, y),
-                        (x + w - rx, y + ry),
-                        (x + w, y + ry),
-                    ));
+                    segs.push(conic_seg((x + w - rx, y), (x + w, y), (x + w, y + ry)));
                     segs.push(MeasSeg::Line([x + w, y + ry, x + w, y + h - ry]));
                     segs.push(conic_seg(
                         (x + w, y + h - ry),
-                        (x + w - rx, y + h - ry),
+                        (x + w, y + h),
                         (x + w - rx, y + h),
                     ));
                     segs.push(MeasSeg::Line([x + w - rx, y + h, x + rx, y + h]));
-                    segs.push(conic_seg(
-                        (x + rx, y + h),
-                        (x + rx, y + h - ry),
-                        (x, y + h - ry),
-                    ));
+                    segs.push(conic_seg((x + rx, y + h), (x, y + h), (x, y + h - ry)));
                     segs.push(MeasSeg::Line([x, y + h - ry, x, y + ry]));
-                    segs.push(conic_seg((x, y + ry), (x + rx, y + ry), (x + rx, y)));
+                    segs.push(conic_seg((x, y + ry), (x, y), (x + rx, y)));
                 }
                 segs
             }
@@ -830,5 +824,24 @@ mod tests {
         // 0,0 → 60,0 = 60, then 60,0 → 60,30 = 30).
         let arc = measure("path", &[("d", "M 0 0 A 30 30 0 0 1 60 0 L 60 30")]).total();
         assert!((arc - 90.0).abs() < 1e-3, "arc {arc}");
+    }
+
+    #[test]
+    fn rounded_rect_point_at_bows_outward_and_overflow_path_stays_finite() {
+        let rr = measure("rect", &[("width", "100"), ("height", "50"), ("rx", "10")]);
+        // Top straight edge runs (10,0)->(90,0) of length 80; TR corner arc is
+        // ~15.607 long with midpoint at distance ~87.803 from start.
+        // Convex outer corner midpoint lies at (90 + 10*cos(45°), 10 - 10*sin(45°))
+        // ≈ (97.071, 2.929), NOT inverted inward at (92.929, 7.071).
+        let (mx, my) = rr.point_at(87.803);
+        assert!(
+            (mx - 97.071).abs() < 0.2 && (my - 2.929).abs() < 0.2,
+            "TR rounded corner midpoint bowed inward: ({mx}, {my})"
+        );
+        // Overflowing f32 exponent in path data must never inject Infinity/NaN.
+        let inf_path = measure("path", &[("d", "M 1e50 0 L 10 10")]);
+        assert!(inf_path.total().is_finite());
+        let (px, py) = inf_path.point_at(5.0);
+        assert!(px.is_finite() && py.is_finite());
     }
 }

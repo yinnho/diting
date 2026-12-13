@@ -533,10 +533,11 @@ unsafe extern "C" fn cb_sp_has(info: *const FunctionCallbackInfo) {
         .get(scope, pk.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        let kk = v8::String::new(scope, &kebab).unwrap();
-        if props.has(scope, kk.into()) == Some(true) {
-            rv.set(v8::Boolean::new(scope, true).into());
-            return;
+        if let Some(kk) = v8::String::new(scope, &kebab) {
+            if props.has(scope, kk.into()) == Some(true) {
+                rv.set(v8::Boolean::new(scope, true).into());
+                return;
+            }
         }
     }
     let global = scope.get_current_context().global(scope);
@@ -546,8 +547,9 @@ unsafe extern "C" fn cb_sp_has(info: *const FunctionCallbackInfo) {
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
     {
         let camel = kebab_to_camel(&ps);
-        let cs = v8::String::new(scope, &camel).unwrap();
-        if pset.has(scope, p) == Some(true) || pset.has(scope, cs.into()) == Some(true) {
+        let in_camel = v8::String::new(scope, &camel)
+            .is_some_and(|cs| pset.has(scope, cs.into()) == Some(true));
+        if pset.has(scope, p) == Some(true) || in_camel {
             rv.set(v8::Boolean::new(scope, true).into());
             return;
         }
@@ -574,14 +576,20 @@ unsafe extern "C" fn cb_sp_own_keys(info: *const FunctionCallbackInfo) {
         return;
     };
     sp_pull(scope, t);
+    const MAX_CSS_OWN_KEYS: u32 = 65_536;
     let lk = v8::String::new(scope, "length").unwrap();
     let n = t
         .get(scope, lk.into())
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(MAX_CSS_OWN_KEYS);
     let mut seen = std::collections::HashSet::with_capacity(CSS_PROPERTY_NAMES.len() + 16);
-    let mut names: Vec<String> = Vec::with_capacity(n as usize + CSS_PROPERTY_NAMES.len() + 16);
+    let mut names: Vec<String> =
+        Vec::with_capacity((n as usize).min(4_096) + CSS_PROPERTY_NAMES.len() + 16);
     for i in 0..n {
+        if (i & 1023) == 1023 && scope.is_execution_terminating() {
+            return;
+        }
         names.push(i.to_string());
     }
     let global = scope.get_current_context().global(scope);
@@ -590,7 +598,11 @@ unsafe extern "C" fn cb_sp_own_keys(info: *const FunctionCallbackInfo) {
         .get(scope, pnk.into())
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        for i in 0..arr.length() {
+        let arr_len = arr.length().min(MAX_CSS_OWN_KEYS);
+        for i in 0..arr_len {
+            if (i & 1023) == 1023 && scope.is_execution_terminating() {
+                return;
+            }
             if let Some(v) = arr.get_index(scope, i) {
                 let s = v.to_rust_string_lossy(scope);
                 if seen.insert(s.clone()) {
@@ -607,7 +619,11 @@ unsafe extern "C" fn cb_sp_own_keys(info: *const FunctionCallbackInfo) {
         if let Some(pkeys) =
             props.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
         {
-            for i in 0..pkeys.length() {
+            let pk_len = pkeys.length().min(MAX_CSS_OWN_KEYS);
+            for i in 0..pk_len {
+                if (i & 1023) == 1023 && scope.is_execution_terminating() {
+                    return;
+                }
                 if let Some(k) = pkeys.get_index(scope, i) {
                     let camel = kebab_to_camel(&k.to_rust_string_lossy(scope));
                     if seen.insert(camel.clone()) {
@@ -618,9 +634,12 @@ unsafe extern "C" fn cb_sp_own_keys(info: *const FunctionCallbackInfo) {
         }
     }
     let out = v8::Array::new(scope, names.len() as i32);
-    for (i, nm) in names.iter().enumerate() {
-        let s = v8::String::new(scope, nm).unwrap();
-        out.set_index(scope, i as u32, s.into());
+    let mut out_idx = 0u32;
+    for nm in &names {
+        if let Some(s) = v8::String::new(scope, nm) {
+            out.set_index(scope, out_idx, s.into());
+            out_idx += 1;
+        }
     }
     ReturnValue::from_function_callback_info(info).set(out.into());
 }
@@ -692,8 +711,7 @@ unsafe extern "C" fn cb_sp_gopd(info: *const FunctionCallbackInfo) {
         .get(scope, pk.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .map(|pr| {
-            let kk = v8::String::new(scope, &kebab).unwrap();
-            pr.has(scope, kk.into()) == Some(true)
+            v8::String::new(scope, &kebab).is_some_and(|kk| pr.has(scope, kk.into()) == Some(true))
         })
         .unwrap_or(false);
     let psk = v8::String::new(scope, "_CSS_PROP_SET").unwrap();
@@ -702,8 +720,9 @@ unsafe extern "C" fn cb_sp_gopd(info: *const FunctionCallbackInfo) {
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
         .map(|pset| {
             let camel = kebab_to_camel(&ps);
-            let cs = v8::String::new(scope, &camel).unwrap();
-            pset.has(scope, p) == Some(true) || pset.has(scope, cs.into()) == Some(true)
+            let in_camel = v8::String::new(scope, &camel)
+                .is_some_and(|cs| pset.has(scope, cs.into()) == Some(true));
+            pset.has(scope, p) == Some(true) || in_camel
         })
         .unwrap_or(false);
     if in_props || in_set {
@@ -1093,8 +1112,11 @@ unsafe extern "C" fn cb_css_font_family_canon(info: *const FunctionCallbackInfo)
     let mut rv = ReturnValue::from_function_callback_info(info);
     match canon_font_family(&v) {
         Some(s) => {
-            let js = v8::String::new(scope, &s).unwrap();
-            rv.set(js.into());
+            if let Some(js) = v8::String::new(scope, &s) {
+                rv.set(js.into());
+            } else {
+                rv.set(v8::null(scope).into());
+            }
         }
         None => rv.set(v8::null(scope).into()),
     }

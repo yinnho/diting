@@ -572,25 +572,27 @@ pub(super) fn idb_deserialize_value<'s>(
                     .unwrap_or_default();
                 let bytes = decode_base64_clean(&b64);
                 let ab = make_ab_from_bytes(scope, &bytes);
-                let u8a = v8::Uint8Array::new(scope, ab, 0, bytes.len()).unwrap();
-                let parts = v8::Array::new(scope, 1);
-                parts.set_index(scope, 0, u8a.into());
-                let nm = node
-                    .get_index(scope, 2)
-                    .unwrap_or_else(|| v8_str(scope, "").into());
-                let tp = node
-                    .get_index(scope, 3)
-                    .unwrap_or_else(|| v8_str(scope, "").into());
-                let lm = node
-                    .get_index(scope, 4)
-                    .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-                let opts = v8::Object::new(scope);
-                set_prop(scope, opts, "type", tp);
-                set_prop(scope, opts, "lastModified", lm);
-                get_prop(scope, global, "File")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    .and_then(|c| c.new_instance(scope, &[parts.into(), nm, opts.into()]))
-                    .map(Into::into)
+                let u8a_opt = v8::Uint8Array::new(scope, ab, 0, bytes.len());
+                u8a_opt.and_then(|u8a| {
+                    let parts = v8::Array::new(scope, 1);
+                    parts.set_index(scope, 0, u8a.into());
+                    let nm = node
+                        .get_index(scope, 2)
+                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let tp = node
+                        .get_index(scope, 3)
+                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let lm = node
+                        .get_index(scope, 4)
+                        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+                    let opts = v8::Object::new(scope);
+                    set_prop(scope, opts, "type", tp);
+                    set_prop(scope, opts, "lastModified", lm);
+                    get_prop(scope, global, "File")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        .and_then(|c| c.new_instance(scope, &[parts.into(), nm, opts.into()]))
+                        .map(Into::into)
+                })
             }
             "bl" => {
                 let b64 = node
@@ -599,18 +601,20 @@ pub(super) fn idb_deserialize_value<'s>(
                     .unwrap_or_default();
                 let bytes = decode_base64_clean(&b64);
                 let ab = make_ab_from_bytes(scope, &bytes);
-                let u8a = v8::Uint8Array::new(scope, ab, 0, bytes.len()).unwrap();
-                let parts = v8::Array::new(scope, 1);
-                parts.set_index(scope, 0, u8a.into());
-                let tp = node
-                    .get_index(scope, 2)
-                    .unwrap_or_else(|| v8_str(scope, "").into());
-                let opts = v8::Object::new(scope);
-                set_prop(scope, opts, "type", tp);
-                get_prop(scope, global, "Blob")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    .and_then(|c| c.new_instance(scope, &[parts.into(), opts.into()]))
-                    .map(Into::into)
+                let u8a_opt = v8::Uint8Array::new(scope, ab, 0, bytes.len());
+                u8a_opt.and_then(|u8a| {
+                    let parts = v8::Array::new(scope, 1);
+                    parts.set_index(scope, 0, u8a.into());
+                    let tp = node
+                        .get_index(scope, 2)
+                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let opts = v8::Object::new(scope);
+                    set_prop(scope, opts, "type", tp);
+                    get_prop(scope, global, "Blob")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        .and_then(|c| c.new_instance(scope, &[parts.into(), opts.into()]))
+                        .map(Into::into)
+                })
             }
             "dt" => {
                 let ms = node

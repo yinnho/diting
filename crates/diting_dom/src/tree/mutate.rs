@@ -41,6 +41,7 @@ impl DomTree {
             if !parent_exists
                 || !child_exists
                 || inner.shadow_roots.contains_key(&child_id)
+                || inner.template_hosts_by_contents.contains_key(&child_id)
                 || Self::would_create_host_including_cycle(&inner, parent_id, child_id)
             {
                 return;
@@ -129,6 +130,9 @@ impl DomTree {
                 .is_some_and(Option::is_some);
             if !new_exists
                 || inner.shadow_roots.contains_key(&new_sibling_id)
+                || inner
+                    .template_hosts_by_contents
+                    .contains_key(&new_sibling_id)
                 || Self::would_create_host_including_cycle(&inner, parent_id, new_sibling_id)
             {
                 return;
@@ -186,9 +190,13 @@ impl DomTree {
     pub fn detach(&self, node_id: NodeId) {
         let mut inner = self.inner.borrow_mut();
 
-        // The document and registered shadow roots have no ordinary parent and
-        // cannot be detached through light-tree mutation APIs.
-        if node_id == inner.document || inner.shadow_roots.contains_key(&node_id) {
+        // The document, registered shadow roots, and template contents
+        // fragments have no ordinary parent and cannot be detached through
+        // light-tree mutation APIs.
+        if node_id == inner.document
+            || inner.shadow_roots.contains_key(&node_id)
+            || inner.template_hosts_by_contents.contains_key(&node_id)
+        {
             return;
         }
 
@@ -358,9 +366,9 @@ impl DomTree {
             inner.id_index.remove(&id_str);
         }
 
-        // Remove both shadow-registry directions before freeing any arena
-        // slot. Otherwise a reused NodeId could inherit an old host/root
-        // relationship.
+        // Remove both shadow-registry and template-host directions before
+        // freeing any arena slot. Otherwise a reused NodeId could inherit an
+        // old host/root relationship.
         for &id in &nodes_to_remove {
             if let Some(root) = inner.shadow_roots.remove(&id) {
                 inner.shadow_root_flags.remove(&id);
@@ -371,6 +379,22 @@ impl DomTree {
             if let Some(root_id) = inner.shadow_roots_by_host.remove(&id) {
                 inner.shadow_roots.remove(&root_id);
                 inner.shadow_root_flags.remove(&root_id);
+            }
+            inner.template_hosts_by_contents.remove(&id);
+            let owned_contents = inner
+                .nodes
+                .get(id.index())
+                .and_then(|n| n.as_ref())
+                .and_then(|node| match &node.data {
+                    super::NodeData::Element {
+                        template_contents, ..
+                    } => *template_contents,
+                    _ => None,
+                });
+            if let Some(contents_id) = owned_contents {
+                if inner.template_hosts_by_contents.get(&contents_id) == Some(&id) {
+                    inner.template_hosts_by_contents.remove(&contents_id);
+                }
             }
         }
 

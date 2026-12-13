@@ -1256,6 +1256,11 @@ pub fn paint_svg(
     dy: f32,
     alpha: f32,
 ) {
+    let alpha = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        return;
+    };
     // Straight-alpha source-over throughout, so folding the group opacity
     // into each op color composites the whole subtree at once.
     let col = |c: [u8; 4]| -> [u8; 4] {
@@ -1265,7 +1270,16 @@ pub fn paint_svg(
             [c[0], c[1], c[2], (c[3] as f32 * alpha).round() as u8]
         }
     };
-    if rect.width <= 0.0 || rect.height <= 0.0 || render.ops.is_empty() {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !dx.is_finite()
+        || !dy.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || render.ops.is_empty()
+    {
         return;
     }
     let (bx, by) = (rect.x - dx, rect.y - dy);
@@ -1284,6 +1298,9 @@ pub fn paint_svg(
         }
         None => (render.user_scale, 0.0, 0.0, bx, by),
     };
+    if !s.is_finite() || s <= 0.0 || !ox.is_finite() || !oy.is_finite() {
+        return;
+    }
     let map = |p: (f32, f32)| (ox + (p.0 - vbx) * s, oy + (p.1 - vby) * s);
 
     out.push_clip(
@@ -1332,10 +1349,14 @@ pub fn paint_svg(
                 color,
             } => {
                 let fs = font_size * s;
-                if fs < 1.0 {
+                if !fs.is_finite() || fs < 1.0 {
                     continue;
                 }
+                let fs = fs.min(512.0);
                 let (sx, sy) = map((*x, *y));
+                if !sx.is_finite() || !sy.is_finite() {
+                    continue;
+                }
                 // `normal` line height from the face metrics (#16), not a
                 // flat 1.2× — multi-line <text> pitch follows the real font.
                 let r = fonts.rasterize(
@@ -2013,5 +2034,25 @@ mod tests {
             None,
         );
         crate::paint::execute_band(&items, &fonts, &mut c, 0.0, 0.0);
+
+        // 7. Extreme scale SVG <text> and non-finite Rect/alpha must not OOM or panic.
+        let huge_text = compile_of(
+            r#"<svg viewBox="0 0 1 1"><g transform="scale(1e6)"><text font-size="1000">Hi</text></g></svg>"#,
+        );
+        paint_svg(&huge_text, &rect, &fonts, &mut c, 0.0, 0.0, 1.0);
+        paint_svg(
+            &huge_text,
+            &Rect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            &fonts,
+            &mut c,
+            0.0,
+            0.0,
+            f32::NAN,
+        );
     }
 }

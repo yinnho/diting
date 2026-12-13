@@ -101,14 +101,7 @@ impl TreeSink for DomTree {
 
         if flags.template {
             let template_doc = self.new_node(NodeData::DocumentFragment);
-            self.with_node_mut(id, |node| {
-                if let NodeData::Element {
-                    template_contents, ..
-                } = &mut node.data
-                {
-                    *template_contents = Some(template_doc);
-                }
-            });
+            self.set_template_contents(id, template_doc);
         }
 
         id

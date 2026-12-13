@@ -2616,3 +2616,80 @@ async fn round35_webidl_infinite_iterators_sparse_adopted_sheets_and_nv12_crop()
     assert_eq!(v["adoptedCleared"], true, "{v}");
     assert_eq!(v["nv12Uv"], serde_json::json!([77, 88]), "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
+    let mut rt = setup_runtime("<!doctype html><html><body><div id='d'></div></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"() => {
+                // 1. <template> host-including cycle must not hang/OOM cloneNode(true).
+                const t = document.createElement('template');
+                t.content.appendChild(document.createElement('span'));
+                t.content.appendChild(t);
+                const tc = t.cloneNode(true);
+                const tplCloneChildren = tc.content.childNodes.length;
+
+                // 2. CSSStyleDeclaration ownKeys trap must not OOM on huge length or _CSS_PROPERTY_NAMES.
+                const div = document.getElementById('d');
+                div.style.color = 'red';
+                const origLenDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'length');
+                let ownKeysLen = 0;
+                try {
+                    Object.defineProperty(CSSStyleDeclaration.prototype, 'length', {
+                        configurable: true,
+                        get() { return 0x7FFFFFFF; },
+                    });
+                    ownKeysLen = Object.keys(div.style).length;
+                } finally {
+                    if (origLenDesc) Object.defineProperty(CSSStyleDeclaration.prototype, 'length', origLenDesc);
+                }
+
+                // 3. FormData with mutated sparse _d.length must not OOM or hang.
+                const fd = new FormData();
+                fd.append('a', '1');
+                fd._d.length = 0x7FFFFFFF;
+                fd.set('b', '2');
+                const fdGetA = fd.get('a');
+                const fdHasB = fd.has('b');
+                fd.delete('a');
+                const fdHasAAfter = fd.has('a');
+
+                // 4. op_canvas_store overflow dimensions & op_canvas_text NaN size must not panic.
+                let storeRes = false;
+                if (typeof _OPS === 'object' && typeof _OPS.op_canvas_store === 'function') {
+                    storeRes = _OPS.op_canvas_store(1, 0xFFFFFFFF, 0xFFFFFFFF, new Uint8Array(0));
+                }
+                let textTileEmpty = true;
+                if (typeof _OPS === 'object' && typeof _OPS.op_canvas_text === 'function') {
+                    const tile = _OPS.op_canvas_text('hi', NaN, false, false, new Uint8Array([0, 0, 0, 255]));
+                    textTileEmpty = tile.width === 0 && tile.height === 0;
+                }
+
+                return JSON.stringify({
+                    tplCloneChildren,
+                    ownKeysCapped: ownKeysLen > 0 && ownKeysLen <= 70000,
+                    fdGetA,
+                    fdHasB,
+                    fdHasAAfter,
+                    storeRes,
+                    textTileEmpty,
+                });
+            }"#,
+            None,
+            &[],
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["tplCloneChildren"], 1, "{v}");
+    assert_eq!(v["ownKeysCapped"], true, "{v}");
+    assert_eq!(v["fdGetA"], "1", "{v}");
+    assert_eq!(v["fdHasB"], true, "{v}");
+    assert_eq!(v["fdHasAAfter"], false, "{v}");
+    assert_eq!(v["storeRes"], false, "{v}");
+    assert_eq!(v["textTileEmpty"], true, "{v}");
+}

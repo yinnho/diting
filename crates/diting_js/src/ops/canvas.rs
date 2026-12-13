@@ -687,7 +687,13 @@ pub(crate) fn op_canvas_store(
     #[buffer] rgba: &[u8],
 ) -> bool {
     use diting_layout::DecodedImage;
-    if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return false;
+    };
+    if width == 0 || height == 0 || rgba.len() != expected {
         return false;
     }
     let gs = state.borrow::<SharedState>().clone();
@@ -759,7 +765,7 @@ pub(crate) fn canvas_text_tile(
     mono: bool,
     rgba: [u8; 4],
 ) -> CanvasTextTile {
-    if text.is_empty() {
+    if text.is_empty() || !size.is_finite() || size <= 0.0 {
         return CanvasTextTile {
             width: 0,
             height: 0,

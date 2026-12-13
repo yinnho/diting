@@ -4,7 +4,18 @@
 //! another tree. Shadow roots are not cloned; template contents are a
 //! separate document node and get their own copy.
 
+use std::collections::HashSet;
+
 use super::{DomTree, NodeData, NodeId};
+
+fn take_template_contents(data: &mut NodeData) -> Option<NodeId> {
+    match data {
+        NodeData::Element {
+            template_contents, ..
+        } => template_contents.take(),
+        _ => None,
+    }
+}
 
 impl DomTree {
     /// Clone one node within this tree without attaching the clone.
@@ -21,19 +32,26 @@ impl DomTree {
         if self.is_shadow_root(source_node_id) {
             return None;
         }
-        let source_data = self.get_node(source_node_id)?.data;
+        let mut source_data = self.get_node(source_node_id)?.data;
+        let root_contents = take_template_contents(&mut source_data);
         let cloned_root = self.new_node(source_data);
+        let mut visited: HashSet<NodeId> = HashSet::new();
+        visited.insert(source_node_id);
         let mut stack = Vec::new();
-        self.prepare_cloned_children(source_node_id, cloned_root, deep, &mut stack);
+        self.prepare_cloned_children(source_node_id, root_contents, cloned_root, deep, &mut stack);
 
         while let Some((dest_parent, source_node)) = stack.pop() {
-            let source_data = match self.get_node(source_node) {
+            if !visited.insert(source_node) {
+                continue;
+            }
+            let mut source_data = match self.get_node(source_node) {
                 Some(node) => node.data,
                 None => continue,
             };
+            let src_contents = take_template_contents(&mut source_data);
             let cloned_node = self.new_node(source_data);
             self.append_child(dest_parent, cloned_node);
-            self.prepare_cloned_children(source_node, cloned_node, true, &mut stack);
+            self.prepare_cloned_children(source_node, src_contents, cloned_node, true, &mut stack);
         }
 
         Some(cloned_root)
@@ -42,29 +60,14 @@ impl DomTree {
     fn prepare_cloned_children(
         &self,
         source_node: NodeId,
+        source_contents: Option<NodeId>,
         cloned_node: NodeId,
         deep: bool,
         stack: &mut Vec<(NodeId, NodeId)>,
     ) {
-        let source_contents = self
-            .with_node(source_node, |node| match &node.data {
-                NodeData::Element {
-                    template_contents, ..
-                } => *template_contents,
-                _ => None,
-            })
-            .flatten();
-
         if let Some(source_contents) = source_contents {
             let cloned_contents = self.new_node(NodeData::DocumentFragment);
-            self.with_node_mut(cloned_node, |node| {
-                if let NodeData::Element {
-                    template_contents, ..
-                } = &mut node.data
-                {
-                    *template_contents = Some(cloned_contents);
-                }
-            });
+            self.set_template_contents(cloned_node, cloned_contents);
             if deep {
                 for child in self.children(source_contents).into_iter().rev() {
                     stack.push((cloned_contents, child));
@@ -114,15 +117,20 @@ impl DomTree {
         // deeply nested source tree cannot overflow the thread stack. Children
         // are pushed in reverse so they are appended in document order.
         let mut imported_root = None;
+        let mut visited: HashSet<NodeId> = HashSet::new();
         let mut stack = vec![(parent_id, source_node_id)];
         while let Some((dest_parent, src_id)) = stack.pop() {
-            let node_data = {
+            if !visited.insert(src_id) {
+                continue;
+            }
+            let mut node_data = {
                 let source_inner = source.inner.borrow();
                 match source_inner.nodes.get(src_id.index()) {
                     Some(Some(node)) => node.data.clone(),
                     _ => continue,
                 }
             };
+            let src_contents = take_template_contents(&mut node_data);
 
             let new_id = self.new_node(node_data);
             self.append_child(dest_parent, new_id);
@@ -133,35 +141,13 @@ impl DomTree {
 
             // A <template>'s children hang off a separate contents document, so
             // the child walk below never reaches them. Worse, the cloned data
-            // carries the *source* tree's contents NodeId, which here indexes
+            // carried the *source* tree's contents NodeId, which here indexes
             // whatever unrelated node occupies that slot. Allocate a real
             // contents node and queue the source contents' children into it, so
             // the reference is remapped rather than left dangling.
-            let src_contents = {
-                let inner = self.inner.borrow();
-                match inner.nodes.get(new_id.index()).and_then(|n| n.as_ref()) {
-                    Some(node) => match &node.data {
-                        NodeData::Element {
-                            template_contents, ..
-                        } => *template_contents,
-                        _ => None,
-                    },
-                    None => None,
-                }
-            };
             if let Some(src_contents) = src_contents {
                 let dest_contents = self.new_node(NodeData::DocumentFragment);
-                {
-                    let mut inner = self.inner.borrow_mut();
-                    if let Some(Some(node)) = inner.nodes.get_mut(new_id.index()) {
-                        if let NodeData::Element {
-                            template_contents, ..
-                        } = &mut node.data
-                        {
-                            *template_contents = Some(dest_contents);
-                        }
-                    }
-                }
+                self.set_template_contents(new_id, dest_contents);
                 for child_id in source.children(src_contents).into_iter().rev() {
                     stack.push((dest_contents, child_id));
                 }

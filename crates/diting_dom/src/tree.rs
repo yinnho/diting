@@ -295,6 +295,10 @@ pub(crate) struct DomTreeInner {
     pub(crate) shadow_root_flags: HashMap<NodeId, ShadowRootFlags>,
     pub(crate) manual_slot_assignments: HashMap<NodeId, Vec<NodeId>>,
     shadow_roots_by_host: HashMap<NodeId, NodeId>,
+    /// Reverse index from `<template>`'s `template_contents` DocumentFragment
+    /// back to its host `<template>` element (WHATWG DOM §4.2.4 host-including
+    /// ancestor check: prevents `t.content.appendChild(t)` cycles).
+    pub(crate) template_hosts_by_contents: HashMap<NodeId, NodeId>,
     // Whether the document was parsed in (full) quirks mode; quirks makes CSS
     // class/id selectors ASCII-case-insensitive.
     pub(crate) quirks: bool,
@@ -417,6 +421,7 @@ impl DomTree {
                 shadow_root_flags: HashMap::new(),
                 manual_slot_assignments: HashMap::new(),
                 shadow_roots_by_host: HashMap::new(),
+                template_hosts_by_contents: HashMap::new(),
                 quirks: false,
                 scripting_enabled: true,
                 focused_node: None,

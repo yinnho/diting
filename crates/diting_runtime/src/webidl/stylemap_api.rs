@@ -348,9 +348,10 @@ fn write_attr(
         .get(scope, sk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        let a0 = v8::String::new(scope, "style").unwrap();
-        let a1 = v8::String::new(scope, &joined).unwrap();
-        let _ = f.call(scope, el.into(), &[a0.into(), a1.into()]);
+        if let Some(a1) = v8::String::new(scope, &joined) {
+            let a0 = v8::String::new(scope, "style").unwrap();
+            let _ = f.call(scope, el.into(), &[a0.into(), a1.into()]);
+        }
     }
 }
 
@@ -363,9 +364,12 @@ fn parse_decls<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Local<'s, v8
         let k = part[..idx].trim();
         let v = part[idx + 1..].trim();
         if !k.is_empty() {
-            let ks = v8::String::new(scope, &k.to_lowercase()).unwrap();
-            let vs = v8::String::new(scope, v).unwrap();
-            let _ = map.set(scope, ks.into(), vs.into());
+            if let (Some(ks), Some(vs)) = (
+                v8::String::new(scope, &k.to_lowercase()),
+                v8::String::new(scope, v),
+            ) {
+                let _ = map.set(scope, ks.into(), vs.into());
+            }
         }
     }
     map

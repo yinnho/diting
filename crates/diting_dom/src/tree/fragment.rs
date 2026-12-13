@@ -32,6 +32,39 @@ impl DomTree {
         doc
     }
 
+    /// Bind `contents_id` as the `template_contents` DocumentFragment of
+    /// `host_id` and record the reverse host edge for cycle detection.
+    pub(crate) fn set_template_contents(&self, host_id: NodeId, contents_id: NodeId) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let mut prev_contents = None;
+        let bound = if let Some(Some(node)) = inner.nodes.get_mut(host_id.index()) {
+            if let NodeData::Element {
+                template_contents, ..
+            } = &mut node.data
+            {
+                prev_contents = template_contents.replace(contents_id);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if bound {
+            if let Some(old) = prev_contents {
+                if old != contents_id
+                    && inner.template_hosts_by_contents.get(&old) == Some(&host_id)
+                {
+                    inner.template_hosts_by_contents.remove(&old);
+                }
+            }
+            inner
+                .template_hosts_by_contents
+                .insert(contents_id, host_id);
+        }
+        bound
+    }
+
     /// Return the template contents document for a `<template>` element,
     /// allocating one on demand for created templates — `.content` must be
     /// usable whether or not the parser pre-created it.
@@ -56,16 +89,7 @@ impl DomTree {
         // Borrow released above: `new_node` takes its own mutable borrow.
         // Matches what the tree sink allocates for a parsed template.
         let contents = self.new_node(NodeData::DocumentFragment);
-        let mut inner = self.inner.borrow_mut();
-        if let Some(Some(node)) = inner.nodes.get_mut(node_id.index()) {
-            if let NodeData::Element {
-                template_contents, ..
-            } = &mut node.data
-            {
-                *template_contents = Some(contents);
-                return Some(contents);
-            }
-        }
-        None
+        self.set_template_contents(node_id, contents)
+            .then_some(contents)
     }
 }

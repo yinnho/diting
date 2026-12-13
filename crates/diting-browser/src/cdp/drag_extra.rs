@@ -539,15 +539,24 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
             "name": name,
             "children": children,
         }))
-    } else {
+    } else if meta.is_file() {
+        use std::io::Read as _;
         if budget.files >= MAX_DRAG_FS_FILES {
             return None;
         }
         let file_len = usize::try_from(meta.len()).ok()?;
-        if budget.bytes.saturating_add(file_len) > MAX_DRAG_FS_BYTES {
+        let remaining = MAX_DRAG_FS_BYTES.checked_sub(budget.bytes)?;
+        if file_len > remaining {
             return None;
         }
-        let bytes = std::fs::read(path).ok()?;
+        let file = std::fs::File::open(path).ok()?;
+        let mut bytes = Vec::with_capacity(file_len.min(65_536));
+        file.take(remaining.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > remaining {
+            return None;
+        }
         budget.files += 1;
         budget.bytes = budget.bytes.saturating_add(bytes.len());
         let last_modified = meta
@@ -565,6 +574,8 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
             obj["lastModified"] = json!(lm);
         }
         Some(obj)
+    } else {
+        None
     }
 }
 
@@ -690,4 +701,16 @@ pub(super) async fn handle_drag(
         .await;
     }
     Ok(ack(id, session))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_fs_entry_rejects_non_regular_device_files() {
+        // /dev/zero has meta.len() == 0 and is_dir() == false; reading it
+        // without checking meta.is_file() + Read::take hangs until OOM.
+        assert!(read_fs_entry(Path::new("/dev/zero")).is_none());
+    }
 }
