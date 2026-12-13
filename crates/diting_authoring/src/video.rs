@@ -322,6 +322,17 @@ fn parse_srt_timestamp(s: &str) -> Option<f64> {
     let h: f64 = h.parse().ok()?;
     let m: f64 = m.parse().ok()?;
     let sec: f64 = sec.parse().ok()?;
+    if !h.is_finite()
+        || !m.is_finite()
+        || !sec.is_finite()
+        || !ms.is_finite()
+        || h < 0.0
+        || m < 0.0
+        || sec < 0.0
+        || ms < 0.0
+    {
+        return None;
+    }
     Some(h * 3600.0 + m * 60.0 + sec + ms / 1000.0)
 }
 
@@ -1737,6 +1748,9 @@ html,body{margin:0;padding:0;width:800px;height:450px;background:#ffffff}
         assert_eq!(hs.cues[0].text, "hello");
         assert_eq!(hs.cues[1].start, 2.0);
         assert!(Hardsub::parse("1\n00:00:05,000 --> 00:00:05,000\nx\n").is_empty());
+        assert_eq!(parse_srt_timestamp("NaN:00:00,000"), None);
+        assert_eq!(parse_srt_timestamp("inf:00:00,000"), None);
+        assert_eq!(parse_srt_timestamp("-01:00:00,000"), None);
     }
 
     /// The burn pass itself, pixel-level: on a flat dark frame the cue draws

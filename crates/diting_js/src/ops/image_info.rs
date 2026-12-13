@@ -56,10 +56,16 @@ pub(super) fn image_header_dimensions(b: &[u8]) -> Option<(u32, u32)> {
                 i += 2; // standalone, no length payload
                 continue;
             }
+            if marker == 0xD9 || marker == 0xDA {
+                return None; // EOI or SOS (entropy-coded scan follows; SOF must precede SOS)
+            }
             if i + 4 > b.len() {
                 return None;
             }
             let seg_len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+            if seg_len < 2 {
+                return None; // JPEG segment length includes the 2-byte length field itself
+            }
             let is_sof = (0xC0..=0xCF).contains(&marker)
                 && marker != 0xC4 // DHT
                 && marker != 0xC8 // JPG (reserved)
@@ -101,4 +107,26 @@ pub(super) fn image_header_dimensions(b: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_rejects_zero_length_segment_and_stops_at_sos() {
+        // Malformed APP0 with seg_len=0 followed by fake SOF bytes inside the length field.
+        let bad_len = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00,
+            0x20,
+        ];
+        assert_eq!(image_header_dimensions(&bad_len), None);
+
+        // SOS marker before any SOF must stop scanning instead of reading scan data as SOF.
+        let after_sos = [
+            0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00,
+            0x20,
+        ];
+        assert_eq!(image_header_dimensions(&after_sos), None);
+    }
 }

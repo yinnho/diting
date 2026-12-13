@@ -18,6 +18,10 @@ use tokio::sync::{mpsc, oneshot};
 use super::ops::SharedState;
 
 const SSE_STREAM_CAP: usize = 16;
+const SSE_INBOUND_CAP: usize = 512;
+const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+const SSE_MAX_REDIRECTS: usize = 20;
 
 pub(crate) enum SseInbound {
     Open,
@@ -62,7 +66,7 @@ impl SseInbound {
 }
 
 pub(crate) struct SseConn {
-    pub inbound: Rc<RefCell<mpsc::UnboundedReceiver<SseInbound>>>,
+    pub inbound: Rc<RefCell<mpsc::Receiver<SseInbound>>>,
     pub abort_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -82,9 +86,11 @@ struct SseParser {
     saw_cr: bool,
     event_name: String,
     data_lines: Vec<String>,
+    data_bytes: usize,
     last_id: String,
     retry_ms: Option<u64>,
     bom_checked: bool,
+    overflowed: bool,
 }
 
 impl SseParser {
@@ -95,15 +101,23 @@ impl SseParser {
             saw_cr: false,
             event_name: String::new(),
             data_lines: Vec::new(),
+            data_bytes: 0,
             last_id: initial_last_id,
             retry_ms: None,
             bom_checked: false,
+            overflowed: false,
         }
     }
 
-    fn feed_bytes(&mut self, chunk: &[u8], out: &mut Vec<SseInbound>) {
+    /// Feed raw bytes from the HTTP stream. Returns `false` if a line or
+    /// accumulated event exceeded the safety cap (caller must terminate with
+    /// a fatal error instead of growing host memory without bound).
+    fn feed_bytes(&mut self, chunk: &[u8], out: &mut Vec<SseInbound>) -> bool {
+        if self.overflowed {
+            return false;
+        }
         if chunk.is_empty() {
-            return;
+            return true;
         }
         let mut bytes = if self.utf8_carry.is_empty() {
             chunk.to_vec()
@@ -113,8 +127,15 @@ impl SseParser {
             merged
         };
         if !self.bom_checked {
+            const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+            if bytes.len() < BOM.len() && BOM.starts_with(&bytes) {
+                // Hold back a 1- or 2-byte prefix of a split UTF-8 BOM until
+                // the rest arrives so it isn't leaked into the first field name.
+                self.utf8_carry = bytes;
+                return true;
+            }
             self.bom_checked = true;
-            if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            if bytes.starts_with(&BOM) {
                 bytes.drain(..3);
             }
         }
@@ -153,23 +174,32 @@ impl SseParser {
             }
             if ch == '\r' {
                 self.saw_cr = true;
-                self.finish_line(out);
+                if !self.finish_line(out) {
+                    return false;
+                }
             } else if ch == '\n' {
-                self.finish_line(out);
+                if !self.finish_line(out) {
+                    return false;
+                }
             } else {
+                if self.line_buf.len().saturating_add(ch.len_utf8()) > MAX_SSE_LINE_BYTES {
+                    self.overflowed = true;
+                    return false;
+                }
                 self.line_buf.push(ch);
             }
         }
+        true
     }
 
-    fn finish_line(&mut self, out: &mut Vec<SseInbound>) {
+    fn finish_line(&mut self, out: &mut Vec<SseInbound>) -> bool {
         let line = std::mem::take(&mut self.line_buf);
         if line.is_empty() {
             self.dispatch(out);
-            return;
+            return true;
         }
         if line.starts_with(':') {
-            return;
+            return true;
         }
         let (field, mut val) = match line.find(':') {
             Some(idx) => (&line[..idx], &line[idx + 1..]),
@@ -180,7 +210,14 @@ impl SseParser {
         }
         match field {
             "event" => self.event_name = val.to_string(),
-            "data" => self.data_lines.push(val.to_string()),
+            "data" => {
+                self.data_bytes = self.data_bytes.saturating_add(val.len()).saturating_add(1);
+                if self.data_bytes > MAX_SSE_EVENT_BYTES {
+                    self.overflowed = true;
+                    return false;
+                }
+                self.data_lines.push(val.to_string());
+            }
             "id" if !val.contains('\0') => self.last_id = val.to_string(),
             "retry" if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) => {
                 if let Ok(ms) = val.parse::<u64>() {
@@ -189,9 +226,11 @@ impl SseParser {
             }
             _ => {}
         }
+        true
     }
 
     fn dispatch(&mut self, out: &mut Vec<SseInbound>) {
+        self.data_bytes = 0;
         if self.data_lines.is_empty() {
             self.event_name.clear();
             return;
@@ -212,6 +251,17 @@ impl SseParser {
     }
 }
 
+async fn send_inbound(
+    in_tx: &mpsc::Sender<SseInbound>,
+    abort_rx: &mut oneshot::Receiver<()>,
+    ev: SseInbound,
+) -> bool {
+    tokio::select! {
+        _ = &mut *abort_rx => false,
+        res = in_tx.send(ev) => res.is_ok(),
+    }
+}
+
 pub(crate) async fn op_sse_open_body(
     gs_cell: SharedState,
     url: String,
@@ -228,7 +278,7 @@ pub(crate) async fn op_sse_open_body(
     if let Err(e) = super::ops::validate_fetch_url(&parsed) {
         return sse_err_json(&e, true);
     }
-    let (proxy_url, cookie_header) = {
+    let (http_client, cookie_jar, doc_parsed, blocked_urls) = {
         let gs = gs_cell.borrow();
         if let Some(pattern) = gs
             .blocked_urls
@@ -242,41 +292,25 @@ pub(crate) async fn op_sse_open_body(
             return sse_err_json("too many open EventSource connections", true);
         }
         let doc_url_str = gs.document.url();
-        let doc_parsed = url::Url::parse(&doc_url_str).ok();
-        let same_origin = doc_parsed
-            .as_ref()
-            .is_some_and(|d| d.origin() == parsed.origin());
-        let cookie = if with_credentials || same_origin {
-            let cross_site = doc_parsed
-                .as_ref()
-                .is_some_and(|d| !diting_net::site::is_same_site(d, &parsed));
-            let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
-            gs.cookie_jar
-                .as_ref()
-                .map(|j| j.get_cookie_header_for(&parsed, &send_ctx))
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
         (
-            gs.http_client
-                .as_ref()
-                .and_then(|c| c.proxy_url().map(str::to_string)),
-            cookie,
+            gs.http_client.clone(),
+            gs.cookie_jar.clone(),
+            url::Url::parse(&doc_url_str).ok(),
+            gs.blocked_urls.clone(),
         )
     };
 
-    let client = match super::ops::cached_request_client(proxy_url.as_deref()) {
-        Ok(c) => c,
-        Err(e) => return sse_err_json(&e, false),
-    };
-
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<SseInbound>();
+    let (in_tx, in_rx) = mpsc::channel::<SseInbound>(SSE_INBOUND_CAP);
     let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
 
     let id = {
         let mut gs = gs_cell.borrow_mut();
-        gs.sse_registry.next_id = gs.sse_registry.next_id.wrapping_add(1).max(1);
+        loop {
+            gs.sse_registry.next_id = gs.sse_registry.next_id.wrapping_add(1).max(1);
+            if !gs.sse_registry.conns.contains_key(&gs.sse_registry.next_id) {
+                break;
+            }
+        }
         let id = gs.sse_registry.next_id;
         gs.sse_registry.conns.insert(
             id,
@@ -289,27 +323,106 @@ pub(crate) async fn op_sse_open_body(
     };
 
     tokio::spawn(async move {
-        let mut req = client
-            .get(&url)
-            .header("Accept", "text/event-stream")
-            .header("Cache-Control", "no-cache");
-        if !last_event_id.is_empty() {
-            req = req.header("Last-Event-ID", &last_event_id);
-        }
-        if let Some(c) = cookie_header {
-            if !c.is_empty() {
-                req = req.header("Cookie", c);
-            }
-        }
-        let resp = tokio::select! {
-            _ = &mut abort_rx => return,
-            res = req.send() => match res {
-                Ok(r) => r,
-                Err(_) => {
-                    let _ = in_tx.send(SseInbound::Error { fatal: false });
-                    return;
+        let mut cur_url = parsed;
+        let resp = 'hop: {
+            for hop in 0..=SSE_MAX_REDIRECTS {
+                // Route through the owning HttpClient's unified proxy router
+                // (or fall back to the shared request client honoring dynamic
+                // auto-proxy rules when no HttpClient is attached).
+                let client = match &http_client {
+                    Some(hc) => hc.request_client(cur_url.as_str()).await,
+                    None => {
+                        let auto_proxy = diting_env::env_knobs::should_auto_proxy(cur_url.as_str())
+                            .then(diting_env::env_knobs::proxy_from_env)
+                            .flatten();
+                        match super::ops::cached_request_client(auto_proxy.as_deref()) {
+                            Ok(c) => c,
+                            Err(_) => {
+                                let _ = send_inbound(
+                                    &in_tx,
+                                    &mut abort_rx,
+                                    SseInbound::Error { fatal: false },
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                };
+                let same_origin = doc_parsed
+                    .as_ref()
+                    .is_some_and(|d| d.origin() == cur_url.origin());
+                let cookie_header = if with_credentials || same_origin {
+                    let cross_site = doc_parsed
+                        .as_ref()
+                        .is_some_and(|d| !diting_net::site::is_same_site(d, &cur_url));
+                    let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
+                    cookie_jar
+                        .as_ref()
+                        .map(|j| j.get_cookie_header_for(&cur_url, &send_ctx))
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                let mut req = client
+                    .get(cur_url.as_str())
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache");
+                if !last_event_id.is_empty() {
+                    req = req.header("Last-Event-ID", &last_event_id);
                 }
+                if let Some(c) = cookie_header {
+                    req = req.header("Cookie", c);
+                }
+                let r = tokio::select! {
+                    _ = &mut abort_rx => return,
+                    res = req.send() => match res {
+                        Ok(r) => r,
+                        Err(_) => {
+                            let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: false }).await;
+                            return;
+                        }
+                    }
+                };
+                let status = r.status().as_u16();
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if hop == SSE_MAX_REDIRECTS {
+                        let _ =
+                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
+                                .await;
+                        return;
+                    }
+                    let Some(loc) = r.headers().get("location").and_then(|v| v.to_str().ok())
+                    else {
+                        let _ =
+                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
+                                .await;
+                        return;
+                    };
+                    let Ok(next_url) = cur_url.join(loc.trim()) else {
+                        let _ =
+                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
+                                .await;
+                        return;
+                    };
+                    if super::ops::validate_fetch_url(&next_url).is_err()
+                        || blocked_urls.iter().any(|p| {
+                            p == "*"
+                                || next_url.as_str().contains(p.as_str())
+                                || super::ops::glob_match(p, next_url.as_str())
+                        })
+                    {
+                        let _ =
+                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
+                                .await;
+                        return;
+                    }
+                    cur_url = next_url;
+                    continue;
+                }
+                break 'hop r;
             }
+            return;
         };
         let status = resp.status().as_u16();
         let ct_ok = resp
@@ -324,10 +437,10 @@ pub(crate) async fn op_sse_open_body(
                     .eq_ignore_ascii_case("text/event-stream")
             });
         if status != 200 || !ct_ok {
-            let _ = in_tx.send(SseInbound::Error { fatal: true });
+            let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true }).await;
             return;
         }
-        if in_tx.send(SseInbound::Open).is_err() {
+        if !send_inbound(&in_tx, &mut abort_rx, SseInbound::Open).await {
             return;
         }
         let mut resp = resp;
@@ -343,19 +456,25 @@ pub(crate) async fn op_sse_open_body(
             };
             match chunk_res {
                 Ok(Some(bytes)) => {
-                    parser.feed_bytes(&bytes, &mut pending);
+                    if !parser.feed_bytes(&bytes, &mut pending) {
+                        let _ =
+                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
+                                .await;
+                        return;
+                    }
                     for ev in pending.drain(..) {
-                        if in_tx.send(ev).is_err() {
+                        if !send_inbound(&in_tx, &mut abort_rx, ev).await {
                             return;
                         }
                     }
                 }
                 Ok(None) => {
-                    let _ = in_tx.send(SseInbound::Eof);
+                    let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Eof).await;
                     return;
                 }
                 Err(_) => {
-                    let _ = in_tx.send(SseInbound::Error { fatal: false });
+                    let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: false })
+                        .await;
                     return;
                 }
             }
@@ -366,9 +485,12 @@ pub(crate) async fn op_sse_open_body(
 }
 
 pub(crate) async fn op_sse_next_body(gs_cell: SharedState, id: u64) -> String {
+    let Ok(id_u32) = u32::try_from(id) else {
+        return SseInbound::Error { fatal: true }.to_json();
+    };
     let rx = {
         let gs = gs_cell.borrow();
-        let Some(conn) = gs.sse_registry.conns.get(&(id as u32)) else {
+        let Some(conn) = gs.sse_registry.conns.get(&id_u32) else {
             return SseInbound::Error { fatal: true }.to_json();
         };
         conn.inbound.clone()
@@ -381,7 +503,7 @@ pub(crate) async fn op_sse_next_body(gs_cell: SharedState, id: u64) -> String {
     match next {
         Some(ev) => ev.to_json(),
         None => {
-            gs_cell.borrow_mut().sse_registry.conns.remove(&(id as u32));
+            gs_cell.borrow_mut().sse_registry.conns.remove(&id_u32);
             SseInbound::Eof.to_json()
         }
     }
@@ -395,5 +517,37 @@ pub(crate) fn op_sse_close(state: &OpState, id: u32) {
         if let Some(tx) = conn.abort_tx.take() {
             let _ = tx.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_parser_strips_split_utf8_bom_and_caps_oversized_lines() {
+        let mut p = SseParser::new(String::new());
+        let mut out = Vec::new();
+        // UTF-8 BOM split across 1-byte and 2-byte TCP chunks must still strip cleanly.
+        assert!(p.feed_bytes(&[0xEF], &mut out));
+        assert!(p.feed_bytes(&[0xBB, 0xBF], &mut out));
+        assert!(p.feed_bytes(b"data: hello\n\n", &mut out));
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            SseInbound::Event { data, .. } => assert_eq!(data, "hello"),
+            _ => panic!("expected Event"),
+        }
+
+        // Oversized line without newline must fail closed instead of growing unbounded.
+        let mut p2 = SseParser::new(String::new());
+        let big = vec![b'a'; 1024 * 1024];
+        let mut ok = true;
+        for _ in 0..20 {
+            if !p2.feed_bytes(&big, &mut out) {
+                ok = false;
+                break;
+            }
+        }
+        assert!(!ok, "oversized SSE line must trip MAX_SSE_LINE_BYTES");
     }
 }
