@@ -118,6 +118,19 @@ pub(super) async fn embedded_documents_text(
             continue;
         }
         let url = url.trim().to_string();
+        // SOP gate: a remote HTTP(S) page must never be able to pull local
+        // `file://` PDFs/DOCXs through `<embed src="file:///...">`.
+        let Ok(cand_url) = url::Url::parse(&url) else {
+            continue;
+        };
+        let page_is_file = url::Url::parse(&req.url)
+            .ok()
+            .is_some_and(|u| u.scheme() == "file");
+        if !matches!(cand_url.scheme(), "http" | "https")
+            && !(page_is_file && cand_url.scheme() == "file")
+        {
+            continue;
+        }
         if let Some(text) = binary_document_text(&url, req.use_proxy).await {
             tracing::info!(
                 url = %url,

@@ -4,7 +4,10 @@
 
 use std::collections::HashMap;
 
-use super::{find, resolve_dict_obj, Lexer, PdfObj, Value};
+use super::{find, resolve_dict_obj, Lexer, PdfObj, Value, MAX_PDF_TEXT_BYTES};
+
+const MAX_CMAP_ENTRIES: usize = 65_536;
+const MAX_PDF_OPERANDS: usize = 4_096;
 
 pub(super) struct FontMap {
     pub(super) code_len: usize,
@@ -160,6 +163,9 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
             if section == "bfchar" {
                 let mut it = hex_strings(seg);
                 while let (Some(src), Some(dst)) = (it.next(), it.next()) {
+                    if map.len() >= MAX_CMAP_ENTRIES {
+                        break;
+                    }
                     if let Some(code) = hex_to_u32(&src) {
                         map.insert(code, utf16_hex_to_string(&dst));
                     }
@@ -167,6 +173,9 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
             } else {
                 let mut it = hex_strings(seg);
                 while let (Some(lo), Some(hi), Some(third)) = (it.next(), it.next(), it.next()) {
+                    if map.len() >= MAX_CMAP_ENTRIES {
+                        break;
+                    }
                     let Some(lo) = hex_to_u32(&lo) else { continue };
                     let Some(hi) = hex_to_u32(&hi) else {
                         continue;
@@ -179,6 +188,9 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
                             .split_whitespace()
                             .collect();
                         for (k, item) in items.iter().enumerate() {
+                            if map.len() >= MAX_CMAP_ENTRIES {
+                                break;
+                            }
                             if let Some(c) = lo.checked_add(k as u32) {
                                 if c > hi {
                                     break;
@@ -188,6 +200,9 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
                         }
                     } else if let Some(base) = hex_to_u32(&third) {
                         for c in lo..=hi.min(lo.saturating_add(65535)) {
+                            if map.len() >= MAX_CMAP_ENTRIES {
+                                break;
+                            }
                             if let Some(cp) = base.checked_add(c - lo) {
                                 map.insert(c, char_from_u32(cp));
                             }
@@ -416,6 +431,9 @@ pub(super) fn interpret_content(
     };
     let mut cur = TextCursor::new();
     loop {
+        if out.len() >= MAX_PDF_TEXT_BYTES {
+            break;
+        }
         lex.skip_ws();
         if lex.pos >= content.len() {
             break;
@@ -423,7 +441,11 @@ pub(super) fn interpret_content(
         match content[lex.pos] {
             b'/' | b'(' | b'[' | b'<' | b'+' | b'-' | b'.' | b'0'..=b'9' => {
                 match lex.parse_value() {
-                    Some(v) => operands.push(v),
+                    Some(v) => {
+                        if operands.len() < MAX_PDF_OPERANDS {
+                            operands.push(v);
+                        }
+                    }
                     None => lex.pos += 1,
                 }
                 continue;
@@ -610,13 +632,13 @@ pub(super) fn font_map_for(
                 let mut code: Option<u32> = None;
                 for it in items {
                     match it {
-                        Value::Num(n) => code = Some(*n as u32),
+                        Value::Num(n) if n.is_finite() && *n >= 0.0 => code = Some(*n as u32),
                         Value::Name(g) => {
                             if let Some(c) = code {
                                 if let Some(txt) = glyph_unicode(g) {
                                     map.map.entry(c).or_insert(txt);
                                 }
-                                code = Some(c + 1);
+                                code = c.checked_add(1);
                             }
                         }
                         _ => {}
@@ -632,9 +654,14 @@ pub(super) fn font_map_for(
             _ => None,
         });
         if let (Some(first), Some(Value::Array(items))) = (d.num("FirstChar"), widths_val) {
-            for (i, it) in items.iter().enumerate() {
-                if let Value::Num(w) = it {
-                    map.widths.insert(first as u32 + i as u32, w / 1000.0);
+            if first.is_finite() && first >= 0.0 {
+                let first_u = first as u32;
+                for (i, it) in items.iter().enumerate() {
+                    if let (Value::Num(w), Ok(idx)) = (it, u32::try_from(i)) {
+                        if let Some(code) = first_u.checked_add(idx) {
+                            map.widths.insert(code, w / 1000.0);
+                        }
+                    }
                 }
             }
         }

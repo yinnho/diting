@@ -574,6 +574,9 @@ fn map_orientation_enum(s: &str) -> Option<&'static str> {
 fn parse_css_color_to_rgba(raw: &str) -> Option<String> {
     let s = raw.trim().to_ascii_lowercase();
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let (r, g, b, a) = match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -616,7 +619,11 @@ fn parse_css_color_to_rgba(raw: &str) -> Option<String> {
             let g = parts[1].parse::<u8>().ok()?;
             let b = parts[2].parse::<u8>().ok()?;
             let a = if parts.len() == 4 {
-                let af = parts[3].parse::<f64>().ok()?.clamp(0.0, 1.0);
+                let af = parts[3]
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())?
+                    .clamp(0.0, 1.0);
                 (af * 255.0).round() as u8
             } else {
                 255
@@ -670,5 +677,21 @@ fn decode_data_url(raw: &str) -> Option<Vec<u8>> {
         BASE64.decode(cleaned.as_bytes()).ok()
     } else {
         Some(diting::percent_decode_bytes(payload))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_css_color_handles_multibyte_hex_and_nonfinite_alpha() {
+        for bad in ["#中", "#🔥", "#中文", "#🔥🔥", "rgba(1, 2, 3, NaN)"] {
+            assert_eq!(parse_css_color_to_rgba(bad), None, "bad={bad:?}");
+        }
+        assert_eq!(
+            parse_css_color_to_rgba("#0f8").as_deref(),
+            Some("rgba(0,255,136,1)")
+        );
     }
 }

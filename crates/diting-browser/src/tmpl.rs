@@ -163,9 +163,19 @@ fn load_at(root: &Path, id: &str) -> Result<String, OpenError> {
 }
 
 fn fill(template: &str, data: &serde_json::Value) -> String {
-    let mut out = template.to_string();
-    if let Some(obj) = data.as_object() {
-        for (k, v) in obj {
+    let obj = data.as_object();
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(rel) = after.find("}}") else {
+            out.push_str("{{");
+            rest = after;
+            break;
+        };
+        let key = &after[..rel];
+        if let Some(v) = obj.and_then(|m| m.get(key)) {
             let text = match v {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Number(n) => n.to_string(),
@@ -173,16 +183,11 @@ fn fill(template: &str, data: &serde_json::Value) -> String {
                 serde_json::Value::Null => String::new(),
                 other => other.to_string(),
             };
-            out = out.replace(&format!("{{{{{k}}}}}"), &escape(&text));
+            out.push_str(&escape(&text));
         }
+        rest = &after[rel + 2..];
     }
-    while let Some(start) = out.find("{{") {
-        let Some(rel) = out[start + 2..].find("}}") else {
-            break;
-        };
-        let end = start + 2 + rel + 2;
-        out.replace_range(start..end, "");
-    }
+    out.push_str(rest);
     out
 }
 
@@ -220,6 +225,13 @@ mod tests {
         );
         assert_eq!(html, "<p>南京</p><p>22</p>");
         assert!(!html.contains("{{"));
+
+        // Single-pass fill: literal `{{b}}` in a slot value must not re-expand `b` or get stripped.
+        let injected = fill(
+            "<p>{{a}}</p><p>{{b}}</p><p>{{unfilled}}</p>",
+            &serde_json::json!({"a": "{{b}}", "b": "SECRET"}),
+        );
+        assert_eq!(injected, "<p>{{b}}</p><p>SECRET</p><p></p>");
     }
 
     /// 没登记的模板名 → UnknownTemplate 且 known 带走全部可用名（盘上

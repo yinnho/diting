@@ -31,12 +31,12 @@ pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
         let csize = u32::from_le_bytes([h[18], h[19], h[20], h[21]]) as usize;
         let namelen = u16::from_le_bytes([h[26], h[27]]) as usize;
         let extralen = u16::from_le_bytes([h[28], h[29]]) as usize;
-        let name_end = at + 30 + namelen;
+        let name_end = at.saturating_add(30).saturating_add(namelen);
         if name_end > bytes.len() {
             break;
         }
         let name = &bytes[at + 30..name_end];
-        let data_start = name_end + extralen;
+        let data_start = name_end.saturating_add(extralen);
         pos = data_start.max(at + 4);
         let slot = if name.ends_with(b"word/document.xml") || name.ends_with(b"word/document2.xml")
         {
@@ -52,9 +52,15 @@ pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
             continue;
         }
         let raw = &bytes[data_start.min(bytes.len())..];
+        let max_stored = MAX_DOCX_INFLATE_BYTES as usize;
         let xml: Vec<u8> = if csize > 0 && csize <= raw.len() {
             match method {
-                0 => raw[..csize].to_vec(),
+                0 => {
+                    if csize > max_stored {
+                        continue;
+                    }
+                    raw[..csize].to_vec()
+                }
                 _ => match raw_inflate(&raw[..csize]) {
                     Some(v) => v,
                     None => continue,
@@ -66,7 +72,12 @@ pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
                 .or_else(|| find(raw, 0, b"PK\x01\x02"))
                 .unwrap_or(raw.len());
             match method {
-                0 => raw[..end].to_vec(),
+                0 => {
+                    if end > max_stored {
+                        continue;
+                    }
+                    raw[..end].to_vec()
+                }
                 _ => match raw_inflate(&raw[..end]) {
                     Some(v) => v,
                     None => continue,
@@ -112,11 +123,21 @@ fn docx_xml_text(xml: &[u8]) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"<w:t") {
+        if bytes[i..].starts_with(b"<w:t")
+            && matches!(
+                bytes.get(i + 4),
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+        {
             let open_end = match find(bytes, i, b">") {
                 Some(p) => p + 1,
                 None => break,
             };
+            // Self-closing empty `<w:t/>` has no text run or `</w:t>` terminator.
+            if open_end >= 2 && bytes[open_end - 2] == b'/' {
+                i = open_end;
+                continue;
+            }
             let close = match find(bytes, open_end, b"</w:t>") {
                 Some(p) => p,
                 None => break,
@@ -126,10 +147,15 @@ fn docx_xml_text(xml: &[u8]) -> String {
             i = close + 6;
         } else if bytes[i..].starts_with(b"</w:p>") {
             out.push('\n');
-            i += 5;
-        } else if bytes[i..].starts_with(b"<w:tab") {
-            out.push('\t');
             i += 6;
+        } else if bytes[i..].starts_with(b"<w:tab")
+            && matches!(
+                bytes.get(i + 6),
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            )
+        {
+            out.push('\t');
+            i = find(bytes, i + 6, b">").map(|p| p + 1).unwrap_or(i + 6);
         } else {
             i += 1;
         }
@@ -146,4 +172,26 @@ fn xml_unescape(s: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docx_xml_text_does_not_misread_tbl_tab_or_self_closing_t() {
+        let xml = br#"<w:document><w:body>
+            <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+            <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell1</w:t><w:tab/><w:t/><w:t xml:space="preserve">Cell2</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+            <w:p><w:r><w:t>Next &amp; &lt;ok&gt;</w:t></w:r></w:p>
+        </w:body></w:document>"#;
+        let out = docx_xml_text(xml);
+        assert!(
+            !out.contains("<w:"),
+            "raw OOXML tags leaked into extracted text: {out:?}"
+        );
+        assert!(out.contains("Cell1"), "missing Cell1: {out:?}");
+        assert!(out.contains("Cell2"), "missing Cell2: {out:?}");
+        assert!(out.contains("Next & <ok>"), "missing second para: {out:?}");
+    }
 }

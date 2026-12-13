@@ -19,7 +19,7 @@
 //! xref table has to be trusted. `endstream` inside compressed data is warded
 //! off by honouring a numeric `/Length` first and zlib-validating the slice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 
 mod interpret;
@@ -31,20 +31,22 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let mut objects = HashMap::new();
-    scan_objects(bytes, &mut objects);
+    let mut total_inflated = 0usize;
+    scan_objects(bytes, &mut objects, &mut total_inflated);
     if objects.is_empty() {
         return None;
     }
     expand_object_streams(&mut objects);
 
     let mut pages = Vec::new();
+    let mut walk = PageWalkBudget::default();
     let catalog = objects.values().find_map(|o| {
         o.dict
             .as_ref()
             .filter(|d| d.name("Type") == Some("Catalog"))
     });
     match catalog.and_then(|c| c.ref_of("Pages")) {
-        Some((root, _)) => collect_pages(root, &objects, None, &mut pages, 0),
+        Some((root, _)) => collect_pages(root, &objects, None, &mut pages, &mut walk, 0),
         None => {
             // Truncated headless PDF (benchmark serves one: no /Catalog, no
             // xref, cut mid-file). Every surviving /Type /Page in object
@@ -60,7 +62,10 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
                 .collect();
             nums.sort_unstable();
             for n in nums {
-                collect_pages(n, &objects, None, &mut pages, 0);
+                if walk.exhausted(&pages) {
+                    break;
+                }
+                collect_pages(n, &objects, None, &mut pages, &mut walk, 0);
             }
         }
     }
@@ -78,6 +83,9 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
         eprintln!("pdf_text: {} objects, {} pages", objects.len(), pages.len());
     }
     for page in &pages {
+        if out.len() >= MAX_PDF_TEXT_BYTES {
+            break;
+        }
         let mut content = Vec::new();
         for c in &page.contents {
             content.extend_from_slice(c);
@@ -89,24 +97,27 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
         for font_obj in page.fonts.values() {
             font_map_for(*font_obj, &objects, &mut fonts);
             if debug {
-                let m = fonts.get(font_obj).unwrap();
-                let d = objects.get(font_obj).and_then(|o| o.dict.as_ref());
-                let w = match d.and_then(|d| d.get("Widths")) {
-                    Some(Value::Array(_)) => "inline".to_string(),
-                    Some(Value::Ref(n, _)) => match objects.get(n).and_then(|o| o.value.as_ref()) {
-                        Some(Value::Array(_)) => format!("ref{n}:array"),
-                        other => format!("ref{n}:{other:?}"),
-                    },
-                    other => format!("{other:?}"),
-                };
-                eprintln!(
-                    "  font {font_obj}: {} entries, code_len {}, widths {}, base={:?}, Widths={}",
-                    m.map.len(),
-                    m.code_len,
-                    m.widths.len(),
-                    d.and_then(|d| d.name("BaseFont")),
-                    w
-                );
+                if let Some(m) = fonts.get(font_obj) {
+                    let d = objects.get(font_obj).and_then(|o| o.dict.as_ref());
+                    let w = match d.and_then(|d| d.get("Widths")) {
+                        Some(Value::Array(_)) => "inline".to_string(),
+                        Some(Value::Ref(n, _)) => {
+                            match objects.get(n).and_then(|o| o.value.as_ref()) {
+                                Some(Value::Array(_)) => format!("ref{n}:array"),
+                                other => format!("ref{n}:{other:?}"),
+                            }
+                        }
+                        other => format!("{other:?}"),
+                    };
+                    eprintln!(
+                        "  font {font_obj}: {} entries, code_len {}, widths {}, base={:?}, Widths={}",
+                        m.map.len(),
+                        m.code_len,
+                        m.widths.len(),
+                        d.and_then(|d| d.name("BaseFont")),
+                        w
+                    );
+                }
             }
         }
         interpret_content(&content, &page.fonts, &mut fonts, &mut out);
@@ -174,7 +185,7 @@ pub(super) enum Value {
 
 /// Linear scan for `N G obj … endobj`, storing each object's dictionary and
 /// (decompressed) stream.
-fn scan_objects(bytes: &[u8], objects: &mut HashMap<u32, PdfObj>) {
+fn scan_objects(bytes: &[u8], objects: &mut HashMap<u32, PdfObj>, total_inflated: &mut usize) {
     let mut pos = 0;
     while let Some(at) = find(bytes, pos, b"obj") {
         // `obj` must follow `N G ` — walk back over two integers. The one
@@ -215,7 +226,7 @@ fn scan_objects(bytes: &[u8], objects: &mut HashMap<u32, PdfObj>) {
         };
         lex.skip_ws();
         if lex.starts_with(b"stream") {
-            if let Some(stream) = slice_stream(&lex, bytes, obj.dict.as_ref()) {
+            if let Some(stream) = slice_stream(&lex, bytes, obj.dict.as_ref(), total_inflated) {
                 obj.stream = Some(stream);
             }
         }
@@ -265,14 +276,22 @@ fn trailing_number_before(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     Some((n, i))
 }
 
-fn slice_stream(lex: &Lexer, bytes: &[u8], dict: Option<&PdfDict>) -> Option<Vec<u8>> {
-    let mut start = lex.pos + 6; // past `stream`
+fn slice_stream(
+    lex: &Lexer,
+    bytes: &[u8],
+    dict: Option<&PdfDict>,
+    total_inflated: &mut usize,
+) -> Option<Vec<u8>> {
+    let mut start = lex.pos.saturating_add(6); // past `stream`
+    if start > bytes.len() {
+        return None;
+    }
     while start < bytes.len() && (bytes[start] == b'\r' || bytes[start] == b'\n') {
         start += 1;
     }
     let raw: &[u8] = match dict.and_then(|d| d.num("Length")) {
-        Some(len) if len >= 0.0 => {
-            let end = (start + len as usize).min(bytes.len());
+        Some(len) if len.is_finite() && len >= 0.0 => {
+            let end = start.saturating_add(len as usize).min(bytes.len());
             &bytes[start..end]
         }
         _ => {
@@ -285,35 +304,51 @@ fn slice_stream(lex: &Lexer, bytes: &[u8], dict: Option<&PdfDict>) -> Option<Vec
             &bytes[start..e]
         }
     };
-    decode_stream(raw, dict)
+    decode_stream(raw, dict, total_inflated)
 }
 
-fn decode_stream(raw: &[u8], dict: Option<&PdfDict>) -> Option<Vec<u8>> {
+fn decode_stream(
+    raw: &[u8],
+    dict: Option<&PdfDict>,
+    total_inflated: &mut usize,
+) -> Option<Vec<u8>> {
+    let remaining_total = MAX_PDF_TOTAL_INFLATE_BYTES.saturating_sub(*total_inflated);
+    if remaining_total == 0 {
+        return None;
+    }
     let filter = dict.and_then(|d| d.name("Filter")).map(|s| s.to_string());
-    match filter.as_deref() {
-        None | Some("Identity") => Some(raw.to_vec()),
+    let decoded = match filter.as_deref() {
+        None | Some("Identity") => Some(raw[..raw.len().min(remaining_total)].to_vec()),
         // Best-effort: a stream whose declared /Length overshot into the
         // next object still decodes up to the corruption — keep that prefix
         // (linear cost) instead of retrying shorter slices (quadratic).
-        Some("FlateDecode") => inflate_best_effort(raw),
+        Some("FlateDecode") => inflate_best_effort(raw, remaining_total),
         // DCTDecode/CCITTFaxDecode/JBIG2 are images — no text to lose.
         Some(_) => None,
-    }
+    }?;
+    *total_inflated = total_inflated.saturating_add(decoded.len());
+    Some(decoded)
 }
 
-/// Hard cap on any single inflated PDF FlateDecode stream so a crafted
-/// zip-bomb PDF cannot OOM the server during `/fetch` text extraction.
+/// Hard caps on inflated PDF streams and extracted text so a crafted zip-bomb
+/// or multi-stream / DAG-page PDF cannot OOM or wedge `/fetch` text extraction.
 const MAX_PDF_INFLATE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PDF_TOTAL_INFLATE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PDF_PAGES: usize = 10_000;
+const MAX_PDF_PAGE_VISITS: usize = 50_000;
+const MAX_PDF_TOTAL_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_PDF_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_PARSE_DEPTH: usize = 64;
 
 /// Inflate everything the decoder manages before any corruption; `None`
 /// only when not a byte came out.
-fn inflate_best_effort(raw: &[u8]) -> Option<Vec<u8>> {
+fn inflate_best_effort(raw: &[u8], budget: usize) -> Option<Vec<u8>> {
+    let cap = MAX_PDF_INFLATE_BYTES.min(budget);
     let mut out = Vec::new();
     let mut z = flate2::read::ZlibDecoder::new(raw);
     let mut buf = [0u8; 16384];
     loop {
-        let remaining = MAX_PDF_INFLATE_BYTES.saturating_sub(out.len());
+        let remaining = cap.saturating_sub(out.len());
         if remaining == 0 {
             break;
         }
@@ -689,20 +724,39 @@ struct PageInfo {
     fonts: HashMap<String, u32>,
 }
 
+#[derive(Default)]
+struct PageWalkBudget {
+    visiting: HashSet<u32>,
+    visits: usize,
+    content_bytes: usize,
+}
+
+impl PageWalkBudget {
+    fn exhausted(&self, pages: &[PageInfo]) -> bool {
+        pages.len() >= MAX_PDF_PAGES
+            || self.visits >= MAX_PDF_PAGE_VISITS
+            || self.content_bytes >= MAX_PDF_TOTAL_CONTENT_BYTES
+    }
+}
+
 fn collect_pages(
     node: u32,
     objects: &HashMap<u32, PdfObj>,
     inherited: Option<&PdfDict>,
     out: &mut Vec<PageInfo>,
+    walk: &mut PageWalkBudget,
     depth: usize,
 ) {
-    if depth > 64 {
+    if depth > 64 || walk.exhausted(out) || !walk.visiting.insert(node) {
         return;
     }
+    walk.visits += 1;
     let Some(obj) = objects.get(&node) else {
+        walk.visiting.remove(&node);
         return;
     };
     let Some(dict) = obj.dict.as_ref() else {
+        walk.visiting.remove(&node);
         return;
     };
     let resources = dict
@@ -712,17 +766,23 @@ fn collect_pages(
     match dict.name("Type") {
         Some("Page") => {
             let mut contents = Vec::new();
+            let mut push_stream = |s: &Vec<u8>| {
+                if walk.content_bytes.saturating_add(s.len()) <= MAX_PDF_TOTAL_CONTENT_BYTES {
+                    walk.content_bytes += s.len();
+                    contents.push(s.clone());
+                }
+            };
             match dict.get("Contents") {
                 Some(Value::Ref(n, _)) => {
-                    if let Some(s) = objects.get(n).and_then(|o| o.stream.clone()) {
-                        contents.push(s);
+                    if let Some(s) = objects.get(n).and_then(|o| o.stream.as_ref()) {
+                        push_stream(s);
                     }
                 }
                 Some(Value::Array(items)) => {
                     for it in items {
                         if let Value::Ref(n, _) = it {
-                            if let Some(s) = objects.get(n).and_then(|o| o.stream.clone()) {
-                                contents.push(s);
+                            if let Some(s) = objects.get(n).and_then(|o| o.stream.as_ref()) {
+                                push_stream(s);
                             }
                         }
                     }
@@ -748,14 +808,18 @@ fn collect_pages(
         Some("Pages") => {
             if let Some(Value::Array(kids)) = dict.get("Kids") {
                 for kid in kids {
+                    if walk.exhausted(out) {
+                        break;
+                    }
                     if let Value::Ref(n, _) = kid {
-                        collect_pages(*n, objects, resources.as_ref(), out, depth + 1);
+                        collect_pages(*n, objects, resources.as_ref(), out, walk, depth + 1);
                     }
                 }
             }
         }
         _ => {}
     }
+    walk.visiting.remove(&node);
 }
 
 /// Resolve a dict value, following one indirect-reference hop — `/Resources
@@ -1006,5 +1070,33 @@ mod tests {
         )
         .into_bytes();
         let _ = pdf_to_text(&pdf);
+
+        // 5. /Length 1e30 previously overflowed `start + len as usize` and panicked slicing `&bytes[start..end]`.
+        let huge_len = b"%PDF-1.4\n1 0 obj\n<< /Length 1e30 >>\nstream\nabc\nendstream\nendobj\n";
+        assert!(pdf_to_text(huge_len).is_none());
+
+        // 6. Cyclic /Pages /Kids [2 0 R 2 0 R] previously spun 2^64 times; 30-level DAG OOM'd.
+        let cyclic_pages = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Kids [2 0 R 2 0 R] >> endobj\n";
+        assert!(pdf_to_text(cyclic_pages).is_none());
+
+        let mut dag = String::from("%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        for i in 2..32u32 {
+            dag.push_str(&format!(
+                "{i} 0 obj << /Type /Pages /Kids [{n} 0 R {n} 0 R] >> endobj\n",
+                n = i + 1
+            ));
+        }
+        dag.push_str("32 0 obj << /Type /Page /Contents 33 0 R >> endobj\n33 0 obj << /Length 14 >> stream\nBT (x) Tj ET\nendstream endobj\n");
+        let _ = pdf_to_text(dag.as_bytes());
+
+        // 7. /Differences and /FirstChar near u32::MAX previously panicked on u32 addition overflow.
+        let u32_max_font = b"%PDF-1.4\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Kids [3 0 R] >> endobj\n\
+            3 0 obj << /Type /Page /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n\
+            4 0 obj << /Length 22 >> stream\nBT /F1 12 Tf (A) Tj ET\nendstream endobj\n\
+            5 0 obj << /Type /Font /Encoding << /Differences [ 4294967295 /a /b ] >> /FirstChar 4294967295 /Widths [ 500 500 ] >> endobj\n";
+        assert_eq!(pdf_to_text(u32_max_font).as_deref(), Some("A"));
     }
 }
