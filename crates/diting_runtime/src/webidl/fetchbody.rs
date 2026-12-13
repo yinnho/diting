@@ -24,39 +24,14 @@ pub(super) fn u8_from_slice<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     bytes: &[u8],
 ) -> Local<'s, v8::Uint8Array> {
-    let ab = v8::ArrayBuffer::new(scope, bytes.len());
-    if !bytes.is_empty() {
-        let store = ab.get_backing_store();
-        for (i, &b) in bytes.iter().enumerate() {
-            store[i].set(b);
-        }
-    }
-    v8::Uint8Array::new(scope, ab, 0, bytes.len()).unwrap()
+    super::v8_util::uint8_array_from_slice(scope, bytes)
 }
 
 pub(super) fn read_u8_vec(
-    scope: &mut v8::PinScope<'_, '_>,
+    _scope: &mut v8::PinScope<'_, '_>,
     v: Local<v8::Value>,
 ) -> Option<Vec<u8>> {
-    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(v) {
-        let len = view.byte_length();
-        let mut buf = vec![0u8; len];
-        if len > 0 {
-            view.copy_contents(&mut buf);
-        }
-        return Some(buf);
-    }
-    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(v) {
-        let len = ab.byte_length();
-        let store = ab.get_backing_store();
-        let mut buf = Vec::with_capacity(len);
-        for i in 0..len {
-            buf.push(store[i].get());
-        }
-        return Some(buf);
-    }
-    let _ = scope;
-    None
+    super::v8_util::bytes_from_buffer_source(v)
 }
 
 pub(super) fn to_bytes_u8<'s>(

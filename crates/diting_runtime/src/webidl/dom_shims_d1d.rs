@@ -210,9 +210,12 @@ unsafe extern "C" fn cb_nodelist_for_each(info: *const FunctionCallbackInfo) {
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
     for i in 0..len {
-        let item = this
-            .get_index(scope, i)
-            .unwrap_or_else(|| v8::undefined(scope).into());
+        if (i & 1023) == 1023 && scope.is_execution_terminating() {
+            return;
+        }
+        let Some(item) = this.get_index(scope, i) else {
+            return;
+        };
         let idx = v8::Integer::new_from_unsigned(scope, i);
         if cb
             .call(scope, this_arg, &[item, idx.into(), this.into()])
@@ -232,16 +235,21 @@ unsafe extern "C" fn cb_nodelist_iter(info: *const FunctionCallbackInfo) {
     let kind = args.data().int32_value(scope).unwrap_or(2);
     let this = args.this();
     let lk = v8::String::new(scope, "length").unwrap();
-    let len = this
-        .get(scope, lk.into())
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let arr = v8::Array::new(scope, len as i32);
+    let Some(len_v) = this.get(scope, lk.into()) else {
+        return;
+    };
+    let len = len_v.uint32_value(scope).unwrap_or(0);
+    let arr = v8::Array::new(scope, 0);
     for i in 0..len {
-        let item = this
-            .get_index(scope, i)
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        arr.set_index(scope, i, item);
+        if (i & 1023) == 1023 && scope.is_execution_terminating() {
+            return;
+        }
+        let Some(item) = this.get_index(scope, i) else {
+            return;
+        };
+        if arr.set_index(scope, i, item).is_none() {
+            return;
+        }
     }
     let mname = match kind {
         0 => "entries",

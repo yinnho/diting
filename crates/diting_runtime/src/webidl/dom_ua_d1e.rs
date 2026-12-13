@@ -806,23 +806,9 @@ fn extract_blob_raw_bytes(
     scope: &mut v8::PinScope<'_, '_>,
     blob_obj: Local<'_, v8::Object>,
 ) -> Vec<u8> {
-    let Some(bv) = get_prop(scope, blob_obj, "_bytes") else {
-        return Vec::new();
-    };
-    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv) {
-        let mut raw = vec![0u8; view.byte_length()];
-        view.copy_contents(&mut raw);
-        return raw;
-    }
-    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(bv) {
-        let store = ab.get_backing_store();
-        let mut raw = vec![0u8; store.byte_length()];
-        for (i, slot) in raw.iter_mut().enumerate() {
-            *slot = store[i].get();
-        }
-        return raw;
-    }
-    Vec::new()
+    get_prop(scope, blob_obj, "_bytes")
+        .and_then(super::v8_util::bytes_from_buffer_source)
+        .unwrap_or_default()
 }
 
 unsafe extern "C" fn cb_create_object_url(info: *const FunctionCallbackInfo) {

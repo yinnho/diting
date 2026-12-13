@@ -939,18 +939,8 @@ unsafe extern "C" fn cb_create_image_bitmap(info: *const FunctionCallbackInfo) {
                          mut rv: v8::ReturnValue<'_>| {
                             let global = scope.get_current_context().global(scope);
                             let buf_v = args.get(0);
-                            let bytes: Vec<u8> = if let Ok(ab) =
-                                Local::<v8::ArrayBuffer>::try_from(buf_v)
-                            {
-                                let bs = ab.get_backing_store();
-                                (0..ab.byte_length()).map(|i| bs[i].get()).collect()
-                            } else if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(buf_v) {
-                                let mut out = vec![0u8; view.byte_length()];
-                                view.copy_contents(&mut out);
-                                out
-                            } else {
-                                Vec::new()
-                            };
+                            let bytes: Vec<u8> =
+                                super::v8_util::bytes_from_buffer_source(buf_v).unwrap_or_default();
                             let b64 = encode_base64(&bytes);
                             let dims: Option<(f64, f64)> = {
                                 v8::tc_scope!(let tc, scope);

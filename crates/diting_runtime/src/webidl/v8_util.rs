@@ -393,3 +393,38 @@ pub(crate) fn dom_raw_parse_arr<'s>(
     };
     Local::<v8::Array>::try_from(val).ok()
 }
+
+/// Copy bytes out of a V8 `ArrayBufferView` or `ArrayBuffer`, safely respecting
+/// `byte_offset`/`byte_length` and detached backing stores.
+pub(crate) fn bytes_from_buffer_source(val: Local<'_, v8::Value>) -> Option<Vec<u8>> {
+    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
+        let len = view.byte_length();
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            let n = view.copy_contents(&mut buf);
+            buf.truncate(n);
+        }
+        return Some(buf);
+    }
+    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
+        let bs = ab.get_backing_store();
+        let len = ab.byte_length().min(bs.len());
+        return Some(bs.iter().take(len).map(std::cell::Cell::get).collect());
+    }
+    None
+}
+
+/// Allocate a fresh V8 `Uint8Array` backed by a copy of `data`.
+pub(crate) fn uint8_array_from_slice<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: &[u8],
+) -> Local<'s, v8::Uint8Array> {
+    let ab = v8::ArrayBuffer::new(scope, data.len());
+    if !data.is_empty() {
+        let bs = ab.get_backing_store();
+        for (slot, &b) in bs.iter().zip(data.iter()) {
+            slot.set(b);
+        }
+    }
+    v8::Uint8Array::new(scope, ab, 0, data.len()).unwrap()
+}

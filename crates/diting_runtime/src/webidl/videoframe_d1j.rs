@@ -175,29 +175,11 @@ fn vf_guard<'s>(
 }
 
 fn vf_view_bytes(val: Local<'_, v8::Value>) -> Option<Vec<u8>> {
-    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
-        let store = ab.get_backing_store();
-        return Some(store.iter().map(|c| c.get()).collect());
-    }
-    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
-        let mut buf = vec![0u8; view.byte_length()];
-        if !buf.is_empty() {
-            view.copy_contents(&mut buf);
-        }
-        return Some(buf);
-    }
-    None
+    super::v8_util::bytes_from_buffer_source(val)
 }
 
 fn vf_make_u8<'s>(scope: &mut v8::PinScope<'s, '_>, data: &[u8]) -> Local<'s, v8::Uint8Array> {
-    let ab = v8::ArrayBuffer::new(scope, data.len());
-    if !data.is_empty() {
-        let store = ab.get_backing_store();
-        for (i, &b) in data.iter().enumerate() {
-            store[i].set(b);
-        }
-    }
-    v8::Uint8Array::new(scope, ab, 0, data.len()).unwrap()
+    super::v8_util::uint8_array_from_slice(scope, data)
 }
 
 fn vf_default_cs<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Object> {

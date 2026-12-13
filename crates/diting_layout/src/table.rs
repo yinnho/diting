@@ -825,19 +825,25 @@ pub(crate) fn build_table(
                 .into_iter()
                 .filter(|gc| tag_of(*gc) == "col")
                 .collect();
+            const MAX_COL_SPAN: usize = 1000;
+            const MAX_AUTHORED_COLS: usize = 10_000;
             let sources: Vec<(NodeId, usize)> = if cols.is_empty() {
-                vec![(*cn, span_attr(*cn, "span"))]
+                vec![(*cn, span_attr(*cn, "span").min(MAX_COL_SPAN))]
             } else {
                 cols.into_iter()
-                    .map(|c| (c, span_attr(c, "span")))
+                    .map(|c| (c, span_attr(c, "span").min(MAX_COL_SPAN)))
                     .collect()
             };
             for (c, span) in sources {
                 let authored = px_attr(c);
                 let start = col_authored.len();
-                col_authored.resize(start + span, None);
+                let target = start.saturating_add(span).min(MAX_AUTHORED_COLS);
+                if target <= start {
+                    break;
+                }
+                col_authored.resize(target, None);
                 if let Some(w) = authored {
-                    for slot in &mut col_authored[start..start + span] {
+                    for slot in &mut col_authored[start..target] {
                         *slot = Some(w);
                     }
                 }

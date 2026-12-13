@@ -279,38 +279,10 @@ unsafe extern "C" fn cb_sb_buffered(info: *const FunctionCallbackInfo) {
 }
 
 fn extract_bytes(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Option<Vec<u8>> {
-    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
-        let len = view.byte_length();
-        let mut buf = vec![0u8; len];
-        if len > 0 {
-            view.copy_contents(&mut buf);
-        }
-        return Some(buf);
+    if !val.is_object() {
+        return None;
     }
-    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
-        let bs = ab.get_backing_store();
-        let len = bs.byte_length();
-        let mut buf = vec![0u8; len];
-        for (i, cell) in bs.iter().enumerate().take(len) {
-            buf[i] = cell.get();
-        }
-        return Some(buf);
-    }
-    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
-        let len = get_prop(scope, obj, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0) as usize;
-        let mut buf = Vec::with_capacity(len);
-        for i in 0..len {
-            let b = obj
-                .get_index(scope, i as u32)
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0) as u8;
-            buf.push(b);
-        }
-        return Some(buf);
-    }
-    None
+    Some(super::fetch_helpers_d1j::read_bytes_from_val(scope, val))
 }
 
 fn read_tracks_map(

@@ -222,24 +222,19 @@ fn u8_bytes_from_v8(
     if val.is_string() {
         return Some(val.to_rust_string_lossy(scope).into_bytes());
     }
-    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
-        let len = view.byte_length();
-        let mut buf = vec![0u8; len];
-        view.copy_contents(&mut buf);
-        return Some(buf);
-    }
-    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
-        let store = ab.get_backing_store();
-        let len = store.byte_length();
-        let mut buf = vec![0u8; len];
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = store[i].get();
-        }
-        return Some(buf);
+    if let Some(bytes) = super::v8_util::bytes_from_buffer_source(val) {
+        return Some(bytes);
     }
     if let Ok(obj) = Local::<v8::Object>::try_from(val) {
         if let Some(bv) = get_prop(scope, obj, "_bytes") {
-            return u8_bytes_from_v8(scope, bv);
+            // Blob/File `_bytes` is a direct buffer source; never recurse on
+            // arbitrary cyclic `{ _bytes: self }` objects.
+            if let Some(bytes) = super::v8_util::bytes_from_buffer_source(bv) {
+                return Some(bytes);
+            }
+            if bv.is_string() {
+                return Some(bv.to_rust_string_lossy(scope).into_bytes());
+            }
         }
     }
     None
@@ -249,12 +244,7 @@ fn v8_u8_from_slice<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: &[u8],
 ) -> Option<Local<'s, v8::Uint8Array>> {
-    let ab = v8::ArrayBuffer::new(scope, data.len());
-    let store = ab.get_backing_store();
-    for (i, &b) in data.iter().enumerate() {
-        store[i].set(b);
-    }
-    v8::Uint8Array::new(scope, ab, 0, data.len())
+    Some(super::v8_util::uint8_array_from_slice(scope, data))
 }
 
 unsafe extern "C" fn cb_storage_get_directory(info: *const FunctionCallbackInfo) {

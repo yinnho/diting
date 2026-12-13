@@ -259,33 +259,15 @@ fn uint8_array_from_slice<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: &[u8],
 ) -> Local<'s, v8::Uint8Array> {
-    let ab = v8::ArrayBuffer::new(scope, data.len());
-    if !data.is_empty() {
-        let bs = ab.get_backing_store();
-        for (i, &b) in data.iter().enumerate() {
-            bs[i].set(b);
-        }
-    }
-    v8::Uint8Array::new(scope, ab, 0, data.len()).unwrap()
+    super::v8_util::uint8_array_from_slice(scope, data)
 }
 
 pub(crate) fn copy_uint8_view_bytes(view: Local<'_, v8::ArrayBufferView>) -> Vec<u8> {
-    let len = view.byte_length();
-    let mut out = vec![0u8; len];
-    if len > 0 {
-        view.copy_contents(&mut out);
-    }
-    out
+    super::v8_util::bytes_from_buffer_source(view.into()).unwrap_or_default()
 }
 
 pub(crate) fn copy_array_buffer_bytes(ab: Local<'_, v8::ArrayBuffer>) -> Vec<u8> {
-    let len = ab.byte_length();
-    let bs = ab.get_backing_store();
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        out.push(bs[i].get());
-    }
-    out
+    super::v8_util::bytes_from_buffer_source(ab.into()).unwrap_or_default()
 }
 
 fn read_blob_bytes(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Vec<u8> {

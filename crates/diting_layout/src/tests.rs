@@ -3821,5 +3821,20 @@ mod css_cascade_via_layout_tests {
             None,
             None,
         );
+
+        // Huge <colgroup span="10000000000"> previously attempted an 80 GB col_authored.resize OOM.
+        let huge_col_html = r#"<!doctype html><html><body><table style="table-layout:fixed;width:100px"><colgroup span="10000000000"></colgroup><tr><td>x</td></tr></table></body></html>"#;
+        let ctree = diting_dom::tree_sink::parse_html(huge_col_html);
+        let cstyles = crate::compute_styles(&ctree, &[], (1280.0, 720.0));
+        let (crects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &ctree,
+            &cstyles,
+            &crate::diting_fonts::font_book(),
+            1280.0,
+            720.0,
+            None,
+            None,
+        );
+        assert!(!crects.is_empty());
     }
 }

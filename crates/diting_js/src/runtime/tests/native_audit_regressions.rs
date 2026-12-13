@@ -2229,7 +2229,9 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(v["abOomErr"], "NotSupportedError", "{v}");
     assert_eq!(v["btoaVal"], "aGVsbG8gd29ybGQ=", "{v}");
 
-    // 7. OPFS writable truncate/write beyond quota must reject with QuotaExceededError (no 4GB OOM)
+    // 7. OPFS writable truncate/write beyond quota must reject with QuotaExceededError (no 4GB OOM),
+    //    cyclic `{ _bytes: self }` must not stack-overflow, and NodeList.prototype.forEach/values must
+    //    propagate index-getter exceptions instead of swallowing them.
     let opfs = rt
         .call_function_on_remote(
             r#"async () => {
@@ -2240,8 +2242,18 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 try { await w.truncate(0xFFFFFFFF); } catch (e) { truncErr = e && e.name || String(e); }
                 let writeErr = '';
                 try { await w.write({ type: 'write', position: 0xFFFFFFFF, data: 'a' }); } catch (e) { writeErr = e && e.name || String(e); }
+                const cycBytes = {};
+                cycBytes._bytes = cycBytes;
+                await w.write(cycBytes);
                 await w.close();
-                return JSON.stringify({ truncErr, writeErr });
+
+                const throwing = { length: 1 };
+                Object.defineProperty(throwing, 0, { get() { throw new RangeError('getter-boom'); } });
+                let feErr = '';
+                try { NodeList.prototype.forEach.call(throwing, () => {}); } catch (e) { feErr = e && e.message || String(e); }
+                let valErr = '';
+                try { NodeList.prototype.values.call(throwing).next(); } catch (e) { valErr = e && e.message || String(e); }
+                return JSON.stringify({ truncErr, writeErr, feErr, valErr });
             }"#,
             None,
             &[],
@@ -2254,4 +2266,6 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
         serde_json::from_str(opfs.value.unwrap().as_str().unwrap()).unwrap();
     assert_eq!(ov["truncErr"], "QuotaExceededError", "{ov}");
     assert_eq!(ov["writeErr"], "QuotaExceededError", "{ov}");
+    assert_eq!(ov["feErr"], "getter-boom", "{ov}");
+    assert_eq!(ov["valErr"], "getter-boom", "{ov}");
 }
