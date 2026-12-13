@@ -1196,6 +1196,63 @@ fn parse_whisper_segments_parses_the_stable_shape() {
     // A bare bracket pair without the arrow is a different log line, not
     // a segment.
     assert!(parse_whisper_segments("[metal] mps graph created").is_empty());
+    // Non-finite / negative timestamps must be rejected.
+    assert!(parse_whisper_segments("[NaN:00:00 --> 00:00:01] bad").is_empty());
+    assert!(parse_whisper_segments("[-00:00:01 --> 00:00:02] bad").is_empty());
+}
+
+#[tokio::test]
+async fn round34_transcript_rejects_flag_and_protocol_injection_and_http_guards_multipart_and_scheme(
+) {
+    let vars = Map::new();
+    for bad_input in [
+        "-f",
+        "http://169.254.169.254/a.mp4",
+        "concat:/etc/passwd",
+        "a\0b.mp4",
+    ] {
+        assert!(
+            exec_transcript_frames_step(&json!({ "input": bad_input }), &vars)
+                .await
+                .is_err(),
+            "frames must reject {bad_input:?}"
+        );
+        assert!(
+            exec_transcript_audio_step(&json!({ "input": bad_input }), &vars)
+                .await
+                .is_err(),
+            "audio must reject {bad_input:?}"
+        );
+    }
+    assert!(
+        exec_transcript_audio_step(
+            &json!({ "input": "/tmp/a.mp4", "lang": "--bad-flag" }),
+            &vars
+        )
+        .await
+        .is_err(),
+        "audio must reject flag-like lang"
+    );
+    // HTTP step rejects non-http schemes and multipart CRLF content_type.
+    let err_scheme = exec_http_step(&json!({ "url": "file:///etc/passwd" }), &vars)
+        .await
+        .unwrap_err();
+    assert!(err_scheme.contains("unsupported scheme"), "{err_scheme}");
+    let err_crlf = exec_http_step(
+        &json!({
+            "url": "https://round34-multipart.invalid/upload",
+            "method": "POST",
+            "multipart": [{
+                "name": "file",
+                "text": "hi",
+                "content_type": "text/plain\r\nX-Injected: 1"
+            }]
+        }),
+        &vars,
+    )
+    .await
+    .unwrap_err();
+    assert!(err_crlf.contains("CR/LF"), "{err_crlf}");
 }
 
 #[tokio::test]

@@ -33,9 +33,10 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
+        let preview: String = name.chars().take(32).collect();
         Err(format!(
             "invalid account name {:?}: 1-64 chars of [a-zA-Z0-9_-]",
-            &name[..name.len().min(32)]
+            preview
         ))
     }
 }
@@ -79,8 +80,9 @@ pub fn jar_for(owner: &str, name: &str) -> Arc<CookieJar> {
     LIVE_JARS
         .lock()
         .expect("live jar map poisoned")
-        .insert(key, jar.clone());
-    jar
+        .entry(key)
+        .or_insert(jar)
+        .clone()
 }
 
 /// Seed a jar from full Set-Cookie strings (the `Cookies` command's export
@@ -1059,6 +1061,7 @@ mod tests {
         assert!(validate_name("A_9").is_ok());
         assert!(validate_name("").is_err());
         assert!(validate_name("采集号").is_err());
+        assert!(validate_name("测试账号名称超过三十二字节的长中文名称").is_err());
         assert!(validate_name("has space").is_err());
         assert!(validate_name("a/b").is_err());
         assert!(validate_name(&"x".repeat(65)).is_err());

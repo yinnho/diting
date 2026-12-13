@@ -486,19 +486,36 @@ pub(crate) fn module_map_from_scope(scope: &v8::PinScope) -> Option<Rc<ModuleMap
     scope.get_slot::<ModuleSlot>().cloned()
 }
 
+/// Build a `v8::String` that never panics on oversized error/specifier messages
+/// across the `extern "C"` V8 boundary: truncates on a UTF-8 char boundary if
+/// `v8::String::new` returns `None`.
+pub(crate) fn safe_module_v8_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    s: &str,
+) -> Option<v8::Local<'s, v8::String>> {
+    if let Some(v) = v8::String::new(scope, s) {
+        return Some(v);
+    }
+    let mut end = s.len().min(4096);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    v8::String::new(scope, &s[..end]).or_else(|| v8::String::new(scope, "Module error"))
+}
+
 fn import_meta_resolve_callback(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue,
 ) {
     if args.length() < 1 {
-        let msg = v8::String::new(
+        if let Some(msg) = safe_module_v8_str(
             scope,
             "Failed to execute 'resolve' on 'ImportMeta': 1 argument required, but only 0 present.",
-        )
-        .unwrap();
-        let exc = v8::Exception::type_error(scope, msg);
-        scope.throw_exception(exc);
+        ) {
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+        }
         return;
     }
     let Some(spec_val) = args.get(0).to_string(scope) else {
@@ -507,9 +524,10 @@ fn import_meta_resolve_callback(
     let specifier = spec_val.to_rust_string_lossy(scope);
     let referrer = args.data().to_rust_string_lossy(scope);
     let Some(module_map) = module_map_from_scope(scope) else {
-        let msg = v8::String::new(scope, "Module resolution is unavailable").unwrap();
-        let exc = v8::Exception::type_error(scope, msg);
-        scope.throw_exception(exc);
+        if let Some(msg) = safe_module_v8_str(scope, "Module resolution is unavailable") {
+            let exc = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(exc);
+        }
         return;
     };
     match module_map.resolve(&specifier, &referrer) {
@@ -519,9 +537,10 @@ fn import_meta_resolve_callback(
             }
         }
         Err(e) => {
-            let msg = v8::String::new(scope, e.message()).unwrap();
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
+            if let Some(msg) = safe_module_v8_str(scope, e.message()) {
+                let exc = v8::Exception::type_error(scope, msg);
+                scope.throw_exception(exc);
+            }
         }
     }
 }
@@ -552,13 +571,18 @@ pub extern "C" fn initialize_import_meta_object_callback(
         main_id.is_some_and(|id| module_map.get_name_by_id(id).as_deref() == Some(name.as_str()))
     };
 
-    let url_key = v8::String::new(scope, "url").unwrap();
-    let url_val = v8::String::new(scope, &name).unwrap();
+    let Some(url_key) = v8::String::new(scope, "url") else {
+        return;
+    };
+    let Some(url_val) = safe_module_v8_str(scope, &name) else {
+        return;
+    };
     meta.create_data_property(scope, url_key.into(), url_val.into());
 
-    let main_key = v8::String::new(scope, "main").unwrap();
-    let main_val = v8::Boolean::new(scope, main);
-    meta.create_data_property(scope, main_key.into(), main_val.into());
+    if let Some(main_key) = v8::String::new(scope, "main") {
+        let main_val = v8::Boolean::new(scope, main);
+        meta.create_data_property(scope, main_key.into(), main_val.into());
+    }
 
     if let Some(resolve_fn) = v8::Function::builder(import_meta_resolve_callback)
         .data(url_val.into())

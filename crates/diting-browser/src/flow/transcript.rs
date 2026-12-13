@@ -8,6 +8,59 @@
 use super::{str_arg, substitute};
 use serde_json::{json, Map, Value};
 
+struct TempDirGuard(std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempFileGuard(std::path::PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Reject ffmpeg flag injection (`-f ...`) and network/virtual-protocol URLs
+/// (`http://`, `concat:`, `subfile:`, etc.) so transcript steps only ever aim
+/// at a local file path.
+fn validate_local_media_input(input: &str, op: &str) -> Result<(), String> {
+    if input.is_empty() || input.contains('\0') {
+        return Err(format!("{op}: invalid input path"));
+    }
+    if input.starts_with('-') {
+        return Err(format!("{op}: input path must not start with '-'"));
+    }
+    let lower = input.to_ascii_lowercase();
+    if lower.contains("://")
+        || [
+            "concat:", "subfile:", "crypto:", "data:", "file:", "pipe:", "fd:", "tcp:", "udp:",
+            "rtp:", "rtmp:", "http:", "https:", "lavfi:",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return Err(format!(
+            "{op}: input must be a local file path, not a protocol URI"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_asr_lang(lang: &str) -> Result<(), String> {
+    if lang.is_empty()
+        || lang.len() > 16
+        || lang.starts_with('-')
+        || !lang
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("transcript_audio: invalid lang {lang:?}"));
+    }
+    Ok(())
+}
+
 /// `transcript_frames` — the OCR leg: ffmpeg samples the video at a fixed
 /// fps, then `DITING_OCR_BIN` reads every frame. Output: one JSON line per
 /// frame (`{file, texts: [{t, y}]}`, y = top-origin normalized). Absent
@@ -19,9 +72,11 @@ pub(super) async fn exec_transcript_frames_step(
 ) -> Result<Value, String> {
     let a = substitute(a, vars).map_err(|e| format!("transcript_frames: {e}"))?;
     let input = str_arg(&a, "input", "transcript_frames")?;
+    validate_local_media_input(&input, "transcript_frames")?;
     let fps = a
         .get("fps")
         .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
         .unwrap_or(2.0)
         .clamp(0.5, 10.0);
     let scale = a
@@ -39,6 +94,7 @@ pub(super) async fn exec_transcript_frames_step(
     }
     let dir = std::env::temp_dir().join(format!("diting-transcript-{:x}", crate::now_nanos()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("transcript_frames: tempdir: {e}"))?;
+    let _dir_guard = TempDirGuard(dir.clone());
 
     // PTS is the timeline truth (#44's hard constraint), so sampling is
     // select-on-container-time (`t`, not frame-count — VFR-safe), and the
@@ -170,11 +226,13 @@ pub(super) async fn exec_transcript_audio_step(
 ) -> Result<Value, String> {
     let a = substitute(a, vars).map_err(|e| format!("transcript_audio: {e}"))?;
     let input = str_arg(&a, "input", "transcript_audio")?;
+    validate_local_media_input(&input, "transcript_audio")?;
     let lang = a
         .get("lang")
         .and_then(|v| v.as_str())
         .unwrap_or("zh")
         .to_string();
+    validate_asr_lang(&lang)?;
     let threads = a
         .get("threads")
         .and_then(|v| v.as_u64())
@@ -190,9 +248,7 @@ pub(super) async fn exec_transcript_audio_step(
     }
     let asr_bin = std::env::var("DITING_ASR_BIN").unwrap_or_else(|_| "whisper-cli".to_string());
     let wav = std::env::temp_dir().join(format!("diting-asr-{:x}.wav", crate::now_nanos()));
-    let cleanup = || {
-        let _ = std::fs::remove_file(&wav);
-    };
+    let _wav_guard = TempFileGuard(wav.clone());
     let ff = tokio::process::Command::new("ffmpeg")
         .arg("-hide_banner")
         .arg("-loglevel")
@@ -209,7 +265,6 @@ pub(super) async fn exec_transcript_audio_step(
         .await
         .map_err(|e| format!("transcript_audio: ffmpeg spawn: {e} (installed?)"))?;
     if !ff.status.success() {
-        cleanup();
         return Err(format!(
             "transcript_audio: ffmpeg failed: {}",
             String::from_utf8_lossy(&ff.stderr).trim()
@@ -227,11 +282,7 @@ pub(super) async fn exec_transcript_audio_step(
         .arg(&wav)
         .output()
         .await
-        .map_err(|e| {
-            cleanup();
-            format!("transcript_audio: ASR spawn: {e} (DITING_ASR_BIN executable?)")
-        })?;
-    cleanup();
+        .map_err(|e| format!("transcript_audio: ASR spawn: {e} (DITING_ASR_BIN executable?)"))?;
     if !out.status.success() {
         return Err(format!(
             "transcript_audio: ASR failed: {}",
@@ -255,16 +306,25 @@ pub(super) async fn exec_transcript_audio_step(
 /// prints those around music beds).
 pub(super) fn parse_whisper_segments(stdout: &str) -> Vec<Value> {
     let parse = |s: &str| -> Option<f64> {
-        let p: Vec<&str> = s.trim().split(':').collect();
-        match p.len() {
-            3 => Some(
-                p[0].parse::<f64>().ok()? * 3600.0
-                    + p[1].parse::<f64>().ok()? * 60.0
-                    + p[2].parse::<f64>().ok()?,
-            ),
-            2 => Some(p[0].parse::<f64>().ok()? * 60.0 + p[1].parse::<f64>().ok()?),
-            _ => None,
+        let trimmed = s.trim();
+        if trimmed.starts_with('-') {
+            return None;
         }
+        let p: Vec<&str> = trimmed.split(':').collect();
+        let nums: Option<Vec<f64>> = p
+            .iter()
+            .map(|part| {
+                let n = part.trim().parse::<f64>().ok()?;
+                (n.is_finite() && n >= 0.0 && !part.trim().starts_with('-')).then_some(n)
+            })
+            .collect();
+        let nums = nums?;
+        let val = match nums.as_slice() {
+            [h, m, sec] => h * 3600.0 + m * 60.0 + sec,
+            [m, sec] => m * 60.0 + sec,
+            _ => return None,
+        };
+        val.is_finite().then_some(val)
     };
     let mut segs = Vec::new();
     for l in stdout.lines() {

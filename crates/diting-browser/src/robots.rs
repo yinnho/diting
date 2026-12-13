@@ -252,7 +252,9 @@ fn honor_env() -> bool {
 /// name: the User-Agent `User-agent:` groups match on stays the product
 /// token.
 async fn fetch_policy(origin: &str) -> Policy {
+    const MAX_ROBOTS_REDIRECTS: usize = 5;
     let mut builder = diting::diting_net::chrome_client_builder()
+        .redirect(diting::diting_net::wire::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .user_agent(format!(
             "{PRODUCT_TOKEN}/{} (+https://browser.aginx.net)",
@@ -289,22 +291,65 @@ async fn fetch_policy(origin: &str) -> Policy {
         Err(e) => return Policy::DenyAll(format!("client build: {e}")),
     };
 
-    // One inline retry on network-level failure before denying: a single
-    // 5s-timeout blip must not block a host for the whole negative TTL —
-    // this is a real-time fetcher, and the robots gate should deny on the
-    // site's refusal, not on our own packet loss. HTTP-level statuses are
-    // not retried: a 403/5xx answer IS the site speaking.
-    let mut resp = match client.get(format!("{origin}/robots.txt")).send().await {
-        Ok(r) => r,
-        Err(first) => {
-            tokio::time::sleep(Duration::from_millis(750)).await;
-            match client.get(format!("{origin}/robots.txt")).send().await {
-                Ok(r) => r,
-                Err(second) => {
-                    return Policy::DenyAll(format!("network: {first}; retry: {second}"))
+    let Ok(mut current) = Url::parse(&format!("{origin}/robots.txt")) else {
+        return Policy::DenyAll("invalid robots.txt origin".to_string());
+    };
+    if let Err(e) = diting::diting_net::client::validate_url(&current, false) {
+        return Policy::DenyAll(format!("ssrf: {e}"));
+    }
+
+    // Follow at most 5 redirects manually (RFC 9309 §2.3.1.2) so every hop —
+    // including when proxied — clears scheme + SSRF validation before dispatch.
+    let mut resp = None;
+    for hop in 0..=MAX_ROBOTS_REDIRECTS {
+        // One inline retry on network-level failure on the initial hop: a single
+        // 5s-timeout blip must not block a host for the whole negative TTL —
+        // HTTP statuses (403/5xx) are not retried.
+        let r = match client.get(current.as_str()).send().await {
+            Ok(r) => r,
+            Err(first) if hop == 0 => {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                match client.get(current.as_str()).send().await {
+                    Ok(r) => r,
+                    Err(second) => {
+                        return Policy::DenyAll(format!("network: {first}; retry: {second}"))
+                    }
                 }
             }
+            Err(e) => return Policy::DenyAll(format!("network: {e}")),
+        };
+        let code = r.status().as_u16();
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_ROBOTS_REDIRECTS {
+                return Policy::DenyAll("too many robots.txt redirects".to_string());
+            }
+            let Some(loc) = r
+                .headers()
+                .get(diting::diting_net::wire::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Policy::AllowAll;
+            };
+            let Ok(next) = current.join(loc) else {
+                return Policy::DenyAll("invalid robots.txt redirect target".to_string());
+            };
+            if !matches!(next.scheme(), "http" | "https") {
+                return Policy::DenyAll(format!(
+                    "robots.txt redirect to unsupported scheme {}",
+                    next.scheme()
+                ));
+            }
+            if let Err(e) = diting::diting_net::client::validate_url(&next, false) {
+                return Policy::DenyAll(format!("robots.txt redirect ssrf: {e}"));
+            }
+            current = next;
+            continue;
         }
+        resp = Some(r);
+        break;
+    }
+    let Some(mut resp) = resp else {
+        return Policy::DenyAll("too many robots.txt redirects".to_string());
     };
     let status = resp.status().as_u16();
     if !(200..=299).contains(&status) {

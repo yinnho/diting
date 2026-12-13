@@ -721,6 +721,12 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
     let url: url::Url = url_str
         .parse()
         .map_err(|e| format!("http: bad url {url_str:?}: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "http: unsupported scheme {:?} (only http/https)",
+            url.scheme()
+        ));
+    }
     validate_url(&url, diting_net::env_allows_private_network())
         .map_err(|e| format!("http: {e}"))?;
 
@@ -741,8 +747,12 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
     client.emulate_chrome = true;
     let rc = client.request_client(&url_str).await;
     let mut req = rc.request(method, url);
-    if let Some(ms) = a.get("timeout_ms").and_then(|v| v.as_u64()) {
-        req = req.timeout(std::time::Duration::from_millis(ms.clamp(1_000, 120_000)));
+    let step_timeout = text
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .map(|ms| std::time::Duration::from_millis(ms.clamp(1_000, 120_000)));
+    if let Some(dur) = step_timeout {
+        req = req.timeout(dur);
     }
 
     let mut content_type: Option<String> = None;
@@ -756,7 +766,12 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
         if parts.is_empty() {
             return Err("http: multipart must be a non-empty array".into());
         }
-        let boundary = format!("diting-flow-{:x}", crate::now_nanos());
+        let escape_param = |s: &str| {
+            s.replace('\r', "%0D")
+                .replace('\n', "%0A")
+                .replace('"', "%22")
+        };
+        let boundary = format!("diting-flow-{}", uuid::Uuid::new_v4().simple());
         let mut body: Vec<u8> = Vec::new();
         for (i, p) in parts.iter().enumerate() {
             let name = p
@@ -779,10 +794,17 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
                 .get("content_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("application/octet-stream");
+            if part_ct.contains('\r') || part_ct.contains('\n') {
+                return Err(format!(
+                    "http: multipart part {i} ({name:?}) content_type contains CR/LF"
+                ));
+            }
+            let safe_name = escape_param(name);
             let mut head =
-                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_name}\"");
             if let Some(f) = p.get("filename").and_then(|v| v.as_str()) {
-                head.push_str(&format!("; filename=\"{f}\""));
+                let safe_f = escape_param(f);
+                head.push_str(&format!("; filename=\"{safe_f}\""));
             }
             head.push_str(&format!("\r\nContent-Type: {part_ct}\r\n\r\n"));
             body.extend_from_slice(head.as_bytes());
@@ -805,7 +827,8 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
         }
     }
 
-    let resp = req.send().await.map_err(|e| format!("http: send: {e}"))?;
+    let body_deadline = step_timeout.map(|d| tokio::time::Instant::now() + d);
+    let mut resp = req.send().await.map_err(|e| format!("http: send: {e}"))?;
     let status = resp.status().as_u16();
     // Multi-value headers fold with ", " (the same folding rule the CDP face
     // picked up for obscura#913); keys lowercase as HTTP/2 sends them.
@@ -820,18 +843,28 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
             headers.insert(key, json!(val));
         }
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("http: read body: {e}"))?;
-    // Response cap (obscura#581 family discipline): an API step must not
-    // OOM the engine on a runaway body.
+    // Streaming response cap (obscura#581 family discipline): abort while
+    // streaming instead of buffering a runaway body whole before checking.
     const HTTP_STEP_MAX_BODY: usize = 8 * 1024 * 1024;
-    if bytes.len() > HTTP_STEP_MAX_BODY {
-        return Err(format!(
-            "http: response body {} bytes exceeds the 8MB step cap",
-            bytes.len()
-        ));
+    let mut bytes = Vec::new();
+    loop {
+        let chunk_res = match body_deadline {
+            Some(at) => tokio::time::timeout_at(at, resp.chunk())
+                .await
+                .map_err(|_| "http: response body timed out".to_string())?,
+            None => resp.chunk().await,
+        };
+        match chunk_res.map_err(|e| format!("http: read body: {e}"))? {
+            Some(chunk) => {
+                if bytes.len().saturating_add(chunk.len()) > HTTP_STEP_MAX_BODY {
+                    return Err(format!(
+                        "http: response body exceeds the {HTTP_STEP_MAX_BODY}-byte step cap"
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            None => break,
+        }
     }
     let body = String::from_utf8_lossy(&bytes).into_owned();
     let json = serde_json::from_str::<Value>(&body).ok();

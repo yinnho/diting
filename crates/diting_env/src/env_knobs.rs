@@ -35,7 +35,10 @@ pub enum ProxySource {
 /// networks). Non-`socks5://` schemes pass through unchanged.
 pub fn normalize_proxy_url(proxy: &str) -> String {
     let trimmed = proxy.trim();
-    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("socks5://") {
+    if trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("socks5://"))
+    {
         format!("socks5h://{}", &trimmed[9..])
     } else {
         trimmed.to_string()
@@ -544,6 +547,9 @@ mod tests {
             "socks5h://h:1080"
         );
         assert_eq!(super::normalize_proxy_url("http://h:8080"), "http://h:8080");
+        // Multibyte UTF-8 straddling byte 9 must never panic.
+        assert_eq!(super::normalize_proxy_url("a中中中"), "a中中中");
+        assert_eq!(super::normalize_proxy_url("中文代理地址"), "中文代理地址");
         assert_eq!(
             super::normalize_proxy_url("https://h:8443"),
             "https://h:8443"

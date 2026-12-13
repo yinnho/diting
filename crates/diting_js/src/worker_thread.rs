@@ -1056,9 +1056,23 @@ fn run_dedicated_worker_thread(
                             let err_msg = err.to_string();
                             runtime.with_scope(|scope| {
                                 let global = scope.get_current_context().global(scope);
-                                let ms = v8::String::new(scope, &err_msg).unwrap();
-                                let e = v8::Exception::error(scope, ms);
-                                report_dedicated_worker_exception(scope, global, e, &effective_url);
+                                let ms = v8::String::new(scope, &err_msg).or_else(|| {
+                                    let mut end = err_msg.len().min(4096);
+                                    while end > 0 && !err_msg.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    v8::String::new(scope, &err_msg[..end])
+                                        .or_else(|| v8::String::new(scope, "Worker error"))
+                                });
+                                if let Some(ms) = ms {
+                                    let e = v8::Exception::error(scope, ms);
+                                    report_dedicated_worker_exception(
+                                        scope,
+                                        global,
+                                        e,
+                                        &effective_url,
+                                    );
+                                }
                             });
                         }
                     }

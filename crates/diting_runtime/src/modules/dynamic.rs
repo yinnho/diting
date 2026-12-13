@@ -28,7 +28,10 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use super::load::RecursiveLoad;
-use super::map::{module_map_from_scope, parse_import_attributes, DynImportEvaluation, ModuleMap};
+use super::map::{
+    module_map_from_scope, parse_import_attributes, safe_module_v8_str, DynImportEvaluation,
+    ModuleMap,
+};
 use super::{ModuleError, ModuleEvalError, ModuleId, ModuleLoaderError};
 
 /// The host callback V8 invokes for `import(specifier)`.
@@ -55,10 +58,9 @@ pub fn import_module_dynamically<'s, 'i>(
     let Some(map) = module_map_from_scope(scope) else {
         let resolver = v8::PromiseResolver::new(scope)?;
         let promise = resolver.get_promise(scope);
-        let msg = v8::String::new(scope, "Dynamic import is not available").unwrap();
-        resolver
-            .reject(scope, v8::Exception::type_error(scope, msg))
-            .unwrap();
+        if let Some(msg) = safe_module_v8_str(scope, "Dynamic import is not available") {
+            let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
+        }
         return Some(promise);
     };
 
@@ -71,10 +73,9 @@ pub fn import_module_dynamically<'s, 'i>(
     let module_type = match parse_import_attributes(scope, import_attributes, false) {
         Ok(t) => t,
         Err(e) => {
-            let msg = v8::String::new(scope, e.message()).unwrap();
-            resolver
-                .reject(scope, v8::Exception::type_error(scope, msg))
-                .unwrap();
+            if let Some(msg) = safe_module_v8_str(scope, e.message()) {
+                let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
+            }
             return Some(promise);
         }
     };
@@ -85,10 +86,9 @@ pub fn import_module_dynamically<'s, 'i>(
         Err(e) => {
             // Chrome's face: a bad specifier is a TypeError at the import
             // site, catchable by user code.
-            let msg = v8::String::new(scope, e.message()).unwrap();
-            resolver
-                .reject(scope, v8::Exception::type_error(scope, msg))
-                .unwrap();
+            if let Some(msg) = safe_module_v8_str(scope, e.message()) {
+                let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
+            }
             return Some(promise);
         }
     };
@@ -100,16 +100,12 @@ pub fn import_module_dynamically<'s, 'i>(
         "script-elem",
         resolved_spec.as_str(),
     ) {
-        let msg = v8::String::new(
-            scope,
-            &format!(
-                "Failed to fetch dynamically imported module: {resolved_spec} (violates Content Security Policy)"
-            ),
-        )
-        .unwrap();
-        resolver
-            .reject(scope, v8::Exception::type_error(scope, msg))
-            .unwrap();
+        let text = format!(
+            "Failed to fetch dynamically imported module: {resolved_spec} (violates Content Security Policy)"
+        );
+        if let Some(msg) = safe_module_v8_str(scope, &text) {
+            let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
+        }
         return Some(promise);
     }
 
@@ -136,7 +132,7 @@ pub fn import_module_dynamically<'s, 'i>(
                 return Some(promise);
             }
             let namespace = module.get_module_namespace();
-            resolver.resolve(scope, namespace).unwrap();
+            let _ = resolver.resolve(scope, namespace);
             return Some(promise);
         }
     }
@@ -390,7 +386,7 @@ impl ModuleMap {
         // No map borrows held across the resolve: settling can run user
         // microtasks that import() again (upstream's re-entrancy law).
         let namespace = module.get_module_namespace();
-        resolver.resolve(scope, namespace).unwrap();
+        let _ = resolver.resolve(scope, namespace);
         scope.perform_microtask_checkpoint();
     }
 
@@ -406,7 +402,7 @@ impl ModuleMap {
             return;
         };
         let resolver = v8::Local::new(scope, resolver);
-        resolver.reject(scope, exception).unwrap();
+        let _ = resolver.reject(scope, exception);
         scope.perform_microtask_checkpoint();
     }
 
@@ -418,7 +414,10 @@ impl ModuleMap {
         load_id: super::ModuleLoadId,
         error: &ModuleLoaderError,
     ) {
-        let msg = v8::String::new(scope, error.message()).unwrap();
+        let Some(msg) = safe_module_v8_str(scope, error.message()) else {
+            self.dynamic_import_map.borrow_mut().remove(&load_id);
+            return;
+        };
         let exception = v8::Exception::type_error(scope, msg);
         self.dynamic_import_reject(scope, load_id, exception);
     }
@@ -432,9 +431,7 @@ impl ModuleMap {
         };
         let namespace = module.get_module_namespace();
         for resolver in waiters {
-            v8::Local::new(scope, resolver)
-                .resolve(scope, namespace)
-                .unwrap();
+            let _ = v8::Local::new(scope, resolver).resolve(scope, namespace);
         }
         scope.perform_microtask_checkpoint();
     }
@@ -449,9 +446,7 @@ impl ModuleMap {
         let Some(waiters) = waiters else { return };
         let exception = v8::Local::new(scope, exception);
         for resolver in waiters {
-            v8::Local::new(scope, resolver)
-                .reject(scope, exception)
-                .unwrap();
+            let _ = v8::Local::new(scope, resolver).reject(scope, exception);
         }
         scope.perform_microtask_checkpoint();
     }

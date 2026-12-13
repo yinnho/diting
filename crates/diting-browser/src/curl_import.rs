@@ -365,7 +365,7 @@ pub async fn create_session_from_curl(
         .headers
         .iter()
         .find(|(n, _)| n == "authorization")
-        .map(|(_, v)| format!("{}…", &v[..v.len().min(16)]));
+        .map(|(_, v)| format!("{}…", v.chars().take(16).collect::<String>()));
     let method = parsed.method.clone().unwrap_or_else(|| "GET".into());
     let has_body = parsed.data.is_some();
     let cookie_count = parsed.cookies.len();

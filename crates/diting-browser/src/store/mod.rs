@@ -325,7 +325,7 @@ impl Store {
         let norm = normalize_url(url);
         let hash = hex(&Sha256::digest(content.as_bytes()));
         let ts = now();
-        let expires = ts + page_ttl_hours() * 3600;
+        let expires = ts.saturating_add(page_ttl_hours().saturating_mul(3600));
         // Keep the previous sample's hash so repeated fetches of the same
         // source expose drift (a rate-limited origin serving frozen 200s
         // shows up as changed_since_prev=false across samples).
@@ -392,7 +392,7 @@ impl Store {
         n_results: usize,
     ) {
         let ts = now();
-        let expires = ts + search_ttl_hours() * 3600;
+        let expires = ts.saturating_add(search_ttl_hours().saturating_mul(3600));
         if let Err(e) = self.conn.execute(
             "INSERT INTO searches (owner, query, categories, n_results, results_json,
                                    searched_at, expires_at)

@@ -117,12 +117,18 @@ fn is_iso_date_only_utc(s: &str) -> bool {
         return false;
     }
     let rest = if let Some(r) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
-        if r.len() < 6 || !is_ascii_digits(&r[..6]) {
+        let Some(yr) = r.get(..6) else {
+            return false;
+        };
+        if !is_ascii_digits(yr) {
             return false;
         }
         &r[6..]
     } else {
-        if s.len() < 4 || !is_ascii_digits(&s[..4]) {
+        let Some(yr) = s.get(..4) else {
+            return false;
+        };
+        if !is_ascii_digits(yr) {
             return false;
         }
         &s[4..]
@@ -133,7 +139,10 @@ fn is_iso_date_only_utc(s: &str) -> bool {
     let Some(r1) = rest.strip_prefix('-') else {
         return false;
     };
-    if r1.len() < 2 || !is_ascii_digits(&r1[..2]) {
+    let Some(mo) = r1.get(..2) else {
+        return false;
+    };
+    if !is_ascii_digits(mo) {
         return false;
     }
     let r2 = &r1[2..];
@@ -153,8 +162,8 @@ fn is_numeric_tz_offset(tok: &str) -> bool {
     (rest.len() == 4 && is_ascii_digits(rest))
         || (rest.len() == 5
             && rest.as_bytes()[2] == b':'
-            && is_ascii_digits(&rest[..2])
-            && is_ascii_digits(&rest[3..]))
+            && rest.get(..2).is_some_and(is_ascii_digits)
+            && rest.get(3..).is_some_and(is_ascii_digits))
 }
 
 /// Returns `true` if V8 parses `raw` independently of the local timezone
@@ -752,5 +761,29 @@ pub(crate) fn set_proto_ctor(
         desc.set_enumerable(false);
         desc.set_configurable(true);
         let _ = proto.define_property(scope, k.into(), &desc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round34_iso_date_and_tz_offset_never_panic_on_multibyte_utf8() {
+        for bad in [
+            "中文测试",
+            "+a中文测试",
+            "-中文测试",
+            "2025-中文",
+            "2025-01-中文",
+            "+é:é",
+            "+中:00",
+            "2025-01-01T12:00:00+é:é",
+        ] {
+            assert!(!is_explicit_tz_date_str(bad), "unexpected true for {bad:?}");
+        }
+        assert!(is_explicit_tz_date_str("2025-01-01"));
+        assert!(is_explicit_tz_date_str("+002025-01-01"));
+        assert!(is_explicit_tz_date_str("2025-01-01T12:00:00+08:00"));
     }
 }
