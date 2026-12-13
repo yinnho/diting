@@ -610,11 +610,7 @@ pub(crate) use diting_env::env_knobs::{
 /// convention of the two limits above. Shared with the ES module loader
 /// (obscura #849) so page-controlled remote code has one size policy.
 pub(crate) fn fetch_body_byte_limit() -> usize {
-    std::env::var("DITING_FETCH_BODY_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map(|v| if v == 0 { usize::MAX } else { v })
-        .unwrap_or(64 * 1024 * 1024)
+    diting_net::response_body_byte_limit()
 }
 
 impl JsState {

@@ -316,14 +316,24 @@ impl HttpClient {
                 );
                 let raw_hdrs = resp.headers().clone();
                 let resp_headers = crate::collect_response_headers(&raw_hdrs);
-                let resp_bytes = resp
-                    .bytes()
+                let resp_bytes = if status.is_redirection() {
+                    Vec::new()
+                } else {
+                    crate::pipeline::read_response_body_capped(
+                        resp,
+                        crate::pipeline::response_body_byte_limit(),
+                    )
                     .await
-                    .map_err(|e| NetError::Transport {
-                        kind: crate::classify_transport(&e),
-                        message: format!("Failed to read body: {e}"),
+                    .map_err(|err| match err {
+                        crate::pipeline::BodyReadError::TooLarge { limit } => NetError::Network(
+                            format!("Response body exceeded maximum allowed size ({limit} bytes)"),
+                        ),
+                        crate::pipeline::BodyReadError::Transport(e) => NetError::Transport {
+                            kind: crate::classify_transport(&e),
+                            message: format!("Failed to read body: {e}"),
+                        },
                     })?
-                    .to_vec();
+                };
 
                 if status.as_u16() == 401 && auth_rounds < 5 {
                     auth_rounds += 1;

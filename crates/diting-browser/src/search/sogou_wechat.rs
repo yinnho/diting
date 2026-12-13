@@ -167,24 +167,28 @@ async fn search_and_resolve(
                         } else if loc.contains("mp.weixin.qq.com") {
                             tracing::debug!("sogou_wechat: resolved {} -> {}", result.url, loc);
                             result.url = loc.to_string();
-                        } else if loc.starts_with("http") {
-                            // Follow one more hop.
-                            if let Ok(next) = plain_client
-                                .get(loc)
-                                .header("User-Agent", diting::chrome_target::UA_DEFAULT)
-                                .send()
-                                .await
+                        } else if let Ok(hop_url) = url::Url::parse(loc) {
+                            // Follow one more SSRF-validated HTTP(S) hop.
+                            if matches!(hop_url.scheme(), "http" | "https")
+                                && diting::diting_net::client::validate_url(&hop_url, false).is_ok()
                             {
-                                if next.status().is_redirection() {
-                                    if let Some(loc2) = next.headers().get("location") {
-                                        let loc2_str = loc2.to_str().unwrap_or("");
-                                        if loc2_str.contains("mp.weixin.qq.com") {
-                                            tracing::debug!(
-                                                "sogou_wechat: resolved {} -> {}",
-                                                result.url,
-                                                loc2_str
-                                            );
-                                            result.url = loc2_str.to_string();
+                                if let Ok(next) = plain_client
+                                    .get(hop_url.as_str())
+                                    .header("User-Agent", diting::chrome_target::UA_DEFAULT)
+                                    .send()
+                                    .await
+                                {
+                                    if next.status().is_redirection() {
+                                        if let Some(loc2) = next.headers().get("location") {
+                                            let loc2_str = loc2.to_str().unwrap_or("");
+                                            if loc2_str.contains("mp.weixin.qq.com") {
+                                                tracing::debug!(
+                                                    "sogou_wechat: resolved {} -> {}",
+                                                    result.url,
+                                                    loc2_str
+                                                );
+                                                result.url = loc2_str.to_string();
+                                            }
                                         }
                                     }
                                 }

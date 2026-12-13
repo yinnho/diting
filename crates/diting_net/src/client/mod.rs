@@ -1336,10 +1336,16 @@ impl HttpClient {
                 continue;
             }
 
-            let body_bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| {
+            let body_bytes = crate::pipeline::read_response_body_capped(
+                resp,
+                crate::pipeline::response_body_byte_limit(),
+            )
+            .await
+            .map_err(|err| match err {
+                crate::pipeline::BodyReadError::TooLarge { limit } => NetError::Network(format!(
+                    "Response body exceeded maximum allowed size ({limit} bytes)"
+                )),
+                crate::pipeline::BodyReadError::Transport(e) => {
                     tracing::warn!(
                         "body read failed for {}: {} (status={}, ctype={:?})",
                         current_url,
@@ -1351,8 +1357,8 @@ impl HttpClient {
                         kind: crate::classify_transport(&e),
                         message: format!("Failed to read body: {}", e),
                     }
-                })?
-                .to_vec();
+                }
+            })?;
 
             let response = Response {
                 url: current_url,

@@ -267,6 +267,20 @@ pub(crate) async fn fetch_file_url(url: &Url) -> Result<super::Response, NetErro
     let path = url
         .to_file_path()
         .map_err(|_| NetError::Network("Invalid file URL".to_string()))?;
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| NetError::Network(format!("Failed to read file: {}", e)))?;
+    if !meta.is_file() {
+        return Err(NetError::Network(
+            "file:// target is not a regular file".to_string(),
+        ));
+    }
+    let limit = crate::pipeline::response_body_byte_limit();
+    if meta.len() > limit as u64 {
+        return Err(NetError::Network(format!(
+            "file:// target exceeded maximum allowed size ({limit} bytes)"
+        )));
+    }
     let body = tokio::fs::read(&path)
         .await
         .map_err(|e| NetError::Network(format!("Failed to read file: {}", e)))?;

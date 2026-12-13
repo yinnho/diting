@@ -1163,10 +1163,16 @@ impl StealthHttpClient {
                             }
                         }
                         b = b.orig_headers(b_orig);
-                        let br = send_get_with_connection_reset_retry(b, &b_url).await?;
+                        let br = send_get_with_connection_reset_retry(b, &b_url)
+                            .await
+                            .map_err(crate::pipeline::BodyReadError::Transport)?;
                         let bs = br.status();
                         let bh = crate::collect_response_headers(br.headers());
-                        let bb = br.bytes().await?.to_vec();
+                        let bb = crate::pipeline::read_response_body_capped(
+                            br,
+                            crate::pipeline::response_body_byte_limit(),
+                        )
+                        .await?;
                         let b_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                         Ok((bs, bh, bb, b_ms))
                     })
@@ -1193,7 +1199,12 @@ impl StealthHttpClient {
                     bytes
                 }
                 Ok((bytes, None)) => bytes,
-                Err(e)
+                Err(crate::pipeline::BodyReadError::TooLarge { limit }) => {
+                    return Err(NetError::Network(format!(
+                        "Response body exceeded maximum allowed size ({limit} bytes)"
+                    )));
+                }
+                Err(crate::pipeline::BodyReadError::Transport(e))
                     if e.is_timeout()
                         && !body_read_retried
                         && matches!(
@@ -1205,7 +1216,7 @@ impl StealthHttpClient {
                     tracing::debug!(%current_url, "retrying GET after body read timeout");
                     continue;
                 }
-                Err(e) => {
+                Err(crate::pipeline::BodyReadError::Transport(e)) => {
                     return Err(NetError::Transport {
                         kind: crate::classify_transport(&e),
                         message: format!("Failed to read body: {}", e),

@@ -1357,3 +1357,73 @@ fn clone_fresh_pool_marks_fresh_pool_for_sync_runtime_isolation() {
     );
     assert_eq!(sibling.proxy_url.as_deref(), Some("http://127.0.0.1:8118"));
 }
+
+#[tokio::test]
+async fn response_body_cap_rejects_oversize_http_and_special_file_urls() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for i in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            if i == 0 {
+                let body = vec![b'A'; 4096];
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            } else {
+                // Chunked response without Content-Length exceeding the cap.
+                let head =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let chunk = format!("400\r\n{}\r\n", "B".repeat(1024));
+                for _ in 0..4 {
+                    let _ = sock.write_all(chunk.as_bytes()).await;
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        }
+    });
+
+    let raw_client = diting_wire::Client::builder().build().unwrap();
+    let url = format!("http://{addr}/big");
+    let r1 = raw_client.get(&url).send().await.unwrap();
+    let res1 = crate::pipeline::read_response_body_capped(r1, 1024).await;
+    assert!(
+        matches!(
+            res1,
+            Err(crate::pipeline::BodyReadError::TooLarge { limit: 1024 })
+        ),
+        "declared Content-Length > cap must fail fast"
+    );
+
+    let r2 = raw_client.get(&url).send().await.unwrap();
+    let res2 = crate::pipeline::read_response_body_capped(r2, 1024).await;
+    assert!(
+        matches!(
+            res2,
+            Err(crate::pipeline::BodyReadError::TooLarge { limit: 1024 })
+        ),
+        "chunked stream > cap must fail cleanly"
+    );
+    server.abort();
+
+    #[cfg(unix)]
+    {
+        let _guard = super::policy::file_access_test::file_access_guard(true);
+        let dev_zero = Url::parse("file:///dev/zero").unwrap();
+        let err = super::policy::fetch_file_url(&dev_zero).await.unwrap_err();
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected error for /dev/zero: {err}"
+        );
+    }
+}

@@ -159,8 +159,50 @@ fn maybe_demote_throttled_direct(url: &Url, elapsed_ms: u64, byte_len: usize) {
     }
 }
 
-/// Read `resp.bytes()`, hedging against a parallel backup body download if an
-/// auto-hedged direct leg stalls its body stream past [`DIRECT_BODY_HEDGE_DELAY`].
+/// Hard ceiling on a single buffered HTTP or `file://` response body.
+/// Honors `DITING_FETCH_BODY_LIMIT` (`0` disables the cap, default 64 MiB),
+/// matching `diting_js`'s scripted-fetch body cap so one env knob governs all
+/// buffered network reads (bulk transfers belong on `/download`).
+pub fn response_body_byte_limit() -> usize {
+    std::env::var("DITING_FETCH_BODY_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(|v| if v == 0 { usize::MAX } else { v })
+        .unwrap_or(64 * 1024 * 1024)
+}
+
+pub(crate) enum BodyReadError {
+    Transport(diting_wire::Error),
+    TooLarge { limit: usize },
+}
+
+pub(crate) async fn read_response_body_capped(
+    mut resp: diting_wire::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(BodyReadError::TooLarge { limit: max_bytes });
+        }
+    }
+    let init_cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl).ok())
+        .map(|cl| cl.min(max_bytes).min(256 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(init_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(BodyReadError::Transport)? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BodyReadError::TooLarge { limit: max_bytes });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Read a response body with the workspace body cap, hedging against a
+/// parallel backup body download if an auto-hedged direct leg stalls its body
+/// stream past [`DIRECT_BODY_HEDGE_DELAY`].
 pub(crate) async fn read_hedged_direct_body<F, Fut>(
     url: &Url,
     hop_plan: crate::hedge::HopPlan,
@@ -168,12 +210,11 @@ pub(crate) async fn read_hedged_direct_body<F, Fut>(
     has_auto_proxy: bool,
     resp: diting_wire::Response,
     make_backup_body: Option<F>,
-) -> Result<(Vec<u8>, Option<(StatusCode, HashMap<String, String>)>), diting_wire::Error>
+) -> Result<(Vec<u8>, Option<(StatusCode, HashMap<String, String>)>), BodyReadError>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<(StatusCode, HashMap<String, String>, Vec<u8>, u32), diting_wire::Error>,
-    >,
+    Fut:
+        Future<Output = Result<(StatusCode, HashMap<String, String>, Vec<u8>, u32), BodyReadError>>,
 {
     let primary_status = resp.status();
     let expected_len = resp
@@ -182,14 +223,14 @@ where
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok());
     let started = std::time::Instant::now();
+    let max_bytes = response_body_byte_limit();
 
     let can_hedge_body = !via_proxy
         && matches!(hop_plan, crate::hedge::HopPlan::Hedge { .. })
         && make_backup_body.is_some();
     if !can_hedge_body {
-        return match resp.bytes().await {
-            Ok(bytes) => {
-                let v = bytes.to_vec();
+        return match read_response_body_capped(resp, max_bytes).await {
+            Ok(v) => {
                 if !via_proxy && has_auto_proxy {
                     maybe_demote_throttled_direct(
                         url,
@@ -199,19 +240,20 @@ where
                 }
                 Ok((v, None))
             }
-            Err(e) => {
+            Err(BodyReadError::TooLarge { limit }) => Err(BodyReadError::TooLarge { limit }),
+            Err(BodyReadError::Transport(e)) => {
                 if !via_proxy && has_auto_proxy {
                     if let Some(h) = url.host_str() {
                         diting_env::route_table::note_direct(h, false);
                     }
                 }
-                Err(e)
+                Err(BodyReadError::Transport(e))
             }
         };
     }
 
     let make_backup = make_backup_body.expect("checked is_some above");
-    let primary_fut = resp.bytes();
+    let primary_fut = read_response_body_capped(resp, max_bytes);
     tokio::pin!(primary_fut);
 
     let early = tokio::select! {
@@ -220,7 +262,8 @@ where
     };
     if let Some(res) = early {
         return match res {
-            Ok(bytes) => Ok((bytes.to_vec(), None)),
+            Ok(v) => Ok((v, None)),
+            Err(BodyReadError::TooLarge { limit }) => Err(BodyReadError::TooLarge { limit }),
             Err(e1) => {
                 if let Some(h) = url.host_str() {
                     diting_env::route_table::note_direct(h, false);
@@ -244,11 +287,11 @@ where
     tokio::pin!(backup_fut);
     tokio::select! {
         res = &mut primary_fut => match res {
-            Ok(bytes) => {
-                let v = bytes.to_vec();
+            Ok(v) => {
                 maybe_demote_throttled_direct(url, started.elapsed().as_millis() as u64, v.len());
                 Ok((v, None))
             }
+            Err(BodyReadError::TooLarge { limit }) => Err(BodyReadError::TooLarge { limit }),
             Err(e1) => {
                 if let Some(h) = url.host_str() {
                     diting_env::route_table::note_direct(h, false);
@@ -282,11 +325,11 @@ where
                 Ok((bb, Some((bs, bh))))
             }
             _ => match primary_fut.await {
-                Ok(bytes) => {
-                    let v = bytes.to_vec();
+                Ok(v) => {
                     maybe_demote_throttled_direct(url, started.elapsed().as_millis() as u64, v.len());
                     Ok((v, None))
                 }
+                Err(BodyReadError::TooLarge { limit }) => Err(BodyReadError::TooLarge { limit }),
                 Err(e1) => {
                     if let Some(h) = url.host_str() {
                         diting_env::route_table::note_direct(h, false);
