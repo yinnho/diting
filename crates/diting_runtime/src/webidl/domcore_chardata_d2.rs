@@ -374,7 +374,12 @@ unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallbackInfo) {
         }
     }
     let mut cur = Some(start);
+    let mut steps = 0usize;
     while let Some(node) = cur {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
             break;
         }
@@ -425,7 +430,8 @@ unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallbackInfo) {
             }
         }
         cur = get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|next| !next.strict_equals(node.into()));
     }
     rv.set_null();
 }
@@ -470,7 +476,12 @@ unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallbackInfo) {
         }
     }
     let mut cur = Some(start);
+    let mut steps = 0usize;
     while let Some(node) = cur {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
             break;
         }
@@ -511,7 +522,8 @@ unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallbackInfo) {
             }
         }
         cur = get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|next| !next.strict_equals(node.into()));
     }
     rv.set_null();
 }

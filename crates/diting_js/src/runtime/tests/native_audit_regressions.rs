@@ -2410,6 +2410,19 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 deepRng.selectNodeContents(deepOpt);
                 const deepRngTextLen = deepRng.toString().length;
 
+                // 16. Round 25: cyclic lookupNamespaceURI/lookupPrefix/nextElementSibling/checkVisibility/scrollIntoView
+                const cycNs = { nodeType: 1, getAttribute() { return null; }, attributes: [] };
+                cycNs.parentElement = cycNs;
+                const cycNsNull = Node.prototype.lookupNamespaceURI.call(cycNs, 'foo') === null
+                    && Node.prototype.lookupPrefix.call(cycNs, 'urn:x') === null;
+                const cycNext = { nodeType: 3 };
+                cycNext.nextSibling = cycNext;
+                const cycNextNull = Object.getOwnPropertyDescriptor(Element.prototype, 'nextElementSibling').get.call(cycNext) === null;
+                const cycVis = { nodeType: 1, isConnected: true };
+                cycVis.parentElement = cycVis;
+                const cycVisBool = typeof Element.prototype.checkVisibility.call(cycVis) === 'boolean';
+                Element.prototype.scrollIntoView.call(cycVis);
+
                 return JSON.stringify({
                     truncErr,
                     writeErr,
@@ -2436,6 +2449,9 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     deepSvgFound,
                     deepOptTextLen,
                     deepRngTextLen,
+                    cycNsNull,
+                    cycNextNull,
+                    cycVisBool,
                 });
             }"#,
             None,
@@ -2472,4 +2488,7 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["deepSvgFound"], true, "{ov}");
     assert_eq!(ov["deepOptTextLen"], 0, "{ov}");
     assert_eq!(ov["deepRngTextLen"], 0, "{ov}");
+    assert_eq!(ov["cycNsNull"], true, "{ov}");
+    assert_eq!(ov["cycNextNull"], true, "{ov}");
+    assert_eq!(ov["cycVisBool"], true, "{ov}");
 }

@@ -684,10 +684,28 @@ fn collect_rule_selectors(
     sels: &mut Vec<String>,
     tsels: &mut Vec<String>,
 ) {
+    collect_rule_selectors_depth(scope, probe_el, rules, sels, tsels, 0);
+}
+
+fn collect_rule_selectors_depth(
+    scope: &mut v8::PinScope<'_, '_>,
+    probe_el: Local<'_, v8::Object>,
+    rules: Local<'_, v8::Object>,
+    sels: &mut Vec<String>,
+    tsels: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth >= 64 || scope.is_execution_terminating() {
+        return;
+    }
     let len = get_prop(scope, rules, "length")
         .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(65_536);
     for i in 0..len {
+        if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+            break;
+        }
         let Some(r) = rules
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -738,7 +756,7 @@ fn collect_rule_selectors(
         } else if let Some(sub) =
             get_prop(scope, r, "cssRules").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            collect_rule_selectors(scope, probe_el, sub, sels, tsels);
+            collect_rule_selectors_depth(scope, probe_el, sub, sels, tsels, depth + 1);
         }
     }
 }

@@ -84,6 +84,21 @@ fn slot_walk<'s>(
     seen: Local<'_, v8::Set>,
     out: &mut Vec<Local<'s, v8::Object>>,
 ) {
+    slot_walk_depth(scope, global, el, flatten, seen, out, 0);
+}
+
+fn slot_walk_depth<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'s, v8::Object>,
+    flatten: bool,
+    seen: Local<'_, v8::Set>,
+    out: &mut Vec<Local<'s, v8::Object>>,
+    depth: usize,
+) {
+    if depth >= 256 || scope.is_execution_terminating() {
+        return;
+    }
     if seen.has(scope, el.into()).unwrap_or(false) {
         return;
     }
@@ -98,7 +113,7 @@ fn slot_walk<'s>(
         Some(v) => {
             if let Ok(arr) = Local::<v8::Array>::try_from(v) {
                 if arr.length() > 0 {
-                    for i in 0..arr.length() {
+                    for i in 0..arr.length().min(100_000) {
                         if let Some(kv) = arr.get_index(scope, i) {
                             kid_nids.push(kv);
                         }
@@ -143,7 +158,7 @@ fn slot_walk<'s>(
                 .and_then(|v| v.to_string(scope))
                 .is_some_and(|s| s.to_rust_string_lossy(scope) == "slot");
         if is_slot {
-            slot_walk(scope, global, w, flatten, seen, out);
+            slot_walk_depth(scope, global, w, flatten, seen, out, depth + 1);
         } else {
             out.push(w);
         }

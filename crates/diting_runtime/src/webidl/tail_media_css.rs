@@ -482,12 +482,18 @@ fn plain_to_json<'s>(
     }
     let out = v8::Object::new(scope);
     if let Some(keys) = o.get_property_names(scope, v8::GetPropertyNamesArgs::default()) {
-        for i in 0..keys.length() {
+        for i in 0..keys.length().min(65_536) {
+            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                break;
+            }
             let Some(k) = keys.get_index(scope, i) else {
                 continue;
             };
             v8::tc_scope!(let tc, scope);
             let Some(prop_v) = o.get(tc, k) else {
+                if !tc.can_continue() {
+                    break;
+                }
                 tc.reset();
                 continue;
             };

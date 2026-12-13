@@ -829,12 +829,19 @@ unsafe extern "C" fn cb_el_sib_elem_get(info: *const FunctionCallbackInfo) {
     };
     let mut cur =
         get_prop(scope, args.this(), step).and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut steps = 0usize;
     while let Some(s) = cur {
+        if steps >= 262_144 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         if get_prop(scope, s, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
             rv.set(s.into());
             return;
         }
-        cur = get_prop(scope, s, step).and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = get_prop(scope, s, step)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|next| !next.strict_equals(s.into()));
     }
     rv.set_null();
 }

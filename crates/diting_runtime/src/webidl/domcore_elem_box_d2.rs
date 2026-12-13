@@ -1108,7 +1108,12 @@ unsafe extern "C" fn cb_el_check_visibility(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let mut opacity = 1.0f64;
     let mut cur = Some(this);
+    let mut steps = 0usize;
     while let Some(node) = cur {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
         if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
             break;
         }
@@ -1146,7 +1151,8 @@ unsafe extern "C" fn cb_el_check_visibility(info: *const FunctionCallbackInfo) {
             }
         }
         cur = get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|next| !next.strict_equals(node.into()));
     }
     rv.set_bool(!(op_on && opacity == 0.0));
 }
@@ -1224,10 +1230,15 @@ unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCallbackInfo) {
 
     let mut cur =
         get_prop(scope, this, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut steps = 0usize;
     while let Some(node) = cur {
-        if node.strict_equals(root.into()) {
+        if node.strict_equals(root.into())
+            || steps >= 16_384
+            || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
+        {
             break;
         }
+        steps += 1;
         if is_native_scroll_container(scope, global, node) {
             if let Some((ct, cl, cw, ch)) = rect_quad(scope, node) {
                 if cw > 0.0 || ch > 0.0 {
@@ -1253,7 +1264,8 @@ unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCallbackInfo) {
             }
         }
         cur = get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|next| !next.strict_equals(node.into()));
     }
     let Some((et2, el2, ew2, eh2)) = rect_quad(scope, this) else {
         return;

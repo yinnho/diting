@@ -865,8 +865,14 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_method(info: *const FunctionCallbac
                             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                         {
                             if q.length() > 0 {
-                                let mut taken: Vec<u8> = Vec::with_capacity(cap);
+                                let mut taken: Vec<u8> = Vec::with_capacity(cap.min(65_536));
+                                let mut prev_qlen = u32::MAX;
                                 while taken.len() < cap && q.length() > 0 {
+                                    let qlen = q.length();
+                                    if qlen >= prev_qlen || scope.is_execution_terminating() {
+                                        break;
+                                    }
+                                    prev_qlen = qlen;
                                     let Some(head) = call_method(scope, q.into(), "shift", &[])
                                     else {
                                         break;
