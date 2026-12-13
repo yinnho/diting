@@ -18,6 +18,8 @@ Existing "browser automation" was built for humans or one-shot scraping. Agents 
 - **92.0% fewer model context tokens** than CDP Screenshot + DOM loops across multi-step extraction, form, XHR, WebMCP, and flow tasks
 - **Zero hard failures** where Chrome's dump-DOM produced nothing
 
+![Diting vs Headless Chrome: speed and resource use (self-test). Time to agent-usable text p50: 532 ms vs 4,053 ms on a good network (7.6× faster) and 2,192 ms vs 11,854 ms on a slow network (5.4× faster); heavy JS page memory ~150 MB vs ~2 GB per page. Team self-test, not a third-party benchmark.](web/charts/fig3-selftest-efficiency-en.png)
+
 An agent's total cost is information-engine efficiency × model efficiency. This is the engine half.
 
 ## AI Agent E2E & WebMCP benchmarks (`v0.14.0`, reproducible)
@@ -38,22 +40,28 @@ Reproduce locally in under 5 seconds with zero npm dependencies (`node bench/age
 
 Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/lexmount/Lexbench-Headless-Browser) (`0.4.2`) suite spanning raw CDP, WebDriver Classic, 14 pinned L1 driver/tool suites (Playwright, Puppeteer, Selenium, chromedp, rod, chromiumoxide, Ferrum, pydoll, cdp-use, Stagehand, Chrome DevTools MCP, chrome-remote-interface, agent-browser, agent-browser scenarios), and 3 L2 web-platform suites (188 semantic checks):
 
-| Engine | Version | Passed / Total | Pass rate |
-| --- | --- | ---: | ---: |
-| **Diting** | **0.12.1 (`dab532f4`)** | **1,926 / 1,928** | **99.90%** |
-| [Moli](https://github.com/lexmount/moli) | 1.1.17 | 1,795 / 1,928 | 93.10% |
-| [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% |
-| [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% |
+| Engine | Version | Passed / Total | Pass rate | Source |
+| --- | --- | ---: | ---: | --- |
+| [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) | 155.0.8059.79 | 1,928 / 1,928 | 100.00% | Lexbench official table, k=3 (October 2026) |
+| [Moli](https://github.com/lexmount/moli) | 1.1.28 | 1,928 / 1,928 | 100.00% | Lexbench official table, k=3 (November 2026 run) |
+| **Diting** | **0.12.1 (`dab532f4`)** | **1,926 / 1,928** | **99.90%** | **Self-test, single run k=1, not on the official table** |
+| [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% | Lexbench official table, k=3 (October 2026) |
+| [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% | Lexbench official table, k=3 (October 2026) |
+
+![Lexbench 0.4.2 pass rate over 1,928 tasks: Chrome for Testing 155.0.8059.79 100.00%, Moli 1.1.28 100.00%, Diting 0.12.1 99.90% (self-test, k=1, not on the official table), Lightpanda 1.0.1 81.38%, Obscura 0.2.4 60.22%; the superseded October Moli 1.1.17 figure of 93.10% is shown for history only. Diting is k=1 vs official k=3; not an official ranking.](web/charts/fig1-lexbench-0.4.2-en.png)
 
 - **17 / 18 subsets at 100.00%**: all 14 external L1 driver/tool suites (`l1.playwright` 142/142, `l1.puppeteer` 143/143, `l1.selenium` 87/87, `l1.agent_browser_tool` 78/78, `l1.chrome_devtools_mcp` 90/90, `l1.chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 92/92 each, `l1.agent_browser_scenarios`) plus all 3 L2 web-platform suites `l2.web_platform`, `l2.playwright`, and `l2.puppeteer` (`188 / 188`).
 - **`l1.raw_cdp`: 373 / 375 (99.47%)** with native V8 Inspector (`Debugger.*` 26/26, `Profiler.*` 11/11, `Tracing.*` 3/3) and native Service Worker runtime (`FetchEvent` interception + `Network.setBypassServiceWorker`).
 - **Only 2 remaining tasks**: both require `Browser.getVersion().product` to contain `"Chrome"` (Diting honestly reports `diting/<version>`).
-- *Methodology*: competitor figures are from Lexbench's published `0.4.2` report (`four_engine_full_20261016b`, `k=3`); Diting was measured in a single full run (`diting_dab532f4_full1928`, `seed=official20260709`, `--score-mode independent`, `k=1`, 3m17s, re-verified on `v0.13.x` / `v0.14.0`) with `cargo build --release -p diting-browser --features screenshot`.
+- *Methodology*: competitor figures are from Lexbench's current official `0.4.2` table, where a task passes only when all three attempts pass (`k=3`). Moli 1.1.28 is the November 2026 run (`serve --realtime`); Chrome for Testing, Lightpanda, and Obscura are the October results from `four_engine_full_20261016b`. Diting was measured in a single full run (`diting_dab532f4_full1928`, `seed=official20260709`, `--score-mode independent`, `k=1`, 3m17s, re-verified on `v0.13.x` / `v0.14.0`) with `cargo build --release -p diting-browser --features screenshot`. Diting's run count and test environment differ from the official `k=3` runs, and Diting is not on the official table, so this table is **not an official ranking**.
+- *Older figure*: Lexbench's October report listed Moli 1.1.17 at 1,795 / 1,928 (93.10%). That result has been superseded by Moli 1.1.28 (100.00%) and is not the current comparison.
 
 ## Web platform, WebMCP & extraction (`v0.14.0`)
 
 - **Official upstream `web-platform-tests` core suites (`@ 645ac95d20`, auto-discovered via [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt`)**: **866 / 870 cases (99.54%)** and **65,659 / 65,663 subtests (99.99%)** across 18 core WPT suites, with **17 / 18 suites at 100.00% cases and 100.00% subtests** (`WebCryptoAPI` 183/183 · 53,727/53,727 subtests, `html/semantics/forms` 118/118 · 1,385/1,385, `dom` 80/80 · 6,994/6,994, `webmcp` 69/69 · 152/152, `fetch/api` 58/58 · 1,051/1,051, `FileAPI` 49/49 · 806/806, `url` 34/34 · 440/440, `xhr` 28/28 · 99/99, `html/webappapis/timers` 20/20 · 26/26, `webstorage` 18/18 · 130/130, `webmessaging` 12/12 · 30/30, `hr-time` 11/11 · 36/36, `html/semantics/scripting-1` 6/6, `css/css-properties-values-api` 4/4 · 45/45, `intersection-observer` 3/3 · 15/15, `content-security-policy` 1/1, `resource-timing` 1/1; remaining: `workers` 171/175 · 715/719).
 - **`moli-wpt-compat` fixture suite (1,311 cases: 866 upstream + 445 ported)**: **1,278 / 1,311 (97.48%)** at the default 15s cap and **1,280 / 1,311 (97.64%)** (**139,122 / 139,199 subtests, 99.94%**) at the 60s cap, with **34 core sub-suites at 100%**.
+
+  ![Diting's own pass rate on the moli-wpt-compat 1,311-fixture set (not the full upstream WPT) from Wave 7C to Wave 7G / v0.13.0: 68.57% to 97.48% at the default 15s cap, 97.64% at the 60s cap. Diting only; no comparable competitor results on this fixture set.](web/charts/fig2-wpt-compat-evolution-en.png)
 - **Native WebMCP (enabled by default)**: imperative API (`document.modelContext`), zero-touch declarative HTML form tools (`<form toolname=...>`, `SubmitEvent.agentInvoked` / `respondWith()`, `:tool-form-active` / `:tool-submit-active`), and the CDP `WebMCP` domain (`enable`, `disable`, `invokeTool`, `cancelInvocation`, lifecycle events) — **69 / 71 (97.18%)** at 15s cap and **71 / 71 (100%)** at 60s cap (live demo in [`examples/webmcp-demo/`](examples/webmcp-demo/)).
 - **CDP smoke (`final12_cdp_smoke_65`)**: **62 / 62 (100.0%)** runnable engine groups passing (65 total groups minus 3 intentional security/policy differences, including full `scrollbar-visibility` parity), 0 panics; 6 core groups at **269 / 269 (100%)**.
 - **WebMainBench (545 pages, `use_llm=False`)**: upstream `DitingExtractor` merged in `opendatalab/WebMainBench#78` (`corrected-545`: 43.17% overall, 90.43% `code_edit`, n=110); latest local run scores **44.62%** strict overall / **68.40%** valid-GT overall (**93.43%** `code_edit`, n=107) at p50 **12.3 ms/page**.

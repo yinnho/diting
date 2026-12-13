@@ -29,6 +29,8 @@ diting  # → HTTP 服务在 :8089，以下全部是普通 REST
 - 相比传统「CDP 截图 + DOM 快照循环」，多步交互任务**节省 92.0% 模型上下文 Token**
 - Chrome 的 dump-DOM 有 5/40 次连 DOM 都出不来，我们 **0 次硬失败**
 
+![Diting 信息引擎 vs Headless Chrome：速度与资源占用（自测）。产出 Agent 可用文本 p50：好网络 532 ms vs 4,053 ms（快 7.6×），弱网络 2,192 ms vs 11,854 ms（快 5.4×）；重度 JS 页面内存 ~150 MB vs 每页 ~2 GB。团队自测，非第三方基准。](web/charts/fig3-selftest-efficiency.png)
+
 Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一半。
 
 ## AI Agent 端到端四维基准与 WebMCP 实测（`v0.14.0`，一键可复现）
@@ -49,22 +51,28 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 
 在完整 1,928 题 [Lexbench-Headless-Browser](https://github.com/lexmount/Lexbench-Headless-Browser)（`0.4.2`）评测集上覆盖原生 CDP、W3C WebDriver Classic、全部 14 个 L1 驱动与工具套件（Playwright、Puppeteer、Selenium、chromedp、rod、chromiumoxide、Ferrum、pydoll、cdp-use、Stagehand、Chrome DevTools MCP、chrome-remote-interface、agent-browser、agent-browser scenarios）及 3 个 L2 Web 平台套件（188 题语义测试）：
 
-| 引擎 | 版本 | 通过 / 总题数 | 通过率 |
-| --- | --- | ---: | ---: |
-| **Diting** | **0.12.1 (`dab532f4`)** | **1,926 / 1,928** | **99.90%** |
-| [Moli](https://github.com/lexmount/moli) | 1.1.17 | 1,795 / 1,928 | 93.10% |
-| [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% |
-| [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% |
+| 引擎 | 版本 | 通过 / 总题数 | 通过率 | 数据来源 |
+| --- | --- | ---: | ---: | --- |
+| [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) | 155.0.8059.79 | 1,928 / 1,928 | 100.00% | Lexbench 官方表，k=3（2026 年 10 月） |
+| [Moli](https://github.com/lexmount/moli) | 1.1.28 | 1,928 / 1,928 | 100.00% | Lexbench 官方表，k=3（2026 年 11 月运行） |
+| **Diting** | **0.12.1 (`dab532f4`)** | **1,926 / 1,928** | **99.90%** | **自测，单次运行 k=1，未列入官方表** |
+| [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% | Lexbench 官方表，k=3（2026 年 10 月） |
+| [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% | Lexbench 官方表，k=3（2026 年 10 月） |
+
+![Lexbench 0.4.2 在 1,928 项任务上的通过率：Chrome for Testing 155.0.8059.79 100.00%，Moli 1.1.28 100.00%，Diting 0.12.1 99.90%（自测，k=1，未列入官方表），Lightpanda 1.0.1 81.38%，Obscura 0.2.4 60.22%；Moli 1.1.17 在 10 月的 93.10% 为已被取代的旧版数据，仅作历史参考。Diting 为 k=1，官方为 k=3，本图不构成官方排名。](web/charts/fig1-lexbench-0.4.2.png)
 
 - **17 / 18 个子集满分 100.00%**：全部 14 个外部 L1 驱动与工具套件（`l1.playwright` 142/142、`l1.puppeteer` 143/143、`l1.selenium` 87/87、`l1.agent_browser_tool` 78/78、`l1.chrome_devtools_mcp` 90/90、`chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 全部 92/92、`l1.agent_browser_scenarios`）及全部 3 个 L2 Web 平台套件 `l2.web_platform`、`l2.playwright`、`l2.puppeteer`（`188 / 188`）。
 - **`l1.raw_cdp`：373 / 375（99.47%）**，接入原生 V8 Inspector（`Debugger.*` 26/26、`Profiler.*` 11/11、`Tracing.*` 3/3）及原生 Service Worker 运行时（`FetchEvent` 拦截与 `Network.setBypassServiceWorker`）。
 - **全量仅剩 2 题**：均硬编码要求 `Browser.getVersion().product` 包含 `"Chrome"`（Diting 坚持诚实自报 `diting/<version>`）。
-- *评测口径*：竞品数据引自 Lexbench 官方 `0.4.2` 报告（`four_engine_full_20261016b`，`k=3`）；Diting 数据为同一数据集单次全量实测（`diting_dab532f4_full1928`，`seed=official20260709`，`--score-mode independent`，`k=1`，耗时 3 分 17 秒，`v0.13.x` / `v0.14.0` 复核一致，二进制由 `cargo build --release -p diting-browser --features screenshot` 构建）。
+- *评测口径*：竞品数据引自 Lexbench 当前官方 `0.4.2` 表，官方口径为三次尝试全部通过才算通过（`k=3`）。其中 Moli 1.1.28 为 2026 年 11 月的运行结果（`serve --realtime`）；Chrome for Testing、Lightpanda、Obscura 沿用 10 月 `four_engine_full_20261016b` 的结果。Diting 数据为同一数据集单次全量实测（`diting_dab532f4_full1928`，`seed=official20260709`，`--score-mode independent`，`k=1`，耗时 3 分 17 秒，`v0.13.x` / `v0.14.0` 复核一致，二进制由 `cargo build --release -p diting-browser --features screenshot` 构建）。Diting 的运行次数和测试环境与官方 `k=3` 不同，且未列入官方表，因此本表**不构成官方排名**。
+- *旧版数据*：Lexbench 10 月报告中 Moli 1.1.17 为 1,795 / 1,928（93.10%），该成绩已被 Moli 1.1.28（100.00%）取代，不作为当前对比。
 
 ## Web 平台兼容、WebMCP 与正文提取（`v0.14.0`）
 
 - **官方上游 `web-platform-tests` 核心测试集（`@ 645ac95d20`，通过 [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt` 原生发现直跑）**：18 个核心套件实测 **866 / 870 用例通过（99.54%）**、**65,659 / 65,663 子断言通过（99.99%）**，其中 **17 / 18 个核心套件用例与子断言双 100% 满分**（`WebCryptoAPI` 183/183 · 53,727/53,727 子断言、`html/semantics/forms` 118/118 · 1,385/1,385、`dom` 80/80 · 6,994/6,994、`webmcp` 69/69 · 152/152、`fetch/api` 58/58 · 1,051/1,051、`FileAPI` 49/49 · 806/806、`url` 34/34 · 440/440、`xhr` 28/28 · 99/99、`html/webappapis/timers` 20/20 · 26/26、`webstorage` 18/18 · 130/130、`webmessaging` 12/12 · 30/30、`hr-time` 11/11 · 36/36、`html/semantics/scripting-1` 6/6、`css/css-properties-values-api` 4/4 · 45/45、`intersection-observer` 3/3 · 15/15、`content-security-policy` 1/1、`resource-timing` 1/1；其余仅 `workers` 171/175 · 715/719）。
 - **`moli-wpt-compat` 兼容夹具集（1,311 项：`upstream` 866 + `ported` 445）**：默认 15s 档通过 **1,278 / 1,311（97.48%）**，60s 档通过 **1,280 / 1,311（97.64%，子断言 139,122 / 139,199 · 99.94%）**，**34 个核心子套件 100% 满分**。
+
+  ![Diting 在 moli-wpt-compat 1,311 项夹具集（不是完整上游 WPT）上的自身通过率演进，从 Wave 7C 到 Wave 7G / v0.13.0：默认 15s 档从 68.57% 到 97.48%，60s 档 97.64%。仅 Diting 自身成绩，该夹具集上没有可比的竞品成绩。](web/charts/fig2-wpt-compat-evolution.png)
 - **原生 WebMCP（默认开启）**：完整实现命令式 API（`document.modelContext`）、零 JS 侵入的声明式 HTML 表单工具自动发现（`<form toolname=...>`、`SubmitEvent.agentInvoked` / `respondWith()`、`:tool-form-active` / `:tool-submit-active`）及 CDP `WebMCP` 协议域（`enable` / `disable` / `invokeTool` / `cancelInvocation` 及生命周期事件）——默认 15s 档 **69 / 71（97.18%）**，60s 档 **71 / 71（100%）**（实战示例见 [`examples/webmcp-demo/`](examples/webmcp-demo/)）。
 - **CDP 深度语义冒烟（`final12_cdp_smoke_65`）**：可运行引擎能力组 **62 / 62（100.0%）** 全过（总 65 组中仅剔除 3 组有意保留的安全/策略差异，含完整收口的 `scrollbar-visibility`），0 panic；6 大核心组 **269 / 269（100%）**。
 - **WebMainBench（545 样本，`use_llm=False`）**：官方上游已合入 `opendatalab/WebMainBench#78`（`corrected-545`：综合 43.17%、`code_edit` 90.43%，n=110）；本地最新复测严格全量综合 **44.62%** / 有效 GT 综合 **68.40%**（`code_edit` **93.43%**，n=107），单页 **p50 12.3 ms**。
