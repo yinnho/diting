@@ -130,10 +130,10 @@ impl Page {
         let Some(js) = &mut self.js else {
             return false;
         };
-        let escaped = tz.replace('\\', "\\\\").replace('\'', "\\'");
+        let tz_lit = serde_json::to_string(tz).unwrap_or_else(|_| "\"\"".to_string());
         matches!(
             js.evaluate(&format!(
-                "(function(){{try{{Intl.DateTimeFormat('en-US',{{timeZone:'{escaped}'}});return true}}catch(e){{return false}}}})()"
+                "(function(){{try{{Intl.DateTimeFormat('en-US',{{timeZone:{tz_lit}}});return true}}catch(e){{return false}}}})()"
             )),
             Ok(serde_json::Value::Bool(true))
         )

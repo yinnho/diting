@@ -372,8 +372,8 @@ impl JsRuntime {
         self.worker_supervisor.broadcast_env_overrides();
         let source = match clean {
             Some(tz) => {
-                let escaped = tz.replace('\\', "\\\\").replace('\'', "\\'");
-                format!("globalThis.__diting_tz = '{escaped}';")
+                let tz_lit = serde_json::to_string(tz).unwrap_or_else(|_| "\"\"".to_string());
+                format!("globalThis.__diting_tz = {tz_lit};")
             }
             None => "delete globalThis.__diting_tz;".to_string(),
         };
@@ -387,8 +387,8 @@ impl JsRuntime {
         self.worker_supervisor.broadcast_env_overrides();
         let source = match clean {
             Some(locale) => {
-                let escaped = locale.replace('\\', "\\\\").replace('\'', "\\'");
-                format!("globalThis.__diting_locale = '{escaped}';")
+                let loc_lit = serde_json::to_string(locale).unwrap_or_else(|_| "\"\"".to_string());
+                format!("globalThis.__diting_locale = {loc_lit};")
             }
             None => "delete globalThis.__diting_locale;".to_string(),
         };

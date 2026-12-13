@@ -721,6 +721,22 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
     rv.set(cloned.into());
 }
 
+fn css_escape_attr_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\a "),
+            '\r' => out.push_str("\\d "),
+            '\x0c' => out.push_str("\\c "),
+            '\0' => out.push('\u{FFFD}'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 // mode: 0 = getElementById, 1 = querySelector, 2 = querySelectorAll, 3 = getElementsByName
 pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -746,10 +762,7 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
                 return;
             }
             if is_detached {
-                let escaped = ns
-                    .to_rust_string_lossy(scope)
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
+                let escaped = css_escape_attr_str(&ns.to_rust_string_lossy(scope));
                 let sel = v8_str(scope, &format!("[id=\"{escaped}\"]"));
                 if let Some(r) = query_selector_on(scope, global, this, scope_nid, sel.into()) {
                     rv.set(r);
@@ -778,10 +791,7 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
             let Some(ns) = args.get(0).to_string(scope) else {
                 return;
             };
-            let escaped = ns
-                .to_rust_string_lossy(scope)
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"");
+            let escaped = css_escape_attr_str(&ns.to_rust_string_lossy(scope));
             let sel = v8_str(scope, &format!("[name=\"{escaped}\"]"));
             if let Some(r) = call_method(scope, this, "querySelectorAll", &[sel.into()]) {
                 rv.set(r);

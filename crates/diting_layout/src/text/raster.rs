@@ -586,12 +586,19 @@ impl RasterCache {
         let bytes = raster.data.len() + key.text.len() + 64;
         let max = RASTER_CACHE_MAX.load(Ordering::Relaxed);
         let mut map = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if bytes >= max || RASTER_CACHE_BYTES.load(Ordering::Relaxed) + bytes > max {
+        if bytes >= max
+            || RASTER_CACHE_BYTES
+                .load(Ordering::Relaxed)
+                .saturating_add(bytes)
+                > max
+        {
             map.clear();
             RASTER_CACHE_BYTES.store(0, Ordering::Relaxed);
         }
-        RASTER_CACHE_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        map.insert(key, Arc::clone(&raster));
+        if bytes < max && !map.contains_key(&key) {
+            RASTER_CACHE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            map.insert(key, Arc::clone(&raster));
+        }
         raster
     }
 

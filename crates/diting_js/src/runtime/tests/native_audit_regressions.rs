@@ -2253,7 +2253,10 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 try { NodeList.prototype.forEach.call(throwing, () => {}); } catch (e) { feErr = e && e.message || String(e); }
                 let valErr = '';
                 try { NodeList.prototype.values.call(throwing).next(); } catch (e) { valErr = e && e.message || String(e); }
-                return JSON.stringify({ truncErr, writeErr, feErr, valErr });
+
+                // 8. document.getElementsByName with embedded newline must not throw CSS SyntaxError
+                const nlNewlineLen = document.getElementsByName('a\nb').length;
+                return JSON.stringify({ truncErr, writeErr, feErr, valErr, nlNewlineLen });
             }"#,
             None,
             &[],
@@ -2268,4 +2271,5 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["writeErr"], "QuotaExceededError", "{ov}");
     assert_eq!(ov["feErr"], "getter-boom", "{ov}");
     assert_eq!(ov["valErr"], "getter-boom", "{ov}");
+    assert_eq!(ov["nlNewlineLen"], 0, "{ov}");
 }

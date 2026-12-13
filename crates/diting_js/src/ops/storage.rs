@@ -129,8 +129,12 @@ fn origin_bucket_file(subdir: &str, origin: &str) -> Option<std::path::PathBuf> 
     }
     let dir =
         diting_env::env_knobs::storage_data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    let mut sanitized = String::with_capacity(origin.len());
+    const MAX_PREFIX_LEN: usize = 120;
+    let mut sanitized = String::with_capacity(origin.len().min(MAX_PREFIX_LEN));
     for c in origin.chars() {
+        if sanitized.len() >= MAX_PREFIX_LEN {
+            break;
+        }
         if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
             sanitized.push(c);
         } else {

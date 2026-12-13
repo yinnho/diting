@@ -269,10 +269,9 @@ impl Page {
     /// which case the click script reports failure. None of those cases may
     /// dereference invalid memory.
     pub fn query_selector(&mut self, selector: &str) -> Option<ElementHandle> {
-        let escaped = selector.replace('\\', "\\\\").replace('\'', "\\'");
+        let sel_lit = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
         let js = format!(
-            "(function() {{ var el = document.querySelector('{}'); return el ? el._nid : null; }})()",
-            escaped
+            "(function() {{ var el = document.querySelector({sel_lit}); return el ? el._nid : null; }})()"
         );
         let val = self.evaluate(&js);
         nid_from_value(&val).map(|node_id| ElementHandle {

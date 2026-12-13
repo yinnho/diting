@@ -46,10 +46,10 @@ impl JsRuntime {
         self.worker_supervisor
             .update_env(|e| e.navigator_lang = lang_opt);
         self.worker_supervisor.broadcast_env_overrides();
-        let escaped = lang.replace('\\', "\\\\").replace('\'', "\\'");
+        let lang_lit = serde_json::to_string(lang).unwrap_or_else(|_| "\"\"".to_string());
         let _ = self.runtime.execute_script(
             "<set-lang>",
-            &format!("globalThis.__diting_lang = '{}';", escaped),
+            &format!("globalThis.__diting_lang = {lang_lit};"),
         );
     }
 
@@ -58,10 +58,10 @@ impl JsRuntime {
     /// only, never the UA string, the transport headers, or
     /// userAgentData.platform, which is userAgentMetadata territory).
     pub fn set_navigator_platform(&mut self, platform: &str) {
-        let escaped = platform.replace('\\', "\\\\").replace('\'', "\\'");
+        let plat_lit = serde_json::to_string(platform).unwrap_or_else(|_| "\"\"".to_string());
         let _ = self.runtime.execute_script(
             "<set-platform>",
-            &format!("globalThis.__diting_platform_override = '{}';", escaped),
+            &format!("globalThis.__diting_platform_override = {plat_lit};"),
         );
     }
 

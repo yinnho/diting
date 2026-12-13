@@ -85,22 +85,25 @@ fn build_env_override_script(
     let mut js = String::new();
     match navigator_lang.filter(|s| !s.is_empty()) {
         Some(l) => {
-            let esc = l.replace('\\', "\\\\").replace('\'', "\\'");
-            js.push_str(&format!("globalThis.__diting_lang = '{esc}';"));
+            if let Ok(lit) = serde_json::to_string(l) {
+                js.push_str(&format!("globalThis.__diting_lang = {lit};"));
+            }
         }
         None => js.push_str("delete globalThis.__diting_lang;"),
     }
     match timezone.filter(|s| !s.is_empty()) {
         Some(tz) => {
-            let esc = tz.replace('\\', "\\\\").replace('\'', "\\'");
-            js.push_str(&format!("globalThis.__diting_tz = '{esc}';"));
+            if let Ok(lit) = serde_json::to_string(tz) {
+                js.push_str(&format!("globalThis.__diting_tz = {lit};"));
+            }
         }
         None => js.push_str("delete globalThis.__diting_tz;"),
     }
     match locale.filter(|s| !s.is_empty()) {
         Some(loc) => {
-            let esc = loc.replace('\\', "\\\\").replace('\'', "\\'");
-            js.push_str(&format!("globalThis.__diting_locale = '{esc}';"));
+            if let Ok(lit) = serde_json::to_string(loc) {
+                js.push_str(&format!("globalThis.__diting_locale = {lit};"));
+            }
         }
         None => js.push_str("delete globalThis.__diting_locale;"),
     }

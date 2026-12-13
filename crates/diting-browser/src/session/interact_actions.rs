@@ -568,13 +568,12 @@ pub(super) async fn wait(
     let mut last_error: Option<String> = None;
     loop {
         let detail = if let Some(sel) = selector {
-            let escaped = sel.replace('\\', "\\\\").replace('\'', "\\'");
+            let sel_lit = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
             let js = format!(
-                "(function(){{ var el = document.querySelector('{}'); \
+                "(function(){{ var el = document.querySelector({sel_lit}); \
                  if (!el) return null; \
                  return {{tag: el.tagName, \
-                 text: (el.textContent || '').trim().slice(0, 200)}}; }})()",
-                escaped
+                 text: (el.textContent || '').trim().slice(0, 200)}}; }})()"
             );
             let v = page.evaluate_with_timeout(&js, crate::page::INTERACTION_EVAL_TIMEOUT);
             if v.is_null() {
