@@ -15,6 +15,18 @@ use url::Url;
 
 use crate::page::Page;
 
+fn same_virtual_origin(current: &Url, candidate: &Url) -> bool {
+    // WHATWG HTML §7.4.2.1: history.pushState / replaceState can only rewrite
+    // the URL within the active document's origin. Allowing cross-origin or
+    // scheme-escalating (e.g. http -> file) values from untrusted JS globals
+    // would let a hostile page spoof `Page.url` and session history.
+    if matches!(current.scheme(), "http" | "https") {
+        matches!(candidate.scheme(), "http" | "https") && current.origin() == candidate.origin()
+    } else {
+        current.scheme() == candidate.scheme() && current.origin() == candidate.origin()
+    }
+}
+
 impl Page {
     /// Adopt a URL the page routed to itself, without fetching anything.
     ///
@@ -44,13 +56,30 @@ impl Page {
         let Ok(parsed) = Url::parse(virtual_url) else {
             return false;
         };
+        if let Some(current) = self.url.as_ref() {
+            if !same_virtual_origin(current, &parsed) {
+                return false;
+            }
+        }
         if let Some(arr) = snap.get("s").and_then(|s| s.as_array()) {
             if self.history_reset_js_len == Some(arr.len()) && self.url.as_ref() == Some(&parsed) {
                 return false;
             }
             self.history_reset_js_len = None;
-            let entries: Vec<Option<String>> =
-                arr.iter().map(|v| v.as_str().map(str::to_string)).collect();
+            let current_url = self.url.clone();
+            let entries: Vec<Option<String>> = arr
+                .iter()
+                .map(|v| {
+                    let s = v.as_str()?;
+                    let u = Url::parse(s).ok()?;
+                    if let Some(cur) = current_url.as_ref() {
+                        if !same_virtual_origin(cur, &u) {
+                            return None;
+                        }
+                    }
+                    Some(u.to_string())
+                })
+                .collect();
             let idx = snap.get("i").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
             self.sync_history_from_js_entries(entries, idx, &prev_doc_url);
         } else if self.url.as_ref() != Some(&parsed) {

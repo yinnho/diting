@@ -23,7 +23,7 @@ pub(crate) use storage::reset_local_storage_for_tests;
 use storage::storage_file;
 #[cfg(feature = "screenshot")]
 pub use storage::store_image_bytes;
-pub(crate) use timers::op_sleep_body;
+pub(crate) use timers::{op_sleep_body, MAX_SLEEP_MS};
 
 mod band;
 mod canvas;

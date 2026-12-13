@@ -69,7 +69,7 @@ impl JsRuntime {
         source_code: String,
         budget_ms: u64,
     ) -> Result<(), String> {
-        let budget = tokio::time::Duration::from_millis(budget_ms);
+        let budget = tokio::time::Duration::from_millis(budget_ms.min(3_600_000));
         let specifier =
             url::Url::parse(url).map_err(|e| format!("Invalid module URL {}: {}", url, e))?;
         // Bound the graph fetch: submodules resolve recursively through the
@@ -114,7 +114,7 @@ impl JsRuntime {
             return outcome.clone();
         }
 
-        let budget = tokio::time::Duration::from_millis(budget_ms);
+        let budget = tokio::time::Duration::from_millis(budget_ms.min(3_600_000));
         // Backstop for the whole drive, not just the async half. `mod_evaluate`
         // runs the module's top-level code SYNCHRONOUSLY inside the call, and
         // the event-loop poll below runs ready page callbacks — either can pin
@@ -237,7 +237,8 @@ impl JsRuntime {
         if roots.is_empty() {
             return Vec::new();
         }
-        let sleep = tokio::time::sleep(tokio::time::Duration::from_millis(budget_ms));
+        let sleep =
+            tokio::time::sleep(tokio::time::Duration::from_millis(budget_ms.min(3_600_000)));
         tokio::pin!(sleep);
         self.runtime
             .load_side_es_modules_batch(roots, sleep.as_mut())
@@ -263,7 +264,7 @@ impl JsRuntime {
         base_url: &str,
         budget_ms: u64,
     ) -> Result<(), String> {
-        let budget = tokio::time::Duration::from_millis(budget_ms);
+        let budget = tokio::time::Duration::from_millis(budget_ms.min(3_600_000));
         let specifier = self.next_inline_module_specifier(base_url);
 
         let module_id = match tokio::time::timeout(

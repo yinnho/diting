@@ -549,7 +549,7 @@ pub async fn native_search(
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(9);
-        tokio::time::Instant::now() + Duration::from_secs(secs.max(1))
+        tokio::time::Instant::now() + Duration::from_secs(secs.clamp(1, 3_600))
     };
     for (handle_name, handle) in handles {
         match tokio::time::timeout_at(deadline, handle).await {

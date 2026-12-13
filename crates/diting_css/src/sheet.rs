@@ -354,8 +354,11 @@ fn parse_stylesheet_with_containers(
             // Statement at-rules (`@layer a;`) establish ordering slots but
             // emit no rule; drop them so the prelude cannot bleed into the
             // next selector.
-            if let Some(p) = current_selector.trim().strip_prefix("@layer") {
-                layers::declare_list(p);
+            let trimmed = current_selector.trim();
+            if let Some(at) = trimmed.strip_prefix('@') {
+                if let Some(p) = at_rule_prelude(at, "layer") {
+                    layers::declare_list(p);
+                }
             }
             current_selector.clear();
         } else if block_depth > 0 {
@@ -675,7 +678,14 @@ fn container_axis_of(s: &str) -> Option<ContainerAxis> {
 }
 
 fn at_rule_prelude<'a>(at: &'a str, name: &str) -> Option<&'a str> {
-    let rest = at.strip_prefix(name)?;
+    if !at
+        .as_bytes()
+        .get(..name.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(name.as_bytes()))
+    {
+        return None;
+    }
+    let rest = &at[name.len()..];
     if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(') {
         return None;
     }

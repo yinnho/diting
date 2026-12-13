@@ -2693,3 +2693,34 @@ async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
     assert_eq!(v["storeRes"], false, "{v}");
     assert_eq!(v["textTileEmpty"], true, "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round38_op_sleep_infinity_and_huge_ms_never_panic() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // Non-finite and negative sleeps resolve immediately without panicking
+                // tokio::time::sleep on Instant overflow.
+                await _OPS.op_sleep(Infinity);
+                await _OPS.op_sleep(NaN);
+                await _OPS.op_sleep(-10);
+                // Huge finite value is clamped to a safe timer-wheel duration (not awaited
+                // to completion; merely arming the sleep previously panicked synchronously
+                // on Instant::now() + Duration::from_millis(u64::MAX)).
+                const huge = _OPS.op_sleep(1e30);
+                const raced = await Promise.race([
+                    huge.then(() => 'slept'),
+                    new Promise(r => setTimeout(() => r('armed_ok'), 5)),
+                ]);
+                return raced;
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.value, Some(serde_json::json!("armed_ok")));
+}

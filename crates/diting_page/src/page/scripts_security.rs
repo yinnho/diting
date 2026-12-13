@@ -23,7 +23,9 @@ pub(super) fn module_eval_budget_ms() -> u64 {
 }
 
 pub(super) fn module_eval_budget_from(raw: Option<&str>) -> u64 {
-    raw.and_then(|s| s.parse().ok()).unwrap_or(10_000)
+    raw.and_then(|s| s.parse::<u64>().ok())
+        .map(|ms| ms.min(3_600_000))
+        .unwrap_or(10_000)
 }
 
 pub(super) fn resolve_module_specifier(src: &str, base_url: &str) -> String {

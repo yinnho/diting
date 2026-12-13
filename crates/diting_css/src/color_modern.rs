@@ -611,7 +611,12 @@ fn channel(tok: &str, pct_scale: f32, hue: bool, vars: &[(&str, f32)]) -> Option
         return eval_expr(&t[5..t.len() - 1], pct_scale, vars);
     }
     if let Some(p) = t.strip_suffix('%') {
-        return p.parse::<f32>().ok().map(|p| p / 100.0 * pct_scale);
+        return p
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|p| p / 100.0 * pct_scale)
+            .filter(|v| v.is_finite());
     }
     if hue {
         for (u, per) in [
@@ -621,11 +626,16 @@ fn channel(tok: &str, pct_scale: f32, hue: bool, vars: &[(&str, f32)]) -> Option
             ("turn", 360.0),
         ] {
             if let Some(n) = t.strip_suffix(u) {
-                return n.parse::<f32>().ok().map(|v| v * per);
+                return n
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v * per)
+                    .filter(|v| v.is_finite());
             }
         }
     }
-    t.parse::<f32>().ok()
+    t.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 /// Nesting cap for modern CSS color expressions (`light-dark`, `color-mix`,
@@ -807,7 +817,12 @@ fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col>
         };
         let slash = rest.iter().position(|t| t.as_str() == "/");
         let (chs, al) = match slash {
-            Some(i) => (&rest[..i], rest.get(i + 1).copied()),
+            Some(i) => {
+                if rest.len() != i + 2 {
+                    return None;
+                }
+                (&rest[..i], Some(rest[i + 1]))
+            }
             None => (&rest[..], None),
         };
         // Legacy comma syntax carries alpha as a 4th plain token.
@@ -853,7 +868,12 @@ fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col>
             let rest = &toks[1..];
             let slash = rest.iter().position(|t| t == "/");
             let (chs, al) = match slash {
-                Some(i) => (&rest[..i], rest.get(i + 1)),
+                Some(i) => {
+                    if rest.len() != i + 2 {
+                        return None;
+                    }
+                    (&rest[..i], Some(&rest[i + 1]))
+                }
                 None => (rest, None),
             };
             if chs.len() != 3 {
@@ -918,7 +938,11 @@ fn parse_mix(args: &str, ld: bool, depth: usize) -> Option<Col> {
         let mut pct = None;
         let mut color_tok = Vec::new();
         for tok in &t {
-            if let Some(p) = tok.strip_suffix('%').and_then(|p| p.parse::<f32>().ok()) {
+            if let Some(p_str) = tok.strip_suffix('%') {
+                let p = p_str.parse::<f32>().ok()?;
+                if !p.is_finite() || !(0.0..=100.0).contains(&p) || pct.is_some() {
+                    return None;
+                }
                 pct = Some(p);
             } else {
                 color_tok.push(tok.clone());
@@ -934,10 +958,11 @@ fn parse_mix(args: &str, ld: bool, depth: usize) -> Option<Col> {
         (None, Some(b)) => (100.0 - b, b),
         (Some(a), Some(b)) => (a, b),
     };
-    if w1 < 0.0 || w2 < 0.0 || w1 + w2 <= 0.0 {
+    let sum = w1 + w2;
+    if !w1.is_finite() || !w2.is_finite() || !sum.is_finite() || w1 < 0.0 || w2 < 0.0 || sum <= 0.0
+    {
         return None;
     }
-    let sum = w1 + w2;
     let alpha_mult = (sum / 100.0).min(1.0);
     w1 /= sum;
     w2 /= sum;

@@ -71,6 +71,7 @@ fn calcval_to_length(v: CalcVal) -> Option<Length> {
     match v {
         // A bare number is not a length; `calc(0)` has no unit context here.
         CalcVal::Number(_) => None,
+        CalcVal::Len { px, percent } if !px.is_finite() || !percent.is_finite() => None,
         CalcVal::Len { px, percent: 0.0 } => Some(Length::Px(px)),
         CalcVal::Len { px: 0.0, percent } => Some(Length::Percent(percent)),
         CalcVal::Len { px, percent } => Some(Length::Calc { percent, px }),
@@ -231,20 +232,30 @@ impl CalcParser<'_> {
                 };
                 continue;
             }
+            if let (CalcVal::Number(a), CalcVal::Number(b)) = (acc, rhs) {
+                let res = if plus { a + b } else { a - b };
+                if !res.is_finite() {
+                    return None;
+                }
+                acc = CalcVal::Number(res);
+                continue;
+            }
             if matches!(acc, CalcVal::Number(_)) || matches!(rhs, CalcVal::Number(_)) {
                 return None;
             }
             let (a, ap) = acc.parts();
             let (b, bp) = rhs.parts();
-            acc = CalcVal::Len {
-                px: if plus { a + b } else { a - b },
-                percent: if plus { ap + bp } else { ap - bp },
-            };
+            let px = if plus { a + b } else { a - b };
+            let percent = if plus { ap + bp } else { ap - bp };
+            if !px.is_finite() || !percent.is_finite() {
+                return None;
+            }
+            acc = CalcVal::Len { px, percent };
         }
         Some(acc)
     }
 
-    /// product: factor (( '*' | '/' ) factor)*, one side a number.
+    /// product: factor (( '*' | '/' ) factor)*, divisor must be a number.
     fn term_value(&mut self) -> Option<CalcVal> {
         let mut acc = self.factor_value()?;
         loop {
@@ -256,9 +267,45 @@ impl CalcParser<'_> {
             };
             self.i += 1;
             let rhs = self.factor_value()?;
-            let (n, val) = match (acc, rhs) {
-                (CalcVal::Number(n), v) => (n, v),
-                (v, CalcVal::Number(n)) => (n, v),
+            acc = match (acc, rhs) {
+                (CalcVal::Number(a), CalcVal::Number(b)) if !div => {
+                    let r = a * b;
+                    if !r.is_finite() {
+                        return None;
+                    }
+                    CalcVal::Number(r)
+                }
+                (CalcVal::Number(a), CalcVal::Number(b)) if div && b != 0.0 => {
+                    let r = a / b;
+                    if !r.is_finite() {
+                        return None;
+                    }
+                    CalcVal::Number(r)
+                }
+                (CalcVal::Number(n), CalcVal::Len { px, percent })
+                | (CalcVal::Len { px, percent }, CalcVal::Number(n))
+                    if !div =>
+                {
+                    let (rx, rp) = (px * n, percent * n);
+                    if !rx.is_finite() || !rp.is_finite() {
+                        return None;
+                    }
+                    CalcVal::Len {
+                        px: rx,
+                        percent: rp,
+                    }
+                }
+                // CSS Values 4 §10.6: divisor of `/` must be a `<number>` (never `number / length`).
+                (CalcVal::Len { px, percent }, CalcVal::Number(n)) if div && n != 0.0 => {
+                    let (rx, rp) = (px / n, percent / n);
+                    if !rx.is_finite() || !rp.is_finite() {
+                        return None;
+                    }
+                    CalcVal::Len {
+                        px: rx,
+                        percent: rp,
+                    }
+                }
                 // #334: same-channel length products make a squared
                 // dimension (px·px / %·%); mixed channels and number·squared
                 // stay type errors, exactly Chrome's sqrt() feedstock.
@@ -272,11 +319,14 @@ impl CalcParser<'_> {
                         percent: 0.0,
                     },
                 ) if !div => {
-                    acc = CalcVal::Squared {
-                        px: x * y,
+                    let sq = x * y;
+                    if !sq.is_finite() {
+                        return None;
+                    }
+                    CalcVal::Squared {
+                        px: sq,
                         percent: 0.0,
-                    };
-                    continue;
+                    }
                 }
                 (
                     CalcVal::Len {
@@ -288,23 +338,15 @@ impl CalcParser<'_> {
                         percent: y,
                     },
                 ) if !div => {
-                    acc = CalcVal::Squared {
+                    let sq = x * y;
+                    if !sq.is_finite() {
+                        return None;
+                    }
+                    CalcVal::Squared {
                         px: 0.0,
-                        percent: x * y,
-                    };
-                    continue;
+                        percent: sq,
+                    }
                 }
-                _ => return None,
-            };
-            acc = match val {
-                CalcVal::Len { px, percent } if !div => CalcVal::Len {
-                    px: px * n,
-                    percent: percent * n,
-                },
-                CalcVal::Len { px, percent } if div && n != 0.0 => CalcVal::Len {
-                    px: px / n,
-                    percent: percent / n,
-                },
                 _ => return None,
             };
         }

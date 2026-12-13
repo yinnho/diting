@@ -37,12 +37,15 @@ pub(crate) fn parse_keyframes_body(inner: &str) -> Option<Keyframes> {
     let mut in_comment = false;
     let mut chars = inner.chars().peekable();
     let flush = |sel: &mut String, body: &mut String, stops: &mut Vec<KeyframeStop>| {
-        let offset = match sel.trim() {
-            "from" => Some(0.0),
-            "to" => Some(1.0),
-            s => s
+        let trimmed = sel.trim();
+        let offset = if trimmed.eq_ignore_ascii_case("from") {
+            Some(0.0)
+        } else if trimmed.eq_ignore_ascii_case("to") {
+            Some(1.0)
+        } else {
+            trimmed
                 .strip_suffix('%')
-                .and_then(|n| n.trim().css_f32().map(|p| p / 100.0)),
+                .and_then(|n| n.trim().css_f32().map(|p| p / 100.0))
         };
         if let Some(offset) = offset.filter(|o| o.is_finite() && (0.0..=1.0).contains(o)) {
             let decls = split_declarations(body);

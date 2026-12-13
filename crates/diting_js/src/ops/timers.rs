@@ -1,6 +1,11 @@
 // 时间面：sleep body（async glue 消费）+ 时钟毫秒 — split out of the god file (ratchet, #75).
 use diting_ops::diting_op;
 
+/// Maximum single sleep duration passed to `tokio::time::sleep` (1 year).
+/// Clamping prevents `Instant::now() + Duration::from_millis(u64::MAX)` from
+/// panicking on `Instant` overflow when untrusted JS passes `Infinity` or `1e30`.
+pub(crate) const MAX_SLEEP_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+
 /// Free body of `op_sleep` — the hand glue (`diting_js::async_glue`)
 /// calls this directly off our Vm host (10d swap; the #[op2] wrapper died
 /// with the deno host).
@@ -25,7 +30,7 @@ pub(crate) async fn op_sleep_body(millis: u64) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(millis.min(MAX_SLEEP_MS))).await;
 }
 
 /// (#78) Sub-ms wall clock for performance.now(). Chrome coarsens the timer

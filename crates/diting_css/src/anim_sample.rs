@@ -32,10 +32,13 @@ pub fn sample_css_animation(style: &mut ComputedStyle, keyframes: &KeyframesMap,
     let progress = match t {
         None => 1.0,
         Some(t) => {
+            if !t.is_finite() || !anim.delay.is_finite() || !anim.duration.is_finite() {
+                return;
+            }
             let elapsed = t as f32 - anim.delay;
             // Strict: t == delay is the first instant of the active phase
             // (progress 0, from-stop applies), not the pre-delay hold.
-            if elapsed < 0.0 {
+            if !elapsed.is_finite() || elapsed < 0.0 {
                 return;
             }
             // Active duration spans iteration-count cycles (CSS Animations 1).
@@ -49,10 +52,10 @@ pub fn sample_css_animation(style: &mut ComputedStyle, keyframes: &KeyframesMap,
                 // After-phase fill holds the final iteration's state (Web
                 // Animations after-phase iteration progress): the fractional
                 // part of the count, or the 100% keyframe when it lands on a
-                // whole iteration (a zero count holds the 0% one).
+                // whole/infinite iteration (a zero count holds the 0% one).
                 if anim.iterations == 0.0 {
                     0.0
-                } else if anim.iterations.fract() == 0.0 {
+                } else if !anim.iterations.is_finite() || anim.iterations.fract() == 0.0 {
                     1.0
                 } else {
                     anim.iterations.fract()
@@ -64,6 +67,9 @@ pub fn sample_css_animation(style: &mut ComputedStyle, keyframes: &KeyframesMap,
             }
         }
     };
+    if !progress.is_finite() {
+        return;
+    }
     apply_stops(style, kf, progress.clamp(0.0, 1.0));
 }
 

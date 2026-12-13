@@ -6351,3 +6351,61 @@ fn round26_css_nesting_scope_expr_and_grid_dos_guards() {
     let css_out = modern.unwrap().to_css();
     assert!(!css_out.contains("inf"), "serialized inf: {css_out}");
 }
+
+#[test]
+fn round38_calc_color_anim_and_case_insensitive_at_rules() {
+    let f = FontCtx::default();
+
+    // 1. calc(): reject number/length division and overflowing non-finite results;
+    // allow pure number subexpressions inside length expressions.
+    assert_eq!(eval_calc("10 / 2px", &f), None);
+    assert_eq!(eval_calc("1e38px * 1e35", &f), None);
+    assert_eq!(eval_calc("1e38px * 1e35 - 1e38px * 1e35", &f), None);
+    assert_eq!(eval_calc("5 + 2", &f), None);
+    assert_eq!(eval_calc("10px * (2 + 3)", &f), Some(Length::Px(50.0)));
+    assert_eq!(eval_calc("10px * (2 * 3)", &f), Some(Length::Px(60.0)));
+    assert_eq!(
+        eval_math_call("calc(sin(pi / 2) * 10px)", &f),
+        Some(Length::Px(10.0))
+    );
+
+    // 2. Modern color parser rejects NaN/Inf channels, trailing slash / extra
+    // alpha tokens, and out-of-range / NaN color-mix percentages.
+    assert_eq!(parse_color("rgb(NaN 0 0)"), None);
+    assert_eq!(parse_color("rgb(inf 0 0)"), None);
+    assert_eq!(parse_color("rgb(255 0 0 /)"), None);
+    assert_eq!(parse_color("rgb(255 0 0 / 0.5 extra)"), None);
+    assert_eq!(parse_color("color(srgb 1 0 0 /)"), None);
+    assert_eq!(parse_color("color-mix(in srgb, red NaN%, blue)"), None);
+    assert_eq!(parse_color("color-mix(in srgb, red 150%, blue 50%)"), None);
+
+    // 3. sample_css_animation with 0s infinite forwards or NaN timestamp must never emit NaN.
+    let (rules, kfs) = parse_stylesheet_timed(
+        "@KEYFRAMES fade { FROM { opacity: 0; } TO { opacity: 1; } } \
+         @MEDIA (min-width: 100px) { .m { color: red; } } \
+         @SUPPORTS (display: grid) AND (color: red) { .s { color: blue; } }",
+        (1280.0, 720.0),
+        CssMediaType::Screen,
+    );
+    assert!(
+        kfs.contains_key("fade"),
+        "uppercase @KEYFRAMES/FROM/TO parsed"
+    );
+    assert!(
+        rules.iter().any(|r| r.selector == ".m"),
+        "uppercase @MEDIA parsed"
+    );
+    assert!(
+        rules.iter().any(|r| r.selector == ".s"),
+        "uppercase @SUPPORTS AND parsed"
+    );
+    let mut style = ComputedStyle::default();
+    apply_declarations(
+        &mut style,
+        "opacity: 0.25; animation: fade 0s infinite forwards;",
+    );
+    sample_css_animation(&mut style, &kfs, Some(1.0));
+    assert_eq!(style.opacity, Some(1.0));
+    sample_css_animation(&mut style, &kfs, Some(f64::NAN));
+    assert!(style.opacity.unwrap().is_finite());
+}

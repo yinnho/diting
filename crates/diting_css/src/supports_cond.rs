@@ -9,13 +9,19 @@ use crate::supports::{self, supports_declaration};
 // @supports evaluation
 // ---------------------------------------------------------------------------
 
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+        .then(|| &s[prefix.len()..])
+}
+
 /// Evaluate an `@supports` condition: `prop: value` probes checked against
 /// our supported-declaration set, combined with not/and/or per CSS Conditional.
 pub fn supports_condition_applies(condition: &str) -> bool {
     let condition = condition.trim();
-    let condition = condition
-        .strip_prefix("@supports")
-        .or_else(|| condition.strip_prefix("supports"))
+    let condition = strip_prefix_ci(condition, "@supports")
+        .or_else(|| strip_prefix_ci(condition, "supports"))
         .unwrap_or(condition)
         .trim();
     eval_supports(condition, 0).unwrap_or(false)
@@ -54,8 +60,7 @@ fn eval_supports(condition: &str, depth: u32) -> Option<bool> {
     // are true in Chrome for every pseudo this engine matches; an unknown
     // pseudo fails like a real browser.
     let probe = condition.trim();
-    let selector_probe = probe
-        .strip_prefix("selector(")
+    let selector_probe = strip_prefix_ci(probe, "selector(")
         .and_then(|rest| rest.strip_suffix(')'))
         .map(str::trim)
         .unwrap_or(probe);
@@ -117,7 +122,10 @@ pub(crate) fn split_top_level_keyword(condition: &str, keyword: &str) -> Option<
         match bytes[i] {
             b'(' => depth += 1,
             b')' => depth = (depth - 1).max(0),
-            _ if depth == 0 && i + kw.len() <= bytes.len() && bytes[i..].starts_with(kw) => {
+            _ if depth == 0
+                && i + kw.len() <= bytes.len()
+                && bytes[i..i + kw.len()].eq_ignore_ascii_case(kw) =>
+            {
                 let before_ok =
                     i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
                 let after_idx = i + kw.len();

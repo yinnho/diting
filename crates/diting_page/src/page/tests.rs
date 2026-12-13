@@ -6839,3 +6839,26 @@ async fn round49_fetch_request_ids_unique_across_realms_and_total_body_cap_evict
     p.navigate_blank();
     assert!(p.get_response_body(&r2).is_none());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round38_sync_virtual_url_blocks_cross_origin_and_file_spoofing() {
+    let _g = net_test_guard();
+    let port = local_http_server(vec![("/app", 200, "<html><body>ok</body></html>".into())]);
+    let mut p = test_page();
+    let start_url = format!("http://127.0.0.1:{port}/app");
+    p.navigate(&start_url).await.unwrap();
+
+    // Hostile JS spoofing __virtualUrl across origin or scheme must be ignored.
+    p.evaluate("globalThis.__virtualUrl = 'https://victim.example/account';");
+    assert!(!p.sync_virtual_url());
+    assert_eq!(p.url_string(), start_url);
+
+    p.evaluate("globalThis.__virtualUrl = 'file:///etc/passwd';");
+    assert!(!p.sync_virtual_url());
+    assert_eq!(p.url_string(), start_url);
+
+    // Legitimate same-origin pushState still syncs cleanly.
+    p.evaluate("globalThis.__virtualUrl = null; history.pushState(null, '', '/app/next');");
+    assert!(p.sync_virtual_url());
+    assert_eq!(p.url_string(), format!("http://127.0.0.1:{port}/app/next"));
+}

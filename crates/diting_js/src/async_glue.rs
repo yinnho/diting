@@ -60,7 +60,8 @@ fn op_sleep_impl(info: *const v8::FunctionCallbackInfo) -> usize {
     let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&parts.isolate) };
     let promise_id = to_i32_option(&args.get(0)).unwrap_or_default();
     let millis = match to_f64_option(&args.get(1)) {
-        Some(v) => v as u64,
+        Some(v) if v.is_finite() && v > 0.0 => (v as u64).min(super::ops::MAX_SLEEP_MS),
+        Some(_) => 0,
         None => {
             throw_error_one_byte_info(info, "expected f64");
             return 1;

@@ -139,8 +139,18 @@ fn encode_frame(
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use diting::diting_layout::image::{encode_jpeg_rgb, encode_png_rgba};
 
-    let src_w = image.width.max(1);
-    let src_h = image.height.max(1);
+    if image.width == 0 || image.height == 0 {
+        return Err("screencast frame has zero dimensions".to_string());
+    }
+    let expected_src = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "screencast source dimensions overflow".to_string())?;
+    if image.rgba.len() < expected_src {
+        return Err("screencast source buffer truncated".to_string());
+    }
+    let src_w = image.width;
+    let src_h = image.height;
     let mut scale = 1.0f64;
     if let Some(mw) = max_width {
         if mw > 0 && src_w as i64 > mw {
@@ -182,7 +192,11 @@ fn encode_frame(
     let bytes = if format == "png" {
         encode_png_rgba(dst_w, dst_h, &rgba)?
     } else {
-        let mut rgb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
+        let rgb_len = (dst_w as usize)
+            .checked_mul(dst_h as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| "screencast rgb dimensions overflow".to_string())?;
+        let mut rgb = Vec::with_capacity(rgb_len);
         for px in rgba.as_chunks::<4>().0 {
             let a = px[3] as u16;
             let inv = 255 - a;
