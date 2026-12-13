@@ -1145,14 +1145,14 @@ impl ModernColor {
 /// Chrome's serialisation: `%g` with 6 significant digits (`oklch(0.7 …)`
 /// stays `0.7`, `326.64294…` becomes `326.643`), trailing zeros trimmed.
 fn num6(x: f32) -> String {
-    if x.is_nan() {
+    if !x.is_finite() {
         return "none".into(); // Chrome keeps `none` channels verbatim (#17).
     }
     if x == 0.0 {
         return "0".into();
     }
     let mag = x.abs().log10().floor() as i32;
-    let decimals = (5 - mag).clamp(0, 6) as usize;
+    let decimals = 5i32.saturating_sub(mag).clamp(0, 6) as usize;
     let s = format!("{:.*}", decimals, x);
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s.is_empty() {

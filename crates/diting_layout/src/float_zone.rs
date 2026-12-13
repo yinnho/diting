@@ -46,12 +46,17 @@ fn estimate_float_height(
             _ => 0.0,
         })
         .unwrap_or(0.0);
+    const MAX_FLOAT_ZONE_DEPTH: usize = 256;
     fn estimate_into(
         tree: &DomTree,
         id: NodeId,
         styles: &HashMap<NodeId, ComputedStyle>,
         est: &mut f32,
+        depth: usize,
     ) {
+        if depth >= MAX_FLOAT_ZONE_DEPTH {
+            return;
+        }
         let tag = tree
             .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
             .flatten()
@@ -91,11 +96,11 @@ fn estimate_float_height(
             *est += (text_len / chars_per_line).ceil() * fsize * 1.2 + 16.0;
         }
         for child in render_children(tree, id) {
-            estimate_into(tree, child, styles, est);
+            estimate_into(tree, child, styles, est, depth + 1);
         }
     }
     for child in render_children(tree, id) {
-        estimate_into(tree, child, styles, &mut est);
+        estimate_into(tree, child, styles, &mut est, 0);
     }
     if est <= 0.0 {
         est = 200.0;
@@ -165,7 +170,11 @@ fn zone_end_at_budget(
             .unwrap_or(0.0);
         let fsize = st.and_then(|s| s.font_size).unwrap_or(16.0);
         let mut chars = 0.0f32;
-        fn count_text(tree: &DomTree, id: NodeId, chars: &mut f32) {
+        const MAX_FLOAT_ZONE_DEPTH: usize = 256;
+        fn count_text(tree: &DomTree, id: NodeId, chars: &mut f32, depth: usize) {
+            if depth >= MAX_FLOAT_ZONE_DEPTH {
+                return;
+            }
             *chars += tree
                 .with_node(id, |n| {
                     n.text_content_of_text_node()
@@ -174,10 +183,10 @@ fn zone_end_at_budget(
                 })
                 .unwrap_or(0.0);
             for c in render_children(tree, id) {
-                count_text(tree, c, chars);
+                count_text(tree, c, chars, depth + 1);
             }
         }
-        count_text(tree, *cid, &mut chars);
+        count_text(tree, *cid, &mut chars, 0);
         if chars > 0.0 {
             let chars_per_line = (ASSUMED_FLOW_WIDTH / (fsize * 0.55)).max(1.0);
             contrib += (chars / chars_per_line).ceil() * fsize * 1.2;

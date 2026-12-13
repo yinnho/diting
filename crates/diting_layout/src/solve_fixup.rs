@@ -286,22 +286,27 @@ pub(crate) fn reparent_out_of_flow(
         // after reparenting (paint order then diverges from both blitz and
         // the DOM). Sort the reparented nodes by their pre-order rank.
         let mut rank: HashMap<NodeId, usize> = HashMap::new();
+        const MAX_FIXUP_WALK_DEPTH: usize = 512;
         fn preorder(
             tree: &DomTree,
             id: NodeId,
             rank: &mut HashMap<NodeId, usize>,
             ctr: &mut usize,
+            depth: usize,
         ) {
+            if depth >= MAX_FIXUP_WALK_DEPTH {
+                return;
+            }
             rank.insert(id, *ctr);
             *ctr += 1;
             for child in render_children(tree, id) {
-                preorder(tree, child, rank, ctr);
+                preorder(tree, child, rank, ctr, depth + 1);
             }
         }
         {
             let mut ctr = 0usize;
             if let Some(root_id) = root {
-                preorder(tree, root_id, &mut rank, &mut ctr);
+                preorder(tree, root_id, &mut rank, &mut ctr, 0);
             }
         }
         reparents.sort_by_key(|(taffy_nid, _)| {
@@ -345,12 +350,17 @@ pub(crate) fn continue_floats(
         let dom_of: HashMap<NodeId, diting_taffy::tree::NodeId> =
             node_map.iter().map(|(k, v)| (*v, *k)).collect();
         let mut rects_now: HashMap<diting_taffy::tree::NodeId, Rect> = HashMap::new();
+        const MAX_FIXUP_WALK_DEPTH: usize = 512;
         fn abs_rects(
             taffy_tree: &TaffyTree<TextLeaf>,
             node: diting_taffy::tree::NodeId,
             offset: (f32, f32),
             out: &mut HashMap<diting_taffy::tree::NodeId, Rect>,
+            depth: usize,
         ) {
+            if depth >= MAX_FIXUP_WALK_DEPTH {
+                return;
+            }
             let Ok(layout) = taffy_tree.layout(node) else {
                 return;
             };
@@ -365,10 +375,10 @@ pub(crate) fn continue_floats(
                 },
             );
             for child in taffy_tree.children(node).unwrap_or_default() {
-                abs_rects(taffy_tree, child, abs, out);
+                abs_rects(taffy_tree, child, abs, out, depth + 1);
             }
         }
-        abs_rects(taffy_tree, icb_node, (0.0, 0.0), &mut rects_now);
+        abs_rects(taffy_tree, icb_node, (0.0, 0.0), &mut rects_now, 0);
 
         // Float bands with the DOM node that owns each float.
         let mut bands: Vec<(NodeId, diting_taffy::tree::NodeId, Rect)> = Vec::new();
@@ -1017,11 +1027,16 @@ pub(crate) fn repair_wrap_host_intrinsics(
                         .fold(0.0, f32::max);
                     (widest_line.max(line), longest)
                 }
+                const MAX_FIXUP_WALK_DEPTH: usize = 512;
                 fn runs_under(
                     taffy_tree: &TaffyTree<TextLeaf>,
                     node: diting_taffy::tree::NodeId,
                     fonts: &FontBook,
+                    depth: usize,
                 ) -> (f32, f32) {
+                    if depth >= MAX_FIXUP_WALK_DEPTH {
+                        return (0.0, 0.0);
+                    }
                     if let Some(TextLeaf::Run {
                         text,
                         font_size,
@@ -1050,7 +1065,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
                     }
                     let (mut max_c, mut min_c) = (0.0f32, 0.0f32);
                     for c in taffy_tree.children(node).unwrap_or_default() {
-                        let (a, b) = runs_under(taffy_tree, c, fonts);
+                        let (a, b) = runs_under(taffy_tree, c, fonts, depth + 1);
                         max_c += a;
                         min_c = min_c.max(b);
                     }
@@ -1068,7 +1083,11 @@ pub(crate) fn repair_wrap_host_intrinsics(
                     widest_float: &mut f32,
                     text_max: &mut f32,
                     longest_word: &mut f32,
+                    depth: usize,
                 ) {
+                    if depth >= MAX_FIXUP_WALK_DEPTH {
+                        return;
+                    }
                     let is_float = taffy_tree
                         .style(node)
                         .ok()
@@ -1141,7 +1160,8 @@ pub(crate) fn repair_wrap_host_intrinsics(
                                         (border, border)
                                     }
                                     _ => {
-                                        let (mx, lw) = runs_under(taffy_tree, node, fonts);
+                                        let (mx, lw) =
+                                            runs_under(taffy_tree, node, fonts, depth + 1);
                                         (mx + pb, lw + pb)
                                     }
                                 };
@@ -1168,6 +1188,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
                             widest_float,
                             text_max,
                             longest_word,
+                            depth + 1,
                         );
                     }
                 }
@@ -1183,6 +1204,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
                         &mut widest_float,
                         &mut text_max,
                         &mut longest_word,
+                        0,
                     );
                 }
                 let min_c = longest_word.max(widest_float);

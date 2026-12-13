@@ -157,7 +157,15 @@ pub fn shadow_scoped_style_groups(
 /// equal-specificity shadow rules stay deterministic; a HashMap iteration
 /// over the registry would reshuffle them per run.
 pub fn shadow_style_texts(tree: &diting_dom::DomTree) -> Vec<String> {
-    fn collect_into(tree: &diting_dom::DomTree, id: diting_dom::NodeId, out: &mut Vec<String>) {
+    fn collect_into(
+        tree: &diting_dom::DomTree,
+        id: diting_dom::NodeId,
+        out: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth >= MAX_COMPOSED_DEPTH {
+            return;
+        }
         if let Some(root) = tree.shadow_root(id) {
             for desc in tree.descendants(root) {
                 let is_style = tree
@@ -170,16 +178,16 @@ pub fn shadow_style_texts(tree: &diting_dom::DomTree) -> Vec<String> {
                 }
                 // Nested hosts inside this shadow tree.
                 if tree.shadow_root(desc).is_some() {
-                    collect_into(tree, desc, out);
+                    collect_into(tree, desc, out, depth + 1);
                 }
             }
         }
         for child in tree.children(id) {
-            collect_into(tree, child, out);
+            collect_into(tree, child, out, depth + 1);
         }
     }
     let mut out = Vec::new();
-    collect_into(tree, tree.document(), &mut out);
+    collect_into(tree, tree.document(), &mut out, 0);
     // Deduplicate byte-identical shadow `<style>` blocks (e.g. dozens of
     // instances of the same web component each attaching an identical sheet).
     // Keep the LAST occurrence of each distinct sheet so later-in-document

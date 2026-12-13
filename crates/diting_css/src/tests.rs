@@ -6262,3 +6262,92 @@ fn adversarial_css_utf8_nested_repeat_media_and_color_depth_guards() {
         r#"@property --u { syntax: "<url>"; inherits: false; initial-value: a😀(); }"#,
     );
 }
+
+#[test]
+fn round26_css_nesting_scope_expr_and_grid_dos_guards() {
+    // 1. Registered custom property ExprParser must reject deeply nested parens / calc()
+    // without native stack overflow or O(N^2) allocation, and reject overflowed non-finite values.
+    let deep_calc = format!("calc({}1px{})", "(".repeat(2_000), ")".repeat(2_000));
+    let prop_css = format!(
+        "@property --len {{ syntax: \"<length>\"; inherits: false; initial-value: 10px; }} \
+         #p {{ --len: {deep_calc}; }}"
+    );
+    let prop_rules = parse_stylesheet(&prop_css);
+    let ptree = diting_dom::tree_sink::parse_html("<div id=p></div>");
+    let pid = ptree.get_element_by_id("p").unwrap();
+    let matched: Vec<(&ParsedRule, u32)> = prop_rules.iter().map(|r| (r, 100)).collect();
+    let _ = cascade_element(
+        "div",
+        &ptree,
+        pid,
+        &matched,
+        None,
+        None,
+        DEFAULT_ROOT_FONT_SIZE,
+        (1280.0, 720.0),
+    );
+    let inf_prop =
+        "@property --inf { syntax: \"<length>\"; inherits: false; initial-value: 1e309px; }";
+    let _ = parse_stylesheet(inf_prop);
+
+    // 2. Exponential CSS nesting selector bomb (`a { && { && { ... } } }`, 30 levels = 2^30 copies)
+    // must terminate quickly without OOM.
+    let mut nest_bomb = String::from("a { ");
+    for _ in 0..30 {
+        nest_bomb.push_str("&& { ");
+    }
+    nest_bomb.push_str("color: red;");
+    for _ in 0..31 {
+        nest_bomb.push_str(" }");
+    }
+    let nest_rules = parse_stylesheet(&nest_bomb);
+    assert!(
+        nest_rules.iter().all(|r| r.selector.len() <= 32_768),
+        "nested selector exceeded cap"
+    );
+
+    // 3. Exponential `@scope (:scope :scope)` bomb (30 levels = 2^30 copies) must terminate
+    // quickly without OOM.
+    let mut scope_bomb = String::new();
+    for _ in 0..30 {
+        scope_bomb.push_str("@scope (:scope :scope) { ");
+    }
+    scope_bomb.push_str("p { color: red; }");
+    for _ in 0..30 {
+        scope_bomb.push_str(" }");
+    }
+    let scope_rules = parse_stylesheet(&scope_bomb);
+    assert!(
+        scope_rules.iter().all(|r| r.selector.len() <= 32_768),
+        "scoped selector exceeded cap"
+    );
+
+    // 4. Deep/wide grid track min() tree mixing `%` and `px` must bail out at 8 MathNodes
+    // in `push_math` instead of parsing/allocating the entire exponential tree.
+    let mut math_tree = String::from("min(1%, 1px)");
+    for _ in 0..10 {
+        math_tree = format!("min({math_tree}, {math_tree})");
+    }
+    let mut gs = ComputedStyle::default();
+    assert!(!apply_declarations(
+        &mut gs,
+        &format!("grid-template-columns: {math_tree}")
+    ));
+
+    // 5. Grid track & line-name caps must bound both unrepeated Single tracks and repeated line names.
+    let many_tracks = "1px ".repeat(12_000);
+    assert!(!apply_declarations(
+        &mut gs,
+        &format!("grid-template-columns: {many_tracks}")
+    ));
+    let many_names = format!("[{}]", "a ".repeat(100));
+    assert!(!apply_declarations(
+        &mut gs,
+        &format!("grid-template-columns: repeat(10000, {many_names} 1px)")
+    ));
+
+    // 6. Modern color overflow channel must not produce invalid `inf` serialization.
+    let (_, modern) = crate::color::parse_color_with_scheme("oklch(1e38 1e38 0)", false).unwrap();
+    let css_out = modern.unwrap().to_css();
+    assert!(!css_out.contains("inf"), "serialized inf: {css_out}");
+}

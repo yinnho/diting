@@ -438,20 +438,17 @@ pub fn render_html_to_png_diting(
                 height: r.height as f64,
             });
         }
-        fn union_into(
-            tree: &diting::diting_dom::DomTree,
-            rects: &HashMap<diting::diting_dom::NodeId, DitingRect>,
-            id: diting::diting_dom::NodeId,
-            acc: &mut Option<ElementRect>,
-        ) {
-            if let Some(r) = rects.get(&id) {
+        let mut acc: Option<ElementRect> = None;
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if let Some(r) = rects.get(&cur) {
                 let b = ElementRect {
                     x: r.x as f64,
                     y: r.y as f64,
                     width: r.width as f64,
                     height: r.height as f64,
                 };
-                *acc = Some(match acc.take() {
+                acc = Some(match acc.take() {
                     None => b,
                     Some(a) => ElementRect {
                         x: a.x.min(b.x),
@@ -461,12 +458,8 @@ pub fn render_html_to_png_diting(
                     },
                 });
             }
-            for c in tree.children(id) {
-                union_into(tree, rects, c, acc);
-            }
+            stack.extend(tree.children(cur));
         }
-        let mut acc = None;
-        union_into(tree, rects, id, &mut acc);
         acc
     }
 

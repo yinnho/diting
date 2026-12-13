@@ -83,6 +83,7 @@ pub enum LaidTrack {
 }
 
 const MAX_GRID_TRACKS: usize = 10_000;
+const MAX_GRID_LINE_NAMES: usize = 65_536;
 
 fn parse_named_tracks(v: &str, fonts: &FontCtx) -> Option<NamedTracks> {
     parse_named_tracks_inner(v, fonts, false)
@@ -144,10 +145,15 @@ fn expand_track_pieces(pieces: &[TrackPiece]) -> Option<NamedTracks> {
     let mut layout = Vec::new();
     let mut saw_track = false;
     let mut prev_names = false;
+    let mut total_line_names = 0usize;
     for piece in pieces {
         match piece {
             TrackPiece::Names(group) => {
                 if prev_names {
+                    return None;
+                }
+                total_line_names = total_line_names.saturating_add(group.len());
+                if total_line_names > MAX_GRID_LINE_NAMES {
                     return None;
                 }
                 if let Some(slot) = names.last_mut() {
@@ -157,6 +163,9 @@ fn expand_track_pieces(pieces: &[TrackPiece]) -> Option<NamedTracks> {
                 prev_names = true;
             }
             TrackPiece::Single(track, track_css) => {
+                if tracks.len() >= MAX_GRID_TRACKS {
+                    return None;
+                }
                 tracks.push(*track);
                 layout.push(LaidTrack::One(*track));
                 names.push(Vec::new());
@@ -179,6 +188,12 @@ fn expand_track_pieces(pieces: &[TrackPiece]) -> Option<NamedTracks> {
                 if let Some(count) = times {
                     let added = count.saturating_mul(inner_tracks.len());
                     if tracks.len().saturating_add(added) > MAX_GRID_TRACKS {
+                        return None;
+                    }
+                    let names_per_rep: usize = inner_names.iter().map(Vec::len).sum();
+                    total_line_names =
+                        total_line_names.saturating_add(count.saturating_mul(names_per_rep));
+                    if total_line_names > MAX_GRID_LINE_NAMES {
                         return None;
                     }
                     for _ in 0..count {

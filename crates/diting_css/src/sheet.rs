@@ -438,6 +438,7 @@ fn flush_at_rule(
             for r in &mut inner_rules {
                 r.selector = scope::rewrite(&r.selector, &root, limit.as_deref());
             }
+            inner_rules.retain(|r| !r.selector.is_empty());
             rules.extend(inner_rules);
             for (k, v) in inner_kf {
                 keyframes.entry(k).or_insert(v);

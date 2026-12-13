@@ -283,9 +283,12 @@ pub(super) fn cb_height_definite(
 /// cached text leaf would keep its float_lines slots wrapped against the
 /// float's old extent and paint across the repaired box.
 pub(crate) fn bust_subtree_cache(node: diting_taffy::tree::NodeId, tree: &mut TaffyTree<TextLeaf>) {
-    let _ = tree.mark_dirty(node);
-    for c in tree.children(node).unwrap_or_default().to_vec() {
-        bust_subtree_cache(c, tree);
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        let _ = tree.mark_dirty(cur);
+        if let Ok(kids) = tree.children(cur) {
+            stack.extend(kids);
+        }
     }
 }
 

@@ -62,13 +62,18 @@ pub fn container_rules_have_candidates(
         return false;
     }
     let sets = tree.rule_match_sets(&selectors);
+    const MAX_CONTAINER_WALK_DEPTH: usize = 512;
     fn dfs(
         tree: &DomTree,
         styles: &HashMap<NodeId, diting_css::ComputedStyle>,
         sets: &diting_dom::selector::RuleMatchSets,
         nid: NodeId,
         inside_container: bool,
+        depth: usize,
     ) -> bool {
+        if depth > MAX_CONTAINER_WALK_DEPTH {
+            return false;
+        }
         let is_element = tree.with_node(nid, |n| n.is_element()).unwrap_or(false);
         if is_element
             && inside_container
@@ -86,9 +91,9 @@ pub fn container_rules_have_candidates(
         let inside = inside_container || is_container;
         tree.children(nid)
             .into_iter()
-            .any(|child| dfs(tree, styles, sets, child, inside))
+            .any(|child| dfs(tree, styles, sets, child, inside, depth + 1))
     }
-    dfs(tree, styles, &sets, tree.document(), false)
+    dfs(tree, styles, &sets, tree.document(), false, 0)
 }
 
 pub fn container_plan(
@@ -122,6 +127,7 @@ pub fn container_plan(
     let sets = tree.rule_match_sets(&selectors);
     // Per inner rule: (node index, container w, container h) in document order.
     let mut acc: Vec<Vec<(usize, f32, f32)>> = vec![Vec::new(); entries.len()];
+    const MAX_CONTAINER_WALK_DEPTH: usize = 512;
     #[allow(clippy::too_many_arguments)]
     fn dfs(
         tree: &DomTree,
@@ -136,7 +142,11 @@ pub fn container_plan(
         acc: &mut [Vec<(usize, f32, f32)>],
         nid: NodeId,
         stack: &mut Vec<ContainerStackEntry>,
+        depth: usize,
     ) {
+        if depth > MAX_CONTAINER_WALK_DEPTH {
+            return;
+        }
         let is_element = tree.with_node(nid, |n| n.is_element()).unwrap_or(false);
         if is_element {
             // The element's own container-type cannot satisfy its own query:
@@ -174,7 +184,17 @@ pub fn container_plan(
             }
         }
         for child in tree.children(nid) {
-            dfs(tree, styles, boxes, sets, entries, acc, child, stack);
+            dfs(
+                tree,
+                styles,
+                boxes,
+                sets,
+                entries,
+                acc,
+                child,
+                stack,
+                depth + 1,
+            );
         }
         if is_element {
             if let Some(cs) = styles.get(&nid) {
@@ -194,6 +214,7 @@ pub fn container_plan(
         &mut acc,
         tree.document(),
         &mut stack,
+        0,
     );
 
     let mut extra_rules = Vec::new();

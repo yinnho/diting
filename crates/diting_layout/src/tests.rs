@@ -3839,5 +3839,38 @@ mod css_cascade_via_layout_tests {
 
         // Non-ASCII calc() input previously panicked on low[..5].eq_ignore_ascii_case("calc(").
         assert_eq!(crate::web_fonts::eval_simple_calc("你好吗)"), None);
+
+        // Round 26: 2,000-level deep DOM with @container, float, abspos, and <img> must never
+        // stack-overflow shadow_style_texts, container_rules_have_candidates, container_plan,
+        // collect_img_srcs, scan_images, float_zone, or solve_fixup::preorder.
+        let deep_html = format!(
+            "<!doctype html><html><body><div style=\"container-type:inline-size;float:left\">{}<img src=\"x.png\" style=\"position:absolute\">{}</div></body></html>",
+            "<div>".repeat(2_000),
+            "</div>".repeat(2_000),
+        );
+        let dtree = diting_dom::tree_sink::parse_html(&deep_html);
+        let _ = crate::shadow_style_texts(&dtree);
+        let (drules, _dkf, dcontainers) = diting_css::parse_stylesheet_full(
+            "@container (min-width: 1px) { div { color: red; } }",
+            (1280.0, 720.0),
+            diting_css::CssMediaType::Screen,
+            &diting_css::MediaOverrides::default(),
+        );
+        let dstyles = crate::compute_styles(&dtree, &drules, (1280.0, 720.0));
+        let _ = crate::container_rules_have_candidates(&dtree, &dstyles, &dcontainers);
+        let (drects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &dtree,
+            &dstyles,
+            &crate::diting_fonts::font_book(),
+            1280.0,
+            720.0,
+            None,
+            None,
+        );
+        let dboxes: std::collections::HashMap<_, _> = drects
+            .iter()
+            .map(|(k, r)| (*k, (r.width, r.height)))
+            .collect();
+        let _ = crate::container_plan(&dtree, &dstyles, &dboxes, &dcontainers, drules.len());
     }
 }

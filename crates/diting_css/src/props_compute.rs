@@ -62,6 +62,9 @@ fn parse_unit_atom(s: &str, kind: DimKind, fonts: &FontCtx) -> Option<DimVal> {
     let s = s.trim();
     let (num_s, unit_s) = split_num(s)?;
     let n: f64 = num_s.parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
     let u = unit_s.to_ascii_lowercase();
     if u.is_empty() {
         if matches!(
@@ -165,10 +168,15 @@ fn parse_unit_atom(s: &str, kind: DimKind, fonts: &FontCtx) -> Option<DimVal> {
     None
 }
 
+/// Nesting cap for parenthesised / functional sub-expressions in registered
+/// custom property `calc()`/`min()`/`max()`/`clamp()` values.
+const MAX_EXPR_DEPTH: u32 = 32;
+
 struct ExprParser<'a> {
     src: &'a str,
     pos: usize,
     fonts: &'a FontCtx,
+    depth: u32,
 }
 
 impl<'a> ExprParser<'a> {
@@ -246,6 +254,16 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_primary(&mut self) -> Option<DimVal> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let out = self.parse_primary_inner();
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_primary_inner(&mut self) -> Option<DimVal> {
         self.skip_ws();
         let rest = &self.src[self.pos..];
         if rest.starts_with('(') {
@@ -257,9 +275,12 @@ impl<'a> ExprParser<'a> {
             self.pos += 1;
             return Some(v);
         }
-        let lower = rest.to_ascii_lowercase();
         for fn_name in ["calc(", "min(", "max(", "clamp("] {
-            if lower.starts_with(fn_name) {
+            if rest
+                .as_bytes()
+                .get(..fn_name.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(fn_name.as_bytes()))
+            {
                 self.pos += fn_name.len();
                 let mut args = vec![self.parse_add()?];
                 while self.peek() == Some(b',') {
@@ -416,10 +437,11 @@ fn eval_expr(v: &str, kind: DimKind, fonts: &FontCtx) -> Option<DimVal> {
         src: v,
         pos: 0,
         fonts,
+        depth: 0,
     };
     let val = p.parse_add()?;
     p.skip_ws();
-    if p.pos != p.src.len() {
+    if p.pos != p.src.len() || !val.val.is_finite() || !val.pct.is_finite() {
         return None;
     }
     Some(val)

@@ -750,7 +750,11 @@ fn solve_pass(
         srcs: &mut HashSet<String>,
         viewport_width: f32,
         base_url: Option<&str>,
+        depth: usize,
     ) {
+        if depth >= MAX_SOLVE_WALK_DEPTH {
+            return;
+        }
         let is_img = tree
             .with_node(id, |n| n.as_element().map(|e| e.local.to_string() == "img"))
             .flatten()
@@ -761,7 +765,7 @@ fn solve_pass(
             }
         }
         for child in render_children(tree, id) {
-            collect_img_srcs(tree, child, srcs, viewport_width, base_url);
+            collect_img_srcs(tree, child, srcs, viewport_width, base_url, depth + 1);
         }
     }
     fn scan_images(
@@ -771,7 +775,11 @@ fn solve_pass(
         images: &mut HashMap<NodeId, DecodedImage>,
         viewport_width: f32,
         base_url: Option<&str>,
+        depth: usize,
     ) {
+        if depth >= MAX_SOLVE_WALK_DEPTH {
+            return;
+        }
         let is_img = tree
             .with_node(id, |n| n.as_element().map(|e| e.local.to_string() == "img"))
             .flatten()
@@ -783,12 +791,20 @@ fn solve_pass(
             }
         }
         for child in render_children(tree, id) {
-            scan_images(tree, child, cache, images, viewport_width, base_url);
+            scan_images(
+                tree,
+                child,
+                cache,
+                images,
+                viewport_width,
+                base_url,
+                depth + 1,
+            );
         }
     }
     if let Some(root_id) = &root {
         let mut srcs: HashSet<String> = HashSet::new();
-        collect_img_srcs(tree, *root_id, &mut srcs, viewport_width, base_url);
+        collect_img_srcs(tree, *root_id, &mut srcs, viewport_width, base_url, 0);
         cache.prefetch(&srcs.into_iter().collect::<Vec<_>>());
         scan_images(
             tree,
@@ -797,6 +813,7 @@ fn solve_pass(
             &mut images,
             viewport_width,
             base_url,
+            0,
         );
     }
 

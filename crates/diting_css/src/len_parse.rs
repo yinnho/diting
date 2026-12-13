@@ -277,9 +277,12 @@ fn math_fn_op(tok: &str) -> Option<u8> {
 }
 
 fn push_math(nodes: &mut Vec<MathNode>, tok: &str, fonts: &FontCtx, depth: u32) -> Option<u8> {
-    // Nested min()/max()/clamp() beyond this is rejected, not recursed.
+    // Nested min()/max()/clamp() beyond this is rejected, not recursed; the
+    // caller stores a fixed `[MathNode; 8]`, so stop as soon as 8 nodes exist
+    // to prevent exponential parsing on wide/deep trees.
     const MAX_MATH_DEPTH: u32 = 32;
-    if depth > MAX_MATH_DEPTH {
+    const MAX_MATH_NODES: usize = 8;
+    if depth > MAX_MATH_DEPTH || nodes.len() >= MAX_MATH_NODES {
         return None;
     }
     if let Some(op) = math_fn_op(tok) {
@@ -298,7 +301,7 @@ fn push_math(nodes: &mut Vec<MathNode>, tok: &str, fonts: &FontCtx, depth: u32) 
             kids[i] = push_math(nodes, arg, fonts, depth + 1)?;
         }
         let idx = nodes.len();
-        if idx > u8::MAX as usize {
+        if idx >= MAX_MATH_NODES {
             return None;
         }
         nodes.push(MathNode {
@@ -312,6 +315,9 @@ fn push_math(nodes: &mut Vec<MathNode>, tok: &str, fonts: &FontCtx, depth: u32) 
     }
     let (percent, px) = math_arg(tok, fonts)?;
     let idx = nodes.len();
+    if idx >= MAX_MATH_NODES {
+        return None;
+    }
     nodes.push(MathNode {
         op: 0,
         n: 0,
