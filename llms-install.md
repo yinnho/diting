@@ -1,6 +1,6 @@
 # llms-install.md — Installing Diting
 
-Diting is an agent-first browser server: one Rust binary exposing an HTTP API and a Firecrawl-compatible `/v1/scrape`. No Chromium, no Docker. (The MCP and CDP faces were removed; HTTP is the only protocol surface.)
+Diting is an agent-first browser server: one Rust binary exposing an HTTP API and a Firecrawl-compatible `/v1/scrape`. No Chromium, no Docker. HTTP and CDP are current protocol faces, and native WebMCP is enabled by default.
 
 ## Option A — Hosted instance (zero install)
 
