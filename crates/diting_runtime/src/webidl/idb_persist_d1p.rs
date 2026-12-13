@@ -540,7 +540,8 @@ pub(super) fn idb_deserialize_value<'s>(
         return decode_val(scope, global, root, &[]);
     };
 
-    let n = heap.length() as usize;
+    const MAX_IDB_HEAP_NODES: usize = 1_000_000;
+    let n = (heap.length() as usize).min(MAX_IDB_HEAP_NODES);
     let mut objs: Vec<Option<Local<'s, v8::Value>>> = vec![None; n];
 
     // Pass 1: Allocate non-view heap objects and container shells.

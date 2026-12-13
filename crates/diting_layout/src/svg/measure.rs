@@ -286,10 +286,14 @@ impl PathMeasure {
     /// distanceToSegment + compute_pos_tan semantics, so returned points sit
     /// on the curve, not on the measuring chords.
     pub fn point_at(&self, target: f32) -> (f32, f32) {
-        if self.segs.is_empty() {
+        if self.segs.is_empty() || !self.total.is_finite() || self.total < 0.0 {
             return (0.0, 0.0);
         }
-        let target = target.clamp(0.0, self.total);
+        let target = if target.is_finite() {
+            target.clamp(0.0, self.total)
+        } else {
+            0.0
+        };
         // Find the segment owning this arc length.
         let mut seg_idx = self.segs.len() - 1;
         for (i, s) in self.starts.iter().enumerate() {
@@ -530,55 +534,67 @@ pub fn build_path_measure(tag: &str, attr: &dyn Fn(&str) -> Option<String>) -> O
         }
         "rect" => {
             let (x, y, w, h) = (f("x", 0.0), f("y", 0.0), f("width", 0.0), f("height", 0.0));
-            let mut rx = f("rx", 0.0);
-            let mut ry = f("ry", 0.0);
-            if rx <= 0.0 && ry > 0.0 {
-                rx = ry;
-            }
-            if ry <= 0.0 && rx > 0.0 {
-                ry = rx;
-            }
-            rx = rx.clamp(0.0, w / 2.0);
-            ry = ry.clamp(0.0, h / 2.0);
-            let mut segs = Vec::new();
-            let push_line = |segs: &mut Vec<MeasSeg>, a: (f32, f32), b: (f32, f32)| {
-                if a != b {
-                    segs.push(MeasSeg::Line([a.0, a.1, b.0, b.1]));
-                }
-            };
-            if rx <= 0.0 || ry <= 0.0 {
-                // Square corners: 4 lines (degenerate edges drop like Chrome).
-                push_line(&mut segs, (x, y), (x + w, y));
-                push_line(&mut segs, (x + w, y), (x + w, y + h));
-                push_line(&mut segs, (x + w, y + h), (x, y + h));
-                push_line(&mut segs, (x, y + h), (x, y));
+            if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                Vec::new()
             } else {
-                // Top edge → TR corner → right edge → BR corner → bottom →
-                // BL corner → left → TL corner (closes at the start point).
-                // Corner arcs are exact quarter-ellipse conics (Skia's own
-                // rRect form) with the control at the cut-corner point.
-                segs.push(MeasSeg::Line([x + rx, y, x + w - rx, y]));
-                segs.push(conic_seg(
-                    (x + w - rx, y),
-                    (x + w - rx, y + ry),
-                    (x + w, y + ry),
-                ));
-                segs.push(MeasSeg::Line([x + w, y + ry, x + w, y + h - ry]));
-                segs.push(conic_seg(
-                    (x + w, y + h - ry),
-                    (x + w - rx, y + h - ry),
-                    (x + w - rx, y + h),
-                ));
-                segs.push(MeasSeg::Line([x + w - rx, y + h, x + rx, y + h]));
-                segs.push(conic_seg(
-                    (x + rx, y + h),
-                    (x + rx, y + h - ry),
-                    (x, y + h - ry),
-                ));
-                segs.push(MeasSeg::Line([x, y + h - ry, x, y + ry]));
-                segs.push(conic_seg((x, y + ry), (x + rx, y + ry), (x + rx, y)));
+                let mut rx = f("rx", 0.0);
+                let mut ry = f("ry", 0.0);
+                if rx <= 0.0 && ry > 0.0 {
+                    rx = ry;
+                }
+                if ry <= 0.0 && rx > 0.0 {
+                    ry = rx;
+                }
+                rx = if rx.is_finite() {
+                    rx.clamp(0.0, w / 2.0)
+                } else {
+                    0.0
+                };
+                ry = if ry.is_finite() {
+                    ry.clamp(0.0, h / 2.0)
+                } else {
+                    0.0
+                };
+                let mut segs = Vec::new();
+                let push_line = |segs: &mut Vec<MeasSeg>, a: (f32, f32), b: (f32, f32)| {
+                    if a != b {
+                        segs.push(MeasSeg::Line([a.0, a.1, b.0, b.1]));
+                    }
+                };
+                if rx <= 0.0 || ry <= 0.0 {
+                    // Square corners: 4 lines (degenerate edges drop like Chrome).
+                    push_line(&mut segs, (x, y), (x + w, y));
+                    push_line(&mut segs, (x + w, y), (x + w, y + h));
+                    push_line(&mut segs, (x + w, y + h), (x, y + h));
+                    push_line(&mut segs, (x, y + h), (x, y));
+                } else {
+                    // Top edge → TR corner → right edge → BR corner → bottom →
+                    // BL corner → left → TL corner (closes at the start point).
+                    // Corner arcs are exact quarter-ellipse conics (Skia's own
+                    // rRect form) with the control at the cut-corner point.
+                    segs.push(MeasSeg::Line([x + rx, y, x + w - rx, y]));
+                    segs.push(conic_seg(
+                        (x + w - rx, y),
+                        (x + w - rx, y + ry),
+                        (x + w, y + ry),
+                    ));
+                    segs.push(MeasSeg::Line([x + w, y + ry, x + w, y + h - ry]));
+                    segs.push(conic_seg(
+                        (x + w, y + h - ry),
+                        (x + w - rx, y + h - ry),
+                        (x + w - rx, y + h),
+                    ));
+                    segs.push(MeasSeg::Line([x + w - rx, y + h, x + rx, y + h]));
+                    segs.push(conic_seg(
+                        (x + rx, y + h),
+                        (x + rx, y + h - ry),
+                        (x, y + h - ry),
+                    ));
+                    segs.push(MeasSeg::Line([x, y + h - ry, x, y + ry]));
+                    segs.push(conic_seg((x, y + ry), (x + rx, y + ry), (x + rx, y)));
+                }
+                segs
             }
-            segs
         }
         "circle" => {
             let (cx, cy, r) = (f("cx", 0.0), f("cy", 0.0), f("r", 0.0));

@@ -1179,6 +1179,9 @@ pub(crate) fn parse_http_date(s: &str) -> Result<u64, ()> {
     {
         return Err(());
     }
+    if year < 1970 {
+        return Ok(0);
+    }
 
     let mut days_total: u64 = 0;
     for y in 1970..year {

@@ -1092,4 +1092,9 @@ fn round21_psl_supercookie_rejection_max_age_precedence_path_fallback_and_orderi
         ord_jar.get_js_visible_cookies(&deep),
         "deep=4; mid=3; root_first=updated; root_second=2"
     );
+
+    // 5. Pre-1970 Expires dates (e.g. classic cookie-delete header in 1969) must
+    //    parse as Unix timestamp 0 (already expired), never a bogus 1970 date.
+    assert_eq!(parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"), Ok(0));
+    assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Ok(0));
 }

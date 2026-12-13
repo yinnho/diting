@@ -922,6 +922,9 @@ fn stamp_text_shadow(
         han,
         last_line_align,
     );
+    if r.width == 0 || r.height == 0 || r.data.is_empty() {
+        return;
+    }
     if sh.blur <= 0.0 {
         if affine {
             out.blit_rgba_affine(&r.data, r.width, r.height, ox, oy + r.top as f64);

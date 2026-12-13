@@ -426,9 +426,24 @@ pub(super) async fn handle(
         "DOM.setFileInputFiles" => {
             use base64::Engine as _;
             let paths = texts(params, "files")?.ok_or_else(super::params::invalid_params)?;
+            const MAX_FILE_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+            let mut total_bytes: u64 = 0;
             let mut specs = Vec::with_capacity(paths.len());
             for raw_path in paths {
                 let path = std::path::Path::new(raw_path);
+                let meta = std::fs::metadata(path)
+                    .map_err(|e| Failure::from(format!("Failed to stat file {raw_path}: {e}")))?;
+                if !meta.is_file() {
+                    return Err(Failure::from(format!(
+                        "Path is not a regular file: {raw_path}"
+                    )));
+                }
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > MAX_FILE_INPUT_BYTES {
+                    return Err(Failure::from(format!(
+                        "Selected files exceed {MAX_FILE_INPUT_BYTES} byte limit"
+                    )));
+                }
                 let bytes = std::fs::read(path)
                     .map_err(|e| Failure::from(format!("Failed to read file {raw_path}: {e}")))?;
                 let name = path

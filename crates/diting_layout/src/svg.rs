@@ -1974,5 +1974,32 @@ mod tests {
 
         // 4. Extreme backdrop blur previously panicked on i64 / usize overflow.
         c.blur_backdrop(0.0, 0.0, 50.0, 50.0, [(0.0, 0.0); 4], 1e20);
+
+        // 5. Negative/NaN SVG <rect> dimensions previously panicked in rx.clamp(0.0, w / 2.0).
+        let pm = build_path_measure("rect", &|k| match k {
+            "width" => Some("-10".to_string()),
+            "height" => Some("10".to_string()),
+            "rx" => Some("5".to_string()),
+            _ => None,
+        })
+        .expect("rect measure");
+        assert_eq!(pm.total(), 0.0);
+        assert_eq!(pm.point_at(f32::NAN), (0.0, 0.0));
+
+        // 6. Blurred text-shadow on zero-size text run previously panicked in chunks_exact(0).
+        let empty_ts_tree = parse_html(
+            r#"<!doctype html><html><body><span style="font-size:0;text-shadow:2px 2px 4px red">x</span></body></html>"#,
+        );
+        let ts_styles = super::super::compute_styles(&empty_ts_tree, &[], (100.0, 100.0));
+        let (_, items, _, _, _, _) = super::super::layout_dom_with_paint_order_and_images(
+            &empty_ts_tree,
+            &ts_styles,
+            &fonts,
+            100.0,
+            100.0,
+            None,
+            None,
+        );
+        crate::paint::execute_band(&items, &fonts, &mut c, 0.0, 0.0);
     }
 }

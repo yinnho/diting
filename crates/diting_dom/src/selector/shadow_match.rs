@@ -15,6 +15,9 @@ use super::{DitingSelector, DomElement};
 use crate::tree::{DomTree, NodeId};
 
 fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
     haystack
         .as_bytes()
         .windows(needle_lower.len())

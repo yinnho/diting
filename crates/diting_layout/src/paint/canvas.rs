@@ -979,7 +979,16 @@ impl Canvas {
         spread: f32,
         inset: bool,
     ) {
-        if rect.width <= 0.0 || rect.height <= 0.0 || color[3] == 0 {
+        if !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || !dx.is_finite()
+            || !dy.is_finite()
+            || !blur.is_finite()
+            || !spread.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+            || color[3] == 0
+        {
             return;
         }
         let ehw = rect.width as f64 / 2.0;
@@ -1034,7 +1043,7 @@ impl Canvas {
                 let (px, py) = (cx - scx, cy - scy);
                 let sr = (shadow_corner_radius(radii, px, py)
                     + if inset { -spread as f64 } else { spread as f64 })
-                .clamp(0.0, shw.min(shh));
+                .clamp(0.0, shw.min(shh).max(0.0));
                 let d = sd_rounded_box(px, py, shw - sr, shh - sr, sr);
                 let a = if feather > 0.0 {
                     if inset {
@@ -1079,7 +1088,16 @@ impl Canvas {
         spread: f32,
         inset: bool,
     ) {
-        if rect.width <= 0.0 || rect.height <= 0.0 || color[3] == 0 {
+        if !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || !dx.is_finite()
+            || !dy.is_finite()
+            || !blur.is_finite()
+            || !spread.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+            || color[3] == 0
+        {
             return;
         }
         let Some(m) = self.xf() else { return };
@@ -1126,7 +1144,7 @@ impl Canvas {
                 let (px, py) = (lx - scx, ly - scy);
                 let sr = (shadow_corner_radius(radii, px, py)
                     + if inset { -spread as f64 } else { spread as f64 })
-                .clamp(0.0, shw.min(shh));
+                .clamp(0.0, shw.min(shh).max(0.0));
                 let d = sd_rounded_box(px, py, shw - sr, shh - sr, sr);
                 let a = if feather > 0.0 {
                     if inset {
