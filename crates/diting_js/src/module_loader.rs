@@ -31,18 +31,41 @@ pub struct PreloadedModuleHandle {
     pub _abort_guard: Option<std::sync::Arc<crate::ops::AbortOnDrop>>,
 }
 
+const MAX_CACHED_MODULES: usize = 2048;
+const MAX_CACHED_MODULE_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Default)]
 struct ModuleCache {
     /// Completed module responses keyed by requested URL string for the current
     /// document (seeded by `<link rel="modulepreload">` / `<script type=module>`
     /// prefetch and populated by every successful `load_with_type()`).
     ready: HashMap<String, CachedModuleEntry>,
+    ready_bytes: usize,
     /// In-flight speculative transitive module prefetches handed off from
     /// `PreloadedModuleGraph` without aborting their active HTTP/2 streams.
     preloaded: HashMap<String, PreloadedModuleHandle>,
     /// Singleflight waiters subscribed to an in-flight network fetch for the
     /// same URL so concurrent dynamic `import()` graphs share one HTTP request.
     inflight: HashMap<String, Vec<tokio::sync::oneshot::Sender<Result<CachedModuleEntry, String>>>>,
+}
+
+impl ModuleCache {
+    fn insert_ready(&mut self, url: String, entry: CachedModuleEntry) {
+        let sz = entry.code.len();
+        if sz > MAX_CACHED_MODULE_BYTES {
+            return;
+        }
+        let existing_sz = self.ready.get(&url).map_or(0, |e| e.code.len());
+        let within_count = self.ready.contains_key(&url) || self.ready.len() < MAX_CACHED_MODULES;
+        let next_bytes = self
+            .ready_bytes
+            .saturating_sub(existing_sz)
+            .saturating_add(sz);
+        if within_count && next_bytes <= MAX_CACHED_MODULE_BYTES {
+            self.ready_bytes = next_bytes;
+            self.ready.insert(url, entry);
+        }
+    }
 }
 
 struct InflightGuard {
@@ -57,12 +80,9 @@ impl InflightGuard {
         let waiters = {
             let mut cache = self.cache.borrow_mut();
             if let Ok(entry) = result {
-                cache.ready.insert(self.url.clone(), entry.clone());
-                if entry.final_url != self.url {
-                    cache
-                        .ready
-                        .entry(entry.final_url.clone())
-                        .or_insert_with(|| entry.clone());
+                cache.insert_ready(self.url.clone(), entry.clone());
+                if entry.final_url != self.url && !cache.ready.contains_key(&entry.final_url) {
+                    cache.insert_ready(entry.final_url.clone(), entry.clone());
                 }
             }
             cache.inflight.remove(&self.url).unwrap_or_default()
@@ -146,12 +166,11 @@ impl DitingModuleLoader {
         cache.preloaded.remove(&url);
         if entry.final_url != url {
             cache.preloaded.remove(&entry.final_url);
-            cache
-                .ready
-                .entry(entry.final_url.clone())
-                .or_insert_with(|| entry.clone());
+            if !cache.ready.contains_key(&entry.final_url) {
+                cache.insert_ready(entry.final_url.clone(), entry.clone());
+            }
         }
-        cache.ready.insert(url, entry);
+        cache.insert_ready(url, entry);
     }
 
     pub(crate) fn seed_preloaded_handles(&self, handles: HashMap<String, PreloadedModuleHandle>) {
@@ -166,13 +185,10 @@ impl DitingModuleLoader {
                 .as_ref()
                 .and_then(|res| res.as_ref().ok().cloned());
             if let Some(entry) = ready_entry {
-                if entry.final_url != url {
-                    cache
-                        .ready
-                        .entry(entry.final_url.clone())
-                        .or_insert_with(|| entry.clone());
+                if entry.final_url != url && !cache.ready.contains_key(&entry.final_url) {
+                    cache.insert_ready(entry.final_url.clone(), entry.clone());
                 }
-                cache.ready.insert(url, entry);
+                cache.insert_ready(url, entry);
             } else {
                 cache.preloaded.entry(url).or_insert(handle);
             }
@@ -195,13 +211,10 @@ impl DitingModuleLoader {
                 .and_then(|res| res.as_ref().ok().cloned());
             if let Some(entry) = ready_entry {
                 if !cache.ready.contains_key(&url) {
-                    if entry.final_url != url {
-                        cache
-                            .ready
-                            .entry(entry.final_url.clone())
-                            .or_insert_with(|| entry.clone());
+                    if entry.final_url != url && !cache.ready.contains_key(&entry.final_url) {
+                        cache.insert_ready(entry.final_url.clone(), entry.clone());
                     }
-                    cache.ready.insert(url, entry);
+                    cache.insert_ready(url, entry);
                 }
             }
         }
@@ -210,6 +223,7 @@ impl DitingModuleLoader {
     pub(crate) fn clear_cache(&self) {
         let mut cache = self.cache.borrow_mut();
         cache.ready.clear();
+        cache.ready_bytes = 0;
         cache.preloaded.clear();
         cache.inflight.clear();
     }
@@ -460,14 +474,25 @@ fn data_module_source(
     };
     let mime = meta.split(';').next().unwrap_or("");
     let base64 = meta.split(';').any(|p| p.eq_ignore_ascii_case("base64"));
+    // Reject obviously oversized data: payloads before decoding to prevent
+    // transient multi-hundred-MB spikes before the post-decode check.
+    let limit = crate::ops::fetch_body_byte_limit();
+    let max_raw = if base64 {
+        limit.saturating_mul(2)
+    } else {
+        limit.saturating_mul(3)
+    };
+    if payload.len() > max_raw {
+        return Err(io_err(format!(
+            "Module {} body exceeds limit of {} bytes",
+            url, limit
+        )));
+    }
     let bytes = if base64 {
         decode_base64_payload(payload)?
     } else {
         percent_decode(payload)
     };
-    // Same cap as the streaming HTTP path: the page controls module URLs,
-    // so a data: URL concatenated to gigabytes must reject, not OOM.
-    let limit = crate::ops::fetch_body_byte_limit();
     if bytes.len() > limit {
         return Err(io_err(format!(
             "Module {} body exceeds limit of {} bytes",
@@ -610,31 +635,29 @@ impl ModuleLoader for DitingModuleLoader {
         //     synchronously (0 RTT); if still in flight, take ownership so the
         //     singleflight async task below awaits the existing HTTP/2 stream
         //     instead of firing a duplicate wire request.
-        let preloaded_handle =
-            {
-                let mut cache = self.cache.borrow_mut();
-                if let Some(handle) = cache.preloaded.remove(&url) {
-                    let landed = handle.rx.borrow().clone();
-                    match landed {
-                        Some(Ok(entry)) => {
-                            if entry.final_url != url {
-                                cache
-                                    .ready
-                                    .entry(entry.final_url.clone())
-                                    .or_insert_with(|| entry.clone());
-                            }
-                            cache.ready.insert(url.clone(), entry.clone());
-                            return ModuleLoadResponse::Sync(
-                                validate_and_synthesize_module_source(&url, entry, module_type),
-                            );
+        let preloaded_handle = {
+            let mut cache = self.cache.borrow_mut();
+            if let Some(handle) = cache.preloaded.remove(&url) {
+                let landed = handle.rx.borrow().clone();
+                match landed {
+                    Some(Ok(entry)) => {
+                        if entry.final_url != url && !cache.ready.contains_key(&entry.final_url) {
+                            cache.insert_ready(entry.final_url.clone(), entry.clone());
                         }
-                        Some(Err(_)) => None,
-                        None => Some(handle),
+                        cache.insert_ready(url.clone(), entry.clone());
+                        return ModuleLoadResponse::Sync(validate_and_synthesize_module_source(
+                            &url,
+                            entry,
+                            module_type,
+                        ));
                     }
-                } else {
-                    None
+                    Some(Err(_)) => None,
+                    None => Some(handle),
                 }
-            };
+            } else {
+                None
+            }
+        };
 
         // 2. Singleflight dedup: if another concurrent import() is already
         //    fetching this exact URL, attach a oneshot waiter instead of
@@ -684,7 +707,16 @@ impl ModuleLoader for DitingModuleLoader {
             };
             let result = match preloaded_ok {
                 Some(entry) => Ok(entry),
-                None => fetch_module_code(&url, &referrer, proxy_url.as_deref(), http_client).await,
+                None => {
+                    fetch_module_code(
+                        &url,
+                        &referrer,
+                        proxy_url.as_deref(),
+                        http_client,
+                        module_type,
+                    )
+                    .await
+                }
             };
             guard.finish(&result);
             match result {
@@ -695,11 +727,60 @@ impl ModuleLoader for DitingModuleLoader {
     }
 }
 
+fn check_dynamic_module_security(
+    headers: &HashMap<String, String>,
+    initiator_origin: &str,
+    final_url: &ModuleSpecifier,
+    module_type: RequestedModuleType,
+) -> Result<(), String> {
+    if initiator_origin.is_empty() {
+        return Ok(());
+    }
+    crate::security::check_corp_headers(headers, initiator_origin, final_url)?;
+    if matches!(
+        module_type,
+        RequestedModuleType::Json | RequestedModuleType::Css
+    ) && matches!(final_url.scheme(), "http" | "https")
+    {
+        let resp_origin = final_url.origin().ascii_serialization();
+        let cross_origin = initiator_origin == "null" || initiator_origin != resp_origin;
+        if cross_origin {
+            let acao = headers
+                .get("access-control-allow-origin")
+                .map(String::as_str)
+                .unwrap_or("");
+            let acac = headers
+                .get("access-control-allow-credentials")
+                .map(String::as_str)
+                .unwrap_or("");
+            if !crate::ops::cors_response_allows(
+                crate::ops::FetchCredentials::SameOrigin,
+                initiator_origin,
+                acao,
+                acac,
+            ) {
+                return Err(format!(
+                    "Blocked cross-origin {} module {} by CORS (missing/mismatched Access-Control-Allow-Origin for '{}')",
+                    if matches!(module_type, RequestedModuleType::Json) {
+                        "JSON"
+                    } else {
+                        "CSS"
+                    },
+                    final_url,
+                    initiator_origin
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn fetch_module_code(
     url: &str,
     referrer: &str,
     proxy_url: Option<&str>,
     http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
+    module_type: RequestedModuleType,
 ) -> Result<CachedModuleEntry, String> {
     // Same page-reachable policy as fetch()/XHR (obscura #849):
     // dynamic import() must not reach file:// or private/internal
@@ -709,6 +790,13 @@ async fn fetch_module_code(
     if let Err(reason) = crate::ops::validate_fetch_url(&specifier) {
         return Err(format!("Failed to fetch module {}: {}", url, reason));
     }
+    let initiator_origin = if referrer.is_empty() {
+        String::new()
+    } else {
+        ModuleSpecifier::parse(referrer)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|_| "null".to_string())
+    };
 
     if let Some(hc) = http_client {
         let resp = hc
@@ -723,6 +811,18 @@ async fn fetch_module_code(
         if !(200..300).contains(&resp.status) {
             return Err(format!("Module {} returned HTTP {}", url, resp.status));
         }
+        let mut hdr_map = HashMap::with_capacity(resp.headers.len());
+        for (k, v) in &resp.headers {
+            let lk = k.to_ascii_lowercase();
+            hdr_map
+                .entry(lk)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(v);
+                })
+                .or_insert_with(|| v.clone());
+        }
+        check_dynamic_module_security(&hdr_map, &initiator_origin, &resp.url, module_type)?;
         if resp.body.len() > crate::ops::fetch_body_byte_limit() {
             return Err(format!(
                 "Module {} response body exceeded limit of {} bytes",
@@ -748,18 +848,66 @@ async fn fetch_module_code(
         proxy_url.unwrap_or("direct")
     );
 
-    let mut resp = client
-        .get(url)
-        .header("Accept", "application/javascript, text/javascript, */*")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch module {}: {}", url, e))?;
+    let mut cur_url = specifier;
+    let mut hop = 0usize;
+    let (mut resp, final_spec) = loop {
+        let mut req = client
+            .get(cur_url.as_str())
+            .header("Accept", "application/javascript, text/javascript, */*");
+        if !initiator_origin.is_empty()
+            && (initiator_origin == "null"
+                || initiator_origin != cur_url.origin().ascii_serialization())
+        {
+            req = req.header("Origin", &initiator_origin);
+        }
+        let r = req
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch module {}: {}", cur_url, e))?;
+        let st = r.status().as_u16();
+        if matches!(st, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = r
+                .headers()
+                .get(diting_net::wire::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                hop += 1;
+                if hop > crate::ops::FETCH_REDIRECT_LIMIT {
+                    return Err(format!("Module {} exceeded redirect limit", url));
+                }
+                let next_u = cur_url
+                    .join(loc.trim())
+                    .map_err(|e| format!("Invalid module redirect Location: {}", e))?;
+                if let Err(reason) = crate::ops::validate_fetch_url(&next_u) {
+                    return Err(format!("Failed to fetch module {}: {}", next_u, reason));
+                }
+                cur_url = next_u;
+                continue;
+            }
+        }
+        break (r, cur_url);
+    };
 
     if !resp.status().is_success() {
         return Err(format!("Module {} returned HTTP {}", url, resp.status()));
     }
 
-    let final_url = resp.uri().to_string();
+    let mut hdr_map = HashMap::new();
+    for (k, v) in resp.headers().iter() {
+        if let Ok(vs) = v.to_str() {
+            let lk = k.as_str().to_ascii_lowercase();
+            hdr_map
+                .entry(lk)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(vs);
+                })
+                .or_insert_with(|| vs.to_string());
+        }
+    }
+    check_dynamic_module_security(&hdr_map, &initiator_origin, &final_spec, module_type)?;
+
+    let final_url = final_spec.to_string();
     let content_type = resp
         .headers()
         .get(diting_net::wire::header::CONTENT_TYPE)
@@ -813,7 +961,11 @@ fn format_module_source(
     module_url_found: Option<ModuleSpecifier>,
 ) -> ModuleSource {
     let code = if std::env::var("DITING_MODULE_TRACE").is_ok() {
-        format!("console.log(\"MODULE_ENTER:{url}\");\n{code}\nconsole.log(\"MODULE_EXIT:{url}\");")
+        let enter = serde_json::to_string(&format!("MODULE_ENTER:{url}"))
+            .unwrap_or_else(|_| "\"MODULE_ENTER\"".to_string());
+        let exit = serde_json::to_string(&format!("MODULE_EXIT:{url}"))
+            .unwrap_or_else(|_| "\"MODULE_EXIT\"".to_string());
+        format!("console.log({enter});\n{code}\nconsole.log({exit});")
     } else {
         code
     };
@@ -946,5 +1098,71 @@ mod tests {
             }
             _ => panic!("expected synthesized CSS module"),
         }
+    }
+
+    #[test]
+    fn round54_dynamic_module_security_enforces_corp_and_cross_origin_json_css_cors() {
+        let target = ModuleSpecifier::parse("https://victim.example/data.json").unwrap();
+        let mut corp_hdrs = HashMap::new();
+        corp_hdrs.insert(
+            "cross-origin-resource-policy".to_string(),
+            "same-origin".to_string(),
+        );
+        // CORP: same-origin blocks cross-origin JS, JSON, and CSS modules.
+        assert!(check_dynamic_module_security(
+            &corp_hdrs,
+            "https://evil.example",
+            &target,
+            RequestedModuleType::JavaScript
+        )
+        .is_err());
+        assert!(check_dynamic_module_security(
+            &corp_hdrs,
+            "https://victim.example",
+            &target,
+            RequestedModuleType::JavaScript
+        )
+        .is_ok());
+
+        // Cross-origin JSON / CSS modules require CORS ACAO even without CORP.
+        let empty = HashMap::new();
+        assert!(check_dynamic_module_security(
+            &empty,
+            "https://evil.example",
+            &target,
+            RequestedModuleType::Json
+        )
+        .is_err());
+        assert!(check_dynamic_module_security(
+            &empty,
+            "https://evil.example",
+            &target,
+            RequestedModuleType::Css
+        )
+        .is_err());
+        let mut allow_star = HashMap::new();
+        allow_star.insert("access-control-allow-origin".to_string(), "*".to_string());
+        assert!(check_dynamic_module_security(
+            &allow_star,
+            "https://evil.example",
+            &target,
+            RequestedModuleType::Json
+        )
+        .is_ok());
+
+        // ModuleCache::insert_ready bounds cached module count.
+        let mut cache = ModuleCache::default();
+        for i in 0..(MAX_CACHED_MODULES + 20) {
+            let u = format!("https://a.test/m{i}.js");
+            cache.insert_ready(
+                u.clone(),
+                CachedModuleEntry {
+                    code: "export default 1;".to_string(),
+                    final_url: u,
+                    content_type: "text/javascript".to_string(),
+                },
+            );
+        }
+        assert_eq!(cache.ready.len(), MAX_CACHED_MODULES);
     }
 }

@@ -6,7 +6,7 @@
 //! prefix/backtracking checks), adapted to diting naming. Zero parley/taffy —
 //! pure `url::Url` (was deno_core::ModuleSpecifier — same type underneath) + serde_json.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use url::Url as ModuleSpecifier;
 
@@ -15,14 +15,19 @@ use diting_runtime::state::OpState;
 
 use crate::ops::SharedState;
 
+const MAX_IMPORT_MAP_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IMPORT_MAP_SCOPES: usize = 1024;
+const MAX_IMPORT_MAP_ENTRIES: usize = 16_384;
+const MAX_RESOLVED_MODULES: usize = 16_384;
+
 #[derive(Default)]
 pub struct ImportMap {
     imports: SpecifierMap,
     scopes: Vec<(String, SpecifierMap)>,
-    resolved_modules: Vec<ResolvedModule>,
+    resolved_modules: HashSet<ResolvedModule>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct ResolvedModule {
     referrer: String,
     specifier: String,
@@ -37,6 +42,9 @@ struct SpecifierMap {
 
 impl ImportMap {
     pub fn parse(input: &str, base_url: &str) -> Result<Self, String> {
+        if input.len() > MAX_IMPORT_MAP_BYTES {
+            return Err("Import map exceeds maximum size (2 MiB)".to_string());
+        }
         let base = ModuleSpecifier::parse(base_url)
             .map_err(|e| format!("Invalid import map base URL {}: {}", base_url, e))?;
         let parsed: serde_json::Value =
@@ -45,13 +53,18 @@ impl ImportMap {
             .as_object()
             .ok_or_else(|| "Import map top level must be an object".to_string())?;
 
+        let mut total_entries = 0usize;
         let imports = match object.get("imports") {
-            Some(value) => SpecifierMap::parse(
-                value
+            Some(value) => {
+                let obj = value
                     .as_object()
-                    .ok_or_else(|| "Import map \"imports\" must be an object".to_string())?,
-                &base,
-            ),
+                    .ok_or_else(|| "Import map \"imports\" must be an object".to_string())?;
+                total_entries = total_entries.saturating_add(obj.len());
+                if total_entries > MAX_IMPORT_MAP_ENTRIES {
+                    return Err("Import map exceeds maximum entry count".to_string());
+                }
+                SpecifierMap::parse(obj, &base)
+            }
             None => SpecifierMap::default(),
         };
 
@@ -60,6 +73,9 @@ impl ImportMap {
             let scope_object = value
                 .as_object()
                 .ok_or_else(|| "Import map \"scopes\" must be an object".to_string())?;
+            if scope_object.len() > MAX_IMPORT_MAP_SCOPES {
+                return Err("Import map exceeds maximum scope count".to_string());
+            }
             for (scope_prefix, scope_imports) in scope_object {
                 // Unlike keys and addresses in a module specifier map, scope
                 // prefixes use ordinary URL parsing. In particular, a bare
@@ -73,6 +89,10 @@ impl ImportMap {
                         scope_prefix
                     )
                 })?;
+                total_entries = total_entries.saturating_add(scope_imports.len());
+                if total_entries > MAX_IMPORT_MAP_ENTRIES {
+                    return Err("Import map exceeds maximum entry count".to_string());
+                }
                 scopes.push((
                     normalized_scope.to_string(),
                     SpecifierMap::parse(scope_imports, &base),
@@ -95,7 +115,7 @@ impl ImportMap {
         Ok(Self {
             imports,
             scopes,
-            resolved_modules: Vec::new(),
+            resolved_modules: HashSet::new(),
         })
     }
 
@@ -208,14 +228,15 @@ impl ImportMap {
         specifier: String,
         as_url: Option<&ModuleSpecifier>,
     ) {
+        if self.resolved_modules.len() >= MAX_RESOLVED_MODULES {
+            return;
+        }
         let resolution = ResolvedModule {
             referrer,
             specifier,
             as_url_is_special: as_url.is_none_or(is_special_url),
         };
-        if !self.resolved_modules.contains(&resolution) {
-            self.resolved_modules.push(resolution);
-        }
+        self.resolved_modules.insert(resolution);
     }
 }
 
@@ -495,6 +516,22 @@ mod tests {
             "https://example.test/index.html",
         )
         .is_err());
+    }
+
+    #[test]
+    fn round54_import_map_parse_enforces_size_and_scope_caps() {
+        let huge = format!(
+            "{{\"imports\":{{\"a\":\"{}\"}}}}",
+            "x".repeat(super::MAX_IMPORT_MAP_BYTES)
+        );
+        assert!(ImportMap::parse(&huge, "https://example.test/").is_err());
+
+        let scopes: String = (0..=super::MAX_IMPORT_MAP_SCOPES)
+            .map(|i| format!("\"/s{i}/\":{{}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let too_many_scopes = format!("{{\"scopes\":{{{scopes}}}}}");
+        assert!(ImportMap::parse(&too_many_scopes, "https://example.test/").is_err());
     }
 }
 

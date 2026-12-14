@@ -47,6 +47,11 @@ use crate::worker_fetch::{build_sync_import_fetcher, resolve_top_level_worker_sc
 const MAX_LIVE_WORKERS_PER_PAGE: usize = 256;
 const MAX_WORKER_NESTING_DEPTH: u32 = 8;
 const WORKER_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WORKER_CONSOLE_CALLS: usize = 2048;
+const MAX_WORKER_NETWORK_EVENTS: usize = 4096;
+const MAX_WORKER_RESPONSE_BODIES: usize = 128;
+const MAX_WORKER_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HARVESTED_PROFILES: usize = 128;
 
 static WORKER_NET_SEQ: AtomicU64 = AtomicU64::new(1);
 static WORKER_CPU_PROFILER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -182,7 +187,9 @@ pub async fn stop_and_harvest_worker_cpu_profiles() -> Vec<String> {
             tokio::time::timeout(Duration::from_millis(250), rx).await
         {
             if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                h.push(profile_json);
+                if h.len() < MAX_HARVESTED_PROFILES {
+                    h.push(profile_json);
+                }
             }
         }
     }
@@ -225,7 +232,7 @@ impl WorkerTelemetrySink {
             for (level, msg, _url) in state.pending_console_calls.drain(..) {
                 if msg.starts_with('\0') {
                     if msg.starts_with("\0__diting_cdp_ev__:") {
-                        g.console_calls.push((level, msg, String::new()));
+                        g.push_console_call(level, msg, String::new());
                     }
                 } else {
                     let ev = serde_json::json!({
@@ -236,28 +243,22 @@ impl WorkerTelemetrySink {
                             "text": msg,
                         }
                     });
-                    g.console_calls.push((
+                    g.push_console_call(
                         "debug".to_string(),
                         format!("\0__diting_cdp_ev__:{ev}"),
                         String::new(),
-                    ));
+                    );
                 }
             }
         }
         if has_events {
-            g.network_events.append(&mut state.js_network_events);
+            for ev in state.js_network_events.drain(..) {
+                g.push_network_event(ev);
+            }
         }
         if has_bodies {
             for (k, v) in state.network_response_bodies.drain() {
-                if !g.response_bodies.contains_key(&k) {
-                    g.response_body_order.push_back(k.clone());
-                }
-                g.response_bodies.insert(k, v);
-                while g.response_body_order.len() > 128 {
-                    if let Some(old) = g.response_body_order.pop_front() {
-                        g.response_bodies.remove(&old);
-                    }
-                }
+                g.insert_response_body(k, v);
             }
             state.network_response_body_order.clear();
             state.network_response_body_bytes = 0;
@@ -270,8 +271,7 @@ impl WorkerTelemetrySink {
                 "\0__diting_cdp_ev__:{{\"method\":\"__diting_worker_destroyed\",\"params\":{{\"wid\":{}}}}}",
                 serde_json::to_string(wid).unwrap_or_else(|_| "\"\"".to_string())
             );
-            g.console_calls
-                .push(("debug".to_string(), msg, String::new()));
+            g.push_console_call("debug".to_string(), msg, String::new());
         }
     }
 }
@@ -282,6 +282,49 @@ struct WorkerTelemetryInner {
     network_events: Vec<JsNetworkEvent>,
     response_bodies: HashMap<String, StoredNetworkResponseBody>,
     response_body_order: VecDeque<String>,
+    response_body_bytes: usize,
+}
+
+impl WorkerTelemetryInner {
+    fn push_console_call(&mut self, level: String, msg: String, url: String) {
+        if self.console_calls.len() >= MAX_WORKER_CONSOLE_CALLS {
+            let drop_n = self.console_calls.len() - MAX_WORKER_CONSOLE_CALLS + 1;
+            self.console_calls.drain(..drop_n);
+        }
+        self.console_calls.push((level, msg, url));
+    }
+
+    fn push_network_event(&mut self, ev: JsNetworkEvent) {
+        if self.network_events.len() >= MAX_WORKER_NETWORK_EVENTS {
+            let drop_n = self.network_events.len() - MAX_WORKER_NETWORK_EVENTS + 1;
+            self.network_events.drain(..drop_n);
+        }
+        self.network_events.push(ev);
+    }
+
+    fn insert_response_body(&mut self, k: String, v: StoredNetworkResponseBody) {
+        let sz = v.body.len();
+        if sz > MAX_WORKER_RESPONSE_BODY_BYTES {
+            return;
+        }
+        if let Some(prev) = self.response_bodies.insert(k.clone(), v) {
+            self.response_body_bytes = self.response_body_bytes.saturating_sub(prev.body.len());
+        } else {
+            self.response_body_order.push_back(k);
+        }
+        self.response_body_bytes = self.response_body_bytes.saturating_add(sz);
+        while self.response_body_order.len() > MAX_WORKER_RESPONSE_BODIES
+            || (self.response_body_bytes > MAX_WORKER_RESPONSE_BODY_BYTES
+                && self.response_body_order.len() > 1)
+        {
+            if let Some(old) = self.response_body_order.pop_front() {
+                if let Some(rem) = self.response_bodies.remove(&old) {
+                    self.response_body_bytes =
+                        self.response_body_bytes.saturating_sub(rem.body.len());
+                }
+            }
+        }
+    }
 }
 
 struct ManagedWorkerEntry {
@@ -432,19 +475,10 @@ impl JsWorkerSupervisor {
             .network_epoch
             .fetch_add(1, Ordering::Relaxed);
         if let Ok(mut g) = self.telemetry.lock() {
-            g.console_calls
-                .push(("debug".to_string(), cdp_req, String::new()));
-            g.network_events.push(ev);
+            g.push_console_call("debug".to_string(), cdp_req, String::new());
+            g.push_network_event(ev);
             if let Some((request_id, stored)) = body_opt {
-                if !g.response_bodies.contains_key(&request_id) {
-                    g.response_body_order.push_back(request_id.clone());
-                }
-                g.response_bodies.insert(request_id, stored);
-                while g.response_body_order.len() > 128 {
-                    if let Some(old) = g.response_body_order.pop_front() {
-                        g.response_bodies.remove(&old);
-                    }
-                }
+                g.insert_response_body(request_id, stored);
             }
         }
     }
@@ -502,6 +536,7 @@ impl JsWorkerSupervisor {
         if let Ok(mut g) = self.telemetry.lock() {
             g.response_bodies.clear();
             g.response_body_order.clear();
+            g.response_body_bytes = 0;
         }
     }
 
@@ -1102,7 +1137,9 @@ fn run_dedicated_worker_thread(
             if profiler_running {
                 if let Some(p_json) = stop_worker_v8_profiler(&mut runtime) {
                     if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                        h.push(p_json);
+                        if h.len() < MAX_HARVESTED_PROFILES {
+                            h.push(p_json);
+                        }
                     }
                 }
                 profiler_running = false;
@@ -1234,7 +1271,9 @@ fn run_dedicated_worker_thread(
                                     None => {
                                         if let Some(p_json) = out {
                                             if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                                                h.push(p_json);
+                                                if h.len() < MAX_HARVESTED_PROFILES {
+                                                    h.push(p_json);
+                                                }
                                             }
                                         }
                                     }
@@ -1316,7 +1355,9 @@ fn run_dedicated_worker_thread(
         if profiler_running {
             if let Some(p_json) = stop_worker_v8_profiler(&mut runtime) {
                 if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                    h.push(p_json);
+                    if h.len() < MAX_HARVESTED_PROFILES {
+                        h.push(p_json);
+                    }
                 }
             }
             dec_active_profiled_workers();
@@ -1328,4 +1369,51 @@ fn run_dedicated_worker_thread(
         ctrl.pending_cmds.store(0, Ordering::SeqCst);
         sup.parent_notify.notify_one();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round54_worker_telemetry_caps_console_events_and_body_bytes() {
+        let mut inner = WorkerTelemetryInner::default();
+        for i in 0..(MAX_WORKER_CONSOLE_CALLS + 100) {
+            inner.push_console_call("log".into(), format!("c{i}"), String::new());
+        }
+        assert_eq!(inner.console_calls.len(), MAX_WORKER_CONSOLE_CALLS);
+        assert_eq!(
+            inner.console_calls.last().unwrap().1,
+            format!("c{}", MAX_WORKER_CONSOLE_CALLS + 99)
+        );
+
+        // Single body > 64 MiB is skipped; 2 × 40 MiB evicts the oldest so total stays <= 64 MiB.
+        inner.insert_response_body(
+            "too-big".into(),
+            StoredNetworkResponseBody {
+                body: "x".repeat(MAX_WORKER_RESPONSE_BODY_BYTES + 1),
+                base64_encoded: false,
+            },
+        );
+        assert!(!inner.response_bodies.contains_key("too-big"));
+
+        let forty_mb = "a".repeat(40 * 1024 * 1024);
+        inner.insert_response_body(
+            "b1".into(),
+            StoredNetworkResponseBody {
+                body: forty_mb.clone(),
+                base64_encoded: false,
+            },
+        );
+        inner.insert_response_body(
+            "b2".into(),
+            StoredNetworkResponseBody {
+                body: forty_mb,
+                base64_encoded: false,
+            },
+        );
+        assert!(!inner.response_bodies.contains_key("b1"));
+        assert!(inner.response_bodies.contains_key("b2"));
+        assert!(inner.response_body_bytes <= MAX_WORKER_RESPONSE_BODY_BYTES);
+    }
 }

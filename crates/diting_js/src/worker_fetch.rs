@@ -46,33 +46,8 @@ fn is_url_blocked(url: &str, patterns: &[String]) -> bool {
         return false;
     }
     patterns.iter().any(|pat| {
-        if pat.is_empty() {
-            return false;
-        }
-        if !pat.contains('*') {
-            return url.contains(pat);
-        }
-        let parts: Vec<&str> = pat.split('*').collect();
-        let mut rest = url;
-        for (idx, part) in parts.iter().enumerate() {
-            if part.is_empty() {
-                continue;
-            }
-            if idx == 0 && !pat.starts_with('*') {
-                let Some(after) = rest.strip_prefix(part) else {
-                    return false;
-                };
-                rest = after;
-            } else if let Some(pos) = rest.find(part) {
-                rest = &rest[pos + part.len()..];
-            } else {
-                return false;
-            }
-        }
-        pat.ends_with('*')
-            || parts
-                .last()
-                .is_none_or(|last| rest.is_empty() || last.is_empty())
+        !pat.is_empty()
+            && (pat == "*" || url.contains(pat.as_str()) || crate::ops::glob_match(pat, url))
     })
 }
 
@@ -191,6 +166,7 @@ pub(crate) async fn fetch_worker_http_script(
     referrer: &str,
     require_js_mime_strict: bool,
     same_origin_caller: Option<&str>,
+    corp_initiator: Option<&str>,
     worker_seq_base: u64,
     seq_counter: &AtomicU64,
 ) -> Result<ResolvedTopScript, String> {
@@ -272,6 +248,11 @@ pub(crate) async fn fetch_worker_http_script(
                             );
                             if !(200..300).contains(&status) {
                                 return Err(format!("Worker script HTTP {status}"));
+                            }
+                            if let Some(init_orig) = corp_initiator.filter(|s| !s.is_empty()) {
+                                if let Ok(fu) = url::Url::parse(req_url) {
+                                    crate::security::check_corp_headers(&hdr_map, init_orig, &fu)?;
+                                }
                             }
                             let ct = header_ci(&hdr_map, "content-type").unwrap_or_default();
                             let nosniff = has_nosniff(&hdr_map);
@@ -413,6 +394,9 @@ pub(crate) async fn fetch_worker_http_script(
                         .join(loc_str)
                         .map_err(|e| format!("Invalid worker redirect Location: {e}"))?;
                     validate_fetch_url(&next_u)?;
+                    if is_url_blocked(next_u.as_str(), &env.blocked_urls) {
+                        return Err("Blocked by URL blocklist".to_string());
+                    }
                     ensure_same_origin(same_origin_caller, next_u.as_str())?;
                     cur_url = next_u;
                     continue;
@@ -465,6 +449,11 @@ pub(crate) async fn fetch_worker_http_script(
 
     if !(200..300).contains(&status) {
         return Err(format!("Worker script HTTP {status}"));
+    }
+    if let Some(init_orig) = corp_initiator.filter(|s| !s.is_empty()) {
+        if let Ok(fu) = url::Url::parse(&raw_final_url) {
+            crate::security::check_corp_headers(&hdr_map, init_orig, &fu)?;
+        }
     }
     let ct = header_ci(&hdr_map, "content-type").unwrap_or_default();
     let nosniff = has_nosniff(&hdr_map);
@@ -552,6 +541,7 @@ pub(crate) async fn resolve_top_level_worker_script(
             &spec.parent_href,
             spec.is_module,
             Some(spec.caller_origin.as_str()),
+            Some(spec.caller_origin.as_str()),
             worker_seq_base,
             seq_counter,
         )
@@ -572,12 +562,13 @@ pub(crate) fn build_sync_import_fetcher(
     worker_seq_base: u64,
     seq_counter: Arc<AtomicU64>,
 ) -> SyncImportFetcher {
-    Arc::new(move |url: &str, _worker_origin: &str| {
+    Arc::new(move |url: &str, worker_origin: &str| {
         if terminated.load(Ordering::SeqCst) || stale_term.load(Ordering::SeqCst) {
             return Err("Worker terminated".to_string());
         }
         let env = sup.snapshot_env();
         let url_owned = url.to_string();
+        let origin_owned = worker_origin.to_string();
         let wid_owned = wid.clone();
         let sup_cl = sup.clone();
         let seq_cl = seq_counter.clone();
@@ -599,6 +590,7 @@ pub(crate) fn build_sync_import_fetcher(
                                 &url_owned,
                                 false,
                                 None,
+                                (!origin_owned.is_empty()).then_some(origin_owned.as_str()),
                                 worker_seq_base,
                                 &seq_cl,
                             )
@@ -628,4 +620,21 @@ pub(crate) fn build_sync_import_fetcher(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_url_blocked;
+
+    #[test]
+    fn round54_is_url_blocked_handles_repeated_suffix_glob() {
+        assert!(is_url_blocked(
+            "https://cdn.example/foo_foo",
+            &["*foo".to_string()]
+        ));
+        assert!(!is_url_blocked(
+            "https://cdn.example/foo_bar",
+            &["*foo".to_string()]
+        ));
+    }
 }
