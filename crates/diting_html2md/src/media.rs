@@ -538,10 +538,25 @@ pub(crate) fn safe_link_url(value: &str) -> bool {
         .filter(|c| !c.is_ascii_control())
         .collect();
     let normalized = normalized.to_ascii_lowercase();
-    !normalized.starts_with("javascript:")
-        && !normalized.starts_with("vbscript:")
-        && !normalized.starts_with("data:text/html")
-        && !normalized.starts_with("data:application/xhtml+xml")
+    if normalized.starts_with("javascript:") || normalized.starts_with("vbscript:") {
+        return false;
+    }
+    if let Some(after_data) = normalized.strip_prefix("data:") {
+        let media = after_data.split([';', ',']).next().unwrap_or("").trim();
+        if matches!(
+            media,
+            "text/html"
+                | "application/xhtml+xml"
+                | "image/svg+xml"
+                | "text/javascript"
+                | "application/javascript"
+                | "text/xml"
+                | "application/xml"
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn poster_label<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> String {
@@ -576,5 +591,32 @@ mod tests {
         // so it must NOT match (previously `<=` matched before `<` and returned true).
         assert!(!source_media_matches_desktop("(760px < width <= 1024px)"));
         assert!(source_media_matches_desktop("(760px < width <= 1440px)"));
+    }
+
+    #[test]
+    fn round59_safe_link_url_blocks_active_data_media_types() {
+        use super::safe_link_url;
+        for bad in [
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "data: text/html;base64,PHNjcmlwdD4=",
+            "data:image/svg+xml,<svg onload=alert(1)>",
+            "DATA:IMAGE/SVG+XML;base64,PHN2Zz4=",
+            "data:text/javascript,alert(1)",
+            "data:application/javascript,alert(1)",
+            "data:text/xml,<x/>",
+            "data:application/xml,<x/>",
+        ] {
+            assert!(!safe_link_url(bad), "expected blocked: {bad}");
+        }
+        for ok in [
+            "https://example.test/page",
+            "/relative/path",
+            "mailto:user@example.test",
+            "data:text/plain,hello",
+        ] {
+            assert!(safe_link_url(ok), "expected allowed: {ok}");
+        }
     }
 }

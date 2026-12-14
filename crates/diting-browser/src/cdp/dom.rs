@@ -425,27 +425,46 @@ pub(super) async fn handle(
         }
         "DOM.setFileInputFiles" => {
             use base64::Engine as _;
+            use std::io::Read as _;
             let paths = texts(params, "files")?.ok_or_else(super::params::invalid_params)?;
+            const MAX_FILE_INPUT_COUNT: usize = 256;
             const MAX_FILE_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+            if paths.len() > MAX_FILE_INPUT_COUNT {
+                return Err(Failure::from(format!(
+                    "Too many files ({} > max {MAX_FILE_INPUT_COUNT})",
+                    paths.len()
+                )));
+            }
             let mut total_bytes: u64 = 0;
             let mut specs = Vec::with_capacity(paths.len());
             for raw_path in paths {
                 let path = std::path::Path::new(raw_path);
-                let meta = std::fs::metadata(path)
+                let file = std::fs::File::open(path)
+                    .map_err(|e| Failure::from(format!("Failed to read file {raw_path}: {e}")))?;
+                let meta = file
+                    .metadata()
                     .map_err(|e| Failure::from(format!("Failed to stat file {raw_path}: {e}")))?;
                 if !meta.is_file() {
                     return Err(Failure::from(format!(
                         "Path is not a regular file: {raw_path}"
                     )));
                 }
-                total_bytes = total_bytes.saturating_add(meta.len());
+                let remaining = MAX_FILE_INPUT_BYTES.saturating_sub(total_bytes);
+                if meta.len() > remaining {
+                    return Err(Failure::from(format!(
+                        "Selected files exceed {MAX_FILE_INPUT_BYTES} byte limit"
+                    )));
+                }
+                let mut bytes = Vec::new();
+                file.take(remaining.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| Failure::from(format!("Failed to read file {raw_path}: {e}")))?;
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                 if total_bytes > MAX_FILE_INPUT_BYTES {
                     return Err(Failure::from(format!(
                         "Selected files exceed {MAX_FILE_INPUT_BYTES} byte limit"
                     )));
                 }
-                let bytes = std::fs::read(path)
-                    .map_err(|e| Failure::from(format!("Failed to read file {raw_path}: {e}")))?;
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())

@@ -82,10 +82,42 @@ pub(crate) struct RenderResponse {
     html: String,
 }
 
+const MAX_RENDER_MARKDOWN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RENDER_FIELD_BYTES: usize = 16 * 1024;
+const MAX_RENDER_BODY_ROWS: usize = 256;
+
 pub(crate) async fn render_handler(
     Json(req): Json<RenderRequest>,
 ) -> Result<(StatusCode, Json<RenderResponse>), AppError> {
     use crate::authoring::docgen::theme::Theme;
+
+    if req.title.len() > MAX_RENDER_FIELD_BYTES
+        || req
+            .subtitle
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_RENDER_FIELD_BYTES)
+        || req
+            .footer
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_RENDER_FIELD_BYTES)
+    {
+        return Err(AppError::PayloadTooLarge(format!(
+            "render text field exceeds {MAX_RENDER_FIELD_BYTES} byte limit"
+        )));
+    }
+    if let Some(rows) = &req.body {
+        if rows.len() > MAX_RENDER_BODY_ROWS {
+            return Err(AppError::PayloadTooLarge(format!(
+                "render body has {} rows (max {MAX_RENDER_BODY_ROWS})",
+                rows.len()
+            )));
+        }
+        if rows.iter().any(|r| r.len() > MAX_RENDER_FIELD_BYTES) {
+            return Err(AppError::PayloadTooLarge(format!(
+                "render body row exceeds {MAX_RENDER_FIELD_BYTES} byte limit"
+            )));
+        }
+    }
 
     // The layout family shares one skeleton; kind picks the default size
     // (cover/card: square, title: vertical 1080×1920).
@@ -138,6 +170,13 @@ pub(crate) async fn render_markdown_handler(
     Json(req): Json<RenderMarkdownRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     use crate::authoring::docgen::theme::Theme;
+
+    if req.markdown.len() > MAX_RENDER_MARKDOWN_BYTES {
+        return Err(AppError::PayloadTooLarge(format!(
+            "markdown payload ({}B) exceeds {MAX_RENDER_MARKDOWN_BYTES}B limit",
+            req.markdown.len()
+        )));
+    }
 
     // (preset, mode) → theme, with the classic/light defaults filling
     // one-sided requests.
@@ -248,5 +287,52 @@ mod render_tests {
         let bad_size: RenderRequest =
             serde_json::from_str(r#"{"kind":"cover","title":"x","size":"a3"}"#).unwrap();
         assert!(render_handler(axum::Json(bad_size)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn round59_render_handlers_enforce_payload_caps() {
+        let big_title = RenderRequest {
+            kind: "cover".to_string(),
+            title: "x".repeat(MAX_RENDER_FIELD_BYTES + 1),
+            body: None,
+            subtitle: None,
+            footer: None,
+            size: None,
+            show_crop: None,
+            theme: None,
+            preset: None,
+        };
+        assert!(matches!(
+            render_handler(axum::Json(big_title)).await,
+            Err(AppError::PayloadTooLarge(_))
+        ));
+
+        let many_rows = RenderRequest {
+            kind: "card".to_string(),
+            title: "ok".to_string(),
+            body: Some(vec!["row".to_string(); MAX_RENDER_BODY_ROWS + 1]),
+            subtitle: None,
+            footer: None,
+            size: None,
+            show_crop: None,
+            theme: None,
+            preset: None,
+        };
+        assert!(matches!(
+            render_handler(axum::Json(many_rows)).await,
+            Err(AppError::PayloadTooLarge(_))
+        ));
+
+        let big_md = RenderMarkdownRequest {
+            markdown: "a".repeat(MAX_RENDER_MARKDOWN_BYTES + 1),
+            theme: None,
+            preset: None,
+            quality: None,
+            motion: None,
+        };
+        assert!(matches!(
+            render_markdown_handler(axum::Json(big_md)).await,
+            Err(AppError::PayloadTooLarge(_))
+        ));
     }
 }

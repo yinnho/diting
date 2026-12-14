@@ -12,9 +12,11 @@ pub(super) const TEXT_WIDTH_FACTOR: i32 = 6;
 /// Fit a single text line inside `available` tenths-of-pixels, clamped to
 /// the family's preferred/minimum font sizes.
 pub(super) fn fitted_font(text: &str, available: i32, preferred: i32, minimum: i32) -> i32 {
-    let units = text_units(text) as i32;
-    let by_width = available * 10 / (units * TEXT_WIDTH_FACTOR);
-    preferred.min(by_width).max(minimum)
+    let units = (text_units(text) as i64).max(1);
+    let denom = units.saturating_mul(i64::from(TEXT_WIDTH_FACTOR)).max(1);
+    let by_width = i64::from(available).saturating_mul(10) / denom;
+    let clamped = by_width.clamp(i64::from(minimum), i64::from(preferred));
+    clamped as i32
 }
 
 /// XML-escape text after flattening control whitespace to spaces.

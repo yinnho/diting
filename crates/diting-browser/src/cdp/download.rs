@@ -89,6 +89,77 @@ pub(super) async fn cancel_download(
     Ok(out)
 }
 
+const MAX_ACTIVE_DOWNLOADS: usize = 256;
+const MAX_CDP_DOWNLOAD_FILENAME_BYTES: usize = 180;
+
+/// Sanitize a server-suggested download filename into a single safe filename
+/// component (stripping Unix/Windows path separators, NUL/control characters,
+/// leading/trailing dots, and capping UTF-8 byte length).
+fn sanitize_cdp_filename(raw: &str) -> String {
+    let component: String = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect::<String>()
+        .trim()
+        .trim_matches('.')
+        .to_string();
+    if component.is_empty() || component == "." || component == ".." {
+        return "download".to_string();
+    }
+    if component.len() <= MAX_CDP_DOWNLOAD_FILENAME_BYTES {
+        return component;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in component.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > MAX_CDP_DOWNLOAD_FILENAME_BYTES {
+            break;
+        }
+        end = next;
+    }
+    let trimmed = component[..end].trim_end_matches('.');
+    if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Write download bytes to `path` without following a pre-existing symlink.
+fn write_download_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlink or non-regular download target",
+            ));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing non-regular download target",
+        ));
+    }
+    file.write_all(bytes)?;
+    Ok(())
+}
+
 /// `Browser.setDownloadBehavior`: validate parameters, record the client's
 /// download directory and event preference, and return `{}`.
 pub(super) async fn set_download_behavior(
@@ -99,7 +170,15 @@ pub(super) async fn set_download_behavior(
     params: &Value,
 ) -> Result<Out, Failure> {
     let behavior = string(params, "behavior")?;
+    if !matches!(behavior, "deny" | "allow" | "allowAndName" | "default") {
+        return Err(invalid(&format!("Unknown download behavior: {behavior}")));
+    }
     let path = optional_string(params, "downloadPath")?;
+    if let Some(p) = path {
+        if p.contains('\0') {
+            return Err(invalid("downloadPath contains NUL byte"));
+        }
+    }
     let events_enabled = optional_boolean(params, "eventsEnabled")?.unwrap_or(false);
     let ctx = optional_string(params, "browserContextId")?;
     let mut hub = hub.lock().await;
@@ -110,7 +189,7 @@ pub(super) async fn set_download_behavior(
             )));
         }
     }
-    if matches!(behavior, "allow" | "allowAndName") && path.is_none() {
+    if matches!(behavior, "allow" | "allowAndName") && path.is_none_or(|p| p.trim().is_empty()) {
         return Err(invalid("downloadPath not provided"));
     }
     if let Some(slot) = hub.clients.get_mut(&client) {
@@ -164,19 +243,17 @@ pub(super) fn on_download(
         .as_ref()
         .and_then(|c| hub.level(c.session_id.as_deref()));
 
-    let denied = cfg.as_ref().is_some_and(|c| c.behavior == "deny");
+    let denied = cfg.as_ref().is_some_and(|c| c.behavior == "deny")
+        || hub.active_downloads.len() >= MAX_ACTIVE_DOWNLOADS;
     let dest_path = cfg.as_ref().and_then(|c| {
         if !matches!(c.behavior.as_str(), "allow" | "allowAndName") {
             return None;
         }
         let dir = c.download_path.as_ref()?;
         let filename = if c.behavior == "allowAndName" {
-            guid.as_str()
+            guid.clone()
         } else {
-            Path::new(&dl.suggested_filename)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("download")
+            sanitize_cdp_filename(&dl.suggested_filename)
         };
         Some(Path::new(dir).join(filename))
     });
@@ -286,13 +363,7 @@ pub(super) fn on_download(
                 return;
             }
             let write_ok = match &dest_path {
-                Some(path) => {
-                    let parent_ok = path
-                        .parent()
-                        .map(|p| std::fs::create_dir_all(p).is_ok())
-                        .unwrap_or(true);
-                    parent_ok && std::fs::write(path, &bytes).is_ok()
-                }
+                Some(path) => write_download_nofollow(path, &bytes).is_ok(),
                 None => true,
             };
             let state = if write_ok { "completed" } else { "canceled" };
@@ -359,4 +430,35 @@ pub(super) fn on_download(
         "Page.frameStoppedLoading",
         || json!({ "frameId": target }),
     );
+}
+
+#[cfg(test)]
+mod round59_tests {
+    use super::*;
+
+    #[test]
+    fn round59_cdp_download_sanitizes_filename_and_blocks_symlinks() {
+        assert_eq!(sanitize_cdp_filename("..\\..\\evil.txt"), "evil.txt");
+        assert_eq!(sanitize_cdp_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_cdp_filename(".."), "download");
+        assert_eq!(sanitize_cdp_filename("a\x00b\nc.txt"), "a_b_c.txt");
+        let long_cjk = format!("{}.bin", "文".repeat(100));
+        let clean = sanitize_cdp_filename(&long_cjk);
+        assert!(clean.len() <= MAX_CDP_DOWNLOAD_FILENAME_BYTES);
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let victim = dir.path().join("victim.txt");
+            std::fs::write(&victim, b"untouched").unwrap();
+            let link = dir.path().join("dl.txt");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_download_nofollow(&link, b"pwned").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+            // Normal file write succeeds.
+            let ok_file = dir.path().join("good.txt");
+            write_download_nofollow(&ok_file, b"hello").unwrap();
+            assert_eq!(std::fs::read(&ok_file).unwrap(), b"hello");
+        }
+    }
 }

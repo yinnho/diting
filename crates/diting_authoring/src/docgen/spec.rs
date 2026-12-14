@@ -66,22 +66,43 @@ pub struct View {
     pub note: Option<String>,
 }
 
+/// Defensive caps on authored diagram specs so malformed/hostile JSON payloads
+/// cannot trigger O(N^2) validation stalls or integer overflow in layout math.
+pub(super) const MAX_DIAGRAM_NODES: usize = 256;
+pub(super) const MAX_DIAGRAM_EDGES: usize = 512;
+pub(super) const MAX_DIAGRAM_VIEWS: usize = 64;
+const MAX_Y_OFFSET: i32 = 4_000;
+
 /// Document-order validation of a fence's views against the active
 /// family's node-id space. Unknown nodes are a fence-level problem (the
 /// document falls back to a code block, same contract as spec problems).
 pub fn validate_views(views: &[View], known_ids: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
+    if views.len() > MAX_DIAGRAM_VIEWS {
+        out.push(format!(
+            "too many views ({} > max {MAX_DIAGRAM_VIEWS})",
+            views.len()
+        ));
+        return out;
+    }
+    let known: std::collections::HashSet<&str> = known_ids.iter().copied().collect();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for view in views {
-        if seen.contains(&view.id.as_str()) {
+        if !seen.insert(view.id.as_str()) {
             out.push(format!("duplicate view id \"{}\"", view.id));
         }
-        seen.push(view.id.as_str());
         if view.nodes.is_empty() {
             out.push(format!("view \"{}\" lists no nodes", view.id));
+        } else if view.nodes.len() > MAX_DIAGRAM_NODES {
+            out.push(format!(
+                "view \"{}\" lists too many nodes ({} > max {MAX_DIAGRAM_NODES})",
+                view.id,
+                view.nodes.len()
+            ));
+            continue;
         }
         for node in &view.nodes {
-            if !known_ids.contains(&node.as_str()) {
+            if !known.contains(node.as_str()) {
                 out.push(format!(
                     "view \"{}\" references unknown node \"{node}\"",
                     view.id
@@ -259,9 +280,10 @@ pub fn workflow_node_height(node: &WorkflowNode) -> i32 {
 
 /// Do two nodes sharing a lane and column overlap vertically (8px clearance)?
 fn vertical_intervals_overlap(a: &WorkflowNode, b: &WorkflowNode, clearance: i32) -> bool {
-    let da = a.y_offset.unwrap_or(0);
-    let db = b.y_offset.unwrap_or(0);
-    (da - db).abs() < (workflow_node_height(a) + workflow_node_height(b)) / 2 + clearance
+    let da = i64::from(a.y_offset.unwrap_or(0));
+    let db = i64::from(b.y_offset.unwrap_or(0));
+    let threshold = i64::from((workflow_node_height(a) + workflow_node_height(b)) / 2 + clearance);
+    (da - db).abs() < threshold
 }
 
 /// Structural validation in document order. Geometry the solver owns (column
@@ -273,15 +295,39 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
     }
     if spec.lanes.is_empty() {
         problems.push("a workflow needs at least 1 lane".to_string());
+    } else if spec.lanes.len() > MAX_DIAGRAM_NODES {
+        problems.push(format!(
+            "too many workflow lanes ({} > max {MAX_DIAGRAM_NODES})",
+            spec.lanes.len()
+        ));
+        return problems;
     }
     if spec.nodes.len() < 2 {
         problems.push(format!(
             "a workflow needs at least 2 nodes, got {}",
             spec.nodes.len()
         ));
+    } else if spec.nodes.len() > MAX_DIAGRAM_NODES {
+        problems.push(format!(
+            "too many workflow nodes ({} > max {MAX_DIAGRAM_NODES})",
+            spec.nodes.len()
+        ));
+        return problems;
     }
     if spec.edges.is_empty() {
         problems.push("a workflow needs at least 1 edge".to_string());
+    } else if spec.edges.len() > MAX_DIAGRAM_EDGES {
+        problems.push(format!(
+            "too many workflow edges ({} > max {MAX_DIAGRAM_EDGES})",
+            spec.edges.len()
+        ));
+        return problems;
+    }
+    if spec.phases.len() > MAX_DIAGRAM_NODES || spec.groups.len() > MAX_DIAGRAM_NODES {
+        problems.push(format!(
+            "too many workflow phases/groups (max {MAX_DIAGRAM_NODES})"
+        ));
+        return problems;
     }
 
     let mut lanes = std::collections::HashSet::new();
@@ -341,6 +387,14 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
         }
         if node.label.trim().is_empty() {
             problems.push(format!("node \"{}\" must have a label", node.id));
+        }
+        if let Some(yo) = node.y_offset {
+            if !(-MAX_Y_OFFSET..=MAX_Y_OFFSET).contains(&yo) {
+                problems.push(format!(
+                    "node \"{}\" yOffset {yo} out of range (-{MAX_Y_OFFSET}..={MAX_Y_OFFSET})",
+                    node.id
+                ));
+            }
         }
     }
 
@@ -567,9 +621,21 @@ pub fn validate_dataflow(spec: &DataflowSpec) -> Vec<String> {
             "a dataflow needs at least 2 nodes, got {}",
             spec.nodes.len()
         ));
+    } else if spec.nodes.len() > MAX_DIAGRAM_NODES {
+        problems.push(format!(
+            "too many dataflow nodes ({} > max {MAX_DIAGRAM_NODES})",
+            spec.nodes.len()
+        ));
+        return problems;
     }
     if spec.flows.is_empty() {
         problems.push("a dataflow needs at least 1 flow".to_string());
+    } else if spec.flows.len() > MAX_DIAGRAM_EDGES {
+        problems.push(format!(
+            "too many dataflow flows ({} > max {MAX_DIAGRAM_EDGES})",
+            spec.flows.len()
+        ));
+        return problems;
     }
 
     for (i, stage) in spec.stages.iter().enumerate() {
@@ -614,17 +680,27 @@ pub fn validate_dataflow(spec: &DataflowSpec) -> Vec<String> {
         if node.label.trim().is_empty() {
             problems.push(format!("node \"{}\" must have a label", node.id));
         }
+        if let Some(yo) = node.y_offset {
+            if !(-MAX_Y_OFFSET..=MAX_Y_OFFSET).contains(&yo) {
+                problems.push(format!(
+                    "node \"{}\" yOffset {yo} out of range (-{MAX_Y_OFFSET}..={MAX_Y_OFFSET})",
+                    node.id
+                ));
+            }
+        }
     }
 
     // Same-cell collisions: the lattice pitch is 114px against 58px nodes,
     // so only a shared (stage, row) cell can overlap (8px clearance).
-    let h = dataflow_node_height();
+    let h = i64::from(dataflow_node_height());
     for (i, a) in spec.nodes.iter().enumerate() {
         for b in &spec.nodes[i + 1..] {
             if a.stage != b.stage || a.row != b.row {
                 continue;
             }
-            if (a.y_offset.unwrap_or(0) - b.y_offset.unwrap_or(0)).abs() < h + 8 {
+            let da = i64::from(a.y_offset.unwrap_or(0));
+            let db = i64::from(b.y_offset.unwrap_or(0));
+            if (da - db).abs() < h + 8 {
                 problems.push(format!(
                     "nodes \"{}\" and \"{}\" share stage {} row {} and overlap vertically — separate them with yOffset",
                     a.id, b.id, a.stage, a.row
@@ -807,6 +883,19 @@ pub fn validate_lifecycle(spec: &LifecycleSpec) -> Vec<String> {
             "a lifecycle needs at least 2 states, got {}",
             spec.states.len()
         ));
+    } else if spec.states.len() > MAX_DIAGRAM_NODES {
+        problems.push(format!(
+            "too many lifecycle states ({} > max {MAX_DIAGRAM_NODES})",
+            spec.states.len()
+        ));
+        return problems;
+    }
+    if spec.transitions.len() > MAX_DIAGRAM_EDGES {
+        problems.push(format!(
+            "too many lifecycle transitions ({} > max {MAX_DIAGRAM_EDGES})",
+            spec.transitions.len()
+        ));
+        return problems;
     }
 
     let mut lanes = std::collections::HashSet::new();
@@ -860,8 +949,8 @@ pub fn validate_lifecycle(spec: &LifecycleSpec) -> Vec<String> {
         }
         // yOffset must keep the state inside the lifecycle area (64px top,
         // 122px legend reserve at the bottom of the fixed 660px canvas).
-        let y = band_y - state_h / 2 + state.y_offset.unwrap_or(0);
-        if y < 64 || y + state_h > 538 {
+        let y = i64::from(band_y) - i64::from(state_h) / 2 + i64::from(state.y_offset.unwrap_or(0));
+        if y < 64 || y + i64::from(state_h) > 538 {
             problems.push(format!(
                 "state \"{}\" with yOffset {} leaves the lifecycle area — keep it between the band rails",
                 state.id,
@@ -889,9 +978,9 @@ pub fn validate_lifecycle(spec: &LifecycleSpec) -> Vec<String> {
             if lifecycle_band(&a.lane) != lifecycle_band(&b.lane) || a.col != b.col {
                 continue;
             }
-            if (a.y_offset.unwrap_or(0) - b.y_offset.unwrap_or(0)).abs()
-                < (rect_h(a) + rect_h(b)) / 2 + 10
-            {
+            let da = i64::from(a.y_offset.unwrap_or(0));
+            let db = i64::from(b.y_offset.unwrap_or(0));
+            if (da - db).abs() < i64::from((rect_h(a) + rect_h(b)) / 2 + 10) {
                 problems.push(format!(
                     "states \"{}\" and \"{}\" share band column {} and overlap — move one to another col or separate them with yOffset (lanes other than \"main\"/\"terminal\" share one band)",
                     a.id, b.id, a.col
@@ -1075,5 +1164,130 @@ mod tests {
         assert!(problems[0].contains("duplicate view id \"core\""));
         assert!(problems[1].contains("lists no nodes"));
         assert!(problems[2].contains("unknown node \"z\""));
+    }
+
+    #[test]
+    fn round59_extreme_y_offset_layout_and_counts_do_not_panic() {
+        // Workflow with i32::MIN / i32::MAX yOffset must validate cleanly without overflow panic.
+        let wf = WorkflowSpec {
+            title: "Overflow".to_string(),
+            lanes: vec![Lane {
+                id: "main".to_string(),
+                label: "Main".to_string(),
+                variant: None,
+            }],
+            nodes: vec![
+                WorkflowNode {
+                    id: "a".to_string(),
+                    lane: "main".to_string(),
+                    col: 0,
+                    label: "A".to_string(),
+                    sublabel: None,
+                    tag: None,
+                    kind: "backend".to_string(),
+                    y_offset: Some(i32::MIN),
+                },
+                WorkflowNode {
+                    id: "b".to_string(),
+                    lane: "main".to_string(),
+                    col: 0,
+                    label: "B".to_string(),
+                    sublabel: None,
+                    tag: None,
+                    kind: "backend".to_string(),
+                    y_offset: Some(i32::MAX),
+                },
+            ],
+            edges: vec![WorkflowEdge {
+                id: None,
+                from: "a".to_string(),
+                to: "b".to_string(),
+                label: None,
+                variant: None,
+                route: None,
+                from_side: None,
+                to_side: None,
+            }],
+            phases: vec![],
+            groups: vec![],
+        };
+        let wf_probs = validate_workflow(&wf);
+        assert!(
+            wf_probs.iter().any(|p| p.contains("yOffset")),
+            "{wf_probs:?}"
+        );
+
+        // Lifecycle with i32::MIN yOffset must not panic on addition or overlap check.
+        let lc = LifecycleSpec {
+            title: "LC".to_string(),
+            lanes: vec![LifecycleLane {
+                id: "main".to_string(),
+                label: "Main".to_string(),
+            }],
+            states: vec![
+                LifecycleState {
+                    id: "s1".to_string(),
+                    kind: "start".to_string(),
+                    label: "S1".to_string(),
+                    lane: "main".to_string(),
+                    col: 0,
+                    sublabel: None,
+                    tag: None,
+                    step: None,
+                    y_offset: Some(i32::MIN),
+                },
+                LifecycleState {
+                    id: "s2".to_string(),
+                    kind: "success".to_string(),
+                    label: "S2".to_string(),
+                    lane: "main".to_string(),
+                    col: 0,
+                    sublabel: None,
+                    tag: None,
+                    step: None,
+                    y_offset: Some(i32::MAX),
+                },
+            ],
+            transitions: vec![],
+        };
+        let lc_probs = validate_lifecycle(&lc);
+        assert!(
+            lc_probs.iter().any(|p| p.contains("yOffset")),
+            "{lc_probs:?}"
+        );
+
+        // Architecture with extreme layout dimensions and boundary pad must be rejected.
+        let arch = ArchitectureSpec {
+            title: "Arch".to_string(),
+            layout: Some(ArchLayout {
+                cols: Some(4),
+                gap_x: Some(i32::MAX),
+                gap_y: Some(i32::MAX),
+                cell_w: Some(i32::MAX),
+                cell_h: Some(i32::MAX),
+            }),
+            components: vec![ArchComponent {
+                id: "c1".to_string(),
+                kind: "backend".to_string(),
+                label: "C1".to_string(),
+                row: 0,
+                col: 0,
+                sublabel: None,
+                tag: None,
+            }],
+            boundaries: vec![ArchBoundary {
+                kind: "region".to_string(),
+                label: "VPC".to_string(),
+                wraps: vec!["c1".to_string()],
+                pad: Some(i32::MAX),
+            }],
+            connections: vec![],
+        };
+        let arch_probs = validate_architecture(&arch);
+        assert!(arch_probs.len() >= 5, "{arch_probs:?}");
+
+        // fitted_font must not overflow on extreme available width.
+        let font = crate::docgen::svgutil::fitted_font("label", i32::MAX, 16, 10);
+        assert_eq!(font, 16);
     }
 }

@@ -873,7 +873,7 @@ impl Page {
         if let Some(first_mod) = module_scripts.first() {
             const MAX_MODULEPRELOAD_HINTS: usize = 128;
             let doc_base = first_mod.base_url.clone();
-            let preload_hrefs: Vec<(String, diting_net::ResourceType)> = self
+            let preload_hrefs: Vec<(String, diting_net::ResourceType, Option<String>)> = self
                 .js
                 .as_ref()
                 .and_then(|js| {
@@ -895,18 +895,25 @@ impl Page {
                                     true,
                                     node.get_attribute("crossorigin"),
                                 );
-                                (!href.is_empty()).then(|| (href.to_string(), rt))
+                                let nonce = node.get_attribute("nonce").map(str::to_string);
+                                (!href.is_empty()).then(|| (href.to_string(), rt, nonce))
                             })
                             .take(MAX_MODULEPRELOAD_HINTS)
                             .collect()
                     })
                 })
                 .unwrap_or_default();
-            for (href, rt) in preload_hrefs {
+            for (href, rt, nonce) in preload_hrefs {
                 let full_url = resolve_module_specifier(&href, &doc_base);
+                let csp_ok = self.js.as_ref().is_none_or(|js| {
+                    Url::parse(&full_url)
+                        .ok()
+                        .is_some_and(|u| js.csp_allows_external_script(&u, nonce.as_deref()))
+                });
                 if (full_url.starts_with("http://") || full_url.starts_with("https://"))
                     && subresource_allowed(self.url.as_ref(), &full_url)
                     && !self.url_blocked(&full_url)
+                    && csp_ok
                 {
                     push_mod_url(full_url, rt, false);
                 }
@@ -928,7 +935,12 @@ impl Page {
                 })
                 .unwrap_or_default();
             for (full_url, rt) in inline_mod_imports {
-                if !self.url_blocked(&full_url) {
+                let csp_ok = self.js.as_ref().is_none_or(|js| {
+                    Url::parse(&full_url)
+                        .ok()
+                        .is_some_and(|u| js.csp_allows_external_script(&u, None))
+                });
+                if !self.url_blocked(&full_url) && csp_ok {
                     push_mod_url(full_url, rt, true);
                 }
             }

@@ -315,9 +315,25 @@ async fn stream_to_file(
         // Stream-hash the already-on-disk prefix in 64 KiB chunks so a large
         // resumable .part file (up to 4 GB) is never loaded whole into RAM.
         use tokio::io::AsyncReadExt as _;
-        let mut reader = tokio::fs::File::open(part_path)
+        let mut read_opts = tokio::fs::OpenOptions::new();
+        read_opts.read(true);
+        #[cfg(unix)]
+        read_opts.custom_flags(libc::O_NOFOLLOW);
+        let mut reader = read_opts
+            .open(part_path)
             .await
             .with_context(|| format!("hashing existing partial {}", part_path.display()))?;
+        if !reader
+            .metadata()
+            .await
+            .with_context(|| format!("stat existing partial {}", part_path.display()))?
+            .is_file()
+        {
+            return Err(anyhow!(
+                "refusing non-regular download target {}",
+                part_path.display()
+            ));
+        }
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = reader

@@ -131,9 +131,11 @@ pub fn sanitize_text(content: &str, hidden_texts: &[String]) -> (String, Sanitiz
 
     // Pass 1: hidden-span quarantine (before zero-width so span matching
     // isn't confused by invisibles inside the injection text).
+    const MAX_HIDDEN_SPANS: usize = 256;
     let mut text = content.to_string();
     let gated: Vec<&String> = hidden_texts
         .iter()
+        .take(MAX_HIDDEN_SPANS)
         .filter(|t| {
             let n = t.trim().chars().count();
             (HIDDEN_SPAN_MIN..=HIDDEN_SPAN_MAX).contains(&n)
@@ -226,11 +228,10 @@ fn contains_phrase_flex(hay: &str, phrase: &str) -> bool {
     if pat.is_empty() || hay_words.len() < pat.len() {
         return false;
     }
-    let cmp_word = |w: &str| -> String {
+    fn cmp_word(w: &str) -> &str {
         w.trim_matches(|c: char| c.is_ascii_punctuation() && c != ':')
-            .to_string()
-    };
-    let pat: Vec<String> = pat.iter().map(|w| cmp_word(w)).collect();
+    }
+    let pat: Vec<&str> = pat.iter().map(|w| cmp_word(w)).collect();
     'start: for s in 0..=hay_words.len() - pat.len() {
         let mut pi = 0;
         let mut filler = 0;

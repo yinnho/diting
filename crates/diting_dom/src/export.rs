@@ -123,9 +123,13 @@ impl DomTree {
 
             let (node_id, frame_depth) = match work {
                 ExportWork::CloseTag(tag) => {
-                    buf.push_str("</");
-                    buf.push_str(&tag);
-                    buf.push('>');
+                    if push_str_capped("</", &mut buf, opts.max_bytes)
+                        || push_str_capped(&tag, &mut buf, opts.max_bytes)
+                        || push_str_capped(">", &mut buf, opts.max_bytes)
+                    {
+                        truncated = true;
+                        break;
+                    }
                     continue;
                 }
                 ExportWork::LeaveFrame(doc_id) => {
@@ -146,9 +150,13 @@ impl DomTree {
                     }
                 }
                 NodeData::Doctype { name, .. } => {
-                    buf.push_str("<!DOCTYPE ");
-                    buf.push_str(name);
-                    buf.push('>');
+                    if push_str_capped("<!DOCTYPE ", &mut buf, opts.max_bytes)
+                        || push_str_capped(name, &mut buf, opts.max_bytes)
+                        || push_str_capped(">", &mut buf, opts.max_bytes)
+                    {
+                        truncated = true;
+                        break;
+                    }
                 }
                 NodeData::Element {
                     name,
@@ -187,9 +195,20 @@ impl DomTree {
                                 inlined_frames += 1;
                                 match opts.frame_inline_mode {
                                     FrameInlineMode::Div => {
-                                        buf.push_str("<div data-diting-frame-url=\"");
-                                        escape_attr(&emb.base_url, &mut buf);
-                                        buf.push_str("\">");
+                                        if push_str_capped(
+                                            "<div data-diting-frame-url=\"",
+                                            &mut buf,
+                                            opts.max_bytes,
+                                        ) || escape_attr_capped(
+                                            &emb.base_url,
+                                            &mut buf,
+                                            opts.max_bytes,
+                                        ) || push_str_capped("\">", &mut buf, opts.max_bytes)
+                                        {
+                                            visited_docs.remove(&emb.doc_node);
+                                            truncated = true;
+                                            break;
+                                        }
                                         stack.push(ExportWork::LeaveFrame(emb.doc_node));
                                         stack.push(ExportWork::CloseTag("div".to_string()));
                                         for c in self.children(emb.doc_node).into_iter().rev() {
@@ -213,40 +232,101 @@ impl DomTree {
                                         );
                                         visited_docs.remove(&emb.doc_node);
                                         inlined_frames += child_res.inlined_frames;
-                                        buf.push('<');
-                                        buf.push_str(tag);
-                                        for attr in attrs {
-                                            let local = attr.name.local.as_str();
-                                            if attr.name.prefix.is_none()
-                                                && (local.eq_ignore_ascii_case("srcdoc")
-                                                    || local.eq_ignore_ascii_case("data-frame-url"))
-                                            {
-                                                continue;
-                                            }
-                                            buf.push(' ');
-                                            if let Some(prefix) = &attr.name.prefix {
-                                                if !prefix.is_empty() {
-                                                    buf.push_str(prefix);
-                                                    buf.push(':');
+                                        let mut hit_cap =
+                                            push_str_capped("<", &mut buf, opts.max_bytes)
+                                                || push_str_capped(tag, &mut buf, opts.max_bytes);
+                                        if !hit_cap {
+                                            for attr in attrs {
+                                                let local = attr.name.local.as_str();
+                                                if attr.name.prefix.is_none()
+                                                    && (local.eq_ignore_ascii_case("srcdoc")
+                                                        || local
+                                                            .eq_ignore_ascii_case("data-frame-url"))
+                                                {
+                                                    continue;
+                                                }
+                                                if push_str_capped(" ", &mut buf, opts.max_bytes) {
+                                                    hit_cap = true;
+                                                    break;
+                                                }
+                                                if let Some(prefix) = &attr.name.prefix {
+                                                    if !prefix.is_empty()
+                                                        && (push_str_capped(
+                                                            prefix,
+                                                            &mut buf,
+                                                            opts.max_bytes,
+                                                        ) || push_str_capped(
+                                                            ":",
+                                                            &mut buf,
+                                                            opts.max_bytes,
+                                                        ))
+                                                    {
+                                                        hit_cap = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if push_str_capped(local, &mut buf, opts.max_bytes)
+                                                    || push_str_capped(
+                                                        "=\"",
+                                                        &mut buf,
+                                                        opts.max_bytes,
+                                                    )
+                                                    || escape_attr_capped(
+                                                        &attr.value,
+                                                        &mut buf,
+                                                        opts.max_bytes,
+                                                    )
+                                                    || push_str_capped(
+                                                        "\"",
+                                                        &mut buf,
+                                                        opts.max_bytes,
+                                                    )
+                                                {
+                                                    hit_cap = true;
+                                                    break;
                                                 }
                                             }
-                                            buf.push_str(local);
-                                            buf.push_str("=\"");
-                                            escape_attr(&attr.value, &mut buf);
-                                            buf.push('"');
                                         }
-                                        buf.push_str(" srcdoc=\"");
-                                        escape_attr(&child_res.html, &mut buf);
-                                        buf.push_str("\" data-frame-url=\"");
-                                        escape_attr(&emb.base_url, &mut buf);
-                                        if is_void_element(tag) {
-                                            buf.push_str("\">");
-                                        } else {
-                                            buf.push_str("\"></");
-                                            buf.push_str(tag);
-                                            buf.push('>');
+                                        if !hit_cap {
+                                            hit_cap = push_str_capped(
+                                                " srcdoc=\"",
+                                                &mut buf,
+                                                opts.max_bytes,
+                                            ) || escape_attr_capped(
+                                                &child_res.html,
+                                                &mut buf,
+                                                opts.max_bytes,
+                                            ) || push_str_capped(
+                                                "\" data-frame-url=\"",
+                                                &mut buf,
+                                                opts.max_bytes,
+                                            ) || escape_attr_capped(
+                                                &emb.base_url,
+                                                &mut buf,
+                                                opts.max_bytes,
+                                            );
                                         }
-                                        if child_res.truncated || buf.len() >= opts.max_bytes {
+                                        if !hit_cap {
+                                            hit_cap = if is_void_element(tag) {
+                                                push_str_capped("\">", &mut buf, opts.max_bytes)
+                                            } else {
+                                                push_str_capped("\"></", &mut buf, opts.max_bytes)
+                                                    || push_str_capped(
+                                                        tag,
+                                                        &mut buf,
+                                                        opts.max_bytes,
+                                                    )
+                                                    || push_str_capped(
+                                                        ">",
+                                                        &mut buf,
+                                                        opts.max_bytes,
+                                                    )
+                                            };
+                                        }
+                                        if hit_cap
+                                            || child_res.truncated
+                                            || buf.len() >= opts.max_bytes
+                                        {
                                             truncated = true;
                                             break;
                                         }
@@ -257,22 +337,40 @@ impl DomTree {
                         }
                     }
 
-                    buf.push('<');
-                    buf.push_str(tag);
-                    for attr in attrs {
-                        buf.push(' ');
-                        if let Some(prefix) = &attr.name.prefix {
-                            if !prefix.is_empty() {
-                                buf.push_str(prefix);
-                                buf.push(':');
+                    let mut hit_cap = push_str_capped("<", &mut buf, opts.max_bytes)
+                        || push_str_capped(tag, &mut buf, opts.max_bytes);
+                    if !hit_cap {
+                        for attr in attrs {
+                            if push_str_capped(" ", &mut buf, opts.max_bytes) {
+                                hit_cap = true;
+                                break;
+                            }
+                            if let Some(prefix) = &attr.name.prefix {
+                                if !prefix.is_empty()
+                                    && (push_str_capped(prefix, &mut buf, opts.max_bytes)
+                                        || push_str_capped(":", &mut buf, opts.max_bytes))
+                                {
+                                    hit_cap = true;
+                                    break;
+                                }
+                            }
+                            if push_str_capped(attr.name.local.as_str(), &mut buf, opts.max_bytes)
+                                || push_str_capped("=\"", &mut buf, opts.max_bytes)
+                                || escape_attr_capped(&attr.value, &mut buf, opts.max_bytes)
+                                || push_str_capped("\"", &mut buf, opts.max_bytes)
+                            {
+                                hit_cap = true;
+                                break;
                             }
                         }
-                        buf.push_str(attr.name.local.as_str());
-                        buf.push_str("=\"");
-                        escape_attr(&attr.value, &mut buf);
-                        buf.push('"');
                     }
-                    buf.push('>');
+                    if !hit_cap {
+                        hit_cap = push_str_capped(">", &mut buf, opts.max_bytes);
+                    }
+                    if hit_cap {
+                        truncated = true;
+                        break;
+                    }
 
                     if !html_ns || !is_void_element(tag) {
                         stack.push(ExportWork::CloseTag(tag.to_string()));
@@ -308,10 +406,14 @@ impl DomTree {
                             })
                         })
                         .unwrap_or(false);
-                    if parent_is_raw {
-                        buf.push_str(contents);
+                    let hit_cap = if parent_is_raw {
+                        push_str_capped(contents, &mut buf, opts.max_bytes)
                     } else {
-                        escape_text(contents, &mut buf);
+                        escape_text_capped(contents, &mut buf, opts.max_bytes)
+                    };
+                    if hit_cap {
+                        truncated = true;
+                        break;
                     }
                 }
                 NodeData::Comment { .. } | NodeData::ProcessingInstruction { .. } => {}
@@ -418,7 +520,69 @@ fn inline_display_none(style: &str) -> bool {
     inline_display_is_none(style) == Some(true)
 }
 
-use crate::serialize::{escape_attr, escape_text, is_raw_text_element, is_void_element};
+use crate::serialize::{is_raw_text_element, is_void_element};
+
+/// Append UTF-8 characters from `s` into `buf` without exceeding `max_bytes`.
+/// Returns `true` if `s` was truncated (did not fit completely).
+fn push_str_capped(s: &str, buf: &mut String, max_bytes: usize) -> bool {
+    let rem = max_bytes.saturating_sub(buf.len());
+    if s.len() <= rem {
+        buf.push_str(s);
+        return false;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > rem {
+            break;
+        }
+        end = next;
+    }
+    buf.push_str(&s[..end]);
+    true
+}
+
+fn escape_text_capped(s: &str, buf: &mut String, max_bytes: usize) -> bool {
+    for c in s.chars() {
+        let piece_len = match c {
+            '&' => 5,
+            '<' | '>' => 4,
+            '\u{00A0}' => 6,
+            _ => c.len_utf8(),
+        };
+        if buf.len().saturating_add(piece_len) > max_bytes {
+            return true;
+        }
+        match c {
+            '&' => buf.push_str("&amp;"),
+            '<' => buf.push_str("&lt;"),
+            '>' => buf.push_str("&gt;"),
+            '\u{00A0}' => buf.push_str("&nbsp;"),
+            _ => buf.push(c),
+        }
+    }
+    false
+}
+
+fn escape_attr_capped(s: &str, buf: &mut String, max_bytes: usize) -> bool {
+    for c in s.chars() {
+        let piece_len = match c {
+            '&' => 5,
+            '"' | '\u{00A0}' => 6,
+            _ => c.len_utf8(),
+        };
+        if buf.len().saturating_add(piece_len) > max_bytes {
+            return true;
+        }
+        match c {
+            '&' => buf.push_str("&amp;"),
+            '"' => buf.push_str("&quot;"),
+            '\u{00A0}' => buf.push_str("&nbsp;"),
+            _ => buf.push(c),
+        }
+    }
+    false
+}
 
 #[cfg(test)]
 mod tests {
@@ -547,5 +711,73 @@ mod tests {
         };
         let res = tree.export_html(tree.document(), &opts, None);
         assert!(res.truncated);
+        assert!(
+            res.html.len() <= opts.max_bytes,
+            "exported {} bytes > max {}",
+            res.html.len(),
+            opts.max_bytes
+        );
+    }
+
+    #[test]
+    fn round59_export_enforces_max_bytes_inside_text_attrs_and_srcdoc() {
+        use diting_html5ever::{ns, LocalName, QualName};
+        // 1. Oversized text node with multi-byte UTF-8 and HTML-escaped chars
+        //    must never exceed max_bytes.
+        let big_text = format!(
+            "<p title=\"{}\">{}</p>",
+            "\"".repeat(500),
+            "中&<".repeat(500)
+        );
+        let tree = parse_html(&big_text);
+        let opts = DomExportOptions {
+            max_bytes: 96,
+            ..DomExportOptions::default()
+        };
+        let res = tree.export_html(tree.document(), &opts, None);
+        assert!(res.truncated);
+        assert!(res.html.len() <= 96, "len={}", res.html.len());
+
+        // 2. FrameInlineMode::Srcdoc escaping `"` -> `&quot;` (6x amplification)
+        //    must stay strictly within max_bytes.
+        let tree =
+            parse_html(r#"<!doctype html><html><body><iframe id="f"></iframe></body></html>"#);
+        let iframe_id = tree.get_element_by_id("f").unwrap();
+        let sub_doc = tree.new_node(NodeData::Document);
+        let p = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from("p")),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        let t = tree.new_node(NodeData::Text {
+            contents: "\"".repeat(400),
+        });
+        tree.append_child(p, t);
+        tree.append_child(sub_doc, p);
+        let mut map = HashMap::new();
+        map.insert(
+            iframe_id,
+            EmbeddedDoc {
+                doc_node: sub_doc,
+                base_url: "https://example.test/frame".to_string(),
+            },
+        );
+        let provider = MapFrames(map);
+        let srcdoc_opts = DomExportOptions {
+            max_bytes: 160,
+            ..DomExportOptions::html_document()
+        };
+        let res = tree.export_html(tree.document(), &srcdoc_opts, Some(&provider));
+        assert!(res.truncated);
+        assert!(
+            res.html.len() <= srcdoc_opts.max_bytes,
+            "srcdoc export blew cap: {} > {}",
+            res.html.len(),
+            srcdoc_opts.max_bytes
+        );
     }
 }

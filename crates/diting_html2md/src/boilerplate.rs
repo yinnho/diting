@@ -16,6 +16,8 @@ use crate::{Dom, NodeKind};
 const LINK_DENSE_PERCENT: usize = 40;
 const LINK_DENSE_MAX_FREE_CHARS: usize = 600;
 const MAIN_MIN_CHARS: usize = 200;
+const MAX_BOILERPLATE_DEPTH: usize = 1024;
+const MAX_BOILERPLATE_NODES: usize = 250_000;
 
 #[derive(Clone, Copy, Default)]
 struct Stats {
@@ -25,10 +27,10 @@ struct Stats {
     math: bool,
 }
 
-struct Frame<'a, N> {
+struct Frame<N> {
     node: N,
-    tag: &'a str,
     in_link: bool,
+    in_article: bool,
     kids: std::vec::IntoIter<N>,
     stats: Stats,
 }
@@ -73,13 +75,14 @@ where
     let mut parent: HashMap<D::NodeId, D::NodeId> = HashMap::new();
     let mut mains: Vec<D::NodeId> = Vec::new();
     let mut articles: Vec<D::NodeId> = Vec::new();
-    let mut stack: Vec<Frame<'_, D::NodeId>> = vec![Frame {
+    let mut stack: Vec<Frame<D::NodeId>> = vec![Frame {
         node: root,
-        tag: "",
         in_link: false,
+        in_article: false,
         kids: dom.children(root).collect::<Vec<_>>().into_iter(),
         stats: Stats::default(),
     }];
+    let mut visited = 0usize;
     while let Some(frame) = stack.last_mut() {
         let Some(child) = frame.kids.next() else {
             let done = stack.pop().expect("frame");
@@ -92,7 +95,12 @@ where
             }
             continue;
         };
+        visited += 1;
+        if visited > MAX_BOILERPLATE_NODES {
+            continue;
+        }
         let in_link = frame.in_link;
+        let in_article = frame.in_article;
         match dom.node_kind(child) {
             NodeKind::Text(text) => {
                 let n = text.chars().filter(|c| !c.is_whitespace()).count();
@@ -106,7 +114,6 @@ where
                     pruned.insert(child);
                     continue;
                 }
-                let in_article = stack.iter().any(|f| matches!(f.tag, "article" | "main"));
                 if strip_chrome && is_chrome_landmark(dom, child, tag, in_article) {
                     pruned.insert(child);
                     continue;
@@ -121,6 +128,9 @@ where
                     articles.push(child);
                 }
                 parent.insert(child, stack.last().expect("frame").node);
+                if stack.len() >= MAX_BOILERPLATE_DEPTH {
+                    continue;
+                }
                 let stats = Stats {
                     code: matches!(tag, "pre" | "code"),
                     math: crate::mathml::is_math_element(tag),
@@ -128,8 +138,8 @@ where
                 };
                 stack.push(Frame {
                     node: child,
-                    tag,
                     in_link: in_link || tag == "a",
+                    in_article: in_article || matches!(tag, "article" | "main"),
                     kids: dom.children(child).collect::<Vec<_>>().into_iter(),
                     stats,
                 });
@@ -162,9 +172,17 @@ where
             cur = up;
         }
     }
-    let mut work = vec![main_root.unwrap_or(root)];
-    while let Some(id) = work.pop() {
+    let mut work = vec![(main_root.unwrap_or(root), 0usize)];
+    let mut work_steps = 0usize;
+    while let Some((id, depth)) = work.pop() {
+        if depth >= MAX_BOILERPLATE_DEPTH {
+            continue;
+        }
         for child in dom.children(id) {
+            work_steps += 1;
+            if work_steps > MAX_BOILERPLATE_NODES {
+                break;
+            }
             let NodeKind::Element(tag) = dom.node_kind(child) else {
                 continue;
             };
@@ -201,7 +219,7 @@ where
                     continue;
                 }
             }
-            work.push(child);
+            work.push((child, depth + 1));
         }
     }
     pruned
@@ -314,4 +332,55 @@ where
         return full;
     }
     converter.convert(dom, root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DeepChainDom {
+        depth: usize,
+    }
+
+    impl Dom for DeepChainDom {
+        type NodeId = usize;
+
+        fn node_kind(&self, node: usize) -> NodeKind<'_> {
+            if node == 0 {
+                NodeKind::Document
+            } else if node == 1 {
+                NodeKind::Element("article")
+            } else if node == 2 {
+                NodeKind::Element("header")
+            } else if node <= self.depth {
+                NodeKind::Element("div")
+            } else {
+                NodeKind::Text("hello")
+            }
+        }
+
+        fn first_child(&self, node: usize) -> Option<usize> {
+            if node <= self.depth {
+                Some(node + 1)
+            } else {
+                None
+            }
+        }
+
+        fn next_sibling(&self, _node: usize) -> Option<usize> {
+            None
+        }
+
+        fn attribute(&self, _node: usize, _name: &str) -> Option<&str> {
+            None
+        }
+    }
+
+    #[test]
+    fn round59_deep_nesting_stays_bounded_and_preserves_article_headers() {
+        let dom = DeepChainDom { depth: 2000 };
+        let pruned = prune_boilerplate(&dom, 0, true);
+        // Header inside <article> must NOT be pruned as top-level site chrome.
+        assert!(!pruned.contains(&2));
+    }
 }

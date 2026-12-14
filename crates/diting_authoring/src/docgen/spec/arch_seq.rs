@@ -5,7 +5,10 @@
 
 use serde::Deserialize;
 
-use super::{check_sides_and_variant, valid_id, MESSAGE_VARIANTS, PARTICIPANT_KINDS};
+use super::{
+    check_sides_and_variant, valid_id, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_NODES, MESSAGE_VARIANTS,
+    PARTICIPANT_KINDS,
+};
 
 // ---------------------------------------------------------------------------
 // architecture family
@@ -106,6 +109,18 @@ pub fn validate_architecture(spec: &ArchitectureSpec) -> Vec<String> {
     }
     if spec.components.is_empty() {
         problems.push("an architecture needs at least 1 component".to_string());
+    } else if spec.components.len() > MAX_DIAGRAM_NODES {
+        problems.push(format!(
+            "too many architecture components ({} > max {MAX_DIAGRAM_NODES})",
+            spec.components.len()
+        ));
+        return problems;
+    }
+    if spec.boundaries.len() > MAX_DIAGRAM_NODES || spec.connections.len() > MAX_DIAGRAM_EDGES {
+        problems.push(format!(
+            "too many architecture boundaries/connections (max {MAX_DIAGRAM_NODES}/{MAX_DIAGRAM_EDGES})"
+        ));
+        return problems;
     }
 
     if let Some(layout) = &spec.layout {
@@ -113,15 +128,15 @@ pub fn validate_architecture(spec: &ArchitectureSpec) -> Vec<String> {
         if !(1..=12).contains(&cols) {
             problems.push(format!("layout.cols must be 1..=12, got {cols}"));
         }
-        for (name, value, min) in [
-            ("layout.gapX", layout.gap_x, 0),
-            ("layout.gapY", layout.gap_y, 0),
-            ("layout.cellW", layout.cell_w, 40),
-            ("layout.cellH", layout.cell_h, 24),
+        for (name, value, min, max) in [
+            ("layout.gapX", layout.gap_x, 0, 2_000),
+            ("layout.gapY", layout.gap_y, 0, 2_000),
+            ("layout.cellW", layout.cell_w, 40, 4_000),
+            ("layout.cellH", layout.cell_h, 24, 4_000),
         ] {
             if let Some(v) = value {
-                if v < min {
-                    problems.push(format!("{name} must be ≥ {min}, got {v}"));
+                if v < min || v > max {
+                    problems.push(format!("{name} must be in {min}..={max}, got {v}"));
                 }
             }
         }
@@ -192,9 +207,9 @@ pub fn validate_architecture(spec: &ArchitectureSpec) -> Vec<String> {
             }
         }
         if let Some(pad) = boundary.pad {
-            if pad < 0 {
+            if !(0..=1_000).contains(&pad) {
                 problems.push(format!(
-                    "boundary \"{}\" pad must be ≥ 0, got {pad}",
+                    "boundary \"{}\" pad must be in 0..=1000, got {pad}",
                     boundary.label
                 ));
             }
@@ -287,9 +302,21 @@ pub fn validate_sequence(spec: &SequenceSpec) -> Vec<String> {
             "a sequence diagram needs at least 2 participants, got {}",
             spec.participants.len()
         ));
+    } else if spec.participants.len() > MAX_DIAGRAM_NODES {
+        problems.push(format!(
+            "too many sequence participants ({} > max {MAX_DIAGRAM_NODES})",
+            spec.participants.len()
+        ));
+        return problems;
     }
     if spec.messages.is_empty() {
         problems.push("a sequence diagram needs at least 1 message".to_string());
+    } else if spec.messages.len() > MAX_DIAGRAM_EDGES {
+        problems.push(format!(
+            "too many sequence messages ({} > max {MAX_DIAGRAM_EDGES})",
+            spec.messages.len()
+        ));
+        return problems;
     }
 
     let mut seen = std::collections::HashSet::new();

@@ -161,8 +161,15 @@ pub(super) async fn handle_dialog(
     session: &str,
     params: &Value,
 ) -> Result<Out, Failure> {
+    const MAX_PROMPT_TEXT_BYTES: usize = 1024 * 1024;
     let accept = boolean(params, "accept")?;
     let prompt_text = optional_string(params, "promptText")?.map(str::to_string);
+    if prompt_text
+        .as_deref()
+        .is_some_and(|s| s.len() > MAX_PROMPT_TEXT_BYTES)
+    {
+        return Err(invalid("promptText exceeds 1 MiB limit"));
+    }
     let mut out = Out::default();
     let pending_dialog = {
         let guard = hub.lock().await;

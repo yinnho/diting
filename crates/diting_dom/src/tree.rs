@@ -711,7 +711,13 @@ impl DomReadView<'_> {
                 stack.push(cid);
             }
         }
+        let max_steps = self.0.nodes.len().saturating_add(16);
+        let mut steps = 0usize;
         while let Some(cand) = stack.pop() {
+            steps += 1;
+            if steps > max_steps {
+                break;
+            }
             if cand == slot {
                 break;
             }

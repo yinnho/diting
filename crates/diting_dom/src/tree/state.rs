@@ -401,7 +401,13 @@ impl DomTree {
         let node_at = |nid: NodeId| inner.nodes.get(nid.index()).and_then(|s| s.as_ref());
         let mut child_on_path = id;
         let mut cur = node_at(id).and_then(|n| n.parent);
+        let max_steps = inner.nodes.len().saturating_add(16);
+        let mut steps = 0usize;
         while let Some(pid) = cur {
+            steps += 1;
+            if steps > max_steps {
+                break;
+            }
             let Some(pnode) = node_at(pid) else {
                 break;
             };
@@ -412,7 +418,12 @@ impl DomTree {
             {
                 let mut first_legend = None;
                 let mut c = pnode.first_child;
+                let mut sib_steps = 0usize;
                 while let Some(cid) = c {
+                    sib_steps += 1;
+                    if sib_steps > max_steps {
+                        break;
+                    }
                     if let Some(cn) = node_at(cid) {
                         if cn
                             .as_element()
@@ -466,11 +477,17 @@ impl DomTree {
         match tag.flatten().as_deref() {
             Some("form") => {
                 // Collect descendants of `<form>` and check if any owned control is invalid.
+                let max_steps = self.node_slot_count().saturating_add(16);
+                let mut steps = 0usize;
                 let mut stack = Vec::new();
                 if let Some(fc) = self.with_node(id, |n| n.first_child).flatten() {
                     stack.push(fc);
                 }
                 while let Some(cur) = stack.pop() {
+                    steps += 1;
+                    if steps > max_steps {
+                        break;
+                    }
                     if let Some(next) = self.with_node(cur, |n| n.next_sibling).flatten() {
                         stack.push(next);
                     }

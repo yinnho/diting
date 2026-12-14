@@ -4,6 +4,7 @@
 //! allowed; `file` only when the page itself came from `file:`.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -107,6 +108,8 @@ pub(super) fn subresource_allowed(page_url: Option<&Url>, resource: &str) -> boo
     }
 }
 
+const MAX_DATA_URI_BYTES: usize = 32 * 1024 * 1024;
+
 pub(super) fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
     if !uri
         .as_bytes()
@@ -120,10 +123,23 @@ pub(super) fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
     let meta = &rest[..comma];
     let payload = &rest[comma + 1..];
     if meta.split(';').any(|t| t.eq_ignore_ascii_case("base64")) {
+        // Base64 expands 3 raw bytes to 4 chars; cap raw payload length before
+        // filtering/allocating so huge data URIs cannot OOM the process.
+        if payload.len() > MAX_DATA_URI_BYTES.saturating_mul(2) {
+            return None;
+        }
         let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-        BASE64.decode(cleaned).ok()
+        if cleaned.len() / 4 * 3 > MAX_DATA_URI_BYTES {
+            return None;
+        }
+        let decoded = BASE64.decode(cleaned).ok()?;
+        (decoded.len() <= MAX_DATA_URI_BYTES).then_some(decoded)
     } else {
-        Some(diting_env::percent_decode_bytes(payload))
+        if payload.len() > MAX_DATA_URI_BYTES.saturating_mul(3) {
+            return None;
+        }
+        let decoded = diting_env::percent_decode_bytes(payload);
+        (decoded.len() <= MAX_DATA_URI_BYTES).then_some(decoded)
     }
 }
 
@@ -163,6 +179,51 @@ pub(super) fn should_accept_stylesheet_response(
 
 const MAX_CSS_IMPORT_DEPTH: usize = 3;
 const MAX_CSS_IMPORTS_PER_SHEET: usize = 16;
+const MAX_TOTAL_CSS_IMPORTS: usize = 64;
+const MAX_EXPANDED_CSS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_CSS_IMPORTS: usize = 16;
+
+/// Shared document-wide policy & resource budget across recursive CSS `@import`
+/// expansion trees: enforces CSP `style-src`, caps total fetches across the
+/// whole tree (preventing 16^3 = 4,096 fan-out amplification), bounds concurrent
+/// network streams, and caps total expanded CSS bytes.
+pub(super) struct CssImportContext<'a> {
+    pub(super) doc_url: &'a Url,
+    pub(super) is_quirks: bool,
+    pub(super) transport: &'a SubresourceTransport,
+    pub(super) budget_ms: u64,
+    pub(super) blocked_urls: &'a [String],
+    pub(super) doc_csp: Option<&'a diting_js::security::CspPolicyList>,
+    pub(super) imported_log: Option<&'a ImportedCssLog>,
+    pub(super) import_count: Arc<AtomicUsize>,
+    pub(super) expanded_bytes: Arc<AtomicUsize>,
+    pub(super) sem: Arc<tokio::sync::Semaphore>,
+}
+
+impl<'a> CssImportContext<'a> {
+    pub(super) fn new(
+        doc_url: &'a Url,
+        is_quirks: bool,
+        transport: &'a SubresourceTransport,
+        budget_ms: u64,
+        blocked_urls: &'a [String],
+        doc_csp: Option<&'a diting_js::security::CspPolicyList>,
+        imported_log: Option<&'a ImportedCssLog>,
+    ) -> Self {
+        Self {
+            doc_url,
+            is_quirks,
+            transport,
+            budget_ms,
+            blocked_urls,
+            doc_csp,
+            imported_log,
+            import_count: Arc::new(AtomicUsize::new(0)),
+            expanded_bytes: Arc::new(AtomicUsize::new(0)),
+            sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CSS_IMPORTS)),
+        }
+    }
+}
 
 fn skip_css_ws_and_comments(css: &str, mut i: usize) -> usize {
     let b = css.as_bytes();
@@ -352,19 +413,13 @@ fn wrap_imported_css(body: &str, modifiers: &str) -> String {
 pub(super) type ImportedCssLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Response)>>>;
 
 /// cascade source order.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn expand_css_imports<'a>(
     css: &'a str,
     base_url: &'a Url,
     parent_encoding: &'a str,
-    doc_url: &'a Url,
-    is_quirks: bool,
-    transport: &'a SubresourceTransport,
-    budget_ms: u64,
+    ctx: &'a CssImportContext<'a>,
     depth: usize,
     visited: &'a HashSet<String>,
-    blocked_urls: &'a [String],
-    imported_log: Option<&'a ImportedCssLog>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + 'a>> {
     Box::pin(async move {
         if depth >= MAX_CSS_IMPORT_DEPTH
@@ -442,12 +497,24 @@ pub(super) fn expand_css_imports<'a>(
                     continue;
                 };
                 let resolved_str = resolved.to_string();
-                if !subresource_allowed(Some(doc_url), &resolved_str)
-                    || blocked_urls
+                if !subresource_allowed(Some(ctx.doc_url), &resolved_str)
+                    || ctx
+                        .blocked_urls
                         .iter()
                         .any(|pat| diting_net::url_pattern_matches(pat, &resolved_str))
                     || visited.contains(&resolved_str)
                 {
+                    continue;
+                }
+                if let Some(csp) = ctx.doc_csp {
+                    if !csp.is_empty()
+                        && !csp.allows_external_style(Some(ctx.doc_url), &resolved, None)
+                    {
+                        tracing::info!("Blocked CSS @import by CSP: {}", resolved_str);
+                        continue;
+                    }
+                }
+                if ctx.import_count.fetch_add(1, Ordering::Relaxed) >= MAX_TOTAL_CSS_IMPORTS {
                     continue;
                 }
                 import_count += 1;
@@ -479,6 +546,9 @@ pub(super) fn expand_css_imports<'a>(
             else {
                 return None;
             };
+            if ctx.expanded_bytes.load(Ordering::Relaxed) >= MAX_EXPANDED_CSS_BYTES {
+                return None;
+            }
             let fetched_sheet: Option<(String, &'static str, Url)> = if resolved.scheme() == "data"
             {
                 decode_data_uri(resolved_str).map(|bytes| {
@@ -490,9 +560,10 @@ pub(super) fn expand_css_imports<'a>(
                     (decoded, enc, base_url.clone())
                 })
             } else {
+                let _permit = ctx.sem.acquire().await.ok()?;
                 let fetched = tokio::time::timeout(
-                    tokio::time::Duration::from_millis(budget_ms),
-                    transport.fetch(
+                    tokio::time::Duration::from_millis(ctx.budget_ms),
+                    ctx.transport.fetch(
                         resolved,
                         ResourceType::Stylesheet,
                         Some(base_url.as_str()),
@@ -502,19 +573,19 @@ pub(super) fn expand_css_imports<'a>(
                 .await;
                 match fetched {
                     Ok(Ok(resp)) => {
-                        if let Some(log) = imported_log {
+                        if let Some(log) = ctx.imported_log {
                             if let Ok(mut guard) = log.lock() {
                                 guard.push((resolved_str.clone(), resp.clone()));
                             }
                         }
                         if super::scripts_security::subresource_passes_corp_and_sri(
                             &resp,
-                            Some(doc_url),
+                            Some(ctx.doc_url),
                             None,
                             None,
                         )
                         .is_ok()
-                            && should_accept_stylesheet_response(&resp, doc_url, is_quirks)
+                            && should_accept_stylesheet_response(&resp, ctx.doc_url, ctx.is_quirks)
                         {
                             let (decoded, enc) = diting_net::decode_css_stylesheet(
                                 &resp.body,
@@ -530,20 +601,23 @@ pub(super) fn expand_css_imports<'a>(
                 }
             };
             let (child_css, child_enc, child_base) = fetched_sheet?;
+            if ctx
+                .expanded_bytes
+                .fetch_add(child_css.len(), Ordering::Relaxed)
+                + child_css.len()
+                > MAX_EXPANDED_CSS_BYTES
+            {
+                return None;
+            }
             let mut child_visited = visited.clone();
             child_visited.insert(resolved_str.clone());
             let expanded = expand_css_imports(
                 &child_css,
                 &child_base,
                 child_enc,
-                doc_url,
-                is_quirks,
-                transport,
-                budget_ms,
+                ctx,
                 depth + 1,
                 &child_visited,
-                blocked_urls,
-                imported_log,
             )
             .await;
             Some(wrap_imported_css(&expanded, modifiers))
@@ -555,6 +629,9 @@ pub(super) fn expand_css_imports<'a>(
                 Segment::Raw(s) => out.push_str(s),
                 Segment::Import { .. } => {
                     if let Some(expanded) = expanded_opt {
+                        if out.len().saturating_add(expanded.len()) > MAX_EXPANDED_CSS_BYTES {
+                            continue;
+                        }
                         out.push_str(&expanded);
                         out.push('\n');
                     }
@@ -830,7 +907,10 @@ impl super::Page {
             } else {
                 let mut req = format!("{} {} HTTP/1.1\r\n", req_method.as_str(), wire_url.as_str());
                 for (k, v) in &clean_req_headers {
-                    if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
+                    if k.is_empty()
+                        || !k.bytes().all(|b| b > 0x20 && b < 0x7f && b != b':')
+                        || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                    {
                         continue;
                     }
                     req.push_str(&format!("{k}: {v}\r\n"));
@@ -955,20 +1035,8 @@ mod tests {
 @import "data:text/css,.second{color:blue}" screen;
 body { margin: 0; }"#;
         let visited = HashSet::new();
-        let expanded = expand_css_imports(
-            css,
-            &doc_url,
-            "utf-8",
-            &doc_url,
-            false,
-            &transport,
-            2000,
-            0,
-            &visited,
-            &[],
-            None,
-        )
-        .await;
+        let ctx = CssImportContext::new(&doc_url, false, &transport, 2000, &[], None, None);
+        let expanded = expand_css_imports(css, &doc_url, "utf-8", &ctx, 0, &visited).await;
         let first_idx = expanded.find(".first{color:red}").expect("first import");
         let second_idx = expanded
             .find("@media screen {\n.second{color:blue}\n}")
@@ -978,5 +1046,33 @@ body { margin: 0; }"#;
             first_idx < second_idx && second_idx < body_idx,
             "{expanded}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn round59_expand_css_imports_enforces_csp_and_global_caps() {
+        let doc_url = Url::parse("https://example.test/page").unwrap();
+        let transport = SubresourceTransport {
+            client: Arc::new(diting_net::HttpClient::new()),
+            callbacks: Arc::new(diting_net::CallbackRegistry::new()),
+        };
+        let mut csp = diting_js::security::CspPolicyList::default();
+        csp.add_header_value("style-src 'self'");
+        let css = r#"@import "data:text/css,.blocked{color:red}";
+body { color: green; }"#;
+        let visited = HashSet::new();
+        let ctx = CssImportContext::new(&doc_url, false, &transport, 2000, &[], Some(&csp), None);
+        let expanded = expand_css_imports(css, &doc_url, "utf-8", &ctx, 0, &visited).await;
+        assert!(
+            !expanded.contains(".blocked"),
+            "CSP style-src 'self' must block data: @import: {expanded}"
+        );
+        assert!(expanded.contains("body { color: green; }"));
+
+        // Oversized data URI must be rejected cleanly before allocation blowup.
+        let huge = format!(
+            "data:text/plain;base64,{}",
+            "A".repeat(MAX_DATA_URI_BYTES * 2 + 8)
+        );
+        assert!(decode_data_uri(&huge).is_none());
     }
 }

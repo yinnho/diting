@@ -582,6 +582,15 @@ impl Page {
                 via_proxy: false,
             })
         } else if let Some(boundary) = method.strip_prefix("POST_MULTIPART:") {
+            if boundary.is_empty()
+                || boundary
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == 0x7f || b == b'"' || b == b';')
+            {
+                return Err(PageError::InvalidUrl(
+                    "invalid multipart boundary".to_string(),
+                ));
+            }
             let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
                 .unwrap_or_else(|_| body.as_bytes().to_vec());
             let content_type = format!("multipart/form-data; boundary={boundary}");
@@ -970,7 +979,11 @@ impl Page {
         let mut css_sec_meta: std::collections::HashMap<String, (Option<String>, Option<String>)> =
             std::collections::HashMap::new();
         let mut pre_rejected_css_urls: Vec<String> = Vec::new();
+        const MAX_STYLESHEET_LINKS: usize = 256;
         for (href, nonce, integrity, crossorigin) in &stylesheet_links {
+            if css_fetch_urls.len() >= MAX_STYLESHEET_LINKS {
+                break;
+            }
             let full_url = if href.starts_with("http://") || href.starts_with("https://") {
                 href.clone()
             } else {
@@ -1195,6 +1208,7 @@ impl Page {
         self.dom = Some(dom);
         self.commit_navigation_history(method);
         self.init_js();
+        let doc_csp_for_imports = doc_csp.clone();
         if !doc_csp.is_empty() {
             if let Some(js) = &self.js {
                 js.set_csp(doc_csp);
@@ -1284,14 +1298,20 @@ impl Page {
         let imported_css_log: std::sync::Arc<
             std::sync::Mutex<Vec<(String, diting_net::Response)>>,
         > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let css_import_ctx = super::load::CssImportContext::new(
+            &doc_url_for_css,
+            is_quirks_doc,
+            &css_transport,
+            sheet_budget_ms,
+            &blocked_snapshot,
+            (!doc_csp_for_imports.is_empty()).then_some(&doc_csp_for_imports),
+            Some(&imported_css_log),
+        );
         let ext_expand_futs =
             accepted_css
                 .into_iter()
                 .map(|(url_str, raw_css, sheet_enc, resp_url)| {
-                    let css_transport = &css_transport;
-                    let doc_url_for_css = &doc_url_for_css;
-                    let blocked_snapshot = &blocked_snapshot;
-                    let imported_css_log = &imported_css_log;
+                    let css_import_ctx = &css_import_ctx;
                     async move {
                         let mut visited = std::collections::HashSet::new();
                         visited.insert(url_str.clone());
@@ -1300,14 +1320,9 @@ impl Page {
                             &raw_css,
                             &resp_url,
                             sheet_enc,
-                            doc_url_for_css,
-                            is_quirks_doc,
-                            css_transport,
-                            sheet_budget_ms,
+                            css_import_ctx,
                             0,
                             &visited,
-                            blocked_snapshot,
-                            Some(imported_css_log),
                         )
                         .await;
                         (url_str, css)
@@ -1317,25 +1332,17 @@ impl Page {
             inline_style_imports
                 .into_iter()
                 .map(|(style_nid, raw_inline_css)| {
-                    let css_transport = &css_transport;
+                    let css_import_ctx = &css_import_ctx;
                     let sheet_base = &sheet_base;
-                    let doc_url_for_css = &doc_url_for_css;
-                    let blocked_snapshot = &blocked_snapshot;
-                    let imported_css_log = &imported_css_log;
                     async move {
                         let visited = std::collections::HashSet::new();
                         let expanded = super::load::expand_css_imports(
                             &raw_inline_css,
                             sheet_base,
                             encoding_name,
-                            doc_url_for_css,
-                            is_quirks_doc,
-                            css_transport,
-                            sheet_budget_ms,
+                            css_import_ctx,
                             0,
                             &visited,
-                            blocked_snapshot,
-                            Some(imported_css_log),
                         )
                         .await;
                         (expanded != raw_inline_css).then(|| {

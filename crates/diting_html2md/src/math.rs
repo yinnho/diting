@@ -191,7 +191,14 @@ const BARE_MATH_ENVS: &[&str] = &[
 fn match_bare_math_env(text: &str, start: usize, missing_envs: &mut u16) -> Option<usize> {
     let rest = text.get(start..)?;
     let after_begin = rest.strip_prefix("\\begin{")?;
-    let close = after_begin.find('}')?;
+    // Longest name in BARE_MATH_ENVS is 9 bytes ("equation*"); bound the `}`
+    // probe so unclosed `\begin{` floods stay strictly O(1) per occurrence
+    // instead of scanning the entire remainder of the text (O(N^2)).
+    let close = after_begin
+        .as_bytes()
+        .iter()
+        .take(16)
+        .position(|&b| b == b'}')?;
     let env = &after_begin[..close];
     let env_idx = BARE_MATH_ENVS.iter().position(|&e| e == env)?;
     let bit = 1u16 << env_idx;
@@ -570,5 +577,18 @@ mod tests {
                 text.len()
             );
         }
+    }
+
+    #[test]
+    fn round59_unclosed_begin_env_is_linear() {
+        let text = "\\begin{a".repeat(20_000);
+        let mut steps = 0;
+        let spans = spans_counted(&text, &mut steps);
+        assert!(spans.is_empty());
+        assert!(
+            steps <= text.len(),
+            "{steps} steps for {} bytes",
+            text.len()
+        );
     }
 }

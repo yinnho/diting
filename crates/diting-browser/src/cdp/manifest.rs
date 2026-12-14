@@ -666,6 +666,8 @@ fn format_rgba(r: u8, g: u8, b: u8, a: u8) -> String {
     }
 }
 
+const MAX_MANIFEST_DATA_URL_BYTES: usize = 4 * 1024 * 1024;
+
 fn decode_data_url(raw: &str) -> Option<Vec<u8>> {
     let rest = raw.get(5..)?;
     let (meta, payload) = rest.split_once(',')?;
@@ -673,10 +675,21 @@ fn decode_data_url(raw: &str) -> Option<Vec<u8>> {
         .split(';')
         .any(|part| part.trim().eq_ignore_ascii_case("base64"))
     {
+        if payload.len() > MAX_MANIFEST_DATA_URL_BYTES.saturating_mul(2) {
+            return None;
+        }
         let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-        BASE64.decode(cleaned.as_bytes()).ok()
+        if cleaned.len() / 4 * 3 > MAX_MANIFEST_DATA_URL_BYTES {
+            return None;
+        }
+        let decoded = BASE64.decode(cleaned.as_bytes()).ok()?;
+        (decoded.len() <= MAX_MANIFEST_DATA_URL_BYTES).then_some(decoded)
     } else {
-        Some(diting::percent_decode_bytes(payload))
+        if payload.len() > MAX_MANIFEST_DATA_URL_BYTES.saturating_mul(3) {
+            return None;
+        }
+        let decoded = diting::percent_decode_bytes(payload);
+        (decoded.len() <= MAX_MANIFEST_DATA_URL_BYTES).then_some(decoded)
     }
 }
 
@@ -693,5 +706,16 @@ mod tests {
             parse_css_color_to_rgba("#0f8").as_deref(),
             Some("rgba(0,255,136,1)")
         );
+    }
+
+    #[test]
+    fn round59_manifest_data_url_caps_oversized_payloads() {
+        let huge = format!(
+            "data:application/manifest+json;base64,{}",
+            "A".repeat(MAX_MANIFEST_DATA_URL_BYTES * 2 + 8)
+        );
+        assert!(decode_data_url(&huge).is_none());
+        let ok = decode_data_url("data:application/manifest+json;base64,e30=").unwrap();
+        assert_eq!(ok, b"{}");
     }
 }

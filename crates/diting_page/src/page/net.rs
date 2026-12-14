@@ -205,6 +205,15 @@ impl Page {
         )
     }
 
+    fn push_network_event(&mut self, ev: NetworkEvent) {
+        const MAX_NETWORK_EVENTS: usize = 10_000;
+        self.network_events.push(ev);
+        if self.network_events.len() > MAX_NETWORK_EVENTS {
+            let excess = self.network_events.len() - MAX_NETWORK_EVENTS;
+            self.network_events.drain(..excess);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_network_event_raw(
         &mut self,
@@ -223,7 +232,7 @@ impl Page {
             .unwrap_or_default()
             .as_secs_f64();
         self.network_seq += 1;
-        self.network_events.push(NetworkEvent {
+        self.push_network_event(NetworkEvent {
             seq: self.network_seq,
             request_id: request_id.clone(),
             url: url.to_string(),
@@ -283,6 +292,13 @@ impl Page {
         raw_url: &str,
     ) -> Result<(u16, std::collections::HashMap<String, String>, Vec<u8>), String> {
         let parsed = url::Url::parse(raw_url).map_err(|e| format!("Invalid URL: {e}"))?;
+        if parsed.scheme().eq_ignore_ascii_case("data")
+            || !super::load::subresource_allowed(self.url.as_ref(), raw_url)
+        {
+            return Err(format!(
+                "blocked cross-scheme or unsupported resource URL: {raw_url}"
+            ));
+        }
         let resp = self
             .http_client
             .fetch(&parsed)
@@ -308,6 +324,16 @@ impl Page {
         String,
     > {
         let parsed = url::Url::parse(raw_url).map_err(|e| format!("Invalid URL: {e}"))?;
+        if parsed.scheme().eq_ignore_ascii_case("data")
+            || !super::load::subresource_allowed(self.url.as_ref(), raw_url)
+        {
+            return Err(format!("blocked cross-scheme manifest URL: {raw_url}"));
+        }
+        if self.url_blocked(raw_url) {
+            return Err(format!(
+                "manifest blocked by Network.setBlockedURLs: {raw_url}"
+            ));
+        }
         let referrer = self.url_string();
         let ref_opt = if referrer.is_empty() {
             None
@@ -415,7 +441,7 @@ impl Page {
             .unwrap_or_default()
             .as_secs_f64();
         self.network_seq += 1;
-        self.network_events.push(NetworkEvent {
+        self.push_network_event(NetworkEvent {
             seq: self.network_seq,
             request_id: request_id.clone(),
             url: url.to_string(),
@@ -652,7 +678,7 @@ impl Page {
             } else {
                 "Fetch".to_string()
             };
-            self.network_events.push(NetworkEvent {
+            self.push_network_event(NetworkEvent {
                 seq: self.network_seq,
                 request_id: ev.request_id,
                 url: ev.url,
@@ -828,8 +854,10 @@ impl Page {
         self.clear_response_bodies();
         let error_url = "chrome-error://chromewebdata/";
         let title = format!("Error: {error_text}");
+        let escaped_title = escape_html_text(&title);
+        let escaped_err = escape_html_text(error_text);
         let html = format!(
-            "<!DOCTYPE html><html><head><title>{title}</title></head><body><h1>{error_text}</h1></body></html>"
+            "<!DOCTYPE html><html><head><title>{escaped_title}</title></head><body><h1>{escaped_err}</h1></body></html>"
         );
         self.url = url::Url::parse(error_url).ok();
         self.dom = Some(diting_dom::parse_html(&html));
@@ -1084,6 +1112,8 @@ impl Page {
     #[cfg(feature = "screenshot")]
     async fn fetch_css_background_images(&mut self, urls: Vec<String>) {
         const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_CSS_BG_IMAGES: usize = 128;
+        const MAX_CONCURRENT_BG_FETCHES: usize = 16;
         let per_request_timeout = if self.intercept_tx.is_some() {
             std::time::Duration::from_secs(15)
         } else {
@@ -1091,8 +1121,11 @@ impl Page {
         };
         let base = self.url_string();
         let transport = self.subresource_transport();
-        let mut eligible = Vec::with_capacity(urls.len());
-        for u in urls {
+        let mut eligible = Vec::with_capacity(urls.len().min(MAX_CSS_BG_IMAGES));
+        for u in urls.into_iter().take(MAX_CSS_BG_IMAGES) {
+            if !super::load::subresource_allowed(self.url.as_ref(), &u) {
+                continue;
+            }
             if self.url_blocked(&u) {
                 self.record_failed_network_event(
                     &u,
@@ -1111,10 +1144,13 @@ impl Page {
             }
             eligible.push((u, parsed));
         }
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BG_FETCHES));
         let futs = eligible.into_iter().map(|(u, parsed)| {
             let transport = transport.clone();
             let base = base.clone();
+            let sem = sem.clone();
             async move {
+                let _permit = sem.acquire_owned().await.ok();
                 let outcome = tokio::time::timeout(
                     per_request_timeout,
                     transport.fetch_script_with_intercept(
@@ -1172,6 +1208,21 @@ impl Page {
     }
 }
 
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[cfg(feature = "screenshot")]
 fn classify_css_image_error(msg: &str) -> diting_net::NetFailure {
     let low = msg.to_ascii_lowercase();
@@ -1191,5 +1242,49 @@ fn classify_css_image_error(msg: &str) -> diting_net::NetFailure {
         diting_net::NetFailure::TimedOut
     } else {
         diting_net::NetFailure::Other
+    }
+}
+
+#[cfg(test)]
+mod round59_tests {
+    #[tokio::test(flavor = "current_thread")]
+    async fn round59_error_document_escapes_html_and_cross_scheme_manifest_blocked() {
+        let mut page = super::super::tests::test_page();
+        page.url = Some(url::Url::parse("https://example.test/app").unwrap());
+
+        // Cross-scheme file:// manifest and loadNetworkResource from https:// must fail.
+        let man_err = page
+            .load_app_manifest("file:///etc/passwd")
+            .await
+            .unwrap_err();
+        assert!(man_err.contains("blocked cross-scheme"), "{man_err}");
+        let res_err = page
+            .load_network_resource("file:///etc/passwd")
+            .await
+            .unwrap_err();
+        assert!(res_err.contains("blocked cross-scheme"), "{res_err}");
+
+        // Blocked manifest URL honors Network.setBlockedURLs.
+        page.set_blocked_urls(vec!["*blocked.webmanifest*".to_string()]);
+        let blk_err = page
+            .load_app_manifest("https://example.test/blocked.webmanifest")
+            .await
+            .unwrap_err();
+        assert!(blk_err.contains("setBlockedURLs"), "{blk_err}");
+
+        // Error document must HTML-escape untrusted error text (no <script> injection).
+        page.commit_error_document(
+            "https://evil.test/",
+            "bad</title><script>window.__xss=1</script>",
+        );
+        let html = page
+            .export_rendered_dom(&diting_dom::DomExportOptions::default())
+            .html;
+        assert!(!html.contains("<script>window.__xss"), "unescaped: {html}");
+        assert!(
+            html.contains("&lt;script&gt;"),
+            "escaped text missing: {html}"
+        );
+        assert_eq!(page.evaluate("typeof window.__xss"), "undefined");
     }
 }
