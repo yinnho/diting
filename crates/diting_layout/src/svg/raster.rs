@@ -47,6 +47,9 @@ pub(super) fn fill_even_odd(polys: &[Vec<(f32, f32)>], color: [u8; 4], out: &mut
         while it + 1 < xs.len() {
             let run = (xs[it], xs[it + 1]);
             it += 2;
+            if !run.0.is_finite() || !run.1.is_finite() {
+                continue;
+            }
             let px0 = ((run.0 - 0.5).floor() + 1.0).max(0.0) as i64;
             let px1 = (run.1 - 0.5).ceil().min(out.width as f64) as i64;
             if px1 > px0 {

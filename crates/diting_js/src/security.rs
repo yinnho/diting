@@ -415,11 +415,15 @@ fn source_matches_url(expr: &SourceExpr, doc_url: Option<&Url>, target: &Url) ->
                 }
             } else if let Some(du) = doc_url {
                 let ds = du.scheme().to_ascii_lowercase();
-                if matches!(ds.as_str(), "http" | "https")
-                    && !scheme_matches_with_upgrade(&ds, &target_scheme)
-                {
+                if matches!(ds.as_str(), "http" | "https") {
+                    if !scheme_matches_with_upgrade(&ds, &target_scheme) {
+                        return false;
+                    }
+                } else if !matches!(target_scheme.as_str(), "http" | "https" | "ws" | "wss") {
                     return false;
                 }
+            } else if !matches!(target_scheme.as_str(), "http" | "https" | "ws" | "wss") {
+                return false;
             }
             let host_ok = match host {
                 HostPattern::Any => true,
@@ -946,6 +950,27 @@ mod tests {
         assert!(sd_csp.allows_external_style(
             Some(&doc),
             &Url::parse("https://app.example.com/a.css").unwrap(),
+            None
+        ));
+
+        // Schemeless host source on an opaque-origin document (`data:`) must
+        // NOT allow non-network schemes like `file://` or `ftp://`.
+        let data_doc = Url::parse("data:text/html,hi").unwrap();
+        let mut opaque_csp = CspPolicyList::default();
+        opaque_csp.add_meta_content("script-src example.com");
+        assert!(opaque_csp.allows_external_script(
+            Some(&data_doc),
+            &Url::parse("https://example.com/a.js").unwrap(),
+            None
+        ));
+        assert!(!opaque_csp.allows_external_script(
+            Some(&data_doc),
+            &Url::parse("file://example.com/etc/passwd").unwrap(),
+            None
+        ));
+        assert!(!opaque_csp.allows_external_script(
+            None,
+            &Url::parse("ftp://example.com/a.js").unwrap(),
             None
         ));
     }

@@ -50,10 +50,22 @@ pub(crate) fn parse_svg_attr_len(raw: &str, font_size: f32) -> SvgAttrLen {
         return SvgAttrLen::Missing;
     }
     let px = v * mult;
+    if !px.is_finite() {
+        return SvgAttrLen::Missing;
+    }
     if px < 0.0 {
         SvgAttrLen::Negative
     } else {
         SvgAttrLen::Valid(if px == 0.0 { 0.0 } else { px })
+    }
+}
+
+/// Strip at most one trailing ASCII-case-insensitive `"px"` suffix.
+pub(super) fn strip_single_px_suffix(s: &str) -> &str {
+    if s.len() >= 2 && s.as_bytes()[s.len() - 2..].eq_ignore_ascii_case(b"px") {
+        &s[..s.len() - 2]
+    } else {
+        s
     }
 }
 
@@ -63,9 +75,10 @@ pub(super) fn parse_svg_len_pct(raw: &str, pct_base: f32) -> Option<f32> {
     let s = raw.trim();
     if let Some(p) = s.strip_suffix('%') {
         let v = p.trim().parse::<f32>().ok()?;
-        return v.is_finite().then_some(v * pct_base / 100.0);
+        let out = v * pct_base / 100.0;
+        return (v.is_finite() && out.is_finite()).then_some(out);
     }
-    let v = s.trim_end_matches("px").trim().parse::<f32>().ok()?;
+    let v = strip_single_px_suffix(s).trim().parse::<f32>().ok()?;
     v.is_finite().then_some(v)
 }
 
@@ -173,7 +186,30 @@ pub(super) fn text_bbox(
 }
 
 /// Normalized SVG viewport diagonal for `%` stroke/dash lengths:
-/// `sqrt((w^2 + h^2) / 2)`.
+/// `sqrt((w^2 + h^2) / 2)`. Uses `hypot` to avoid `w*w` f32 overflow.
 pub(super) fn normalized_diag(w: f32, h: f32) -> f32 {
-    ((w * w + h * h) / 2.0).sqrt()
+    if !w.is_finite() || !h.is_finite() {
+        return 0.0;
+    }
+    let d = w.hypot(h) / std::f32::consts::SQRT_2;
+    if d.is_finite() {
+        d
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod round47_tests {
+    use super::*;
+
+    #[test]
+    fn svg_geom_rejects_overflow_and_double_px_and_large_diag() {
+        assert_eq!(parse_svg_attr_len("1e38in", 16.0), SvgAttrLen::Missing);
+        assert_eq!(parse_svg_len_pct("1e38%", 1000.0), None);
+        assert_eq!(parse_svg_len_pct("10PX", 100.0), Some(10.0));
+        assert_eq!(parse_svg_len_pct("10pxpx", 100.0), None);
+        let d = normalized_diag(1e20, 1e20);
+        assert!(d.is_finite() && d > 0.0);
+    }
 }

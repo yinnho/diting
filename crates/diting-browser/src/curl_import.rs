@@ -279,7 +279,11 @@ pub fn parse_curl(cmd: &str) -> Result<ParsedCurl, String> {
     if !url_seen || p.url.is_empty() {
         return Err("no URL found in the command".into());
     }
-    if !(p.url.starts_with("http://") || p.url.starts_with("https://")) {
+    if p.url.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+        return Err("URL contains control characters".into());
+    }
+    let parsed_url = url::Url::parse(&p.url).map_err(|e| format!("invalid URL {}: {e}", p.url))?;
+    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
         return Err(format!("URL must be http(s): {}", p.url));
     }
     if p.cookie_file.is_some() && p.cookies.is_empty() {
@@ -289,14 +293,17 @@ pub fn parse_curl(cmd: &str) -> Result<ParsedCurl, String> {
 }
 
 /// A Cookie header value (`a=1; b=2; ...`) into bare `name=value` entries.
-/// Pairs without `=` (rare cookie attributes like `Secure` leaking in) are
-/// dropped rather than poisoning the jar.
+/// Pairs without `=` (rare cookie attributes like `Secure` leaking in) or
+/// containing control bytes are dropped rather than poisoning the jar.
 fn split_cookie_pairs(header: &str) -> Vec<String> {
     header
         .split(';')
         .filter_map(|pair| {
             let pair = pair.trim();
-            if pair.is_empty() || !pair.contains('=') {
+            if pair.is_empty()
+                || !pair.contains('=')
+                || pair.bytes().any(|b| (b <= 0x1F && b != b'\t') || b == 0x7F)
+            {
                 return None;
             }
             // Attributes that can ride along in a -b string have no value
@@ -553,5 +560,14 @@ mod tests {
             widened,
             vec!["sid=S1; Domain=example.com; Path=/".to_string()]
         );
+    }
+
+    #[test]
+    fn round47_curl_rejects_malformed_urls_and_ctl_cookies() {
+        assert!(parse_curl("curl 'http://' -H 'cookie: a=1'").is_err());
+        assert!(parse_curl("curl $'https://example.com/\\r\\nX: 1' -H 'cookie: a=1'").is_err());
+        let p = parse_curl("curl 'https://example.com/' -H $'cookie: ok=1; bad=2\\r\\nEvil: 3'")
+            .unwrap();
+        assert_eq!(p.cookies, vec!["ok=1".to_string()]);
     }
 }

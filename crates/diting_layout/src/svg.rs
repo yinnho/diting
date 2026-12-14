@@ -269,7 +269,12 @@ fn mul(m: &[f32; 6], n: &[f32; 6]) -> [f32; 6] {
 
 /// Uniform scale factor of a transform (stroke widths and font sizes ride it).
 fn scale_of(m: &[f32; 6]) -> f32 {
-    ((m[0] * m[3] - m[1] * m[2]).abs()).sqrt()
+    let k = ((m[0] * m[3] - m[1] * m[2]).abs()).sqrt();
+    if k.is_finite() {
+        k
+    } else {
+        1.0
+    }
 }
 
 fn attr_f(tree: &DomTree, id: NodeId, name: &str) -> Option<f32> {
@@ -282,7 +287,7 @@ fn attr_f(tree: &DomTree, id: NodeId, name: &str) -> Option<f32> {
 /// SVG lengths: bare numbers and `px` (other units fall back to the number —
 /// good enough for the artifacts that actually carry units).
 fn num(v: &str) -> Option<f32> {
-    let v = v.trim().trim_end_matches("px").trim();
+    let v = geom::strip_single_px_suffix(v.trim()).trim();
     v.parse::<f32>().ok().filter(|n| n.is_finite())
 }
 

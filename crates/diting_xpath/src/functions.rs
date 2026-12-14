@@ -145,10 +145,8 @@ fn lang_matches(context_lang: Option<&str>, target_lang: &str) -> bool {
     // Check if context is target with additional suffix
     if context_lower.starts_with(&target_lower) {
         // Make sure the next character is a hyphen to avoid matching
-        // e.g. "england" when target is "en"
-        if let Some(next_char) = context_lower.chars().nth(target_lower.len()) {
-            return next_char == '-';
-        }
+        // e.g. "england" when target is "en" (slice at byte offset, not char index).
+        return context_lower[target_lower.len()..].starts_with('-');
     }
 
     false
@@ -156,20 +154,24 @@ fn lang_matches(context_lang: Option<&str>, target_lang: &str) -> bool {
 
 /// <https://www.w3.org/TR/1999/REC-xpath-19991116/#function-translate>
 fn translate(input: &str, from: &str, to: &str) -> String {
+    if from.is_empty() || input.is_empty() {
+        return input.to_string();
+    }
+    let mut map: std::collections::HashMap<char, Option<char>> =
+        std::collections::HashMap::with_capacity(from.chars().count());
+    let mut to_chars = to.chars();
+    for fc in from.chars() {
+        let tc = to_chars.next();
+        map.entry(fc).or_insert(tc);
+    }
     let mut result = String::with_capacity(input.len());
-
     for character in input.chars() {
-        let Some(replacement_index) = from.chars().position(|to_replace| to_replace == character)
-        else {
-            result.push(character);
-            continue;
-        };
-
-        if let Some(replace_with) = to.chars().nth(replacement_index) {
-            result.push(replace_with);
+        match map.get(&character) {
+            Some(Some(replace_with)) => result.push(*replace_with),
+            Some(None) => {}
+            None => result.push(character),
         }
     }
-
     result
 }
 
@@ -198,11 +200,22 @@ impl CoreFunction {
                 None => Ok(Value::String(context.context_node.text_content())),
             },
             CoreFunction::Concat(exprs) => {
-                let strings: Result<Vec<_>, _> = exprs
-                    .iter()
-                    .map(|e| Ok(e.evaluate(context)?.convert_to_string()))
-                    .collect();
-                Ok(Value::String(strings?.join("")))
+                const MAX_CONCAT_BYTES: usize = 16 * 1024 * 1024;
+                let mut out = String::new();
+                for e in exprs {
+                    let s = e.evaluate(context)?.convert_to_string();
+                    if out.len().saturating_add(s.len()) > MAX_CONCAT_BYTES {
+                        let rem = MAX_CONCAT_BYTES.saturating_sub(out.len());
+                        let mut end = rem.min(s.len());
+                        while end > 0 && !s.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        out.push_str(&s[..end]);
+                        break;
+                    }
+                    out.push_str(&s);
+                }
+                Ok(Value::String(out))
             }
             CoreFunction::Id(expr) => {
                 let argument = expr.evaluate(context)?;
@@ -430,6 +443,9 @@ mod tests {
         assert!(!lang_matches(Some("fr"), "en"));
         assert!(!lang_matches(Some("fr-en"), "en"));
         assert!(!lang_matches(None, "en"));
+        // Multibyte UTF-8 target: byte len != char count.
+        assert!(lang_matches(Some("中-CN"), "中"));
+        assert!(!lang_matches(Some("中文"), "中"));
     }
 
     #[test]

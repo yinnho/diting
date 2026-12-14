@@ -27,6 +27,7 @@ pub enum Error {
     ExpectedNodeTest,
     UnexpectedEndOfInput,
     FailedToResolveNamespacePrefix,
+    ExpressionTooComplex,
 }
 
 impl From<TokenizerError> for Error {
@@ -58,12 +59,20 @@ where
     Ok(root_expression)
 }
 
+/// Bounds preventing native stack overflow in recursive parsing, evaluation,
+/// and recursive `Drop` on adversarial XPath expressions (e.g. 50k nested parens
+/// or `1+1+1+...`).
+const MAX_XPATH_DEPTH: usize = 128;
+const MAX_XPATH_TOKENS: usize = 8192;
+const MAX_XPATH_CHAIN_OPS: usize = 512;
+
 pub(crate) struct Parser<'a, N>
 where
     N: NamespaceResolver,
 {
     tokens: Vec<Token<'a>>,
     position: usize,
+    depth: usize,
     namespace_resolver: Option<N>,
     is_in_html_document: bool,
 }
@@ -76,10 +85,15 @@ where
         input: &'a str,
         namespace_resolver: Option<N>,
         is_in_html_document: bool,
-    ) -> Result<Self, TokenizerError> {
+    ) -> Result<Self, Error> {
+        let tokens = tokenize(input)?;
+        if tokens.len() > MAX_XPATH_TOKENS {
+            return Err(Error::ExpressionTooComplex);
+        }
         let parser = Self {
-            tokens: tokenize(input)?,
+            tokens,
             position: 0,
+            depth: 0,
             namespace_resolver,
             is_in_html_document,
         };
@@ -127,9 +141,20 @@ where
     }
 
     pub(crate) fn parse_expression(&mut self) -> Result<Expression, Error> {
+        if self.depth >= MAX_XPATH_DEPTH {
+            return Err(Error::ExpressionTooComplex);
+        }
+        self.depth += 1;
+        let out = self.parse_expression_inner();
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_expression_inner(&mut self) -> Result<Expression, Error> {
         let mut result;
 
         let mut expression_stack: Vec<(Expression, OperatorToken)> = vec![];
+        let mut chain_ops = 0usize;
         loop {
             let mut negations = 0;
             while self.advance_if_current_token_equals(Token::Operator(OperatorToken::Subtract)) {
@@ -153,6 +178,10 @@ where
             let Token::Operator(current_operator) = next_token else {
                 break;
             };
+            chain_ops += 1;
+            if chain_ops > MAX_XPATH_CHAIN_OPS {
+                return Err(Error::ExpressionTooComplex);
+            }
             self.advance(1);
 
             // Finish all ongoing expressions that have higher precedence
@@ -176,8 +205,13 @@ where
     /// <https://www.w3.org/TR/1999/REC-xpath-19991116/#NT-UnionExpr>
     fn parse_union_expression(&mut self) -> Result<Expression, Error> {
         let mut result = self.parse_path_expression()?;
+        let mut union_ops = 0usize;
 
         while self.advance_if_current_token_equals(Token::Union) {
+            union_ops += 1;
+            if union_ops > MAX_XPATH_CHAIN_OPS {
+                return Err(Error::ExpressionTooComplex);
+            }
             let rhs = self.parse_path_expression()?;
             result = Expression::Binary(Box::new(result), BinaryOperator::Union, Box::new(rhs));
         }
@@ -853,5 +887,24 @@ mod tests {
             }
             Err(e) => panic!("Failed to parse '{}': {:?}", "-1.5", e),
         }
+    }
+
+    #[test]
+    fn round47_deep_nesting_and_long_chains_reject_without_stack_overflow() {
+        let deep_parens = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
+        assert!(matches!(
+            parse(&deep_parens, Some(DummyNamespaceResolver), true),
+            Err(Error::ExpressionTooComplex)
+        ));
+        let long_sum = format!("1{}", "+1".repeat(2000));
+        assert!(matches!(
+            parse(&long_sum, Some(DummyNamespaceResolver), true),
+            Err(Error::ExpressionTooComplex)
+        ));
+        let long_union = format!("a{}", "|a".repeat(2000));
+        assert!(matches!(
+            parse(&long_union, Some(DummyNamespaceResolver), true),
+            Err(Error::ExpressionTooComplex)
+        ));
     }
 }
