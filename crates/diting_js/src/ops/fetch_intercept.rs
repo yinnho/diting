@@ -916,3 +916,39 @@ pub(crate) async fn run_post_walk_intercept(
     }
     None
 }
+
+/// Forward a completed scripted fetch response to passive `CallbackRegistry`
+/// observers (`page.on_response`).
+pub(super) async fn notify_response_callbacks(
+    cbs: &diting_net::CallbackRegistry,
+    current_url: &str,
+    method: &str,
+    status: u16,
+    resp_headers: &std::collections::HashMap<String, String>,
+    event_request_headers: &std::collections::HashMap<String, String>,
+    resp_bytes: &[u8],
+) {
+    if !cbs.has_response_callbacks().await {
+        return;
+    }
+    let resp_url =
+        url::Url::parse(current_url).unwrap_or_else(|_| url::Url::parse("about:blank").unwrap());
+    let info = diting_net::RequestInfo {
+        url: resp_url.clone(),
+        method: method.to_string(),
+        headers: resp_headers.clone(),
+        resource_type: diting_net::ResourceType::Fetch,
+    };
+    let net_resp = diting_net::Response {
+        url: resp_url,
+        status,
+        headers: resp_headers.clone(),
+        body: resp_bytes.to_vec(),
+        redirected_from: Vec::new(),
+        redirect_hops: Vec::new(),
+        request_headers: event_request_headers.clone(),
+        from_cache: false,
+        via_proxy: false,
+    };
+    cbs.fire_response(&info, &net_resp).await;
+}

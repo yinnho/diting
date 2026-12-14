@@ -652,6 +652,101 @@ fn get_or_create_iframe_scope_proxy<'s>(
     Some(proxy)
 }
 
+fn extract_top_level_fn_names(code: &str) -> Vec<String> {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut out = Vec::new();
+    let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
+    let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < len {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+                continue;
+            }
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'{' | b'(' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b')' | b']' => {
+                depth = (depth - 1).max(0);
+                i += 1;
+            }
+            _ if depth == 0 && is_id_start(b) => {
+                let start = i;
+                while i < len && is_id_cont(bytes[i]) {
+                    i += 1;
+                }
+                let word = &code[start..i];
+                if word == "function" {
+                    let mut j = i;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'*' {
+                        j += 1;
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                    }
+                    if j < len && is_id_start(bytes[j]) {
+                        let ns = j;
+                        while j < len && is_id_cont(bytes[j]) {
+                            j += 1;
+                        }
+                        let name = &code[ns..j];
+                        let mut k = j;
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < len
+                            && bytes[k] == b'('
+                            && !out.iter().any(|s| s == name)
+                            && out.len() < 64
+                        {
+                            out.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
 pub(super) fn eval_code_in_iframe_window<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -665,7 +760,7 @@ pub(super) fn eval_code_in_iframe_window<'s>(
         None => {
             let fc = get_prop(scope, global, "Function")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-            let params: [Local<v8::Value>; 13] = [
+            let params: [Local<v8::Value>; 15] = [
                 v8_str(scope, "window").into(),
                 v8_str(scope, "document").into(),
                 v8_str(scope, "self").into(),
@@ -677,8 +772,14 @@ pub(super) fn eval_code_in_iframe_window<'s>(
                 v8_str(scope, "globalThis").into(),
                 v8_str(scope, "history").into(),
                 v8_str(scope, "__scope").into(),
+                v8_str(scope, "__win").into(),
+                v8_str(scope, "__hoist").into(),
                 v8_str(scope, "code").into(),
-                v8_str(scope, "with (__scope) { return eval(code); }").into(),
+                v8_str(
+                    scope,
+                    "with (__scope) { var __diting_r = eval(code); if (__hoist) { for (var __diting_i = 0; __diting_i < __hoist.length; __diting_i++) { var __diting_k = __hoist[__diting_i]; try { var __diting_v = eval(__diting_k); if (typeof __diting_v === 'function') __win[__diting_k] = __diting_v; } catch (_) {} } } return __diting_r; }",
+                )
+                .into(),
             ];
             let h = fc
                 .new_instance(scope, &params)
@@ -700,6 +801,22 @@ pub(super) fn eval_code_in_iframe_window<'s>(
         .filter(|v| v.boolean_value(scope))
         .or_else(|| get_prop(scope, global, "history"))
         .unwrap_or_else(|| v8::undefined(scope).into());
+    let hoist_arg: Local<v8::Value> = if code.is_string() {
+        let code_s = code.to_rust_string_lossy(scope);
+        let names = extract_top_level_fn_names(&code_s);
+        if names.is_empty() {
+            v8::null(scope).into()
+        } else {
+            let arr = v8::Array::new(scope, names.len() as i32);
+            for (idx, n) in names.iter().enumerate() {
+                let nv = v8_str(scope, n);
+                arr.set_index(scope, idx as u32, nv.into());
+            }
+            arr.into()
+        }
+    } else {
+        v8::null(scope).into()
+    };
     let win_view = event_target_for_iframe_win(scope, global, w);
     let argv = [
         win_view.into(),
@@ -713,6 +830,8 @@ pub(super) fn eval_code_in_iframe_window<'s>(
         win_view.into(),
         hist,
         scope_arg,
+        w.into(),
+        hoist_arg,
         code,
     ];
     helper.call(scope, win_view.into(), &argv)

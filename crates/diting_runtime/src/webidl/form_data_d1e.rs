@@ -744,3 +744,131 @@ pub fn install_form_data(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
 
     set_prop(scope, global, "FormData", ctor.into());
 }
+
+/// Resolve a `<form accept-charset>` attribute to its canonical submission
+/// encoding name per HTML §4.10.21.4 (defaults to `"UTF-8"`).
+pub(super) fn resolve_form_charset(accept_charset: Option<&str>) -> &'static str {
+    let Some(raw) = accept_charset else {
+        return "UTF-8";
+    };
+    for tok in raw.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+        let t = tok.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        match t.as_str() {
+            "utf-8" | "utf8" | "unicode-1-1-utf-8" => return "UTF-8",
+            "windows-1252" | "iso-8859-1" | "latin1" | "l1" | "ascii" | "us-ascii" | "cp1252" => {
+                return "windows-1252";
+            }
+            "x-user-defined" => return "x-user-defined",
+            "iso-2022-jp" | "csiso2022jp" => return "ISO-2022-JP",
+            _ => {}
+        }
+    }
+    "UTF-8"
+}
+
+/// Normalize form field line breaks (`\r\n`, `\r`, `\n`) to CRLF per HTML §4.10.21.7.
+pub(super) fn normalize_form_crlf(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            out.push_str("\r\n");
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+        } else if c == '\n' {
+            out.push_str("\r\n");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn cp1252_byte(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    if cp <= 0x7F || (0xA0..=0xFF).contains(&cp) {
+        return Some(cp as u8);
+    }
+    match ch {
+        '\u{20AC}' => Some(0x80),
+        '\u{201A}' => Some(0x82),
+        '\u{0192}' => Some(0x83),
+        '\u{201E}' => Some(0x84),
+        '\u{2026}' => Some(0x85),
+        '\u{2020}' => Some(0x86),
+        '\u{2021}' => Some(0x87),
+        '\u{02C6}' => Some(0x88),
+        '\u{2030}' => Some(0x89),
+        '\u{0160}' => Some(0x8A),
+        '\u{2039}' => Some(0x8B),
+        '\u{0152}' => Some(0x8C),
+        '\u{017D}' => Some(0x8E),
+        '\u{2018}' => Some(0x91),
+        '\u{2019}' => Some(0x92),
+        '\u{201C}' => Some(0x93),
+        '\u{201D}' => Some(0x94),
+        '\u{2022}' => Some(0x95),
+        '\u{2013}' => Some(0x96),
+        '\u{2014}' => Some(0x97),
+        '\u{02DC}' => Some(0x98),
+        '\u{2122}' => Some(0x99),
+        '\u{0161}' => Some(0x9A),
+        '\u{203A}' => Some(0x9B),
+        '\u{0153}' => Some(0x9C),
+        '\u{017E}' => Some(0x9E),
+        '\u{0178}' => Some(0x9F),
+        _ => None,
+    }
+}
+
+/// Encode a form field name, filename, or value in `charset` using HTML
+/// numeric character reference (`&#N;`) replacement for unencodable scalars.
+pub(super) fn encode_form_bytes(s: &str, charset: &str) -> Vec<u8> {
+    match charset {
+        "windows-1252" => {
+            let mut out = Vec::with_capacity(s.len());
+            for ch in s.chars() {
+                if let Some(b) = cp1252_byte(ch) {
+                    out.push(b);
+                } else {
+                    out.extend_from_slice(format!("&#{};", ch as u32).as_bytes());
+                }
+            }
+            out
+        }
+        "x-user-defined" => {
+            let mut out = Vec::with_capacity(s.len());
+            for ch in s.chars() {
+                let cp = ch as u32;
+                if cp <= 0x7F {
+                    out.push(cp as u8);
+                } else if (0xF780..=0xF7FF).contains(&cp) {
+                    out.push((cp - 0xF700) as u8);
+                } else {
+                    out.extend_from_slice(format!("&#{cp};").as_bytes());
+                }
+            }
+            out
+        }
+        _ => s.as_bytes().to_vec(),
+    }
+}
+
+/// Escape `\r`, `\n`, and `"` inside a multipart/form-data Content-Disposition
+/// `name` or `filename` parameter after charset encoding (HTML §4.10.21.7).
+pub(super) fn esc_mp_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for &b in raw {
+        match b {
+            b'\r' => out.extend_from_slice(b"%0D"),
+            b'\n' => out.extend_from_slice(b"%0A"),
+            b'"' => out.extend_from_slice(b"%22"),
+            _ => out.push(b),
+        }
+    }
+    out
+}

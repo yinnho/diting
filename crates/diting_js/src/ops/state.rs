@@ -431,6 +431,7 @@ pub struct JsState {
     /// shims add their own entries locally in the resource clock.
     pub(crate) resource_timings: std::cell::RefCell<Vec<ResourceTimingRecord>>,
     pub(crate) codecs: std::cell::RefCell<super::compression::CodecRegistry>,
+    pub(crate) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
     /// Viewport the layout pipeline should anchor the initial containing
     /// block to, published by the JS persona (`__diting_setPersona`) so
     /// getBoundingClientRect agrees with window.innerWidth/innerHeight.
@@ -864,6 +865,9 @@ impl JsState {
             shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             resource_timings: std::cell::RefCell::new(Vec::new()),
             codecs: std::cell::RefCell::new(super::compression::CodecRegistry::default()),
+            preflight_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                super::cors::CorsPreflightCache::default(),
+            )),
         }
     }
 }

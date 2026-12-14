@@ -39,12 +39,90 @@ pub(crate) fn window_shims_d1d_external_refs() -> [RawCb; 25] {
         cb_win_open,
         cb_win_post_message,
         cb_win_post_message_fire,
-        cb_w1d_unused_0,
+        cb_win_stop,
         cb_w1d_unused_1,
     ]
 }
 
-unsafe extern "C" fn cb_w1d_unused_0(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_win_stop(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    // Cancel active EventSource instances and dispatch a trusted `error` event (HTML §9.2.2).
+    let es_key = v8::String::new(scope, "__diting_liveES").unwrap();
+    if let Some(live_es) = global
+        .get(scope, es_key.into())
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        let arr = live_es.as_array(scope);
+        for i in 0..arr.length() {
+            let Some(es) = arr
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let close_k = v8::String::new(scope, "close").unwrap();
+            if let Some(close_fn) = es
+                .get(scope, close_k.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = close_fn.call(tc, es.into(), &[]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            let ev_k = v8::String::new(scope, "Event").unwrap();
+            let de_k = v8::String::new(scope, "dispatchEvent").unwrap();
+            if let (Some(ev_ctor), Some(de_fn)) = (
+                global
+                    .get(scope, ev_k.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                es.get(scope, de_k.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+            ) {
+                v8::tc_scope!(let tc, scope);
+                let err_s = v8::String::new(tc, "error").unwrap();
+                if let Some(ev) = ev_ctor.new_instance(tc, &[err_s.into()]) {
+                    let es_fn_k = v8::String::new(tc, "_eventState").unwrap();
+                    if let Some(es_fn) = global
+                        .get(tc, es_fn_k.into())
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    {
+                        let kt = v8::String::new(tc, "isTrusted").unwrap();
+                        let bt = v8::Boolean::new(tc, true);
+                        let _ = es_fn.call(tc, global.into(), &[ev.into(), kt.into(), bt.into()]);
+                    }
+                    let _ = de_fn.call(tc, es.into(), &[ev.into()]);
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+        }
+    }
+    // Invoke any registered stop hooks (e.g. XHR abort-on-stop).
+    let hk_key = v8::String::new(scope, "__diting_onStop").unwrap();
+    if let Some(hooks) = global
+        .get(scope, hk_key.into())
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        let arr = hooks.as_array(scope);
+        for i in 0..arr.length() {
+            if let Some(f) = arr
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = f.call(tc, global.into(), &[]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+        }
+    }
+}
 unsafe extern "C" fn cb_w1d_unused_1(_info: *const FunctionCallbackInfo) {}
 
 // ---------------------------------------------------------------------------
@@ -1246,7 +1324,7 @@ pub fn install_window_misc(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         ("prompt", cb_win_prompt, 2),
         ("open", cb_win_open, 3),
         ("close", cb_win_noop, 0),
-        ("stop", cb_win_noop, 0),
+        ("stop", cb_win_stop, 0),
         ("postMessage", cb_win_post_message, 2),
     ];
     for &(name, cb, len) in entries {

@@ -990,8 +990,8 @@ async fn round22_idb_records_autoincrement_blobs_files_and_cycles_persist_across
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn round22_web_storage_iframe_partitioning_security_quota_and_session_events() {
+#[tokio::test(flavor = "current_thread")]
+async fn round22_web_storage_iframe_partitioning_security_quota_and_session_events() {
     let _env = STORAGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = setup_runtime(
         r#"<html><body>
@@ -1003,11 +1003,11 @@ fn round22_web_storage_iframe_partitioning_security_quota_and_session_events() {
         </body></html>"#,
     );
     let out = rt
-        .evaluate(
-            r#"
-            return (function () {
+        .call_function_on_remote(
+            r#"async () => {
               localStorage.clear();
               sessionStorage.clear();
+              await new Promise(r => setTimeout(r, 0));
               const sameEl = document.getElementById('same');
               const xoEl = document.getElementById('xo');
               const sbEl = document.getElementById('sb');
@@ -1048,11 +1048,15 @@ fn round22_web_storage_iframe_partitioning_security_quota_and_session_events() {
               const dtSessErr = errName(() => dtWin.sessionStorage);
               const sbOkVal = sbOkWin.localStorage.getItem('shared_l');
 
+              // HTML §11.2.1 queues StorageEvent as a task.
+              await new Promise(r => setTimeout(r, 0));
+
               // 4. 5 MiB UTF-16 quota enforcement (2,621,440 UTF-16 code units = 5,242,880 bytes).
               const eventsBeforeQuota = sameEvents.length;
               const bigChunk = 'a'.repeat(2_621_400);
               sessionStorage.setItem('big', bigChunk);
               const quotaErr = errName(() => sessionStorage.setItem('overflow', 'x'.repeat(100)));
+              await new Promise(r => setTimeout(r, 0));
               const eventsAfterFailedQuota = sameEvents.length - 1; // +1 for 'big', +0 for 'overflow'
 
               return JSON.stringify({
@@ -1076,11 +1080,15 @@ fn round22_web_storage_iframe_partitioning_security_quota_and_session_events() {
                 bigIntact: sessionStorage.getItem('big').length,
                 noEventOnQuotaFail: eventsAfterFailedQuota === eventsBeforeQuota,
               });
-            })()
-            "#,
+            }"#,
+            None,
+            &[],
+            true,
+            true,
         )
+        .await
         .unwrap();
-    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.value.unwrap().as_str().unwrap()).unwrap();
     assert_eq!(v["distinctLocalObj"], true, "{v}");
     assert_eq!(v["distinctSessObj"], true, "{v}");
     assert_eq!(v["sameSeesLocal"], "L1", "{v}");
@@ -1107,4 +1115,47 @@ fn round22_web_storage_iframe_partitioning_security_quota_and_session_events() {
     assert!(v["overflowMissing"].is_null(), "{v}");
     assert_eq!(v["bigIntact"], 2_621_400, "{v}");
     assert_eq!(v["noEventOnQuotaFail"], true, "{v}");
+}
+
+#[test]
+fn phase3_webstorage_quota_error_inheritance_and_lone_surrogates() {
+    let _env = STORAGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"
+            (() => {
+              localStorage.clear();
+              const qe = new QuotaExceededError('full', { quota: 100, requested: 120 });
+              let negErr = '';
+              try { new QuotaExceededError('bad', { quota: -1 }); } catch (e) { negErr = e.name; }
+              let reqLtErr = '';
+              try { new QuotaExceededError('bad', { quota: 10, requested: 5 }); } catch (e) { reqLtErr = e.name; }
+              const high = '\uD800';
+              const low = '\uDFFF';
+              localStorage.setItem(high, low);
+              const gotVal = localStorage.getItem(high);
+              return JSON.stringify({
+                isDomEx: qe instanceof DOMException,
+                name: qe.name,
+                code: qe.code,
+                quota: qe.quota,
+                requested: qe.requested,
+                negErr,
+                reqLtErr,
+                gotCodeUnit: gotVal ? gotVal.charCodeAt(0) : -1,
+              });
+            })()
+            "#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["isDomEx"], true, "{v}");
+    assert_eq!(v["name"], "QuotaExceededError", "{v}");
+    assert_eq!(v["code"], 22, "{v}");
+    assert_eq!(v["quota"], 100.0, "{v}");
+    assert_eq!(v["requested"], 120.0, "{v}");
+    assert_eq!(v["negErr"], "RangeError", "{v}");
+    assert_eq!(v["reqLtErr"], "RangeError", "{v}");
+    assert_eq!(v["gotCodeUnit"], 0xDFFF, "{v}");
 }

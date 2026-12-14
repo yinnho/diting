@@ -205,7 +205,12 @@ if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
 if (typeof EventSource === 'function') {
   var _OrigES = EventSource;
   var _WrappedES = function EventSource(url, init) {
+    if (!new.target) {
+      throw new TypeError("Failed to construct 'EventSource': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    }
     if (!globalThis.__diting_fetch_enabled) {
+      if (arguments.length === 0) return new _OrigES();
+      if (arguments.length === 1) return new _OrigES(url);
       return new _OrigES(url, init);
     }
     var self = Object.create(_OrigES.prototype);

@@ -265,6 +265,7 @@ pub mod worker_threaded_d1r;
 pub mod world_membrane;
 pub mod xhr_d1n;
 pub mod xhr_gate_d1n;
+mod xhr_helpers_d1n;
 pub mod xpath_api;
 pub mod xpath_bridge;
 

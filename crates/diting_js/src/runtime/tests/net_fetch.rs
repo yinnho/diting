@@ -2480,3 +2480,68 @@ async fn round21_fetch_cors_redirect_modes_response_types_expose_headers_and_mul
     assert_eq!(got["multipartEscapedFilename"], true);
     assert_eq!(got["multipartCrlfValue"], true);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn phase3_fetch_and_eventsource_spec_edges() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // EventSource requires `new` (TypeError) and validates URL (SyntaxError).
+                let esNoNew = '';
+                try { EventSource('http://example.com/ev'); } catch (e) { esNoNew = e.name; }
+                let esBadUrl = '';
+                try { new EventSource('http://[::1'); } catch (e) { esBadUrl = e.name; }
+
+                // fetch.length is 1; Request validation rejects before signal.aborted.
+                const ac = new AbortController();
+                ac.abort('custom');
+                let abortPriorityErr = '';
+                try {
+                    await fetch('http://user:pass@example.com/', { signal: ac.signal });
+                } catch (e) {
+                    abortPriorityErr = e && e.name || String(e);
+                }
+
+                // data: URL supports HEAD (null body) and forgiving base64 whitespace.
+                const headResp = await fetch('data:text/plain,hello', { method: 'HEAD' });
+                const b64Resp = await fetch('data:text/plain;base64, S G V s b G 8 =');
+                const b64Text = await b64Resp.text();
+
+                // Cache.put / keys strips Request.signal so cached Requests stay usable.
+                const c = await caches.open('phase3-sig');
+                const reqAc = new AbortController();
+                await c.put(new Request('https://example.com/a', { signal: reqAc.signal }), new Response('ok'));
+                reqAc.abort();
+                const keys = await c.keys();
+                const cachedSigAborted = keys[0] && keys[0].signal ? keys[0].signal.aborted : null;
+                await caches.delete('phase3-sig');
+
+                return {
+                    esNoNew,
+                    esBadUrl,
+                    fetchLen: fetch.length,
+                    abortPriorityErr,
+                    headBodyIsNull: headResp.body === null,
+                    headText: await headResp.text(),
+                    b64Text,
+                    cachedSigAborted,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = out.value.unwrap();
+    assert_eq!(v["esNoNew"], "TypeError", "{v}");
+    assert_eq!(v["esBadUrl"], "SyntaxError", "{v}");
+    assert_eq!(v["fetchLen"], 1, "{v}");
+    assert_eq!(v["abortPriorityErr"], "TypeError", "{v}");
+    assert_eq!(v["headBodyIsNull"], true, "{v}");
+    assert_eq!(v["headText"], "", "{v}");
+    assert_eq!(v["b64Text"], "Hello", "{v}");
+    assert_eq!(v["cachedSigAborted"], false, "{v}");
+}

@@ -215,7 +215,7 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
     let Ok(cred_opt) = read_req_enum(scope, init_obj, "credentials") else {
         return;
     };
-    let Ok(_) = read_req_enum(scope, init_obj, "duplex") else {
+    let Ok(duplex_opt) = read_req_enum(scope, init_obj, "duplex") else {
         return;
     };
     let Some(headers_init) = get_prop(scope, init_obj, "headers") else {
@@ -452,7 +452,16 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
             );
             return;
         }
-        if keepalive && is_instance_of_global(scope, global, body_v, "ReadableStream") {
+        let body_is_rs = is_instance_of_global(scope, global, body_v, "ReadableStream");
+        if body_is_rs && duplex_opt.as_deref() != Some("half") {
+            fail(
+                scope,
+                "RequestInit: duplex option is required when sending a body.",
+                Some(RPRE),
+            );
+            return;
+        }
+        if keepalive && body_is_rs {
             fail(
                 scope,
                 "Request with keepalive cannot have a ReadableStream body.",
@@ -546,6 +555,43 @@ pub(super) unsafe extern "C" fn cb_req_ctor(info: *const FunctionCallbackInfo) {
     slot.set(scope, rk.into(), rec.into());
     if let Some(wm) = ctx_obj(scope, fctx, 0) {
         wm_set(scope, wm, self_v, slot.into());
+    }
+    if url.len() >= 5 && url.as_bytes()[..5].eq_ignore_ascii_case(b"blob:") {
+        if let Ok(self_o) = Local::<v8::Object>::try_from(self_v) {
+            let snap_k = v8::String::new(scope, "_blobSnap").unwrap();
+            let inherited = Local::<v8::Object>::try_from(args.get(0))
+                .ok()
+                .and_then(|o| o.get(scope, snap_k.into()))
+                .filter(|v| v.is_object());
+            let snap = inherited.or_else(|| {
+                let (co, cp) = super::worker_d1m::context_partition_key(scope, global);
+                let entry =
+                    crate::worker_bridge::blob_registry_get_for_context(scope, &url, &co, &cp)?;
+                let sb = v8::Object::new(scope);
+                let ab = v8::ArrayBuffer::new(scope, entry.bytes.len());
+                if !entry.bytes.is_empty() {
+                    let store = ab.get_backing_store();
+                    for (i, &b) in entry.bytes.iter().enumerate() {
+                        store[i].set(b);
+                    }
+                }
+                let u8a = v8::Uint8Array::new(scope, ab, 0, entry.bytes.len())?;
+                let bk = v8::String::new(scope, "_bytes").unwrap();
+                let tk = v8::String::new(scope, "type").unwrap();
+                let tv = v8::String::new(scope, &entry.mime).unwrap();
+                let _ = sb.set(scope, bk.into(), u8a.into());
+                let _ = sb.set(scope, tk.into(), tv.into());
+                Some(sb.into())
+            });
+            if let Some(sv) = snap {
+                let _ = self_o.define_own_property(
+                    scope,
+                    snap_k.into(),
+                    sv,
+                    v8::PropertyAttribute::DONT_ENUM,
+                );
+            }
+        }
     }
     ReturnValue::from_function_callback_info(info).set(self_v);
 }

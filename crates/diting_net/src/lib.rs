@@ -49,10 +49,16 @@ pub fn collect_response_headers(
     for (name, value) in headers.iter() {
         // HeaderName is normalized to lowercase by the http crate, so the
         // key is already the case-insensitive form every consumer expects.
+        // Fetch treats header values as ISO-8859-1 ByteStrings (0x00..=0xFF),
+        // so preserve high bytes rather than dropping non-UTF-8 values to "".
+        let val_str = match value.to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => value.as_bytes().iter().map(|&b| char::from(b)).collect(),
+        };
         grouped
             .entry(name.as_str().to_string())
             .or_default()
-            .push(value.to_str().unwrap_or("").to_string());
+            .push(val_str);
     }
     grouped
         .into_iter()

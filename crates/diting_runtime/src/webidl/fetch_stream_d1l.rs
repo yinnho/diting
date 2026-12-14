@@ -208,6 +208,98 @@ pub(super) fn validate_fetch_priority_and_body<'s>(
     None
 }
 
+/// Build a Fetch §5.5 validated `Request` from `(input, init)` before checking
+/// `signal.aborted`, and copy internal `PRIV_FETCH_*` symbols onto a clean
+/// metadata object so `fetch()` inherits `Request`'s URL/mode/method/header
+/// guard validation without leaking unguarded `init.headers` or re-reading `init.body`.
+pub(super) fn build_validated_fetch_req<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    input: Local<'s, v8::Value>,
+    orig_init: Option<Local<'s, v8::Object>>,
+) -> Result<(Local<'s, v8::Object>, Local<'s, v8::Object>), Local<'s, v8::Value>> {
+    let Some(req_ctor) =
+        get_prop(scope, global, "Request").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        let m = v8_str(scope, "Request constructor unavailable");
+        return Err(v8::Exception::type_error(scope, m));
+    };
+    let validated = {
+        v8::tc_scope!(let tc, scope);
+        let res = match orig_init {
+            Some(io) => req_ctor.new_instance(tc, &[input, io.into()]),
+            None => req_ctor.new_instance(tc, &[input]),
+        };
+        if tc.has_caught() {
+            let ex = tc.exception().unwrap_or_else(|| {
+                let m = v8_str(tc, "Failed to construct 'Request'");
+                v8::Exception::type_error(tc, m)
+            });
+            tc.reset();
+            if let Ok(eo) = Local::<v8::Object>::try_from(ex) {
+                if let Some(msg) = get_prop(tc, eo, "message")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(tc))
+                {
+                    if let Some(stripped) =
+                        msg.strip_prefix("Failed to construct 'Request': Failed to parse URL")
+                    {
+                        let m = v8_str(tc, &format!("Failed to parse URL{stripped}"));
+                        return Err(v8::Exception::type_error(tc, m));
+                    }
+                }
+            }
+            return Err(ex);
+        }
+        match res {
+            Some(r) => r,
+            None => {
+                let m = v8_str(tc, "Failed to construct 'Request'");
+                return Err(v8::Exception::type_error(tc, m));
+            }
+        }
+    };
+    let meta = v8::Object::new(scope);
+    let has_explicit_signal = orig_init
+        .and_then(|io| get_prop(scope, io, "signal"))
+        .is_some_and(|v| !v.is_null_or_undefined())
+        || get_prop(scope, global, "Request")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .is_some_and(|c| {
+                c.is_function() && super::event_hooks_d1j::is_instance_of_ctor(scope, input, c)
+            });
+    if has_explicit_signal {
+        super::v8_util::set_priv_bool(
+            scope,
+            meta,
+            super::v8_util::PRIV_FETCH_EXPLICIT_SIGNAL,
+            true,
+        );
+    }
+    if let Some(io) = orig_init {
+        for sym in [
+            super::v8_util::PRIV_FETCH_SW_HOP,
+            super::v8_util::PRIV_FETCH_RESOURCE_TYPE,
+            super::v8_util::PRIV_FETCH_WORKER_WID,
+            super::v8_util::PRIV_SW_REDIR_COUNT,
+        ] {
+            if let Some(v) = super::v8_util::get_priv_val(scope, io, sym) {
+                super::v8_util::set_priv_val(scope, meta, sym, v);
+            }
+        }
+        for sym in [
+            super::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
+            super::v8_util::PRIV_FETCH_WORKER_OPAQUE,
+            super::v8_util::PRIV_FETCH_FORCE_PREFLIGHT,
+        ] {
+            if super::v8_util::get_priv_bool(scope, io, sym) {
+                super::v8_util::set_priv_bool(scope, meta, sym, true);
+            }
+        }
+    }
+    Ok((validated, meta))
+}
+
 pub(super) fn make_boundary(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

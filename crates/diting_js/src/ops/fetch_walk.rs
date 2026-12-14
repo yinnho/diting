@@ -119,6 +119,8 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) base_custom_headers: std::collections::HashMap<String, String>,
     pub(crate) hop_headers_replaced: bool,
     pub(crate) cache_disabled: bool,
+    pub(crate) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
+    pub(crate) force_preflight: bool,
 }
 
 /// Drop-remove a pushed in-flight entry — the walk returns from a dozen
@@ -257,7 +259,9 @@ pub(crate) async fn fetch_url_walk(
     };
     let needs_preflight = is_cross_origin
         && mode == "cors"
-        && (!is_cors_safelisted_method(&req_method) || !unsafe_header_names.is_empty());
+        && (deps.force_preflight
+            || !is_cors_safelisted_method(&req_method)
+            || !unsafe_header_names.is_empty());
 
     if needs_preflight {
         cors_preflight(
@@ -437,11 +441,16 @@ pub(crate) async fn fetch_url_walk(
         } else {
             mode.as_str()
         };
+        let default_accept_lang = match http_client.as_ref() {
+            Some(hc) => hc.accept_language.read().await.clone(),
+            None => diting_env::locale::default_accept_language(),
+        };
         for (name, value) in [
             ("sec-ch-ua", sec_ch_ua),
             ("sec-ch-ua-mobile", "?0".to_string()),
             ("sec-ch-ua-platform", sec_ch_ua_platform),
             ("accept", "*/*".to_string()),
+            ("accept-language", default_accept_lang),
             ("sec-fetch-site", sec_fetch_site.to_string()),
             ("sec-fetch-mode", sec_fetch_mode.to_string()),
             ("sec-fetch-dest", "empty".to_string()),
@@ -461,7 +470,23 @@ pub(crate) async fn fetch_url_walk(
                 }
             }
         }
+        if current_body.is_empty()
+            && matches!(current_method.as_str(), "POST" | "PUT")
+            && !header_present(&hop_headers, "content-length")
+        {
+            hop_headers.insert("Content-Length".into(), "0".to_string());
+        }
         for (k, v) in &hop_headers {
+            if let Ok(hname) = diting_net::wire::header::HeaderName::from_bytes(k.as_bytes()) {
+                let iso: Vec<u8> = v
+                    .chars()
+                    .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+                    .collect();
+                if let Ok(hval) = diting_net::wire::header::HeaderValue::from_bytes(&iso) {
+                    req = req.header(hname, hval);
+                    continue;
+                }
+            }
             req = req.header(k.as_str(), v.as_str());
         }
         let hop_ctype = hop_headers
@@ -477,6 +502,8 @@ pub(crate) async fn fetch_url_walk(
 
         if !current_body.is_empty() {
             req = req.body(current_body.clone());
+        } else if matches!(current_method.as_str(), "POST" | "PUT") {
+            req = req.body(Vec::new());
         }
 
         if let Some(ref counter) = in_flight {
@@ -832,6 +859,33 @@ pub(crate) async fn fetch_url_walk(
                 network: None,
             });
         }
+        // Fetch §4.4 step 5: CORS redirects whose Location URL includes
+        // credentials (`user:pass@`) must fail with a network error.
+        if mode == "cors" && (!next_url.username().is_empty() || next_url.password().is_some()) {
+            let error = "CORS redirect error: redirect URL contains credentials".to_string();
+            deps.failures.push(FetchFailure {
+                url: url.clone(),
+                method: current_method.as_str().to_string(),
+                reason: error.clone(),
+                kind: diting_net::NetFailure::Other,
+                final_url: next_url.to_string(),
+                redirects: redirect_hops.clone(),
+                started: deps.started_unix,
+            });
+            return Ok(FetchWalkOutcome {
+                json: serde_json::json!({
+                    "status": 0,
+                    "body": "",
+                    "url": url,
+                    "headers": {},
+                    "corsBlocked": true,
+                    "corsError": error,
+                    "redirect_chain": redirect_chain,
+                })
+                .to_string(),
+                network: None,
+            });
+        }
         // Fetch §4.4 step 10: if current URL's origin != location URL's origin
         // AND request's origin != current URL's origin, set tainted-origin flag.
         if request_origin(next_url.as_str()) != request_origin(&current_url)
@@ -841,14 +895,14 @@ pub(crate) async fn fetch_url_walk(
         }
         cors_tainted = cors_tainted || next_is_cross_origin;
 
-        // Browser semantics: 301/302/303 downgrade to GET with no body (303
-        // unconditionally; 301/302 only when the method actually changes —
-        // a GET→GET redirect keeps its header list). 307/308 preserve
-        // method and body.
-        let method_downgrades = status_code == 303
+        // Fetch §4.4 step 12: 303 downgrades non-GET/HEAD to GET; 301/302
+        // downgrade POST to GET; 307/308 preserve method and body. Body headers
+        // are only stripped when the method actually downgrades.
+        let method_downgrades = (status_code == 303
+            && current_method != diting_net::wire::Method::GET
+            && current_method != diting_net::wire::Method::HEAD)
             || ((status_code == 301 || status_code == 302)
-                && current_method != diting_net::wire::Method::GET
-                && current_method != diting_net::wire::Method::HEAD);
+                && current_method == diting_net::wire::Method::POST);
         if method_downgrades {
             current_method = diting_net::wire::Method::GET;
             current_body.clear();
@@ -885,12 +939,16 @@ pub(crate) async fn fetch_url_walk(
             return Ok(outcome);
         }
 
-        // Fetch §4.4 HTTP-redirect fetch: re-preflight cross-origin redirects with unsafe method/headers.
-        if mode == "cors" && next_is_cross_origin && redirect_crosses_origin {
+        // Fetch §4.4 HTTP-redirect fetch: re-preflight cross-origin or tainted-origin
+        // redirects whenever the target needs a preflight or a preflight already ran.
+        if mode == "cors" && redirect_crosses_origin && (next_is_cross_origin || tainted_origin) {
             let hop_custom =
                 filter_hop_custom_headers(&custom_headers, strip_credentials, strip_body_headers);
             let hop_unsafe = cors_unsafe_request_header_names(&hop_custom);
-            if !is_cors_safelisted_method(&current_method) || !hop_unsafe.is_empty() {
+            if !is_cors_safelisted_method(&current_method)
+                || !hop_unsafe.is_empty()
+                || deps.force_preflight
+            {
                 let pf_origin = if tainted_origin {
                     "null"
                 } else {
@@ -991,6 +1049,13 @@ pub(crate) async fn fetch_url_walk(
             .unwrap_or("");
 
         if !cors_response_allows(credentials, expected_origin, allowed, allow_credentials) {
+            if let Ok(mut cache) = deps.preflight_cache.lock() {
+                cache.clear_url(
+                    expected_origin,
+                    credentials == FetchCredentials::Include,
+                    &current_url,
+                );
+            }
             // #163 diagnosability: when the response arrived from a different
             // URL than the one the script asked for, say so — a same-origin
             // request that the server bounced to a cross-origin host reads
@@ -1233,7 +1298,7 @@ pub(crate) async fn fetch_url_walk(
     };
 
     if let Some(cbs) = callbacks.as_ref() {
-        super::fetch_ops::notify_response_callbacks(
+        super::fetch_intercept::notify_response_callbacks(
             cbs,
             &current_url,
             &method,

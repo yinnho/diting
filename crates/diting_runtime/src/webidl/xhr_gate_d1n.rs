@@ -4,8 +4,8 @@
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::xhr_d1n::{
-    date_now, decode_body_with_charset, fire_xhr_event, fire_xhr_progress_event, header_ci,
-    lift_slot, perf_now, read_wm, set_ready_state, throw_dom_exception, xhr_bag,
+    date_now, fire_xhr_event, fire_xhr_progress_event, header_ci, lift_slot, perf_now, read_wm,
+    set_ready_state, throw_dom_exception, xhr_bag,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
@@ -407,46 +407,70 @@ pub(super) fn apply_local_xhr(
         return;
     };
     let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
+    let method = get_prop(scope, bag, "method")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "GET".to_string());
+    let is_blob_url = url
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("blob:"));
     let mut bytes_opt: Option<Local<v8::Object>> = None;
     let mut ctype = String::new();
     {
         v8::tc_scope!(let tc, scope);
-        if url
-            .get(..5)
-            .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
-        {
-            let (caller_origin, caller_part) = super::worker_d1m::context_partition_key(tc, global);
-            if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
-                tc,
-                url,
-                &caller_origin,
-                &caller_part,
-            ) {
-                let ab = v8::ArrayBuffer::new(tc, entry.bytes.len());
-                if !entry.bytes.is_empty() {
-                    let store = ab.get_backing_store();
-                    for (i, &byte) in entry.bytes.iter().enumerate() {
-                        store[i].set(byte);
-                    }
-                }
-                if let Some(u8a) = v8::Uint8Array::new(tc, ab, 0, entry.bytes.len()) {
-                    bytes_opt = Some(u8a.into());
-                    ctype = entry.mime;
-                }
-            } else if !crate::worker_bridge::has_realm_bridge(tc) {
-                if let Some(b) = get_prop(tc, global, "__blobObjs")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|m| get_prop(tc, m, url))
+        if is_blob_url {
+            if method.eq_ignore_ascii_case("GET") {
+                if let Some(sb) = get_prop(tc, bag, "_blobSnap")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
-                    if let Some(bv) = get_prop(tc, b, "_bytes") {
+                    if let Some(bv) = get_prop(tc, sb, "_bytes") {
                         if bv.is_uint8_array() {
                             if let Ok(bo) = Local::<v8::Object>::try_from(bv) {
                                 bytes_opt = Some(bo);
-                                ctype = get_prop(tc, b, "type")
+                                ctype = get_prop(tc, sb, "type")
                                     .filter(|v| v.boolean_value(tc))
                                     .map(|v| v.to_rust_string_lossy(tc))
                                     .unwrap_or_default();
+                            }
+                        }
+                    }
+                }
+                if bytes_opt.is_none() {
+                    let (caller_origin, caller_part) =
+                        super::worker_d1m::context_partition_key(tc, global);
+                    if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+                        tc,
+                        url,
+                        &caller_origin,
+                        &caller_part,
+                    ) {
+                        let ab = v8::ArrayBuffer::new(tc, entry.bytes.len());
+                        if !entry.bytes.is_empty() {
+                            let store = ab.get_backing_store();
+                            for (i, &byte) in entry.bytes.iter().enumerate() {
+                                store[i].set(byte);
+                            }
+                        }
+                        if let Some(u8a) = v8::Uint8Array::new(tc, ab, 0, entry.bytes.len()) {
+                            bytes_opt = Some(u8a.into());
+                            ctype = entry.mime;
+                        }
+                    } else if !crate::worker_bridge::has_realm_bridge(tc) {
+                        let lookup_url = url.split('#').next().unwrap_or(url);
+                        if let Some(b) = get_prop(tc, global, "__blobObjs")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|m| get_prop(tc, m, lookup_url))
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            if let Some(bv) = get_prop(tc, b, "_bytes") {
+                                if bv.is_uint8_array() {
+                                    if let Ok(bo) = Local::<v8::Object>::try_from(bv) {
+                                        bytes_opt = Some(bo);
+                                        ctype = get_prop(tc, b, "type")
+                                            .filter(|v| v.boolean_value(tc))
+                                            .map(|v| v.to_rust_string_lossy(tc))
+                                            .unwrap_or_default();
+                                    }
+                                }
                             }
                         }
                     }
@@ -480,15 +504,9 @@ pub(super) fn apply_local_xhr(
             "__recordFetchTiming",
             &[t0v.into(), url_v.into(), init_v.into(), null_v],
         );
-        let z = v8::Integer::new(scope, 0);
-        let emp = v8_str(scope, "");
-        set_prop(scope, xs, "status", z.into());
-        set_prop(scope, xs, "statusText", emp.into());
-        let eh = v8::Object::new(scope);
-        set_prop(scope, bag, "responseHeaders", eh.into());
-        set_prop(scope, xs, "responseText", emp.into());
-        set_prop(scope, xs, "response", emp.into());
-        set_prop(scope, xs, "responseURL", emp.into());
+        let f = v8::Boolean::new(scope, false);
+        set_prop(scope, bag, "sent", f.into());
+        super::xhr_helpers_d1n::xhr_clear_response_fields(scope, global, xhr, bag);
         if is_async {
             set_ready_state(scope, global, xhr, 4);
             fire_xhr_event(scope, global, xhr, "error");
@@ -507,22 +525,89 @@ pub(super) fn apply_local_xhr(
     };
 
     set_prop(scope, xs, "responseURL", url_v.into());
-    let s200 = v8::Integer::new(scope, 200);
-    set_prop(scope, xs, "status", s200.into());
-    let emp = v8_str(scope, "");
-    set_prop(scope, xs, "statusText", emp.into());
+    let total_len = get_prop(scope, bytes, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0) as usize;
+    let range_hdr = if is_blob_url {
+        get_prop(scope, bag, "headers")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|h| header_ci(scope, h, "range"))
+    } else {
+        None
+    };
+    let (status_num, status_txt, eff_bytes, content_range_opt): (
+        i32,
+        &str,
+        Local<v8::Object>,
+        Option<String>,
+    ) = if let Some(ref rv_s) = range_hdr {
+        match super::xhr_helpers_d1n::parse_blob_range_header(rv_s, total_len) {
+            Ok((start, end_incl)) => {
+                let s_v = v8::Integer::new_from_unsigned(scope, start as u32);
+                let e_v = v8::Integer::new_from_unsigned(scope, (end_incl + 1) as u32);
+                let sliced = call_method(scope, bytes, "slice", &[s_v.into(), e_v.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .unwrap_or(bytes);
+                (
+                    206,
+                    "Partial Content",
+                    sliced,
+                    Some(format!("bytes {start}-{end_incl}/{total_len}")),
+                )
+            }
+            Err(()) => {
+                let f = v8::Boolean::new(scope, false);
+                set_prop(scope, bag, "sent", f.into());
+                super::xhr_helpers_d1n::xhr_clear_response_fields(scope, global, xhr, bag);
+                if is_async {
+                    set_ready_state(scope, global, xhr, 4);
+                    fire_xhr_event(scope, global, xhr, "error");
+                    fire_xhr_event(scope, global, xhr, "loadend");
+                } else {
+                    let s4 = v8::Integer::new(scope, 4);
+                    set_prop(scope, xs, "readyState", s4.into());
+                    throw_dom_exception(
+                        scope,
+                        global,
+                        &format!(
+                            "Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'."
+                        ),
+                        "NetworkError",
+                    );
+                }
+                return;
+            }
+        }
+    } else if !is_blob_url && method.eq_ignore_ascii_case("HEAD") {
+        let empty_u8 = super::fetch_helpers_d1j::vec_to_u8_array(scope, &[]);
+        (200, "", empty_u8.into(), None)
+    } else {
+        (200, if is_blob_url { "OK" } else { "" }, bytes, None)
+    };
+    let st_v = v8::Integer::new(scope, status_num);
+    set_prop(scope, xs, "status", st_v.into());
+    let st_text = v8_str(scope, status_txt);
+    set_prop(scope, xs, "statusText", st_text.into());
     let rh = v8::Object::new(scope);
-    if !ctype.is_empty() {
+    if is_blob_url || !ctype.is_empty() {
         let ctv = v8_str(scope, &ctype);
         set_prop(scope, rh, "content-type", ctv.into());
     }
-    set_prop(scope, bag, "responseHeaders", rh.into());
-
-    let blen = get_prop(scope, bytes, "length")
+    let blen = get_prop(scope, eff_bytes, "length")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
+    if is_blob_url {
+        let cl_s = v8_str(scope, &(blen as usize).to_string());
+        set_prop(scope, rh, "content-length", cl_s.into());
+    }
+    if let Some(cr) = content_range_opt {
+        let cr_v = v8_str(scope, &cr);
+        set_prop(scope, rh, "content-range", cr_v.into());
+    }
+    set_prop(scope, bag, "responseHeaders", rh.into());
+
     let resp_rec = v8::Object::new(scope);
-    set_prop(scope, resp_rec, "status", s200.into());
+    set_prop(scope, resp_rec, "status", st_v.into());
     let extra = v8::Object::new(scope);
     let lv = v8::Number::new(scope, blen);
     let z = v8::Integer::new(scope, 0);
@@ -542,12 +627,18 @@ pub(super) fn apply_local_xhr(
         ],
     );
 
-    let text = decode_body_with_charset(scope, global, bytes.into(), &ctype);
+    let text = super::xhr_helpers_d1n::decode_xhr_bytes_with_bom_and_charset(
+        scope,
+        global,
+        eff_bytes.into(),
+        &ctype,
+        Some(bag),
+    );
     set_prop(scope, xs, "responseText", text.into());
-    let buf = call_method(scope, bytes, "slice", &[])
+    let buf = call_method(scope, eff_bytes, "slice", &[])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|u| get_prop(scope, u, "buffer"))
-        .unwrap_or_else(|| bytes.into());
+        .unwrap_or_else(|| eff_bytes.into());
     set_xhr_response_value(
         scope,
         global,
@@ -557,10 +648,12 @@ pub(super) fn apply_local_xhr(
         XhrResponseData {
             text,
             buf,
-            blob_part: bytes.into(),
+            blob_part: eff_bytes.into(),
             content_type: &ctype,
         },
     );
+    let f = v8::Boolean::new(scope, false);
+    set_prop(scope, bag, "sent", f.into());
     if is_async {
         set_ready_state(scope, global, xhr, 4);
         fire_xhr_event(scope, global, xhr, "load");
@@ -796,11 +889,20 @@ pub(super) fn send_sync_xhr(
             if blocked {
                 true
             } else {
+                let status_num_hdr = get_prop(tc, p, "status")
+                    .and_then(|v| v.int32_value(tc))
+                    .unwrap_or(0);
                 if let Some(st) = get_prop(tc, p, "status") {
                     set_prop(tc, xs, "status", st);
                 }
                 let emp = v8_str(tc, "");
-                set_prop(tc, xs, "statusText", emp.into());
+                let st_txt = super::fetch_helpers_d1j::resolve_fetch_status_text(
+                    tc,
+                    p,
+                    false,
+                    status_num_hdr,
+                );
+                set_prop(tc, xs, "statusText", st_txt);
                 let raw_rh = get_prop(tc, p, "headers")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     .unwrap_or_else(|| v8::Object::new(tc));
@@ -821,7 +923,13 @@ pub(super) fn send_sync_xhr(
                 let bytes = call_global(tc, global, "_base64ToUint8Array", &[b64])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                 if let Some(bo) = bytes.filter(|_| !tc.has_caught()) {
-                    let text = decode_body_with_charset(tc, global, bo.into(), &ct);
+                    let text = super::xhr_helpers_d1n::decode_xhr_bytes_with_bom_and_charset(
+                        tc,
+                        global,
+                        bo.into(),
+                        &ct,
+                        Some(bag),
+                    );
                     set_prop(tc, xs, "responseText", text.into());
                     let buf = call_method(tc, bo, "slice", &[])
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -863,17 +971,11 @@ pub(super) fn send_sync_xhr(
             true
         }
     };
+    let f = v8::Boolean::new(scope, false);
+    set_prop(scope, bag, "sent", f.into());
     if failed {
-        let z = v8::Integer::new(scope, 0);
-        let emp = v8_str(scope, "");
-        let eh = v8::Object::new(scope);
+        super::xhr_helpers_d1n::xhr_clear_response_fields(scope, global, xhr, bag);
         let s4 = v8::Integer::new(scope, 4);
-        set_prop(scope, xs, "status", z.into());
-        set_prop(scope, xs, "statusText", emp.into());
-        set_prop(scope, bag, "responseHeaders", eh.into());
-        set_prop(scope, xs, "responseText", emp.into());
-        set_prop(scope, xs, "response", emp.into());
-        set_prop(scope, xs, "responseURL", emp.into());
         set_prop(scope, xs, "readyState", s4.into());
         throw_dom_exception(
             scope,
@@ -1046,8 +1148,10 @@ pub(super) fn dispatch_xhr_upload_events(
     };
     let tv = v8::Boolean::new(scope, true);
     set_prop(scope, bag, "uploadActive", tv.into());
-    let computable = total > 0;
     let total_f = total as f64;
+    let total_v = v8::Number::new(scope, total_f);
+    set_prop(scope, bag, "uploadTotal", total_v.into());
+    let computable = total > 0;
     super::xhr_d1n::fire_xhr_progress_event(
         scope,
         global,
@@ -1057,62 +1161,7 @@ pub(super) fn dispatch_xhr_upload_events(
         total_f,
         computable,
     );
-    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
-        return false;
-    }
-    super::xhr_d1n::fire_xhr_progress_event(
-        scope, global, upload, "progress", total_f, total_f, computable,
-    );
-    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
-        return false;
-    }
-    super::xhr_d1n::fire_xhr_progress_event(
-        scope, global, upload, "load", total_f, total_f, computable,
-    );
-    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
-        return false;
-    }
-    super::xhr_d1n::fire_xhr_progress_event(
-        scope, global, upload, "loadend", total_f, total_f, computable,
-    );
-    let fv = v8::Boolean::new(scope, false);
-    set_prop(scope, bag, "uploadActive", fv.into());
     !get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-}
-
-pub(super) fn abort_xhr_upload_and_clear(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    xhr: Local<'_, v8::Object>,
-    bag: Local<'_, v8::Object>,
-) {
-    if let Some(xs) = super::xhr_d1n::lift_slot(scope, global, xhr) {
-        let z = v8::Integer::new(scope, 0);
-        let emp = v8_str(scope, "");
-        set_prop(scope, xs, "status", z.into());
-        set_prop(scope, xs, "statusText", emp.into());
-        set_prop(scope, xs, "responseText", emp.into());
-        set_prop(scope, xs, "responseURL", emp.into());
-        set_prop(scope, xs, "response", emp.into());
-    }
-    let eh = v8::Object::new(scope);
-    set_prop(scope, bag, "responseHeaders", eh.into());
-    let was_upload = get_prop(scope, bag, "uploadActive").is_some_and(|v| v.boolean_value(scope));
-    if was_upload {
-        let fv = v8::Boolean::new(scope, false);
-        set_prop(scope, bag, "uploadActive", fv.into());
-        if let Some(upload) = super::xhr_d1n::lift_slot(scope, global, xhr)
-            .and_then(|xs| get_prop(scope, xs, "upload"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            super::xhr_d1n::fire_xhr_progress_event(
-                scope, global, upload, "abort", 0.0, 0.0, false,
-            );
-            super::xhr_d1n::fire_xhr_progress_event(
-                scope, global, upload, "loadend", 0.0, 0.0, false,
-            );
-        }
-    }
 }
 
 pub(super) fn clone_headers_with_ct<'s>(
@@ -1162,21 +1211,6 @@ pub(super) fn xhr_set_with_credentials(
             global,
             "Failed to set the 'withCredentials' property on 'XMLHttpRequest': The value may only be set if the object's state is UNSENT or OPENED.",
             "InvalidStateError",
-        );
-        return;
-    }
-    let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
-    let is_worker_xhr =
-        super::v8_util::get_priv_bool(scope, xhr, super::v8_util::PRIV_XHR_IS_WORKER);
-    if !is_async
-        && !is_worker_xhr
-        && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
-    {
-        super::xhr_d1n::throw_dom_exception(
-            scope,
-            global,
-            "Failed to set the 'withCredentials' property on 'XMLHttpRequest': Synchronous requests from a document must not set withCredentials.",
-            "InvalidAccessError",
         );
         return;
     }
@@ -1236,13 +1270,23 @@ pub(super) fn set_xhr_response_value(
     let rtype = get_prop(scope, xhr, "responseType")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    let eff_ct = super::xhr_helpers_d1n::effective_xhr_mime(scope, bag, data.content_type);
+    if rtype.is_empty() || rtype == "document" {
+        let xml_doc =
+            super::xhr_helpers_d1n::parse_xhr_document(scope, global, data.text, &eff_ct, &rtype);
+        set_prop(scope, xs, "responseXML", xml_doc);
+        if rtype == "document" {
+            set_prop(scope, xs, "response", xml_doc);
+            return;
+        }
+    } else {
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        set_prop(scope, xs, "responseXML", nv);
+    }
     match rtype.as_str() {
         "json" => {
-            let parsed = {
-                v8::tc_scope!(let tc, scope);
-                v8::json::parse(tc, data.text)
-            };
-            let val: Local<v8::Value> = parsed.unwrap_or_else(|| v8::null(scope).into());
+            let val =
+                super::xhr_helpers_d1n::parse_xhr_json_utf8(scope, global, data.buf, data.text);
             set_prop(scope, xs, "response", val);
         }
         "arraybuffer" => {

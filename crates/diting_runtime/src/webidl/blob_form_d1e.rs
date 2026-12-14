@@ -802,7 +802,8 @@ unsafe extern "C" fn cb_blob_text(info: *const FunctionCallbackInfo) {
         return;
     }
     let bytes = read_blob_bytes(scope, this);
-    let decoded = String::from_utf8_lossy(&bytes);
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let decoded = String::from_utf8_lossy(slice);
     let s = v8_str(scope, &decoded);
     rv.set(promise_resolve(scope, s.into()));
 }

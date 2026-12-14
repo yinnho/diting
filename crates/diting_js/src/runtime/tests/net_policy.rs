@@ -1466,7 +1466,7 @@ async fn fetch_referrer_policy_reaches_the_wire() {
     let seen = captured.clone();
     std::thread::spawn(move || {
         use std::io::{Read, Write};
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (mut stream, _) = match listener.accept() {
                 Ok(s) => s,
                 Err(_) => break,
@@ -1496,7 +1496,8 @@ async fn fetch_referrer_policy_reaches_the_wire() {
                 await fetch(base + "/default");
                 await fetch(base + "/noref", { referrerPolicy: "no-referrer" });
                 await fetch(base + "/unsafe", { referrerPolicy: "unsafe-url" });
-                await fetch(base + "/explicit", { referrer: "http://other.example/deep" });
+                await fetch(base + "/explicit", { referrer: "http://example.com/custom/deep", referrerPolicy: "unsafe-url" });
+                await fetch(base + "/explicit-xo", { referrer: "http://other.example/deep" });
                 return "done";
             }"#
             .replace("PORT", &port.to_string())
@@ -1532,6 +1533,11 @@ async fn fetch_referrer_policy_reaches_the_wire() {
     );
     assert_eq!(
         referer_of("/explicit").as_deref(),
-        Some("http://other.example/")
+        Some("http://example.com/custom/deep")
+    );
+    // Fetch §5.4: cross-origin RequestInit.referrer is clamped to about:client.
+    assert_eq!(
+        referer_of("/explicit-xo").as_deref(),
+        Some("http://example.com/")
     );
 }

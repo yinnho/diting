@@ -84,7 +84,9 @@ fn sse_cors_allows_response(
 }
 
 pub(crate) enum SseInbound {
-    Open,
+    Open {
+        origin: String,
+    },
     Event {
         event_name: String,
         data: String,
@@ -94,7 +96,9 @@ pub(crate) enum SseInbound {
     Error {
         fatal: bool,
     },
-    Eof,
+    Eof {
+        retry_ms: Option<u64>,
+    },
 }
 
 impl SseInbound {
@@ -112,7 +116,9 @@ impl SseInbound {
 
     pub(crate) fn to_json(&self) -> String {
         match self {
-            SseInbound::Open => "{\"kind\":\"open\"}".to_string(),
+            SseInbound::Open { origin } => {
+                serde_json::json!({ "kind": "open", "origin": origin }).to_string()
+            }
             SseInbound::Event {
                 event_name,
                 data,
@@ -132,7 +138,10 @@ impl SseInbound {
             SseInbound::Error { fatal } => {
                 format!("{{\"kind\":\"error\",\"fatal\":{fatal}}}")
             }
-            SseInbound::Eof => "{\"kind\":\"eof\"}".to_string(),
+            SseInbound::Eof { retry_ms } => match retry_ms {
+                Some(ms) => serde_json::json!({ "kind": "eof", "retry": ms }).to_string(),
+                None => "{\"kind\":\"eof\"}".to_string(),
+            },
         }
     }
 }
@@ -568,6 +577,15 @@ pub(crate) async fn op_sse_open_body(
                         .await;
                         return;
                     }
+                    if with_credentials || same_origin {
+                        if let Some(jar) = cookie_jar.as_ref() {
+                            for val in r.headers().get_all(diting_net::wire::header::SET_COOKIE) {
+                                if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
+                                    jar.set_cookie(s, &cur_url);
+                                }
+                            }
+                        }
+                    }
                     if hop == SSE_MAX_REDIRECTS {
                         let _ = send_inbound(
                             &in_tx,
@@ -634,6 +652,15 @@ pub(crate) async fn op_sse_open_body(
                     .await;
                     return;
                 }
+                if with_credentials || same_origin {
+                    if let Some(jar) = cookie_jar.as_ref() {
+                        for val in r.headers().get_all(diting_net::wire::header::SET_COOKIE) {
+                            if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
+                                jar.set_cookie(s, &cur_url);
+                            }
+                        }
+                    }
+                }
                 break 'hop r;
             }
             return;
@@ -660,7 +687,17 @@ pub(crate) async fn op_sse_open_body(
             .await;
             return;
         }
-        if !send_inbound(&in_tx, &inbound_bytes_task, &mut abort_rx, SseInbound::Open).await {
+        let final_origin = cur_url.origin().ascii_serialization();
+        if !send_inbound(
+            &in_tx,
+            &inbound_bytes_task,
+            &mut abort_rx,
+            SseInbound::Open {
+                origin: final_origin,
+            },
+        )
+        .await
+        {
             return;
         }
         let mut resp = resp;
@@ -693,9 +730,15 @@ pub(crate) async fn op_sse_open_body(
                     }
                 }
                 Ok(None) => {
-                    let _ =
-                        send_inbound(&in_tx, &inbound_bytes_task, &mut abort_rx, SseInbound::Eof)
-                            .await;
+                    let _ = send_inbound(
+                        &in_tx,
+                        &inbound_bytes_task,
+                        &mut abort_rx,
+                        SseInbound::Eof {
+                            retry_ms: parser.retry_ms.take(),
+                        },
+                    )
+                    .await;
                     return;
                 }
                 Err(_) => {
@@ -743,7 +786,7 @@ pub(crate) async fn op_sse_next_body(gs_cell: SharedState, id: u64) -> String {
         }
         None => {
             gs_cell.borrow_mut().sse_registry.conns.remove(&id_u32);
-            SseInbound::Eof.to_json()
+            SseInbound::Eof { retry_ms: None }.to_json()
         }
     }
 }

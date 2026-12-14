@@ -985,6 +985,8 @@ unsafe extern "C" fn cb_rs_method(info: *const FunctionCallbackInfo) {
             let Some(writer) = call_method(scope, dest, "getWriter", &[]) else {
                 return;
             };
+            let tv_dist = v8::Boolean::new(scope, true);
+            rec.set_index(scope, 10, tv_dist.into());
             let (Some(pctor), Some(start_p)) = (
                 get_prop(scope, global, "Promise")
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok()),

@@ -64,89 +64,10 @@ fn form_encode<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     fd: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Uint8Array>, String)> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let boundary = format!("----ditingFormBoundary{ts:x}");
-    let mut out: Vec<u8> = Vec::new();
-    let iter = Local::<v8::Object>::try_from(call_method(scope, fd, "entries", &[])?).ok()?;
-    let dk = v8::String::new(scope, "done").unwrap();
-    let vk = v8::String::new(scope, "value").unwrap();
-    let bk = v8::String::new(scope, "_bytes").unwrap();
-    let nk = v8::String::new(scope, "name").unwrap();
-    let tk = v8::String::new(scope, "type").unwrap();
-    const MAX_FD_ENTRIES: usize = 65_536;
-    const MAX_FD_BYTES: usize = 128 * 1024 * 1024;
-    let mut entry_count = 0usize;
-    loop {
-        if (entry_count & 0x3ff) == 0 && scope.is_execution_terminating() {
-            return None;
-        }
-        if entry_count >= MAX_FD_ENTRIES || out.len() > MAX_FD_BYTES {
-            super::convert::throw_range_error(
-                scope,
-                "FormData serialization exceeds maximum supported limit.",
-            );
-            return None;
-        }
-        entry_count += 1;
-        let step = Local::<v8::Object>::try_from(call_method(scope, iter, "next", &[])?).ok()?;
-        if step
-            .get(scope, dk.into())
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
-            break;
-        }
-        let Some(pair) = step
-            .get(scope, vk.into())
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
-            continue;
-        };
-        let k_s = pair
-            .get_index(scope, 0)
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default()
-            .replace('"', "%22");
-        let val = pair
-            .get_index(scope, 1)
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        let file_bytes = Local::<v8::Object>::try_from(val)
-            .ok()
-            .and_then(|o| o.get(scope, bk.into()))
-            .filter(|v| v.is_uint8_array())
-            .and_then(|v| read_u8_vec(scope, v));
-        if let (Some(bytes), Ok(vo)) = (file_bytes, Local::<v8::Object>::try_from(val)) {
-            let fname = vo
-                .get(scope, nk.into())
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "blob".to_string())
-                .replace('"', "%22");
-            let ftype = vo
-                .get(scope, tk.into())
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-            out.extend_from_slice(
-                format!(
-                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{k_s}\"; filename=\"{fname}\"\r\nContent-Type: {ftype}\r\n\r\n"
-                )
-                .as_bytes(),
-            );
-            out.extend_from_slice(&bytes);
-            out.extend_from_slice(b"\r\n");
-        } else {
-            let vs = val.to_rust_string_lossy(scope);
-            out.extend_from_slice(
-                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k_s}\"\r\n\r\n{vs}\r\n")
-                    .as_bytes(),
-            );
-        }
-    }
-    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    let global = scope.get_current_context().global(scope);
+    let base_boundary = super::fetch_stream_d1l::make_boundary(scope, global);
+    let (out, boundary) =
+        super::fetch_helpers_d1j::serialize_formdata_multipart(scope, fd.into(), &base_boundary);
     Some((
         u8_from_slice(scope, &out),
         format!("multipart/form-data; boundary={boundary}"),
@@ -262,43 +183,73 @@ fn form_from_bytes<'s>(
 
     let delim = format!("--{boundary}");
     let delim_b = delim.as_bytes();
-    let mut parts: Vec<&[u8]> = Vec::new();
-    let mut cur = bytes;
-    while let Some(pos) = cur.windows(delim_b.len()).position(|w| w == delim_b) {
-        parts.push(&cur[..pos]);
-        cur = &cur[pos + delim_b.len()..];
-    }
-    parts.push(cur);
+    let Some(first_pos) = bytes.windows(delim_b.len()).position(|w| w == delim_b) else {
+        fail(scope, "Failed to parse multipart/form-data", None);
+        return None;
+    };
+    let mut cur = &bytes[first_pos + delim_b.len()..];
 
     let fk = v8::String::new(scope, "File").unwrap();
     let file_ctor = global
         .get(scope, fk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok());
 
-    for part_raw in parts.into_iter().skip(1) {
-        if part_raw.starts_with(b"--") {
-            break;
+    loop {
+        if let Some(after_close) = cur.strip_prefix(b"--") {
+            let tail = after_close.trim_ascii_start();
+            if tail.is_empty()
+                || after_close.starts_with(b"\r\n")
+                || after_close.starts_with(b" ")
+                || after_close.starts_with(b"\t")
+            {
+                break;
+            }
+            fail(scope, "Failed to parse multipart/form-data", None);
+            return None;
         }
-        let part = part_raw.strip_prefix(b"\r\n").unwrap_or(part_raw);
-        let Some(sep) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
-            continue;
+        // RFC 2046 / 7578 transport padding: only SP / HTAB allowed before CRLF.
+        let pad_len = cur.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+        cur = &cur[pad_len..];
+        let Some(after_crlf) = cur.strip_prefix(b"\r\n") else {
+            fail(scope, "Failed to parse multipart/form-data", None);
+            return None;
         };
-        let head = decode_utf8(&part[..sep]);
-        let mut content = &part[sep + 4..];
-        if let Some(stripped) = content.strip_suffix(b"\r\n") {
-            content = stripped;
+        cur = after_crlf;
+        let Some(sep) = cur.windows(4).position(|w| w == b"\r\n\r\n") else {
+            fail(scope, "Failed to parse multipart/form-data", None);
+            return None;
+        };
+        if sep == 0 {
+            fail(scope, "Failed to parse multipart/form-data", None);
+            return None;
         }
+        let head = decode_utf8(&cur[..sep]);
+        let body_start = &cur[sep + 4..];
+        let next_delim_pat = format!("\r\n--{boundary}");
+        let next_delim_b = next_delim_pat.as_bytes();
+        let Some(end_pos) = body_start
+            .windows(next_delim_b.len())
+            .position(|w| w == next_delim_b)
+        else {
+            fail(scope, "Failed to parse multipart/form-data", None);
+            return None;
+        };
+        let content = &body_start[..end_pos];
+        cur = &body_start[end_pos + next_delim_b.len()..];
         let cd_line = head
             .lines()
             .find(|l| l.to_ascii_lowercase().starts_with("content-disposition:"));
         let Some(cd) = cd_line else {
-            continue;
+            fail(scope, "Failed to parse multipart/form-data", None);
+            return None;
         };
         if !cd.to_ascii_lowercase().contains("form-data;") {
-            continue;
+            fail(scope, "Failed to parse multipart/form-data", None);
+            return None;
         }
         let Some(name) = extract_quoted_param(cd, "name") else {
-            continue;
+            fail(scope, "Failed to parse multipart/form-data", None);
+            return None;
         };
         let name_js: Local<v8::Value> = v8::String::new(scope, &name).unwrap().into();
         if let Some(fname) = extract_quoted_param(cd, "filename") {
@@ -385,6 +336,14 @@ pub(super) fn extract_body<'s>(
             fail(
                 scope,
                 "Cannot construct a body from a locked ReadableStream",
+                Some(pre),
+            );
+            return None;
+        }
+        if super::streams_d1k::is_rs_disturbed(scope, vo) {
+            fail(
+                scope,
+                "Cannot construct a body from a disturbed ReadableStream",
                 Some(pre),
             );
             return None;
@@ -946,16 +905,30 @@ unsafe extern "C" fn cb_body_drain_step(info: *const FunctionCallbackInfo) {
     let val = r
         .get(scope, vk.into())
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let chunk: Local<v8::Value> = if val.is_uint8_array() {
-        val
-    } else if val.is_array_buffer() || val.is_array_buffer_view() {
-        to_bytes_u8(scope, val).into()
-    } else {
-        let s = val.to_rust_string_lossy(scope);
-        encode_utf8(scope, &s).into()
-    };
+    if !val.is_uint8_array() {
+        let msg = v8::String::new(
+            scope,
+            "Failed to read body stream: chunk is not a Uint8Array.",
+        )
+        .unwrap();
+        let err = v8::Exception::type_error(scope, msg);
+        if let Some(reader) = state
+            .get_index(scope, 0)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, reader, "cancel", &[err]);
+        }
+        if let Some(rej_fn) = state
+            .get_index(scope, 3)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let u: Local<v8::Value> = v8::undefined(scope).into();
+            let _ = rej_fn.call(scope, u, &[err]);
+        }
+        return;
+    }
     let len = chunks.length();
-    chunks.set_index(scope, len, chunk);
+    chunks.set_index(scope, len, val);
     let Some(reader) = state
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())

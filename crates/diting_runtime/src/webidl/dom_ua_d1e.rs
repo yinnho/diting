@@ -942,6 +942,9 @@ unsafe extern "C" fn cb_revoke_object_url(info: *const FunctionCallbackInfo) {
     let mut allowed_local = true;
     if let Some(url_s) = url.to_string(scope) {
         let url_rust = url_s.to_rust_string_lossy(scope);
+        if url_rust.contains('#') {
+            allowed_local = false;
+        }
         let url_orig = crate::worker_bridge::extract_blob_url_origin(&url_rust);
         if !crate::worker_bridge::blob_access_allowed(&url_orig, "", &caller_origin, "") {
             allowed_local = false;

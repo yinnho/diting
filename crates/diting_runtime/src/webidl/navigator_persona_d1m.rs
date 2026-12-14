@@ -568,7 +568,12 @@ unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
                 set_prop(scope, init, "headers", hdrs.into());
             }
             let av = v8_str(scope, &abs_href);
-            if let Some(fp) = call_global(scope, global, "fetch", &[av.into(), init.into()]) {
+            let b_hint = v8_str(scope, "beacon");
+            set_prop(scope, global, "_initiatorHint", b_hint.into());
+            let fp_opt = call_global(scope, global, "fetch", &[av.into(), init.into()]);
+            let nv: Local<v8::Value> = v8::null(scope).into();
+            set_prop(scope, global, "_initiatorHint", nv);
+            if let Some(fp) = fp_opt {
                 if let Some(p) = promise_resolve(scope, global, fp) {
                     if let Ok(po) = Local::<v8::Object>::try_from(p) {
                         if let Some(cf) = get_prop(scope, po, "catch")

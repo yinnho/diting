@@ -169,6 +169,7 @@ pub(crate) fn cors_unsafe_request_header_names(
     headers: &std::collections::HashMap<String, String>,
 ) -> Vec<String> {
     let mut unsafe_names = Vec::new();
+    let mut safelisted_names = Vec::new();
     let mut safelist_value_size = 0usize;
 
     for (name, value) in headers {
@@ -177,19 +178,34 @@ pub(crate) fn cors_unsafe_request_header_names(
         if name.eq_ignore_ascii_case("origin") {
             continue;
         }
-        if is_cors_safelisted_request_header(name, value) {
+        let multi_safelist = name.eq_ignore_ascii_case("accept")
+            || name.eq_ignore_ascii_case("accept-language")
+            || name.eq_ignore_ascii_case("content-language");
+        if multi_safelist && value.contains(", ") {
+            let mut all_ok = true;
+            let mut part_bytes = 0usize;
+            for part in value.split(", ") {
+                if !is_cors_safelisted_request_header(name, part) {
+                    all_ok = false;
+                    break;
+                }
+                part_bytes = part_bytes.saturating_add(part.len());
+            }
+            if all_ok {
+                safelist_value_size = safelist_value_size.saturating_add(part_bytes);
+                safelisted_names.push(name.to_ascii_lowercase());
+            } else {
+                unsafe_names.push(name.to_ascii_lowercase());
+            }
+        } else if is_cors_safelisted_request_header(name, value) {
             safelist_value_size = safelist_value_size.saturating_add(value.len());
+            safelisted_names.push(name.to_ascii_lowercase());
         } else {
             unsafe_names.push(name.to_ascii_lowercase());
         }
     }
     if safelist_value_size > 1024 {
-        unsafe_names.extend(
-            headers
-                .iter()
-                .filter(|(name, value)| is_cors_safelisted_request_header(name, value))
-                .map(|(name, _)| name.to_ascii_lowercase()),
-        );
+        unsafe_names.extend(safelisted_names);
     }
     unsafe_names.sort_unstable();
     unsafe_names.dedup();
@@ -205,13 +221,146 @@ pub(crate) fn parse_cors_header_list<'a>(
         let value = value.to_str().ok()?;
         for item in value.split(',') {
             let item = item.trim_matches([' ', '\t']);
-            if item.is_empty() || !item.bytes().all(is_http_token_byte) {
+            if item.is_empty() {
+                continue;
+            }
+            if !item.bytes().all(is_http_token_byte) {
                 return None;
             }
             items.push(item);
         }
     }
     Some(items)
+}
+
+const PREFLIGHT_CACHE_CAP: usize = 512;
+const PREFLIGHT_DEFAULT_MAX_AGE_SECS: u64 = 5;
+const PREFLIGHT_MAX_AGE_CAP_SECS: u64 = 7200;
+
+#[derive(Default)]
+struct PreflightEntry {
+    methods: std::collections::HashMap<String, std::time::Instant>,
+    headers: std::collections::HashMap<String, std::time::Instant>,
+    wildcard_methods_until: Option<std::time::Instant>,
+    wildcard_headers_until: Option<std::time::Instant>,
+}
+
+/// Per-realm CORS preflight cache (Fetch §4.9), keyed by `(origin, credentialed, url)`.
+#[derive(Default)]
+pub(crate) struct CorsPreflightCache {
+    entries: std::collections::HashMap<(String, bool, String), PreflightEntry>,
+}
+
+impl CorsPreflightCache {
+    pub(crate) fn allows(
+        &self,
+        origin: &str,
+        credentialed: bool,
+        url: &str,
+        req_method: &diting_net::wire::Method,
+        unsafe_header_names: &[String],
+    ) -> bool {
+        let now = std::time::Instant::now();
+        let Some(entry) = self
+            .entries
+            .get(&(origin.to_string(), credentialed, url.to_string()))
+        else {
+            return false;
+        };
+        let method_ok = is_cors_safelisted_method(req_method)
+            || entry
+                .methods
+                .get(req_method.as_str())
+                .is_some_and(|exp| *exp > now)
+            || (!credentialed && entry.wildcard_methods_until.is_some_and(|exp| exp > now));
+        if !method_ok {
+            return false;
+        }
+        unsafe_header_names.iter().all(|h| {
+            entry.headers.get(h).is_some_and(|exp| *exp > now)
+                || (!credentialed
+                    && h != "authorization"
+                    && entry.wildcard_headers_until.is_some_and(|exp| exp > now))
+        })
+    }
+
+    pub(crate) fn clear_url(&mut self, origin: &str, credentialed: bool, url: &str) {
+        self.entries
+            .remove(&(origin.to_string(), credentialed, url.to_string()));
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        origin: &str,
+        credentialed: bool,
+        url: &str,
+        allowed_methods: &[&str],
+        allowed_headers: &[&str],
+        max_age_secs: u64,
+    ) {
+        let key = (origin.to_string(), credentialed, url.to_string());
+        if max_age_secs == 0 {
+            self.entries.remove(&key);
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.entries.len() >= PREFLIGHT_CACHE_CAP && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, e| {
+                e.methods.values().any(|t| *t > now)
+                    || e.headers.values().any(|t| *t > now)
+                    || e.wildcard_methods_until.is_some_and(|t| t > now)
+                    || e.wildcard_headers_until.is_some_and(|t| t > now)
+            });
+            if self.entries.len() >= PREFLIGHT_CACHE_CAP {
+                if let Some(evict) = self.entries.keys().next().cloned() {
+                    self.entries.remove(&evict);
+                }
+            }
+        }
+        let exp =
+            now + std::time::Duration::from_secs(max_age_secs.min(PREFLIGHT_MAX_AGE_CAP_SECS));
+        let entry = self.entries.entry(key).or_default();
+        for &m in allowed_methods {
+            if m == "*" {
+                if !credentialed {
+                    entry.wildcard_methods_until = Some(exp);
+                }
+            } else {
+                entry.methods.insert(m.to_string(), exp);
+            }
+        }
+        for &h in allowed_headers {
+            if h == "*" {
+                if !credentialed {
+                    entry.wildcard_headers_until = Some(exp);
+                }
+            } else {
+                entry.headers.insert(h.to_ascii_lowercase(), exp);
+            }
+        }
+    }
+}
+
+fn parse_preflight_max_age(headers: &diting_net::wire::header::HeaderMap) -> u64 {
+    let raw = combined_cors_header_value(headers, "access-control-max-age");
+    let trimmed = raw.trim_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return PREFLIGHT_DEFAULT_MAX_AGE_SECS;
+    }
+    if let Some(rest) = trimmed.strip_prefix('-') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return 0;
+        }
+        return PREFLIGHT_DEFAULT_MAX_AGE_SECS;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        trimmed
+            .parse::<u64>()
+            .unwrap_or(PREFLIGHT_MAX_AGE_CAP_SECS)
+            .min(PREFLIGHT_MAX_AGE_CAP_SECS)
+    } else {
+        PREFLIGHT_DEFAULT_MAX_AGE_SECS
+    }
 }
 
 pub(crate) fn preflight_allows_method(
@@ -276,11 +425,54 @@ pub(crate) async fn cors_preflight(
     req_method: &diting_net::wire::Method,
     unsafe_header_names: &[String],
 ) -> Result<(), deno_error::JsErrorBox> {
+    let credentialed = credentials == FetchCredentials::Include;
+    if !deps.cache_disabled {
+        if let Ok(cache) = deps.preflight_cache.lock() {
+            if cache.allows(
+                page_origin,
+                credentialed,
+                url,
+                req_method,
+                unsafe_header_names,
+            ) {
+                return Ok(());
+            }
+        }
+    }
     let (url, method, page_origin) = (url.to_string(), method.to_string(), page_origin.to_string());
+    let ua = match http_client.as_ref() {
+        Some(hc) => hc.user_agent.read().await.clone(),
+        None => diting_env::chrome_target::UA_DEFAULT.to_string(),
+    };
+    let referer_val = if !deps.document_url.is_empty() || deps.referrer_init != "about:client" {
+        url::Url::parse(&url).ok().map(|target| {
+            let doc = url::Url::parse(&deps.document_url).unwrap_or_else(|_| target.clone());
+            super::fetch_referer(&deps.referrer_policy, &deps.referrer_init, &doc, &target)
+        })
+    } else {
+        None
+    }
+    .filter(|s| !s.is_empty());
+    let fetch_init = url::Url::parse(&deps.document_url)
+        .ok()
+        .or_else(|| url::Url::parse(&page_origin).ok())
+        .unwrap_or_else(|| url::Url::parse("about:blank").unwrap());
+    let sec_fetch_site = url::Url::parse(&url)
+        .ok()
+        .map(|t| diting_net::site::sec_fetch_site(Some(&fetch_init), &t))
+        .unwrap_or("cross-site");
     let mut preflight_request = client
         .request(diting_net::wire::Method::OPTIONS, &url)
         .header("Origin", &page_origin)
-        .header("Access-Control-Request-Method", method.as_str());
+        .header("Access-Control-Request-Method", method.as_str())
+        .header("Accept", "*/*")
+        .header("User-Agent", ua.as_str())
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .header("Sec-Fetch-Site", sec_fetch_site);
+    if let Some(ref rf) = referer_val {
+        preflight_request = preflight_request.header("Referer", rf.as_str());
+    }
     if !unsafe_header_names.is_empty() {
         preflight_request = preflight_request.header(
             "Access-Control-Request-Headers",
@@ -291,6 +483,14 @@ pub(crate) async fn cors_preflight(
         std::collections::HashMap::new();
     preflight_headers.insert("Origin".to_string(), page_origin.clone());
     preflight_headers.insert("Access-Control-Request-Method".to_string(), method.clone());
+    preflight_headers.insert("Accept".to_string(), "*/*".to_string());
+    preflight_headers.insert("User-Agent".to_string(), ua);
+    preflight_headers.insert("Sec-Fetch-Mode".to_string(), "cors".to_string());
+    preflight_headers.insert("Sec-Fetch-Dest".to_string(), "empty".to_string());
+    preflight_headers.insert("Sec-Fetch-Site".to_string(), sec_fetch_site.to_string());
+    if let Some(rf) = referer_val {
+        preflight_headers.insert("Referer".to_string(), rf);
+    }
     if !unsafe_header_names.is_empty() {
         preflight_headers.insert(
             "Access-Control-Request-Headers".to_string(),
@@ -430,6 +630,19 @@ pub(crate) async fn cors_preflight(
             "CORS preflight did not allow request header '{}'",
             name
         )));
+    }
+    if !deps.cache_disabled {
+        let max_age = parse_preflight_max_age(&pf_headers);
+        if let Ok(mut cache) = deps.preflight_cache.lock() {
+            cache.record(
+                &page_origin,
+                credentialed,
+                &url,
+                &allowed_methods,
+                &allowed_headers,
+                max_age,
+            );
+        }
     }
     Ok(())
 }

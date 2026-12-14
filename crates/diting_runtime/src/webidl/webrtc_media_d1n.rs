@@ -788,6 +788,27 @@ use super::cache_match_d1n::{
     normalize_req, parse_cache_opts,
 };
 
+fn clone_req_without_signal<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    req: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(rc) =
+        get_prop(scope, global, "Request").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let init = v8::Object::new(scope);
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        set_prop(scope, init, "signal", nv);
+        v8::tc_scope!(let tc, scope);
+        if let Some(cloned) = rc.new_instance(tc, &[req.into(), init.into()]) {
+            if !tc.has_caught() {
+                return cloned;
+            }
+        }
+    }
+    req
+}
+
 fn clone_resp<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     res: Local<'s, v8::Value>,
@@ -938,7 +959,8 @@ unsafe extern "C" fn cb_cache_method(info: *const FunctionCallbackInfo) {
                     return;
                 }
                 let c = clone_resp(scope, res);
-                let entry = make_cache_entry(scope, qreq, c);
+                let stored_req = clone_req_without_signal(scope, global, qreq);
+                let entry = make_cache_entry(scope, stored_req, c);
                 let end = entries.length();
                 entries.set_index(scope, end, entry.into());
             }
@@ -981,14 +1003,16 @@ unsafe extern "C" fn cb_cache_method(info: *const FunctionCallbackInfo) {
             let mut oi = 0u32;
             if req_arg.is_undefined() {
                 for (_, sreq, _) in cache_entries_list(scope, entries) {
-                    out.set_index(scope, oi, sreq.into());
+                    let cloned_req = clone_req_without_signal(scope, global, sreq);
+                    out.set_index(scope, oi, cloned_req.into());
                     oi += 1;
                 }
             } else if let Some(qreq) = normalize_req(scope, global, req_arg) {
                 for (_, sreq, sres) in cache_entries_list(scope, entries) {
                     if let Ok(sres_obj) = Local::<v8::Object>::try_from(sres) {
                         if cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
-                            out.set_index(scope, oi, sreq.into());
+                            let cloned_req = clone_req_without_signal(scope, global, sreq);
+                            out.set_index(scope, oi, cloned_req.into());
                             oi += 1;
                         }
                     }

@@ -178,6 +178,25 @@ fn iframe_ancestor_origins_json(
         .unwrap_or_else(|| "[]".to_string())
 }
 
+fn wrap_text_plain_as_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    out.push_str("<!DOCTYPE html><html><head></head><body><pre>");
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str("</pre></body></html>");
+    out
+}
+
+fn is_plain_text_ct(ct_lc: &str) -> bool {
+    ct_lc.split(';').next().unwrap_or("").trim() == "text/plain"
+}
+
 fn has_non_fetch_iframe_scheme(url: &str) -> bool {
     let trimmed = url.trim_start();
     trimmed
@@ -342,6 +361,128 @@ pub(crate) fn load_iframe_request_impl(
             }
             Err(_) => {
                 finish_empty_iframe_load(scope, global, el, trimmed_url);
+            }
+        }
+        return;
+    }
+    if is_get
+        && trimmed_url
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"blob:"))
+    {
+        let (caller_origin, caller_part) = super::worker_d1m::context_partition_key(scope, global);
+        let base_no_frag = trimmed_url.split_once('#').map_or(trimmed_url, |(b, _)| b);
+        let snap_html: Option<String> = if let Some(entry) =
+            crate::worker_bridge::blob_registry_get_for_context(
+                scope,
+                trimmed_url,
+                &caller_origin,
+                &caller_part,
+            ) {
+            let ct_lc = entry.mime.to_ascii_lowercase();
+            let raw = String::from_utf8_lossy(&entry.bytes).into_owned();
+            let html = if is_plain_text_ct(&ct_lc) {
+                wrap_text_plain_as_html(&raw)
+            } else {
+                raw
+            };
+            let bu = v8_str(scope, base_no_frag);
+            let bh = v8_str(scope, &html);
+            def_own_hidden(scope, el, "_blobIframeSnapUrl", bu.into());
+            def_own_hidden(scope, el, "_blobIframeSnapHtml", bh.into());
+            Some(html)
+        } else if force {
+            let cached_u = get_prop(scope, el, "_blobIframeSnapUrl")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope));
+            if cached_u.as_deref() == Some(base_no_frag) {
+                get_prop(scope, el, "_blobIframeSnapHtml")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pack = v8::Array::new(scope, 4);
+        pack.set_index(scope, 0, el.into());
+        let sv = v8::Number::new(scope, seq);
+        pack.set_index(scope, 1, sv.into());
+        let uv = v8_str(scope, trimmed_url);
+        pack.set_index(scope, 2, uv.into());
+        let hv: Local<v8::Value> = match snap_html {
+            Some(h) => v8_str(scope, &h).into(),
+            None => v8::null(scope).into(),
+        };
+        pack.set_index(scope, 3, hv);
+        if let Some(cb) = v8::Function::builder(
+            |sc: &mut v8::PinScope<'_, '_>,
+             args: FunctionCallbackArguments<'_>,
+             _rv: ReturnValue<'_>| {
+                let global = sc.get_current_context().global(sc);
+                let inflight = get_prop(sc, global, "__diting_inflightIframes")
+                    .and_then(|v| v.number_value(sc))
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .unwrap_or(0.0);
+                set_num(
+                    sc,
+                    global,
+                    "__diting_inflightIframes",
+                    (inflight - 1.0).max(0.0),
+                );
+                let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
+                    return;
+                };
+                let Some(el) = arr
+                    .get_index(sc, 0)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    return;
+                };
+                let seq = arr
+                    .get_index(sc, 1)
+                    .and_then(|v| v.number_value(sc))
+                    .unwrap_or(-1.0);
+                let cur_seq = get_prop(sc, el, "_iframeLoadSeq")
+                    .and_then(|v| v.number_value(sc))
+                    .unwrap_or(-2.0);
+                if cur_seq != seq {
+                    return;
+                }
+                let fin_url = arr
+                    .get_index(sc, 2)
+                    .map(|v| v.to_rust_string_lossy(sc))
+                    .unwrap_or_default();
+                let html_v = arr.get_index(sc, 3);
+                if let Some(hv) = html_v.filter(|v| v.is_string()) {
+                    let html = hv.to_rust_string_lossy(sc);
+                    build_iframe_doc_win(sc, global, el, &html, &fin_url, false);
+                    let pwin =
+                        get_prop(sc, el, "_parentWin").unwrap_or_else(|| v8::undefined(sc).into());
+                    let _ = call_global(sc, global, "_registerIframe", &[el.into(), pwin]);
+                    let seq_v = v8::Number::new(sc, seq);
+                    let _ =
+                        call_global(sc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
+                } else {
+                    finish_empty_iframe_load(sc, global, el, &fin_url);
+                }
+            },
+        )
+        .data(pack.into())
+        .build(scope)
+        {
+            if let Some(st) = get_prop(scope, global, "setTimeout")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let cnt = get_prop(scope, global, "__diting_inflightIframes")
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .unwrap_or(0.0);
+                set_num(scope, global, "__diting_inflightIframes", cnt + 1.0);
+                let z = v8::Integer::new(scope, 0);
+                let _ = st.call(scope, global.into(), &[cb.into(), z.into()]);
             }
         }
         return;
@@ -583,7 +724,7 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
             finish_empty_iframe_load(scope, global, el, &fin_url);
             return;
         }
-        let html = parsed
+        let raw_html = parsed
             .and_then(|p| get_prop(scope, p, "body"))
             .filter(|v| v.is_string())
             .and_then(|v| v.to_string(scope))
@@ -600,6 +741,11 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
                     })
             })
             .unwrap_or_default();
+        let html = if is_plain_text_ct(&ct) {
+            wrap_text_plain_as_html(&raw_html)
+        } else {
+            raw_html
+        };
         build_iframe_doc_win(scope, global, el, &html, &fin_url, false);
         let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());
         let _ = call_global(scope, global, "_registerIframe", &[el.into(), pwin]);

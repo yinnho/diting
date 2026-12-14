@@ -156,12 +156,6 @@ fn form_url_encode(s: &str) -> String {
     out
 }
 
-fn esc_mp_attr(s: &str) -> String {
-    s.replace('\r', "%0D")
-        .replace('\n', "%0A")
-        .replace('"', "%22")
-}
-
 pub(super) fn resolve_url_against(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -473,26 +467,39 @@ fn navigate_form_submit(
     let entries = collect_submit_entries(scope, global, el, sub_obj);
 
     if method == "POST" && enctype == "multipart/form-data" {
+        let charset = super::form_data_d1e::resolve_form_charset(
+            el_get_attr(scope, el, "accept-charset").as_deref(),
+        );
         let boundary = "----DitingFormBoundary7ee7f336d2";
         let mut body: Vec<u8> = Vec::new();
         for entry in entries {
             match entry {
                 SubmitEntry::File(name, file) => {
-                    let fname = get_prop(scope, file, "name")
+                    let fname_raw = get_prop(scope, file, "name")
                         .and_then(|v| v.to_string(scope))
-                        .map(|s| esc_mp_attr(&s.to_rust_string_lossy(scope)))
+                        .map(|s| s.to_rust_string_lossy(scope))
                         .unwrap_or_default();
+                    let name_norm = super::form_data_d1e::normalize_form_crlf(&name);
+                    let name_enc = super::form_data_d1e::esc_mp_bytes(
+                        &super::form_data_d1e::encode_form_bytes(&name_norm, charset),
+                    );
+                    let fname_enc = super::form_data_d1e::esc_mp_bytes(
+                        &super::form_data_d1e::encode_form_bytes(&fname_raw, charset),
+                    );
                     let ctype = get_prop(scope, file, "type")
                         .filter(|v| v.boolean_value(scope))
                         .and_then(|v| v.to_string(scope))
                         .map(|s| s.to_rust_string_lossy(scope))
                         .unwrap_or_else(|| "application/octet-stream".to_string());
                     body.extend_from_slice(
-                        format!(
-                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{fname}\"\r\nContent-Type: {ctype}\r\n\r\n",
-                            esc_mp_attr(&name)
-                        )
-                        .as_bytes(),
+                        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"")
+                            .as_bytes(),
+                    );
+                    body.extend_from_slice(&name_enc);
+                    body.extend_from_slice(b"\"; filename=\"");
+                    body.extend_from_slice(&fname_enc);
+                    body.extend_from_slice(
+                        format!("\"\r\nContent-Type: {ctype}\r\n\r\n").as_bytes(),
                     );
                     if let Some(u8a) = get_prop(scope, file, "_bytes")
                         .and_then(|v| Local::<v8::Uint8Array>::try_from(v).ok())
@@ -504,13 +511,24 @@ fn navigate_form_submit(
                     body.extend_from_slice(b"\r\n");
                 }
                 SubmitEntry::Text(name, val) => {
-                    body.extend_from_slice(
-                        format!(
-                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{val}\r\n",
-                            esc_mp_attr(&name)
-                        )
-                        .as_bytes(),
+                    let eff_val = if name == "_charset_" && val.is_empty() {
+                        charset.to_string()
+                    } else {
+                        super::form_data_d1e::normalize_form_crlf(&val)
+                    };
+                    let name_norm = super::form_data_d1e::normalize_form_crlf(&name);
+                    let name_enc = super::form_data_d1e::esc_mp_bytes(
+                        &super::form_data_d1e::encode_form_bytes(&name_norm, charset),
                     );
+                    let val_enc = super::form_data_d1e::encode_form_bytes(&eff_val, charset);
+                    body.extend_from_slice(
+                        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"")
+                            .as_bytes(),
+                    );
+                    body.extend_from_slice(&name_enc);
+                    body.extend_from_slice(b"\"\r\n\r\n");
+                    body.extend_from_slice(&val_enc);
+                    body.extend_from_slice(b"\r\n");
                 }
             }
         }

@@ -205,6 +205,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         storage::op_get_cookies_for(),
         storage::op_set_cookie(),
         storage::op_set_cookie_for(),
+        storage::op_storage_epoch(),
         storage::op_storage_read(),
         storage::op_storage_write(),
         storage::op_idb_read(),

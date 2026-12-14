@@ -83,6 +83,7 @@ pub(super) struct FetchRequestInit {
     pub(super) document_url: String,
     pub(super) intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
     pub(super) cache_disabled: bool,
+    pub(super) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
 }
 
 /// Shared front half of op_fetch_url and op_fetch_url_sync: the SSRF gate,
@@ -211,6 +212,7 @@ pub(super) fn gather_fetch_parts(
                 None
             },
             cache_disabled: gs.cache_disabled.get(),
+            preflight_cache: Arc::clone(&gs.preflight_cache),
         };
         (init, blocked_pattern)
     };
@@ -544,6 +546,7 @@ pub(crate) async fn op_fetch_url_body(
         document_url,
         intercept_tx,
         cache_disabled,
+        preflight_cache,
     } = init;
 
     let mut url = url;
@@ -557,6 +560,8 @@ pub(crate) async fn op_fetch_url_body(
         serde_json::from_str(&headers_json).unwrap_or_default();
     take_header_ci(&mut custom_headers, "__diting_body_b64");
     take_header_ci(&mut custom_headers, "__diting_sync_timeout_ms");
+    let force_preflight =
+        take_header_ci(&mut custom_headers, "__diting_force_preflight").as_deref() == Some("1");
     let preload_dest = take_header_ci(&mut custom_headers, "__diting_preload_dest");
     let custom_rt = take_header_ci(&mut custom_headers, "__diting_resource_type");
     let fetch_rt = custom_rt.as_deref().unwrap_or("Fetch");
@@ -750,6 +755,8 @@ pub(crate) async fn op_fetch_url_body(
         base_custom_headers,
         hop_headers_replaced,
         cache_disabled,
+        preflight_cache,
+        force_preflight,
     };
 
     let mut outcome = match fetch_url_walk(&mut deps).await {
@@ -1200,6 +1207,7 @@ pub(super) fn op_fetch_url_sync(
         document_url,
         intercept_tx,
         cache_disabled,
+        preflight_cache,
     } = init;
     let body_bytes = if body_is_base64 {
         BASE64.decode(&body).unwrap_or_default()
@@ -1209,6 +1217,8 @@ pub(super) fn op_fetch_url_sync(
     let mut custom_headers: std::collections::HashMap<String, String> =
         serde_json::from_str(&headers_json).unwrap_or_default();
     take_header_ci(&mut custom_headers, "__diting_body_b64");
+    let force_preflight =
+        take_header_ci(&mut custom_headers, "__diting_force_preflight").as_deref() == Some("1");
     take_header_ci(&mut custom_headers, "__diting_preload_dest");
     take_header_ci(&mut custom_headers, "__diting_resource_type");
     take_header_ci(&mut custom_headers, "__diting_sw_hop");
@@ -1282,6 +1292,8 @@ pub(super) fn op_fetch_url_sync(
         base_custom_headers,
         hop_headers_replaced: false,
         cache_disabled,
+        preflight_cache,
+        force_preflight,
     };
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1456,40 +1468,4 @@ pub(super) fn op_fetch_url_sync(
         }
     }
     Ok(outcome.json)
-}
-
-/// Forward a completed scripted fetch response to passive `CallbackRegistry`
-/// observers (`page.on_response`).
-pub(super) async fn notify_response_callbacks(
-    cbs: &diting_net::CallbackRegistry,
-    current_url: &str,
-    method: &str,
-    status: u16,
-    resp_headers: &std::collections::HashMap<String, String>,
-    event_request_headers: &std::collections::HashMap<String, String>,
-    resp_bytes: &[u8],
-) {
-    if !cbs.has_response_callbacks().await {
-        return;
-    }
-    let resp_url =
-        url::Url::parse(current_url).unwrap_or_else(|_| url::Url::parse("about:blank").unwrap());
-    let info = diting_net::RequestInfo {
-        url: resp_url.clone(),
-        method: method.to_string(),
-        headers: resp_headers.clone(),
-        resource_type: diting_net::ResourceType::Fetch,
-    };
-    let net_resp = diting_net::Response {
-        url: resp_url,
-        status,
-        headers: resp_headers.clone(),
-        body: resp_bytes.to_vec(),
-        redirected_from: Vec::new(),
-        redirect_hops: Vec::new(),
-        request_headers: event_request_headers.clone(),
-        from_cache: false,
-        via_proxy: false,
-    };
-    cbs.fire_response(&info, &net_resp).await;
 }

@@ -119,7 +119,13 @@ pub(super) fn parse_url<'s>(
     s: &str,
     pre: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let base = doc_base(scope);
+    let global = scope.get_current_context().global(scope);
+    let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global);
+    let base = if inc.is_some() {
+        super::iframe_nav_d1n::window_base_url(scope, global, inc)
+    } else {
+        doc_base(scope)
+    };
     let res = {
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let mut tc = tc.init();
@@ -605,6 +611,15 @@ unsafe extern "C" fn cb_body_clone(info: *const FunctionCallbackInfo) {
         ns.set(scope, rk.into(), new_rec.into());
         if let Some(wm) = ctx_obj(scope, fctx, 0) {
             wm_set(scope, wm, c.into(), ns.into());
+        }
+        let snap_k = v8::String::new(scope, "_blobSnap").unwrap();
+        if let Some(sv) = args
+            .this()
+            .get(scope, snap_k.into())
+            .filter(|v| v.is_object())
+        {
+            let _ =
+                c.define_own_property(scope, snap_k.into(), sv, v8::PropertyAttribute::DONT_ENUM);
         }
         ReturnValue::from_function_callback_info(info).set(c.into());
     }

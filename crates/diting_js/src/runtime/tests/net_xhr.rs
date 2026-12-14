@@ -1235,3 +1235,117 @@ async fn test_xhr_open_encodes_query_in_document_charset() {
             .unwrap();
     assert_eq!(v, "/q?%C3%FB=%D6%B5 /q?%E5%90%8D=1#名 /q?a=b /path名?x=1");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn phase3_xhr_state_machine_responsexml_override_mime_and_blob_range() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. abort() in OPENED (before send) preserves OPENED and fires no events.
+                const x1 = new XMLHttpRequest();
+                let x1Events = 0;
+                x1.open('GET', 'data:text/plain,ok');
+                x1.onreadystatechange = () => x1Events++;
+                x1.onabort = () => x1Events++;
+                x1.abort();
+                const openAfterAbortRs = x1.readyState;
+
+                // 2. WebIDL send() validates body conversion before GET/HEAD body ignoring.
+                const x2 = new XMLHttpRequest();
+                x2.open('GET', 'data:text/plain,ok', false);
+                let badBodyErr = '';
+                try { x2.send({ toString() { return document; } }); } catch (e) { badBodyErr = e.name; }
+                let symBodyErr = '';
+                try { x2.send(Symbol('x')); } catch (e) { symBodyErr = e.name; }
+
+                // 3. overrideMimeType('bogus') keeps response charset but nulls responseXML.
+                const x3 = new XMLHttpRequest();
+                x3.open('GET', 'data:text/xml;charset=windows-1252,%3Cx%3E%FF%3C/x%3E', false);
+                x3.overrideMimeType('bogus');
+                x3.send();
+                const bogusText = x3.responseText;
+                const bogusXmlNull = x3.responseXML === null;
+
+                // 4. Non-well-formed XML (&amp without ';', invalid <!CDATA[...]) -> responseXML null;
+                //    well-formed XML -> Document with documentElement 'x'.
+                const xGood = new XMLHttpRequest();
+                xGood.open('GET', 'data:text/xml,%3Cx/%3E', false);
+                xGood.send();
+                const goodTag = xGood.responseXML && xGood.responseXML.documentElement
+                    ? xGood.responseXML.documentElement.tagName
+                    : null;
+                const xBadAmp = new XMLHttpRequest();
+                xBadAmp.open('GET', 'data:text/xml,%3Cx%3E%26amp%3C/x%3E', false);
+                xBadAmp.send();
+                const badAmpNull = xBadAmp.responseXML === null;
+                const xBadCdata = new XMLHttpRequest();
+                xBadCdata.open('GET', 'data:text/xml,%3Cx%3E%3C!CDATA%5Ba%5D%5D%3E%3C/x%3E', false);
+                xBadCdata.send();
+                const badCdataNull = xBadCdata.responseXML === null;
+
+                // 5. responseText / responseXML getters throw InvalidStateError on mismatched responseType.
+                const xType = new XMLHttpRequest();
+                xType.open('GET', 'data:text/plain,hi');
+                xType.responseType = 'arraybuffer';
+                let rtErr = '';
+                let rxErr = '';
+                try { void xType.responseText; } catch (e) { rtErr = e.name; }
+                try { void xType.responseXML; } catch (e) { rxErr = e.name; }
+
+                // 6. blob: Range 206 Partial Content + invalid Range -> NetworkError.
+                const bu = URL.createObjectURL(new Blob(['0123456789'], { type: 'text/plain' }));
+                const xr = new XMLHttpRequest();
+                xr.open('GET', bu, false);
+                xr.setRequestHeader('Range', 'bytes = 2-5');
+                xr.send();
+                const range206 = [xr.status, xr.responseText, xr.getResponseHeader('content-range')];
+                const xBadRange = new XMLHttpRequest();
+                xBadRange.open('GET', bu, false);
+                xBadRange.setRequestHeader('Range', 'bytes=50-60');
+                let badRangeErr = '';
+                try { xBadRange.send(); } catch (e) { badRangeErr = e.name; }
+                URL.revokeObjectURL(bu);
+
+                return {
+                    openAfterAbortRs,
+                    x1Events,
+                    badBodyErr,
+                    symBodyErr,
+                    bogusText,
+                    bogusXmlNull,
+                    goodTag,
+                    badAmpNull,
+                    badCdataNull,
+                    rtErr,
+                    rxErr,
+                    range206,
+                    badRangeErr,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = out.value.unwrap();
+    assert_eq!(v["openAfterAbortRs"], 1, "{v}");
+    assert_eq!(v["x1Events"], 0, "{v}");
+    assert_eq!(v["badBodyErr"], "TypeError", "{v}");
+    assert_eq!(v["symBodyErr"], "TypeError", "{v}");
+    assert_eq!(v["bogusText"], "<x>ÿ</x>", "{v}");
+    assert_eq!(v["bogusXmlNull"], true, "{v}");
+    assert_eq!(v["goodTag"], "x", "{v}");
+    assert_eq!(v["badAmpNull"], true, "{v}");
+    assert_eq!(v["badCdataNull"], true, "{v}");
+    assert_eq!(v["rtErr"], "InvalidStateError", "{v}");
+    assert_eq!(v["rxErr"], "InvalidStateError", "{v}");
+    assert_eq!(
+        v["range206"],
+        serde_json::json!([206, "2345", "bytes 2-5/10"]),
+        "{v}"
+    );
+    assert_eq!(v["badRangeErr"], "NetworkError", "{v}");
+}

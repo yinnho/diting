@@ -142,26 +142,6 @@ pub(crate) fn percent_decode_to_bytes(s: &str) -> Vec<u8> {
     out
 }
 
-fn is_valid_b64_payload(s: &str) -> bool {
-    let mut eq_seen = 0usize;
-    for b in s.bytes() {
-        if b == b'=' {
-            eq_seen += 1;
-            if eq_seen > 2 {
-                return false;
-            }
-        } else {
-            if eq_seen > 0 {
-                return false;
-            }
-            if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 pub(super) fn vec_to_u8_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: &[u8],
@@ -502,6 +482,138 @@ unsafe extern "C" fn cb_install_wasm_streaming(info: *const FunctionCallbackInfo
     do_install_wasm_streaming_fallback(scope, global, slot);
 }
 
+fn parse_data_url_mime(raw_meta: &str) -> (String, bool) {
+    let mut trimmed = raw_meta.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    let mut is_b64 = false;
+    if let Some(semi) = trimmed.rfind(';') {
+        let tail = trimmed[semi + 1..].trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if tail.eq_ignore_ascii_case("base64") {
+            is_b64 = true;
+            trimmed = &trimmed[..semi];
+        }
+    }
+    let normalized = if trimmed.starts_with(';') {
+        format!("text/plain{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    if normalized.is_empty() {
+        return ("text/plain;charset=US-ASCII".to_string(), is_b64);
+    }
+    let mut parts = normalized.split(';');
+    let essence = parts.next().unwrap_or("").trim_matches([' ', '\t']);
+    let valid_essence = essence.split_once('/').is_some_and(|(ty, sub)| {
+        !ty.is_empty()
+            && !sub.is_empty()
+            && super::headers_api::is_http_token(ty)
+            && super::headers_api::is_http_token(sub)
+    });
+    if !valid_essence {
+        return ("text/plain;charset=US-ASCII".to_string(), is_b64);
+    }
+    let mut out = essence.to_ascii_lowercase();
+    let mut seen_params: Vec<String> = Vec::new();
+    for raw_param in parts {
+        let p = raw_param.trim_matches([' ', '\t']);
+        let Some((k, v)) = p.split_once('=') else {
+            continue;
+        };
+        let k_lc = k.to_ascii_lowercase();
+        if k_lc.is_empty() || !super::headers_api::is_http_token(&k_lc) {
+            continue;
+        }
+        let v_trimmed = v.trim_end_matches([' ', '\t']);
+        if v_trimmed.is_empty() || seen_params.iter().any(|s| s == &k_lc) {
+            continue;
+        }
+        seen_params.push(k_lc.clone());
+        let val_out = if let Some(rest) = v_trimmed.strip_prefix('"') {
+            let mut unquoted = String::new();
+            let mut chars = rest.chars();
+            let mut esc = false;
+            for ch in chars.by_ref() {
+                if esc {
+                    unquoted.push(ch);
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    unquoted.push(ch);
+                }
+            }
+            if esc {
+                unquoted.push('\\');
+            }
+            if !unquoted.is_empty() && super::headers_api::is_http_token(&unquoted) {
+                unquoted
+            } else {
+                let mut q = String::with_capacity(unquoted.len() + 2);
+                q.push('"');
+                for ch in unquoted.chars() {
+                    if ch == '"' || ch == '\\' {
+                        q.push('\\');
+                    }
+                    q.push(ch);
+                }
+                q.push('"');
+                q
+            }
+        } else if super::headers_api::is_http_token(v_trimmed) {
+            v_trimmed.to_string()
+        } else {
+            let mut q = String::with_capacity(v_trimmed.len() + 2);
+            q.push('"');
+            for ch in v_trimmed.chars() {
+                if ch == '"' || ch == '\\' {
+                    q.push('\\');
+                }
+                q.push(ch);
+            }
+            q.push('"');
+            q
+        };
+        out.push(';');
+        out.push_str(&k_lc);
+        out.push('=');
+        out.push_str(&val_out);
+    }
+    (out, is_b64)
+}
+
+fn forgiving_base64_decode(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut cleaned: Vec<u8> = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        if matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
+            continue;
+        }
+        cleaned.push(b);
+    }
+    if cleaned.len().is_multiple_of(4) {
+        if cleaned.ends_with(b"==") {
+            cleaned.truncate(cleaned.len() - 2);
+        } else if cleaned.ends_with(b"=") {
+            cleaned.truncate(cleaned.len() - 1);
+        }
+    }
+    if cleaned.len() % 4 == 1 {
+        return None;
+    }
+    if !cleaned
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return None;
+    }
+    let rem = cleaned.len() % 4;
+    if rem != 0 {
+        cleaned.resize(cleaned.len() + (4 - rem), b'=');
+    }
+    let s = std::str::from_utf8(&cleaned).ok()?;
+    Some(decode_base64_clean(s))
+}
+
 unsafe extern "C" fn cb_data_url_bytes(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -509,41 +621,23 @@ unsafe extern "C" fn cb_data_url_bytes(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let url = args.get(0).to_rust_string_lossy(scope);
-    let Some(comma) = url.find(',') else {
+    let no_frag = url.split('#').next().unwrap_or(&url);
+    let Some(comma) = no_frag.find(',') else {
         throw_type_error(scope, "Invalid data: URL");
         return;
     };
-    let meta = url.get(5..comma).unwrap_or("").to_ascii_lowercase();
-    let mut parts: Vec<&str> = meta.split(';').collect();
-    let is_b64 = parts.last().copied() == Some("base64");
-    if is_b64 {
-        parts.pop();
-    }
-    let joined = parts.join(";");
-    let mime = if joined.is_empty() {
-        "text/plain;charset=us-ascii".to_string()
-    } else {
-        joined
-    };
-    let payload = &url[comma + 1..];
+    let raw_meta = no_frag.get(5..comma).unwrap_or("");
+    let (mime, is_b64) = parse_data_url_mime(raw_meta);
+    let payload = &no_frag[comma + 1..];
+    let decoded_payload = percent_decode_to_bytes(payload);
     let bytes = if is_b64 {
-        let encoded: String = payload
-            .chars()
-            .filter(|c| !matches!(c, '\r' | '\n' | '\t' | '\x0c' | ' '))
-            .collect();
-        let rem = encoded.len() % 4;
-        if rem == 1 || !is_valid_b64_payload(&encoded) {
+        let Some(b) = forgiving_base64_decode(&decoded_payload) else {
             throw_type_error(scope, "Invalid data: URL base64 payload");
             return;
-        }
-        let padded = if rem != 0 {
-            format!("{encoded}{}", "=".repeat(4 - rem))
-        } else {
-            encoded
         };
-        decode_base64_clean(&padded)
+        b
     } else {
-        percent_decode_to_bytes(payload)
+        decoded_payload
     };
     let out = v8::Object::new(scope);
     let b_arr = vec_to_u8_array(scope, &bytes);
@@ -1216,16 +1310,57 @@ pub(super) fn filter_fetch_response_headers<'s>(
         let lower = key_str.to_ascii_lowercase();
         if cors_tainted && lower == "access-control-expose-headers" {
             let expose_val = val.to_rust_string_lossy(scope);
+            let mut valid = true;
+            let mut parsed: Vec<String> = Vec::new();
+            let mut saw_wildcard = false;
             for tok in expose_val.split(',') {
-                let name = tok.trim_matches([' ', '\t']).to_ascii_lowercase();
-                if name.is_empty() {
+                let raw = tok.trim_matches([' ', '\t']);
+                if raw.is_empty() {
                     continue;
                 }
-                if name == "*" && !credentials_include {
-                    wildcard = true;
-                } else if !exposed_extra.contains(&name) {
-                    exposed_extra.push(name);
+                let is_tchar = |b: u8| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(
+                            b,
+                            b'!' | b'#'
+                                | b'$'
+                                | b'%'
+                                | b'&'
+                                | b'\''
+                                | b'*'
+                                | b'+'
+                                | b'-'
+                                | b'.'
+                                | b'^'
+                                | b'_'
+                                | b'`'
+                                | b'|'
+                                | b'~'
+                        )
+                };
+                if !raw.bytes().all(is_tchar) {
+                    valid = false;
+                    break;
                 }
+                let name = raw.to_ascii_lowercase();
+                if name == "*" && !credentials_include {
+                    saw_wildcard = true;
+                } else if !parsed.contains(&name) {
+                    parsed.push(name);
+                }
+            }
+            if valid {
+                if saw_wildcard {
+                    wildcard = true;
+                }
+                for name in parsed {
+                    if !exposed_extra.contains(&name) {
+                        exposed_extra.push(name);
+                    }
+                }
+            } else {
+                exposed_extra.clear();
+                wildcard = false;
             }
         }
         entries.push((key_str, lower, val));

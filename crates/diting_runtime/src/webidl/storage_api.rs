@@ -119,6 +119,23 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
         return;
     };
     let orig_v: Local<v8::Value> = v8::String::new(tc, &skey).unwrap().into();
+    let cur_epoch = call_method(tc, ops, "op_storage_epoch", &[])
+        .and_then(|v| v.number_value(tc))
+        .unwrap_or(0.0);
+    let epochs_map = storage_ctx_array(tc, global)
+        .and_then(|ctx| ctx.get_index(tc, 5))
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok());
+    if cur_epoch > 0.0 {
+        if let Some(em) = epochs_map {
+            if em
+                .get(tc, orig_v)
+                .and_then(|v| v.number_value(tc))
+                .is_some_and(|e| e == cur_epoch)
+            {
+                return;
+            }
+        }
+    }
     let Some(raw) = call_method(tc, ops, "op_storage_read", &[orig_v]) else {
         return;
     };
@@ -148,6 +165,12 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
                     let _ = data.set(tc, k, v);
                 }
             }
+        }
+    }
+    if cur_epoch > 0.0 {
+        if let Some(em) = epochs_map {
+            let ev = v8::Number::new(tc, cur_epoch);
+            let _ = em.set(tc, orig_v, ev.into());
         }
     }
 }
@@ -191,21 +214,47 @@ fn storage_flush(
         return;
     };
     let orig_v: Local<v8::Value> = v8::String::new(tc, &skey).unwrap().into();
-    let _ = call_method(tc, ops, "op_storage_write", &[orig_v, json.into()]);
+    if let Some(next_ep) = call_method(tc, ops, "op_storage_write", &[orig_v, json.into()])
+        .and_then(|v| v.number_value(tc))
+        .filter(|&n| n > 0.0)
+    {
+        if let Some(em) = storage_ctx_array(tc, global)
+            .and_then(|ctx| ctx.get_index(tc, 5))
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        {
+            let ev = v8::Number::new(tc, next_ep);
+            let _ = em.set(tc, orig_v, ev.into());
+        }
+    }
+}
+
+fn dom_v8_string<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    v: Local<'s, v8::Value>,
+    ctx: &str,
+) -> Option<Local<'s, v8::String>> {
+    if v.is_symbol() {
+        fail(
+            scope,
+            "Cannot convert a Symbol value to a string",
+            Some(ctx),
+        );
+        return None;
+    }
+    v.to_string(scope)
 }
 
 fn storage_get_item_inner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     backing: Local<'_, v8::Array>,
-    key: &str,
+    key: Local<'_, v8::String>,
 ) -> Local<'s, v8::Value> {
     storage_ensure_loaded(scope, backing);
     let Some((_, data)) = storage_backing_parts(scope, backing) else {
         return v8::null(scope).into();
     };
-    let k = v8::String::new(scope, key).unwrap();
-    if data.has_own_property(scope, k.into()).unwrap_or(false) {
-        data.get(scope, k.into())
+    if data.has_own_property(scope, key.into()).unwrap_or(false) {
+        data.get(scope, key.into())
             .unwrap_or_else(|| v8::null(scope).into())
     } else {
         v8::null(scope).into()
@@ -215,19 +264,16 @@ fn storage_get_item_inner<'s>(
 fn storage_set_item_inner(
     scope: &mut v8::PinScope<'_, '_>,
     backing: Local<v8::Array>,
-    key: &str,
-    val: &str,
+    k: Local<v8::String>,
+    v: Local<v8::String>,
 ) -> bool {
     storage_ensure_loaded(scope, backing);
     let Some((persistent, data)) = storage_backing_parts(scope, backing) else {
         return false;
     };
-    let new_bytes = key
-        .encode_utf16()
-        .count()
-        .saturating_add(val.encode_utf16().count())
-        .saturating_mul(2);
-    let used_other = storage_used_bytes_excluding(scope, data, key);
+    let new_bytes = k.length().saturating_add(v.length()).saturating_mul(2);
+    let used_other = storage_used_bytes_excluding(scope, data, k);
+    let key = k.to_rust_string_lossy(scope);
     if used_other.saturating_add(new_bytes) > STORAGE_QUOTA_BYTES {
         let msg = format!(
             "Failed to execute 'setItem' on 'Storage': Setting the value of '{key}' exceeded the quota."
@@ -236,27 +282,22 @@ fn storage_set_item_inner(
         scope.throw_exception(exc);
         return false;
     }
-    let k = v8::String::new(scope, key).unwrap();
     let had = data.has_own_property(scope, k.into()).unwrap_or(false);
-    let old = if had {
-        data.get(scope, k.into())
-            .map(|v| v.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    if had && old.as_deref() == Some(val) {
+    let old_v = if had { data.get(scope, k.into()) } else { None };
+    if had && old_v.is_some_and(|ov| ov.strict_equals(v.into())) {
         return true;
     }
-    let v = v8::String::new(scope, val).unwrap();
+    let old = old_v.map(|ov| ov.to_rust_string_lossy(scope));
+    let val = v.to_rust_string_lossy(scope);
     let _ = data.set(scope, k.into(), v.into());
-    storage_flush(scope, backing, persistent, "set", Some(key), Some(val));
+    storage_flush(scope, backing, persistent, "set", Some(&key), Some(&val));
     storage_notify(
         scope,
         backing,
         persistent,
-        Some(key),
+        Some(&key),
         old.as_deref(),
-        Some(val),
+        Some(&val),
     );
     true
 }
@@ -264,22 +305,22 @@ fn storage_set_item_inner(
 fn storage_remove_item_inner(
     scope: &mut v8::PinScope<'_, '_>,
     backing: Local<v8::Array>,
-    key: &str,
+    k: Local<v8::String>,
 ) {
     storage_ensure_loaded(scope, backing);
     let Some((persistent, data)) = storage_backing_parts(scope, backing) else {
         return;
     };
-    let k = v8::String::new(scope, key).unwrap();
     if !data.has_own_property(scope, k.into()).unwrap_or(false) {
         return;
     }
+    let key = k.to_rust_string_lossy(scope);
     let old = data
         .get(scope, k.into())
         .map(|v| v.to_rust_string_lossy(scope));
     let _ = data.delete(scope, k.into());
-    storage_flush(scope, backing, persistent, "remove", Some(key), None);
-    storage_notify(scope, backing, persistent, Some(key), old.as_deref(), None);
+    storage_flush(scope, backing, persistent, "remove", Some(&key), None);
+    storage_notify(scope, backing, persistent, Some(&key), old.as_deref(), None);
 }
 
 fn storage_clear_inner(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Array>) {
@@ -371,10 +412,10 @@ unsafe extern "C" fn cb_storage_get_item(info: *const FunctionCallbackInfo) {
     if !require_args(scope, args.length(), 1, CTX) {
         return;
     }
-    let Some(k) = dom_string(scope, args.get(0), CTX) else {
+    let Some(k) = dom_v8_string(scope, args.get(0), CTX) else {
         return;
     };
-    rv.set(storage_get_item_inner(scope, backing, &k));
+    rv.set(storage_get_item_inner(scope, backing, k));
 }
 
 unsafe extern "C" fn cb_storage_key(info: *const FunctionCallbackInfo) {
@@ -425,10 +466,10 @@ unsafe extern "C" fn cb_storage_remove_item(info: *const FunctionCallbackInfo) {
     if !require_args(scope, args.length(), 1, CTX) {
         return;
     }
-    let Some(k) = dom_string(scope, args.get(0), CTX) else {
+    let Some(k) = dom_v8_string(scope, args.get(0), CTX) else {
         return;
     };
-    storage_remove_item_inner(scope, backing, &k);
+    storage_remove_item_inner(scope, backing, k);
 }
 
 unsafe extern "C" fn cb_storage_set_item(info: *const FunctionCallbackInfo) {
@@ -445,13 +486,13 @@ unsafe extern "C" fn cb_storage_set_item(info: *const FunctionCallbackInfo) {
     if !require_args(scope, args.length(), 2, CTX) {
         return;
     }
-    let Some(k) = dom_string(scope, args.get(0), CTX) else {
+    let Some(k) = dom_v8_string(scope, args.get(0), CTX) else {
         return;
     };
-    let Some(v) = dom_string(scope, args.get(1), CTX) else {
+    let Some(v) = dom_v8_string(scope, args.get(1), CTX) else {
         return;
     };
-    let _ = storage_set_item_inner(scope, backing, &k, &v);
+    let _ = storage_set_item_inner(scope, backing, k, v);
 }
 
 // --- Storage Proxy traps ---
@@ -500,9 +541,11 @@ unsafe extern "C" fn cb_storage_proxy_get(info: *const FunctionCallbackInfo) {
     let prop = args.get(1);
     let receiver = args.get(2);
     if is_named_storage_prop(scope, target, prop) {
-        if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
-            let k = prop.to_rust_string_lossy(scope);
-            let v = storage_get_item_inner(scope, backing, &k);
+        if let (Some(backing), Ok(ks)) = (
+            proxy_backing_from_data(scope, args.data()),
+            Local::<v8::String>::try_from(prop),
+        ) {
+            let v = storage_get_item_inner(scope, backing, ks);
             if !v.is_null() {
                 rv.set(v);
                 return;
@@ -528,13 +571,16 @@ unsafe extern "C" fn cb_storage_proxy_set(info: *const FunctionCallbackInfo) {
     let val = args.get(2);
     let receiver = args.get(3);
     if prop.is_string() && !is_own_storage_prop(scope, target, prop) {
-        if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
-            let k = prop.to_rust_string_lossy(scope);
+        if let (Some(backing), Ok(ks)) = (
+            proxy_backing_from_data(scope, args.data()),
+            Local::<v8::String>::try_from(prop),
+        ) {
+            let k = ks.to_rust_string_lossy(scope);
             let pre = format!("Failed to set a named property '{k}' on 'Storage'");
-            let Some(vs) = dom_string(scope, val, &pre) else {
+            let Some(vs) = dom_v8_string(scope, val, &pre) else {
                 return;
             };
-            if storage_set_item_inner(scope, backing, &k, &vs) {
+            if storage_set_item_inner(scope, backing, ks, vs) {
                 rv.set(v8::Boolean::new(scope, true).into());
             }
             return;
@@ -564,17 +610,20 @@ unsafe extern "C" fn cb_storage_proxy_defprop(info: *const FunctionCallbackInfo)
             if !d.has(scope, gk.into()).unwrap_or(false)
                 && !d.has(scope, sk.into()).unwrap_or(false)
             {
-                if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
+                if let (Some(backing), Ok(ks)) = (
+                    proxy_backing_from_data(scope, args.data()),
+                    Local::<v8::String>::try_from(prop),
+                ) {
                     let vk = v8::String::new(scope, "value").unwrap();
                     let val = d
                         .get(scope, vk.into())
                         .unwrap_or_else(|| v8::undefined(scope).into());
-                    let k = prop.to_rust_string_lossy(scope);
+                    let k = ks.to_rust_string_lossy(scope);
                     let pre = format!("Failed to set a named property '{k}' on 'Storage'");
-                    let Some(vs) = dom_string(scope, val, &pre) else {
+                    let Some(vs) = dom_v8_string(scope, val, &pre) else {
                         return;
                     };
-                    if storage_set_item_inner(scope, backing, &k, &vs) {
+                    if storage_set_item_inner(scope, backing, ks, vs) {
                         rv.set(v8::Boolean::new(scope, true).into());
                     }
                     return;
@@ -599,9 +648,11 @@ unsafe extern "C" fn cb_storage_proxy_delprop(info: *const FunctionCallbackInfo)
     };
     let prop = args.get(1);
     if prop.is_string() && !is_own_storage_prop(scope, target, prop) {
-        if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
-            let k = prop.to_rust_string_lossy(scope);
-            storage_remove_item_inner(scope, backing, &k);
+        if let (Some(backing), Ok(ks)) = (
+            proxy_backing_from_data(scope, args.data()),
+            Local::<v8::String>::try_from(prop),
+        ) {
+            storage_remove_item_inner(scope, backing, ks);
             rv.set(v8::Boolean::new(scope, true).into());
             return;
         }
@@ -628,9 +679,11 @@ unsafe extern "C" fn cb_storage_proxy_has(info: *const FunctionCallbackInfo) {
         return;
     }
     if prop.is_string() {
-        if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
-            let k = prop.to_rust_string_lossy(scope);
-            if !storage_get_item_inner(scope, backing, &k).is_null() {
+        if let (Some(backing), Ok(ks)) = (
+            proxy_backing_from_data(scope, args.data()),
+            Local::<v8::String>::try_from(prop),
+        ) {
+            if !storage_get_item_inner(scope, backing, ks).is_null() {
                 rv.set(v8::Boolean::new(scope, true).into());
                 return;
             }
@@ -657,9 +710,11 @@ unsafe extern "C" fn cb_storage_proxy_gopd(info: *const FunctionCallbackInfo) {
         }
     }
     if is_named_storage_prop(scope, target, prop) {
-        if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
-            let k = prop.to_rust_string_lossy(scope);
-            let v = storage_get_item_inner(scope, backing, &k);
+        if let (Some(backing), Ok(ks)) = (
+            proxy_backing_from_data(scope, args.data()),
+            Local::<v8::String>::try_from(prop),
+        ) {
+            let v = storage_get_item_inner(scope, backing, ks);
             if !v.is_null() {
                 let d = v8::Object::new(scope);
                 let t: Local<v8::Value> = v8::Boolean::new(scope, true).into();
@@ -1152,12 +1207,14 @@ pub fn install_storage_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 
             let local_areas = v8::Map::new(scope);
             let sess_areas = v8::Map::new(scope);
-            let ctx = v8::Array::new(scope, 5);
+            let local_epochs = v8::Map::new(scope);
+            let ctx = v8::Array::new(scope, 6);
             ctx.set_index(scope, 0, sp.into());
             ctx.set_index(scope, 1, storage_wm.into());
             ctx.set_index(scope, 2, local_areas.into());
             ctx.set_index(scope, 3, sess_areas.into());
             ctx.set_index(scope, 4, win_cache_wm.into());
+            ctx.set_index(scope, 5, local_epochs.into());
             install_hidden_val(scope, global, "__diting_storageCtx", ctx.into());
 
             install_window_storage_accessors(scope, global, global);

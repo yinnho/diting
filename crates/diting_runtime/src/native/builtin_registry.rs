@@ -8,12 +8,14 @@ use crate::webidl::{
     attr_flags, CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, SlotDefault,
     SlotDesc, SlotVal, WebIdlRegistry,
 };
+use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 pub(crate) const BRAND_RECT_RO: u16 = 0x0D10;
 pub(crate) const BRAND_RECT: u16 = 0x0D11;
 pub(crate) const BRAND_POINT_RO: u16 = 0x0D20;
 pub(crate) const BRAND_POINT: u16 = 0x0D21;
 pub(crate) const BRAND_DOM_EXCEPTION: u16 = 0x0E01;
+pub(crate) const BRAND_QUOTA_EXCEEDED: u16 = 0x0E02;
 
 fn fmin(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
@@ -156,6 +158,151 @@ const fn m_factory(
     }
 }
 
+fn quota_parse_opt_double(
+    scope: &mut v8::PinScope<'_, '_>,
+    opts: Local<v8::Object>,
+    key: &str,
+) -> Option<Option<f64>> {
+    let k = v8::String::new(scope, key).unwrap();
+    let v = opts.get(scope, k.into())?;
+    if v.is_null_or_undefined() {
+        return Some(None);
+    }
+    if v.is_symbol() {
+        crate::webidl::convert::throw_type_error(
+            scope,
+            "Failed to construct 'QuotaExceededError': Cannot convert a Symbol value to a number",
+        );
+        return None;
+    }
+    let n = v.number_value(scope)?;
+    if !n.is_finite() {
+        crate::webidl::convert::throw_type_error(
+            scope,
+            &format!(
+                "Failed to construct 'QuotaExceededError': The provided double value for '{key}' is non-finite."
+            ),
+        );
+        return None;
+    }
+    if n < 0.0 {
+        let msg = v8::String::new(
+            scope,
+            &format!("Failed to construct 'QuotaExceededError': '{key}' must be non-negative."),
+        )
+        .unwrap();
+        let err = v8::Exception::range_error(scope, msg);
+        scope.throw_exception(err);
+        return None;
+    }
+    Some(Some(n))
+}
+
+fn quota_exceeded_ctor<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    args: &FunctionCallbackArguments<'s>,
+    iface: &'static IfaceDesc,
+    _rv: &mut ReturnValue<'s, v8::Value>,
+) {
+    let msg_arg = args.get(0);
+    let msg_str = if msg_arg.is_undefined() {
+        String::new()
+    } else if msg_arg.is_symbol() {
+        crate::webidl::convert::throw_type_error(
+            scope,
+            "Failed to construct 'QuotaExceededError': Cannot convert a Symbol value to a string",
+        );
+        return;
+    } else {
+        let Some(s) = msg_arg.to_string(scope) else {
+            return;
+        };
+        s.to_rust_string_lossy(scope)
+    };
+    let mut quota_opt: Option<f64> = None;
+    let mut req_opt: Option<f64> = None;
+    let opts_arg = args.get(1);
+    if !opts_arg.is_null_or_undefined() {
+        let Ok(opts) = Local::<v8::Object>::try_from(opts_arg) else {
+            crate::webidl::convert::throw_type_error(
+                scope,
+                "Failed to construct 'QuotaExceededError': The provided value is not of type 'QuotaExceededErrorOptions'.",
+            );
+            return;
+        };
+        let Some(q) = quota_parse_opt_double(scope, opts, "quota") else {
+            return;
+        };
+        let Some(r) = quota_parse_opt_double(scope, opts, "requested") else {
+            return;
+        };
+        if let (Some(qv), Some(rv_n)) = (q, r) {
+            if rv_n < qv {
+                let msg = v8::String::new(
+                    scope,
+                    "Failed to construct 'QuotaExceededError': 'requested' must be greater than or equal to 'quota'.",
+                )
+                .unwrap();
+                let err = v8::Exception::range_error(scope, msg);
+                scope.throw_exception(err);
+                return;
+            }
+        }
+        quota_opt = q;
+        req_opt = r;
+    }
+    let this = args.this();
+    let brand_v = v8::Integer::new(scope, i32::from(iface.brand_id));
+    let msg_v = v8::String::new(scope, &msg_str).unwrap();
+    let name_v = v8::String::new(scope, "QuotaExceededError").unwrap();
+    let q_v: Local<v8::Value> = match quota_opt {
+        Some(n) => v8::Number::new(scope, n).into(),
+        None => v8::null(scope).into(),
+    };
+    let r_v: Local<v8::Value> = match req_opt {
+        Some(n) => v8::Number::new(scope, n).into(),
+        None => v8::null(scope).into(),
+    };
+    this.set_internal_field(0, brand_v.into());
+    this.set_internal_field(1, msg_v.into());
+    this.set_internal_field(2, name_v.into());
+    this.set_internal_field(3, q_v.into());
+    this.set_internal_field(4, r_v.into());
+}
+
+fn quota_slot_get<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    this: Local<'s, v8::Object>,
+    idx: usize,
+    rv: &mut ReturnValue<'s, v8::Value>,
+) {
+    let val = this
+        .get_internal_field(scope, idx)
+        .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+        .unwrap_or_else(|| v8::null(scope).into());
+    rv.set(val);
+}
+
+fn quota_get<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    this: Local<'s, v8::Object>,
+    _iface: &'static IfaceDesc,
+    _member: &'static MemberDesc,
+    rv: &mut ReturnValue<'s, v8::Value>,
+) {
+    quota_slot_get(scope, this, 3, rv);
+}
+
+fn requested_get<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    this: Local<'s, v8::Object>,
+    _iface: &'static IfaceDesc,
+    _member: &'static MemberDesc,
+    rv: &mut ReturnValue<'s, v8::Value>,
+) {
+    quota_slot_get(scope, this, 4, rv);
+}
+
 const fn m_const(iface_id: u16, name: &'static str, val: i32) -> MemberDesc {
     MemberDesc {
         iface_id,
@@ -266,6 +413,21 @@ const MEMBERS: &[MemberDesc] = &[
     m_const(4, "TIMEOUT_ERR", 23),
     m_const(4, "INVALID_NODE_TYPE_ERR", 24),
     m_const(4, "DATA_CLONE_ERR", 25),
+    // 79..81: QuotaExceededError.prototype
+    MemberDesc {
+        iface_id: 5,
+        key: MemberKey::Str("quota"),
+        attrs: attr_flags::NONE,
+        arity: 0,
+        handler: MemberHandler::NativeGet(quota_get),
+    },
+    MemberDesc {
+        iface_id: 5,
+        key: MemberKey::Str("requested"),
+        attrs: attr_flags::NONE,
+        arity: 0,
+        handler: MemberHandler::NativeGet(requested_get),
+    },
 ];
 
 const IFACES: &[IfaceDesc] = &[
@@ -332,7 +494,7 @@ const IFACES: &[IfaceDesc] = &[
     IfaceDesc {
         name: "DOMException",
         brand_id: BRAND_DOM_EXCEPTION,
-        subtree_end: BRAND_DOM_EXCEPTION,
+        subtree_end: BRAND_QUOTA_EXCEEDED,
         parent: None,
         ctor: CtorKind::ValueSlots {
             arity: 0,
@@ -342,6 +504,21 @@ const IFACES: &[IfaceDesc] = &[
         flags: IfaceFlags::WINDOW_EXPOSED.union(IfaceFlags::ERROR_LIKE),
         proto_members: (26, 28),
         static_members: (54, 25),
+        aliases: &[],
+    },
+    IfaceDesc {
+        name: "QuotaExceededError",
+        brand_id: BRAND_QUOTA_EXCEEDED,
+        subtree_end: BRAND_QUOTA_EXCEEDED,
+        parent: Some(4),
+        ctor: CtorKind::Custom {
+            arity: 0,
+            func: quota_exceeded_ctor,
+        },
+        internal_fields: 5,
+        flags: IfaceFlags::WINDOW_EXPOSED,
+        proto_members: (79, 2),
+        static_members: (0, 0),
         aliases: &[],
     },
 ];

@@ -294,13 +294,12 @@ unsafe extern "C" fn cb_ctor_ladder(info: *const FunctionCallbackInfo) {
 
     let argc = args.length();
     if !args.is_construct_call() {
-        let mut argv: Vec<Local<v8::Value>> = Vec::with_capacity(argc as usize);
-        for i in 0..argc {
-            argv.push(args.get(i));
-        }
-        if let Some(res) = orig.call(scope, args.this().into(), &argv) {
-            rv.set(res);
-        }
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+            ),
+        );
         return;
     }
 

@@ -33,6 +33,16 @@ pub(super) fn order_map<'a>(
     Some(m)
 }
 
+pub(crate) fn has_any_listeners<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    this: Local<'a, v8::Object>,
+) -> bool {
+    let Some(target) = receiver(scope, this.into()) else {
+        return false;
+    };
+    order_map(scope, target, false).is_some_and(|m| m.size() > 0)
+}
+
 pub(crate) fn sync_on_handler_listener<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     this: Local<'a, v8::Object>,

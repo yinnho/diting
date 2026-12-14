@@ -174,13 +174,15 @@ impl SharedBlobRegistry {
     }
 
     pub fn remove(&self, url: &str) -> bool {
-        let key = strip_blob_fragment(url);
+        if url.contains('#') {
+            return false;
+        }
         let Ok(mut g) = self.inner.write() else {
             return false;
         };
-        if let Some(prev) = g.entries.remove(key) {
+        if let Some(prev) = g.entries.remove(url) {
             g.total_bytes = g.total_bytes.saturating_sub(prev.bytes.len());
-            g.fifo.retain(|k| k != key);
+            g.fifo.retain(|k| k != url);
             true
         } else {
             false
@@ -188,19 +190,21 @@ impl SharedBlobRegistry {
     }
 
     pub fn remove_for_context(&self, url: &str, caller_origin: &str, caller_part: &str) -> bool {
-        let key = strip_blob_fragment(url);
+        if url.contains('#') {
+            return false;
+        }
         let Ok(mut g) = self.inner.write() else {
             return false;
         };
-        let allowed = g.entries.get(key).is_some_and(|e| {
+        let allowed = g.entries.get(url).is_some_and(|e| {
             blob_access_allowed(&e.origin, &e.partition_key, caller_origin, caller_part)
         });
         if !allowed {
             return false;
         }
-        if let Some(prev) = g.entries.remove(key) {
+        if let Some(prev) = g.entries.remove(url) {
             g.total_bytes = g.total_bytes.saturating_sub(prev.bytes.len());
-            g.fifo.retain(|k| k != key);
+            g.fifo.retain(|k| k != url);
             true
         } else {
             false

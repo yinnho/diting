@@ -181,6 +181,11 @@ pub(super) fn op_set_cookie_for(
 pub(super) static LOCAL_STORAGE: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static LOCAL_STORAGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn bump_local_storage_epoch() -> u64 {
+    LOCAL_STORAGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
 pub(super) static LOCAL_STORAGE_LOADED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 pub(super) static IDB_STORAGE: std::sync::LazyLock<
@@ -371,6 +376,11 @@ fn idb_load_locked(origin: &str) {
 }
 
 #[diting_op]
+pub(super) fn op_storage_epoch() -> f64 {
+    LOCAL_STORAGE_EPOCH.load(std::sync::atomic::Ordering::Acquire) as f64
+}
+
+#[diting_op]
 #[string]
 pub(super) fn op_storage_read(state: &OpState, #[string] origin: &str) -> String {
     let (doc_url, partition) = {
@@ -464,9 +474,13 @@ fn apply_storage_write_locked(
 }
 
 #[diting_op]
-pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string] json: &str) {
+pub(super) fn op_storage_write(
+    state: &OpState,
+    #[string] origin: &str,
+    #[string] json: &str,
+) -> f64 {
     if json.len() > MAX_STORAGE_WRITE_JSON_BYTES {
-        return;
+        return 0.0;
     }
     let (doc_url, partition) = {
         let shared = state.borrow::<SharedState>();
@@ -474,10 +488,10 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
         (gs.document.url(), gs.storage_partition.clone())
     };
     if !storage_key_allowed_for_doc(&doc_url, origin) {
-        return;
+        return 0.0;
     }
     let Ok(write) = serde_json::from_str::<serde_json::Value>(json) else {
-        return;
+        return 0.0;
     };
     let partitioned = partition.is_some();
     let key = match partition {
@@ -494,12 +508,13 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
     } else {
         storage_file(origin)
     };
-    {
+    let next_epoch = {
         let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
         if !apply_storage_write_locked(&mut map, &key, &write) {
-            return;
+            return 0.0;
         }
-    }
+        bump_local_storage_epoch()
+    };
     // Disk is the flusher's job: a setItem storm used to serialize the whole
     // origin and tmp+rename it on THIS thread, under the process-wide map
     // lock, once per call. Marked after the mutation so the next flush pass
@@ -507,6 +522,7 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
     if let Some(path) = storage_path {
         mark_storage_dirty(&key, path);
     }
+    next_epoch as f64
 }
 
 #[diting_op]
@@ -745,6 +761,7 @@ pub fn clear_storage_partition(prefix: &str) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .retain(|k, _| !k.starts_with(prefix));
+    bump_local_storage_epoch();
     IDB_STORAGE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -757,6 +774,7 @@ pub(crate) fn reset_local_storage_for_tests() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
+    bump_local_storage_epoch();
     LOCAL_STORAGE_LOADED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

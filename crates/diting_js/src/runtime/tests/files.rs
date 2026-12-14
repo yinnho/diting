@@ -546,3 +546,41 @@ fn data_transfer_items_and_files_feed_input() {
         "DataTransfer must support add(file)/add(str), live indexed items, and feed input.files"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn phase3_fileapi_blob_bom_strip_and_revoke_fragment_rejection() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // Blob.text() strips UTF-8 BOM (EF BB BF).
+                const bomBlob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF, 0x68, 0x69])]);
+                const text = await bomBlob.text();
+
+                // revokeObjectURL(url + '#frag') must NOT revoke the underlying blob URL,
+                // and non-GET fetch on blob: must reject with TypeError.
+                const u = URL.createObjectURL(new Blob(['alive'], { type: 'text/plain' }));
+                URL.revokeObjectURL(u + '#frag');
+                const getResp = await fetch(u);
+                const getText = await getResp.text();
+                let postErr = '';
+                try {
+                    await fetch(u, { method: 'POST' });
+                } catch (e) {
+                    postErr = e.name;
+                }
+                URL.revokeObjectURL(u);
+                return { text, getText, postErr };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = out.value.unwrap();
+    assert_eq!(v["text"], "hi", "{v}");
+    assert_eq!(v["getText"], "alive", "{v}");
+    assert_eq!(v["postErr"], "TypeError", "{v}");
+}

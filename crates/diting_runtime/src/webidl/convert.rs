@@ -120,24 +120,27 @@ pub fn new_dom_exception<'s>(
     name: &str,
 ) -> Local<'s, v8::Value> {
     let global = scope.get_current_context().global(scope);
-    let key = safe_err_v8_str(scope, "DOMException");
     let msg_v: Local<v8::Value> = safe_err_v8_str(scope, message).into();
+    if name == "QuotaExceededError" {
+        v8::tc_scope!(let tc, scope);
+        let qk = safe_err_v8_str(tc, "QuotaExceededError");
+        if let Some(qctor) = global
+            .get(tc, qk.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            if let Some(obj) = qctor.new_instance(tc, &[msg_v]) {
+                return obj.into();
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    let key = safe_err_v8_str(scope, "DOMException");
     let name_v: Local<v8::Value> = safe_err_v8_str(scope, name).into();
     if let Some(ctor_v) = global.get(scope, key.into()) {
         if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
             if let Some(obj) = ctor.new_instance(scope, &[msg_v, name_v]) {
-                if name == "QuotaExceededError" {
-                    let qk = safe_err_v8_str(scope, "QuotaExceededError");
-                    let pk = safe_err_v8_str(scope, "prototype");
-                    if let Some(q_proto) = global
-                        .get(scope, qk.into())
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|qc| qc.get(scope, pk.into()))
-                        .filter(|p| p.is_object())
-                    {
-                        let _ = obj.set_prototype(scope, q_proto);
-                    }
-                }
                 return obj.into();
             }
         }

@@ -255,6 +255,10 @@ fn continue_network_fetch<'s>(
         let null_s = v8_str(scope, "null");
         set_prop(scope, hdr_obj, "__diting_worker_origin", null_s.into());
     }
+    if super::v8_util::get_priv_bool(scope, init, super::v8_util::PRIV_FETCH_FORCE_PREFLIGHT) {
+        let one = v8_str(scope, "1");
+        set_prop(scope, hdr_obj, "__diting_force_preflight", one.into());
+    }
     let hdrs_json =
         v8::json::stringify(scope, hdr_obj.into()).unwrap_or_else(|| v8_str(scope, "{}"));
 
@@ -395,7 +399,9 @@ fn continue_network_fetch<'s>(
     let ov = v8_str(scope, &page_origin);
     let modv = v8_str(scope, &fetch_mode);
     let crv = v8_str(scope, &fetch_creds);
-    let st_flag = if signal.is_some() && fetch_integrity.trim().is_empty() {
+    let explicit_sig = rt_init == "xmlhttprequest"
+        || super::v8_util::get_priv_bool(scope, init, super::v8_util::PRIV_FETCH_EXPLICIT_SIGNAL);
+    let st_flag = if explicit_sig && signal.is_some() && fetch_integrity.trim().is_empty() {
         "\0stream"
     } else {
         ""
@@ -480,11 +486,12 @@ fn continue_network_fetch<'s>(
         outer
     };
 
-    let res_ctx = v8::Array::new(scope, 10);
+    let res_ctx = v8::Array::new(scope, 11);
     let k4 = v8::Integer::new(scope, 4);
     let t0_v = v8::Number::new(scope, rt_t0);
     let init_v = v8_str(scope, rt_init);
     let integ_v = v8_str(scope, &fetch_integrity);
+    let is_head_v = v8::Boolean::new(scope, method.eq_ignore_ascii_case("HEAD"));
     res_ctx.set_index(scope, 0, k4.into());
     res_ctx.set_index(scope, 1, fk_v.into());
     res_ctx.set_index(scope, 2, t0_v.into());
@@ -497,6 +504,7 @@ fn continue_network_fetch<'s>(
         res_ctx.set_index(scope, 8, sig);
     }
     res_ctx.set_index(scope, 9, ops.into());
+    res_ctx.set_index(scope, 10, is_head_v.into());
     let on_res = mk_fn(scope, cb_fetch_step, "", 1, res_ctx.into());
 
     let thr_ctx = v8::Array::new(scope, 5);
@@ -632,9 +640,20 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
             set_prop(scope, opts, "type", basic.into());
             set_prop(scope, opts, "url", uv);
             set_prop(scope, opts, "redirected", fl.into());
-            if let Some(resp) =
-                call_global(scope, global, "__diting_mkResponse", &[bytes, opts.into()])
-            {
+            let is_head = ctx
+                .get_index(scope, 7)
+                .is_some_and(|v| v.boolean_value(scope));
+            let resp_payload: Local<v8::Value> = if is_head {
+                v8::null(scope).into()
+            } else {
+                bytes
+            };
+            if let Some(resp) = call_global(
+                scope,
+                global,
+                "__diting_mkResponse",
+                &[resp_payload, opts.into()],
+            ) {
                 let _ = res_f.call(scope, undef, &[resp]);
             }
         }
@@ -720,9 +739,23 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 &[t0, uv, init_v, st_o.into(), sz_o.into()],
             );
             let hdrs = v8::Object::new(scope);
-            if let Some(bt) = get_prop(scope, blob, "type").filter(|v| v.boolean_value(scope)) {
-                set_prop(scope, hdrs, "content-type", bt);
-            }
+            let raw_ct = get_prop(scope, blob, "type")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let valid_ct = if raw_ct.contains('/') {
+                raw_ct.as_str()
+            } else {
+                ""
+            };
+            let ct_v = v8_str(scope, valid_ct);
+            set_prop(scope, hdrs, "content-type", ct_v.into());
+            let cl_s = blen
+                .uint32_value(scope)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            let cl_v = v8_str(scope, &cl_s);
+            set_prop(scope, hdrs, "content-length", cl_v.into());
             let opts = v8::Object::new(scope);
             let ok_s = v8_str(scope, "OK");
             let basic = v8_str(scope, "basic");
@@ -845,23 +878,28 @@ unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo) {
                 }
             }
             let status = if is_null_filtered { 0 } else { raw_status };
-            let resp_body = if matches!(status, 101 | 204 | 205 | 304) || is_null_filtered {
-                v8::null(scope).into()
-            } else if let Some(sid) = get_prop(scope, parsed, "streamId").filter(|v| v.is_number())
-            {
-                let sig = ctx.get_index(scope, 8);
-                let ops_v = ctx.get_index(scope, 9);
-                make_streaming_fetch_body(scope, global, ops_v, sid, sig)
-            } else if let Some(b64) =
-                get_prop(scope, parsed, "bodyBase64").filter(|v| v.boolean_value(scope))
-            {
-                call_global(scope, global, "_base64ToUint8Array", &[b64])
-                    .unwrap_or_else(|| v8_str(scope, "").into())
-            } else {
-                get_prop(scope, parsed, "body")
-                    .filter(|v| v.boolean_value(scope))
-                    .unwrap_or_else(|| v8_str(scope, "").into())
-            };
+            let is_head = ctx
+                .get_index(scope, 10)
+                .is_some_and(|v| v.boolean_value(scope));
+            let resp_body =
+                if is_head || matches!(status, 101 | 204 | 205 | 304) || is_null_filtered {
+                    v8::null(scope).into()
+                } else if let Some(sid) =
+                    get_prop(scope, parsed, "streamId").filter(|v| v.is_number())
+                {
+                    let sig = ctx.get_index(scope, 8);
+                    let ops_v = ctx.get_index(scope, 9);
+                    make_streaming_fetch_body(scope, global, ops_v, sid, sig)
+                } else if let Some(b64) =
+                    get_prop(scope, parsed, "bodyBase64").filter(|v| v.boolean_value(scope))
+                {
+                    call_global(scope, global, "_base64ToUint8Array", &[b64])
+                        .unwrap_or_else(|| v8_str(scope, "").into())
+                } else {
+                    get_prop(scope, parsed, "body")
+                        .filter(|v| v.boolean_value(scope))
+                        .unwrap_or_else(|| v8_str(scope, "").into())
+                };
             let sresp = v8_str(scope, "resp");
             let _ = call_global(scope, global, "_fetchStage", &[sresp.into(), fk]);
 
@@ -1071,8 +1109,47 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let init =
-        Local::<v8::Object>::try_from(args.get(1)).unwrap_or_else(|_| v8::Object::new(scope));
+    let orig_init = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let rt_init = get_prop(scope, global, "_initiatorHint")
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "fetch".to_string());
+    let nv_hint = v8::null(scope);
+    set_prop(scope, global, "_initiatorHint", nv_hint.into());
+
+    let orig_is_req = get_prop(scope, global, "Request")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
+    let orig_has_body = orig_init
+        .and_then(|o| get_prop(scope, o, "body"))
+        .is_some_and(|v| !v.is_null_or_undefined());
+    let (input, init, is_req, req_obj, needs_req_take) = if rt_init != "xmlhttprequest"
+        && rt_init != "beacon"
+    {
+        match super::fetch_stream_d1l::build_validated_fetch_req(scope, global, input, orig_init) {
+            Ok((vreq, meta)) => (
+                vreq.into(),
+                meta,
+                true,
+                Some(vreq),
+                orig_is_req || orig_has_body,
+            ),
+            Err(ex) => {
+                if let Some(p) = p_reject(scope, global, ex) {
+                    rv.set(p);
+                }
+                return;
+            }
+        }
+    } else {
+        let io = orig_init.unwrap_or_else(|| v8::Object::new(scope));
+        let ro = if orig_is_req {
+            Local::<v8::Object>::try_from(input).ok()
+        } else {
+            None
+        };
+        (input, io, orig_is_req, ro, orig_is_req && !orig_has_body)
+    };
 
     // URL resolution & validation gate — rejects returned Promise per Fetch §5.5
     let url_res = {
@@ -1120,16 +1197,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         }
     }
 
-    let is_req = get_prop(scope, global, "Request")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, input, c));
-    let req_obj = if is_req {
-        Local::<v8::Object>::try_from(input).ok()
-    } else {
-        None
-    };
-
-    // AbortSignal pre-check
+    // AbortSignal pre-check (runs after Request validation per Fetch §5.5)
     let signal = get_prop(scope, init, "signal")
         .filter(|v| !v.is_undefined())
         .or_else(|| req_obj.and_then(|r| get_prop(scope, r, "signal")));
@@ -1173,12 +1241,6 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    let rt_init = get_prop(scope, global, "_initiatorHint")
-        .filter(|v| v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "fetch".to_string());
-    let nv = v8::null(scope);
-    set_prop(scope, global, "_initiatorHint", nv.into());
 
     // CSP3 `connect-src` enforcement for `fetch()` and async `XMLHttpRequest`
     // (worker-originated requests enforce the worker's own response CSP instead).
@@ -1220,20 +1282,11 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         })
         .unwrap_or_default();
 
-    // Local data: URL
+    // Local data: URL (Fetch §4.2: all methods allowed; HEAD returns null body)
     if url
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
     {
-        if method != "GET" {
-            reject_type_err(
-                scope,
-                global,
-                &mut rv,
-                "Fetching data: URLs with a method other than GET is unsupported",
-            );
-            return;
-        }
         let box_res = v8::Array::new(scope, 2);
         let Some(pctor) = get_prop(scope, global, "Promise")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -1244,12 +1297,13 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         let Some(p) = pctor.new_instance(scope, &[exec.into()]) else {
             return;
         };
-        let task_ctx = v8::Array::new(scope, 7);
+        let task_ctx = v8::Array::new(scope, 8);
         let k0 = v8::Integer::new(scope, 0);
         let uv = v8_str(scope, &url);
         let t0v = v8::Number::new(scope, rt_t0);
         let iv = v8_str(scope, &rt_init);
         let int_v = v8_str(scope, &entry_integrity);
+        let is_head_v = v8::Boolean::new(scope, method == "HEAD");
         task_ctx.set_index(scope, 0, k0.into());
         task_ctx.set_index(scope, 1, uv.into());
         task_ctx.set_index(scope, 2, t0v.into());
@@ -1261,6 +1315,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
             task_ctx.set_index(scope, 5, j);
         }
         task_ctx.set_index(scope, 6, int_v.into());
+        task_ctx.set_index(scope, 7, is_head_v.into());
         let task_fn = mk_fn(scope, cb_fetch_step, "", 0, task_ctx.into());
         let z = v8::Integer::new(scope, 0);
         let _ = call_global(
@@ -1278,8 +1333,22 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
     {
+        if method != "GET" {
+            reject_type_err(
+                scope,
+                global,
+                &mut rv,
+                "Fetching blob: URLs with a method other than GET is unsupported",
+            );
+            return;
+        }
+        let snapped_blob = req_obj
+            .and_then(|r| get_prop(scope, r, "_blobSnap"))
+            .filter(|v| v.is_object());
         let (caller_origin, caller_part) = super::worker_d1m::context_partition_key(scope, global);
-        let blob = if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+        let blob = if let Some(sb) = snapped_blob {
+            sb
+        } else if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
             scope,
             &url,
             &caller_origin,
@@ -1354,8 +1423,8 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         return;
     }
 
-    // Inherit Request body asynchronously when init.body == null
-    if is_req && get_prop(scope, init, "body").is_none_or(|v| v.is_null_or_undefined()) {
+    // Drain validated Request body asynchronously when body was supplied
+    if needs_req_take {
         if let Some(take_p) = call_global(scope, global, "__diting_reqTake", &[input]) {
             if let Some(pctor) = get_prop(scope, global, "Promise")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1410,7 +1479,7 @@ pub fn install_fetch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Obj
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 
-    let f = mk_fn(scope, cb_fetch_entry, "fetch", 2, slot_v);
+    let f = mk_fn(scope, cb_fetch_entry, "fetch", 1, slot_v);
     let _ = call_global(scope, global, "_markNative", &[f.into()]);
     set_prop(scope, global, "fetch", f.into());
     install_hidden_val(scope, global, "__ditingFetchShim", f.into());

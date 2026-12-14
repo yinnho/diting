@@ -884,7 +884,13 @@ unsafe extern "C" fn cb_fr_abort(info: *const FunctionCallbackInfo) {
     call_def_hidden(scope, global, this, "_readyState", two.into());
     call_def_hidden(scope, global, this, "_result", nv.into());
     fr_fire_progress(scope, global, this, "abort", false, 0, 0);
-    fr_fire_progress(scope, global, this, "loadend", false, 0, 0);
+    if this
+        .get(scope, sqk.into())
+        .and_then(|v| v.int32_value(scope))
+        == Some(next_seq)
+    {
+        fr_fire_progress(scope, global, this, "loadend", false, 0, 0);
+    }
 }
 
 pub fn install_filereader(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

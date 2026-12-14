@@ -442,6 +442,9 @@ pub(crate) const PRIV_FETCH_SW_HOP: &str = "diting:fetch_sw_hop";
 pub(crate) const PRIV_FETCH_RESOURCE_TYPE: &str = "diting:fetch_resource_type";
 pub(crate) const PRIV_FETCH_WORKER_WID: &str = "diting:fetch_worker_wid";
 pub(crate) const PRIV_FETCH_WORKER_OPAQUE: &str = "diting:fetch_worker_opaque";
+pub(crate) const PRIV_FETCH_FORCE_PREFLIGHT: &str = "diting:fetch_force_preflight";
+pub(crate) const PRIV_FETCH_EXPLICIT_SIGNAL: &str = "diting:fetch_explicit_signal";
+pub(crate) const PRIV_SW_REDIR_COUNT: &str = "diting:sw_redir_count";
 pub(crate) const PRIV_XHR_IS_WORKER: &str = "diting:xhr_is_worker";
 pub(crate) const PRIV_XHR_WORKER_WID: &str = "diting:xhr_worker_wid";
 pub(crate) const PRIV_WS_WORKER_FLAG: &str = "diting:ws_worker_flag";
@@ -505,6 +508,7 @@ pub(crate) fn copy_fetch_internal_privs(
         PRIV_FETCH_RESOURCE_TYPE,
         PRIV_FETCH_WORKER_WID,
         PRIV_FETCH_WORKER_OPAQUE,
+        PRIV_FETCH_FORCE_PREFLIGHT,
     ] {
         if let Some(v) = get_priv_val(scope, src, name) {
             set_priv_val(scope, dst, name, v);

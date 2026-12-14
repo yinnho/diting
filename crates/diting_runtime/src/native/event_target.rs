@@ -66,6 +66,7 @@ pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
 
 // ---- small helpers -------------------------------------------------------
 
+pub(crate) use super::event_target_cdp::has_any_listeners;
 pub(super) use super::event_target_cdp::sync_on_handler_listener as sync_on_handler_inner;
 use super::event_target_cdp::{get_listeners, maybe_pause_event_listener, order_map};
 

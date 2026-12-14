@@ -146,6 +146,64 @@ fn check_xml_well_formed_rust(html: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn xml_text_entities_well_formed(text: &str) -> bool {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        if b[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        let Some(rel) = text[i + 1..].find(';') else {
+            return false;
+        };
+        let body = &text[i + 1..i + 1 + rel];
+        if body.is_empty() {
+            return false;
+        }
+        if let Some(num) = body.strip_prefix('#') {
+            if let Some(hex) = num.strip_prefix('x') {
+                if hex.is_empty() || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return false;
+                }
+            } else if num.is_empty() || !num.bytes().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+        } else {
+            let mut chars = body.chars();
+            let Some(first) = chars.next() else {
+                return false;
+            };
+            if !(first.is_alphabetic() || first == '_' || first == ':') {
+                return false;
+            }
+            if !chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')) {
+                return false;
+            }
+        }
+        i += 1 + rel + 1;
+    }
+    true
+}
+
+fn is_valid_xml_bang_decl(s: &str) -> bool {
+    for kw in [
+        "<!DOCTYPE",
+        "<!ELEMENT",
+        "<!ATTLIST",
+        "<!ENTITY",
+        "<!NOTATION",
+    ] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn xml_well_formed_rust(s: &str) -> bool {
     let b = s.as_bytes();
     let n = b.len();
@@ -154,8 +212,14 @@ fn xml_well_formed_rust(s: &str) -> bool {
     let mut i = 0;
     while i < n {
         let Some(rel) = s[i..].find('<') else {
+            if !xml_text_entities_well_formed(&s[i..]) {
+                return false;
+            }
             break;
         };
+        if !xml_text_entities_well_formed(&s[i..i + rel]) {
+            return false;
+        }
         i += rel;
         if s[i..].starts_with("<!--") {
             let Some(e) = s[i + 4..].find("-->") else {
@@ -179,6 +243,9 @@ fn xml_well_formed_rust(s: &str) -> bool {
             continue;
         }
         if s[i..].starts_with("<!") {
+            if !is_valid_xml_bang_decl(&s[i..]) {
+                return false;
+            }
             let Some(e) = s[i + 2..].find('>') else {
                 return false;
             };

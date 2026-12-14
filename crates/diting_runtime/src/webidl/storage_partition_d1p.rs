@@ -430,7 +430,118 @@ pub(super) fn storage_notify(
             } else {
                 super::iframe_proxy_d1n::event_target_for_iframe_win(itc, global, win)
             };
-            let _ = call_method(itc, et, "dispatchEvent", &[ev.into()]);
+            // HTML §11.2.1: queue a task to dispatch the StorageEvent asynchronously.
+            let pack = v8::Array::new(itc, 3);
+            pack.set_index(itc, 0, et.into());
+            pack.set_index(itc, 1, ev.into());
+            pack.set_index(itc, 2, win.into());
+            if let Some(cb) = v8::Function::builder(
+                |scope: &mut v8::PinScope<'_, '_>,
+                 args: v8::FunctionCallbackArguments<'_>,
+                 _rv: v8::ReturnValue<'_>| {
+                    let Ok(arr) = Local::<v8::Array>::try_from(args.data()) else {
+                        return;
+                    };
+                    let (Some(et), Some(ev), Some(win)) = (
+                        arr.get_index(scope, 0)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                        arr.get_index(scope, 1),
+                        arr.get_index(scope, 2)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    ) else {
+                        return;
+                    };
+                    let global = scope.get_current_context().global(scope);
+                    let _ = call_method(scope, et, "dispatchEvent", &[ev]);
+                    // Reflect iframe `<body onstorage="...">` onto iframe window if no JS `window.onstorage` ran.
+                    if !win.strict_equals(global.into()) {
+                        v8::tc_scope!(let btc, scope);
+                        let ok = v8::String::new(btc, "onstorage").unwrap();
+                        let has_fn = win
+                            .get(btc, ok.into())
+                            .is_some_and(|v| v.is_function());
+                        if !has_fn {
+                            let dk = v8::String::new(btc, "document").unwrap();
+                            let bk = v8::String::new(btc, "body").unwrap();
+                            if let Some(body) = win
+                                .get(btc, dk.into())
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .and_then(|d| d.get(btc, bk.into()))
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let ak = v8::String::new(btc, "onstorage").unwrap();
+                                if let Some(code) = call_method(btc, body, "getAttribute", &[ak.into()])
+                                    .filter(|v| v.is_string())
+                                    .map(|v| v.to_rust_string_lossy(btc))
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let fk = v8::String::new(btc, "Function").unwrap();
+                                    if let Some(fctor) = global
+                                        .get(btc, fk.into())
+                                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                                    {
+                                        let pk = v8::String::new(btc, "parent").unwrap();
+                                        let par = win
+                                            .get(btc, pk.into())
+                                            .filter(|v| v.boolean_value(btc))
+                                            .unwrap_or_else(|| global.into());
+                                        let doc_v = win
+                                            .get(btc, dk.into())
+                                            .unwrap_or_else(|| v8::undefined(btc).into());
+                                        let params: [Local<v8::Value>; 8] = [
+                                            v8::String::new(btc, "window").unwrap().into(),
+                                            v8::String::new(btc, "self").unwrap().into(),
+                                            v8::String::new(btc, "document").unwrap().into(),
+                                            v8::String::new(btc, "parent").unwrap().into(),
+                                            v8::String::new(btc, "top").unwrap().into(),
+                                            v8::String::new(btc, "__w").unwrap().into(),
+                                            v8::String::new(btc, "__ev").unwrap().into(),
+                                            v8::String::new(
+                                                btc,
+                                                &format!(
+                                                    "with(__w){{return (function(event){{{code}}}).call(window,__ev);}}"
+                                                ),
+                                            )
+                                            .unwrap()
+                                            .into(),
+                                        ];
+                                        if let Some(fn_v) = fctor
+                                            .new_instance(btc, &params)
+                                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                                        {
+                                            let argv: [Local<v8::Value>; 7] = [
+                                                et.into(),
+                                                et.into(),
+                                                doc_v,
+                                                par,
+                                                global.into(),
+                                                win.into(),
+                                                ev,
+                                            ];
+                                            let _ = fn_v.call(btc, et.into(), &argv);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if btc.has_caught() {
+                            btc.reset();
+                        }
+                    }
+                },
+            )
+            .data(pack.into())
+            .build(itc)
+            {
+                let stk = v8::String::new(itc, "setTimeout").unwrap();
+                if let Some(st) = global
+                    .get(itc, stk.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let z = v8::Integer::new(itc, 0);
+                    let _ = st.call(itc, global.into(), &[cb.into(), z.into()]);
+                }
+            }
         }
     }
 }
@@ -438,7 +549,7 @@ pub(super) fn storage_notify(
 pub(super) fn storage_used_bytes_excluding(
     scope: &mut v8::PinScope<'_, '_>,
     data: Local<'_, v8::Object>,
-    exclude_key: &str,
+    exclude_key: Local<'_, v8::String>,
 ) -> usize {
     let Some(keys) = data.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) else {
         return 0;
@@ -448,8 +559,7 @@ pub(super) fn storage_used_bytes_excluding(
         let Some(kv) = keys.get_index(scope, i).and_then(|v| v.to_string(scope)) else {
             continue;
         };
-        let ks = kv.to_rust_string_lossy(scope);
-        if ks == exclude_key {
+        if kv.strict_equals(exclude_key.into()) {
             continue;
         }
         let k_units = kv.length();

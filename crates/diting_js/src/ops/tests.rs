@@ -1162,3 +1162,63 @@ fn round53_xfo_fail_closed_csp_cap_and_sw_origin_gate() {
         "https://bank.example/sw.js"
     ));
 }
+
+#[test]
+fn phase3_cors_preflight_cache_and_safelist_rules() {
+    use super::cors::{cors_unsafe_request_header_names, CorsPreflightCache};
+    use diting_net::wire::Method;
+    use std::collections::HashMap;
+
+    let mut cache = CorsPreflightCache::default();
+    let put = Method::PUT;
+    let hdrs = vec!["x-token".to_string()];
+
+    // Uncredentialed wildcard caches non-Authorization headers & methods,
+    // while credentialed lookups reject wildcards and require exact matches.
+    cache.record(
+        "https://a.test",
+        false,
+        "https://api.test/v1",
+        &["*"],
+        &["*"],
+        60,
+    );
+    assert!(cache.allows("https://a.test", false, "https://api.test/v1", &put, &hdrs));
+    assert!(!cache.allows(
+        "https://a.test",
+        false,
+        "https://api.test/v1",
+        &put,
+        &["authorization".to_string()],
+    ));
+    assert!(!cache.allows("https://a.test", true, "https://api.test/v1", &put, &hdrs));
+
+    // Exact credentialed grant is isolated per origin and cleared by clear_url().
+    cache.record(
+        "https://a.test",
+        true,
+        "https://api.test/v1",
+        &["PUT"],
+        &["X-Token"],
+        60,
+    );
+    assert!(cache.allows("https://a.test", true, "https://api.test/v1", &put, &hdrs));
+    assert!(!cache.allows("https://b.test", true, "https://api.test/v1", &put, &hdrs));
+    cache.clear_url("https://a.test", true, "https://api.test/v1");
+    assert!(!cache.allows("https://a.test", true, "https://api.test/v1", &put, &hdrs));
+
+    // Multi-value safelisted header split per entry: 10 entries of 100 bytes each
+    // stays under the 1024-byte combined safelist cap; 11 entries trips it.
+    let mut ok_map = HashMap::new();
+    let ten_entries = vec!["a".repeat(100); 10].join(", ");
+    ok_map.insert("Accept-Language".to_string(), ten_entries);
+    assert!(cors_unsafe_request_header_names(&ok_map).is_empty());
+
+    let mut big_map = HashMap::new();
+    let eleven_entries = vec!["a".repeat(100); 11].join(", ");
+    big_map.insert("Accept-Language".to_string(), eleven_entries);
+    assert_eq!(
+        cors_unsafe_request_header_names(&big_map),
+        vec!["accept-language".to_string()]
+    );
+}
