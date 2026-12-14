@@ -32,7 +32,7 @@ fn pieces(body: &str) -> Option<Vec<(String, Option<String>)>> {
             match c {
                 '"' | '\'' => quote = Some(c),
                 '(' => paren += 1,
-                ')' => paren -= 1,
+                ')' => paren = (paren - 1).max(0),
                 ';' if paren <= 0 => {
                     out.push((b[start..i].iter().collect::<String>(), None));
                     start = i + 1;
@@ -117,7 +117,7 @@ pub(crate) fn split_top_commas(s: &str) -> Vec<String> {
                 cur.push(c);
             }
             ')' => {
-                paren -= 1;
+                paren = (paren - 1).max(0);
                 cur.push(c);
             }
             '[' => {
@@ -125,7 +125,7 @@ pub(crate) fn split_top_commas(s: &str) -> Vec<String> {
                 cur.push(c);
             }
             ']' => {
-                bracket -= 1;
+                bracket = (bracket - 1).max(0);
                 cur.push(c);
             }
             ',' if paren == 0 && bracket == 0 => {
@@ -142,6 +142,48 @@ pub(crate) fn split_top_commas(s: &str) -> Vec<String> {
 /// nesting cannot blow memory up from a tiny stylesheet.
 const MAX_RESOLVED_SELECTOR_BYTES: usize = 16_384;
 
+/// Replace unquoted, unescaped `&` tokens with `replacement`, leaving `&`
+/// inside attribute strings like `[data-x="a&b"]` untouched. Returns
+/// `(replaced, unquoted_amp_count)`.
+fn replace_unquoted_amps(s: &str, replacement: &str, limit: usize) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(s.len());
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars();
+    let mut amps = 0usize;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            } else if c == q {
+                quote = None;
+            }
+        } else if c == '\\' {
+            out.push(c);
+            if let Some(esc) = chars.next() {
+                out.push(esc);
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+            out.push(c);
+        } else if c == '&' {
+            amps += 1;
+            if out.len().saturating_add(replacement.len()) > limit {
+                return None;
+            }
+            out.push_str(replacement);
+        } else {
+            out.push(c);
+        }
+        if out.len() > limit {
+            return None;
+        }
+    }
+    Some((out, amps))
+}
+
 /// Resolve a nested selector list against its parent. Returns `None` if the
 /// expanded selector would exceed `MAX_RESOLVED_SELECTOR_BYTES`.
 fn resolve(parent: &str, nested: &str) -> Option<String> {
@@ -157,26 +199,25 @@ fn resolve(parent: &str, nested: &str) -> Option<String> {
         if p.is_empty() {
             continue;
         }
-        let amp_count = p.bytes().filter(|&b| b == b'&').count();
-        let piece_len = if amp_count > 0 {
-            p.len()
-                .saturating_sub(amp_count)
-                .saturating_add(amp_count.saturating_mul(wrapped.len()))
-        } else {
-            wrapped.len().saturating_add(1).saturating_add(p.len())
-        };
         let sep = if resolved.is_empty() { 0 } else { 2 };
-        total_bytes = total_bytes.saturating_add(sep).saturating_add(piece_len);
+        let remaining = MAX_RESOLVED_SELECTOR_BYTES.saturating_sub(total_bytes.saturating_add(sep));
+        let (replaced, amp_count) = replace_unquoted_amps(p, &wrapped, remaining)?;
+        let item = if amp_count > 0 {
+            replaced
+        } else {
+            let need = wrapped.len().saturating_add(1).saturating_add(p.len());
+            if need > remaining {
+                return None;
+            }
+            // Bare selector = descendant; a leading `> + ~` combinator
+            // reads the same way once the parent is prefixed.
+            format!("{wrapped} {p}")
+        };
+        total_bytes = total_bytes.saturating_add(sep).saturating_add(item.len());
         if total_bytes > MAX_RESOLVED_SELECTOR_BYTES {
             return None;
         }
-        if amp_count > 0 {
-            resolved.push(p.replace('&', &wrapped));
-        } else {
-            // Bare selector = descendant; a leading `> + ~` combinator
-            // reads the same way once the parent is prefixed.
-            resolved.push(format!("{wrapped} {p}"));
-        }
+        resolved.push(item);
     }
     Some(resolved.join(", "))
 }
@@ -265,4 +306,17 @@ fn flatten_at(sel: &str, body: &str, depth: usize, budget: &mut usize) -> Option
     }
     css.push_str(&rest);
     Some(css)
+}
+
+#[cfg(test)]
+mod round48_tests {
+    use super::*;
+
+    #[test]
+    fn nesting_preserves_quoted_ampersands_and_handles_stray_closers() {
+        let out = flatten(".card", r#"[data-x="a&b"] { color: red; }"#).unwrap();
+        assert_eq!(out, r#":is(.card) [data-x="a&b"]{ color: red; }"#);
+        let parts = split_top_commas("), .a[x=\"1,2\"], .b");
+        assert_eq!(parts, vec![")", " .a[x=\"1,2\"]", " .b"]);
+    }
 }

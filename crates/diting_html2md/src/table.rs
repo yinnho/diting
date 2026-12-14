@@ -23,6 +23,9 @@ impl PendingTableHeader {
 
 const MAX_PIPE_COLSPAN: usize = 32;
 const MAX_PIPE_ROWSPAN: usize = 64;
+const MAX_PIPE_COLS: usize = 128;
+const MAX_PIPE_ROWS: usize = 4096;
+const MAX_PIPE_CELLS: usize = 65_536;
 
 pub(crate) struct Table<Id> {
     captions: Vec<Cell<Id>>,
@@ -192,6 +195,9 @@ impl<Id: Copy> Table<Id> {
     ) -> Option<()> {
         let row_node = node;
         let row_idx = self.authored_rows.len();
+        if row_idx >= MAX_PIPE_ROWS {
+            return None;
+        }
         let row_has_active_span = self
             .occupied
             .get(row_idx)
@@ -227,6 +233,14 @@ impl<Id: Copy> Table<Id> {
                 .unwrap_or(false)
             {
                 col += 1;
+            }
+            let end_col = col.saturating_add(colspan);
+            let end_row = row_idx.saturating_add(rowspan);
+            if end_col > MAX_PIPE_COLS
+                || end_row > MAX_PIPE_ROWS
+                || end_row.saturating_mul(end_col) > MAX_PIPE_CELLS
+            {
+                return None;
             }
             all_headers &= is_th;
             let cell_idx = cells.len();

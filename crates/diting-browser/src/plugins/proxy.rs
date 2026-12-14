@@ -78,30 +78,47 @@ async fn forward_to_plugin(
     route: &PluginRoute,
     req: Request,
 ) -> Response {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(route.timeout_secs);
+    let timeout_resp = || {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({
+                "error": "plugin_timeout",
+                "plugin": slot.spec.manifest.id,
+                "timeout_secs": route.timeout_secs,
+            })),
+        )
+            .into_response()
+    };
+
     let port = match mgr.ensure_running(slot).await {
         Ok(p) => p,
         Err(err) => return bad_gateway(&slot.spec.manifest.id, err),
     };
 
-    let stream = match TcpStream::connect(("127.0.0.1", port)).await {
-        Ok(s) => s,
-        Err(err) => {
-            return bad_gateway(
-                &slot.spec.manifest.id,
-                format!("connect 127.0.0.1:{port}: {err}"),
-            )
-        }
-    };
+    let stream =
+        match tokio::time::timeout_at(deadline, TcpStream::connect(("127.0.0.1", port))).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                return bad_gateway(
+                    &slot.spec.manifest.id,
+                    format!("connect 127.0.0.1:{port}: {err}"),
+                )
+            }
+            Err(_) => return timeout_resp(),
+        };
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            return bad_gateway(
-                &slot.spec.manifest.id,
-                format!("http1 handshake failed: {err}"),
-            )
-        }
-    };
+    let (mut sender, conn) =
+        match tokio::time::timeout_at(deadline, hyper::client::conn::http1::handshake(io)).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                return bad_gateway(
+                    &slot.spec.manifest.id,
+                    format!("http1 handshake failed: {err}"),
+                )
+            }
+            Err(_) => return timeout_resp(),
+        };
     tokio::spawn(async move {
         if let Err(err) = conn.await {
             tracing::debug!("plugin proxy connection ended: {err}");
@@ -116,6 +133,25 @@ async fn forward_to_plugin(
     parts
         .headers
         .remove(HeaderName::from_static(HDR_BYPASS_PLUGIN));
+    for hop in ["connection", "keep-alive", "proxy-connection", "upgrade"] {
+        parts.headers.remove(HeaderName::from_static(hop));
+    }
+    // Never forward the host's master DITING_TOKEN bearer/query secret to an
+    // out-of-process plugin.
+    let expected_host_tok = crate::auth::token_from_env().ok().flatten();
+    if let Some(ref secret) = expected_host_tok {
+        let auth_matches_host = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+            .is_some_and(|(scheme, tok)| {
+                scheme.eq_ignore_ascii_case("bearer") && crate::auth::token_eq(tok.trim(), secret)
+            });
+        if auth_matches_host {
+            parts.headers.remove(axum::http::header::AUTHORIZATION);
+        }
+    }
     if let Ok(hv) = HeaderValue::from_str(&format!("127.0.0.1:{port}")) {
         parts.headers.insert(HeaderName::from_static("host"), hv);
     }
@@ -131,32 +167,48 @@ async fn forward_to_plugin(
             .insert(HeaderName::from_static("x-diting-request-id"), hv);
     }
 
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    if let Ok(uri) = path_and_query.parse() {
+    let cleaned_pq = strip_host_token_query(
+        parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/"),
+        expected_host_tok.as_deref(),
+    );
+    if let Ok(uri) = cleaned_pq.parse() {
         parts.uri = uri;
     }
 
     let out_req = hyper::Request::from_parts(parts, body);
-    let timeout = Duration::from_secs(route.timeout_secs);
-    match tokio::time::timeout(timeout, sender.send_request(out_req)).await {
+    match tokio::time::timeout_at(deadline, sender.send_request(out_req)).await {
         Ok(Ok(resp)) => {
             let (resp_parts, resp_body) = resp.into_parts();
             Response::from_parts(resp_parts, Body::new(resp_body))
         }
         Ok(Err(err)) => bad_gateway(&slot.spec.manifest.id, format!("upstream error: {err}")),
-        Err(_) => (
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(json!({
-                "error": "plugin_timeout",
-                "plugin": slot.spec.manifest.id,
-                "timeout_secs": route.timeout_secs,
-            })),
-        )
-            .into_response(),
+        Err(_) => timeout_resp(),
+    }
+}
+
+fn strip_host_token_query(path_and_query: &str, host_secret: Option<&str>) -> String {
+    let Some(secret) = host_secret else {
+        return path_and_query.to_string();
+    };
+    let Some((path, query)) = path_and_query.split_once('?') else {
+        return path_and_query.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            !pair
+                .strip_prefix("token=")
+                .is_some_and(|v| crate::auth::token_eq(v, secret))
+        })
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
     }
 }
 
@@ -209,6 +261,24 @@ pub async fn plugin_docs_handler(
         )
             .into_response();
     };
+    const MAX_PLUGIN_DOCS_BYTES: u64 = 2 * 1024 * 1024;
+    match tokio::fs::metadata(path).await {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_PLUGIN_DOCS_BYTES => {}
+        Ok(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "plugin_docs_too_large", "plugin": id })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "plugin_docs_unreadable", "detail": err.to_string() })),
+            )
+                .into_response();
+        }
+    }
     match tokio::fs::read_to_string(path).await {
         Ok(md) => (
             StatusCode::OK,
@@ -238,14 +308,28 @@ pub async fn search_via_plugin(
     let slot = mgr
         .find_search_provider(provider)
         .ok_or_else(|| format!("no plugin provides search engine '{provider}'"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let port = mgr.ensure_running(&slot).await?;
-    let stream = TcpStream::connect(("127.0.0.1", port))
+    let stream = tokio::time::timeout_at(deadline, TcpStream::connect(("127.0.0.1", port)))
         .await
+        .map_err(|_| {
+            format!(
+                "plugin '{}' search connect timed out",
+                slot.spec.manifest.id
+            )
+        })?
         .map_err(|e| format!("connect plugin '{}': {e}", slot.spec.manifest.id))?;
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| format!("handshake plugin '{}': {e}", slot.spec.manifest.id))?;
+    let (mut sender, conn) =
+        tokio::time::timeout_at(deadline, hyper::client::conn::http1::handshake(io))
+            .await
+            .map_err(|_| {
+                format!(
+                    "plugin '{}' search handshake timed out",
+                    slot.spec.manifest.id
+                )
+            })?
+            .map_err(|e| format!("handshake plugin '{}': {e}", slot.spec.manifest.id))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -265,7 +349,6 @@ pub async fn search_via_plugin(
         .body(Full::new(Bytes::from(payload)))
         .map_err(|e| e.to_string())?;
     const MAX_PLUGIN_SEARCH_BODY_BYTES: usize = 16 * 1024 * 1024;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let resp = tokio::time::timeout_at(deadline, sender.send_request(req))
         .await
         .map_err(|_| format!("plugin '{}' search timed out", slot.spec.manifest.id))?
@@ -286,4 +369,29 @@ pub async fn search_via_plugin(
         ));
     }
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid search JSON: {e}"))
+}
+
+#[cfg(test)]
+mod round48_tests {
+    use super::strip_host_token_query;
+
+    #[test]
+    fn strip_host_token_query_only_removes_matching_host_secret() {
+        assert_eq!(
+            strip_host_token_query(
+                "/ext?a=1&token=host-secret-1234&b=2",
+                Some("host-secret-1234")
+            ),
+            "/ext?a=1&b=2"
+        );
+        assert_eq!(
+            strip_host_token_query("/ext?token=host-secret-1234", Some("host-secret-1234")),
+            "/ext"
+        );
+        // Unrelated plugin token param must stay intact.
+        assert_eq!(
+            strip_host_token_query("/ext?token=plugin-own-token", Some("host-secret-1234")),
+            "/ext?token=plugin-own-token"
+        );
+    }
 }

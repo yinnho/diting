@@ -105,12 +105,36 @@ pub(crate) fn render_tex<D: Dom + ?Sized>(
     }
 
     let mut out = String::new();
-    render_node_tex(dom, root, 0, depth_limit, &mut out);
+    let mut budget = MathBudget::default();
+    render_node_tex(dom, root, 0, depth_limit, &mut budget, &mut out);
     let trimmed = out.trim();
     if trimmed.is_empty() {
         return None;
     }
     crate::math::format_tex(trimmed, is_display)
+}
+
+const MAX_MATHML_NODES: usize = 4096;
+const MAX_MATHML_BYTES: usize = 65_536;
+
+#[derive(Default)]
+struct MathBudget {
+    visited: usize,
+    emitted: usize,
+}
+
+impl MathBudget {
+    fn step(&mut self) -> bool {
+        if self.visited >= MAX_MATHML_NODES || self.emitted >= MAX_MATHML_BYTES {
+            return false;
+        }
+        self.visited += 1;
+        true
+    }
+
+    fn note_bytes(&mut self, added: usize) {
+        self.emitted = self.emitted.saturating_add(added);
+    }
 }
 
 fn find_tex_annotation<D: Dom + ?Sized>(
@@ -156,12 +180,25 @@ fn find_tex_annotation<D: Dom + ?Sized>(
 fn collect_plain_text<D: Dom + ?Sized>(dom: &D, root: D::NodeId, max_depth: usize) -> String {
     let mut out = String::new();
     let mut stack = vec![(root, 0usize)];
+    let mut visited = 0usize;
     while let Some((node, depth)) = stack.pop() {
-        if depth >= max_depth {
+        if depth >= max_depth || visited >= MAX_MATHML_NODES || out.len() >= MAX_MATHML_BYTES {
             continue;
         }
+        visited += 1;
         match dom.node_kind(node) {
-            NodeKind::Text(t) => out.push_str(t),
+            NodeKind::Text(t) => {
+                let rem = MAX_MATHML_BYTES.saturating_sub(out.len());
+                if t.len() <= rem {
+                    out.push_str(t);
+                } else {
+                    let mut end = rem;
+                    while end > 0 && !t.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    out.push_str(&t[..end]);
+                }
+            }
             NodeKind::Element(_) | NodeKind::Document => {
                 let children: Vec<_> = dom.children(node).collect();
                 for child in children.into_iter().rev() {
@@ -185,9 +222,10 @@ fn render_child_to_string<D: Dom + ?Sized>(
     node: D::NodeId,
     depth: usize,
     max_depth: usize,
+    budget: &mut MathBudget,
 ) -> String {
     let mut buf = String::new();
-    render_node_tex(dom, node, depth, max_depth, &mut buf);
+    render_node_tex(dom, node, depth, max_depth, budget, &mut buf);
     buf.trim().to_owned()
 }
 
@@ -196,11 +234,13 @@ fn render_node_tex<D: Dom + ?Sized>(
     node: D::NodeId,
     depth: usize,
     max_depth: usize,
+    budget: &mut MathBudget,
     out: &mut String,
 ) {
-    if depth >= max_depth {
+    if depth >= max_depth || !budget.step() || out.len() >= MAX_MATHML_BYTES {
         return;
     }
+    let before = out.len();
     match dom.node_kind(node) {
         NodeKind::Text(text) => {
             let trimmed = collapse_ws(text);
@@ -211,7 +251,7 @@ fn render_node_tex<D: Dom + ?Sized>(
         NodeKind::Other => {}
         NodeKind::Document => {
             for child in dom.children(node) {
-                render_node_tex(dom, child, depth + 1, max_depth, out);
+                render_node_tex(dom, child, depth + 1, max_depth, budget, out);
             }
         }
         NodeKind::Element(tag) => {
@@ -221,7 +261,7 @@ fn render_node_tex<D: Dom + ?Sized>(
                 | "malignmark" => {}
                 "semantics" | "maction" => {
                     if let Some(first) = element_children(dom, node).into_iter().next() {
-                        render_node_tex(dom, first, depth + 1, max_depth, out);
+                        render_node_tex(dom, first, depth + 1, max_depth, budget, out);
                     }
                 }
                 "mi" => {
@@ -287,75 +327,87 @@ fn render_node_tex<D: Dom + ?Sized>(
                 "mfrac" => {
                     let kids = element_children(dom, node);
                     if kids.len() >= 2 {
-                        let num = render_child_to_string(dom, kids[0], depth + 1, max_depth);
-                        let den = render_child_to_string(dom, kids[1], depth + 1, max_depth);
+                        let num =
+                            render_child_to_string(dom, kids[0], depth + 1, max_depth, budget);
+                        let den =
+                            render_child_to_string(dom, kids[1], depth + 1, max_depth, budget);
                         let _ = write!(out, "\\frac{{{num}}}{{{den}}}");
                     } else {
                         for child in kids {
-                            render_node_tex(dom, child, depth + 1, max_depth, out);
+                            render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                         }
                     }
                 }
                 "msqrt" => {
                     let mut inner = String::new();
                     for child in dom.children(node) {
-                        render_node_tex(dom, child, depth + 1, max_depth, &mut inner);
+                        render_node_tex(dom, child, depth + 1, max_depth, budget, &mut inner);
                     }
                     let _ = write!(out, "\\sqrt{{{}}}", inner.trim());
                 }
                 "mroot" => {
                     let kids = element_children(dom, node);
                     if kids.len() >= 2 {
-                        let base = render_child_to_string(dom, kids[0], depth + 1, max_depth);
-                        let idx = render_child_to_string(dom, kids[1], depth + 1, max_depth);
+                        let base =
+                            render_child_to_string(dom, kids[0], depth + 1, max_depth, budget);
+                        let idx =
+                            render_child_to_string(dom, kids[1], depth + 1, max_depth, budget);
                         let _ = write!(out, "\\sqrt[{idx}]{{{base}}}");
                     } else {
                         for child in kids {
-                            render_node_tex(dom, child, depth + 1, max_depth, out);
+                            render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                         }
                     }
                 }
                 "msub" => {
                     let kids = element_children(dom, node);
                     if kids.len() >= 2 {
-                        let base = render_child_to_string(dom, kids[0], depth + 1, max_depth);
-                        let sub = render_child_to_string(dom, kids[1], depth + 1, max_depth);
+                        let base =
+                            render_child_to_string(dom, kids[0], depth + 1, max_depth, budget);
+                        let sub =
+                            render_child_to_string(dom, kids[1], depth + 1, max_depth, budget);
                         let _ = write!(out, "{{{base}}}_{{{sub}}}");
                     } else {
                         for child in kids {
-                            render_node_tex(dom, child, depth + 1, max_depth, out);
+                            render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                         }
                     }
                 }
                 "msup" => {
                     let kids = element_children(dom, node);
                     if kids.len() >= 2 {
-                        let base = render_child_to_string(dom, kids[0], depth + 1, max_depth);
-                        let sup = render_child_to_string(dom, kids[1], depth + 1, max_depth);
+                        let base =
+                            render_child_to_string(dom, kids[0], depth + 1, max_depth, budget);
+                        let sup =
+                            render_child_to_string(dom, kids[1], depth + 1, max_depth, budget);
                         let _ = write!(out, "{{{base}}}^{{{sup}}}");
                     } else {
                         for child in kids {
-                            render_node_tex(dom, child, depth + 1, max_depth, out);
+                            render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                         }
                     }
                 }
                 "msubsup" => {
                     let kids = element_children(dom, node);
                     if kids.len() >= 3 {
-                        let base = render_child_to_string(dom, kids[0], depth + 1, max_depth);
-                        let sub = render_child_to_string(dom, kids[1], depth + 1, max_depth);
-                        let sup = render_child_to_string(dom, kids[2], depth + 1, max_depth);
+                        let base =
+                            render_child_to_string(dom, kids[0], depth + 1, max_depth, budget);
+                        let sub =
+                            render_child_to_string(dom, kids[1], depth + 1, max_depth, budget);
+                        let sup =
+                            render_child_to_string(dom, kids[2], depth + 1, max_depth, budget);
                         let _ = write!(out, "{{{base}}}_{{{sub}}}^{{{sup}}}");
                     } else {
                         for child in kids {
-                            render_node_tex(dom, child, depth + 1, max_depth, out);
+                            render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                         }
                     }
                 }
                 "mover" => {
                     let kids = element_children(dom, node);
                     if kids.len() >= 2 {
-                        let base = render_child_to_string(dom, kids[0], depth + 1, max_depth);
+                        let base =
+                            render_child_to_string(dom, kids[0], depth + 1, max_depth, budget);
                         let over_raw =
                             collapse_ws(&collect_plain_text(dom, kids[1], max_depth - depth));
                         match over_raw.as_str() {
@@ -378,22 +430,29 @@ fn render_node_tex<D: Dom + ?Sized>(
                                 let _ = write!(out, "\\ddot{{{base}}}");
                             }
                             _ => {
-                                let over =
-                                    render_child_to_string(dom, kids[1], depth + 1, max_depth);
+                                let over = render_child_to_string(
+                                    dom,
+                                    kids[1],
+                                    depth + 1,
+                                    max_depth,
+                                    budget,
+                                );
                                 let _ = write!(out, "\\overset{{{over}}}{{{base}}}");
                             }
                         }
                     } else {
                         for child in kids {
-                            render_node_tex(dom, child, depth + 1, max_depth, out);
+                            render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                         }
                     }
                 }
                 "munder" => {
                     let kids = element_children(dom, node);
                     if kids.len() >= 2 {
-                        let base = render_child_to_string(dom, kids[0], depth + 1, max_depth);
-                        let under = render_child_to_string(dom, kids[1], depth + 1, max_depth);
+                        let base =
+                            render_child_to_string(dom, kids[0], depth + 1, max_depth, budget);
+                        let under =
+                            render_child_to_string(dom, kids[1], depth + 1, max_depth, budget);
                         if is_big_operator(&base) {
                             let _ = write!(out, "{base}_{{{under}}}");
                         } else {
@@ -401,16 +460,19 @@ fn render_node_tex<D: Dom + ?Sized>(
                         }
                     } else {
                         for child in kids {
-                            render_node_tex(dom, child, depth + 1, max_depth, out);
+                            render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                         }
                     }
                 }
                 "munderover" => {
                     let kids = element_children(dom, node);
                     if kids.len() >= 3 {
-                        let base = render_child_to_string(dom, kids[0], depth + 1, max_depth);
-                        let under = render_child_to_string(dom, kids[1], depth + 1, max_depth);
-                        let over = render_child_to_string(dom, kids[2], depth + 1, max_depth);
+                        let base =
+                            render_child_to_string(dom, kids[0], depth + 1, max_depth, budget);
+                        let under =
+                            render_child_to_string(dom, kids[1], depth + 1, max_depth, budget);
+                        let over =
+                            render_child_to_string(dom, kids[2], depth + 1, max_depth, budget);
                         if is_big_operator(&base) {
                             let _ = write!(out, "{base}_{{{under}}}^{{{over}}}");
                         } else {
@@ -421,7 +483,7 @@ fn render_node_tex<D: Dom + ?Sized>(
                         }
                     } else {
                         for child in kids {
-                            render_node_tex(dom, child, depth + 1, max_depth, out);
+                            render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                         }
                     }
                 }
@@ -445,7 +507,7 @@ fn render_node_tex<D: Dom + ?Sized>(
                                 .unwrap_or(',');
                             out.push(sep);
                         }
-                        render_node_tex(dom, child, depth + 1, max_depth, out);
+                        render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                     }
                     push_fence(close, false, out);
                 }
@@ -463,7 +525,13 @@ fn render_node_tex<D: Dom + ?Sized>(
                             let skip =
                                 usize::from(child_local == "mlabeledtr" && td_kids.len() > 1);
                             for td in td_kids.into_iter().skip(skip) {
-                                cells.push(render_child_to_string(dom, td, depth + 2, max_depth));
+                                cells.push(render_child_to_string(
+                                    dom,
+                                    td,
+                                    depth + 2,
+                                    max_depth,
+                                    budget,
+                                ));
                             }
                             max_cols = max_cols.max(cells.len());
                             if !cells.is_empty() {
@@ -491,7 +559,8 @@ fn render_node_tex<D: Dom + ?Sized>(
                 "mmultiscripts" => {
                     let kids = element_children(dom, node);
                     if let Some((&base, rest)) = kids.split_first() {
-                        let base_s = render_child_to_string(dom, base, depth + 1, max_depth);
+                        let base_s =
+                            render_child_to_string(dom, base, depth + 1, max_depth, budget);
                         let mut post_sub = String::new();
                         let mut post_sup = String::new();
                         let mut pre_sub = String::new();
@@ -508,10 +577,18 @@ fn render_node_tex<D: Dom + ?Sized>(
                                 idx += 1;
                                 continue;
                             }
-                            let s = render_child_to_string(dom, rest[idx], depth + 1, max_depth);
+                            let s = render_child_to_string(
+                                dom,
+                                rest[idx],
+                                depth + 1,
+                                max_depth,
+                                budget,
+                            );
                             let p = rest
                                 .get(idx + 1)
-                                .map(|&n| render_child_to_string(dom, n, depth + 1, max_depth))
+                                .map(|&n| {
+                                    render_child_to_string(dom, n, depth + 1, max_depth, budget)
+                                })
                                 .unwrap_or_default();
                             if in_pre {
                                 pre_sub.push_str(&s);
@@ -542,12 +619,13 @@ fn render_node_tex<D: Dom + ?Sized>(
                 }
                 _ => {
                     for child in dom.children(node) {
-                        render_node_tex(dom, child, depth + 1, max_depth, out);
+                        render_node_tex(dom, child, depth + 1, max_depth, budget, out);
                     }
                 }
             }
         }
     }
+    budget.note_bytes(out.len().saturating_sub(before));
 }
 
 fn collapse_ws(text: &str) -> String {

@@ -66,3 +66,26 @@ fn copy_measurement_and_iterative_drop_stay_linear() {
         .join()
         .expect("dropping fragments should be iterative");
 }
+
+#[test]
+fn round48_wide_table_and_huge_mathml_stay_bounded() {
+    let cells = r#"<td colspan="32" rowspan="64">x</td>"#.repeat(10);
+    let html = format!("<table><tr>{cells}</tr></table>");
+    let dom = parse_html(&html);
+    let view = dom.read_view();
+    let md = crate::convert(&ViewDom(&view), view.document());
+    // Must degrade cleanly from pipe-table grid to linear text without OOM.
+    assert!(md.contains('x') && !md.contains("| --- | --- | --- | --- | --- |"));
+
+    // Large MathML tree must stay bounded by MAX_MATHML_NODES / MAX_MATHML_BYTES.
+    let many_mi = "<mi>x</mi>".repeat(5000);
+    let math_html = format!("<math><mrow>{many_mi}</mrow></math>");
+    let mdom = parse_html(&math_html);
+    let mview = mdom.read_view();
+    let mmd = crate::convert(&ViewDom(&mview), mview.document());
+    assert!(
+        mmd.len() <= 70_000,
+        "mathml output unbounded: {}",
+        mmd.len()
+    );
+}

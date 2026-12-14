@@ -78,8 +78,24 @@ fn eval_supports(condition: &str, depth: u32) -> Option<bool> {
 /// Is the content between the outer parens one balanced group (not `(a)+(b)`)?
 fn balanced_inner_is_whole(condition: &str) -> bool {
     let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (i, c) in condition.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
         match c {
+            '\\' => escaped = true,
+            '"' | '\'' => quote = Some(c),
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -100,7 +116,7 @@ fn strip_keyword<'a>(condition: &'a str, keyword: &str) -> Option<&'a str> {
         && condition
             .as_bytes()
             .get(keyword.len())
-            .is_some_and(u8::is_ascii_whitespace)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
     {
         Some(condition[keyword.len()..].trim())
     } else {
@@ -108,18 +124,33 @@ fn strip_keyword<'a>(condition: &'a str, keyword: &str) -> Option<&'a str> {
     }
 }
 
-/// Split on a top-level (depth-0, outside parens) boolean keyword —
+/// Split on a top-level (depth-0, outside parens and strings) boolean keyword —
 /// `@media`'s `and`-chains are cut here too.
 pub(crate) fn split_top_level_keyword(condition: &str, keyword: &str) -> Option<Vec<String>> {
     let bytes = condition.as_bytes();
     let kw = keyword.as_bytes();
     let mut parts = Vec::new();
     let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
     let mut start = 0usize;
     let mut i = 0usize;
     let mut found = false;
     while i < bytes.len() {
-        match bytes[i] {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next_len = condition[i + 1..].chars().next().map_or(1, char::len_utf8);
+                i += 1 + next_len;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
             b'(' => depth += 1,
             b')' => depth = (depth - 1).max(0),
             _ if depth == 0
@@ -151,4 +182,17 @@ pub(crate) fn split_top_level_keyword(condition: &str, keyword: &str) -> Option<
     }
     parts.push(condition[start..].trim().to_string());
     Some(parts)
+}
+
+#[cfg(test)]
+mod round48_tests {
+    use super::*;
+
+    #[test]
+    fn supports_not_without_space_and_quoted_parens() {
+        assert!(!supports_condition_applies("not(display: grid)"));
+        assert!(supports_condition_applies("not(unknown-prop: 1)"));
+        assert!(balanced_inner_is_whole(r#"(content: ") and (a: b)")"#));
+        assert!(split_top_level_keyword(r#"(content: ") and (a: b)")"#, "and").is_none());
+    }
 }
