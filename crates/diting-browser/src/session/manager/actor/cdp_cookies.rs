@@ -37,6 +37,17 @@ fn path_matches(req_path: &str, cookie_path: &str) -> bool {
     false
 }
 
+fn is_trustworthy_cookie_url(url: &Url) -> bool {
+    if url.scheme() == "https" {
+        return true;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost" || h.ends_with(".localhost") || h == "127.0.0.1" || h == "[::1]" || h == "::1"
+}
+
 fn cookie_matches_url(cookie: &CookieInfo, url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -44,7 +55,7 @@ fn cookie_matches_url(cookie: &CookieInfo, url: &Url) -> bool {
     if !domain_matches(host, &cookie.domain) {
         return false;
     }
-    if cookie.secure && url.scheme() != "https" && host != "localhost" && host != "127.0.0.1" {
+    if cookie.secure && !is_trustworthy_cookie_url(url) {
         return false;
     }
     path_matches(url.path(), &cookie.path)
@@ -139,12 +150,17 @@ impl SessionActor {
                 let filtered: Vec<Value> = if all {
                     cookies.iter().map(to_cdp_cookie).collect()
                 } else {
+                    let explicit_urls = urls.is_some();
                     let filter_urls: Vec<Url> = match urls {
                         Some(list) => list.iter().filter_map(|u| Url::parse(u).ok()).collect(),
                         None => Url::parse(&current_url).into_iter().collect(),
                     };
                     if filter_urls.is_empty() {
-                        cookies.iter().map(to_cdp_cookie).collect()
+                        if explicit_urls {
+                            Vec::new()
+                        } else {
+                            cookies.iter().map(to_cdp_cookie).collect()
+                        }
                     } else {
                         cookies
                             .iter()
@@ -187,5 +203,26 @@ impl SessionActor {
             }
         };
         let _ = reply.send(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trustworthy_cookie_url_covers_ipv6_and_subdomain_localhost() {
+        assert!(is_trustworthy_cookie_url(
+            &Url::parse("http://[::1]:8080/").unwrap()
+        ));
+        assert!(is_trustworthy_cookie_url(
+            &Url::parse("http://app.localhost/").unwrap()
+        ));
+        assert!(is_trustworthy_cookie_url(
+            &Url::parse("http://localhost./").unwrap()
+        ));
+        assert!(!is_trustworthy_cookie_url(
+            &Url::parse("http://example.com/").unwrap()
+        ));
     }
 }

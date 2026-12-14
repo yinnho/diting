@@ -114,7 +114,11 @@ pub fn parse_proxy_mode(raw: &str) -> ProxyMode {
 /// True when `host` is loopback, RFC1918/private IP, `.local`, or matched by
 /// `DITING_NO_PROXY` / `NO_PROXY` / `no_proxy`.
 pub fn is_no_proxy_host(host: &str) -> bool {
-    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    let h = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
         return true;
     }
@@ -281,5 +285,12 @@ mod tests {
         );
 
         crate::route_table::note_route_win(init_host, false, 20);
+    }
+
+    #[test]
+    fn no_proxy_handles_trailing_dot_localhost() {
+        assert!(is_no_proxy_host("localhost."));
+        assert!(is_no_proxy_host("sub.localhost."));
+        assert!(is_no_proxy_host("printer.local."));
     }
 }

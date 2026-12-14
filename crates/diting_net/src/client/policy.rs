@@ -238,7 +238,7 @@ fn check_url(url: &Url, allow_private_network: bool) -> Result<(), NetError> {
                 }
             }
             url::Host::Domain(domain) => {
-                let lower_domain = domain.to_lowercase();
+                let lower_domain = domain.trim_end_matches('.').to_ascii_lowercase();
                 if lower_domain == "localhost"
                     || lower_domain.ends_with(".localhost")
                     || lower_domain == "127.0.0.1"
@@ -336,5 +336,20 @@ pub(crate) mod file_access_test {
         super::FILE_ACCESS_FLAG.store(enabled, Ordering::Relaxed);
         std::env::remove_var("DITING_ALLOW_FILE_ACCESS");
         FileAccessGuard(guard, prev)
+    }
+
+    #[test]
+    fn validate_url_blocks_trailing_dot_localhost_fqdn() {
+        let _guard = crate::PRIVATE_NET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+        assert!(
+            super::validate_url(&url::Url::parse("http://localhost./").unwrap(), false).is_err()
+        );
+        assert!(
+            super::validate_url(&url::Url::parse("http://sub.localhost./").unwrap(), false)
+                .is_err()
+        );
     }
 }

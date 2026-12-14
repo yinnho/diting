@@ -548,7 +548,11 @@ fn rule_matches(pattern: &str, target: &str) -> bool {
 /// private v4 (::ffff:127.0.0.1, 6to4, NAT64…) are caught too.
 pub(crate) fn is_private_host(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
-    if h == "localhost" || h.ends_with(".local") || h.ends_with(".internal") {
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+    {
         return true;
     }
     let literal = h
@@ -906,6 +910,8 @@ mod tests {
         )
         .await
         .is_ok());
+        assert!(is_private_host("sub.localhost"));
+        assert!(is_private_host("sub.localhost."));
         unsafe { std::env::remove_var("DITING_HONOR_ROBOTS") };
     }
 }

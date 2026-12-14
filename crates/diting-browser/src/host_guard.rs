@@ -88,12 +88,32 @@ pub fn check(
 
 /// Axum middleware wrapping [`check`].
 pub async fn guard(loopback_bind: bool, req: Request, next: Next) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_owned()));
+    let host_headers: Vec<&header::HeaderValue> =
+        req.headers().get_all(header::HOST).iter().collect();
+    let host = if host_headers.len() > 1 {
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "forbidden: multiple Host headers refused (DNS rebinding guard); set DITING_TOKEN, or {ALLOW_ANY_HOST_ENV}=1 to disable"
+            ),
+        )
+            .into_response();
+    } else if let Some(val) = host_headers.first() {
+        match val.to_str() {
+            Ok(s) => Some(s.to_owned()),
+            Err(_) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "forbidden: malformed Host header refused (DNS rebinding guard); set DITING_TOKEN, or {ALLOW_ANY_HOST_ENV}=1 to disable"
+                    ),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        req.uri().authority().map(|a| a.as_str().to_owned())
+    };
     let origin = req
         .headers()
         .get(header::ORIGIN)
@@ -159,5 +179,40 @@ mod tests {
         let lan = Some("192.168.1.5:8089");
         assert!(check(false, lan, Some("http://192.168.1.5:8089")).is_ok());
         assert!(check(false, lan, Some("http://evil.com")).is_err());
+    }
+
+    #[tokio::test]
+    async fn guard_rejects_malformed_and_duplicate_host_headers() {
+        use axum::{body::Body, routing::get, Router};
+        use tower::ServiceExt as _;
+
+        let app =
+            Router::new()
+                .route("/", get(|| async { "ok" }))
+                .layer(axum::middleware::from_fn(|req, next| {
+                    guard(true, req, next)
+                }));
+
+        // Non-UTF8 Host header must be refused (not collapsed to None).
+        let bad_utf8 = axum::http::Request::builder()
+            .uri("/")
+            .header(
+                header::HOST,
+                header::HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(bad_utf8).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Duplicate Host headers must be refused.
+        let dup_host = axum::http::Request::builder()
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:8089")
+            .header(header::HOST, "evil.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(dup_host).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }

@@ -32,6 +32,10 @@ const WS_SOCKET_CAP: usize = 8;
 /// pump drains via `op_ws_next_message`; a page that never pumps must not
 /// turn the channel into unbounded memory.
 const WS_INBOUND_CAP: usize = 512;
+/// Total inbound payload bytes buffered per socket before the IO task drops
+/// the connection (mirrors `WS_OUTBOUND_MAX_BYTES` so 512 × 64 MiB frames
+/// cannot pin 32 GiB of host RAM while page JS stalls).
+const WS_INBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Outbound payload bytes queued per socket before `op_ws_send` refuses more.
 /// Prevents a script calling `ws.send(big)` in a tight loop from exhausting
 /// host RAM outside V8's heap limit while the peer is slow or connecting.
@@ -59,6 +63,19 @@ pub(crate) enum WsInbound {
 }
 
 impl WsInbound {
+    fn payload_bytes(&self) -> usize {
+        match self {
+            WsInbound::Text(t) => t.len(),
+            WsInbound::Binary(b) => b.len(),
+            WsInbound::Error(e) => e.len(),
+            WsInbound::Close(_, r, _) => r.len(),
+            WsInbound::Open {
+                protocol,
+                extensions,
+            } => protocol.len().saturating_add(extensions.len()),
+        }
+    }
+
     /// The JSON the `op_ws_next_message` op returns; the bootstrap pump
     /// parses it and dispatches the matching DOM event.
     pub(crate) fn to_json(&self) -> String {
@@ -117,6 +134,9 @@ pub(crate) struct WsSocket {
     /// len); the IO task refuses to deliver past WS_INBOUND_CAP so a socket
     /// nobody pumps can't grow the channel without bound.
     pub inbound_count: Arc<AtomicUsize>,
+    /// Payload bytes currently buffered in `inbound`, capped by
+    /// `WS_INBOUND_MAX_BYTES`.
+    pub inbound_bytes: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -355,12 +375,22 @@ impl AsyncWrite for LenientUpgradeStream {
     }
 }
 
-fn deliver(tx: &mpsc::UnboundedSender<WsInbound>, count: &AtomicUsize, ev: WsInbound) -> bool {
+fn deliver(
+    tx: &mpsc::UnboundedSender<WsInbound>,
+    count: &AtomicUsize,
+    bytes: &AtomicUsize,
+    ev: WsInbound,
+) -> bool {
     if count.load(Ordering::Relaxed) >= WS_INBOUND_CAP {
+        return false;
+    }
+    let sz = ev.payload_bytes();
+    if bytes.load(Ordering::Relaxed).saturating_add(sz) > WS_INBOUND_MAX_BYTES {
         return false;
     }
     if tx.send(ev).is_ok() {
         count.fetch_add(1, Ordering::Relaxed);
+        bytes.fetch_add(sz, Ordering::Relaxed);
         true
     } else {
         false
@@ -395,7 +425,18 @@ fn parse_proxy_endpoint(proxy: &str, default_port: u16) -> Result<ProxyEndpoint,
 }
 
 impl WsConnectJob {
+    /// Hostname stripped of IPv6 URL brackets (`[::1]` → `::1`) for OS DNS,
+    /// SOCKS5 target addresses, and TLS SNI/IP verification. HTTP `CONNECT`
+    /// keeps `self.host` bracketed per RFC 9110.
+    fn dial_host(&self) -> &str {
+        self.host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(self.host.as_str())
+    }
+
     async fn dial(&self) -> Result<WsStream, String> {
+        let dial_host = self.dial_host();
         // A configured proxy terminates TCP (and DNS for socks5h/http CONNECT)
         // at the proxy hop. Literal-IP/localhost SSRF checks already ran in
         // `op_ws_open_body` via `validate_fetch_url`; skipping local DNS here
@@ -408,7 +449,7 @@ impl WsConnectJob {
                     .await
                     .map_err(|e| format!("SOCKS proxy TCP connect failed: {e}"))?;
                 let _ = tcp.set_nodelay(true);
-                let target = (self.host.as_str(), self.port);
+                let target = (dial_host, self.port);
                 let stream = match ep.auth {
                     Some((user, pass)) => {
                         diting_socks::Socks5Stream::connect_with_password_and_socket(
@@ -423,7 +464,7 @@ impl WsConnectJob {
                 };
                 return if self.tls {
                     Ok(WsStream::Tls(Box::new(
-                        tls_upgrade(stream.into_inner(), &self.host).await?,
+                        tls_upgrade(stream.into_inner(), dial_host).await?,
                     )))
                 } else {
                     Ok(WsStream::Plain(stream.into_inner()))
@@ -437,11 +478,10 @@ impl WsConnectJob {
             }
         }
 
-        let addrs: Vec<std::net::SocketAddr> =
-            tokio::net::lookup_host((self.host.as_str(), self.port))
-                .await
-                .map_err(|e| format!("DNS resolution failed for '{}': {e}", self.host))?
-                .collect();
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((dial_host, self.port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for '{}': {e}", self.host))?
+            .collect();
         if addrs.is_empty() {
             return Err(format!(
                 "DNS resolution returned no addresses for '{}'",
@@ -487,7 +527,7 @@ impl WsConnectJob {
         };
         let _ = tcp.set_nodelay(true);
         if self.tls {
-            Ok(WsStream::Tls(Box::new(tls_upgrade(tcp, &self.host).await?)))
+            Ok(WsStream::Tls(Box::new(tls_upgrade(tcp, dial_host).await?)))
         } else {
             Ok(WsStream::Plain(tcp))
         }
@@ -540,7 +580,9 @@ impl WsConnectJob {
         }
         let tcp = rd.unsplit(wr);
         if self.tls {
-            Ok(WsStream::Tls(Box::new(tls_upgrade(tcp, &self.host).await?)))
+            Ok(WsStream::Tls(Box::new(
+                tls_upgrade(tcp, self.dial_host()).await?,
+            )))
         } else {
             Ok(WsStream::Plain(tcp))
         }
@@ -550,6 +592,7 @@ impl WsConnectJob {
         self,
         inbound_tx: mpsc::UnboundedSender<WsInbound>,
         inbound_count: Arc<AtomicUsize>,
+        inbound_bytes: Arc<AtomicUsize>,
         outbound_bytes: Arc<AtomicUsize>,
         mut outbound_rx: mpsc::UnboundedReceiver<WsOutbound>,
     ) {
@@ -623,6 +666,7 @@ impl WsConnectJob {
                 if !deliver(
                     &inbound_tx,
                     &inbound_count,
+                    &inbound_bytes,
                     WsInbound::Open {
                         protocol,
                         extensions,
@@ -738,13 +782,18 @@ impl WsConnectJob {
                         // Transport death or EOF without a close frame: Chrome
                         // reports an error event, then close 1006.
                         Some(Err(e)) => {
-                            let _ = deliver(&inbound_tx, &inbound_count, WsInbound::Error(e.to_string()));
+                            let _ = deliver(
+                                &inbound_tx,
+                                &inbound_count,
+                                &inbound_bytes,
+                                WsInbound::Error(e.to_string()),
+                            );
                             WsInbound::Close(1006, String::new(), false)
                         }
                         None => WsInbound::Close(1006, String::new(), false),
                     };
                     let closing = matches!(ev, WsInbound::Close(..));
-                    if !deliver(&inbound_tx, &inbound_count, ev) {
+                    if !deliver(&inbound_tx, &inbound_count, &inbound_bytes, ev) {
                         return;
                     }
                     if closing {
@@ -962,6 +1011,7 @@ pub(crate) async fn op_ws_open_body(
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let inbound_count = Arc::new(AtomicUsize::new(0));
+        let inbound_bytes = Arc::new(AtomicUsize::new(0));
         let outbound_bytes = Arc::new(AtomicUsize::new(0));
         gs.ws_registry.sockets.insert(
             id,
@@ -971,9 +1021,10 @@ pub(crate) async fn op_ws_open_body(
                 outbound_bytes: outbound_bytes.clone(),
                 inbound: Rc::new(RefCell::new(in_rx)),
                 inbound_count: inbound_count.clone(),
+                inbound_bytes: inbound_bytes.clone(),
             },
         );
-        tokio::spawn(job.run(in_tx, inbound_count, outbound_bytes, out_rx));
+        tokio::spawn(job.run(in_tx, inbound_count, inbound_bytes, outbound_bytes, out_rx));
         id
     };
     let mut obj = serde_json::Map::new();
@@ -1053,11 +1104,17 @@ pub(crate) async fn op_ws_next_message_body(gs_cell: SharedState, id: u64) -> St
                     match rx.poll_recv(cx) {
                         Poll::Ready(Some(ev)) => {
                             // Saturating decrement: connect-error events bypass
-                            // `deliver()` so `inbound_count` may already be 0.
+                            // `deliver()` so `inbound_count`/`inbound_bytes` may already be 0.
+                            let sz = ev.payload_bytes();
                             let _ = sock.inbound_count.try_update(
                                 Ordering::Relaxed,
                                 Ordering::Relaxed,
                                 |n| Some(n.saturating_sub(1)),
+                            );
+                            let _ = sock.inbound_bytes.try_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |n| Some(n.saturating_sub(sz)),
                             );
                             Taken::Event(ev)
                         }

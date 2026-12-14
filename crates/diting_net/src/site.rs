@@ -21,12 +21,16 @@ struct SuffixList {
     /// Rule key (lowercase, no `!` prefix, wildcards kept as `*` labels) →
     /// whether it is an exception rule.
     rules: HashMap<String, bool>,
+    /// Maximum label count across all rules in `rules` (currently 7). Caps
+    /// `suffix_match` to O(1) work even on adversarial thousand-label hosts.
+    max_rule_labels: usize,
 }
 
 fn suffix_list() -> &'static SuffixList {
     static LIST: OnceLock<SuffixList> = OnceLock::new();
     LIST.get_or_init(|| {
         let mut rules = HashMap::new();
+        let mut max_rule_labels = 1usize;
         for line in PSL_DATA.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with("//") {
@@ -37,19 +41,28 @@ fn suffix_list() -> &'static SuffixList {
                     Some(r) => (r, true),
                     None => (rule, false),
                 };
-                rules.insert(rule.to_lowercase(), exception);
+                let lc = rule.to_lowercase();
+                max_rule_labels = max_rule_labels.max(lc.split('.').count());
+                rules.insert(lc, exception);
             }
         }
-        SuffixList { rules }
+        SuffixList {
+            rules,
+            max_rule_labels,
+        }
     })
 }
 
 /// Result of matching `labels` against `public_suffix_list.dat`: `(start_index, matched_explicit_rule)`.
 fn suffix_match(labels: &[&str]) -> (usize, bool) {
+    if labels.is_empty() {
+        return (0, false);
+    }
     let list = suffix_list();
     let mut best: Option<usize> = None; // start index of the longest matching rule
     let mut exception: Option<usize> = None;
-    for start in 0..labels.len() {
+    let first_start = labels.len().saturating_sub(list.max_rule_labels);
+    for start in first_start..labels.len() {
         let mut candidates: Vec<String> = vec![labels[start..].join(".")];
         // Wildcard rules: any single label replaced by `*`.
         for k in start..labels.len() {
@@ -269,5 +282,13 @@ mod tests {
         assert!(!is_known_public_suffix("localhost"));
         assert!(!is_known_public_suffix("intranet"));
         assert!(!is_known_public_suffix("127.0.0.1"));
+    }
+
+    #[test]
+    fn psl_many_label_host_is_fast_and_exact() {
+        let deep = format!("{}a.co.uk", "sub.".repeat(2_000));
+        assert_eq!(registrable_domain(&deep), "a.co.uk");
+        assert!(!is_known_public_suffix(&deep));
+        assert_eq!(suffix_match(&[]), (0, false));
     }
 }

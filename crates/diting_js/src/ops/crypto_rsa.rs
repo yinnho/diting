@@ -170,6 +170,9 @@ pub(crate) fn rsa_generate_flat(bits: u32, e: u32) -> Result<Vec<u8>, String> {
     if (bits as usize) > RSA_MAX_BITS {
         return Err(RSA_KEY_INVALID.to_string());
     }
+    if e < 3 || (e & 1) == 0 {
+        return Err("RSA public exponent must be an odd integer >= 3".to_string());
+    }
     let exponent = rsa::BoxedUint::from_be_slice_vartime(&e.to_be_bytes());
     let sk = rsa::RsaPrivateKey::new_with_exp_unchecked(&mut os_rng(), bits as usize, exponent)
         .map_err(|e| e.to_string())?;
@@ -542,4 +545,17 @@ pub(crate) fn op_subtle_rsa_pss_verify(
         "SHA-512" => run!(rsa::sha2::Sha512),
         _ => return Err(crypto_err("unsupported RSA-PSS hash")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rsa_generate_rejects_even_or_tiny_public_exponent_immediately() {
+        assert!(rsa_generate_flat(512, 0).is_err());
+        assert!(rsa_generate_flat(512, 1).is_err());
+        assert!(rsa_generate_flat(512, 2).is_err());
+        assert!(rsa_generate_flat(512, 4).is_err());
+    }
 }

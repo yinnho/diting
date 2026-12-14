@@ -171,8 +171,10 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
                     }
                 }
             } else {
-                let mut it = hex_strings(seg);
-                while let (Some(lo), Some(hi), Some(third)) = (it.next(), it.next(), it.next()) {
+                let mut it = cmap_tokens(seg);
+                while let (Some(CMapTok::Hex(lo)), Some(CMapTok::Hex(hi)), Some(third)) =
+                    (it.next(), it.next(), it.next())
+                {
                     if map.len() >= MAX_CMAP_ENTRIES {
                         break;
                     }
@@ -180,31 +182,30 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
                     let Some(hi) = hex_to_u32(&hi) else {
                         continue;
                     };
-                    if third.starts_with('[') {
-                        // array form: one destination per code
-                        let items: Vec<&str> = third
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .split_whitespace()
-                            .collect();
-                        for (k, item) in items.iter().enumerate() {
-                            if map.len() >= MAX_CMAP_ENTRIES {
-                                break;
-                            }
-                            if let Some(c) = lo.checked_add(k as u32) {
-                                if c > hi {
+                    match third {
+                        CMapTok::Array(items) => {
+                            for (k, item) in items.iter().enumerate() {
+                                if map.len() >= MAX_CMAP_ENTRIES {
                                     break;
                                 }
-                                map.insert(c, utf16_hex_to_string(item));
+                                if let Some(c) = lo.checked_add(k as u32) {
+                                    if c > hi {
+                                        break;
+                                    }
+                                    map.insert(c, utf16_hex_to_string(item));
+                                }
                             }
                         }
-                    } else if let Some(base) = hex_to_u32(&third) {
-                        for c in lo..=hi.min(lo.saturating_add(65535)) {
-                            if map.len() >= MAX_CMAP_ENTRIES {
-                                break;
-                            }
-                            if let Some(cp) = base.checked_add(c - lo) {
-                                map.insert(c, char_from_u32(cp));
+                        CMapTok::Hex(dst) => {
+                            if let Some(base) = hex_to_u32(&dst) {
+                                for c in lo..=hi.min(lo.saturating_add(65535)) {
+                                    if map.len() >= MAX_CMAP_ENTRIES {
+                                        break;
+                                    }
+                                    if let Some(cp) = base.checked_add(c - lo) {
+                                        map.insert(c, char_from_u32(cp));
+                                    }
+                                }
                             }
                         }
                     }
@@ -228,6 +229,45 @@ fn b_end(text: &str, kw: &str) -> usize {
 
 fn find_str(text: &str, kw: &str) -> Option<usize> {
     text.find(kw)
+}
+
+enum CMapTok {
+    Hex(String),
+    Array(Vec<String>),
+}
+
+/// Yield `<...>` hex strings and `[<...> <...>]` destination arrays in order
+/// for `bfrange` sections.
+fn cmap_tokens(seg: &str) -> impl Iterator<Item = CMapTok> + '_ {
+    let mut rest = seg;
+    std::iter::from_fn(move || {
+        let next_hex = rest.find('<');
+        let next_arr = rest.find('[');
+        match (next_hex, next_arr) {
+            (Some(h), Some(a)) if a < h => {
+                let inner_start = a + 1;
+                let close = rest[inner_start..].find(']')? + inner_start;
+                let items: Vec<String> = hex_strings(&rest[inner_start..close]).collect();
+                rest = &rest[close + 1..];
+                Some(CMapTok::Array(items))
+            }
+            (None, Some(a)) => {
+                let inner_start = a + 1;
+                let close = rest[inner_start..].find(']')? + inner_start;
+                let items: Vec<String> = hex_strings(&rest[inner_start..close]).collect();
+                rest = &rest[close + 1..];
+                Some(CMapTok::Array(items))
+            }
+            (Some(h), _) => {
+                let start = h + 1;
+                let end = rest[start..].find('>')? + start;
+                let s = rest[start..end].to_string();
+                rest = &rest[end + 1..];
+                Some(CMapTok::Hex(s))
+            }
+            (None, None) => None,
+        }
+    })
 }
 
 /// Yield `<...>` hex strings in order.
@@ -479,7 +519,7 @@ pub(super) fn interpret_content(
                     font = font_names.get(n).copied();
                 }
                 if let Some(Value::Num(s)) = operands.get(1) {
-                    if *s != 0.0 {
+                    if s.is_finite() && s.abs() >= 1e-3 {
                         cur.size = s.abs();
                     }
                 }
@@ -668,4 +708,29 @@ pub(super) fn font_map_for(
     }
     map.mac_roman = mac;
     cache.insert(font_obj, map);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmap_bfrange_array_form_decodes_without_scrambling_following_entries() {
+        let cmap = br#"
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+2 beginbfrange
+<0001> <0003> [<0041> <0042> <0043>]
+<0004> <0005> <0044>
+endbfrange
+"#;
+        let fm = parse_cmap(cmap);
+        assert_eq!(fm.code_len, 2);
+        assert_eq!(fm.map.get(&1).map(String::as_str), Some("A"));
+        assert_eq!(fm.map.get(&2).map(String::as_str), Some("B"));
+        assert_eq!(fm.map.get(&3).map(String::as_str), Some("C"));
+        assert_eq!(fm.map.get(&4).map(String::as_str), Some("D"));
+        assert_eq!(fm.map.get(&5).map(String::as_str), Some("E"));
+    }
 }
