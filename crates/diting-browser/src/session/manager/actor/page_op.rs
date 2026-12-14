@@ -79,10 +79,6 @@ impl SessionActor {
                 self.page.inner.set_dialog_intercept(tx);
                 Ok(())
             }
-            PageOp::StoragePartition { partition } => {
-                self.page.inner.set_storage_partition(partition);
-                Ok(())
-            }
             PageOp::CacheDisabled { disabled } => {
                 self.cache_disabled = disabled;
                 self.page.inner.set_cache_disabled(disabled);
@@ -114,10 +110,6 @@ impl SessionActor {
                         js.set_csp(Default::default());
                     }
                 }
-                Ok(())
-            }
-            PageOp::ProxyServer { proxy } => {
-                self.page.inner.proxy_url = proxy;
                 Ok(())
             }
             PageOp::ResetNavigationHistory => {

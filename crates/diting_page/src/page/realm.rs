@@ -99,8 +99,11 @@ impl Page {
         // configured upstream proxy (#139). When proxy_url is None this is
         // equivalent to with_base_url() (direct connection).
         let t_construct = std::time::Instant::now();
-        let mut rt =
-            JsRuntime::with_base_url_and_proxy(&self.url_string(), self.context.proxy_url.clone());
+        let effective_proxy = self
+            .proxy_url
+            .clone()
+            .or_else(|| self.context.proxy_url.clone());
+        let mut rt = JsRuntime::with_base_url_and_proxy(&self.url_string(), effective_proxy);
         let construct_us = t_construct.elapsed().as_micros();
         let t_replay = std::time::Instant::now();
         // Commit the in-flight document onto this realm. Navigation staged
@@ -254,7 +257,8 @@ impl Page {
     /// [`super::Page::set_user_agent_override`] reads it when a language
     /// override is taken off a live realm.
     pub(super) fn navigator_language(&self) -> String {
-        let via_proxy = self.context.proxy_url.is_some()
+        let via_proxy = self.proxy_url.is_some()
+            || self.context.proxy_url.is_some()
             || (diting_env::env_knobs::proxy_from_env().is_some()
                 && diting_env::env_knobs::should_auto_proxy(&self.url_string()));
         if diting_net::client::wants_international_language(&self.url_string(), via_proxy)

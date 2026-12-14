@@ -181,10 +181,6 @@ pub enum PageOp {
     DialogIntercept {
         tx: Option<tokio::sync::mpsc::UnboundedSender<diting::diting_js::ops::DialogPause>>,
     },
-    /// Scope `localStorage` to a CDP BrowserContext partition.
-    StoragePartition {
-        partition: Option<String>,
-    },
     /// `Network.setCacheDisabled`: bypass the in-memory HTTP GET cache.
     CacheDisabled {
         disabled: bool,
@@ -207,10 +203,6 @@ pub enum PageOp {
     /// `Page.setBypassCSP`: toggle CSP enforcement bypass on this page.
     BypassCsp {
         enabled: bool,
-    },
-    /// Per-browserContext proxy server URL (`Target.createBrowserContext({ proxyServer })`).
-    ProxyServer {
-        proxy: Option<String>,
     },
     ResetNavigationHistory,
     CommitErrorDocument {

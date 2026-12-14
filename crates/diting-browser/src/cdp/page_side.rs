@@ -249,8 +249,10 @@ fn emit_internal_console(
                             slot.log_on
                         } else if method.starts_with("WebMCP.") {
                             slot.webmcp_on
-                        } else {
+                        } else if method.starts_with("DOM.") {
                             slot.dom_on
+                        } else {
+                            false
                         };
                         if !domain_ok {
                             return false;

@@ -668,6 +668,17 @@ impl super::Page {
 
         let proxy = Url::parse(proxy_url)
             .map_err(|e| NetError::Network(format!("invalid proxy url {proxy_url}: {e}")))?;
+        if !matches!(proxy.scheme(), "http" | "https") {
+            return Err(NetError::Network(format!(
+                "unsupported proxy scheme in {proxy_url}"
+            )));
+        }
+        if !matches!(req_url.scheme(), "http" | "https") {
+            return Err(NetError::Network(format!(
+                "unsupported request scheme for proxy fetch: {}",
+                req_url.scheme()
+            )));
+        }
         let proxy_host = proxy
             .host_str()
             .ok_or_else(|| NetError::Network(format!("proxy missing host: {proxy_url}")))?
@@ -765,6 +776,13 @@ impl super::Page {
         }
 
         let target_host = req_url.host_str().unwrap_or("");
+        if target_host.is_empty() || target_host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(NetError::Network(format!(
+                "invalid proxy target host in {req_url}"
+            )));
+        }
+        let mut wire_url = req_url.clone();
+        wire_url.set_fragment(None);
         let is_https = req_url.scheme().eq_ignore_ascii_case("https");
         let target_port =
             req_url
@@ -791,11 +809,16 @@ impl super::Page {
             }
         }
 
+        const PROXY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         let mut proxy_auth_header: Option<String> = None;
         for attempt in 0..2 {
-            let mut stream = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))
-                .await
-                .map_err(|e| NetError::Network(format!("net::ERR_PROXY_CONNECTION_FAILED: {e}")))?;
+            let mut stream = tokio::time::timeout(
+                PROXY_IO_TIMEOUT,
+                tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port)),
+            )
+            .await
+            .map_err(|_| NetError::Network("net::ERR_PROXY_CONNECTION_FAILED: timed out".into()))?
+            .map_err(|e| NetError::Network(format!("net::ERR_PROXY_CONNECTION_FAILED: {e}")))?;
             let wire = if is_https {
                 let authority = format!("{target_host}:{target_port}");
                 let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
@@ -805,7 +828,7 @@ impl super::Page {
                 req.push_str("\r\n");
                 req
             } else {
-                let mut req = format!("{} {} HTTP/1.1\r\n", req_method.as_str(), req_url.as_str());
+                let mut req = format!("{} {} HTTP/1.1\r\n", req_method.as_str(), wire_url.as_str());
                 for (k, v) in &clean_req_headers {
                     if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
                         continue;
@@ -818,11 +841,14 @@ impl super::Page {
                 req.push_str("Connection: close\r\n\r\n");
                 req
             };
-            stream
-                .write_all(wire.as_bytes())
+            tokio::time::timeout(PROXY_IO_TIMEOUT, stream.write_all(wire.as_bytes()))
                 .await
+                .map_err(|_| NetError::Network("proxy write timed out".into()))?
                 .map_err(|e| NetError::Network(format!("proxy write error: {e}")))?;
-            let (status, resp_headers, body) = read_http_response(&mut stream, is_https).await?;
+            let (status, resp_headers, body) =
+                tokio::time::timeout(PROXY_IO_TIMEOUT, read_http_response(&mut stream, is_https))
+                    .await
+                    .map_err(|_| NetError::Network("proxy read timed out".into()))??;
             if status == 407 && attempt == 0 {
                 if let Some(tx) = &self.intercept_tx {
                     let (resolver, rx) = tokio::sync::oneshot::channel();

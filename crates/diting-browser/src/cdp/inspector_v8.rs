@@ -118,8 +118,11 @@ async fn ensure_attached_target(
     let engine_fwd = engine.clone();
     let pause_tx_fwd = pause_tx.clone();
     tokio::spawn(async move {
+        const MAX_INTERNAL_EVAL_SCRIPTS: usize = 4096;
         let mut suppress_resumed_sids: HashSet<String> = HashSet::new();
         let mut internal_eval_scripts: HashSet<String> = HashSet::new();
+        let mut internal_eval_order: std::collections::VecDeque<String> =
+            std::collections::VecDeque::new();
         while let Some(raw) = notif_rx.recv().await {
             let (target_sid, json_text) = split_session_frame(&raw);
             let Ok(parsed) = serde_json::from_str::<Value>(json_text) else {
@@ -136,7 +139,14 @@ async fn ensure_attached_target(
                     .unwrap_or("");
                 if caller_url == "<eval>" {
                     if let Some(sid) = params.get("scriptId").and_then(Value::as_str) {
-                        internal_eval_scripts.insert(sid.to_string());
+                        if internal_eval_scripts.insert(sid.to_string()) {
+                            internal_eval_order.push_back(sid.to_string());
+                            while internal_eval_order.len() > MAX_INTERNAL_EVAL_SCRIPTS {
+                                if let Some(old) = internal_eval_order.pop_front() {
+                                    internal_eval_scripts.remove(&old);
+                                }
+                            }
+                        }
                     }
                 }
             }

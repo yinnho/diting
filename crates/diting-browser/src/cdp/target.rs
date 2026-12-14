@@ -671,10 +671,17 @@ async fn create_target(
         )
     };
     let requested_url = if url.is_empty() { "about:blank" } else { url };
+    let storage_partition = format!("cdp:{client}:{context}");
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
-        mgr.create_with_cookie_jar(Some(requested_url), context_jar, Some(context_cache))
+        mgr.create_with_context(
+            Some(requested_url),
+            context_jar,
+            Some(context_cache),
+            Some(storage_partition),
+            context_proxy,
+        )
     };
     let nav = send_command(&engine, |reply| SessionCommand::InitialNavigation { reply }).await;
     let (mut url, title) = match nav {
@@ -693,20 +700,6 @@ async fn create_target(
         })
         .await;
         url = requested_url.to_string();
-    }
-    let _ = send_command(&engine, |reply| SessionCommand::Page {
-        op: crate::session::PageOp::StoragePartition {
-            partition: Some(format!("cdp:{client}:{context}")),
-        },
-        reply,
-    })
-    .await;
-    if let Some(proxy) = context_proxy {
-        let _ = send_command(&engine, |reply| SessionCommand::Page {
-            op: crate::session::PageOp::ProxyServer { proxy: Some(proxy) },
-            reply,
-        })
-        .await;
     }
     let _ = send_command(&engine, |reply| SessionCommand::Page {
         op: crate::session::PageOp::AddInitScript {

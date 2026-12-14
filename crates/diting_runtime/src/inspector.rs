@@ -505,6 +505,9 @@ unsafe extern "C" fn cb_inspector_emit(info: *const FunctionCallbackInfo) {
         return;
     };
     let sid = args.get(0).to_rust_string_lossy(scope);
+    if sid.is_empty() || sid.contains(['\n', '\r', '\0']) {
+        return;
+    }
     let frame = args.get(1).to_rust_string_lossy(scope);
     shared.emit_notification(format!("\x00S:{sid}\n{frame}"));
 }
@@ -619,8 +622,12 @@ impl InspectorBridge {
                 r#"{{"id":{call_id},"error":{{"code":-32000,"message":"Execution was terminated"}}}}"#
             ));
         }
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "inspector response timeout".to_string())
+        rx.recv_timeout(Duration::from_secs(10)).map_err(|_| {
+            if let Ok(mut pending) = self.shared.pending_replies.lock() {
+                pending.remove(&call_id);
+            }
+            "inspector response timeout".to_string()
+        })
     }
 
     pub(crate) fn drain_interrupt_queue(&self) {

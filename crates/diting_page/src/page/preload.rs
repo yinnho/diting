@@ -595,6 +595,7 @@ impl PreloadedScript {
     pub(super) fn into_module_preload_handle(
         mut self,
         url: String,
+        doc_url: Option<Url>,
     ) -> diting_js::module_loader::PreloadedModuleHandle {
         let (tx, rx) = tokio::sync::watch::channel(None);
         let orig_guard = self.abort_guard;
@@ -606,7 +607,18 @@ impl PreloadedScript {
             };
             let mapped = match outcome {
                 Some(diting_js::ops::DocumentPreloadOutcome::Ok(resp_arc, _)) => {
-                    if (200..=299).contains(&resp_arc.status) {
+                    if !(200..=299).contains(&resp_arc.status) {
+                        Err(format!("Module {url} returned HTTP {}", resp_arc.status))
+                    } else if let Err(reason) =
+                        super::scripts_security::subresource_passes_corp_and_sri(
+                            &resp_arc,
+                            doc_url.as_ref(),
+                            None,
+                            None,
+                        )
+                    {
+                        Err(format!("Blocked module {url} ({reason})"))
+                    } else {
                         let content_type = resp_arc.content_type().unwrap_or("").to_string();
                         if diting_js::module_loader::is_javascript_mime_essence(&content_type) {
                             let code = diting_net::decode_non_html(
@@ -621,8 +633,6 @@ impl PreloadedScript {
                         } else {
                             Err(format!("Module {url} non-JS MIME ({content_type})"))
                         }
-                    } else {
-                        Err(format!("Module {url} returned HTTP {}", resp_arc.status))
                     }
                 }
                 Some(diting_js::ops::DocumentPreloadOutcome::Failed(reason)) => {
@@ -873,6 +883,14 @@ fn spawn_transitive_module_deps(
                 if !(200..=299).contains(&resp.status) {
                     return Err(format!("Module {full_url} returned HTTP {}", resp.status));
                 }
+                if let Err(reason) = super::scripts_security::subresource_passes_corp_and_sri(
+                    &resp,
+                    inner_bg.page_url.as_ref(),
+                    None,
+                    None,
+                ) {
+                    return Err(format!("Blocked module {full_url} ({reason})"));
+                }
                 let content_type = resp.content_type().unwrap_or("").to_string();
                 if !diting_js::module_loader::is_javascript_mime_essence(&content_type) {
                     return Err(format!("Module {full_url} non-JS MIME ({content_type})"));
@@ -1000,6 +1018,13 @@ pub(super) fn spawn_script_prefetches(
                         };
                         if let Some(graph) = graph_bg {
                             if (200..=299).contains(&resp.status)
+                                && super::scripts_security::subresource_passes_corp_and_sri(
+                                    &resp,
+                                    graph.page_url.as_ref(),
+                                    None,
+                                    None,
+                                )
+                                .is_ok()
                                 && diting_js::module_loader::is_javascript_mime_essence(
                                     resp.content_type().unwrap_or(""),
                                 )
@@ -1119,8 +1144,8 @@ pub(super) async fn fetch_classic_script_wave(
             }
             if parsed.scheme() == "data" {
                 let body = decode_data_uri(&task.url).unwrap_or_default();
-                let content_type = task
-                    .url
+                let content_type = parsed
+                    .as_str()
                     .strip_prefix("data:")
                     .and_then(|s| s.split(',').next())
                     .unwrap_or("application/javascript")
@@ -1644,5 +1669,68 @@ mod tests {
         // Previously panicked in parse_meta_refresh_content on rest[..3].eq_ignore_ascii_case("url") with 4-byte emoji.
         let parsed = crate::page::readiness::parse_meta_refresh_content("0; 😀");
         assert!(parsed.is_some());
+    }
+
+    #[test]
+    fn round44_module_preload_enforces_corp_same_origin() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                        let mut buf = [0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let body = "export const secret = 42;";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\n\
+                             Cross-Origin-Resource-Policy: same-origin\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let mut client = diting_net::HttpClient::new();
+            client.allow_private_network = true;
+            let transport = SubresourceTransport {
+                client: Arc::new(client),
+                callbacks: Arc::new(diting_net::CallbackRegistry::new()),
+            };
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let doc_url = Url::parse("https://attacker.example/page").unwrap();
+            let victim_url = format!("http://127.0.0.1:{port}/secret.mjs");
+            let mut map = spawn_script_prefetches(
+                vec![(victim_url.clone(), ResourceType::ModuleScript)],
+                transport,
+                Some(doc_url.to_string()),
+                5_000,
+                sem,
+                None,
+            );
+            let preloaded = map
+                .remove(&(victim_url.clone(), ResourceType::ModuleScript))
+                .unwrap();
+            let mut handle = preloaded.into_module_preload_handle(victim_url, Some(doc_url));
+            let res = handle
+                .rx
+                .wait_for(|v| v.is_some())
+                .await
+                .unwrap()
+                .clone()
+                .unwrap();
+            assert!(
+                res.is_err(),
+                "CORP: same-origin module preload must be blocked cross-origin"
+            );
+            server.abort();
+        });
     }
 }

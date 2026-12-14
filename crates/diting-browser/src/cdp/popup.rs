@@ -716,7 +716,7 @@ async fn open_popup_target(
     opener_origin: String,
     session_snapshot: Vec<(String, String)>,
 ) {
-    let Some((owner, context, base_ctx, context_jar, context_cache)) = ({
+    let Some((owner, context, base_ctx, context_jar, context_cache, context_proxy)) = ({
         let mut guard = hub.lock().await;
         let info = guard
             .pages
@@ -735,7 +735,8 @@ async fn open_popup_target(
                 .entry(ctx.clone())
                 .or_insert_with(|| std::sync::Arc::new(diting::diting_net::HttpCache::new()))
                 .clone();
-            Some((owner, ctx, b, jar, cache))
+            let proxy = guard.context_proxies.get(&ctx).cloned();
+            Some((owner, ctx, b, jar, cache, proxy))
         })
     }) else {
         return;
@@ -744,7 +745,13 @@ async fn open_popup_target(
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
-        mgr.create_with_cookie_jar(Some("about:blank"), context_jar, Some(context_cache))
+        mgr.create_with_context(
+            Some("about:blank"),
+            context_jar,
+            Some(context_cache),
+            Some(format!("cdp:{owner}:{context}")),
+            context_proxy,
+        )
     };
     if send_command(&engine, |reply| SessionCommand::InitialNavigation { reply })
         .await
@@ -753,13 +760,6 @@ async fn open_popup_target(
         crate::session::close_session_and_wait(&engine).await;
         return;
     }
-    let _ = send_command(&engine, |reply| SessionCommand::Page {
-        op: crate::session::PageOp::StoragePartition {
-            partition: Some(format!("cdp:{owner}:{context}")),
-        },
-        reply,
-    })
-    .await;
     let _ = send_command(&engine, |reply| SessionCommand::Page {
         op: crate::session::PageOp::AddInitScript {
             identifier: "__diting_ti_natives".to_string(),

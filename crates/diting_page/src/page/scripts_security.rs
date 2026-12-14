@@ -256,6 +256,7 @@ pub(super) struct ModuleFetchTask {
 pub(super) async fn fetch_module_sources_wave(
     tasks: Vec<ModuleFetchTask>,
     transport: super::load::SubresourceTransport,
+    doc_url: Option<Url>,
     referrer: Option<String>,
     script_deadline: tokio::time::Instant,
     fetch_backstop: tokio::time::Instant,
@@ -292,6 +293,7 @@ pub(super) async fn fetch_module_sources_wave(
                 .map(|h| (task.url.clone(), h.clone_handle())),
         );
         let transport = transport.clone();
+        let doc_url_task = doc_url.clone();
         let referrer = referrer.clone();
         let url = task.url;
         let resource_type = task.resource_type;
@@ -301,7 +303,16 @@ pub(super) async fn fetch_module_sources_wave(
                 match handle.finish().await {
                     super::preload::PreloadOutcome::Ok(resp, _) => {
                         let resp = *resp;
-                        let result = if (200..=299).contains(&resp.status) {
+                        let result = if !(200..=299).contains(&resp.status) {
+                            Err(format!("Module {url} returned HTTP {}", resp.status))
+                        } else if let Err(reason) = subresource_passes_corp_and_sri(
+                            &resp,
+                            doc_url_task.as_ref(),
+                            None,
+                            None,
+                        ) {
+                            Err(format!("Blocked module {url} ({reason})"))
+                        } else {
                             let code = diting_net::decode_non_html(&resp.body, resp.content_type());
                             let content_type = resp.content_type().unwrap_or("").to_string();
                             Ok(PrefetchedModule {
@@ -310,8 +321,6 @@ pub(super) async fn fetch_module_sources_wave(
                                 final_url: resp.url.to_string(),
                                 content_type,
                             })
-                        } else {
-                            Err(format!("Module {url} returned HTTP {}", resp.status))
                         };
                         return (url, result);
                     }
@@ -330,14 +339,23 @@ pub(super) async fn fetch_module_sources_wave(
                     .await
                 {
                     Ok(resp) if (200..=299).contains(&resp.status) => {
-                        let code = diting_net::decode_non_html(&resp.body, resp.content_type());
-                        let content_type = resp.content_type().unwrap_or("").to_string();
-                        Ok(PrefetchedModule {
-                            code,
-                            raw_bytes: resp.body,
-                            final_url: resp.url.to_string(),
-                            content_type,
-                        })
+                        if let Err(reason) = subresource_passes_corp_and_sri(
+                            &resp,
+                            doc_url_task.as_ref(),
+                            None,
+                            None,
+                        ) {
+                            Err(format!("Blocked module {url} ({reason})"))
+                        } else {
+                            let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+                            let content_type = resp.content_type().unwrap_or("").to_string();
+                            Ok(PrefetchedModule {
+                                code,
+                                raw_bytes: resp.body,
+                                final_url: resp.url.to_string(),
+                                content_type,
+                            })
+                        }
                     }
                     Ok(resp) => Err(format!("Module {url} returned HTTP {}", resp.status)),
                     Err(e) => Err(format!("Module fetch failed ({url}): {e}")),
@@ -405,7 +423,10 @@ pub(super) async fn fetch_module_sources_wave(
             // so hung/blackholed speculative preloads abort cleanly instead of
             // keeping active HTTP slots occupied.
             if !settled[k] && !out.contains_key(&url) && started[k].load(Ordering::Relaxed) {
-                inflight_handoff.insert(url.clone(), handle.into_module_preload_handle(url));
+                inflight_handoff.insert(
+                    url.clone(),
+                    handle.into_module_preload_handle(url, doc_url.clone()),
+                );
             }
         }
     }

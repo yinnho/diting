@@ -257,12 +257,25 @@ pub fn parse_font_face_sources(src: &str) -> Vec<FontFaceSource> {
     let mut cur = String::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for ch in src.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
         if let Some(q) = quote {
             cur.push(ch);
-            if ch == q {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
                 quote = None;
             }
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            cur.push(ch);
             continue;
         }
         if ch == '"' || ch == '\'' {
@@ -309,18 +322,46 @@ pub fn parse_font_face_sources(src: &str) -> Vec<FontFaceSource> {
 
 fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (off, ch) in s[open_idx + 1..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         if let Some(q) = quote {
-            if ch == q {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
                 quote = None;
             }
             continue;
         }
-        if ch == '"' || ch == '\'' {
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
         } else if ch == ')' {
             return Some(open_idx + 1 + off);
         }
     }
     None
+}
+
+#[cfg(test)]
+mod round44_tests {
+    use super::*;
+
+    #[test]
+    fn font_face_sources_handle_escaped_quotes_and_parens() {
+        let srcs = parse_font_face_sources(
+            r#"local("My \"Font\", (1)"), url("https://cdn.example/a)b.woff2") format("woff2")"#,
+        );
+        assert_eq!(
+            srcs,
+            vec![
+                FontFaceSource::Local(r#"My \"Font\", (1)"#.to_string()),
+                FontFaceSource::Url("https://cdn.example/a)b.woff2".to_string()),
+            ]
+        );
+    }
 }

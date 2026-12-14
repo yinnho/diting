@@ -122,8 +122,39 @@ pub struct ScrapeMetadata {
     pub error: Option<String>,
 }
 
+/// Maximum number of actions accepted in a single `/v1/scrape` request so an
+/// unbounded action list without `timeout` cannot hold a V8 thread indefinitely.
+const MAX_SCRAPE_ACTIONS: usize = 128;
+
+/// Validate that a scrape target or action-triggered navigation URL uses an
+/// explicit `http:` or `https:` scheme — blocks `file://`, `data:`, `javascript:`,
+/// etc. from reading local files or escaping the HTTP surface.
+fn is_http_or_https(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .map(|u| matches!(u.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
 /// Handle `POST /v1/scrape`.
 pub async fn scrape_handler(Json(req): Json<ScrapeRequest>) -> Result<impl IntoResponse, AppError> {
+    if !is_http_or_https(&req.url) {
+        return Ok(scrape_failure(
+            &req.url,
+            400,
+            "unsupported url scheme: only http and https are allowed".to_string(),
+        ));
+    }
+    if req.actions.len() > MAX_SCRAPE_ACTIONS {
+        return Ok(scrape_failure(
+            &req.url,
+            400,
+            format!(
+                "too many actions ({} > max {})",
+                req.actions.len(),
+                MAX_SCRAPE_ACTIONS
+            ),
+        ));
+    }
     crate::robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;
@@ -261,15 +292,11 @@ async fn scrape_with_fetch(
     // don't silently drop one when the other is set). Round up to the next
     // second so a sub-second wait (e.g. 500ms) still yields ≥1s of settle,
     // not zero.
-    let extra_wait_ms: u64 = req
-        .actions
-        .iter()
-        .map(|a| match a {
-            ScrapeAction::Wait { milliseconds } => *milliseconds as u64,
-            _ => 0,
-        })
-        .sum();
-    let wait_ms = req.wait_for.unwrap_or(0).max(extra_wait_ms);
+    let extra_wait_ms: u64 = req.actions.iter().fold(0u64, |acc, a| match a {
+        ScrapeAction::Wait { milliseconds } => acc.saturating_add(u64::from(*milliseconds)),
+        _ => acc,
+    });
+    let wait_ms = req.wait_for.unwrap_or(0).max(extra_wait_ms).min(60_000);
     let wait_secs = if wait_ms > 0 {
         Some(wait_ms.div_ceil(1000))
     } else {
@@ -381,7 +408,7 @@ async fn scrape_with_session(
     let actions = req.actions.clone();
     let selector = req.selector.clone();
     let tls_fingerprint = req.tls_fingerprint.clone();
-    let wait_for_ms = req.wait_for.unwrap_or(0);
+    let wait_for_ms = req.wait_for.unwrap_or(0).min(60_000);
     let screenshot_full_page = req.screenshot_full_page;
 
     // run_on_local_runtime creates its own current-thread runtime (V8 is !Send),
@@ -425,15 +452,13 @@ async fn scrape_with_session(
                             sel = js_str(selector),
                         ));
                         let mut navigated = false;
-                        if let Some(url) = nav.as_str().filter(|s| !s.starts_with("javascript:") && !s.is_empty()) {
-                            if let Ok(_u) = url::Url::parse(url) {
-                                // A dead/timeout target must not abort the scrape —
-                                // log and continue with the current page state.
-                                if let Err(e) = page.goto(url).await {
-                                    tracing::warn!("firecrawl click goto failed: {}", e);
-                                } else {
-                                    navigated = true;
-                                }
+                        if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s)) {
+                            // A dead/timeout target must not abort the scrape —
+                            // log and continue with the current page state.
+                            if let Err(e) = page.goto(url).await {
+                                tracing::warn!("firecrawl click goto failed: {}", e);
+                            } else {
+                                navigated = true;
                             }
                         }
                         // Drain any JS-initiated navigation from the click handler
@@ -484,15 +509,13 @@ async fn scrape_with_session(
                             submit = submit,
                         ));
                         let mut navigated = false;
-                        if let Some(url) = nav.as_str().filter(|s| !s.starts_with("javascript:") && !s.is_empty()) {
-                            if let Ok(_u) = url::Url::parse(url) {
-                                // A dead/timeout target must not abort the scrape —
-                                // log and continue with the current page state.
-                                if let Err(e) = page.goto(url).await {
-                                    tracing::warn!("firecrawl pressKey goto failed: {}", e);
-                                } else {
-                                    navigated = true;
-                                }
+                        if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s)) {
+                            // A dead/timeout target must not abort the scrape —
+                            // log and continue with the current page state.
+                            if let Err(e) = page.goto(url).await {
+                                tracing::warn!("firecrawl pressKey goto failed: {}", e);
+                            } else {
+                                navigated = true;
                             }
                         }
                         // Drain a navigation the site's own key handler started
@@ -678,46 +701,66 @@ fn key_code_for(key: &str) -> (String, u32) {
 }
 
 /// Extract `<meta name="description" content="...">` from raw HTML.
+/// Scopes `content=` strictly to the enclosing `<meta ...>` tag and slices the
+/// original (non-lowered) HTML so casing and multibyte UTF-8 text stay intact.
 fn extract_description(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
-    // Look for name="description" then walk back/forward to the content attr.
-    let needle = r#"name="description""#;
-    let idx = lower
-        .find(needle)
-        .or_else(|| lower.find(r#"name='description'"#))?;
-    // Search within ±200 chars for content="...". Snap the window to char
-    // boundaries — a CJK description means raw byte offsets can land mid-char
-    // and slicing would panic (observed on baidu.com).
-    let snap_floor = |i: usize| {
-        let mut i = i;
-        while i > 0 && !lower.is_char_boundary(i) {
-            i -= 1;
+    let bytes = lower.as_bytes();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let Some(rel) = lower[cursor..].find("<meta") else {
+            break;
+        };
+        let tag_start = cursor + rel;
+        let after_name = tag_start + 5;
+        if after_name >= bytes.len() || !bytes[after_name].is_ascii_whitespace() {
+            cursor = after_name;
+            continue;
         }
-        i
-    };
-    let snap_ceil = |i: usize| {
-        let mut i = i.min(lower.len());
-        while i < lower.len() && !lower.is_char_boundary(i) {
+        // Find closing `>` respecting quoted attribute values.
+        let mut i = after_name;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
             i += 1;
         }
-        i
-    };
-    let start = snap_floor(idx.saturating_sub(200));
-    let end = snap_ceil(idx + 200);
-    let window = &lower[start..end];
-    let content_idx = window.find("content=")?;
-    let after = &window[content_idx + 8..];
-    let desc = match after.chars().next() {
-        Some(q @ ('"' | '\'')) => after.strip_prefix(q)?.split(q).next()?,
-        _ => after.split_whitespace().next()?,
-    };
-    let desc = desc.trim();
-    if desc.is_empty() {
-        None
-    } else {
-        // Pull from the original (non-lowered) string at the same offsets.
-        Some(desc.to_string())
+        let tag_end = i;
+        cursor = (tag_end + 1).min(bytes.len());
+        let tag_lower = &lower[tag_start..tag_end];
+        let tag_orig = &html[tag_start..tag_end];
+        let is_desc = tag_lower.contains(r#"name="description""#)
+            || tag_lower.contains(r#"name='description'"#);
+        if !is_desc {
+            continue;
+        }
+        // Find `content=` on an attribute boundary (preceded by ASCII whitespace).
+        let mut search_from = 5usize;
+        while let Some(pos) = tag_lower[search_from..].find("content=") {
+            let abs = search_from + pos;
+            if abs > 0 && tag_lower.as_bytes()[abs - 1].is_ascii_whitespace() {
+                let after = &tag_orig[abs + 8..];
+                let desc = match after.chars().next() {
+                    Some(q @ ('"' | '\'')) => after.strip_prefix(q)?.split(q).next()?,
+                    _ => after.split_whitespace().next()?,
+                };
+                let desc = desc.trim();
+                if !desc.is_empty() {
+                    return Some(desc.to_string());
+                }
+            }
+            search_from = abs + 8;
+        }
     }
+    None
 }
 
 #[cfg(test)]
@@ -841,5 +884,32 @@ mod tests {
         .unwrap();
         assert_eq!(req.url, "http://example.com/");
         assert_eq!(req.formats, ["markdown"]);
+    }
+
+    #[test]
+    fn round44_url_scheme_guard_and_extract_description_scoping() {
+        assert!(is_http_or_https("https://example.com/a"));
+        assert!(is_http_or_https("HTTP://example.com/"));
+        assert!(!is_http_or_https("file:///etc/passwd"));
+        assert!(!is_http_or_https("JAVASCRIPT:alert(1)"));
+        assert!(!is_http_or_https("data:text/html,hi"));
+
+        // Must ignore preceding <meta name="viewport" content="..."> and
+        // preserve original capitalization + UTF-8 from the description tag.
+        let html = r#"<html><head>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <meta data-content="wrong" name="description" content="Hello World — 中文摘要">
+        </head></html>"#;
+        assert_eq!(
+            extract_description(html).as_deref(),
+            Some("Hello World — 中文摘要")
+        );
+
+        // Also works when content precedes name inside the same <meta> tag.
+        let html_rev = r#"<meta content="Leading Content" NAME="DESCRIPTION">"#;
+        assert_eq!(
+            extract_description(html_rev).as_deref(),
+            Some("Leading Content")
+        );
     }
 }

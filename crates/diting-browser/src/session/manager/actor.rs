@@ -72,6 +72,8 @@ pub(super) fn session_thread(
     account: Option<(String, String)>,
     cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
     http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
+    storage_partition: Option<String>,
+    proxy_url: Option<String>,
     nav_shared: std::sync::Arc<NavFrameShared>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
 ) {
@@ -155,6 +157,12 @@ pub(super) fn session_thread(
                 // the account's identity, not a fresh random one per page.
                 if let Some(persona) = &persona {
                     page.inner.set_fingerprint_seed(persona.fp_seed);
+                }
+                if storage_partition.is_some() {
+                    page.inner.set_storage_partition(storage_partition);
+                }
+                if proxy_url.is_some() {
+                    page.inner.proxy_url = proxy_url;
                 }
 
                 // Replay log: every page-changing action this session took,

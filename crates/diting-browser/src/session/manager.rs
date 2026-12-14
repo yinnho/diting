@@ -307,6 +307,8 @@ impl SessionManager {
             account,
             None,
             None,
+            None,
+            None,
         );
         session_id
     }
@@ -319,6 +321,20 @@ impl SessionManager {
         start_url: Option<&str>,
         cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
         http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
+    ) -> String {
+        self.create_with_context(start_url, cookie_jar, http_cache, None, None)
+    }
+
+    /// Create a CDP-backed session with browser-context-scoped cookie jar, HTTP
+    /// cache, storage partition, and explicit proxy URL all installed on `Page`
+    /// BEFORE `start_url` navigates (preventing initial-load proxy/storage leaks).
+    pub fn create_with_context(
+        &mut self,
+        start_url: Option<&str>,
+        cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
+        http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
+        storage_partition: Option<String>,
+        proxy_url: Option<String>,
     ) -> String {
         let session_id = loop {
             let id = format!("s_{}", SESSION_COUNTER.fetch_add(1, Ordering::Relaxed));
@@ -342,6 +358,8 @@ impl SessionManager {
             None,
             cookie_jar,
             http_cache,
+            storage_partition,
+            proxy_url,
         );
         session_id
     }
@@ -363,6 +381,8 @@ impl SessionManager {
         account: Option<(String, String)>,
         cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
         http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
+        storage_partition: Option<String>,
+        proxy_url: Option<String>,
     ) {
         // Bound live 32 MB-stack session threads (DITING_MAX_SESSIONS, default
         // 64): reap expired/dead sessions first, then evict the LRU session so
@@ -422,6 +442,8 @@ impl SessionManager {
                     thread_account,
                     cookie_jar,
                     http_cache,
+                    storage_partition,
+                    proxy_url,
                     thread_nav,
                     cmd_rx,
                 );

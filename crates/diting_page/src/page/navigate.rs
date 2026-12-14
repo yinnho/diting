@@ -558,7 +558,8 @@ impl Page {
 
         let t_fetch = std::time::Instant::now();
         let response = if url.scheme() == "data" {
-            let content_type = url_str
+            let content_type = url
+                .as_str()
                 .strip_prefix("data:")
                 .and_then(|s| s.split(',').next())
                 .unwrap_or("text/html")

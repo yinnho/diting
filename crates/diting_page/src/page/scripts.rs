@@ -957,6 +957,7 @@ impl Page {
         let (fetched_mod_res, wave_inflight_handoff) = fetch_module_sources_wave(
             mod_tasks,
             self.subresource_transport(),
+            self.url.clone(),
             referrer,
             mod_script_deadline,
             mod_fetch_backstop,
