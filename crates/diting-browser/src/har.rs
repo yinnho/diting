@@ -370,10 +370,14 @@ fn extract_media_urls(text: &str) -> Vec<String> {
     const DELIMS: &[char] = &[
         '"', '\'', ' ', '\\', '<', '>', '(', ')', '[', ']', '{', '}', '\n', '\r', '\t',
     ];
+    const MAX_MEDIA_URLS: usize = 256;
     let flat = text.replace("\\u0026", "&").replace("\\/", "/");
     let mut out = Vec::new();
     let mut rest = flat.as_str();
     while let Some(pos) = rest.find("http") {
+        if out.len() >= MAX_MEDIA_URLS {
+            break;
+        }
         rest = &rest[pos..];
         let taken = if rest.starts_with("https://") || rest.starts_with("http://") {
             let end = rest.find(DELIMS).unwrap_or(rest.len());

@@ -393,7 +393,11 @@ fn draw_persona(ua_hint: Option<&str>) -> Persona {
             } else {
                 draw_pool
             };
-            draw_pool[(fp_seed as usize) % draw_pool.len()].to_string()
+            draw_pool
+                .get((fp_seed as usize).checked_rem(draw_pool.len()).unwrap_or(0))
+                .copied()
+                .unwrap_or_else(default_mac_chrome_ua)
+                .to_string()
         }
     };
     Persona {

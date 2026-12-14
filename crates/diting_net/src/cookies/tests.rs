@@ -1176,3 +1176,56 @@ fn round36_cookies_reject_ctl_empty_oversize_insecure_js_samesite_none_and_enfor
         cap_jar.get_all_cookies().len()
     );
 }
+
+#[test]
+fn round46_cdp_cookies_reject_ctl_enforce_caps_and_localhost_trustworthy() {
+    assert!(is_trustworthy_origin(
+        &Url::parse("http://localhost./").unwrap()
+    ));
+    assert!(is_trustworthy_origin(
+        &Url::parse("http://sub.LOCALHOST./").unwrap()
+    ));
+
+    let jar = CookieJar::new();
+    jar.set_cookies_from_cdp(vec![
+        CookieInfo {
+            name: "bad\r\n".to_string(),
+            value: "1".to_string(),
+            domain: "example.com".to_string(),
+            path: "/".to_string(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax".to_string(),
+            expires: None,
+            expires_f64: None,
+        },
+        CookieInfo {
+            name: "ok".to_string(),
+            value: "v\nX-Inject: 1".to_string(),
+            domain: "example.com".to_string(),
+            path: "/".to_string(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax".to_string(),
+            expires: None,
+            expires_f64: None,
+        },
+    ]);
+    assert!(jar.get_all_cookies().is_empty());
+
+    let flood: Vec<CookieInfo> = (0..(MAX_COOKIES_PER_DOMAIN + 30))
+        .map(|i| CookieInfo {
+            name: format!("c{i}"),
+            value: "1".to_string(),
+            domain: "flood.example".to_string(),
+            path: "/".to_string(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax".to_string(),
+            expires: None,
+            expires_f64: None,
+        })
+        .collect();
+    jar.set_cookies_from_cdp(flood);
+    assert!(jar.get_all_cookies().len() <= MAX_COOKIES_PER_DOMAIN);
+}

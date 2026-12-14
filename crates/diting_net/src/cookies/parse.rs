@@ -161,7 +161,10 @@ pub(super) fn is_trustworthy_origin(url: &Url) -> bool {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    if h.eq_ignore_ascii_case("localhost") || h.ends_with(".localhost") {
+    let h_nodot = h.trim_end_matches('.');
+    if h_nodot.eq_ignore_ascii_case("localhost")
+        || h_nodot.to_ascii_lowercase().ends_with(".localhost")
+    {
         return true;
     }
     match h.parse::<std::net::IpAddr>() {

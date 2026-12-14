@@ -96,9 +96,21 @@ pub fn check_domain(url: &str) -> Result<(), String> {
     }
     window.count += 1;
 
-    // Bounded map: once large, drop windows that already expired.
+    // Bounded map: once large, drop expired windows first, then evict the
+    // oldest active windows so a 60s random-domain flood cannot grow the map
+    // unboundedly or trigger O(N^2) scans.
     if map.len() > 4096 {
         map.retain(|_, w| now.duration_since(w.started) < WINDOW);
+        while map.len() > 4096 {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, w)| w.started)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
     }
     Ok(())
 }

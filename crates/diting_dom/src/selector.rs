@@ -556,7 +556,12 @@ impl<'a> DomElement<'a> {
                             | "hidden"
                     ));
                 }
-                Some(n.get_attribute("contenteditable").is_some())
+                Some(n.get_attribute("contenteditable").is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "" | "true" | "plaintext-only"
+                    )
+                }))
             })
             .flatten()
             .unwrap_or(false)
@@ -602,7 +607,7 @@ impl<'a> DomElement<'a> {
                 Some(
                     editable_control
                         && n.get_attribute("readonly").is_none()
-                        && n.get_attribute("disabled").is_none(),
+                        && !self.tree.is_control_disabled(self.node_id),
                 )
             })
             .flatten()
@@ -610,18 +615,25 @@ impl<'a> DomElement<'a> {
         if control {
             return true;
         }
-        // Editing-host chain: contenteditable on self or any ancestor
-        // ("", "true", "plaintext-only" are truthy; "false" stops it).
-        let truthy = |v: &str| !matches!(v.trim().to_ascii_lowercase().as_str(), "false");
+        // Editing-host chain (HTML §6.7): "", "true", "plaintext-only" make
+        // the element editable; explicit "false" stops inheritance immediately;
+        // any other invalid value inherits from the parent chain.
         let mut cur = Some(self.node_id);
         while let Some(id) = cur {
-            let hit = self
+            let state = self
                 .tree
-                .with_node(id, |n| n.get_attribute("contenteditable").map(truthy))
-                .flatten()
-                .unwrap_or(false);
-            if hit {
-                return true;
+                .with_node(id, |n| {
+                    n.get_attribute("contenteditable").and_then(|v| {
+                        match v.trim().to_ascii_lowercase().as_str() {
+                            "" | "true" | "plaintext-only" => Some(true),
+                            "false" => Some(false),
+                            _ => None,
+                        }
+                    })
+                })
+                .flatten();
+            if let Some(editable) = state {
+                return editable;
             }
             cur = self.tree.with_node(id, |n| n.parent).flatten();
         }

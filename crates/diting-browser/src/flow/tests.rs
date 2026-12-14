@@ -1286,3 +1286,23 @@ async fn run_flow_auto_arms_net_watch_on_created_session() {
     assert_eq!(hits[0]["rule_id"], "sig_0");
     assert!(mgr.close_and_wait(&sid).await);
 }
+
+#[tokio::test]
+async fn round46_flow_http_caps_multipart_parts_and_opt_u32_clamps() {
+    assert_eq!(opt_u32(&json!({ "w": u64::MAX }), "w"), Some(u32::MAX));
+    let vars = Map::new();
+    let too_many_parts: Vec<Value> = (0..65)
+        .map(|i| json!({ "name": format!("f{i}"), "text": "x" }))
+        .collect();
+    let err = exec_http_step(
+        &json!({
+            "url": "https://round46-multipart.invalid/upload",
+            "method": "POST",
+            "multipart": too_many_parts
+        }),
+        &vars,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("max 64"), "{err}");
+}

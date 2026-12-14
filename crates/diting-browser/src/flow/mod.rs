@@ -298,7 +298,9 @@ fn u64_arg(a: &Value, key: &str, op: &str) -> Result<u64, String> {
 }
 
 fn opt_u32(a: &Value, key: &str) -> Option<u32> {
-    a.get(key).and_then(|v| v.as_u64()).map(|n| n as u32)
+    a.get(key)
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(u64::from(u32::MAX)) as u32)
 }
 
 /// Pre-flight for branch steps: collect step ids, then check every
@@ -454,7 +456,11 @@ async fn exec_step(
             let x = a.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = a.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let button = a.get("button").and_then(|v| v.as_str()).unwrap_or("left").to_string();
-            let click_count = a.get("click_count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let click_count = a
+                .get("click_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .min(u64::from(u32::MAX)) as u32;
             let text = mgr
                 .send(sid, |reply| C::ClickXY { x, y, button, click_count, reply })
                 .await
@@ -474,7 +480,8 @@ async fn exec_step(
                     steps: a
                         .get("steps")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(if humanize { 24 } else { 10 }) as u32,
+                        .unwrap_or(if humanize { 24 } else { 10 })
+                        .min(u64::from(u32::MAX)) as u32,
                     delay_ms: a
                         .get("delay_ms")
                         .and_then(|v| v.as_u64())
@@ -537,7 +544,11 @@ async fn exec_step(
                 Some("up") => ScrollDirection::Up,
                 _ => ScrollDirection::Down,
             };
-            let amount = a.get("amount").and_then(|v| v.as_u64()).unwrap_or(3) as u32;
+            let amount = a
+                .get("amount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3)
+                .min(u64::from(u32::MAX)) as u32;
             let ok = mgr
                 .send(sid, |reply| C::Scroll { direction, amount, reply })
                 .await
@@ -747,13 +758,13 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
     client.emulate_chrome = true;
     let rc = client.request_client(&url_str).await;
     let mut req = rc.request(method, url);
-    let step_timeout = text
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .map(|ms| std::time::Duration::from_millis(ms.clamp(1_000, 120_000)));
-    if let Some(dur) = step_timeout {
-        req = req.timeout(dur);
-    }
+    let step_timeout = std::time::Duration::from_millis(
+        text.get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(30_000)
+            .clamp(1_000, 120_000),
+    );
+    req = req.timeout(step_timeout);
 
     let mut content_type: Option<String> = None;
     if let Some(jv) = json_arg {
@@ -763,12 +774,21 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
         content_type = Some("application/json".into());
         req = req.body(body_text);
     } else if let Some(parts) = text.get("multipart").and_then(|v| v.as_array()) {
+        const MAX_MULTIPART_PARTS: usize = 64;
+        const MAX_MULTIPART_BODY: usize = 32 * 1024 * 1024;
         if parts.is_empty() {
             return Err("http: multipart must be a non-empty array".into());
+        }
+        if parts.len() > MAX_MULTIPART_PARTS {
+            return Err(format!(
+                "http: multipart has {} parts (max {MAX_MULTIPART_PARTS})",
+                parts.len()
+            ));
         }
         let escape_param = |s: &str| {
             s.replace('\r', "%0D")
                 .replace('\n', "%0A")
+                .replace('\0', "%00")
                 .replace('"', "%22")
         };
         let boundary = format!("diting-flow-{}", uuid::Uuid::new_v4().simple());
@@ -794,9 +814,9 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
                 .get("content_type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("application/octet-stream");
-            if part_ct.contains('\r') || part_ct.contains('\n') {
+            if part_ct.contains(['\r', '\n', '\0']) {
                 return Err(format!(
-                    "http: multipart part {i} ({name:?}) content_type contains CR/LF"
+                    "http: multipart part {i} ({name:?}) content_type contains CR/LF or NUL"
                 ));
             }
             let safe_name = escape_param(name);
@@ -807,6 +827,17 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
                 head.push_str(&format!("; filename=\"{safe_f}\""));
             }
             head.push_str(&format!("\r\nContent-Type: {part_ct}\r\n\r\n"));
+            if body
+                .len()
+                .saturating_add(head.len())
+                .saturating_add(bytes.len())
+                .saturating_add(boundary.len() + 16)
+                > MAX_MULTIPART_BODY
+            {
+                return Err(format!(
+                    "http: multipart body exceeds {MAX_MULTIPART_BODY}-byte cap"
+                ));
+            }
             body.extend_from_slice(head.as_bytes());
             body.extend_from_slice(&bytes);
             body.extend_from_slice(b"\r\n");
@@ -827,7 +858,7 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
         }
     }
 
-    let body_deadline = step_timeout.map(|d| tokio::time::Instant::now() + d);
+    let body_deadline = tokio::time::Instant::now() + step_timeout;
     let mut resp = req.send().await.map_err(|e| format!("http: send: {e}"))?;
     let status = resp.status().as_u16();
     // Multi-value headers fold with ", " (the same folding rule the CDP face
@@ -848,12 +879,9 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
     const HTTP_STEP_MAX_BODY: usize = 8 * 1024 * 1024;
     let mut bytes = Vec::new();
     loop {
-        let chunk_res = match body_deadline {
-            Some(at) => tokio::time::timeout_at(at, resp.chunk())
-                .await
-                .map_err(|_| "http: response body timed out".to_string())?,
-            None => resp.chunk().await,
-        };
+        let chunk_res = tokio::time::timeout_at(body_deadline, resp.chunk())
+            .await
+            .map_err(|_| "http: response body timed out".to_string())?;
         match chunk_res.map_err(|e| format!("http: read body: {e}"))? {
             Some(chunk) => {
                 if bytes.len().saturating_add(chunk.len()) > HTTP_STEP_MAX_BODY {

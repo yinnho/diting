@@ -707,6 +707,16 @@ impl CookieJar {
         {
             let mut jar = self.jar_write();
             for cookie in cookies {
+                if cookie.domain.is_empty()
+                    || (cookie.name.is_empty() && cookie.value.is_empty())
+                    || cookie.name.len().saturating_add(cookie.value.len()) > MAX_COOKIE_PAIR_BYTES
+                    || has_cookie_ctl(&cookie.name)
+                    || has_cookie_ctl(&cookie.value)
+                    || has_cookie_ctl(&cookie.path)
+                    || has_cookie_ctl(&cookie.domain)
+                {
+                    continue;
+                }
                 let same_site = if cookie.same_site.is_empty() {
                     DEFAULT_SAME_SITE.to_string()
                 } else {
@@ -755,6 +765,7 @@ impl CookieJar {
                 jar.entry(cookie.domain.clone())
                     .or_default()
                     .insert((cookie.name.clone(), cookie.path.clone()), entry.clone());
+                evict_jar_to_caps(&mut jar, &cookie.domain);
                 seeded.push(entry);
             }
         }
@@ -1093,6 +1104,14 @@ impl CookieJar {
     pub fn load_from_file(&self, path: &std::path::Path) -> Result<usize, std::io::Error> {
         if !path.exists() {
             return Ok(0);
+        }
+        const MAX_COOKIE_STORE_BYTES: u64 = 32 * 1024 * 1024;
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() || meta.len() > MAX_COOKIE_STORE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cookie store is not a regular bounded file",
+            ));
         }
         let data = std::fs::read_to_string(path)?;
         let cookies: Vec<CookieInfo> = serde_json::from_str(&data)

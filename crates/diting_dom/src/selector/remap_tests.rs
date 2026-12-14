@@ -236,3 +236,38 @@ fn quirks_flip_never_carries_hits() {
         "no-quirks `.A` must not match class a"
     );
 }
+
+#[test]
+fn round46_read_write_respects_contenteditable_false_and_disabled_fieldset() {
+    let tree = parse_html(
+        r#"<div id="ed" contenteditable="true">
+            <span id="in">editable</span>
+            <span id="blocked" contenteditable="false"><em id="deep">locked</em></span>
+            <span id="pt" contenteditable="plaintext-only"><b id="pt_child">ok</b></span>
+        </div>
+        <fieldset disabled><input id="fs_in" type="text"></fieldset>
+        <input id="ok_in" type="text">"#,
+    );
+    let matches_rw = |sel: &str| {
+        tree.query_selector_all(":read-write")
+            .unwrap()
+            .contains(&tree.query_selector(sel).unwrap().unwrap())
+    };
+    assert!(matches_rw("#ed"));
+    assert!(matches_rw("#in"));
+    assert!(
+        !matches_rw("#blocked"),
+        "contenteditable=false must stop inheritance"
+    );
+    assert!(
+        !matches_rw("#deep"),
+        "descendant of contenteditable=false must stay :read-only"
+    );
+    assert!(matches_rw("#pt"));
+    assert!(matches_rw("#pt_child"));
+    assert!(
+        !matches_rw("#fs_in"),
+        "input inside disabled fieldset is :read-only"
+    );
+    assert!(matches_rw("#ok_in"));
+}

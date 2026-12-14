@@ -105,7 +105,8 @@ function __tiResolveActive() {
   var doc = document;
   var frame = null;
   var el = doc.activeElement;
-  while (el) {
+  var guard = 0;
+  while (el && ++guard < 64) {
     if (el.shadowRoot && el.shadowRoot.activeElement) {
       el = el.shadowRoot.activeElement;
     } else if (el.tagName === 'IFRAME' && (el.contentDocument || el._iframeDoc)) {
@@ -136,7 +137,8 @@ function __tiResolveActive() {
           frame = iframes2[i];
           doc = idoc2;
           el = idoc2.activeElement;
-          while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+          var sguard = 0;
+          while (el && el.shadowRoot && el.shadowRoot.activeElement && ++sguard < 64) el = el.shadowRoot.activeElement;
           break;
         }
       } catch (e) {}
