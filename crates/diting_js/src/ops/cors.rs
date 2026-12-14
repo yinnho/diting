@@ -319,7 +319,23 @@ pub(crate) async fn cors_preflight(
     };
     let (pf_headers, allowed_origin, allow_credentials, preflight_status) = match &stealth_preflight
     {
-        Some(Ok(fr)) => buffered_preflight_parts(fr),
+        Some(Ok(fr)) => {
+            // WHATWG Fetch §4.9: CORS preflight must never succeed across a redirect.
+            if !fr.redirected_from.is_empty() || !fr.redirect_hops.is_empty() {
+                let error = "CORS preflight failed: redirects are not allowed".to_string();
+                deps.failures.push(super::fetch_walk::FetchFailure {
+                    url: url.clone(),
+                    method: method.clone(),
+                    reason: error.clone(),
+                    kind: diting_net::NetFailure::Other,
+                    final_url: fr.url.to_string(),
+                    redirects: fr.redirect_hops.clone(),
+                    started: deps.started_unix,
+                });
+                return Err(deno_error::JsErrorBox::generic(error));
+            }
+            buffered_preflight_parts(fr)
+        }
         Some(Err(se)) => {
             let error = format!("CORS preflight failed: {se}");
             deps.failures.push(super::fetch_walk::FetchFailure {

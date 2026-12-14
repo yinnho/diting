@@ -336,10 +336,22 @@ fn widen_cookie_scope(cookies: Vec<String>, url: &str) -> Vec<String> {
     else {
         return cookies;
     };
+    let bare_host = host.trim_matches(|c| c == '[' || c == ']');
+    let is_ip_or_local = bare_host.parse::<std::net::IpAddr>().is_ok()
+        || bare_host.eq_ignore_ascii_case("localhost");
     let domain = crate::rate::registrable_domain(&host);
     cookies
         .into_iter()
-        .map(|c| format!("{}; Domain={}; Path=/", c, domain))
+        .map(|c| {
+            let name = c.split('=').next().unwrap_or("").trim();
+            // RFC 6265bis forbids Domain on `__Host-` cookies; RFC 6265 §5.3
+            // forbids Domain on IP literals.
+            if is_ip_or_local || name.starts_with("__Host-") {
+                format!("{c}; Path=/")
+            } else {
+                format!("{c}; Domain={domain}; Path=/")
+            }
+        })
         .collect()
 }
 
@@ -355,9 +367,16 @@ pub async fn create_session_from_curl(
     if let Some((_, name)) = &account {
         crate::account::validate_name(name)?;
     }
+    const MAX_CURL_COOKIES: usize = 512;
     let parsed = parse_curl(cmd)?;
     if parsed.cookies.is_empty() {
         return Err("no Cookie header or -b jar found — copy the command from a request made while logged in (an XHR on the logged-in page usually carries the most complete cookie set)".into());
+    }
+    if parsed.cookies.len() > MAX_CURL_COOKIES {
+        return Err(format!(
+            "too many cookies in cURL import ({}, cap {MAX_CURL_COOKIES})",
+            parsed.cookies.len()
+        ));
     }
     let host = url::Url::parse(&parsed.url)
         .ok()
@@ -368,11 +387,25 @@ pub async fn create_session_from_curl(
         .iter()
         .find(|(n, _)| n == "user-agent")
         .map(|(_, v)| v.clone());
+    // Report only the auth scheme (never echo any token/base64 secret bytes).
     let authorization = parsed
         .headers
         .iter()
         .find(|(n, _)| n == "authorization")
-        .map(|(_, v)| format!("{}…", v.chars().take(16).collect::<String>()));
+        .map(|(_, v)| {
+            let scheme = v.split_whitespace().next().unwrap_or("");
+            if !scheme.is_empty()
+                && scheme.len() <= 16
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && v.trim().len() > scheme.len()
+            {
+                format!("{scheme} (redacted)")
+            } else {
+                "(redacted)".to_string()
+            }
+        });
     let method = parsed.method.clone().unwrap_or_else(|| "GET".into());
     let has_body = parsed.data.is_some();
     let cookie_count = parsed.cookies.len();
@@ -407,6 +440,7 @@ pub async fn create_session_from_curl(
         "method": method,
         "has_body": has_body,
         "user_agent": ua,
+        "has_authorization": authorization.is_some(),
         "authorization_prefix": authorization,
         "expires_in_secs": expires_in_secs,
         "account": account.as_ref().map(|(_, name)| name.clone()),
@@ -569,5 +603,26 @@ mod tests {
         let p = parse_curl("curl 'https://example.com/' -H $'cookie: ok=1; bad=2\\r\\nEvil: 3'")
             .unwrap();
         assert_eq!(p.cookies, vec!["ok=1".to_string()]);
+    }
+
+    #[test]
+    fn round64_curl_widen_skips_ip_and_host_prefix_cookies() {
+        let ip_wide = widen_cookie_scope(vec!["a=1".into()], "http://127.0.0.1:8080/x");
+        assert_eq!(ip_wide, vec!["a=1; Path=/".to_string()]);
+
+        let v6_wide = widen_cookie_scope(vec!["a=1".into()], "http://[::1]:8080/x");
+        assert_eq!(v6_wide, vec!["a=1; Path=/".to_string()]);
+
+        let host_wide = widen_cookie_scope(
+            vec!["__Host-sid=1".into(), "regular=2".into()],
+            "https://shop.example.com/x",
+        );
+        assert_eq!(
+            host_wide,
+            vec![
+                "__Host-sid=1; Path=/".to_string(),
+                "regular=2; Domain=example.com; Path=/".to_string(),
+            ]
+        );
     }
 }

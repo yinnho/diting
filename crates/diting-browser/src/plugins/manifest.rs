@@ -13,6 +13,7 @@ pub const MAX_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 5000;
 pub const MAX_STARTUP_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_BINARY_HASH_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -233,7 +234,8 @@ fn has_parent_traversal(rel: &str) -> bool {
 
 /// Verify that `candidate` (once symlinks are resolved) stays inside `dir`.
 /// When `candidate` does not exist yet on disk (unit tests validating synthetic
-/// manifests), falls back to lexical containment checked by `has_parent_traversal`.
+/// manifests), walks up to the nearest existing ancestor so an intermediate
+/// symlink escaping `dir` still fails closed.
 pub(crate) fn path_stays_within_dir(dir: &Path, candidate: &Path) -> bool {
     let Ok(canon_dir) = std::fs::canonicalize(dir) else {
         return true;
@@ -245,9 +247,33 @@ pub(crate) fn path_stays_within_dir(dir: &Path, candidate: &Path) -> bool {
                 .unwrap_or(false);
         }
     }
-    match std::fs::canonicalize(candidate) {
-        Ok(canon_target) => canon_target.starts_with(&canon_dir),
-        Err(_) => true,
+    if let Ok(canon_target) = std::fs::canonicalize(candidate) {
+        return canon_target.starts_with(&canon_dir);
+    }
+    // Target does not exist yet: walk up to nearest existing ancestor and
+    // verify it stays inside `canon_dir` (blocks intermediate symlink escapes).
+    let mut cur = candidate.parent();
+    while let Some(anc) = cur {
+        if anc.exists() {
+            return std::fs::canonicalize(anc)
+                .map(|c| c.starts_with(&canon_dir))
+                .unwrap_or(false);
+        }
+        cur = anc.parent();
+    }
+    false
+}
+
+/// Fail-closed runtime containment check: both `dir` and `candidate` must exist
+/// and canonicalize cleanly with `canon_target` inside `canon_dir`. Returns the
+/// canonical target path so callers open/spawn it without symlink TOCTOU.
+pub(crate) fn path_stays_within_dir_strict(dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    let canon_target = std::fs::canonicalize(candidate).ok()?;
+    if canon_target.starts_with(&canon_dir) {
+        Some(canon_target)
+    } else {
+        None
     }
 }
 
@@ -431,6 +457,11 @@ pub fn validate_manifest(
             "plugin '{}': startup_timeout_ms {} exceeds max {}",
             manifest.id, manifest.startup_timeout_ms, MAX_STARTUP_TIMEOUT_MS
         ));
+    }
+    if manifest.idle_timeout_secs == 0 {
+        manifest.idle_timeout_secs = DEFAULT_IDLE_TIMEOUT_SECS;
+    } else if manifest.idle_timeout_secs > MAX_IDLE_TIMEOUT_SECS {
+        manifest.idle_timeout_secs = MAX_IDLE_TIMEOUT_SECS;
     }
 
     for route in &mut manifest.routes {
@@ -625,6 +656,13 @@ pub fn discover_plugins(
         let manifest: PluginManifest = serde_json::from_str(&raw)
             .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
         let spec = validate_manifest(manifest, &dir, Some(&dir_name))?;
+        if spec.command_is_local && spec.binary_sha256_full.is_none() {
+            return Err(format!(
+                "plugin '{}': local command '{}' must be an existing non-symlink regular file within size cap",
+                spec.manifest.id,
+                spec.resolved_command.display()
+            ));
+        }
         specs.push(spec);
     }
     detect_conflicts(&specs)?;

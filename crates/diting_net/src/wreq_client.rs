@@ -750,13 +750,15 @@ impl StealthHttpClient {
                     self.auto_proxied_client.is_some(),
                 )
             };
-            let (route_client, backup_client, via_proxy) = self.select_hop_clients(hop_plan);
-            if self.proxied_client.is_none() && (via_proxy || backup_client.is_some()) {
+            if self.proxied_client.is_none()
+                && !matches!(hop_plan, crate::hedge::HopPlan::Single { via_proxy: false })
+            {
                 let allow_priv = self.allow_private_network.load(Ordering::Relaxed);
                 let vet =
                     crate::client::ssrf::pre_vet_auto_proxy_host(&current_url, allow_priv).await;
                 hop_plan = crate::client::ssrf::apply_auto_proxy_vet_to_plan(hop_plan, vet)?;
             }
+            let (route_client, backup_client, via_proxy) = self.select_hop_clients(hop_plan);
             let mut req = route_client.request(method.clone(), current_url.as_str());
 
             // Override the emulation's hardcoded Linux UA + en-US locale so the

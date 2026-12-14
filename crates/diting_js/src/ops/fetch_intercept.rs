@@ -62,6 +62,14 @@ impl RedirectInterceptState {
     }
 }
 
+/// Byte-safe check for internal `__diting_*` header keys (avoids UTF-8
+/// char-boundary slicing panics on untrusted multi-byte header names).
+pub(crate) fn is_internal_diting_header(k: &str) -> bool {
+    k.as_bytes()
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"__diting_"))
+}
+
 /// Build the request headers visible to `Fetch.requestPaused` for a hop.
 pub(crate) fn build_paused_headers(
     custom_headers: &HashMap<String, String>,
@@ -72,10 +80,7 @@ pub(crate) fn build_paused_headers(
 ) -> HashMap<String, String> {
     let mut view = HashMap::with_capacity(custom_headers.len() + 1);
     for (k, v) in custom_headers {
-        if k.len() >= 9
-            && k[..9].eq_ignore_ascii_case("__diting_")
-            && !k.eq_ignore_ascii_case("__diting_worker_wid")
-        {
+        if is_internal_diting_header(k) && !k.eq_ignore_ascii_case("__diting_worker_wid") {
             continue;
         }
         view.insert(k.clone(), v.clone());
@@ -529,7 +534,7 @@ pub(crate) async fn run_sync_walk_with_intercept(
         }
     }
     deps.custom_headers
-        .retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
+        .retain(|k, _| !is_internal_diting_header(k));
     super::fetch_walk::fetch_url_walk(deps).await
 }
 

@@ -11,6 +11,17 @@ use diting_runtime::state::OpState;
 use super::JsState;
 use super::SharedState;
 
+fn truncate_utf8(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s[..cut].to_string()
+}
+
 /// Record a local fetch failure (such as fetching a revoked `blob:` URL) into
 /// `js_network_events` so CDP observers receive `Network.requestWillBeSent` +
 /// `Network.loadingFailed` matching Chromium.
@@ -21,6 +32,9 @@ pub(super) fn op_fetch_record_failure(
     #[string] method: String,
     #[string] reason: String,
 ) {
+    let url = truncate_utf8(url, 8 * 1024);
+    let method = truncate_utf8(method, 64);
+    let reason = truncate_utf8(reason, 1024);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -191,40 +205,24 @@ fn schemeful_site(origin: &str) -> Option<String> {
     Some(format!("{}://{reg}", u.scheme()))
 }
 
-/// Fallback top-site shape matching `storage_partition_d1p::schemeful_site_for_origin`
-/// for partitioned third-party iframe keys (`^0{top_site}`) when `top_site` was
-/// computed by `diting_runtime`'s compact 2-label PSL list.
-fn compact_runtime_site(doc_url: &str) -> Option<String> {
-    let u = url::Url::parse(doc_url).ok()?;
-    let u = if u.scheme() == "blob" {
-        url::Url::parse(&u.origin().ascii_serialization()).ok()?
-    } else {
-        u
+/// Verify that `raw` is a canonical serialized `http(s)://host[:port]` origin
+/// with no path, query, fragment, or userinfo so callers cannot mint arbitrary
+/// per-path storage buckets (`https://evil.com/1`, `/2`, ...).
+fn is_canonical_http_origin(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
     };
-    if !matches!(u.scheme(), "http" | "https") {
-        return None;
-    }
-    let scheme = u.scheme();
-    let host_lc = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-    if u.host()
-        .is_some_and(|h| matches!(h, url::Host::Ipv4(_) | url::Host::Ipv6(_)))
-        || !host_lc.contains('.')
-    {
-        return Some(format!("{scheme}://{host_lc}"));
-    }
-    let labels: Vec<&str> = host_lc.split('.').collect();
-    let n = labels.len();
-    let tail2 = format!("{}.{}", labels[n - 2], labels[n - 1]);
-    Some(format!("{scheme}://{tail2}"))
+    matches!(u.scheme(), "http" | "https") && u.origin().ascii_serialization() == raw
 }
 
 /// Authoritative same-site / partition-scoped gate for `_OPS.op_storage_*` and
 /// `_OPS.op_idb_*` so untrusted page JS on `https://evil.example/` cannot read
 /// or overwrite another origin's persistent `localStorage` / `IndexedDB` by
-/// passing a spoofed `origin` string.
+/// passing a spoofed `origin` string, nor mint unbounded path-varied buckets.
 fn storage_key_allowed_for_doc(doc_url: &str, requested: &str) -> bool {
     if requested.is_empty()
         || requested == "null"
+        || requested.len() > 512
         || requested.bytes().any(|b| b <= 0x1F || b == 0x7F)
     {
         return false;
@@ -236,16 +234,17 @@ fn storage_key_allowed_for_doc(doc_url: &str, requested: &str) -> bool {
         // Third-party partitioned iframe key (`{frame_origin}^0{top_site}`).
         return !frame_origin.contains('^')
             && !part_top_site.contains('^')
-            && schemeful_site(frame_origin).is_some()
-            && (part_top_site == doc_site
-                || compact_runtime_site(doc_url).as_deref() == Some(part_top_site));
+            && is_canonical_http_origin(frame_origin)
+            && is_canonical_http_origin(part_top_site)
+            && part_top_site == doc_site;
     }
     if let Some(frame_origin) = requested.strip_suffix("^31") {
         // A-B-A cross-site ancestor key (`{frame_origin}^31`).
         return !frame_origin.contains('^')
+            && is_canonical_http_origin(frame_origin)
             && schemeful_site(frame_origin).as_deref() == Some(doc_site.as_str());
     }
-    if requested.contains('^') {
+    if requested.contains('^') || !is_canonical_http_origin(requested) {
         return false;
     }
     schemeful_site(requested).as_deref() == Some(doc_site.as_str())
@@ -399,17 +398,26 @@ fn apply_storage_write(entries: &mut HashMap<String, String>, write: &serde_json
     }
 }
 
+const MAX_STORAGE_BUCKETS: usize = 1024;
+const MAX_STORAGE_WRITE_JSON_BYTES: usize = MAX_ORIGIN_STORAGE_BYTES * 2;
+
 fn apply_storage_write_locked(
     map: &mut HashMap<String, HashMap<String, String>>,
     key: &str,
     write: &serde_json::Value,
 ) -> bool {
+    if !map.contains_key(key) && map.len() >= MAX_STORAGE_BUCKETS {
+        return false;
+    }
     let entries = map.entry(key.to_string()).or_default();
     apply_storage_write(entries, write)
 }
 
 #[diting_op]
 pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string] json: &str) {
+    if json.len() > MAX_STORAGE_WRITE_JSON_BYTES {
+        return;
+    }
     let (doc_url, partition) = {
         let shared = state.borrow::<SharedState>();
         let gs = shared.borrow();
@@ -476,6 +484,9 @@ pub(super) fn op_idb_read(state: &OpState, #[string] origin: &str) -> String {
 
 #[diting_op]
 pub(super) fn op_idb_write(state: &OpState, #[string] origin: &str, #[string] json: &str) {
+    if json.len() > MAX_STORAGE_WRITE_JSON_BYTES {
+        return;
+    }
     let (doc_url, partition) = {
         let shared = state.borrow::<SharedState>();
         let gs = shared.borrow();
@@ -839,5 +850,20 @@ mod tests {
             &json!({"__diting_op": "set", "key": "k", "value": huge})
         ));
         assert!(entries.is_empty());
+
+        // Non-canonical path/query bucket minting must be rejected.
+        assert!(!storage_key_allowed_for_doc(
+            "https://evil.example/page",
+            "https://evil.example/bucket1"
+        ));
+        assert!(!storage_key_allowed_for_doc(
+            "https://evil.example/page",
+            "https://evil.example?b=1"
+        ));
+        // Multi-tenant PSL suffix must not collapse to the bare public suffix.
+        assert!(!storage_key_allowed_for_doc(
+            "https://tenant-a.vercel.app/page",
+            "https://victim.example^0https://vercel.app"
+        ));
     }
 }

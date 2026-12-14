@@ -169,6 +169,17 @@ pub(super) fn validate_fetch_priority_and_body<'s>(
     req_obj: Option<Local<'_, v8::Object>>,
     method: &str,
 ) -> Option<Local<'s, v8::Value>> {
+    if method
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"__diting_"))
+    {
+        let m = v8_str(
+            scope,
+            &format!("Failed to execute 'fetch': '{method}' is not a valid HTTP method."),
+        );
+        return Some(v8::Exception::type_error(scope, m));
+    }
     if let Some(pv) = get_prop(scope, init, "priority").filter(|v| !v.is_undefined()) {
         let ps = pv.to_rust_string_lossy(scope);
         if !matches!(ps.as_str(), "high" | "low" | "auto") {

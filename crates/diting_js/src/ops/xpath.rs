@@ -35,10 +35,15 @@ impl NamespaceResolver for Collecting {
 const MAX_XPATH_LEN: usize = 65_536;
 const MAX_XPATH_DEPTH: usize = 64;
 const MAX_XPATH_BINARY_OPS: usize = 512;
+const MAX_XPATH_STEPS: usize = 64;
+/// Cap chained multi-node expansion axes (`//`, `descendant::`, `ancestor::`,
+/// `following::`, `preceding::`) per union branch so `//*//*//*...` cannot
+/// blow up vendored `diting_xpath::eval` as O(N^k).
+const MAX_XPATH_HEAVY_AXES_PER_BRANCH: usize = 8;
 
-/// Reject pathologically deep or operator-chain XPath expressions before
-/// entering vendored `diting_xpath`'s recursive parser / recursive AST Drop
-/// so untrusted page JS cannot overflow the native call stack.
+/// Reject pathologically deep, operator-chain, or multi-step exponential XPath
+/// expressions before entering vendored `diting_xpath` so untrusted page JS
+/// cannot overflow the call stack or trigger O(N^k) node-set OOM.
 fn validate_xpath_complexity(expr: &str) -> Result<(), &'static str> {
     if expr.len() > MAX_XPATH_LEN {
         return Err("expression too long");
@@ -47,6 +52,8 @@ fn validate_xpath_complexity(expr: &str) -> Result<(), &'static str> {
     let mut i = 0usize;
     let mut depth = 0usize;
     let mut ops = 0usize;
+    let mut steps = 0usize;
+    let mut heavy_axes = 0usize;
     let mut quote: Option<u8> = None;
     'scan: while i < bytes.len() {
         let b = bytes[i];
@@ -73,18 +80,63 @@ fn validate_xpath_complexity(expr: &str) -> Result<(), &'static str> {
                 depth = depth.saturating_sub(1);
                 i += 1;
             }
-            b'|' | b'+' | b'-' | b'*' | b'=' | b'<' | b'>' => {
+            b'/' => {
+                steps += 1;
+                if steps > MAX_XPATH_STEPS {
+                    return Err("location path step limit exceeded");
+                }
+                if bytes.get(i + 1) == Some(&b'/') {
+                    heavy_axes += 1;
+                    if heavy_axes > MAX_XPATH_HEAVY_AXES_PER_BRANCH {
+                        return Err("axis expansion complexity exceeded");
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'|' => {
+                ops += 1;
+                if ops > MAX_XPATH_BINARY_OPS {
+                    return Err("expression complexity exceeded");
+                }
+                if depth == 0 {
+                    heavy_axes = 0;
+                }
+                i += 1;
+            }
+            b'+' | b'-' | b'*' | b'=' | b'<' | b'>' => {
                 ops += 1;
                 if ops > MAX_XPATH_BINARY_OPS {
                     return Err("expression complexity exceeded");
                 }
                 i += 1;
             }
-            b'a' | b'o' | b'd' | b'm' => {
+            b'a' | b'd' | b'f' | b'm' | b'o' | b'p' => {
                 let prev_ident = i > 0
                     && (bytes[i - 1].is_ascii_alphanumeric()
                         || matches!(bytes[i - 1], b'_' | b'-' | b'.'));
                 if !prev_ident {
+                    for axis in [
+                        b"descendant-or-self::".as_slice(),
+                        b"descendant::".as_slice(),
+                        b"ancestor-or-self::".as_slice(),
+                        b"ancestor::".as_slice(),
+                        b"following-sibling::".as_slice(),
+                        b"following::".as_slice(),
+                        b"preceding-sibling::".as_slice(),
+                        b"preceding::".as_slice(),
+                    ] {
+                        let end = i + axis.len();
+                        if bytes.get(i..end) == Some(axis) {
+                            heavy_axes += 1;
+                            if heavy_axes > MAX_XPATH_HEAVY_AXES_PER_BRANCH {
+                                return Err("axis expansion complexity exceeded");
+                            }
+                            i = end;
+                            continue 'scan;
+                        }
+                    }
                     for kw in [b"and".as_slice(), b"or", b"div", b"mod"] {
                         let end = i + kw.len();
                         let next_ident = end < bytes.len()
@@ -274,5 +326,27 @@ fn op_xpath_eval_inner(
             };
             serde_json::json!({ "err": kind, "detail": format!("{e:?}") }).to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod round64_tests {
+    use super::validate_xpath_complexity;
+
+    #[test]
+    fn round64_xpath_complexity_blocks_exponential_step_and_axis_bombs() {
+        assert!(validate_xpath_complexity("//div[@id='main']/ul/li/a").is_ok());
+        // Union of 10 branches with 1 `//` each is linear, not exponential.
+        let union = (0..10)
+            .map(|i| format!("//d{i}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(validate_xpath_complexity(&union).is_ok());
+
+        // Chained exponential axes in one branch must fail.
+        assert!(validate_xpath_complexity(&"//*".repeat(9)).is_err());
+        assert!(validate_xpath_complexity(&"descendant::*/".repeat(9)).is_err());
+        // >64 location steps must fail.
+        assert!(validate_xpath_complexity(&"/a".repeat(65)).is_err());
     }
 }

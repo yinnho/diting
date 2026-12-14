@@ -14,8 +14,8 @@ use diting_runtime::state::OpState;
 use super::cors::{cors_response_allows, request_origin};
 use super::fetch_gate::{gate_failure, validate_fetch_url};
 use super::fetch_intercept::{
-    is_unsafe_port_only_error, pause_initial_hop, run_post_walk_intercept,
-    run_sync_walk_with_intercept, InitialInterceptOutcome,
+    is_internal_diting_header, is_unsafe_port_only_error, pause_initial_hop,
+    run_post_walk_intercept, run_sync_walk_with_intercept, InitialInterceptOutcome,
 };
 use super::fetch_stream::{finish_blocked_fetch_kind, finish_fulfilled_fetch};
 use super::fetch_walk::{fetch_url_walk, FetchFailure, FetchNetworkEvent, FetchWalkDeps};
@@ -593,7 +593,7 @@ pub(crate) async fn op_fetch_url_body(
         .find(|(k, _)| k.eq_ignore_ascii_case("__diting_worker_wid"))
         .map(|(_, v)| v.clone());
     let mut base_custom_headers = custom_headers.clone();
-    base_custom_headers.retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
+    base_custom_headers.retain(|k, _| !is_internal_diting_header(k));
     let mut hop_headers_replaced = false;
     let mut intercept_row_id: Option<String> = None;
     let intercept_tx_post = intercept_tx.clone();
@@ -676,7 +676,7 @@ pub(crate) async fn op_fetch_url_body(
         );
         intercept_row_id = Some(row_id);
     }
-    custom_headers.retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
+    custom_headers.retain(|k, _| !is_internal_diting_header(k));
 
     // W3C Preload §3: reuse an in-flight or completed document script preload
     // (`<link rel="preload" as="script">` / parser `<script src>`) instead of
@@ -1240,9 +1240,9 @@ pub(super) fn op_fetch_url_sync(
     );
 
     let mut base_custom_headers = custom_headers.clone();
-    base_custom_headers.retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
+    base_custom_headers.retain(|k, _| !is_internal_diting_header(k));
     if intercept_tx.is_none() {
-        custom_headers.retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
+        custom_headers.retain(|k, _| !is_internal_diting_header(k));
     }
     let mut deps = FetchWalkDeps {
         url,

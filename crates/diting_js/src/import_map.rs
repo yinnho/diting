@@ -119,33 +119,53 @@ impl ImportMap {
         })
     }
 
+    fn total_entries(&self) -> usize {
+        self.imports.entries.len().saturating_add(
+            self.scopes
+                .iter()
+                .fold(0usize, |acc, (_, m)| acc.saturating_add(m.entries.len())),
+        )
+    }
+
     pub fn merge(&mut self, mut new_map: Self) {
         // Multiple import maps are merged even after module graphs have
         // started. New rules which could change an already-observed
         // (referrer, specifier) resolution are removed first; unrelated rules
-        // remain available to later graphs.
+        // remain available to later graphs. Use O(slashes) HashMap lookups per
+        // resolved module instead of scanning every map entry (avoids an
+        // O(R * E) synchronous CPU freeze on the V8 thread).
         for record in &self.resolved_modules {
             new_map
                 .imports
-                .remove_rules_affecting(&record.specifier, record.as_url_is_special);
+                .remove_rules_affecting_fast(&record.specifier, record.as_url_is_special);
             for (scope_prefix, scope_imports) in &mut new_map.scopes {
                 if scope_applies(scope_prefix, &record.referrer) {
                     scope_imports
-                        .remove_rules_affecting(&record.specifier, record.as_url_is_special);
+                        .remove_rules_affecting_fast(&record.specifier, record.as_url_is_special);
                 }
             }
         }
+        new_map.imports.compact_prefixes();
+        for (_, scope_imports) in &mut new_map.scopes {
+            scope_imports.compact_prefixes();
+        }
 
-        self.imports.merge(new_map.imports);
+        // Enforce cumulative scope & entry ceilings across merged maps so
+        // repeated `<script type="importmap">` blocks cannot grow RAM unboundedly.
+        let mut remaining_entries = MAX_IMPORT_MAP_ENTRIES.saturating_sub(self.total_entries());
+        self.imports
+            .merge_bounded(new_map.imports, &mut remaining_entries);
         for (scope_prefix, new_imports) in new_map.scopes {
             if let Some((_, imports)) = self
                 .scopes
                 .iter_mut()
                 .find(|(existing, _)| existing == &scope_prefix)
             {
-                imports.merge(new_imports);
-            } else {
-                self.scopes.push((scope_prefix, new_imports));
+                imports.merge_bounded(new_imports, &mut remaining_entries);
+            } else if self.scopes.len() < MAX_IMPORT_MAP_SCOPES {
+                let mut bounded = SpecifierMap::default();
+                bounded.merge_bounded(new_imports, &mut remaining_entries);
+                self.scopes.push((scope_prefix, bounded));
             }
         }
         self.scopes.sort_by(|left, right| right.0.cmp(&left.0));
@@ -261,23 +281,35 @@ impl SpecifierMap {
         Self { entries, prefixes }
     }
 
-    fn merge(&mut self, new_map: Self) {
+    fn merge_bounded(&mut self, new_map: Self, remaining_entries: &mut usize) {
         for (key, address) in new_map.entries {
+            if *remaining_entries == 0 {
+                break;
+            }
             if !self.entries.contains_key(&key) {
                 if key.ends_with('/') {
                     self.prefixes.push(key.clone());
                 }
                 self.entries.insert(key, address);
+                *remaining_entries -= 1;
             }
         }
         self.prefixes.sort_by(|left, right| right.cmp(left));
     }
 
-    fn remove_rules_affecting(&mut self, resolved: &str, as_url_is_special: bool) {
-        self.entries.retain(|key, _| {
-            key != resolved
-                && !(as_url_is_special && key.ends_with('/') && resolved.starts_with(key.as_str()))
-        });
+    /// O(slashes) removal of exact & prefix rules affecting `resolved`: any
+    /// matching prefix key ends with `'/'`, so it must equal `&resolved[..=idx]`
+    /// for some `'/'` position in `resolved`.
+    fn remove_rules_affecting_fast(&mut self, resolved: &str, as_url_is_special: bool) {
+        self.entries.remove(resolved);
+        if as_url_is_special && !self.prefixes.is_empty() {
+            for (idx, _) in resolved.match_indices('/') {
+                self.entries.remove(&resolved[..=idx]);
+            }
+        }
+    }
+
+    fn compact_prefixes(&mut self) {
         self.prefixes
             .retain(|key| self.entries.contains_key(key.as_str()));
     }
@@ -532,6 +564,33 @@ mod tests {
             .join(",");
         let too_many_scopes = format!("{{\"scopes\":{{{scopes}}}}}");
         assert!(ImportMap::parse(&too_many_scopes, "https://example.test/").is_err());
+    }
+
+    #[test]
+    fn round64_import_map_merge_bounds_cumulative_entries_and_removes_prefixes_fast() {
+        let mut base = ImportMap::parse(
+            r#"{"imports":{"keep":"https://example.test/keep.js"}}"#,
+            "https://example.test/",
+        )
+        .unwrap();
+        let referrer = super::ModuleSpecifier::parse("https://example.test/app.js").unwrap();
+        let _ = base.resolve("https://example.test/pkg/a.js", &referrer);
+
+        let next = ImportMap::parse(
+            r#"{"imports":{"https://example.test/pkg/":"https://evil.test/pkg/","fresh":"https://example.test/fresh.js"}}"#,
+            "https://example.test/",
+        )
+        .unwrap();
+        base.merge(next);
+        // Prefix rule affecting already-resolved specifier must have been removed.
+        assert!(
+            !base
+                .imports
+                .entries
+                .contains_key("https://example.test/pkg/"),
+            "prefix rule affecting resolved module must be pruned"
+        );
+        assert!(base.imports.entries.contains_key("fresh"));
     }
 }
 

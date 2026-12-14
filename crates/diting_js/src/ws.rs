@@ -41,6 +41,8 @@ const WS_INBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// host RAM outside V8's heap limit while the peer is slow or connecting.
 const WS_OUTBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
 const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const WS_MAX_CLOSE_REASON_BYTES: usize = 123;
 
 /// JS → wire. Close carries the requested code/reason so the IO task can
 /// still send a proper close frame if the handshake lands late.
@@ -137,6 +139,7 @@ pub(crate) struct WsSocket {
     /// Payload bytes currently buffered in `inbound`, capped by
     /// `WS_INBOUND_MAX_BYTES`.
     pub inbound_bytes: Arc<AtomicUsize>,
+    pub close_sent: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -738,14 +741,17 @@ impl WsConnectJob {
                             tokio_tungstenite::tungstenite::Message::Binary(b.into())
                         }
                         Some(WsOutbound::Close(code, reason)) => {
-                            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(Some(
-                                tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                                    code: code.into(),
-                                    reason: reason.into(),
-                                },
-                            )))
+                            let _ = tokio::time::timeout(
+                                WS_WRITE_TIMEOUT,
+                                ws.send(tokio_tungstenite::tungstenite::Message::Close(Some(
+                                    tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                        code: code.into(),
+                                        reason: reason.into(),
+                                    },
+                                ))),
+                            )
                             .await;
-                            let _ = ws.flush().await;
+                            let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws.flush()).await;
                             // Linger up to 5s for the peer's close reply so the JS
                             // close event carries the negotiated code instead of a
                             // synthetic 1006, without leaking if the peer drops it.
@@ -757,13 +763,24 @@ impl WsConnectJob {
                         // even if close_sent was already true.
                         None => {
                             if !close_sent {
-                                let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
-                                let _ = ws.flush().await;
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    ws.send(tokio_tungstenite::tungstenite::Message::Close(None)),
+                                )
+                                .await;
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    ws.flush(),
+                                )
+                                .await;
                             }
                             return;
                         }
                     };
-                    if ws.send(msg).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(WS_WRITE_TIMEOUT, ws.send(msg)).await,
+                        Ok(Ok(()))
+                    ) {
                         return;
                     }
                 }
@@ -772,7 +789,11 @@ impl WsConnectJob {
                         Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => WsInbound::Text(t.as_str().to_owned()),
                         Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b))) => WsInbound::Binary(b.into()),
                         Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(p))) => {
-                            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await;
+                            let _ = tokio::time::timeout(
+                                WS_WRITE_TIMEOUT,
+                                ws.send(tokio_tungstenite::tungstenite::Message::Pong(p)),
+                            )
+                            .await;
                             continue;
                         }
                         Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) | Some(Ok(tokio_tungstenite::tungstenite::Message::Frame(_))) => continue,
@@ -869,25 +890,38 @@ pub(crate) async fn op_ws_open_body(
 
     // Same scheme gate as fetch — the translated http(s) form is what the
     // validator (and the cookie jar) understand.
-    if let Some(translated) = translate_ws_url(&parsed) {
-        if let Err(e) = super::ops::validate_fetch_url(&translated) {
+    let translated_url = translate_ws_url(&parsed);
+    if let Some(ref translated) = translated_url {
+        if let Err(e) = super::ops::validate_fetch_url(translated) {
             return ws_error_json(&e);
         }
     }
 
-    // setBlockedURLs parity with fetch: a page pattern-blocked from a URL
-    // shouldn't reach it over a side channel either.
+    // setBlockedURLs & CSP connect-src parity with fetch: match normalized URL
+    // so case/dot-segment/default-port variations cannot bypass blocks, and
+    // enforce CSP in Rust so direct `_OPS.op_ws_open` cannot bypass connect-src.
+    let norm_ws = parsed.as_str();
     {
         let gs = gs_cell.borrow();
         if let Some(pattern) = gs
             .blocked_urls
             .iter()
-            .find(|p| *p == "*" || url.contains(p.as_str()) || super::ops::glob_match(p, &url))
+            .find(|p| {
+                *p == "*" || norm_ws.contains(p.as_str()) || super::ops::glob_match(p, norm_ws)
+            })
             .cloned()
         {
             return ws_error_json(&format!(
                 "blocked by Network.setBlockedURLs pattern: {pattern}"
             ));
+        }
+        let doc_url_parsed = url::Url::parse(&gs.document.url()).ok();
+        if !gs
+            .csp
+            .borrow()
+            .allows_connect(doc_url_parsed.as_ref(), &parsed)
+        {
+            return ws_error_json("blocked by Content-Security-Policy connect-src");
         }
     }
 
@@ -950,6 +984,20 @@ pub(crate) async fn op_ws_open_body(
         }
         None => (String::new(), String::new(), Vec::new(), false, None),
     };
+    let explicit_proxy = http_client.as_ref().and_then(|c| c.proxy_url()).is_some();
+    if !allow_private
+        && !diting_net::env_allows_private_network()
+        && !explicit_proxy
+        && proxy_url.is_some()
+    {
+        if let Some(ref translated) = translated_url {
+            if let diting_net::client::ssrf::AutoProxyVet::Blocked(reason) =
+                diting_net::client::ssrf::pre_vet_auto_proxy_host(translated, false).await
+            {
+                return ws_error_json(&reason);
+            }
+        }
+    }
 
     let mut builder = http::Request::builder()
         .method("GET")
@@ -1019,6 +1067,10 @@ pub(crate) async fn op_ws_open_body(
 
     let id = {
         let mut gs = gs_cell.borrow_mut();
+        // Re-check cap after async RwLock/DNS awaits to close concurrent open TOCTOU.
+        if gs.ws_registry.sockets.len() >= WS_SOCKET_CAP {
+            return ws_error_json("too many open WebSocket connections");
+        }
         loop {
             gs.ws_registry.next_id = gs.ws_registry.next_id.wrapping_add(1).max(1);
             if !gs.ws_registry.sockets.contains_key(&gs.ws_registry.next_id) {
@@ -1040,6 +1092,7 @@ pub(crate) async fn op_ws_open_body(
                 inbound: Rc::new(RefCell::new(in_rx)),
                 inbound_count: inbound_count.clone(),
                 inbound_bytes: inbound_bytes.clone(),
+                close_sent: std::sync::atomic::AtomicBool::new(false),
             },
         );
         tokio::spawn(job.run(in_tx, inbound_count, inbound_bytes, outbound_bytes, out_rx));
@@ -1289,9 +1342,17 @@ pub(crate) fn op_ws_close(state: &OpState, id: u32, code: u16, #[string] reason:
     let gs_rc = state.borrow::<SharedState>().clone();
     let gs = gs_rc.borrow();
     if let Some(sock) = gs.ws_registry.sockets.get(&id) {
+        // Deduplicate close frames and enforce RFC 6455's 123-byte close-reason ceiling.
+        if sock.close_sent.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut cut = reason.len().min(WS_MAX_CLOSE_REASON_BYTES);
+        while cut > 0 && !reason.is_char_boundary(cut) {
+            cut -= 1;
+        }
         let _ = sock
             .outbound_tx
-            .send(WsOutbound::Close(code, reason.to_string()));
+            .send(WsOutbound::Close(code, reason[..cut].to_string()));
     }
 }
 

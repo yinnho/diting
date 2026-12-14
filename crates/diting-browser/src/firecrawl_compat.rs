@@ -238,6 +238,10 @@ fn scrape_deadline(req: &ScrapeRequest) -> ScrapeDeadline {
     ))
 }
 
+fn deadline_expired(deadline: ScrapeDeadline) -> bool {
+    deadline.is_some_and(|(at, _)| tokio::time::Instant::now() >= at)
+}
+
 fn eval_budget(deadline: ScrapeDeadline) -> std::time::Duration {
     match deadline {
         Some((at, _)) => at
@@ -334,7 +338,7 @@ async fn scrape_with_fetch(
         selector: req.selector.clone(),
         wait_secs,
         wait_until: None,
-        timeout_ms: None,
+        timeout_ms: deadline.map(|(_, ms)| ms),
         use_proxy: false,
         cookies: vec![],
         max_chars: 0, // Firecrawl clients expect full content.
@@ -472,6 +476,9 @@ async fn scrape_with_session(
 
             let mut total_wait_ms: u64 = 0;
             for action in &actions {
+                if deadline_expired(deadline) {
+                    return Err(ScrapeTimeout(deadline.map(|(_, ms)| ms).unwrap_or(0)).into());
+                }
                 match action {
                     ScrapeAction::Click { selector } => {
                         // Click the element first so SPA click/hashchange listeners
@@ -501,14 +508,17 @@ async fn scrape_with_session(
                         // Drain any JS-initiated navigation from the click handler
                         // (location.href / form.submit) that evaluate couldn't
                         // complete.
-                        if let Err(e) = page.process_pending_navigation().await {
-                            tracing::warn!("firecrawl click nav drain failed: {}", e);
-                        } else {
-                            navigated = true;
+                        match page.process_pending_navigation().await {
+                            Ok(true) => navigated = true,
+                            Ok(false) => {}
+                            Err(e) => tracing::warn!("firecrawl click nav drain failed: {}", e),
                         }
                         if navigated {
                             let landed = page.url();
                             if !landed.is_empty() {
+                                if let Err(e) = crate::rate::check_domain(&landed) {
+                                    return Err(anyhow::anyhow!("rate limited: {e}"));
+                                }
                                 if let Err(e) = crate::robots::assert_allowed_walk(&landed, &[]).await {
                                     return Err(anyhow::anyhow!("robots disallowed: {e}"));
                                 }
@@ -572,14 +582,17 @@ async fn scrape_with_session(
                         }
                         // Drain a navigation the site's own key handler started
                         // (e.g. Enter on a POST form whose submit handler runs).
-                        if let Err(e) = page.process_pending_navigation().await {
-                            tracing::warn!("firecrawl pressKey nav drain failed: {}", e);
-                        } else {
-                            navigated = true;
+                        match page.process_pending_navigation().await {
+                            Ok(true) => navigated = true,
+                            Ok(false) => {}
+                            Err(e) => tracing::warn!("firecrawl pressKey nav drain failed: {}", e),
                         }
                         if navigated {
                             let landed = page.url();
                             if !landed.is_empty() {
+                                if let Err(e) = crate::rate::check_domain(&landed) {
+                                    return Err(anyhow::anyhow!("rate limited: {e}"));
+                                }
                                 if let Err(e) = crate::robots::assert_allowed_walk(&landed, &[]).await {
                                     return Err(anyhow::anyhow!("robots disallowed: {e}"));
                                 }
@@ -661,6 +674,9 @@ async fn scrape_with_session(
 
             #[cfg(feature = "screenshot")]
             let screenshot_png = if wants_screenshot {
+                if deadline_expired(deadline) {
+                    return Err(ScrapeTimeout(deadline.map(|(_, ms)| ms).unwrap_or(0)).into());
+                }
                 // A render failure must not abort the scrape — the markdown/html
                 // are already extracted; just omit the screenshot (like the old
                 // capture_screenshot, which warned and returned None).

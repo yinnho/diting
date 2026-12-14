@@ -1188,6 +1188,7 @@ pub(crate) async fn fetch_url_walk(
                 aborted,
                 recorded: std::sync::atomic::AtomicBool::new(false),
                 bytes: tokio::sync::Mutex::new(Vec::new()),
+                received_bytes: std::sync::atomic::AtomicUsize::new(0),
                 body_limit,
                 url: url.clone(),
                 method: method.clone(),

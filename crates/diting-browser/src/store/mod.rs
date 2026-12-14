@@ -209,47 +209,63 @@ fn now() -> i64 {
 
 impl Store {
     fn open(path: &std::path::Path) -> Result<Store, String> {
-        if let Some(dir) = path.parent() {
-            if !dir.as_os_str().is_empty() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-                    if !dir.exists() {
-                        std::fs::DirBuilder::new()
-                            .recursive(true)
-                            .mode(0o700)
-                            .create(dir)
-                            .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        // Ephemeral mode uses `:memory:` — never touch the filesystem or create
+        // a literal `./:memory:` file in CWD.
+        let is_memory = path == std::path::Path::new(":memory:");
+        let conn = if is_memory {
+            Connection::open_in_memory().map_err(|e| e.to_string())?
+        } else {
+            if let Some(dir) = path.parent() {
+                if !dir.as_os_str().is_empty() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt as _;
+                        if !dir.exists() {
+                            std::fs::DirBuilder::new()
+                                .recursive(true)
+                                .mode(0o700)
+                                .create(dir)
+                                .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+                        }
                     }
-                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                    #[cfg(not(unix))]
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
                 }
-                #[cfg(not(unix))]
-                std::fs::create_dir_all(dir)
-                    .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
             }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!("refusing symlink store path: {}", path.display()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let check_or_precreate = |p: &std::path::Path| -> Result<(), String> {
+                    if let Ok(meta) = std::fs::symlink_metadata(p) {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!("refusing symlink store path: {}", p.display()));
+                        }
+                    } else {
+                        // Pre-create with 0600 + O_NOFOLLOW so plaintext session cookies/tokens
+                        // in the main DB or WAL/SHM sidecars are never created world-readable.
+                        let _ = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(p);
+                    }
+                    Ok(())
+                };
+                check_or_precreate(path)?;
+                for suffix in ["-wal", "-shm"] {
+                    let mut p = path.as_os_str().to_os_string();
+                    p.push(suffix);
+                    check_or_precreate(&std::path::PathBuf::from(p))?;
                 }
-            } else {
-                // Pre-create with 0600 + O_NOFOLLOW so plaintext session cookies/tokens
-                // are never created world-readable before chmod runs.
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path);
             }
-        }
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        let _: String = conn
-            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
+            let conn = Connection::open(path).map_err(|e| e.to_string())?;
+            let _: String = conn
+                .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            conn
+        };
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL;
              PRAGMA busy_timeout=5000;
@@ -289,6 +305,8 @@ impl Store {
                  snapshot TEXT NOT NULL,
                  updated_at INTEGER NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_session_snapshots_updated
+                 ON session_snapshots(updated_at DESC);
              CREATE TABLE IF NOT EXISTS accounts (
                  owner TEXT NOT NULL,
                  name TEXT NOT NULL,
@@ -323,7 +341,7 @@ impl Store {
             }
         }
         #[cfg(unix)]
-        {
+        if !is_memory {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
             for suffix in ["-wal", "-shm"] {
@@ -353,6 +371,16 @@ impl Store {
         if content.is_empty() {
             return (String::new(), None);
         }
+        const MAX_STORED_PAGE_BYTES: usize = 1024 * 1024;
+        let (stored_content, stored_truncated) = if content.len() > MAX_STORED_PAGE_BYTES {
+            let mut cut = MAX_STORED_PAGE_BYTES;
+            while cut > 0 && !content.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            (&content[..cut], true)
+        } else {
+            (content, truncated)
+        };
         let norm = normalize_url(url);
         let hash = hex(&Sha256::digest(content.as_bytes()));
         let ts = now();
@@ -385,9 +413,9 @@ impl Store {
                 url,
                 norm,
                 title,
-                content,
+                stored_content,
                 tier,
-                truncated as i64,
+                stored_truncated as i64,
                 hash,
                 prev.0,
                 prev.1,
@@ -403,7 +431,7 @@ impl Store {
                     .execute("DELETE FROM pages_fts WHERE rowid = ?1", params![id]);
                 let _ = self.conn.execute(
                     "INSERT INTO pages_fts (rowid, title, content, url) VALUES (?1, ?2, ?3, ?4)",
-                    params![id, split_cjk(title), split_cjk(content), norm],
+                    params![id, split_cjk(title), split_cjk(stored_content), norm],
                 );
                 (hash, changed)
             }
@@ -574,7 +602,7 @@ impl Store {
     fn list_session_snapshot_ids(&self) -> Result<Vec<String>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM session_snapshots ORDER BY updated_at DESC")
+            .prepare("SELECT id FROM session_snapshots ORDER BY updated_at DESC LIMIT 1000")
             .map_err(|e| e.to_string())?;
         let ids = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -670,7 +698,9 @@ impl Store {
     fn list_accounts(&self, owner: &str) -> Result<Vec<crate::account::AccountSummary>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, record, updated_at FROM accounts WHERE owner=?1 ORDER BY name")
+            .prepare(
+                "SELECT name, record, updated_at FROM accounts WHERE owner=?1 ORDER BY name LIMIT 1000",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![owner], |r| {
@@ -788,6 +818,7 @@ pub fn record_search(owner: &str, query: &str, categories: &str, resp: &crate::S
             &results,
             resp.results.len(),
         );
+        st.purge_expired();
         Ok(())
     });
 }

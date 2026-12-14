@@ -10,6 +10,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
@@ -19,8 +21,11 @@ use super::ops::SharedState;
 
 const SSE_STREAM_CAP: usize = 16;
 const SSE_INBOUND_CAP: usize = 512;
+const SSE_INBOUND_MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SSE_PENDING_EVENTS: usize = 4096;
 const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SSE_EVENT_NAME_BYTES: usize = 4 * 1024;
 const MAX_SSE_LAST_EVENT_ID_BYTES: usize = 64 * 1024;
 const SSE_MAX_REDIRECTS: usize = 20;
 const SSE_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -83,7 +88,7 @@ pub(crate) enum SseInbound {
     Event {
         event_name: String,
         data: String,
-        last_id: String,
+        last_id: Arc<str>,
         retry_ms: Option<u64>,
     },
     Error {
@@ -93,6 +98,18 @@ pub(crate) enum SseInbound {
 }
 
 impl SseInbound {
+    fn payload_bytes(&self) -> usize {
+        match self {
+            SseInbound::Event {
+                event_name, data, ..
+            } => event_name
+                .len()
+                .saturating_add(data.len())
+                .saturating_add(64),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn to_json(&self) -> String {
         match self {
             SseInbound::Open => "{\"kind\":\"open\"}".to_string(),
@@ -106,7 +123,7 @@ impl SseInbound {
                 obj.insert("kind".into(), "event".into());
                 obj.insert("eventName".into(), event_name.clone().into());
                 obj.insert("data".into(), data.clone().into());
-                obj.insert("lastEventId".into(), last_id.clone().into());
+                obj.insert("lastEventId".into(), (&**last_id).into());
                 if let Some(ms) = retry_ms {
                     obj.insert("retry".into(), (*ms).into());
                 }
@@ -122,6 +139,7 @@ impl SseInbound {
 
 pub(crate) struct SseConn {
     pub inbound: Rc<RefCell<mpsc::Receiver<SseInbound>>>,
+    pub inbound_bytes: Arc<AtomicUsize>,
     pub abort_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -142,7 +160,7 @@ struct SseParser {
     event_name: String,
     data_lines: Vec<String>,
     data_bytes: usize,
-    last_id: String,
+    last_id: Arc<str>,
     retry_ms: Option<u64>,
     bom_checked: bool,
     overflowed: bool,
@@ -157,7 +175,7 @@ impl SseParser {
             event_name: String::new(),
             data_lines: Vec::new(),
             data_bytes: 0,
-            last_id: initial_last_id,
+            last_id: Arc::from(initial_last_id.as_str()),
             retry_ms: None,
             bom_checked: false,
             overflowed: false,
@@ -264,7 +282,13 @@ impl SseParser {
             val = stripped;
         }
         match field {
-            "event" => self.event_name = val.to_string(),
+            "event" => {
+                if val.len() > MAX_SSE_EVENT_NAME_BYTES {
+                    self.overflowed = true;
+                    return false;
+                }
+                self.event_name = val.to_string();
+            }
             "data" => {
                 self.data_bytes = self.data_bytes.saturating_add(val.len()).saturating_add(1);
                 if self.data_bytes > MAX_SSE_EVENT_BYTES {
@@ -273,13 +297,23 @@ impl SseParser {
                 }
                 self.data_lines.push(val.to_string());
             }
-            "id" if !val.contains('\0') => self.last_id = val.to_string(),
+            "id" if !val.contains('\0') => {
+                if val.len() > MAX_SSE_LAST_EVENT_ID_BYTES {
+                    self.overflowed = true;
+                    return false;
+                }
+                self.last_id = Arc::from(val);
+            }
             "retry" if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) => {
                 if let Ok(ms) = val.parse::<u64>() {
                     self.retry_ms = Some(ms);
                 }
             }
             _ => {}
+        }
+        if out.len() > MAX_SSE_PENDING_EVENTS {
+            self.overflowed = true;
+            return false;
         }
         true
     }
@@ -300,7 +334,7 @@ impl SseParser {
         out.push(SseInbound::Event {
             event_name,
             data,
-            last_id: self.last_id.clone(),
+            last_id: Arc::clone(&self.last_id),
             retry_ms,
         });
     }
@@ -308,13 +342,27 @@ impl SseParser {
 
 async fn send_inbound(
     in_tx: &mpsc::Sender<SseInbound>,
+    inbound_bytes: &AtomicUsize,
     abort_rx: &mut oneshot::Receiver<()>,
     ev: SseInbound,
 ) -> bool {
-    tokio::select! {
+    let bytes = ev.payload_bytes();
+    if bytes > 0 {
+        let prev = inbound_bytes.fetch_add(bytes, Ordering::AcqRel);
+        if prev.saturating_add(bytes) > SSE_INBOUND_MAX_BYTES {
+            inbound_bytes.fetch_sub(bytes, Ordering::Release);
+            let _ = in_tx.try_send(SseInbound::Error { fatal: true });
+            return false;
+        }
+    }
+    let ok = tokio::select! {
         _ = &mut *abort_rx => false,
         res = in_tx.send(ev) => res.is_ok(),
+    };
+    if !ok && bytes > 0 {
+        inbound_bytes.fetch_sub(bytes, Ordering::Release);
     }
+    ok
 }
 
 pub(crate) async fn op_sse_open_body(
@@ -333,31 +381,47 @@ pub(crate) async fn op_sse_open_body(
     if let Err(e) = super::ops::validate_fetch_url(&parsed) {
         return sse_err_json(&e, true);
     }
-    let (http_client, cookie_jar, doc_origin, doc_site_url, blocked_urls) = {
+    let norm_url = parsed.as_str();
+    let (http_client, cookie_jar, doc_origin, doc_site_url, doc_url_parsed, csp, blocked_urls) = {
         let gs = gs_cell.borrow();
         if let Some(pattern) = gs
             .blocked_urls
             .iter()
-            .find(|p| *p == "*" || url.contains(p.as_str()) || super::ops::glob_match(p, &url))
+            .find(|p| {
+                *p == "*" || norm_url.contains(p.as_str()) || super::ops::glob_match(p, norm_url)
+            })
             .cloned()
         {
             return sse_err_json(&format!("blocked by pattern: {pattern}"), true);
         }
+        let doc_url_str = gs.document.url();
+        let doc_url_parsed = url::Url::parse(&doc_url_str).ok();
+        if !gs
+            .csp
+            .borrow()
+            .allows_connect(doc_url_parsed.as_ref(), &parsed)
+        {
+            return sse_err_json("blocked by Content-Security-Policy connect-src", true);
+        }
         if gs.sse_registry.conns.len() >= SSE_STREAM_CAP {
             return sse_err_json("too many open EventSource connections", true);
         }
-        let doc_url_str = gs.document.url();
+        let csp = gs.csp.borrow().clone();
         (
             gs.http_client.clone(),
             gs.cookie_jar.clone(),
             sse_doc_origin(&doc_url_str),
             sse_site_url(&doc_url_str),
+            doc_url_parsed,
+            csp,
             gs.blocked_urls.clone(),
         )
     };
     let last_event_id = sanitize_last_event_id(&last_event_id);
 
     let (in_tx, in_rx) = mpsc::channel::<SseInbound>(SSE_INBOUND_CAP);
+    let inbound_bytes = Arc::new(AtomicUsize::new(0));
+    let inbound_bytes_task = Arc::clone(&inbound_bytes);
     let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
 
     let id = {
@@ -373,6 +437,7 @@ pub(crate) async fn op_sse_open_body(
             id,
             SseConn {
                 inbound: Rc::new(RefCell::new(in_rx)),
+                inbound_bytes,
                 abort_tx: Some(abort_tx),
             },
         );
@@ -384,6 +449,31 @@ pub(crate) async fn op_sse_open_body(
         let mut tainted_origin = false;
         let resp = 'hop: {
             for hop in 0..=SSE_MAX_REDIRECTS {
+                // Pre-vet auto-proxy host against SSRF before routing through
+                // a proxy client that omits SsrfGuardResolver.
+                let allow_priv = http_client
+                    .as_ref()
+                    .is_some_and(|hc| hc.allow_private_network)
+                    || diting_net::env_allows_private_network();
+                let explicit_proxy = http_client.as_ref().and_then(|hc| hc.proxy_url()).is_some();
+                if !allow_priv
+                    && !explicit_proxy
+                    && diting_env::env_knobs::should_auto_proxy(cur_url.as_str())
+                    && diting_env::env_knobs::proxy_from_env().is_some()
+                {
+                    if let diting_net::client::ssrf::AutoProxyVet::Blocked(_) =
+                        diting_net::client::ssrf::pre_vet_auto_proxy_host(&cur_url, false).await
+                    {
+                        let _ = send_inbound(
+                            &in_tx,
+                            &inbound_bytes_task,
+                            &mut abort_rx,
+                            SseInbound::Error { fatal: true },
+                        )
+                        .await;
+                        return;
+                    }
+                }
                 // Route through the owning HttpClient's unified proxy router
                 // (or fall back to the shared request client honoring dynamic
                 // auto-proxy rules when no HttpClient is attached).
@@ -398,6 +488,7 @@ pub(crate) async fn op_sse_open_body(
                             Err(_) => {
                                 let _ = send_inbound(
                                     &in_tx,
+                                    &inbound_bytes_task,
                                     &mut abort_rx,
                                     SseInbound::Error { fatal: false },
                                 )
@@ -452,7 +543,13 @@ pub(crate) async fn op_sse_open_body(
                     res = tokio::time::timeout(SSE_HANDSHAKE_TIMEOUT, req.send()) => match res {
                         Ok(Ok(r)) => r,
                         Ok(Err(_)) | Err(_) => {
-                            let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: false }).await;
+                            let _ = send_inbound(
+                                &in_tx,
+                                &inbound_bytes_task,
+                                &mut abort_rx,
+                                SseInbound::Error { fatal: false },
+                            )
+                            .await;
                             return;
                         }
                     }
@@ -462,40 +559,61 @@ pub(crate) async fn op_sse_open_body(
                     if needs_cors
                         && !sse_cors_allows_response(r.headers(), eff_origin, with_credentials)
                     {
-                        let _ =
-                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
-                                .await;
+                        let _ = send_inbound(
+                            &in_tx,
+                            &inbound_bytes_task,
+                            &mut abort_rx,
+                            SseInbound::Error { fatal: true },
+                        )
+                        .await;
                         return;
                     }
                     if hop == SSE_MAX_REDIRECTS {
-                        let _ =
-                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
-                                .await;
+                        let _ = send_inbound(
+                            &in_tx,
+                            &inbound_bytes_task,
+                            &mut abort_rx,
+                            SseInbound::Error { fatal: true },
+                        )
+                        .await;
                         return;
                     }
                     let Some(loc) = r.headers().get("location").and_then(|v| v.to_str().ok())
                     else {
-                        let _ =
-                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
-                                .await;
+                        let _ = send_inbound(
+                            &in_tx,
+                            &inbound_bytes_task,
+                            &mut abort_rx,
+                            SseInbound::Error { fatal: true },
+                        )
+                        .await;
                         return;
                     };
                     let Ok(next_url) = cur_url.join(loc.trim()) else {
-                        let _ =
-                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
-                                .await;
+                        let _ = send_inbound(
+                            &in_tx,
+                            &inbound_bytes_task,
+                            &mut abort_rx,
+                            SseInbound::Error { fatal: true },
+                        )
+                        .await;
                         return;
                     };
                     if super::ops::validate_fetch_url(&next_url).is_err()
+                        || !csp.allows_connect(doc_url_parsed.as_ref(), &next_url)
                         || blocked_urls.iter().any(|p| {
                             p == "*"
                                 || next_url.as_str().contains(p.as_str())
                                 || super::ops::glob_match(p, next_url.as_str())
                         })
                     {
-                        let _ =
-                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
-                                .await;
+                        let _ = send_inbound(
+                            &in_tx,
+                            &inbound_bytes_task,
+                            &mut abort_rx,
+                            SseInbound::Error { fatal: true },
+                        )
+                        .await;
                         return;
                     }
                     if needs_cors && next_url.origin().ascii_serialization() != cur_origin {
@@ -507,8 +625,13 @@ pub(crate) async fn op_sse_open_body(
                 if needs_cors
                     && !sse_cors_allows_response(r.headers(), eff_origin, with_credentials)
                 {
-                    let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
-                        .await;
+                    let _ = send_inbound(
+                        &in_tx,
+                        &inbound_bytes_task,
+                        &mut abort_rx,
+                        SseInbound::Error { fatal: true },
+                    )
+                    .await;
                     return;
                 }
                 break 'hop r;
@@ -528,10 +651,16 @@ pub(crate) async fn op_sse_open_body(
                     .eq_ignore_ascii_case("text/event-stream")
             });
         if status != 200 || !ct_ok {
-            let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true }).await;
+            let _ = send_inbound(
+                &in_tx,
+                &inbound_bytes_task,
+                &mut abort_rx,
+                SseInbound::Error { fatal: true },
+            )
+            .await;
             return;
         }
-        if !send_inbound(&in_tx, &mut abort_rx, SseInbound::Open).await {
+        if !send_inbound(&in_tx, &inbound_bytes_task, &mut abort_rx, SseInbound::Open).await {
             return;
         }
         let mut resp = resp;
@@ -548,24 +677,35 @@ pub(crate) async fn op_sse_open_body(
             match chunk_res {
                 Ok(Some(bytes)) => {
                     if !parser.feed_bytes(&bytes, &mut pending) {
-                        let _ =
-                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
-                                .await;
+                        let _ = send_inbound(
+                            &in_tx,
+                            &inbound_bytes_task,
+                            &mut abort_rx,
+                            SseInbound::Error { fatal: true },
+                        )
+                        .await;
                         return;
                     }
                     for ev in pending.drain(..) {
-                        if !send_inbound(&in_tx, &mut abort_rx, ev).await {
+                        if !send_inbound(&in_tx, &inbound_bytes_task, &mut abort_rx, ev).await {
                             return;
                         }
                     }
                 }
                 Ok(None) => {
-                    let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Eof).await;
+                    let _ =
+                        send_inbound(&in_tx, &inbound_bytes_task, &mut abort_rx, SseInbound::Eof)
+                            .await;
                     return;
                 }
                 Err(_) => {
-                    let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: false })
-                        .await;
+                    let _ = send_inbound(
+                        &in_tx,
+                        &inbound_bytes_task,
+                        &mut abort_rx,
+                        SseInbound::Error { fatal: false },
+                    )
+                    .await;
                     return;
                 }
             }
@@ -579,12 +719,12 @@ pub(crate) async fn op_sse_next_body(gs_cell: SharedState, id: u64) -> String {
     let Ok(id_u32) = u32::try_from(id) else {
         return SseInbound::Error { fatal: true }.to_json();
     };
-    let rx = {
+    let (rx, inbound_bytes) = {
         let gs = gs_cell.borrow();
         let Some(conn) = gs.sse_registry.conns.get(&id_u32) else {
             return SseInbound::Error { fatal: true }.to_json();
         };
-        conn.inbound.clone()
+        (conn.inbound.clone(), Arc::clone(&conn.inbound_bytes))
     };
     let next = std::future::poll_fn(|cx| {
         let mut guard = rx.borrow_mut();
@@ -592,7 +732,15 @@ pub(crate) async fn op_sse_next_body(gs_cell: SharedState, id: u64) -> String {
     })
     .await;
     match next {
-        Some(ev) => ev.to_json(),
+        Some(ev) => {
+            let bytes = ev.payload_bytes();
+            if bytes > 0 {
+                let _ = inbound_bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(bytes))
+                });
+            }
+            ev.to_json()
+        }
         None => {
             gs_cell.borrow_mut().sse_registry.conns.remove(&id_u32);
             SseInbound::Eof.to_json()
@@ -671,5 +819,31 @@ mod tests {
         let long_utf8 = "中".repeat(MAX_SSE_LAST_EVENT_ID_BYTES);
         let capped = sanitize_last_event_id(&long_utf8);
         assert!(capped.len() <= MAX_SSE_LAST_EVENT_ID_BYTES);
+    }
+
+    #[test]
+    fn round64_sse_parser_caps_last_id_event_name_and_pending_events() {
+        let mut p = SseParser::new(String::new());
+        let mut out = Vec::new();
+        let huge_id = format!("id: {}\n", "a".repeat(MAX_SSE_LAST_EVENT_ID_BYTES + 1));
+        assert!(
+            !p.feed_bytes(huge_id.as_bytes(), &mut out),
+            "oversized id: field must fail closed"
+        );
+
+        let mut p2 = SseParser::new(String::new());
+        let huge_ev = format!("event: {}\n", "e".repeat(MAX_SSE_EVENT_NAME_BYTES + 1));
+        assert!(
+            !p2.feed_bytes(huge_ev.as_bytes(), &mut out),
+            "oversized event: field must fail closed"
+        );
+
+        let mut p3 = SseParser::new(String::new());
+        out.clear();
+        let flood = "data: x\n\n".repeat(MAX_SSE_PENDING_EVENTS + 5);
+        assert!(
+            !p3.feed_bytes(flood.as_bytes(), &mut out),
+            "single-chunk event flood must fail closed"
+        );
     }
 }

@@ -86,7 +86,23 @@ pub(crate) fn handle_sw_record_op(
     headers_json: &str,
     body_b64: &str,
 ) -> String {
-    let meta: serde_json::Value = serde_json::from_str(headers_json).unwrap_or_default();
+    const MAX_SW_HEADERS_JSON_BYTES: usize = 256 * 1024;
+    const MAX_SW_URL_BYTES: usize = 8 * 1024;
+    const MAX_SW_HEADER_VAL_BYTES: usize = 16 * 1024;
+    let url = if url.len() > MAX_SW_URL_BYTES {
+        let mut cut = MAX_SW_URL_BYTES;
+        while cut > 0 && !url.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &url[..cut]
+    } else {
+        url
+    };
+    let meta: serde_json::Value = if headers_json.len() <= MAX_SW_HEADERS_JSON_BYTES {
+        serde_json::from_str(headers_json).unwrap_or_default()
+    } else {
+        serde_json::Value::Null
+    };
     let rt = meta
         .get("__diting_resource_type")
         .and_then(|v| v.as_str())
@@ -117,12 +133,14 @@ pub(crate) fn handle_sw_record_op(
         .and_then(|v| v.as_u64())
         .unwrap_or(200) as u16;
     const MAX_SW_HEADERS: usize = 256;
-    const MAX_SW_RECORD_B64_BYTES: usize = 88 * 1024 * 1024;
+    const MAX_SW_RECORD_B64_BYTES: usize = 4 * 1024 * 1024;
     let mut response_headers = std::collections::HashMap::new();
     if let Some(obj) = meta.get("__diting_sw_headers").and_then(|v| v.as_object()) {
         for (k, v) in obj.iter().take(MAX_SW_HEADERS) {
             if let Some(s) = v.as_str() {
-                response_headers.insert(k.to_ascii_lowercase(), s.to_string());
+                if k.len() <= 256 && s.len() <= MAX_SW_HEADER_VAL_BYTES {
+                    response_headers.insert(k.to_ascii_lowercase(), s.to_string());
+                }
             }
         }
     }
@@ -455,9 +473,11 @@ pub(crate) async fn handle_stream_op(
 
     match read_res {
         Ok(Some(chunk)) => {
-            let mut acc = stream.bytes.lock().await;
-            if acc.len().saturating_add(chunk.len()) > stream.body_limit {
-                drop(acc);
+            let new_total = stream
+                .received_bytes
+                .fetch_add(chunk.len(), Ordering::AcqRel)
+                .saturating_add(chunk.len());
+            if new_total > stream.body_limit {
                 let _ = stream.aborted.send(true);
                 remove_stream(state, sid);
                 return Ok(serde_json::json!({
@@ -465,7 +485,18 @@ pub(crate) async fn handle_stream_op(
                 })
                 .to_string());
             }
-            acc.extend_from_slice(&chunk);
+            // Cap per-stream DevTools retention buffer so 64 concurrent live
+            // streams cannot pin 64 × 64 MiB = 4 GiB of host RAM while still
+            // streaming the full response up to `body_limit` to JS.
+            let devtools_cap =
+                super::state::response_body_entry_limit().clamp(256 * 1024, 4 * 1024 * 1024);
+            {
+                let mut acc = stream.bytes.lock().await;
+                if acc.len() < devtools_cap {
+                    let take = (devtools_cap - acc.len()).min(chunk.len());
+                    acc.extend_from_slice(&chunk[..take]);
+                }
+            }
             Ok(serde_json::json!({
                 "done": false,
                 "bodyBase64": BASE64.encode(&chunk),
@@ -476,6 +507,7 @@ pub(crate) async fn handle_stream_op(
             remove_stream(state, sid);
             if !stream.recorded.swap(true, Ordering::AcqRel) {
                 let bytes = stream.bytes.lock().await;
+                let total_len = stream.received_bytes.load(Ordering::Acquire);
                 let stored_text = diting_net::decode_devtools_body(
                     &bytes,
                     stream
@@ -494,7 +526,7 @@ pub(crate) async fn handle_stream_op(
                     status: stream.status,
                     response_headers: stream.response_headers.clone(),
                     request_headers: req_headers,
-                    body_size: bytes.len(),
+                    body_size: total_len,
                     stored_text,
                     resp_body_base64: b64,
                     final_url: stream.final_url.clone(),

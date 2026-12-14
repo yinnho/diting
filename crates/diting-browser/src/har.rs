@@ -125,7 +125,7 @@ pub fn challenge_rows(
     for e in events {
         if let Some(kind) = challenge_kind(&e.url) {
             out.push(json!({
-                "url": e.url,
+                "url": strip_url_userinfo(&e.url),
                 "method": e.method,
                 "status": e.status,
                 "kind": kind,
@@ -149,7 +149,7 @@ pub fn challenge_rows(
         }
         if let Some(kind) = body_challenge(&body.body) {
             out.push(json!({
-                "url": e.url,
+                "url": strip_url_userinfo(&e.url),
                 "method": e.method,
                 "status": e.status,
                 "kind": kind,
@@ -341,7 +341,7 @@ pub fn media_entries(events: &[NetworkEvent]) -> Vec<Value> {
             let mime = e.response_headers.get("content-type").map(|s| s.as_str());
             media_kind(&e.url, mime).map(|kind| {
                 json!({
-                    "url": e.url,
+                    "url": strip_url_userinfo(&e.url),
                     "kind": kind,
                     "status": e.status,
                     "mime": mime.unwrap_or(""),
@@ -363,10 +363,14 @@ pub fn media_from_bodies(
     body_of: &dyn Fn(&str) -> Option<StoredResponseBody>,
 ) -> Vec<Value> {
     const MAX_SCAN: usize = 4 * 1024 * 1024;
+    const MAX_BODY_MEDIA_ENTRIES: usize = 512;
     let mut seen: std::collections::HashSet<String> =
-        events.iter().map(|e| e.url.clone()).collect();
+        events.iter().map(|e| strip_url_userinfo(&e.url)).collect();
     let mut out = Vec::new();
     for e in events {
+        if out.len() >= MAX_BODY_MEDIA_ENTRIES {
+            break;
+        }
         if e.resource_type != "XHR" && e.resource_type != "Fetch" {
             continue;
         }
@@ -379,10 +383,14 @@ pub fn media_from_bodies(
             continue;
         }
         for url in extract_media_urls(&body.body) {
-            if seen.insert(url.clone()) {
-                if let Some(kind) = media_kind(&url, None) {
+            if out.len() >= MAX_BODY_MEDIA_ENTRIES {
+                break;
+            }
+            let safe_url = strip_url_userinfo(&url);
+            if seen.insert(safe_url.clone()) {
+                if let Some(kind) = media_kind(&safe_url, None) {
                     out.push(json!({
-                        "url": url,
+                        "url": safe_url,
                         "kind": kind,
                         "status": e.status,
                         "mime": "",
@@ -404,6 +412,7 @@ fn extract_media_urls(text: &str) -> Vec<String> {
         '"', '\'', ' ', '\\', '<', '>', '(', ')', '[', ']', '{', '}', '\n', '\r', '\t',
     ];
     const MAX_MEDIA_URLS: usize = 256;
+    const MAX_MEDIA_URL_BYTES: usize = 8192;
     let flat = text.replace("\\u0026", "&").replace("\\/", "/");
     let mut out = Vec::new();
     let mut rest = flat.as_str();
@@ -412,24 +421,22 @@ fn extract_media_urls(text: &str) -> Vec<String> {
             break;
         }
         rest = &rest[pos..];
-        let taken = if rest.starts_with("https://") || rest.starts_with("http://") {
+        let advance = if rest.starts_with("https://") || rest.starts_with("http://") {
             let end = rest.find(DELIMS).unwrap_or(rest.len());
-            let mut url = rest[..end].to_string();
-            while url.ends_with(['.', ',', ';', ':', '!', '?', '"', '\'']) {
-                url.pop();
+            if end > 12 && end <= MAX_MEDIA_URL_BYTES {
+                let mut url = rest[..end].to_string();
+                while url.ends_with(['.', ',', ';', ':', '!', '?', '"', '\'']) {
+                    url.pop();
+                }
+                if url.len() > 12 {
+                    out.push(url);
+                }
             }
-            if url.len() > 12 {
-                Some(url)
-            } else {
-                None
-            }
+            end.max(4)
         } else {
-            None
+            4
         };
-        if let Some(url) = taken {
-            out.push(url);
-        }
-        rest = &rest[4.min(rest.len())..];
+        rest = &rest[advance.min(rest.len())..];
     }
     out
 }
@@ -1253,5 +1260,38 @@ mod tests {
         assert!(!log_s.contains("SECRET_JWT"), "{log_s}");
         assert!(!log_s.contains("alice:secret"), "{log_s}");
         assert!(log_s.contains("sig123"), "{log_s}");
+    }
+
+    #[test]
+    fn round64_har_extract_media_urls_avoids_amplification_and_strips_userinfo() {
+        // Repeated "https://" prefixes without delimiters must advance past the
+        // matched span rather than sliding 4 bytes per match (256x OOM bomb).
+        let payload = format!("{}video.mp4", "https://".repeat(300));
+        let urls = extract_media_urls(&payload);
+        assert_eq!(
+            urls.len(),
+            1,
+            "must advance past full span, got {}",
+            urls.len()
+        );
+
+        // Oversized URL (>8 KiB) must be skipped without allocation amplification.
+        let huge_url = format!("https://cdn.example/{}.mp4", "a".repeat(10_000));
+        assert!(extract_media_urls(&huge_url).is_empty());
+
+        // challenge_rows, media_entries, and media_from_bodies must strip userinfo.
+        let mut ev = event("https://bob:pw@cdn.example/clip.mp4", "Fetch", 200, 1.0);
+        ev.response_headers =
+            std::sync::Arc::new(HashMap::from([("content-type".into(), "video/mp4".into())]));
+        let me = media_entries(std::slice::from_ref(&ev));
+        assert!(!me[0].to_string().contains("bob:pw"), "{me:?}");
+
+        let body = StoredResponseBody {
+            body: r#"{"play":"https://carol:pw2@cdn.example/stream.m3u8"}"#.into(),
+            base64_encoded: false,
+        };
+        let mb = media_from_bodies(std::slice::from_ref(&ev), &|_| Some(body.clone()));
+        assert_eq!(mb.len(), 1);
+        assert!(!mb[0].to_string().contains("carol:pw2"), "{mb:?}");
     }
 }

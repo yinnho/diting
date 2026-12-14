@@ -1306,3 +1306,29 @@ async fn round46_flow_http_caps_multipart_parts_and_opt_u32_clamps() {
     .unwrap_err();
     assert!(err.contains("max 64"), "{err}");
 }
+
+#[tokio::test]
+async fn round64_substitute_blocks_expansion_bomb_and_transcript_rejects_extra_protocols() {
+    let mut vars = Map::new();
+    vars.insert("big".into(), Value::String("x".repeat(1024 * 1024)));
+    let bomb = Value::String("{{big}}".repeat(20));
+    let err = substitute(&bomb, &vars).unwrap_err();
+    assert!(err.contains("maximum expanded size"), "{err}");
+
+    let arr_bomb = Value::Array((0..20).map(|_| json!("{{big}}")).collect());
+    let err2 = substitute(&arr_bomb, &vars).unwrap_err();
+    assert!(err2.contains("maximum expanded size"), "{err2}");
+
+    for bad_proto in [
+        "unix:/tmp/sock",
+        "concatf:/etc/passwd",
+        "tee:out.mp4",
+        "async:foo",
+        "cache:foo",
+    ] {
+        let e = exec_transcript_frames_step(&json!({ "input": bad_proto }), &Map::new())
+            .await
+            .unwrap_err();
+        assert!(e.contains("protocol URI"), "{bad_proto} => {e}");
+    }
+}

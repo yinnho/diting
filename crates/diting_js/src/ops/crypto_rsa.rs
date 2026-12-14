@@ -105,6 +105,9 @@ fn public_flat(pk: &rsa::RsaPublicKey) -> Result<Vec<u8>, deno_error::JsErrorBox
 /// public key).
 pub(crate) const RSA_MIN_BITS: usize = 512;
 pub(crate) const RSA_MAX_BITS: usize = 16_384;
+/// Bound pure-Rust RSA prime generation to 4096 bits so untrusted JS cannot
+/// pin blocking-pool threads for minutes searching 8192/16384-bit primes.
+pub(crate) const RSA_MAX_GEN_BITS: usize = 4096;
 pub(crate) const RSA_TOO_SMALL: &str = "RSA modulus too small";
 /// Any PKCS#8 private / SPKI public RSA key Chrome 157 would refuse (malformed
 /// DER, trailing bytes, multi-prime, inconsistent n/e/d, CRT members that are
@@ -190,8 +193,10 @@ pub(crate) fn rsa_generate_flat(bits: u32, e: u32) -> Result<Vec<u8>, String> {
     if (bits as usize) < RSA_MIN_BITS {
         return Err(RSA_TOO_SMALL.to_string());
     }
-    if (bits as usize) > RSA_MAX_BITS {
-        return Err(RSA_KEY_INVALID.to_string());
+    if (bits as usize) > RSA_MAX_GEN_BITS {
+        return Err(format!(
+            "RSA key generation modulus {bits} exceeds the supported maximum of {RSA_MAX_GEN_BITS} bits"
+        ));
     }
     if e < 3 || (e & 1) == 0 {
         return Err("RSA public exponent must be an odd integer >= 3".to_string());
@@ -642,5 +647,22 @@ mod tests {
             (MAX_RSA_INT_SIG_BYTES as u32) + 1
         )
         .unwrap());
+    }
+
+    #[test]
+    fn round64_pbkdf2_combined_hmac_cap_and_rsa_gen_cap() {
+        assert!(
+            rsa_generate_flat(8192, 65537).is_err(),
+            "RSA keygen > 4096 bits must be rejected"
+        );
+        // 10_000_000 iterations * ceil(1024 / 20) = 5.2e8 HMAC ops > 10_000_000 cap.
+        assert!(
+            super::super::crypto_secret::pbkdf2_derive("SHA-1", b"pw", b"salt", 10_000_000, 1024)
+                .is_err(),
+            "PBKDF2 combined iterations*blocks bomb must be rejected"
+        );
+        assert!(
+            super::super::crypto_secret::pbkdf2_derive("SHA-256", b"pw", b"salt", 1000, 32).is_ok()
+        );
     }
 }

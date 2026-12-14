@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,24 @@ pub struct PluginSlot {
     pub last_exit_code: Mutex<Option<i32>>,
     pub last_error: Mutex<Option<String>>,
     restart_times: Mutex<Vec<Instant>>,
+    in_flight: AtomicUsize,
+}
+
+/// RAII guard tracking an active proxied or search request against a plugin so
+/// `reap_idle` never kills a plugin mid-request.
+pub struct InFlightGuard(Arc<PluginSlot>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl PluginSlot {
+    pub fn acquire_in_flight(self: &Arc<Self>) -> InFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlightGuard(Arc::clone(self))
+    }
 }
 
 fn exit_status_to_code(status: std::process::ExitStatus) -> Option<i32> {
@@ -173,6 +191,7 @@ impl PluginManager {
                 last_exit_code: Mutex::new(None),
                 last_error: Mutex::new(None),
                 restart_times: Mutex::new(Vec::new()),
+                in_flight: AtomicUsize::new(0),
             }));
         }
         Arc::new(Self { slots, host_url })
@@ -305,21 +324,30 @@ impl PluginManager {
 
         let _ = std::fs::create_dir_all(&slot.data_dir);
 
-        // Re-verify local binary containment and digest at spawn time to close
-        // TOCTOU symlink/binary-swap windows on OnDemand/restart launches.
-        if slot.spec.command_is_local {
-            if !super::manifest::path_stays_within_dir(&slot.spec.dir, &slot.spec.resolved_command)
-            {
+        // Re-verify local binary containment (fail-closed) and digest at spawn
+        // time on a blocking worker thread to close TOCTOU symlink/binary-swap
+        // windows without stalling the Tokio async executor.
+        let spawn_cmd = if slot.spec.command_is_local {
+            let Some(canon_cmd) = super::manifest::path_stays_within_dir_strict(
+                &slot.spec.dir,
+                &slot.spec.resolved_command,
+            ) else {
                 let msg = format!(
-                    "plugin '{}': command '{}' escaped plugin directory before spawn",
+                    "plugin '{}': command '{}' missing or escaped plugin directory before spawn",
                     slot.spec.manifest.id,
                     slot.spec.resolved_command.display()
                 );
                 *slot.last_error.lock().await = Some(msg.clone());
                 return Err(msg);
-            }
+            };
             if let Some(ref expected_hex) = slot.spec.binary_sha256_full {
-                match super::manifest::sha256_regular_hex(&slot.spec.resolved_command) {
+                let hash_path = canon_cmd.clone();
+                let hashed = tokio::task::spawn_blocking(move || {
+                    super::manifest::sha256_regular_hex(&hash_path)
+                })
+                .await
+                .map_err(|e| format!("plugin hash task failed: {e}"))?;
+                match hashed {
                     Ok(actual) if actual == *expected_hex => {}
                     Ok(_) => {
                         let msg = format!(
@@ -339,12 +367,15 @@ impl PluginManager {
                     }
                 }
             }
-        }
+            canon_cmd
+        } else {
+            slot.spec.resolved_command.clone()
+        };
 
         // Clear the host environment before spawning so master secrets
         // (`DITING_TOKEN`, `DITING_PROXY` credentials, cloud keys, etc.) never
         // leak into out-of-process plugins. Re-pass only a minimal safe allowlist.
-        let mut cmd = Command::new(&slot.spec.resolved_command);
+        let mut cmd = Command::new(&spawn_cmd);
         cmd.env_clear();
         for key in SAFE_ENV_ALLOWLIST {
             if let Ok(val) = std::env::var(key) {
@@ -443,12 +474,16 @@ impl PluginManager {
             if slot.spec.manifest.activation != ActivationMode::OnDemand {
                 continue;
             }
+            if slot.in_flight.load(Ordering::Acquire) > 0 {
+                continue;
+            }
             let idle_limit = Duration::from_secs(slot.spec.manifest.idle_timeout_secs);
             let mut st = slot.state.lock().await;
-            let should_stop = matches!(
-                &*st,
-                SlotState::Running { last_used, .. } if now.duration_since(*last_used) >= idle_limit
-            );
+            let should_stop = slot.in_flight.load(Ordering::Acquire) == 0
+                && matches!(
+                    &*st,
+                    SlotState::Running { last_used, .. } if now.duration_since(*last_used) >= idle_limit
+                );
             if should_stop {
                 if let SlotState::Running { port, child, .. } =
                     std::mem::replace(&mut *st, SlotState::Idle)
@@ -583,6 +618,11 @@ async fn probe_health(port: u16, token: &str, expected_id: &str) -> bool {
 }
 
 async fn stop_child(port: u16, token: &str, mut child: Child) -> Option<std::process::ExitStatus> {
+    // Never send `X-Diting-Plugin-Token` to `127.0.0.1:{port}` if the child
+    // already exited and another local process may have reused the port.
+    if let Ok(Some(status)) = child.try_wait() {
+        return Some(status);
+    }
     if let Ok(Ok(stream)) = tokio::time::timeout(
         Duration::from_millis(500),
         TcpStream::connect(("127.0.0.1", port)),

@@ -340,6 +340,33 @@ fn op_subtle_async_impl(info: *const v8::FunctionCallbackInfo) -> usize {
     });
     let fut = async move {
         use base64::Engine as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, OnceLock};
+        use tokio::sync::Semaphore;
+
+        // Bound concurrent and queued heavy WebCrypto jobs (RSA keygen / PBKDF2)
+        // so an untrusted page cannot saturate Tokio's global blocking pool.
+        const MAX_SUBTLE_CONCURRENCY: usize = 4;
+        const MAX_SUBTLE_PENDING: usize = 64;
+        static SUBTLE_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+        static SUBTLE_PENDING: AtomicUsize = AtomicUsize::new(0);
+        struct PendingGuard;
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                SUBTLE_PENDING.fetch_sub(1, Ordering::Release);
+            }
+        }
+        let prev = SUBTLE_PENDING.fetch_add(1, Ordering::AcqRel);
+        let _pending = PendingGuard;
+        if prev >= MAX_SUBTLE_PENDING {
+            return Err("too many concurrent WebCrypto operations".to_string());
+        }
+        let sem =
+            Arc::clone(SUBTLE_SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_SUBTLE_CONCURRENCY))));
+        let _permit = sem
+            .acquire_owned()
+            .await
+            .map_err(|_| "WebCrypto semaphore closed".to_string())?;
         let run = move || subtle_async_run(&kind, &hash, a, b, &bufs);
         let out = match tokio::runtime::Handle::try_current() {
             Ok(h) => h.spawn_blocking(run).await.map_err(|e| e.to_string())?,

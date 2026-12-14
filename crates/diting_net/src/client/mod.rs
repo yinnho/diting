@@ -17,7 +17,7 @@ mod observer;
 pub mod policy;
 pub(crate) mod routing;
 mod shared_pool;
-pub(crate) mod ssrf;
+pub mod ssrf;
 mod stealth;
 
 pub use cache::HttpCache;

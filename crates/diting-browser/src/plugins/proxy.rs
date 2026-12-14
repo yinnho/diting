@@ -1,7 +1,10 @@
 //! Streaming HTTP reverse proxy, introspection handlers (`GET /plugins`,
 //! `GET /plugins/:id/docs`), and search-provider dispatch for Diting plugins.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -11,7 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Bytes;
+use hyper::body::{Body as HttpBody, Bytes, Frame};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -19,8 +22,40 @@ use uuid::Uuid;
 
 use super::manifest::PluginRoute;
 use super::supervisor::{
-    PluginManager, PluginSlot, HDR_BYPASS_PLUGIN, HDR_HOST_TOKEN, HDR_PLUGIN_TOKEN,
+    InFlightGuard, PluginManager, PluginSlot, HDR_BYPASS_PLUGIN, HDR_HOST_TOKEN, HDR_PLUGIN_TOKEN,
 };
+
+/// Wraps a streamed plugin response body so a stalled upstream cannot hold open
+/// connections past `route.timeout_secs`, while keeping `InFlightGuard` alive
+/// until streaming finishes so `reap_idle` will not kill the plugin mid-response.
+struct DeadlineBody {
+    inner: hyper::body::Incoming,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    _in_flight: InFlightGuard,
+}
+
+impl HttpBody for DeadlineBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "plugin response body exceeded route timeout",
+            ))));
+        }
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(std::io::Error::other(err)))),
+        }
+    }
+}
 
 /// Axum middleware that intercepts requests matching a registered plugin route
 /// and streams them to the plugin process. Requests carrying both a valid
@@ -78,6 +113,7 @@ async fn forward_to_plugin(
     route: &PluginRoute,
     req: Request,
 ) -> Response {
+    let in_flight = slot.acquire_in_flight();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(route.timeout_secs);
     let timeout_resp = || {
         (
@@ -242,7 +278,14 @@ async fn forward_to_plugin(
             ] {
                 resp_parts.headers.remove(HeaderName::from_static(hop));
             }
-            Response::from_parts(resp_parts, Body::new(resp_body))
+            Response::from_parts(
+                resp_parts,
+                Body::new(DeadlineBody {
+                    inner: resp_body,
+                    sleep: Box::pin(tokio::time::sleep_until(deadline)),
+                    _in_flight: in_flight,
+                }),
+            )
         }
         Ok(Err(err)) => bad_gateway(&slot.spec.manifest.id, format!("upstream error: {err}")),
         Err(_) => timeout_resp(),
@@ -321,13 +364,14 @@ pub async fn plugin_docs_handler(
             .into_response();
     };
     const MAX_PLUGIN_DOCS_BYTES: u64 = 2 * 1024 * 1024;
-    if !super::manifest::path_stays_within_dir(&slot.spec.dir, path) {
+    let Some(canon_path) = super::manifest::path_stays_within_dir_strict(&slot.spec.dir, path)
+    else {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "plugin_docs_outside_dir", "plugin": id })),
         )
             .into_response();
-    }
+    };
     use tokio::io::AsyncReadExt as _;
     let mut open_opts = tokio::fs::OpenOptions::new();
     open_opts.read(true);
@@ -335,7 +379,7 @@ pub async fn plugin_docs_handler(
     {
         open_opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = match open_opts.open(path).await {
+    let file = match open_opts.open(&canon_path).await {
         Ok(f) => f,
         Err(err) => {
             return (
@@ -408,8 +452,16 @@ pub async fn search_via_plugin(
     let slot = mgr
         .find_search_provider(provider)
         .ok_or_else(|| format!("no plugin provides search engine '{provider}'"))?;
+    let _in_flight = slot.acquire_in_flight();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let port = mgr.ensure_running(&slot).await?;
+    let port = tokio::time::timeout_at(deadline, mgr.ensure_running(&slot))
+        .await
+        .map_err(|_| {
+            format!(
+                "plugin '{}' search startup timed out",
+                slot.spec.manifest.id
+            )
+        })??;
     let stream = tokio::time::timeout_at(deadline, TcpStream::connect(("127.0.0.1", port)))
         .await
         .map_err(|_| {

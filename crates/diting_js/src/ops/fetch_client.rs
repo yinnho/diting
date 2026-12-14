@@ -92,9 +92,25 @@ pub(super) fn build_request_client(
         .pool_max_idle_per_host(6)
         .tcp_keepalive(std::time::Duration::from_secs(30));
     if let Some(proxy) = proxy_url {
+        let parsed =
+            url::Url::parse(proxy).map_err(|_| "Invalid op_fetch_url proxy URL".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+            return Err(format!(
+                "Unsupported op_fetch_url proxy scheme '{}'",
+                parsed.scheme()
+            ));
+        }
         let p = diting_net::wire::Proxy::all(proxy)
-            .map_err(|e| format!("Invalid op_fetch_url proxy '{}': {}", proxy, e))?;
+            .map_err(|_| "Invalid op_fetch_url proxy configuration".to_string())?;
         builder = builder.proxy(p);
+    } else {
+        // Attach SsrfGuardResolver on every direct fallback client so DNS
+        // rebinding cannot bypass SSRF when no HttpClient is attached.
+        builder = builder.dns_resolver(std::sync::Arc::new(
+            diting_net::client::ssrf::SsrfGuardResolver::new(std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            )),
+        ));
     }
     builder
         .build()

@@ -346,9 +346,24 @@ impl Drm {
                 return Err("CREATE_DUMB failed".into());
             }
             handles[_b] = dumb.handle;
+            let mode_w = mode.hdisplay as u32;
+            let mode_h = mode.vdisplay as u32;
+            let cur_pitch_px = dumb.pitch as usize / 4;
+            let required_bytes = (cur_pitch_px as u64)
+                .checked_mul(mode_h as u64)
+                .and_then(|n| n.checked_mul(4));
+            if mode_w == 0
+                || mode_h == 0
+                || (dumb.pitch as u64) < (mode_w as u64).saturating_mul(4)
+                || required_bytes.is_none_or(|req| dumb.size < req)
+                || usize::try_from(dumb.size).is_err()
+            {
+                release_buffers(fd, &fb, &handles, &maps, map_len);
+                return Err("CREATE_DUMB returned invalid geometry or buffer size".into());
+            }
             let mut fb2 = drm_mode_fb_cmd2 {
-                width: mode.hdisplay as u32,
-                height: mode.vdisplay as u32,
+                width: mode_w,
+                height: mode_h,
                 pixel_format: DRM_FORMAT_XRGB8888,
                 ..Default::default()
             };
@@ -358,6 +373,8 @@ impl Drm {
                 release_buffers(fd, &fb, &handles, &maps, map_len);
                 return Err("ADDFB2 failed".into());
             }
+            // Record fb_id immediately so release_buffers removes it if MAP_DUMB/mmap fails.
+            fb[_b] = fb2.fb_id;
             let mut map = drm_mode_map_dumb {
                 handle: dumb.handle,
                 ..Default::default()
@@ -380,9 +397,8 @@ impl Drm {
                 release_buffers(fd, &fb, &handles, &maps, map_len);
                 return Err("mmap dumb failed".into());
             }
-            fb[_b] = fb2.fb_id;
             maps[_b] = m as *mut u32;
-            pitch_px = dumb.pitch as usize / 4;
+            pitch_px = cur_pitch_px;
             map_len = dumb.size as usize;
         }
         Ok(Drm {
@@ -463,18 +479,23 @@ impl Drm {
             }
             let n = n as usize;
             let mut off = 0usize;
+            const VBLANK_SIZE: usize = std::mem::size_of::<drm_event_vblank>();
             while off + 8 <= n {
-                let e = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(off) as *const drm_event_vblank)
-                };
-                let len = e.len as usize;
-                if len < 8 || off + len > n {
+                let typ = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+                let len = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+                if len < 8 || off.checked_add(len).is_none_or(|end| end > n) {
                     return;
                 }
-                if (e.typ == DRM_EVENT_FLIP_COMPLETE || e.typ == DRM_EVENT_VBLANK)
-                    && e.user_data == magic
+                if (typ == DRM_EVENT_FLIP_COMPLETE || typ == DRM_EVENT_VBLANK)
+                    && len >= VBLANK_SIZE
+                    && off + VBLANK_SIZE <= n
                 {
-                    return;
+                    let e = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(off) as *const drm_event_vblank)
+                    };
+                    if e.user_data == magic {
+                        return;
+                    }
                 }
                 off += len;
             }

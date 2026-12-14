@@ -7,24 +7,168 @@
 
 use super::{str_arg, substitute};
 use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 
-struct TempDirGuard(std::path::PathBuf);
+const MAX_TRANSCRIPT_SECS: u64 = 7_200;
+const MAX_TRANSCRIPT_FRAMES: usize = 20_000;
+const MAX_ASR_WAV_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TOOL_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOOL_STDERR_BYTES: usize = 4 * 1024 * 1024;
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(300);
+const HELPER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Private `0700` per-invocation temp directory (atomic `DirBuilder::create`,
+/// no predictable `/tmp` clobber or world-readable extracted media).
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn create(prefix: &str, op: &str) -> Result<Self, String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0..32u32 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = base.join(format!(
+                "{prefix}-{pid}-{:x}-{seq}-{attempt}",
+                crate::now_nanos()
+            ));
+            let mut db = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                db.mode(0o700);
+            }
+            match db.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{op}: tempdir: {e}")),
+            }
+        }
+        Err(format!("{op}: could not allocate unique private tempdir"))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-struct TempFileGuard(std::path::PathBuf);
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// Apply a minimal safe environment allowlist so host secrets (`DITING_TOKEN`,
+/// `DITING_PROXY`, cloud credentials) are never inherited by ffmpeg or helper binaries.
+fn apply_safe_tool_env(cmd: &mut tokio::process::Command) {
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "XDG_CACHE_HOME",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
     }
 }
 
-/// Reject ffmpeg flag injection (`-f ...`) and network/virtual-protocol URLs
-/// (`http://`, `concat:`, `subfile:`, etc.) so transcript steps only ever aim
-/// at a local file path.
+struct BoundedOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Run an external tool with `kill_on_drop(true)`, sanitized env, bounded
+/// stdout/stderr pipe readers, and a strict wall-clock timeout.
+async fn run_bounded_command(
+    cmd: &mut tokio::process::Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+    op: &str,
+    label: &str,
+) -> Result<BoundedOutput, String> {
+    apply_safe_tool_env(cmd);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{op}: {label} spawn: {e}"))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let read_pair = async {
+        let out_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = stdout {
+                let _ = r
+                    .take((max_stdout as u64).saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .await;
+            }
+            buf
+        };
+        let err_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = stderr {
+                let _ = r
+                    .take((max_stderr as u64).saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .await;
+            }
+            buf
+        };
+        let (out_buf, err_buf) = tokio::join!(out_fut, err_fut);
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("{op}: {label} wait: {e}"))?;
+        Ok::<BoundedOutput, String>(BoundedOutput {
+            status,
+            stdout: out_buf,
+            stderr: err_buf,
+        })
+    };
+    match tokio::time::timeout(timeout, read_pair).await {
+        Ok(res) => {
+            let out = res?;
+            if out.stdout.len() > max_stdout {
+                return Err(format!(
+                    "{op}: {label} stdout exceeded {max_stdout}-byte cap"
+                ));
+            }
+            if out.stderr.len() > max_stderr {
+                return Err(format!(
+                    "{op}: {label} stderr exceeded {max_stderr}-byte cap"
+                ));
+            }
+            Ok(out)
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(format!(
+                "{op}: {label} timed out after {}s",
+                timeout.as_secs()
+            ))
+        }
+    }
+}
+
+/// Reject ffmpeg flag injection (`-f ...`) and ANY protocol prefix (`foo:...`,
+/// `http://`, `concat:`, `unix:`, `tee:`, `async:`, `cache:`, etc.) before the
+/// first path separator (except a Windows drive letter `C:\` / `C:/`).
 fn validate_local_media_input(input: &str, op: &str) -> Result<(), String> {
     if input.is_empty() || input.contains('\0') {
         return Err(format!("{op}: invalid input path"));
@@ -32,20 +176,49 @@ fn validate_local_media_input(input: &str, op: &str) -> Result<(), String> {
     if input.starts_with('-') {
         return Err(format!("{op}: input path must not start with '-'"));
     }
-    let lower = input.to_ascii_lowercase();
-    if lower.contains("://")
-        || [
-            "concat:", "subfile:", "crypto:", "data:", "file:", "pipe:", "fd:", "tcp:", "udp:",
-            "rtp:", "rtmp:", "http:", "https:", "lavfi:",
-        ]
-        .iter()
-        .any(|p| lower.starts_with(p))
-    {
+    if input.contains("://") {
         return Err(format!(
             "{op}: input must be a local file path, not a protocol URI"
         ));
     }
+    // Reject any FFmpeg protocol specifier (`proto:...`) appearing before the
+    // first path separator, allowing only a single-letter Windows drive prefix.
+    let first_seg = input.split(['/', '\\']).next().unwrap_or("");
+    if let Some(colon) = first_seg.find(':') {
+        let is_win_drive =
+            colon == 1 && first_seg.as_bytes()[0].is_ascii_alphabetic() && first_seg.len() == 2;
+        if !is_win_drive {
+            return Err(format!(
+                "{op}: input must be a local file path, not a protocol URI"
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Canonicalize `input`, verify it is an existing regular file (never a FIFO,
+/// device like `/dev/zero`, or directory), and enforce optional `DITING_MEDIA_DIR`
+/// root confinement.
+fn resolve_local_media_file(input: &str, op: &str) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(Path::new(input))
+        .map_err(|e| format!("{op}: cannot resolve local media file {input:?}: {e}"))?;
+    let meta = std::fs::symlink_metadata(&canonical)
+        .map_err(|e| format!("{op}: cannot stat local media file {input:?}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{op}: input must be a regular file"));
+    }
+    if let Ok(root) = std::env::var("DITING_MEDIA_DIR") {
+        if !root.is_empty() {
+            let root_canon = std::fs::canonicalize(&root)
+                .map_err(|e| format!("{op}: invalid DITING_MEDIA_DIR {root:?}: {e}"))?;
+            if !canonical.starts_with(&root_canon) {
+                return Err(format!(
+                    "{op}: input path escapes DITING_MEDIA_DIR confinement"
+                ));
+            }
+        }
+    }
+    Ok(canonical)
 }
 
 fn validate_asr_lang(lang: &str) -> Result<(), String> {
@@ -92,9 +265,9 @@ pub(super) async fn exec_transcript_frames_step(
                 .into(),
         );
     }
-    let dir = std::env::temp_dir().join(format!("diting-transcript-{:x}", crate::now_nanos()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("transcript_frames: tempdir: {e}"))?;
-    let _dir_guard = TempDirGuard(dir.clone());
+    let media_path = resolve_local_media_file(&input, "transcript_frames")?;
+    let dir_guard = TempDirGuard::create("diting-transcript", "transcript_frames")?;
+    let dir = dir_guard.path().to_path_buf();
 
     // PTS is the timeline truth (#44's hard constraint), so sampling is
     // select-on-container-time (`t`, not frame-count — VFR-safe), and the
@@ -105,26 +278,38 @@ pub(super) async fn exec_transcript_frames_step(
     // written) and the numbering lies.
     let step = 1.0 / fps;
     let dir_pattern = dir.join("frame_%04d.jpg");
-    let ff = tokio::process::Command::new("ffmpeg")
+    let mut ff_cmd = tokio::process::Command::new("ffmpeg");
+    ff_cmd
         .arg("-hide_banner")
         .arg("-nostats")
         .arg("-loglevel")
         .arg("info")
+        .arg("-protocol_whitelist")
+        .arg("file")
         .arg("-y")
         .arg("-i")
-        .arg(&input)
+        .arg(&media_path)
+        .arg("-t")
+        .arg(MAX_TRANSCRIPT_SECS.to_string())
         .arg("-vf")
         .arg(format!(
             "select='isnan(prev_selected_t)+gte(t,prev_selected_t+{step})',scale={scale}:-1,showinfo"
         ))
         .arg("-fps_mode")
         .arg("vfr")
-        .arg(&dir_pattern)
-        .output()
-        .await
-        .map_err(|e| format!("transcript_frames: ffmpeg spawn: {e} (installed?)"))?;
+        .arg("-frames:v")
+        .arg(MAX_TRANSCRIPT_FRAMES.to_string())
+        .arg(&dir_pattern);
+    let ff = run_bounded_command(
+        &mut ff_cmd,
+        FFMPEG_TIMEOUT,
+        MAX_TOOL_STDERR_BYTES,
+        MAX_TOOL_STDERR_BYTES,
+        "transcript_frames",
+        "ffmpeg",
+    )
+    .await?;
     if !ff.status.success() {
-        let _ = std::fs::remove_dir_all(&dir);
         return Err(format!(
             "transcript_frames: ffmpeg failed: {}",
             String::from_utf8_lossy(&ff.stderr).trim()
@@ -180,16 +365,18 @@ pub(super) async fn exec_transcript_frames_step(
     // protocol between two fixed tools.
     let mut lines: Vec<Value> = Vec::with_capacity(frames.len());
     for chunk in frames.chunks(500) {
-        let out = tokio::process::Command::new(&ocr_bin)
-            .args(chunk)
-            .output()
-            .await
-            .map_err(|e| {
-                let _ = std::fs::remove_dir_all(&dir);
-                format!("transcript_frames: OCR helper spawn: {e} (DITING_OCR_BIN executable?)")
-            })?;
+        let mut ocr_cmd = tokio::process::Command::new(&ocr_bin);
+        ocr_cmd.args(chunk);
+        let out = run_bounded_command(
+            &mut ocr_cmd,
+            HELPER_TIMEOUT,
+            MAX_TOOL_STDOUT_BYTES,
+            MAX_TOOL_STDERR_BYTES,
+            "transcript_frames",
+            "OCR helper",
+        )
+        .await?;
         if !out.status.success() {
-            let _ = std::fs::remove_dir_all(&dir);
             return Err(format!(
                 "transcript_frames: OCR helper failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -247,30 +434,45 @@ pub(super) async fn exec_transcript_audio_step(
         );
     }
     let asr_bin = std::env::var("DITING_ASR_BIN").unwrap_or_else(|_| "whisper-cli".to_string());
-    let wav = std::env::temp_dir().join(format!("diting-asr-{:x}.wav", crate::now_nanos()));
-    let _wav_guard = TempFileGuard(wav.clone());
-    let ff = tokio::process::Command::new("ffmpeg")
+    let media_path = resolve_local_media_file(&input, "transcript_audio")?;
+    let dir_guard = TempDirGuard::create("diting-asr", "transcript_audio")?;
+    let wav = dir_guard.path().join("audio.wav");
+    let mut ff_cmd = tokio::process::Command::new("ffmpeg");
+    ff_cmd
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")
+        .arg("-protocol_whitelist")
+        .arg("file")
         .arg("-y")
         .arg("-i")
-        .arg(&input)
+        .arg(&media_path)
+        .arg("-t")
+        .arg(MAX_TRANSCRIPT_SECS.to_string())
         .arg("-ar")
         .arg("16000")
         .arg("-ac")
         .arg("1")
-        .arg(&wav)
-        .output()
-        .await
-        .map_err(|e| format!("transcript_audio: ffmpeg spawn: {e} (installed?)"))?;
+        .arg("-fs")
+        .arg(MAX_ASR_WAV_BYTES.to_string())
+        .arg(&wav);
+    let ff = run_bounded_command(
+        &mut ff_cmd,
+        FFMPEG_TIMEOUT,
+        MAX_TOOL_STDERR_BYTES,
+        MAX_TOOL_STDERR_BYTES,
+        "transcript_audio",
+        "ffmpeg",
+    )
+    .await?;
     if !ff.status.success() {
         return Err(format!(
             "transcript_audio: ffmpeg failed: {}",
             String::from_utf8_lossy(&ff.stderr).trim()
         ));
     }
-    let out = tokio::process::Command::new(&asr_bin)
+    let mut asr_cmd = tokio::process::Command::new(&asr_bin);
+    asr_cmd
         .arg("-m")
         .arg(&model)
         .arg("-l")
@@ -279,10 +481,16 @@ pub(super) async fn exec_transcript_audio_step(
         .arg(threads.to_string())
         .arg("--no-prints")
         .arg("-np")
-        .arg(&wav)
-        .output()
-        .await
-        .map_err(|e| format!("transcript_audio: ASR spawn: {e} (DITING_ASR_BIN executable?)"))?;
+        .arg(&wav);
+    let out = run_bounded_command(
+        &mut asr_cmd,
+        HELPER_TIMEOUT,
+        MAX_TOOL_STDOUT_BYTES,
+        MAX_TOOL_STDERR_BYTES,
+        "transcript_audio",
+        "ASR",
+    )
+    .await?;
     if !out.status.success() {
         return Err(format!(
             "transcript_audio: ASR failed: {}",

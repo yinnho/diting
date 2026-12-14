@@ -316,3 +316,25 @@ fn round49_section_for_hit_is_owner_scoped() {
         )
         .is_none());
 }
+
+#[test]
+fn round64_ephemeral_memory_store_creates_no_disk_file() {
+    let mem_path = std::path::Path::new(":memory:");
+    let existed_before = mem_path.exists();
+    let st = Store::open(mem_path).expect("in-memory store must open");
+    let (h, _) = st.record_fetch(
+        "owner",
+        "https://example.test/",
+        "T",
+        "hello",
+        "fast",
+        false,
+    );
+    assert!(!h.is_empty());
+    if !existed_before {
+        assert!(
+            !mem_path.exists(),
+            "Store::open(':memory:') must not create a literal ./:memory: file on disk"
+        );
+    }
+}

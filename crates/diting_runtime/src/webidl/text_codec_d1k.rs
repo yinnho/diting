@@ -773,7 +773,24 @@ unsafe extern "C" fn cb_ds_transformer(info: *const FunctionCallbackInfo) {
         return;
     };
     if !is_flush {
+        const MAX_DS_INPUT_BYTES: f64 = (64 * 1024 * 1024) as f64;
         let bytes = read_bytes_from_val(scope, args.get(0));
+        if let Some(state_arr) = ctx
+            .get_index(scope, 3)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            let prev = state_arr
+                .get_index(scope, 0)
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let next = prev + bytes.len() as f64;
+            if next > MAX_DS_INPUT_BYTES {
+                throw_type_error(scope, "DecompressionStream input exceeds maximum size.");
+                return;
+            }
+            let nv = v8::Number::new(scope, next);
+            state_arr.set_index(scope, 0, nv.into());
+        }
         let u8a = vec_to_u8_array(scope, &bytes);
         let len = parts_arr.length();
         parts_arr.set_index(scope, len, u8a.into());
@@ -832,19 +849,24 @@ unsafe extern "C" fn cb_ds_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let parts_arr = v8::Array::new(scope, 0);
+    let state_arr = v8::Array::new(scope, 1);
+    let zero = v8::Number::new(scope, 0.0);
+    state_arr.set_index(scope, 0, zero.into());
     let fmt_v = v8_str(scope, &fmt);
 
-    let t_ctx = v8::Array::new(scope, 3);
+    let t_ctx = v8::Array::new(scope, 4);
     let fv = v8::Boolean::new(scope, false);
     t_ctx.set_index(scope, 0, fv.into());
     t_ctx.set_index(scope, 1, fmt_v.into());
     t_ctx.set_index(scope, 2, parts_arr.into());
+    t_ctx.set_index(scope, 3, state_arr.into());
 
-    let f_ctx = v8::Array::new(scope, 3);
+    let f_ctx = v8::Array::new(scope, 4);
     let tv = v8::Boolean::new(scope, true);
     f_ctx.set_index(scope, 0, tv.into());
     f_ctx.set_index(scope, 1, fmt_v.into());
     f_ctx.set_index(scope, 2, parts_arr.into());
+    f_ctx.set_index(scope, 3, state_arr.into());
 
     let transformer = v8::Object::new(scope);
     let tf = mk_fn(scope, cb_ds_transformer, "transform", 1, t_ctx.into());

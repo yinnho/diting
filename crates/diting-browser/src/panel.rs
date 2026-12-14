@@ -257,10 +257,26 @@ mod on {
 
     /// 页在且非空才持屏。空文件不算——写页方是 tmp+rename 原子写，正常
     /// 不会出现半截；万一有，空页当「没页」处理，别拿白屏霸住屏。
+    /// 使用 O_NOFOLLOW + 常规文件校验 + 4 MiB 上限，避免符号链接/大文件 OOM。
     fn current_html(path: &str) -> Option<String> {
-        std::fs::read_to_string(path)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        const MAX_PANEL_HTML_BYTES: u64 = 4 * 1024 * 1024;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PANEL_HTML_BYTES {
+            return None;
+        }
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        file.take(MAX_PANEL_HTML_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() as u64 > MAX_PANEL_HTML_BYTES {
+            return None;
+        }
+        String::from_utf8(buf).ok().filter(|s| !s.trim().is_empty())
     }
 
     fn file_stamp(path: &str) -> Option<std::time::SystemTime> {
@@ -383,13 +399,15 @@ mod on {
     }
 
     /// 抢屏。term 让位有先后（它的让位动作和我们的取屏是两笔），
-    /// master busy / 屏幕节点未出都重试到拿到为止——不设上限：面板是
-    /// 唯一能把这页画上去的进程，等到了就是它的事。
-    async fn take_screen() -> Result<Drm, String> {
+    /// master busy / 屏幕节点未出都重试；若等待期间页文件已撤除则立即放弃。
+    async fn take_screen(path: &str) -> Result<Option<Drm>, String> {
         let mut logged = false;
         loop {
+            if current_html(path).is_none() {
+                return Ok(None);
+            }
             match Drm::open() {
-                Ok(d) => return Ok(d),
+                Ok(d) => return Ok(Some(d)),
                 Err(e) if e == "master busy" || e.contains("No such file") => {
                     if !logged {
                         tracing::info!("panel: waiting for the screen ({e})");
@@ -419,7 +437,9 @@ mod on {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 };
-                let mut drm = take_screen().await?;
+                let Some(mut drm) = take_screen(&path).await? else {
+                    continue;
+                };
                 let (w, h) = (drm.width, drm.height);
                 tracing::info!("panel: took the screen {w}x{h}");
                 if engine.is_none() {
@@ -436,31 +456,56 @@ mod on {
                     }
                 }
                 let page = &mut engine.as_mut().expect("engine built above").1;
-                load_html(page, w, h, &html).await?;
-                let mut cache = build_cache(page, w, h).await?;
+                if let Err(e) = load_html(page, w, h, &html).await {
+                    tracing::warn!("panel: load_html failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                }
+                let mut cache = match build_cache(page, w, h).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!("panel: build_cache failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                };
                 let mut scroll = 0f32;
                 let mut max = (cache.h as f32 - h as f32).max(0.0);
                 show(&mut drm, &cache, scroll);
-                drm.initial_modeset().map_err(|e| e.to_string())?;
+                if let Err(e) = drm.initial_modeset() {
+                    tracing::warn!("panel: initial_modeset failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                }
                 tracing::info!("panel: showing the page");
                 // 持屏内环：页没了 = 交屏；mtime 变了 = 重画；拖动滚、点链接走。
                 let mut seen = file_stamp(&path);
                 loop {
-                    if current_html(&path).is_none() {
+                    let now_stamp = file_stamp(&path);
+                    if now_stamp.is_none() {
                         tracing::info!("panel: page gone, releasing the screen");
                         break;
                     }
-                    let now_stamp = file_stamp(&path);
                     if now_stamp != seen {
                         seen = now_stamp;
-                        if let Some(html) = current_html(&path) {
-                            load_html(page, w, h, &html).await?;
-                            cache = build_cache(page, w, h).await?;
-                            scroll = 0.0;
-                            max = (cache.h as f32 - h as f32).max(0.0);
-                            show(&mut drm, &cache, scroll);
-                            drm.present();
-                            tracing::info!("panel: new page");
+                        let Some(html) = current_html(&path) else {
+                            tracing::info!("panel: page emptied, releasing the screen");
+                            break;
+                        };
+                        if let Err(e) = load_html(page, w, h, &html).await {
+                            tracing::warn!("panel: reload failed: {e}");
+                            continue;
+                        }
+                        match build_cache(page, w, h).await {
+                            Ok(c) => {
+                                cache = c;
+                                scroll = 0.0;
+                                max = (cache.h as f32 - h as f32).max(0.0);
+                                show(&mut drm, &cache, scroll);
+                                drm.present();
+                                tracing::info!("panel: new page");
+                            }
+                            Err(e) => tracing::warn!("panel: reload build_cache failed: {e}"),
                         }
                         continue;
                     }
@@ -486,15 +531,29 @@ mod on {
                             let expr = format!(
                                 "(function(){{var e=document.elementFromPoint({x},{y});if(!e||!e.closest)return '';var a=e.closest('a');return a&&a.href?a.href:'';}})()"
                             );
-                            let href = page.evaluate(&expr);
-                            if let Some(url) = href.as_str().filter(|s| s.starts_with("http")) {
-                                tracing::info!("panel: open {url}");
-                                if page.goto(url).await.is_ok() {
-                                    cache = build_cache(page, w, h).await?;
-                                    scroll = 0.0;
-                                    max = (cache.h as f32 - h as f32).max(0.0);
-                                    show(&mut drm, &cache, scroll);
-                                    drm.present();
+                            let href = page.evaluate_with_timeout(&expr, Duration::from_secs(3));
+                            if let Some(url) = href
+                                .as_str()
+                                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                            {
+                                if crate::rate::check_domain(url).is_ok()
+                                    && crate::robots::assert_allowed(url).await.is_ok()
+                                {
+                                    tracing::info!("panel: open {url}");
+                                    if page.goto(url).await.is_ok() {
+                                        match build_cache(page, w, h).await {
+                                            Ok(c) => {
+                                                cache = c;
+                                                scroll = 0.0;
+                                                max = (cache.h as f32 - h as f32).max(0.0);
+                                                show(&mut drm, &cache, scroll);
+                                                drm.present();
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!("panel: tap build_cache failed: {e}")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

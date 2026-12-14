@@ -355,6 +355,10 @@ pub(crate) fn op_subtle_aes_kw(
 /// ~600k iterations and derived keys are tens of bytes.
 pub(crate) const PBKDF2_MAX_ITERATIONS: u32 = 10_000_000;
 pub(crate) const PBKDF2_MAX_OUTPUT_BYTES: u32 = 1024 * 1024;
+/// Combined HMAC-operation ceiling (`iterations * ceil(length / hLen)`) so
+/// max iterations × max output cannot run 5e11 HMAC iterations and starve
+/// Tokio's blocking pool for hours.
+pub(crate) const PBKDF2_MAX_TOTAL_HMAC_OPS: u64 = 10_000_000;
 
 /// PBKDF2 key derivation with DoS guards. Split out from the op so the bounds
 /// are unit-testable without the `#[op2]` wrapper.
@@ -380,6 +384,20 @@ pub(crate) fn pbkdf2_derive(
             "PBKDF2 output length {length} bytes exceeds the supported maximum of {PBKDF2_MAX_OUTPUT_BYTES}"
         )));
     }
+    let h_len: u64 = match hash {
+        "SHA-1" => 20,
+        "SHA-256" => 32,
+        "SHA-384" => 48,
+        "SHA-512" => 64,
+        _ => return Err(crypto_err("unsupported PBKDF2 hash")),
+    };
+    let blocks = u64::from(length).div_ceil(h_len).max(1);
+    let total_hmacs = u64::from(iterations).saturating_mul(blocks);
+    if total_hmacs > PBKDF2_MAX_TOTAL_HMAC_OPS {
+        return Err(crypto_err(format!(
+            "PBKDF2 total work ({iterations} iterations × {blocks} blocks = {total_hmacs} HMAC ops) exceeds the supported maximum of {PBKDF2_MAX_TOTAL_HMAC_OPS}"
+        )));
+    }
     use pbkdf2::pbkdf2_hmac;
     let mut dk = vec![0u8; length as usize];
     match hash {
@@ -387,7 +405,7 @@ pub(crate) fn pbkdf2_derive(
         "SHA-256" => pbkdf2_hmac::<sha2::Sha256>(password, salt, iterations, &mut dk),
         "SHA-384" => pbkdf2_hmac::<sha2::Sha384>(password, salt, iterations, &mut dk),
         "SHA-512" => pbkdf2_hmac::<sha2::Sha512>(password, salt, iterations, &mut dk),
-        _ => return Err(crypto_err("unsupported PBKDF2 hash")),
+        _ => unreachable!(),
     }
     Ok(dk)
 }

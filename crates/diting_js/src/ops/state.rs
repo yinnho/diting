@@ -148,6 +148,7 @@ pub(crate) struct LiveFetchStream {
     pub(crate) aborted: tokio::sync::watch::Sender<bool>,
     pub(crate) recorded: std::sync::atomic::AtomicBool,
     pub(crate) bytes: tokio::sync::Mutex<Vec<u8>>,
+    pub(crate) received_bytes: std::sync::atomic::AtomicUsize,
     pub(crate) body_limit: usize,
     pub(crate) url: String,
     pub(crate) method: String,

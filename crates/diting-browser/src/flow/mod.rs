@@ -30,10 +30,13 @@ use tokio::sync::oneshot;
 /// workflow directory (issue #143, the ecosystem's consumption side).
 mod condition;
 mod resolve;
+mod subst;
 
 pub use resolve::{
     legacy_cwd_workflow_active, provision_workflow_dir, resolve_flow_doc, workflow_dir,
 };
+pub use subst::substitute;
+use subst::{estimate_value_bytes, json_interpolate, lookup_path, MAX_FLOW_VARS_BYTES};
 mod timing;
 use condition::{eval_condition, js_truthy, CONDITION_OPS};
 use timing::{with_timing, StepStarts};
@@ -129,153 +132,7 @@ pub fn recorded_to_flow(jsonl: &str) -> Value {
     Value::Object(doc)
 }
 
-// ---------------------------------------------------------------------------
-// {{var}} substitution
-// ---------------------------------------------------------------------------
-
-/// Dotted-path lookup into the vars map: `{{resp.json.access_token}}` walks
-/// object keys (and array indices) so a step can read one field off an
-/// earlier step's saved response. Any miss is `None` — the caller reports it
-/// as an unknown var, keeping the fail-loudly contract.
-pub(super) fn lookup_path<'a>(vars: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
-    let mut segments = path.split('.');
-    let root = segments.next()?;
-    let mut v = vars.get(root)?;
-    for seg in segments {
-        v = match v {
-            Value::Object(m) => m.get(seg)?,
-            Value::Array(a) => a.get(seg.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
-    }
-    Some(v)
-}
-
-/// Replace `{{name}}` placeholders in string values, recursively through
-/// objects and arrays. A placeholder may be the whole string or sit inside
-/// surrounding text, and the name may be a dotted path into saved results
-/// (see [`lookup_path`]). Unknown names are an error, not empty output — a
-/// flow referencing a missing var must fail loudly, at the step that needs it.
-///
-/// A placeholder that IS the whole string keeps the referenced value's type:
-/// `"value": "{{max_tries}}"` splices the number 3, not the string "3" —
-/// branch conditions compare values, and a text-forced "3" makes `at_most`
-/// error while `equals` silently reads false. Placeholders with text around
-/// them stay text semantics (same rule as [`json_interpolate`]).
-pub fn substitute(v: &Value, vars: &Map<String, Value>) -> Result<Value, String> {
-    substitute_depth(v, vars, 0)
-}
-
-fn substitute_depth(v: &Value, vars: &Map<String, Value>, depth: usize) -> Result<Value, String> {
-    if depth >= MAX_FLOW_JSON_DEPTH {
-        return Err("flow substitute exceeds maximum nesting depth".into());
-    }
-    match v {
-        Value::String(s) => {
-            if let Some(path) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
-                let path = path.trim();
-                if !path.is_empty() && !path.contains("{{") && !path.contains("}}") {
-                    return match lookup_path(vars, path) {
-                        Some(val) => Ok(val.clone()),
-                        None => Err(format!("unknown var '{path}' — pass it via vars")),
-                    };
-                }
-            }
-            let mut out = String::with_capacity(s.len());
-            let mut rest: &str = s;
-            loop {
-                let Some(start) = rest.find("{{") else {
-                    out.push_str(rest);
-                    break;
-                };
-                out.push_str(&rest[..start]);
-                let after = &rest[start + 2..];
-                let Some(end) = after.find("}}") else {
-                    return Err(format!("unterminated placeholder in {s:?}"));
-                };
-                let name = after[..end].trim();
-                let Some(val) = lookup_path(vars, name) else {
-                    return Err(format!("unknown var '{name}' — pass it via vars"));
-                };
-                match val {
-                    Value::String(t) => out.push_str(t),
-                    other => out.push_str(&other.to_string()),
-                }
-                rest = &after[end + 2..];
-            }
-            Ok(Value::String(out))
-        }
-        Value::Object(m) => {
-            let mut out = Map::with_capacity(m.len());
-            for (k, val) in m {
-                out.insert(k.clone(), substitute_depth(val, vars, depth + 1)?);
-            }
-            Ok(Value::Object(out))
-        }
-        Value::Array(a) => a
-            .iter()
-            .map(|x| substitute_depth(x, vars, depth + 1))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
-        other => Ok(other.clone()),
-    }
-}
-
-/// Whole-leaf interpolation for the http step's `json` arg: a string that is
-/// EXACTLY `{{path}}` is replaced by the referenced value — objects and
-/// arrays embed structurally, strings re-serialize with proper JSON escaping
-/// (an HTML article body full of quotes splices in as a legal string
-/// literal, where text substitution would corrupt the document). Partial
-/// placeholders inside longer strings are deliberately NOT expanded here —
-/// compose those in `body`, where plain text semantics are what you want.
-/// A whole-leaf placeholder whose path misses is an error, keeping the
-/// fail-loudly contract (sending the literal `{{...}}` text instead would
-/// be a silent-corruption bug).
-const MAX_FLOW_JSON_DEPTH: usize = 64;
-
-fn json_interpolate(v: &Value, vars: &Map<String, Value>) -> Result<Value, String> {
-    json_interpolate_depth(v, vars, 0)
-}
-
-fn json_interpolate_depth(
-    v: &Value,
-    vars: &Map<String, Value>,
-    depth: usize,
-) -> Result<Value, String> {
-    if depth >= MAX_FLOW_JSON_DEPTH {
-        return Err("flow json arg exceeds maximum nesting depth".into());
-    }
-    match v {
-        Value::String(s) => {
-            if let Some(path) = s.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
-                let path = path.trim();
-                if let Some(val) = lookup_path(vars, path) {
-                    return Ok(val.clone());
-                }
-                // A string like "{{a}} and {{b}}" is not a whole-leaf
-                // placeholder (strip leaves "{{" debris inside the path) —
-                // leave it alone; only a clean single path errors.
-                if !path.is_empty() && !path.contains("{{") && !path.contains("}}") {
-                    return Err(format!("unknown var '{path}' in json arg"));
-                }
-            }
-            Ok(v.clone())
-        }
-        Value::Object(m) => {
-            let mut out = Map::with_capacity(m.len());
-            for (k, x) in m {
-                out.insert(k.clone(), json_interpolate_depth(x, vars, depth + 1)?);
-            }
-            Ok(Value::Object(out))
-        }
-        Value::Array(a) => a
-            .iter()
-            .map(|x| json_interpolate_depth(x, vars, depth + 1))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
-        other => Ok(other.clone()),
-    }
-}
+// {{var}} substitution & whole-leaf JSON interpolation live in `subst.rs`.
 
 // ---------------------------------------------------------------------------
 // Workflow directory
@@ -738,8 +595,8 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
             url.scheme()
         ));
     }
-    validate_url(&url, diting_net::env_allows_private_network())
-        .map_err(|e| format!("http: {e}"))?;
+    let allow_private = diting_net::env_allows_private_network();
+    validate_url(&url, allow_private).map_err(|e| format!("http: {e}"))?;
 
     let use_proxy = text
         .get("use_proxy")
@@ -750,6 +607,13 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
     } else {
         None
     };
+    if !allow_private && (proxy.is_some() || crate::config::should_auto_proxy(url.as_str())) {
+        if let diting_net::client::ssrf::AutoProxyVet::Blocked(reason) =
+            diting_net::client::ssrf::pre_vet_auto_proxy_host(&url, false).await
+        {
+            return Err(format!("http: {reason}"));
+        }
+    }
     let mut client = HttpClient::with_full_options(
         std::sync::Arc::new(CookieJar::new()),
         proxy.as_deref(),
@@ -766,11 +630,17 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
     );
     req = req.timeout(step_timeout);
 
+    const MAX_HTTP_REQ_BODY: usize = 32 * 1024 * 1024;
     let mut content_type: Option<String> = None;
     if let Some(jv) = json_arg {
         let body_val = json_interpolate(&jv, vars).map_err(|e| format!("http: {e}"))?;
         let body_text =
             serde_json::to_string(&body_val).map_err(|e| format!("http: json body: {e}"))?;
+        if body_text.len() > MAX_HTTP_REQ_BODY {
+            return Err(format!(
+                "http: json body exceeds {MAX_HTTP_REQ_BODY}-byte cap"
+            ));
+        }
         content_type = Some("application/json".into());
         req = req.body(body_text);
     } else if let Some(parts) = text.get("multipart").and_then(|v| v.as_array()) {
@@ -846,6 +716,9 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
         content_type = Some(format!("multipart/form-data; boundary={boundary}"));
         req = req.body(body);
     } else if let Some(b) = text.get("body").and_then(|v| v.as_str()) {
+        if b.len() > MAX_HTTP_REQ_BODY {
+            return Err(format!("http: body exceeds {MAX_HTTP_REQ_BODY}-byte cap"));
+        }
         req = req.body(b.to_string());
     }
     if let Some(ct) = content_type {
@@ -926,7 +799,10 @@ async fn run_expect(
             "((document.body && document.body.innerText) || '').includes({})",
             literal(spec)?
         ),
-        "eval_truthy" => literal(spec)?,
+        "eval_truthy" => spec
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "eval_truthy expects a string".to_string())?,
         other => {
             return Err(format!(
                 "unknown check {other:?} (url_contains | selector | text_contains | eval_truthy)"
@@ -1471,6 +1347,31 @@ async fn run_flow_inner(
             // one field off step N-1's response" via {{name.json.field}}.
             // A save may shadow a declared var of the same name: the flow
             // author owns both namespaces and the later write wins.
+            let prev_bytes = vars
+                .get(name)
+                .map(|v| estimate_value_bytes(v, MAX_FLOW_VARS_BYTES))
+                .unwrap_or(0);
+            let cur_bytes = vars.values().fold(0usize, |acc, v| {
+                acc.saturating_add(estimate_value_bytes(v, MAX_FLOW_VARS_BYTES))
+            });
+            let new_bytes = estimate_value_bytes(&result, MAX_FLOW_VARS_BYTES);
+            if cur_bytes
+                .saturating_sub(prev_bytes)
+                .saturating_add(new_bytes)
+                > MAX_FLOW_VARS_BYTES
+            {
+                return fail_receipt(
+                    &mut mgr,
+                    &sid,
+                    pc,
+                    raw,
+                    format!("save {name:?}: flow vars exceed {MAX_FLOW_VARS_BYTES}-byte cap"),
+                    saved,
+                    &last_url,
+                    executed,
+                )
+                .await;
+            }
             vars.insert(name.to_string(), result.clone());
             saved.insert(name.to_string(), result);
         }
