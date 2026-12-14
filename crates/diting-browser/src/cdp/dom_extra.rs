@@ -121,8 +121,10 @@ if (ihDesc && ihDesc.set) {
       origSet.call(this, val);
       if (enabled && tr) {
         var stack = [this];
-        while (stack.length) {
+        var visited = 0;
+        while (stack.length && visited < 16384) {
           var cur = stack.pop();
+          visited++;
           if (cur !== this) recordForActiveSessions(cur, tr);
           if (cur.childNodes) {
             for (var i = 0; i < cur.childNodes.length; i++) stack.push(cur.childNodes[i]);
@@ -152,9 +154,14 @@ pub(super) async fn handle(
             let enable = boolean(params, "enable")?;
             let script = format!(
                 "{STACK_HOOK_JS}\
-                 globalThis.__diting_stack_enabled[{sid_lit}] = {enable};\
-                 if ({enable} && !globalThis.__diting_node_stacks[{sid_lit}]) {{\
-                     globalThis.__diting_node_stacks[{sid_lit}] = new WeakMap();\
+                 if ({enable}) {{\
+                     globalThis.__diting_stack_enabled[{sid_lit}] = true;\
+                     if (!globalThis.__diting_node_stacks[{sid_lit}]) {{\
+                         globalThis.__diting_node_stacks[{sid_lit}] = new WeakMap();\
+                     }}\
+                 }} else {{\
+                     delete globalThis.__diting_stack_enabled[{sid_lit}];\
+                     delete globalThis.__diting_node_stacks[{sid_lit}];\
                  }}\
                  true;"
             );

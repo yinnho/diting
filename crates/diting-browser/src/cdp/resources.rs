@@ -139,7 +139,7 @@ pub(super) async fn get_resource_tree(
                 var out = [];\
                 var seen = Object.create(null);\
                 function push(url, type, mime) {\
-                    if (!url || seen[url]) return; seen[url] = 1;\
+                    if (!url || seen[url] || out.length >= 4096) return; seen[url] = 1;\
                     out.push({ url: String(url), type: type, mimeType: mime });\
                 }\
                 var scripts = document.querySelectorAll('script[src]');\
@@ -175,6 +175,21 @@ pub(super) async fn get_resource_tree(
     ))
 }
 
+const MAX_HAR_B64_DECODE_BYTES: usize = 88 * 1024 * 1024;
+const MAX_SEARCH_MATCHES: usize = 4096;
+const MAX_SEARCH_LINE_BYTES: usize = 4096;
+
+fn truncate_search_line(line: &str) -> &str {
+    if line.len() <= MAX_SEARCH_LINE_BYTES {
+        return line;
+    }
+    let mut end = MAX_SEARCH_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
 fn decode_har_body(entry: &Value) -> Option<String> {
     let content = entry.get("response")?.get("content")?;
     let text = content.get("text")?.as_str()?;
@@ -183,6 +198,9 @@ fn decode_har_body(entry: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .is_some_and(|e| e.eq_ignore_ascii_case("base64"));
     if is_b64 {
+        if text.len() > MAX_HAR_B64_DECODE_BYTES {
+            return None;
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(text)
             .ok()?;
@@ -207,8 +225,11 @@ async fn search_lines(
                 var lines = ({body_lit}).split(/\\r?\\n/);\
                 var re = new RegExp({q_lit}, {flags});\
                 var out = [];\
-                for (var i = 0; i < lines.length; i++) {{\
-                    if (re.test(lines[i])) out.push({{ lineNumber: i, lineContent: lines[i] }});\
+                for (var i = 0; i < lines.length && out.length < {MAX_SEARCH_MATCHES}; i++) {{\
+                    if (re.test(lines[i])) {{\
+                        var lc = lines[i].length > {MAX_SEARCH_LINE_BYTES} ? lines[i].slice(0, {MAX_SEARCH_LINE_BYTES}) : lines[i];\
+                        out.push({{ lineNumber: i, lineContent: lc }});\
+                    }}\
                 }}\
                 return out;\
             }})()",
@@ -218,7 +239,7 @@ async fn search_lines(
             script,
             await_promise: false,
             return_by_value: true,
-            timeout_ms: None,
+            timeout_ms: Some(3000),
             reply,
         })
         .await
@@ -233,6 +254,9 @@ async fn search_lines(
     };
     let mut matches = Vec::new();
     for (idx, line) in body.lines().enumerate() {
+        if matches.len() >= MAX_SEARCH_MATCHES {
+            break;
+        }
         let hit = if case_sensitive {
             line.contains(query)
         } else {
@@ -241,7 +265,7 @@ async fn search_lines(
         if hit {
             matches.push(json!({
                 "lineNumber": idx,
-                "lineContent": line,
+                "lineContent": truncate_search_line(line),
             }));
         }
     }
@@ -311,4 +335,27 @@ pub(super) async fn search_in_resource(
     }
 
     Ok((json!({ "result": [] }), None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round55_search_line_truncation_is_utf8_safe_and_har_b64_is_capped() {
+        let utf8_line = "汉".repeat(MAX_SEARCH_LINE_BYTES);
+        let clipped = truncate_search_line(&utf8_line);
+        assert!(clipped.len() <= MAX_SEARCH_LINE_BYTES);
+        assert!(clipped.len() >= MAX_SEARCH_LINE_BYTES - 3);
+
+        let huge_har = json!({
+            "response": {
+                "content": {
+                    "encoding": "base64",
+                    "text": "A".repeat(MAX_HAR_B64_DECODE_BYTES + 1),
+                }
+            }
+        });
+        assert!(decode_har_body(&huge_har).is_none());
+    }
 }

@@ -233,9 +233,14 @@ pub(super) async fn handle_page(
   }}
   var buf = await this.arrayBuffer();
   var u8 = new Uint8Array(buf);
-  var s = '';
-  for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
-  return {{ uuid: uuid, b64: btoa(s) }};
+  if (u8.length > 64 * 1024 * 1024) {{
+    return {{ tooLarge: true }};
+  }}
+  var chunks = [];
+  for (var i = 0; i < u8.length; i += 32768) {{
+    chunks.push(String.fromCharCode.apply(null, u8.subarray(i, i + 32768)));
+  }}
+  return {{ uuid: uuid, b64: btoa(chunks.join('')) }};
 }}"#
             );
             let call_params = json!({
@@ -261,6 +266,13 @@ pub(super) async fn handle_page(
             {
                 return Err(Failure::from("Object id doesn't reference a Blob"));
             }
+            if res_val
+                .and_then(|v| v.get("tooLarge"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Err(Failure::from("Blob exceeds 64 MiB IO.resolveBlob limit"));
+            }
             let uuid = res_val
                 .and_then(|v| v.get("uuid"))
                 .and_then(Value::as_str)
@@ -271,6 +283,12 @@ pub(super) async fn handle_page(
                 .and_then(|v| v.get("b64"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            const MAX_RESOLVED_BLOB_B64: usize = 88 * 1024 * 1024;
+            const MAX_CONTEXT_BLOBS: usize = 256;
+            const MAX_CONTEXT_BLOB_BYTES: usize = 128 * 1024 * 1024;
+            if b64.len() > MAX_RESOLVED_BLOB_B64 {
+                return Err(Failure::from("Blob exceeds 64 MiB IO.resolveBlob limit"));
+            }
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
                 .unwrap_or_default();
@@ -280,7 +298,22 @@ pub(super) async fn handle_page(
                 let ctx = page_of(&guard, session)?.context.clone();
                 guard.context_blobs.entry(ctx).or_default().clone()
             };
-            streams.lock().await.insert(handle, (bytes, 0));
+            {
+                let mut map = streams.lock().await;
+                let existing_sz = map.get(&handle).map_or(0, |(b, _)| b.len());
+                let total_sz: usize = map.values().map(|(b, _)| b.len()).sum();
+                if (!map.contains_key(&handle) && map.len() >= MAX_CONTEXT_BLOBS)
+                    || total_sz
+                        .saturating_sub(existing_sz)
+                        .saturating_add(bytes.len())
+                        > MAX_CONTEXT_BLOB_BYTES
+                {
+                    return Err(Failure::from(
+                        "Too many or too large resolved blobs in context",
+                    ));
+                }
+                map.insert(handle, (bytes, 0));
+            }
             out.frames.push(ok(id, on, json!({ "uuid": uuid })));
             Ok(out)
         }
@@ -345,6 +378,7 @@ pub(super) async fn enable_audits_and_replay(hub: &SharedHub, session: &str, out
                     .audit_issues
                     .iter()
                     .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
+                    && page.audit_issues.len() < 256
                 {
                     page.audit_issues.push(issue);
                 }

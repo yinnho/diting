@@ -691,6 +691,11 @@ pub(super) fn network_frames(
                 "networkRequestId": wire_id,
             });
             if let Ok(mut logs) = page.log_entries.lock() {
+                const MAX_LOG_ENTRIES: usize = 2048;
+                if logs.len() >= MAX_LOG_ENTRIES {
+                    let drop_n = logs.len() - MAX_LOG_ENTRIES + 1;
+                    logs.drain(..drop_n);
+                }
                 logs.push(entry.clone());
             }
             Some(entry)

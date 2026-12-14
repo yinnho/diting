@@ -165,6 +165,9 @@ async fn ensure_attached_target(
                 && params.get("reason").and_then(Value::as_str) == Some("instrumentation")
                 && is_internal_script
             {
+                if suppress_resumed_sids.len() >= 4096 {
+                    suppress_resumed_sids.clear();
+                }
                 suppress_resumed_sids.insert(sid_key.clone());
                 let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
                 let wire = json!({

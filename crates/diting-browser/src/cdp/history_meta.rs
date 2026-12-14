@@ -31,6 +31,9 @@ pub(super) struct HistoryMeta {
 
 impl HistoryMeta {
     pub(super) fn record_typed_navigate(&mut self, url: &str) {
+        if self.typed_urls.len() >= 4096 && !self.typed_urls.contains(url) {
+            self.typed_urls.clear();
+        }
         self.typed_urls.insert(url.to_string());
         self.reset_active = false;
     }
