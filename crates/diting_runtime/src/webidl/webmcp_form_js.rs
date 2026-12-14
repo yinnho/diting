@@ -26,12 +26,14 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
 (function (core) {
   'use strict';
   const { g, P, MapC, SetC, WM, forDoc, fire, active, dex, trust, nameOk, setActive, emit,
-    describeTool, peers, visible, topOf, MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES } = core;
+    describeTool, peers, visible, topOf, later, MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES } = core;
   const stringify = g.JSON.stringify;
   const ArrIncludes = g.Array.prototype.includes;
   const StrSplit = g.String.prototype.split;
   const MAX_FORM_CONTROLS = 256;
-  const unknown = (m) => dex(`Failed to execute 'executeTool' on 'ModelContext': ${m}`, 'UnknownError');
+  const unknown = (m) => dex(`Failed to execute 'executeTool' on 'ModelContext': ${m}`, 'OperationError');
+  const dataErr = (m) => dex(`Failed to execute 'executeTool' on 'ModelContext': ${m}`, 'DataError');
+  const abortErr = (m, st) => dex(`Failed to execute 'executeTool' on 'ModelContext': ${m}`, 'AbortError', st);
   const norm = (s) => String(s).replace(/\s+/g, ' ').trim();
   const agent = new WM();
 
@@ -241,9 +243,17 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
       if (out.length >= MAX_TOOLS_PER_DOC) break;
       const name = f.getAttribute('toolname');
       const description = f.getAttribute('tooldescription');
-      if (name === null || description === null || !nameOk(name) || seen.has(name)) continue;
+      if (name === null || description === null || !nameOk(name)) continue;
+      if (st.rejected && st.rejected.has(f)) continue;
+      if (seen.has(name)) {
+        if (st.rejected) st.rejected.add(f);
+        continue;
+      }
       const owner = st.tools.get(name);
-      if (owner && owner.form !== f) continue;
+      if (owner && owner.form !== f) {
+        if (st.rejected) st.rejected.add(f);
+        continue;
+      }
       seen.add(name);
       const title = (f.getAttribute('tooltitle') || '').toWellFormed();
       const plan = planOf(f);
@@ -288,14 +298,20 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
       if (st.tools.has(w.name)) continue;
       if (st.tools.size >= MAX_TOOLS_PER_DOC) break;
       const rec = { state: st, name: w.name, description: w.description, title: w.title, annotations: undefined,
-        schema: w.schema, exposed: [], signal: undefined, form: w.form, sig: w.sig, execute: null };
+        schema: w.schema, exposed: [], signal: undefined, form: w.form, sig: w.sig, isDeclarative: true, execute: null };
       rec.execute = (args, opts) => execute(st, rec, args, opts);
       st.declared.set(w.form, rec);
       st.tools.set(w.name, rec);
       added.push(rec);
     }
     for (const [form, ex] of Array.from(st.pending)) {
-      if (!ex.responded && !form.isConnected) ex.cancel(unknown('the form was removed.'));
+      if (!ex.responded && !ex.ev && (!form.isConnected || !st.declared.has(form))) {
+        ex.cancel(abortErr('the declarative tool was unregistered.', st));
+        const tn = ex.toolName;
+        later(() => { if (active(st.doc)) fire(st, 'ToolCancelEvent', 'toolcancel', { toolName: tn }); });
+      } else if (!ex.responded && !form.isConnected) {
+        ex.cancel(abortErr('the form was removed.', st));
+      }
     }
     if (announceChanges && (removed.length || added.length)) announce(st, removed, added);
   };
@@ -306,13 +322,53 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
   const attach = (st) => {
     st.declared = new MapC();
     st.pending = new MapC();
+    st.rejected = new g.WeakSet();
+    st.watchedFrames = new g.WeakSet();
     st.eligible = eligible(st.doc);
     if (!st.eligible) return;
+    const attachFrameDoc = (el) => {
+      try {
+        const d = el && el._iframeDoc;
+        if (d && d !== st.doc) forDoc(d);
+      } catch (e) { /* cross-origin */ }
+    };
+    const watchFrame = (el) => {
+      if (!el || st.watchedFrames.has(el)) return;
+      st.watchedFrames.add(el);
+      attachFrameDoc(el);
+      try { el.addEventListener('load', () => attachFrameDoc(el)); } catch (e) { /* ignore */ }
+    };
+    try {
+      for (const f of st.doc.querySelectorAll('iframe, frame')) watchFrame(f);
+    } catch (e) { /* ignore */ }
     reconcile(st, false);
     const MO = g.MutationObserver;
     if (typeof MO !== 'function') return;
-    const mo = new MO(() => {
+    const mo = new MO((records) => {
       try {
+        if (records) {
+          for (const mr of records) {
+            if (st.rejected && mr.target) {
+              st.rejected.delete(mr.target);
+              if (typeof mr.target.closest === 'function') {
+                const anc = mr.target.closest('form');
+                if (anc) st.rejected.delete(anc);
+              }
+            }
+            if (mr.addedNodes) {
+              for (const n of mr.addedNodes) {
+                if (st.rejected) st.rejected.delete(n);
+                if (n && (n.localName === 'iframe' || n.localName === 'frame')) watchFrame(n);
+                if (n && typeof n.querySelectorAll === 'function') {
+                  if (st.rejected) {
+                    for (const cf of n.querySelectorAll('form[toolname]')) st.rejected.delete(cf);
+                  }
+                  for (const fr of n.querySelectorAll('iframe, frame')) watchFrame(fr);
+                }
+              }
+            }
+          }
+        }
         if (st.declared.size === 0 && st.pending.size === 0 && !st.doc.querySelector('form[toolname]')) return;
         reconcile(st, true);
       } catch (e) { /* a detached document */ }
@@ -379,7 +435,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
     const ops = [];
     for (const key of Object.keys(args)) {
       const e = plan.byName.get(key);
-      if (!e) throw unknown(`the form has no parameter '${key}'.`);
+      if (!e) throw dataErr(`the form has no parameter '${key}'.`);
       const v = args[key];
       const c = e.ctls[0];
       switch (e.kind) {
@@ -390,7 +446,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
         }
         case 'checkgroup': {
           const want = list(v, key);
-          for (const w of want) if (!e.ctls.some((x) => x.value === w)) throw unknown(`'${w}' is not an option of '${key}'.`);
+          for (const w of want) if (!e.ctls.some((x) => x.value === w)) throw dataErr(`'${w}' is not an option of '${key}'.`);
           ops.push(() => {
             const changed = [];
             for (const x of e.ctls) {
@@ -404,7 +460,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
         case 'radio': {
           const w = str(v, key);
           const target = e.ctls.find((x) => x.value === w);
-          if (!target) throw unknown(`'${w}' is not an option of '${key}'.`);
+          if (!target) throw dataErr(`'${w}' is not an option of '${key}'.`);
           ops.push(() => {
             if (target.checked) return false;
             target.checked = true;
@@ -415,7 +471,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
         case 'select': {
           const w = str(v, key);
           const opt = Array.from(c.options).find((o) => o.value === w);
-          if (!opt) throw unknown(`'${w}' is not an option of '${key}'.`);
+          if (!opt) throw dataErr(`'${w}' is not an option of '${key}'.`);
           ops.push(() => {
             if (opt.selected && c.value === w) return false;
             opt.selected = true;
@@ -426,7 +482,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
         case 'selectmulti': {
           const want = list(v, key);
           const opts = Array.from(c.options);
-          for (const w of want) if (!opts.some((o) => o.value === w)) throw unknown(`'${w}' is not an option of '${key}'.`);
+          for (const w of want) if (!opts.some((o) => o.value === w)) throw dataErr(`'${w}' is not an option of '${key}'.`);
           ops.push(() => {
             let changed = false;
             for (const o of opts) {
@@ -491,10 +547,10 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
       const changed = op();
       if (changed) for (const c of changed) fireInputChange(c);
     }
-    if (!active(doc) || !form.isConnected) throw dex('the form was detached.', 'InvalidStateError', st);
+    if (!active(doc) || !form.isConnected) throw abortErr('the form was detached.', st);
     const button = submitterOf(form);
     return new P((resolve, reject) => {
-      const ex = { form, button, navigated: false, settled: false, responded: false, respond: null, ev: null, driving: false, closed: false };
+      const ex = { form, button, toolName: rec.name, navigated: false, settled: false, responded: false, respond: null, ev: null, driving: false, closed: false };
       const signal = opts && opts.signal;
       const finish = () => {
         ex.closed = true;
@@ -538,7 +594,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
         agent.set(ev, ex);
         P.resolve().then(() => outcome(ev));
       };
-      ex.reset = () => { if (!ex.responded) ex.cancel(unknown('the form was reset.')); };
+      ex.reset = () => { if (!ex.responded) ex.cancel(abortErr('the form was reset.', st)); };
       doc.addEventListener('submit', ex.cap, true);
       form.addEventListener('reset', ex.reset);
       if (signal) signal.addEventListener('abort', () => ex.cancel(dex('The tool invocation was canceled.', 'AbortError', st)), { once: true });

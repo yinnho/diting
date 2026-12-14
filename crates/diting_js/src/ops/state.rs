@@ -430,6 +430,7 @@ pub struct JsState {
     /// navigation pipeline (stylesheet + script fetches); the JS fetch/XHR
     /// shims add their own entries locally in the resource clock.
     pub(crate) resource_timings: std::cell::RefCell<Vec<ResourceTimingRecord>>,
+    pub(crate) codecs: std::cell::RefCell<super::compression::CodecRegistry>,
     /// Viewport the layout pipeline should anchor the initial containing
     /// block to, published by the JS persona (`__diting_setPersona`) so
     /// getBoundingClientRect agrees with window.innerWidth/innerHeight.
@@ -862,6 +863,7 @@ impl JsState {
             #[cfg(feature = "screenshot")]
             shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             resource_timings: std::cell::RefCell::new(Vec::new()),
+            codecs: std::cell::RefCell::new(super::compression::CodecRegistry::default()),
         }
     }
 }

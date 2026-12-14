@@ -160,6 +160,9 @@ pub fn registrable_domain(host: &str) -> String {
     if unbracketed.parse::<std::net::IpAddr>().is_ok() {
         return h;
     }
+    if h == "localhost" || h.ends_with(".localhost") {
+        return "localhost".to_string();
+    }
     let labels: Vec<&str> = h.split('.').collect();
     let start = suffix_start(&labels);
     if start == 0 {

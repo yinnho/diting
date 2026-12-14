@@ -798,9 +798,12 @@ async fn websocket_send_buffers_while_connecting() {
                     let sent = 'no-throw';
                     try { ws.send('early-1'); } catch (e) { sent = 'throw:' + e.name; }
                     await new Promise((res) => { ws.onopen = res; ws.onerror = res; });
+                    const openState = ws.readyState;
                     ws.send('early-1');
                     ws.send('early-2');
-                    return { sent, state: ws.readyState, after: ws.bufferedAmount };
+                    const syncBuffered = ws.bufferedAmount;
+                    await new Promise((res) => setTimeout(res, 0));
+                    return { sent, state: openState, syncBuffered, after: ws.bufferedAmount };
                 }"#
             .replace("__PORT__", &port.to_string())
             .as_str(),
@@ -820,9 +823,14 @@ async fn websocket_send_buffers_while_connecting() {
     );
     assert_eq!(v["state"], serde_json::json!(1), "open resolved");
     assert_eq!(
+        v["syncBuffered"],
+        serde_json::json!(14),
+        "bufferedAmount increases synchronously on send()"
+    );
+    assert_eq!(
         v["after"],
         serde_json::json!(0),
-        "bufferedAmount resets after send"
+        "bufferedAmount drains asynchronously on next event-loop turn"
     );
 
     let got = server.await.unwrap();
@@ -1618,6 +1626,186 @@ async fn service_worker_registration_exposes_push_preload_and_sync_managers() {
             "psyncAfter": [],
             "notifsLen": 0,
             "notifErr": "TypeError",
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_compression_and_decompression_streams_all_formats() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const enc = new TextEncoder();
+                const dec = new TextDecoder();
+                const sample = 'hello streaming compression! '.repeat(64);
+                const bytes = enc.encode(sample);
+                const results = {};
+                for (const fmt of ['gzip', 'deflate', 'deflate-raw', 'brotli']) {
+                    const cs = new CompressionStream(fmt);
+                    const ds = new DecompressionStream(fmt);
+                    const w = cs.writable.getWriter();
+                    const piped = cs.readable.pipeThrough(ds);
+                    const r = piped.getReader();
+                    const writeDone = (async () => {
+                        await w.write(bytes.subarray(0, 500));
+                        await w.write(bytes.subarray(500));
+                        await w.close();
+                    })();
+                    const chunks = [];
+                    let total = 0;
+                    while (true) {
+                        const { value, done } = await r.read();
+                        if (done) break;
+                        chunks.push(value);
+                        total += value.byteLength;
+                    }
+                    await writeDone;
+                    const merged = new Uint8Array(total);
+                    let off = 0;
+                    for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+                    results[fmt] = dec.decode(merged) === sample;
+                }
+
+                // SharedArrayBuffer-backed view must reject with TypeError.
+                let sabErr = null;
+                try {
+                    const cs = new CompressionStream('gzip');
+                    const w = cs.writable.getWriter();
+                    const sab = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+                    await w.write(new Uint8Array(sab, 0, 8));
+                } catch (e) {
+                    sabErr = e && e.name;
+                }
+
+                // Trailing junk after valid gzip stream must reject DecompressionStream.
+                let junkErr = null;
+                try {
+                    const cs = new CompressionStream('gzip');
+                    const cw = cs.writable.getWriter();
+                    const cr = cs.readable.getReader();
+                    const cp = (async () => { await cw.write(enc.encode('hi')); await cw.close(); })();
+                    const outChunks = [];
+                    let n = 0;
+                    while (true) {
+                        const { value, done } = await cr.read();
+                        if (done) break;
+                        outChunks.push(value);
+                        n += value.byteLength;
+                    }
+                    await cp;
+                    const bad = new Uint8Array(n + 4);
+                    let p = 0;
+                    for (const c of outChunks) { bad.set(c, p); p += c.byteLength; }
+                    bad.set([1, 2, 3, 4], n);
+                    const ds = new DecompressionStream('gzip');
+                    const dw = ds.writable.getWriter();
+                    const dr = ds.readable.getReader();
+                    const wp = dw.write(bad).then(() => dw.close()).catch((e) => { junkErr = e && e.name; });
+                    try {
+                        while (!(await dr.read()).done) {}
+                    } catch (e) {
+                        junkErr = e && e.name;
+                    }
+                    await wp;
+                } catch (e) {
+                    junkErr = e && e.name;
+                }
+
+                const csDesc = Object.getOwnPropertyDescriptor(CompressionStream, 'prototype');
+                const dsDesc = Object.getOwnPropertyDescriptor(DecompressionStream, 'prototype');
+                return {
+                    results,
+                    sabErr,
+                    junkErr,
+                    protoLocked: csDesc.writable === false && dsDesc.writable === false,
+                };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "results": {
+                "gzip": true,
+                "deflate": true,
+                "deflate-raw": true,
+                "brotli": true,
+            },
+            "sabErr": "TypeError",
+            "junkErr": "TypeError",
+            "protoLocked": true,
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_webmcp_tool_interface_wait_and_validation() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.test/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const mc = document.modelContext;
+                mc.waitForToolsUntil(Promise.resolve());
+
+                let wsDescErr = null;
+                try {
+                    await mc.registerTool({ name: 'bad_ws', description: ' \t\n\r ', execute: () => 'x' });
+                } catch (e) { wsDescErr = e && e.name; }
+
+                let badOutSchemaErr = null;
+                try {
+                    await mc.registerTool({ name: 'bad_os', description: 'ok', outputSchema: [1, 2], execute: () => 'x' });
+                } catch (e) { badOutSchemaErr = e && e.name; }
+
+                const ac = new AbortController();
+                await mc.registerTool({
+                    name: 'calc',
+                    title: 'Calculator',
+                    description: 'Adds two numbers',
+                    inputSchema: { type: 'object', properties: { a: { type: 'number' } } },
+                    outputSchema: { type: 'object', properties: { sum: { type: 'number' } } },
+                    execute: ({ a }) => ({ sum: a + 1 }),
+                }, { signal: ac.signal });
+
+                const [stale] = await mc.getTools();
+                const isTool = stale instanceof Tool;
+                const metaOk = stale.name === 'calc'
+                    && stale.title === 'Calculator'
+                    && stale.description === 'Adds two numbers'
+                    && stale.outputSchema.properties.sum.type === 'number'
+                    && stale.annotations === null
+                    && stale.source === window;
+                const execRes = await mc.executeTool(stale, { a: 41 });
+
+                // Re-registration race: stale Tool must reject with NotFoundError.
+                ac.abort();
+                await mc.registerTool({ name: 'calc', description: 'replacement', execute: () => 'new' });
+                let raceErr = null;
+                try {
+                    await mc.executeTool(stale, {});
+                } catch (e) { raceErr = e && e.name; }
+
+                return { wsDescErr, badOutSchemaErr, isTool, metaOk, execRes, raceErr };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "wsDescErr": "InvalidStateError",
+            "badOutSchemaErr": "TypeError",
+            "isTool": true,
+            "metaOk": true,
+            "execRes": "{\"sum\":42}",
+            "raceErr": "NotFoundError",
         })
     );
 }

@@ -1463,3 +1463,50 @@ fn round62_secure_cookie_parent_domain_tossing_prefix_and_cdp_hardening() {
     let sanitized = cookie_header_value("bad=你好; sid=ascii_ok").expect("ASCII cookie kept");
     assert_eq!(sanitized.to_str().unwrap(), "sid=ascii_ok");
 }
+
+#[test]
+fn test_rfc6265_flexible_expires_ctl_nameless_and_localhost_domain() {
+    let jar = CookieJar::new();
+    let root = Url::parse("https://localhost/app").unwrap();
+    let sub = Url::parse("https://www1.localhost/app").unwrap();
+
+    // 1. Flexible RFC 6265 §5.1.1 Expires dates (including JS Date.toString() & 2-digit year).
+    jar.set_cookie("a=1; Expires=Mon Jan 01 2035 00:00:00 GMT+0000", &root);
+    jar.set_cookie("b=2; Expires=01-Jan-35 00:00:00 GMT", &root);
+    // Invalid calendar date (Feb 30) is ignored so cookie becomes session cookie rather than expired.
+    jar.set_cookie("c=3; Expires=30-Feb-2000 00:00:00 GMT", &root);
+    let hdr = jar.get_cookie_header(&root);
+    assert!(
+        hdr.contains("a=1"),
+        "JS Date.toString() Expires accepted: {hdr}"
+    );
+    assert!(hdr.contains("b=2"), "2-digit year Expires accepted: {hdr}");
+    assert!(hdr.contains("c=3"), "invalid Feb 30 Expires ignored: {hdr}");
+    // Past flexible Expires deletes existing cookie.
+    jar.set_cookie("a=x; Expires=Jan 01 1970 00:00:00 GMT", &root);
+    assert!(!jar.get_cookie_header(&root).contains("a=1"));
+
+    // 2. Full-line CTL check rejects control characters anywhere in the Set-Cookie line.
+    jar.set_cookie("bad_ctl=1; Path=/\x00x", &root);
+    jar.set_cookie("bad_del=1; Max-Age=60\x7f", &root);
+    jar.set_cookie_from_js("bad_js=1; Path=/\x0b", &root);
+    let hdr2 = jar.get_cookie_header(&root);
+    assert!(!hdr2.contains("bad_ctl"));
+    assert!(!hdr2.contains("bad_del"));
+    assert!(!hdr2.contains("bad_js"));
+
+    // 3. Nameless cookie round-trips without a leading '='.
+    jar.set_cookie("justvalue; Path=/", &root);
+    let hdr3 = jar.get_cookie_header(&root);
+    assert!(
+        hdr3.split("; ").any(|p| p == "justvalue"),
+        "nameless cookie must serialize without '=': {hdr3}"
+    );
+
+    // 4. Domain=localhost scopes across *.localhost while trailing dot remains host-only.
+    jar.set_cookie("loc=shared; Domain=localhost; Path=/", &root);
+    jar.set_cookie("dot=only; Domain=localhost.; Path=/", &root);
+    assert!(jar.get_cookie_header(&sub).contains("loc=shared"));
+    assert!(!jar.get_cookie_header(&sub).contains("dot=only"));
+    assert!(crate::site::is_same_site(&root, &sub));
+}

@@ -37,12 +37,22 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   const MAX_CONCURRENT_INVOCATIONS = 64;
   const MAX_IO_BYTES = 1024 * 1024;
   const later = (fn) => setTimeoutFn(fn, 0);
+  const winOfDoc = (d) => {
+    if (!d) return null;
+    const direct = d._win || d.defaultView || (d._iframeEl && d._iframeEl._iframeWin);
+    if (direct && typeof direct.DOMException === 'function') return direct;
+    const cd = d._creatorDoc;
+    if (cd && cd !== d) {
+      const cw = cd._win || cd.defaultView || (cd._iframeEl && cd._iframeEl._iframeWin);
+      if (cw && typeof cw.DOMException === 'function') return cw;
+    }
+    return null;
+  };
   const realmOf = (st) => {
     try {
       if (st && st.win && typeof st.win.DOMException === 'function') return st.win;
-      const d = st && st.doc;
-      const w = d && (d._win || d.defaultView || (d._iframeEl && d._iframeEl._iframeWin));
-      if (w && typeof w.DOMException === 'function') return w;
+      const w = winOfDoc(st && st.doc);
+      if (w) return w;
     } catch (e) { /* fall back to top realm */ }
     return g;
   };
@@ -56,8 +66,9 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   const docs = new WM();
   const winToState = new WM();
   const elToLastState = new WM();
+  const toolData = new WM();
   const live = new SetC();
-  const api = { ctor: null };
+  const api = { ctor: null, toolCtor: null };
   let forms = null;
   const cdp = { seq: 0, last: null, inv: new MapC() };
   const emit = (method, params) => {
@@ -200,7 +211,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       const st = {
         mc,
         doc,
-        win: (doc && (doc._win || doc.defaultView)) || (fe && fe._iframeWin) || g,
+        win: winOfDoc(doc) || (fe && fe._iframeWin) || g,
         tools: new MapC(),
         on: { __proto__: null },
         outgoing: new SetC(),
@@ -254,8 +265,52 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     const d = { name: rec.name, description: rec.description, frameId: frameIdOf(rec.state.doc), origin: originOf(rec.state.doc) };
     if (rec.title) d.title = rec.title;
     if (rec.schema !== undefined) d.inputSchema = parse(rec.schema);
+    if (rec.outputSchema !== undefined) d.outputSchema = parse(rec.outputSchema);
     if (rec.annotations !== undefined) d.annotations = { ...rec.annotations };
     return d;
+  };
+  const winFaceOf = (o) => {
+    recordWindow(o);
+    const fe = frameElOf(o.doc);
+    let w = o.doc.defaultView || g;
+    if (fe && typeof g.__diting_frameWindowFace === 'function') {
+      try { w = g.__diting_frameWindowFace(fe) || w; } catch (e) {}
+    }
+    if (w) winToState.set(w, o);
+    return w;
+  };
+  const makeToolObj = (rec, owner) => {
+    const proto = api.toolCtor ? api.toolCtor.prototype : g.Object.prototype;
+    const obj = g.Object.create(proto);
+    toolData.set(obj, { rec, owner, origin: originOf(owner.doc) });
+    return obj;
+  };
+  const needTool = (self) => {
+    const entry = toolData.get(self);
+    if (!entry) throw new TypeErr('Illegal invocation');
+    return entry;
+  };
+  api.toolGetters = {
+    name() { return needTool(this).rec.name; },
+    title() { return needTool(this).rec.title; },
+    description() { return needTool(this).rec.description; },
+    inputSchema() {
+      const r = needTool(this).rec;
+      return r.schema !== undefined ? parse(r.schema) : null;
+    },
+    outputSchema() {
+      const r = needTool(this).rec;
+      return r.outputSchema !== undefined ? parse(r.outputSchema) : null;
+    },
+    source() {
+      const e = needTool(this);
+      return active(e.owner.doc) ? winFaceOf(e.owner) : null;
+    },
+    origin() { return needTool(this).origin; },
+    annotations() {
+      const r = needTool(this).rec;
+      return r.annotations !== undefined ? { ...r.annotations } : null;
+    },
   };
   const notify = (owner, rec, kind) => {
     if (kind !== 'removed') rec._cdpSent = true;
@@ -295,12 +350,37 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     return s;
   };
 
+  const validateSchema = (val, field, what) => {
+    if (val === undefined) return undefined;
+    if (!isObj(val)) throw new TypeErr(`${what}: ${field} is not an object.`);
+    const serialized = stringify(val);
+    if (serialized === undefined) throw new TypeErr(`${what}: ${field} is not serializable.`);
+    const parsed = parse(serialized);
+    if (typeof parsed !== 'object' || parsed === null || g.Array.isArray(parsed)) {
+      throw new TypeErr(`${what}: ${field} must serialize to a JSON object.`);
+    }
+    return serialized;
+  };
+
+  api.waitForToolsUntil = function (promise) {
+    const st = need(this);
+    const what = "Failed to execute 'waitForToolsUntil' on 'ModelContext'";
+    if (arguments.length < 1) {
+      throw new TypeErr(`${what}: 1 argument required, but only 0 present.`);
+    }
+    if (!active(st.doc)) {
+      throw dex(`${what}: the document is not fully active.`, 'InvalidStateError', st);
+    }
+    checkPolicy(st, what);
+    P.resolve(promise).then(undefined, () => {});
+  };
+
   api.registerTool = function (tool, options) {
     try {
       const st = need(this);
       const what = "Failed to execute 'registerTool' on 'ModelContext'";
       checkPolicy(st, what);
-      if (!isObj(tool)) throw new TypeError(`${what}: parameter 1 is not of type 'ModelToolDefinition'.`);
+      if (!isObj(tool)) throw new TypeError(`${what}: parameter 1 is not of type 'ModelContextTool'.`);
       const rec = {
         state: st,
         description: dom(reqMember(tool, 'description')),
@@ -309,21 +389,20 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         annotations: convAnnotations(tool.annotations),
         execute: reqMember(tool, 'execute'),
         schema: undefined,
+        outputSchema: undefined,
         exposed: [],
         signal: undefined,
       };
       if (typeof rec.execute !== 'function') throw new TypeError(`${what}: execute is not a function.`);
-      if (tool.inputSchema !== undefined) {
-        if (!isObj(tool.inputSchema)) throw new TypeErr(`${what}: inputSchema is not an object.`);
-        rec.schema = stringify(tool.inputSchema);
-        if (rec.schema === undefined) throw new TypeErr(`${what}: inputSchema is not serializable.`);
-      }
-      const metaBytes = rec.name.length + rec.description.length + rec.title.length + (rec.schema ? rec.schema.length : 0);
+      rec.schema = validateSchema(tool.inputSchema, 'inputSchema', what);
+      rec.outputSchema = validateSchema(tool.outputSchema, 'outputSchema', what);
+      const metaBytes = rec.name.length + rec.description.length + rec.title.length
+        + (rec.schema ? rec.schema.length : 0) + (rec.outputSchema ? rec.outputSchema.length : 0);
       if (metaBytes > MAX_TOOL_META_BYTES) {
         throw new RangeErr(`${what}: tool metadata and schema exceed ${MAX_TOOL_META_BYTES} bytes.`);
       }
       if (options !== undefined && options !== null && !isObj(options)) {
-        throw new TypeErr(`${what}: parameter 2 is not of type 'RegisterToolOptions'.`);
+        throw new TypeErr(`${what}: parameter 2 is not of type 'ModelContextRegisterToolOptions'.`);
       }
       const signal = toSignal(options, what);
       const exposedTo = options && options.exposedTo !== undefined ? strSeq(options.exposedTo, 'exposedTo') : [];
@@ -345,6 +424,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
           try {
             if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError', st);
             if (!nameOk(rec.name)) throw dex(`${what}: invalid tool name '${rec.name}'.`, 'InvalidStateError', st);
+            if (/^[\t\n\f\r ]*$/.test(rec.description)) throw dex(`${what}: tool description cannot be empty or ASCII whitespace.`, 'InvalidStateError', st);
             if (st.tools.has(rec.name)) throw dex(`${what}: a tool named '${rec.name}' is already registered.`, 'InvalidStateError', st);
             if (st.tools.size >= MAX_TOOLS_PER_DOC) throw dex(`${what}: maximum registered tools per document (${MAX_TOOLS_PER_DOC}) exceeded.`, 'QuotaExceededError', st);
           } catch (e) { reject(e); return; }
@@ -388,30 +468,30 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         for (const o of peers(st)) {
           for (const rec of o.tools.values()) {
             if (!visible(rec, st, from)) continue;
-            const d = { name: rec.name, title: rec.title, description: rec.description };
-            if (rec.schema !== undefined) d.inputSchema = parse(rec.schema);
-            if (rec.annotations !== undefined) d.annotations = { ...rec.annotations };
-            recordWindow(o);
-            const fe = frameElOf(o.doc);
-            let w = o.doc.defaultView || g;
-            if (fe && typeof g.__diting_frameWindowFace === 'function') {
-              try { w = g.__diting_frameWindowFace(fe) || w; } catch (e) {}
-            }
-            if (w) winToState.set(w, o);
-            d.window = w;
-            d.origin = originOf(o.doc);
-            out.push(d);
+            winFaceOf(o);
+            out.push(makeToolObj(rec, o));
           }
         }
-        out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        out.sort((a, b) => {
+          const an = toolData.get(a).rec.name, bn = toolData.get(b).rec.name;
+          return an < bn ? -1 : an > bn ? 1 : 0;
+        });
         return out;
       });
     } catch (e) { return P.reject(e); }
   };
 
   const toJsonResult = (v) => {
-    const s = typeof v === 'string' ? v : stringify(v);
-    if (s === undefined) return null;
+    if (v === undefined) return null;
+    if (typeof v === 'string') {
+      if (v.length > MAX_IO_BYTES) throw new RangeErr('Tool output exceeds maximum size.');
+      return v;
+    }
+    if (typeof v === 'symbol' || typeof v === 'function') {
+      throw new TypeErr('Tool output is not serializable.');
+    }
+    const s = stringify(v);
+    if (s === undefined) throw new TypeErr('Tool output is not serializable.');
     if (s.length > MAX_IO_BYTES) throw new RangeErr('Tool output exceeds maximum size.');
     return s;
   };
@@ -421,17 +501,12 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       const st = need(this);
       const what = "Failed to execute 'executeTool' on 'ModelContext'";
       checkPolicy(st, what);
-      if (!isObj(tool)) throw new TypeError(`${what}: parameter 1 is not of type 'RegisteredTool'.`);
-      const name = dom(reqMember(tool, 'name'));
-      dom(reqMember(tool, 'description'));
-      const origin = dom(reqMember(tool, 'origin'));
-      const win = reqMember(tool, 'window');
-      // Opaque origins serialize to "null" and lose their identity, so a tool
-      // whose origin is not a parseable tuple origin can never be targeted.
-      let tupleOrigin = false;
-      try { tupleOrigin = new URLC(origin).origin !== 'null'; } catch (e) { /* not a URL */ }
-      if (!tupleOrigin) throw dex(`${what}: the tool origin is opaque and cannot be executed.`, 'NotSupportedError', st);
-      if (!isObj(win)) throw new TypeErr(`${what}: window is not a Window.`);
+      const entry = isObj(tool) ? toolData.get(tool) : null;
+      if (!entry) throw new TypeError(`${what}: parameter 1 is not of type 'Tool'.`);
+      const rec = entry.rec;
+      const tst = entry.owner;
+      const name = rec.name;
+      const origin = entry.origin;
       let argText = '{}';
       if (input !== undefined) {
         if (!isObj(input)) throw new TypeErr(`${what}: parameter 2 is not an object.`);
@@ -447,17 +522,22 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       if (cdp.inv.size >= MAX_CONCURRENT_INVOCATIONS) {
         throw dex(`${what}: maximum concurrent tool invocations (${MAX_CONCURRENT_INVOCATIONS}) exceeded.`, 'QuotaExceededError', st);
       }
-      const unknown = (m) => dex(`${what}: ${m}`, 'UnknownError', st);
-      const tst = stateForWindow(win);
-      if (tst) {
-        const tfe = frameElOf(tst.doc);
-        if (tst.detached || (tfe && tfe.isConnected === false)) {
-          throw dex(`${what}: the tool's frame is detached.`, 'InvalidStateError', st);
+      const opErr = (m) => dex(`${what}: ${m}`, 'OperationError', st);
+      const tfe = frameElOf(tst.doc);
+      if (tst.detached || (tfe && tfe.isConnected === false)) {
+        throw dex(`${what}: the tool's frame is detached.`, 'InvalidStateError', st);
+      }
+      if (!sameTree(st.doc, tst.doc) || !active(tst.doc)) {
+        throw dex(`${what}: the tool is not available.`, 'InvalidStateError', st);
+      }
+      if (tst.tools.get(name) !== rec) throw dex(`${what}: no such tool.`, 'NotFoundError', st);
+      if (tst !== st) {
+        let tupleOrigin = false;
+        try { tupleOrigin = new URLC(origin).origin !== 'null'; } catch (e) { /* not a URL */ }
+        if (!tupleOrigin || originOf(tst.doc) !== origin || !visible(rec, st, true)) {
+          throw opErr('no such tool.');
         }
       }
-      if (!tst || !sameTree(st.doc, tst.doc) || !active(tst.doc)) throw unknown('the tool is not available.');
-      const rec = tst.tools.get(name);
-      if (!rec || originOf(tst.doc) !== origin || !visible(rec, st, true)) throw unknown('no such tool.');
 
       const ctrl = new AbortCtrl();
       const invocationId = `inv-${++cdp.seq}`;
@@ -466,7 +546,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         let settled = false;
         const inv = {
           onCallerUnload: () => cancelNow(dex('The caller document was unloaded.', 'AbortError', st)),
-          onTargetUnload: () => done(reject, unknown('the tool document was unloaded.'), 'Error', { errorText: 'the tool document was unloaded' }),
+          onTargetUnload: () => done(reject, dex(`${what}: the tool document was unloaded.`, 'AbortError', st), 'Canceled', {}),
         };
         const cleanupInv = () => {
           st.outgoing.delete(inv);
@@ -507,16 +587,34 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         try {
           ret = rec.execute(args, { signal: ctrl.signal });
         } catch (e) {
-          done(reject, unknown('the tool threw an exception.'), 'Error', { errorText: 'the tool threw an exception' });
+          if (!active(tst.doc)) {
+            done(reject, dex(`${what}: the tool document was detached.`, 'AbortError', st), 'Canceled', {});
+            return;
+          }
+          const rDomEx = realmOf(st).DOMException || g.DOMException;
+          const isDom = e instanceof g.DOMException || e instanceof rDomEx;
+          const errOut = rec.isDeclarative && isDom && (e.name === 'DataError' || e.name === 'AbortError' || e.name === 'InvalidStateError' || e.name === 'OperationError')
+            ? dex(e.message, e.name, st) : opErr('the tool threw an exception.');
+          done(reject, errOut, 'Error', { errorText: 'the tool threw an exception' });
           return;
         }
-        if (!active(tst.doc)) { done(reject, unknown('the tool document was detached.'), 'Error', { errorText: 'the tool document was detached' }); return; }
+        if (!active(tst.doc)) { done(reject, dex(`${what}: the tool document was detached.`, 'AbortError', st), 'Canceled', {}); return; }
         fire(tst, 'ToolActivatedEvent', 'toolactivated', { toolName: name });
         P.resolve(ret).then((v) => {
           let text;
-          try { text = toJsonResult(v); } catch (e) { done(reject, unknown('the tool result is not serializable.'), 'Error', { errorText: 'the tool result is not serializable' }); return; }
+          try { text = toJsonResult(v); } catch (e) { done(reject, opErr('the tool result is not serializable.'), 'Error', { errorText: 'the tool result is not serializable' }); return; }
           done(resolve, text, 'Completed', { output: text });
-        }, () => done(reject, unknown('the tool rejected.'), 'Error', { errorText: 'the tool rejected' }));
+        }, (e) => {
+          if (!active(tst.doc)) {
+            done(reject, dex(`${what}: the tool document was detached.`, 'AbortError', st), 'Canceled', {});
+            return;
+          }
+          const rDomEx = realmOf(st).DOMException || g.DOMException;
+          const isDom = e instanceof g.DOMException || e instanceof rDomEx;
+          const errOut = rec.isDeclarative && isDom && (e.name === 'DataError' || e.name === 'AbortError' || e.name === 'InvalidStateError' || e.name === 'OperationError')
+            ? dex(e.message, e.name, st) : opErr('the tool rejected.');
+          done(reject, errOut, 'Error', { errorText: 'the tool rejected' });
+        });
       });
     } catch (e) { return P.reject(e); }
   };
@@ -571,8 +669,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         const rec = o.tools.get(toolName);
         if (!rec) continue;
         cdp.last = null;
-        const win = o.doc.defaultView || g;
-        const p = api.executeTool.call(o.mc, { name: rec.name, description: rec.description, origin: originOf(o.doc), window: win }, input);
+        const p = api.executeTool.call(o.mc, makeToolObj(rec, o), input);
         p.then(undefined, () => {});
         if (cdp.last === null) throw new ErrC('The tool could not be invoked');
         return cdp.last;
@@ -603,7 +700,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   });
 
   forms = formsFactory({ g, P, MapC, SetC, WM, forDoc, fire, active, dex, trust, nameOk, setActive, emit,
-    describeTool, peers, visible, topOf, MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES });
+    describeTool, peers, visible, topOf, later, MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES });
   api.submitEvent = forms.submitEvent;
 
   api.docGetter = function () {

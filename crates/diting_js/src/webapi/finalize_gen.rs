@@ -3497,6 +3497,7 @@ const LIFT_RO: &[PropListSpec] = &[
     pl("AbortController", &["signal"]),
     pl("MessageChannel", &["port1", "port2"]),
     pl("TransformStream", &["readable", "writable"]),
+    pl("CompressionStream", &["readable", "writable"]),
     pl("DecompressionStream", &["readable", "writable"]),
     pl("Blob", &["size", "type"]),
     pl("File", &["name", "lastModified"]),

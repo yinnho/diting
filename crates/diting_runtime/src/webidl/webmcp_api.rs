@@ -15,7 +15,7 @@ use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::notification_api::call_event_state_trusted;
-use super::value_families::{build_sub_iface, define_method_on, seal_iface};
+use super::value_families::{build_iface, build_sub_iface, define_method_on, seal_iface};
 use super::webmcp_form_js::WEBMCP_FORMS_JS;
 use super::webmcp_js::WEBMCP_HELPERS_JS;
 use crate::webmcp::{normalize_secure_origin, validate_tool_name};
@@ -298,7 +298,12 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let ck = v8::String::new(scope, "ctor").unwrap();
     api.set(scope, ck.into(), ctor_obj.into());
 
-    for (name, len) in [("registerTool", 1), ("getTools", 0), ("executeTool", 1)] {
+    for (name, len) in [
+        ("registerTool", 1),
+        ("waitForToolsUntil", 1),
+        ("getTools", 0),
+        ("executeTool", 1),
+    ] {
         let k = v8::String::new(scope, name).unwrap();
         let Some(f) = api.get(scope, k.into()) else {
             continue;
@@ -329,6 +334,35 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         }
     }
     seal_iface(scope, ctor_obj, proto);
+
+    // `[Exposed=Window, SecureContext] interface Tool`.
+    if let Some((tool_ctor, tool_proto)) = build_iface(scope, global, "Tool", 0, cb_mc_ctor, None) {
+        let tk = v8::String::new(scope, "toolCtor").unwrap();
+        api.set(scope, tk.into(), tool_ctor.into());
+        if let Some(tgetters) = get_obj(scope, api, "toolGetters") {
+            for attr in [
+                "name",
+                "title",
+                "description",
+                "inputSchema",
+                "outputSchema",
+                "source",
+                "origin",
+                "annotations",
+            ] {
+                let ak = v8::String::new(scope, attr).unwrap();
+                let Some(f) = tgetters.get(scope, ak.into()) else {
+                    continue;
+                };
+                let slot = helper_slot(scope, global, f);
+                let fname = format!("get {attr}");
+                let getter = make_native_fn(scope, cb_mc_call, &fname, 0, Some(slot));
+                let key: Local<Name> = ak.into();
+                define_accessor(scope, &h, tool_proto, key, getter, None, true, true);
+            }
+        }
+        seal_iface(scope, tool_ctor, tool_proto);
+    }
 
     // `SubmitEvent` is (re)defined later in the install order; its two members
     // are attached by `install_webmcp_submit_event` once it exists.

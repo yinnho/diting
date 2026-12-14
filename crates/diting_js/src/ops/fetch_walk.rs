@@ -595,7 +595,7 @@ pub(crate) async fn fetch_url_walk(
                             );
                             for val in resp.headers().get_all(diting_net::wire::header::SET_COOKIE)
                             {
-                                if let Ok(s) = val.to_str() {
+                                if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
                                     jar.set_cookie_in_context(s, &parsed_url, &send_ctx, "http");
                                 }
                             }

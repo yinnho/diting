@@ -27,7 +27,7 @@ use super::ops::SharedState;
 /// Sockets a single page realm may hold. A page that leaks sockets (or
 /// `close()`s during CONNECTING, where the IO task lingers up to the connect
 /// timeout) hits this instead of growing without bound.
-const WS_SOCKET_CAP: usize = 8;
+const WS_SOCKET_CAP: usize = 64;
 /// Inbound messages buffered per socket before the IO task gives up. The JS
 /// pump drains via `op_ws_next_message`; a page that never pumps must not
 /// turn the channel into unbounded memory.
@@ -166,6 +166,7 @@ struct WsConnectJob {
     host: String,
     port: u16,
     tls: bool,
+    ignore_cert_errors: bool,
     allow_private: bool,
     proxy_url: Option<String>,
     request: http::Request<()>,
@@ -468,7 +469,8 @@ impl WsConnectJob {
                 };
                 return if self.tls {
                     Ok(WsStream::Tls(Box::new(
-                        tls_upgrade(stream.into_inner(), dial_host).await?,
+                        tls_upgrade(stream.into_inner(), dial_host, !self.ignore_cert_errors)
+                            .await?,
                     )))
                 } else {
                     Ok(WsStream::Plain(stream.into_inner()))
@@ -531,7 +533,9 @@ impl WsConnectJob {
         };
         let _ = tcp.set_nodelay(true);
         if self.tls {
-            Ok(WsStream::Tls(Box::new(tls_upgrade(tcp, dial_host).await?)))
+            Ok(WsStream::Tls(Box::new(
+                tls_upgrade(tcp, dial_host, !self.ignore_cert_errors).await?,
+            )))
         } else {
             Ok(WsStream::Plain(tcp))
         }
@@ -585,7 +589,7 @@ impl WsConnectJob {
         let tcp = rd.unsplit(wr);
         if self.tls {
             Ok(WsStream::Tls(Box::new(
-                tls_upgrade(tcp, self.dial_host()).await?,
+                tls_upgrade(tcp, self.dial_host(), !self.ignore_cert_errors).await?,
             )))
         } else {
             Ok(WsStream::Plain(tcp))
@@ -614,7 +618,7 @@ impl WsConnectJob {
             if let (Some(jar), Some(turl)) = (&self.cookie_jar, &self.translated_url) {
                 let send_ctx = diting_net::cookies::SendContext::subresource(self.cross_site);
                 for val in resp.headers().get_all("set-cookie") {
-                    if let Ok(s) = val.to_str() {
+                    if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
                         jar.set_cookie_in_context(s, turl, &send_ctx, "http");
                     }
                 }
@@ -741,14 +745,17 @@ impl WsConnectJob {
                             tokio_tungstenite::tungstenite::Message::Binary(b.into())
                         }
                         Some(WsOutbound::Close(code, reason)) => {
+                            let frame = if code == 0 {
+                                None
+                            } else {
+                                Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: code.into(),
+                                    reason: reason.into(),
+                                })
+                            };
                             let _ = tokio::time::timeout(
                                 WS_WRITE_TIMEOUT,
-                                ws.send(tokio_tungstenite::tungstenite::Message::Close(Some(
-                                    tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                                        code: code.into(),
-                                        reason: reason.into(),
-                                    },
-                                ))),
+                                ws.send(tokio_tungstenite::tungstenite::Message::Close(frame)),
                             )
                             .await;
                             let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws.flush()).await;
@@ -832,8 +839,9 @@ impl WsConnectJob {
 async fn tls_upgrade(
     tcp: TcpStream,
     host: &str,
+    verify_certs: bool,
 ) -> Result<diting_net::wire::tls::SslStream<TcpStream>, String> {
-    diting_net::wire::tls::connect_stream(tcp, host)
+    diting_net::wire::tls::connect_stream_with_verify(tcp, host, verify_certs)
         .await
         .map_err(|e| format!("TLS handshake with '{host}' failed: {e}"))
 }
@@ -950,40 +958,42 @@ pub(crate) async fn op_ws_open_body(
     // a handshake through the proxy tunnel or to a variant-table domain
     // carries the international variant
     // (diting_net::client::INTERNATIONAL_LANGUAGE) unless explicitly pinned.
-    let (ua, accept_language, extra_headers, allow_private, proxy_url) = match &http_client {
-        Some(c) => {
-            let mut lang = c.accept_language.read().await.clone();
-            let via_proxy = c.proxy_url().is_some()
-                || (diting_env::env_knobs::proxy_from_env().is_some()
-                    && diting_env::env_knobs::should_auto_proxy(parsed.as_str()));
-            if diting_net::client::wants_international_language(parsed.as_str(), via_proxy)
-                && !c.lang_pinned.load(Ordering::Relaxed)
-            {
-                lang = diting_net::client::INTERNATIONAL_LANGUAGE.to_string();
+    let (ua, accept_language, extra_headers, allow_private, ignore_cert_errors, proxy_url) =
+        match &http_client {
+            Some(c) => {
+                let mut lang = c.accept_language.read().await.clone();
+                let via_proxy = c.proxy_url().is_some()
+                    || (diting_env::env_knobs::proxy_from_env().is_some()
+                        && diting_env::env_knobs::should_auto_proxy(parsed.as_str()));
+                if diting_net::client::wants_international_language(parsed.as_str(), via_proxy)
+                    && !c.lang_pinned.load(Ordering::Relaxed)
+                {
+                    lang = diting_net::client::INTERNATIONAL_LANGUAGE.to_string();
+                }
+                (
+                    c.user_agent.read().await.clone(),
+                    lang,
+                    c.extra_headers
+                        .read()
+                        .await
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    c.allow_private_network,
+                    c.ignore_cert_errors(),
+                    // Browsers are no longer pinned to the proxy for auto-proxy
+                    // hosts (per-host routing), so the socket must pick its own
+                    // route the same way the HTTP legs do — otherwise a wss://
+                    // to a blocked host goes direct and dies.
+                    c.proxy_url().map(|s| s.to_string()).or_else(|| {
+                        diting_env::env_knobs::should_auto_proxy(parsed.as_str())
+                            .then(diting_env::env_knobs::proxy_from_env)
+                            .flatten()
+                    }),
+                )
             }
-            (
-                c.user_agent.read().await.clone(),
-                lang,
-                c.extra_headers
-                    .read()
-                    .await
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                c.allow_private_network,
-                // Browsers are no longer pinned to the proxy for auto-proxy
-                // hosts (per-host routing), so the socket must pick its own
-                // route the same way the HTTP legs do — otherwise a wss://
-                // to a blocked host goes direct and dies.
-                c.proxy_url().map(|s| s.to_string()).or_else(|| {
-                    diting_env::env_knobs::should_auto_proxy(parsed.as_str())
-                        .then(diting_env::env_knobs::proxy_from_env)
-                        .flatten()
-                }),
-            )
-        }
-        None => (String::new(), String::new(), Vec::new(), false, None),
-    };
+            None => (String::new(), String::new(), Vec::new(), false, false, None),
+        };
     let explicit_proxy = http_client.as_ref().and_then(|c| c.proxy_url()).is_some();
     if !allow_private
         && !diting_net::env_allows_private_network()
@@ -1056,6 +1066,7 @@ pub(crate) async fn op_ws_open_body(
         host,
         port,
         tls,
+        ignore_cert_errors,
         allow_private,
         proxy_url,
         request,

@@ -86,6 +86,23 @@ pub fn store_image_bytes(gs: &mut JsState, url: String, bytes: Vec<u8>) {
     gs.drop_layout();
 }
 
+fn resolve_same_origin_cookie_url(realm_url_str: &str, doc_url_str: &str) -> Option<url::Url> {
+    let realm = url::Url::parse(realm_url_str).ok()?;
+    let trimmed = doc_url_str.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.eq_ignore_ascii_case("about:srcdoc")
+    {
+        return Some(realm);
+    }
+    let cand = url::Url::parse(trimmed).ok()?;
+    if cand.origin() == realm.origin() {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
 #[diting_op]
 #[string]
 pub(super) fn op_get_cookies(state: &OpState) -> String {
@@ -103,6 +120,21 @@ pub(super) fn op_get_cookies(state: &OpState) -> String {
 }
 
 #[diting_op]
+#[string]
+pub(super) fn op_get_cookies_for(state: &OpState, #[string] doc_url: &str) -> String {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let jar = match &gs.cookie_jar {
+        Some(j) => j,
+        None => return String::new(),
+    };
+    let Some(url) = resolve_same_origin_cookie_url(&gs.document.url(), doc_url) else {
+        return String::new();
+    };
+    jar.get_js_visible_cookies(&url)
+}
+
+#[diting_op]
 pub(super) fn op_set_cookie(state: &OpState, #[string] cookie_str: &str) {
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
@@ -113,6 +145,24 @@ pub(super) fn op_set_cookie(state: &OpState, #[string] cookie_str: &str) {
     let url = match url::Url::parse(&gs.document.url()) {
         Ok(u) => u,
         Err(_) => return,
+    };
+    jar.set_cookie_from_js(cookie_str, &url);
+}
+
+#[diting_op]
+pub(super) fn op_set_cookie_for(
+    state: &OpState,
+    #[string] doc_url: &str,
+    #[string] cookie_str: &str,
+) {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    let jar = match &gs.cookie_jar {
+        Some(j) => j,
+        None => return,
+    };
+    let Some(url) = resolve_same_origin_cookie_url(&gs.document.url(), doc_url) else {
+        return;
     };
     jar.set_cookie_from_js(cookie_str, &url);
 }

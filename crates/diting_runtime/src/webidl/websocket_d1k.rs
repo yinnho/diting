@@ -13,7 +13,7 @@ use super::fetch_helpers_d1j::read_bytes_from_val;
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
-pub(crate) fn websocket_d1k_external_refs() -> [RawCb; 8] {
+pub(crate) fn websocket_d1k_external_refs() -> [RawCb; 9] {
     [
         cb_ws_ctor,
         cb_ws_acc_get,
@@ -23,11 +23,12 @@ pub(crate) fn websocket_d1k_external_refs() -> [RawCb; 8] {
         cb_ws_open_kick,
         cb_ws_open_then,
         cb_ws_pump_step,
+        cb_ws_buffered_drain,
     ]
 }
 
 // Shared slot layout (Array len 2):
-// 0: ws_state WeakMap (WebSocket -> Array[url, readyState, bufferedAmount, binaryType, extensions, protocol, onopen, onmessage, onerror, onclose, id, terminal, sendQueue, cdpId])
+// 0: ws_state WeakMap (WebSocket -> Array[url, readyState, bufferedAmount, binaryType, extensions, protocol, onopen, onmessage, onerror, onclose, id, terminal, sendQueue, cdpId, drainGen])
 // 1: cdpSeq (i32)
 
 use super::v8_util::read_slot_arr as ws_slot_arr;
@@ -204,6 +205,56 @@ fn ws_finish(
     set_prop(scope, p, "timestamp", tsv.into());
     ws_cdp(scope, global, "Network.webSocketClosed", p);
     ws_fire_close(scope, global, ws, code, reason, was_clean);
+}
+
+unsafe extern "C" fn cb_ws_buffered_drain(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let Some(rec) = ctx
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let expected_gen = ctx
+        .get_index(scope, 2)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let cur_gen = rec
+        .get_index(scope, 14)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if cur_gen != expected_gen {
+        return;
+    }
+    let delta = ctx
+        .get_index(scope, 1)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let cur = rec
+        .get_index(scope, 2)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let next = (cur - delta).max(0.0);
+    let nv = v8::Number::new(scope, next);
+    rec.set_index(scope, 2, nv.into());
+}
+
+fn ws_reset_buffered_amount(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Array>) {
+    let gen = rec
+        .get_index(scope, 14)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        .wrapping_add(1);
+    let gv = v8::Integer::new(scope, gen);
+    let z = v8::Integer::new(scope, 0);
+    rec.set_index(scope, 14, gv.into());
+    rec.set_index(scope, 2, z.into());
 }
 
 fn ws_schedule_pump(
@@ -403,6 +454,7 @@ unsafe extern "C" fn cb_ws_pump_step(info: *const FunctionCallbackInfo) {
             ws_schedule_pump(scope, global, ws, rec, id);
         }
         "message" => {
+            ws_reset_buffered_amount(scope, rec);
             let is_bin = get_prop(scope, ev, "binary").is_some_and(|v| v.boolean_value(scope));
             let raw_data =
                 get_prop(scope, ev, "data").unwrap_or_else(|| v8::undefined(scope).into());
@@ -500,6 +552,7 @@ unsafe extern "C" fn cb_ws_pump_step(info: *const FunctionCallbackInfo) {
             ws_schedule_pump(scope, global, ws, rec, id);
         }
         "close" => {
+            ws_reset_buffered_amount(scope, rec);
             let code = get_prop(scope, ev, "code")
                 .filter(|v| v.boolean_value(scope))
                 .and_then(|v| v.int32_value(scope))
@@ -822,6 +875,50 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
                     };
                     list.extend(items);
                     used_iter = true;
+                } else {
+                    // WebSocketInit option bag: { protocols?: sequence<DOMString> | DOMString }
+                    if let Some(p_val) = get_prop(scope, obj, "protocols") {
+                        if !p_val.is_undefined() {
+                            let mut bag_iter = false;
+                            if p_val.is_object() && !p_val.is_null() {
+                                if let Ok(p_obj) = Local::<v8::Object>::try_from(p_val) {
+                                    let Some(p_iter_v) = p_obj.get(scope, sym_iter.into()) else {
+                                        return;
+                                    };
+                                    if !p_iter_v.is_null_or_undefined() {
+                                        let Ok(p_iter_fn) =
+                                            Local::<v8::Function>::try_from(p_iter_v)
+                                        else {
+                                            throw_type_error(
+                                                scope,
+                                                "Failed to construct 'WebSocket': The provided value cannot be converted to a sequence.",
+                                            );
+                                            return;
+                                        };
+                                        let Some(items) =
+                                            super::v8_util::collect_string_sequence_from_iter(
+                                                scope,
+                                                p_iter_fn,
+                                                p_obj,
+                                                "Failed to construct 'WebSocket'",
+                                            )
+                                        else {
+                                            return;
+                                        };
+                                        list.extend(items);
+                                        bag_iter = true;
+                                    }
+                                }
+                            }
+                            if !bag_iter {
+                                let Some(ps) = p_val.to_string(scope) else {
+                                    return;
+                                };
+                                list.push(ps.to_rust_string_lossy(scope));
+                            }
+                        }
+                    }
+                    used_iter = true;
                 }
             }
         }
@@ -863,7 +960,7 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     }
     let cdp_id_s = format!("ws-{seq}");
 
-    let rec = v8::Array::new(scope, 14);
+    let rec = v8::Array::new(scope, 15);
     let url_v = v8_str(scope, &href);
     let z = v8::Integer::new(scope, 0);
     let bt = v8_str(scope, "blob");
@@ -889,6 +986,7 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     rec.set_index(scope, 11, fv.into());
     rec.set_index(scope, 12, sq.into());
     rec.set_index(scope, 13, cdp_id.into());
+    rec.set_index(scope, 14, z.into());
 
     let this = args.this();
     if let Some(wm) = ws_slot_arr(scope, global, slot)
@@ -1055,15 +1153,18 @@ unsafe extern "C" fn cb_ws_send(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let data = args.get(0);
     let is_blob = get_prop(scope, global, "Blob")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .is_some_and(|c| is_instance_of_ctor(scope, data, c));
-    let (kind, payload, byte_len): (&str, Local<v8::Value>, usize) = if data.is_string() {
-        let s = data.to_rust_string_lossy(scope);
-        let bl = s.len();
-        ("text", data, bl)
-    } else if is_blob {
+    let (kind, payload, byte_len): (&str, Local<v8::Value>, usize) = if is_blob {
         let bo = Local::<v8::Object>::try_from(data).unwrap();
         let bytes = get_prop(scope, bo, "_bytes").unwrap_or_else(|| v8::undefined(scope).into());
         let bl = read_bytes_from_val(scope, bytes).len();
@@ -1078,32 +1179,39 @@ unsafe extern "C" fn cb_ws_send(info: *const FunctionCallbackInfo) {
             .unwrap_or_else(|| v8_str(scope, "").into());
         ("binary", b64, bl)
     } else {
-        throw_type_error(
-            scope,
-            "Failed to execute 'send' on 'WebSocket': parameter 1 is not of type 'ArrayBuffer' or 'ArrayBufferView'.",
-        );
-        return;
+        let Some(sv) = data.to_string(scope) else {
+            return;
+        };
+        let s = sv.to_rust_string_lossy(scope);
+        let bl = s.len();
+        let norm = v8_str(scope, &s);
+        ("text", norm.into(), bl)
     };
 
-    if rs == 0 {
-        if let Some(q) = rec
-            .get_index(scope, 12)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            let pair = v8::Array::new(scope, 2);
-            let kv = v8_str(scope, kind);
-            pair.set_index(scope, 0, kv.into());
-            pair.set_index(scope, 1, payload);
-            let len = q.length();
-            q.set_index(scope, len, pair.into());
-        }
+    if byte_len > 0 {
         let cur = rec
             .get_index(scope, 2)
             .and_then(|v| v.number_value(scope))
             .unwrap_or(0.0);
         let nb = v8::Number::new(scope, cur + byte_len as f64);
         rec.set_index(scope, 2, nb.into());
-        return;
+        let cur_gen = rec
+            .get_index(scope, 14)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if let Some(st_fn) = get_prop(scope, global, "setTimeout")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let dctx = v8::Array::new(scope, 3);
+            let bv = v8::Number::new(scope, byte_len as f64);
+            let gv = v8::Integer::new(scope, cur_gen);
+            dctx.set_index(scope, 0, rec.into());
+            dctx.set_index(scope, 1, bv.into());
+            dctx.set_index(scope, 2, gv.into());
+            let dfn = mk_fn(scope, cb_ws_buffered_drain, "", 0, dctx.into());
+            let zero = v8::Integer::new(scope, 0);
+            let _ = st_fn.call(scope, global.into(), &[dfn.into(), zero.into()]);
+        }
     }
 
     let id = rec
@@ -1155,8 +1263,9 @@ unsafe extern "C" fn cb_ws_close(info: *const FunctionCallbackInfo) {
         return;
     }
     let code_arg = args.get(0);
-    let code = if args.length() == 0 || code_arg.is_undefined() {
-        1000i32
+    let code_omitted = args.length() == 0 || code_arg.is_undefined();
+    let code = if code_omitted {
+        0i32
     } else {
         let Some(c) = code_arg.number_value(scope) else {
             return;
@@ -1187,13 +1296,18 @@ unsafe extern "C" fn cb_ws_close(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    let wire_code = if code_omitted && !reason.is_empty() {
+        1000i32
+    } else {
+        code
+    };
     let s2 = v8::Integer::new(scope, 2);
     rec.set_index(scope, 1, s2.into());
     if let Some(id) = rec.get_index(scope, 10).filter(|v| !v.is_undefined()) {
         if let Some(ops) =
             get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let cv = v8::Integer::new(scope, code);
+            let cv = v8::Integer::new(scope, wire_code);
             let rv_s = v8_str(scope, &reason);
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, ops, "op_ws_close", &[id, cv.into(), rv_s.into()]);

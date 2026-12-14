@@ -766,65 +766,81 @@ unsafe extern "C" fn cb_ds_transformer(info: *const FunctionCallbackInfo) {
     let is_flush = ctx
         .get_index(scope, 0)
         .is_some_and(|v| v.boolean_value(scope));
-    let Some(parts_arr) = ctx
+    let Some(codec_id) = ctx.get_index(scope, 1) else {
+        return;
+    };
+    let is_compress = ctx
         .get_index(scope, 2)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    if !is_flush {
-        const MAX_DS_INPUT_BYTES: f64 = (64 * 1024 * 1024) as f64;
-        let bytes = read_bytes_from_val(scope, args.get(0));
-        if let Some(state_arr) = ctx
-            .get_index(scope, 3)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            let prev = state_arr
-                .get_index(scope, 0)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let next = prev + bytes.len() as f64;
-            if next > MAX_DS_INPUT_BYTES {
-                throw_type_error(scope, "DecompressionStream input exceeds maximum size.");
-                return;
-            }
-            let nv = v8::Number::new(scope, next);
-            state_arr.set_index(scope, 0, nv.into());
-        }
-        let u8a = vec_to_u8_array(scope, &bytes);
-        let len = parts_arr.length();
-        parts_arr.set_index(scope, len, u8a.into());
-        return;
-    }
-    let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(0)) else {
-        return;
-    };
-    let mut all = Vec::new();
-    for i in 0..parts_arr.length() {
-        if let Some(ch) = parts_arr.get_index(scope, i) {
-            all.extend_from_slice(&read_bytes_from_val(scope, ch));
-        }
-    }
-    let u8_all = vec_to_u8_array(scope, &all);
-    let Some(b64_in) = call_global(scope, global, "_bytesToBase64", &[u8_all.into()]) else {
-        return;
-    };
-    let fmt = ctx
-        .get_index(scope, 1)
-        .unwrap_or_else(|| v8_str(scope, "gzip").into());
+        .is_some_and(|v| v.boolean_value(scope));
     let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
-    let b64_out =
-        call_method(scope, ops, "op_inflate", &[fmt, b64_in]).filter(|v| v.boolean_value(scope));
-    let Some(b64_out) = b64_out else {
-        throw_type_error(scope, "The input cannot be fully decompressed.");
+
+    let (ctrl, b64_in) = if !is_flush {
+        let chunk = args.get(0);
+        let is_shared_view = Local::<v8::ArrayBufferView>::try_from(chunk)
+            .ok()
+            .and_then(|v| v.buffer(scope))
+            .is_some_and(|b| b.is_shared_array_buffer());
+        if !(chunk.is_array_buffer() || (chunk.is_array_buffer_view() && !is_shared_view)) {
+            throw_type_error(
+                scope,
+                "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.",
+            );
+            return;
+        }
+        let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(1)) else {
+            return;
+        };
+        let bytes = read_bytes_from_val(scope, chunk);
+        let b64: Local<v8::Value> = if bytes.is_empty() {
+            v8_str(scope, "").into()
+        } else {
+            let u8a = vec_to_u8_array(scope, &bytes);
+            match call_global(scope, global, "_bytesToBase64", &[u8a.into()]) {
+                Some(v) => v,
+                None => return,
+            }
+        };
+        (ctrl, b64)
+    } else {
+        let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(0)) else {
+            return;
+        };
+        (ctrl, v8_str(scope, "").into())
+    };
+
+    let fin_v = v8::Boolean::new(scope, is_flush);
+    let Some(res_v) = call_method(
+        scope,
+        ops,
+        "op_codec_step",
+        &[codec_id, b64_in, fin_v.into()],
+    ) else {
         return;
     };
-    if let Some(decoded) = call_global(scope, global, "_base64ToUint8Array", &[b64_out]) {
-        let _ = call_method(scope, ctrl, "enqueue", &[decoded]);
+    let res_s = res_v.to_rust_string_lossy(scope);
+    if let Some(payload) = res_s.strip_prefix("ok:") {
+        if !payload.is_empty() {
+            let pv = v8_str(scope, payload);
+            if let Some(decoded) = call_global(scope, global, "_base64ToUint8Array", &[pv.into()]) {
+                let _ = call_method(scope, ctrl, "enqueue", &[decoded]);
+            }
+        }
+    } else if let Some(payload) = res_s.strip_prefix("ea:") {
+        if !payload.is_empty() {
+            let pv = v8_str(scope, payload);
+            if let Some(decoded) = call_global(scope, global, "_base64ToUint8Array", &[pv.into()]) {
+                let _ = call_method(scope, ctrl, "enqueue", &[decoded]);
+            }
+        }
+        throw_type_error(scope, "Junk found after end of compressed data.");
+    } else if is_compress {
+        throw_type_error(scope, "The input cannot be compressed.");
+    } else {
+        throw_type_error(scope, "The input cannot be fully decompressed.");
     }
 }
 
@@ -834,13 +850,53 @@ unsafe extern "C" fn cb_ds_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let fmt = args.get(0).to_rust_string_lossy(scope);
-    if !matches!(fmt.as_str(), "gzip" | "deflate" | "deflate-raw") {
+    let is_compress = args.data().boolean_value(scope);
+    let iface = if is_compress {
+        "CompressionStream"
+    } else {
+        "DecompressionStream"
+    };
+    if !args.is_construct_call() {
         let msg = format!(
-            "Failed to construct 'DecompressionStream': The provided value '{fmt}' is not a valid enum value of type CompressionFormat."
+            "Failed to construct '{iface}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
         );
         throw_type_error(scope, &msg);
+        return;
+    }
+    if args.length() < 1 {
+        let msg =
+            format!("Failed to construct '{iface}': 1 argument required, but only 0 present.");
+        throw_type_error(scope, &msg);
+        return;
+    }
+    let Some(fmt_v) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let fmt = fmt_v.to_rust_string_lossy(scope);
+    if !matches!(fmt.as_str(), "gzip" | "deflate" | "deflate-raw" | "brotli") {
+        let msg = format!(
+            "Failed to construct '{iface}': The provided value '{fmt}' is not a valid enum value of type CompressionFormat."
+        );
+        throw_type_error(scope, &msg);
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(ops) =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let is_c_v = v8::Boolean::new(scope, is_compress);
+    let codec_id = call_method(
+        scope,
+        ops,
+        "op_codec_create",
+        &[is_c_v.into(), fmt_v.into()],
+    )
+    .and_then(|v| v.uint32_value(scope))
+    .unwrap_or(0);
+    if codec_id == 0 {
+        throw_type_error(scope, "Failed to allocate compression codec.");
         return;
     }
     let Some(ts_ctor) = get_prop(scope, global, "TransformStream")
@@ -848,28 +904,22 @@ unsafe extern "C" fn cb_ds_ctor(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let parts_arr = v8::Array::new(scope, 0);
-    let state_arr = v8::Array::new(scope, 1);
-    let zero = v8::Number::new(scope, 0.0);
-    state_arr.set_index(scope, 0, zero.into());
-    let fmt_v = v8_str(scope, &fmt);
+    let id_v = v8::Integer::new_from_unsigned(scope, codec_id);
 
-    let t_ctx = v8::Array::new(scope, 4);
+    let t_ctx = v8::Array::new(scope, 3);
     let fv = v8::Boolean::new(scope, false);
     t_ctx.set_index(scope, 0, fv.into());
-    t_ctx.set_index(scope, 1, fmt_v.into());
-    t_ctx.set_index(scope, 2, parts_arr.into());
-    t_ctx.set_index(scope, 3, state_arr.into());
+    t_ctx.set_index(scope, 1, id_v.into());
+    t_ctx.set_index(scope, 2, is_c_v.into());
 
-    let f_ctx = v8::Array::new(scope, 4);
+    let f_ctx = v8::Array::new(scope, 3);
     let tv = v8::Boolean::new(scope, true);
     f_ctx.set_index(scope, 0, tv.into());
-    f_ctx.set_index(scope, 1, fmt_v.into());
-    f_ctx.set_index(scope, 2, parts_arr.into());
-    f_ctx.set_index(scope, 3, state_arr.into());
+    f_ctx.set_index(scope, 1, id_v.into());
+    f_ctx.set_index(scope, 2, is_c_v.into());
 
     let transformer = v8::Object::new(scope);
-    let tf = mk_fn(scope, cb_ds_transformer, "transform", 1, t_ctx.into());
+    let tf = mk_fn(scope, cb_ds_transformer, "transform", 2, t_ctx.into());
     let ff = mk_fn(scope, cb_ds_transformer, "flush", 1, f_ctx.into());
     set_prop(scope, transformer, "transform", tf.into());
     set_prop(scope, transformer, "flush", ff.into());
@@ -931,7 +981,25 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let tds = mk_ctor(scope, cb_tds_ctor, "TextDecoderStream", 2, undef);
         set_prop(scope, global, "TextDecoderStream", tds.into());
 
-        let ds = mk_ctor(scope, cb_ds_ctor, "DecompressionStream", 1, undef);
-        set_prop(scope, global, "DecompressionStream", ds.into());
+        let fv = v8::Boolean::new(scope, false);
+        let ds = mk_ctor(scope, cb_ds_ctor, "DecompressionStream", 1, fv.into());
+        let tv = v8::Boolean::new(scope, true);
+        let cs = mk_ctor(scope, cb_ds_ctor, "CompressionStream", 1, tv.into());
+        for (ctor, name) in [(ds, "DecompressionStream"), (cs, "CompressionStream")] {
+            if let Some(proto) = get_prop(scope, ctor.into(), "prototype")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let pk = v8_str(scope, "prototype");
+                let _ = ctor.define_own_property(
+                    scope,
+                    pk.into(),
+                    proto.into(),
+                    v8::PropertyAttribute::READ_ONLY
+                        | v8::PropertyAttribute::DONT_ENUM
+                        | v8::PropertyAttribute::DONT_DELETE,
+                );
+            }
+            set_prop(scope, global, name, ctor.into());
+        }
     }
 }

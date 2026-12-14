@@ -1424,6 +1424,7 @@ async fn window_own_property_face_matches_chrome_truth() {
     // the Chrome 157 headless capture.
     const AHEAD: &[&str] = &[
         "ModelContext",
+        "Tool",
         "ToolActivatedEvent",
         "ToolCancelEvent",
         "FileSystemEntry",

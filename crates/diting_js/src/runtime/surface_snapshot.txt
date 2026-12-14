@@ -1,4 +1,4 @@
-[globals] 1246
+[globals] 1247
 G AbortController
 G AbortSignal
 G AbsoluteOrientationSensor
@@ -826,6 +826,7 @@ G TimelineTrigger
 G TimelineTriggerRange
 G TimelineTriggerRangeList
 G ToggleEvent
+G Tool
 G ToolActivatedEvent
 G ToolCancelEvent
 G Touch
@@ -1788,7 +1789,7 @@ P MessageEvent :: constructor,data,initMessageEvent,lastEventId,origin,ports,sou
 P MessagePort :: close,constructor,onclose,onmessage,onmessageerror,postMessage,start
 P MimeType :: constructor,description,enabledPlugin,suffixes,type
 P MimeTypeArray :: constructor,item,length,namedItem
-P ModelContext :: constructor,executeTool,getTools,ontoolactivated,ontoolcancel,ontoolchange,registerTool
+P ModelContext :: constructor,executeTool,getTools,ontoolactivated,ontoolcancel,ontoolchange,registerTool,waitForToolsUntil
 P MouseEvent :: altKey,button,buttons,clientX,clientY,constructor,ctrlKey,fromElement,getModifierState,initMouseEvent,layerX,layerY,metaKey,movementX,movementY,offsetX,offsetY,pageX,pageY,relatedTarget,screenX,screenY,shiftKey,toElement,x,y
 P MutationObserver :: constructor,disconnect,observe,takeRecords
 P MutationRecord :: addedNodes,attributeName,attributeNamespace,constructor,nextSibling,oldValue,previousSibling,removedNodes,target,type
@@ -2157,6 +2158,7 @@ P TimelineTrigger :: constructor,ranges
 P TimelineTriggerRange :: activationRangeEnd,activationRangeStart,activeRangeEnd,activeRangeStart,constructor,timeline
 P TimelineTriggerRangeList :: constructor,entries,forEach,item,keys,length,values
 P ToggleEvent :: constructor,newState,oldState,source
+P Tool :: annotations,constructor,description,inputSchema,name,origin,outputSchema,source,title
 P ToolActivatedEvent :: constructor,toolName
 P ToolCancelEvent :: constructor,toolName
 P Touch :: clientX,clientY,constructor,force,identifier,pageX,pageY,radiusX,radiusY,rotationAngle,screenX,screenY,target

@@ -847,6 +847,7 @@ version = "0.15.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
+ "brotli",
  "btls-sys",
  "cbc",
  "curve25519-dalek",

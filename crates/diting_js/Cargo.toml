@@ -23,8 +23,9 @@ diting_xpath = { path = "../diting_xpath" }
 diting_css = { path = "../diting_css" }
 diting_net = { path = "../diting_net" }
 diting_layout = { path = "../diting_layout", optional = true }
-# Compression Streams (DecompressionStream) native inflate leg.
+# Compression Streams (CompressionStream / DecompressionStream) native codecs.
 flate2 = "1"
+brotli = { version = "9", default-features = false, features = ["std"] }
 # Font-metrics artifact v2: independent zstd frames around lazy table blocks.
 zstd = "0.14"
 serde = { version = "1", features = ["derive"] }

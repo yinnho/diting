@@ -638,7 +638,12 @@ unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
             if let Some(ops) =
                 get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                if let Some(res) = call_method(scope, ops, "op_get_cookies", &[]) {
+                let doc_url = get_prop(scope, this, "_url")
+                    .filter(|v| v.is_string())
+                    .unwrap_or_else(|| v8_str(scope, "").into());
+                let res = call_method(scope, ops, "op_get_cookies_for", &[doc_url])
+                    .or_else(|| call_method(scope, ops, "op_get_cookies", &[]));
+                if let Some(res) = res {
                     rv.set(res);
                 }
             }
@@ -655,17 +660,18 @@ unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
             if let Some(ops) =
                 get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let _ = call_method(scope, ops, "op_set_cookie", &[v]);
+                let doc_url = get_prop(scope, this, "_url")
+                    .filter(|v| v.is_string())
+                    .unwrap_or_else(|| v8_str(scope, "").into());
+                if call_method(scope, ops, "op_set_cookie_for", &[doc_url, v]).is_none() {
+                    let _ = call_method(scope, ops, "op_set_cookie", &[v]);
+                }
             }
         }
         15 => {
-            if let Some(doc) = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(imp) = get_prop(scope, doc, "implementation") {
-                    rv.set(imp);
-                }
-            }
+            rv.set(super::domcore_doc_d2::get_or_create_doc_implementation(
+                scope, global, this,
+            ));
         }
         16 => rv.set(v8::Array::new(scope, 0).into()),
         17 => {

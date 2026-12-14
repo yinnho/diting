@@ -925,6 +925,7 @@ def generate_finalize():
         ("AbortController", ["signal"]),
         ("MessageChannel", ["port1", "port2"]),
         ("TransformStream", ["readable", "writable"]),
+        ("CompressionStream", ["readable", "writable"]),
         ("DecompressionStream", ["readable", "writable"]),
         ("Blob", ["size", "type"]),
         ("File", ["name", "lastModified"]),

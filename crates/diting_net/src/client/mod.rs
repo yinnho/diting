@@ -421,6 +421,11 @@ impl HttpClient {
             .store(ignore, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub fn ignore_cert_errors(&self) -> bool {
+        self.ignore_cert_errors
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn set_offline(&self, offline: bool) {
         self.offline
             .store(offline, std::sync::atomic::Ordering::Relaxed);

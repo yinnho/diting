@@ -109,6 +109,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         props::op_register_property(),
         dom::op_dom(),
         compression::op_inflate(),
+        compression::op_codec_create(),
+        compression::op_codec_step(),
         timers::op_clock_ms(),
         svg::op_svg_path_len(),
         svg::op_svg_path_point(),
@@ -200,7 +202,9 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         #[cfg(feature = "screenshot")]
         op_canvas_text(),
         storage::op_get_cookies(),
+        storage::op_get_cookies_for(),
         storage::op_set_cookie(),
+        storage::op_set_cookie_for(),
         storage::op_storage_read(),
         storage::op_storage_write(),
         storage::op_idb_read(),

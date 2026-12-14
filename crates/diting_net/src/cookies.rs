@@ -57,20 +57,40 @@ pub fn cookie_header_value(raw: &str) -> Option<diting_wire::header::HeaderValue
     }
 }
 
+fn format_cookie_pair(entry: &CookieEntry) -> String {
+    if entry.name.is_empty() {
+        entry.value.clone()
+    } else {
+        format!("{}={}", entry.name, entry.value)
+    }
+}
+
+fn trim_cookie_ows(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
 fn join_bounded_cookie_header(matching: Vec<&CookieEntry>) -> String {
     let mut out = String::new();
     for entry in matching {
         let sep_len = if out.is_empty() { 0 } else { 2 };
-        let pair_len = entry.name.len() + 1 + entry.value.len();
+        let pair_len = if entry.name.is_empty() {
+            entry.value.len()
+        } else {
+            entry.name.len() + 1 + entry.value.len()
+        };
         if !out.is_empty() && out.len() + sep_len + pair_len > MAX_COOKIE_HEADER_BYTES {
             break;
         }
         if sep_len > 0 {
             out.push_str("; ");
         }
-        out.push_str(&entry.name);
-        out.push('=');
-        out.push_str(&entry.value);
+        if entry.name.is_empty() {
+            out.push_str(&entry.value);
+        } else {
+            out.push_str(&entry.name);
+            out.push('=');
+            out.push_str(&entry.value);
+        }
     }
     out
 }
@@ -427,17 +447,21 @@ impl CookieJar {
         source: &'static str,
         ctx: Option<&SendContext>,
     ) {
+        if has_cookie_ctl(set_cookie_str) {
+            return;
+        }
         let parts: Vec<&str> = set_cookie_str.splitn(2, ';').collect();
-        let name_value = parts[0].trim();
+        let name_value = trim_cookie_ows(parts[0]);
         let (name, value) = match name_value.split_once('=') {
-            Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
-            None => return,
+            Some((n, v)) => (
+                trim_cookie_ows(n).to_string(),
+                trim_cookie_ows(v).to_string(),
+            ),
+            None => (String::new(), name_value.to_string()),
         };
         if (name.is_empty() && value.is_empty())
             || nameless_prefix_forbidden(&name, &value)
             || name.len().saturating_add(value.len()) > MAX_COOKIE_PAIR_BYTES
-            || has_cookie_ctl(&name)
-            || has_cookie_ctl(&value)
         {
             return;
         }
@@ -1026,23 +1050,27 @@ impl CookieJar {
         sort_matching_cookies(&mut matching);
         matching
             .into_iter()
-            .map(|entry| format!("{}={}", entry.name, entry.value))
+            .map(format_cookie_pair)
             .collect::<Vec<_>>()
             .join("; ")
     }
 
     pub fn set_cookie_from_js(&self, cookie_str: &str, url: &Url) {
+        if has_cookie_ctl(cookie_str) {
+            return;
+        }
         let parts: Vec<&str> = cookie_str.splitn(2, ';').collect();
-        let name_value = parts[0].trim();
+        let name_value = trim_cookie_ows(parts[0]);
         let (name, value) = match name_value.split_once('=') {
-            Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
-            None => return,
+            Some((n, v)) => (
+                trim_cookie_ows(n).to_string(),
+                trim_cookie_ows(v).to_string(),
+            ),
+            None => (String::new(), name_value.to_string()),
         };
         if (name.is_empty() && value.is_empty())
             || nameless_prefix_forbidden(&name, &value)
             || name.len().saturating_add(value.len()) > MAX_COOKIE_PAIR_BYTES
-            || has_cookie_ctl(&name)
-            || has_cookie_ctl(&value)
         {
             return;
         }

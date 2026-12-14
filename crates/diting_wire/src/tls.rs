@@ -28,19 +28,31 @@ pub async fn connect_stream<S>(stream: S, host: &str) -> crate::Result<tokio_btl
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    connect_stream_with_verify(stream, host, true).await
+}
+
+/// Like [`connect_stream`], with explicit certificate & hostname verification
+/// toggle so WebSocket `wss://` honors CDP `Security.setIgnoreCertificateErrors`.
+pub async fn connect_stream_with_verify<S>(
+    stream: S,
+    host: &str,
+    verify_certs: bool,
+) -> crate::Result<tokio_btls::SslStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use conn::SslConnectorBuilderExt as _;
 
     let mut builder = btls::ssl::SslConnector::builder(btls::ssl::SslMethod::tls())
         .map_err(crate::Error::tls)?
-        .set_cert_store(None)?;
+        .set_cert_store(None)?
+        .set_cert_verification(verify_certs);
     builder
         .set_alpn_protos(b"\x08http/1.1")
         .map_err(crate::Error::tls)?;
-    let ssl = builder
-        .build()
-        .configure()
-        .and_then(|cfg| cfg.into_ssl(host))
-        .map_err(crate::Error::tls)?;
+    let mut cfg = builder.build().configure().map_err(crate::Error::tls)?;
+    cfg.set_verify_hostname(verify_certs);
+    let ssl = cfg.into_ssl(host).map_err(crate::Error::tls)?;
     let mut tls = tokio_btls::SslStream::new(ssl, stream).map_err(crate::Error::tls)?;
     std::pin::Pin::new(&mut tls)
         .connect()

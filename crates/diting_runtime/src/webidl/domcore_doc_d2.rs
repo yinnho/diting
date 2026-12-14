@@ -474,45 +474,7 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             }
         }
         27 => {
-            if let Some(imp) =
-                get_prop(scope, this, "__diting_impl").filter(|v| v.boolean_value(scope))
-            {
-                rv.set(imp);
-                return;
-            }
-            let impl_o = v8::Object::new(scope);
-            if let Some(di_proto) = get_prop(scope, global, "DOMImplementation")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|c| get_prop(scope, c, "prototype"))
-                .filter(|v| v.is_object())
-            {
-                let _ = impl_o.set_prototype(scope, di_proto);
-            }
-            for (mname, arity, mode) in [
-                ("createHTMLDocument", 0, 0),
-                ("createDocument", 2, 1),
-                ("createDocumentType", 3, 2),
-                ("hasFeature", 0, 3),
-            ] {
-                let cfg = v8::Array::new(scope, 2);
-                let mv = v8::Integer::new(scope, mode);
-                cfg.set_index(scope, 0, mv.into());
-                cfg.set_index(scope, 1, this.into());
-                if let Some(f) =
-                    make_native_fn(scope, cb_doc_impl_mth, mname, arity, Some(cfg.into()))
-                {
-                    set_prop(scope, impl_o, mname, f.into());
-                }
-            }
-            let mut d = PropertyDescriptor::new_from_value_writable(impl_o.into(), false);
-            d.set_enumerable(false);
-            d.set_configurable(true);
-            let ik: Local<Name> = v8_str(scope, "__diting_impl").into();
-            let _ = this.define_property(scope, ik, &d);
-            if get_prop(scope, global, "__diting_demote_own").is_some_and(|v| v.is_function()) {
-                let _ = call_global(scope, global, "__diting_demote_own", &[]);
-            }
-            rv.set(impl_o.into());
+            rv.set(get_or_create_doc_implementation(scope, global, this));
         }
         28 => {
             let sel = v8_str(scope, "style, link");
@@ -950,4 +912,45 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
         norm_ns.as_deref() == Some("http://www.w3.org/1999/xhtml") && lname == "template",
     );
     rv.set(el_v);
+}
+
+pub(super) fn get_or_create_doc_implementation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    this: Local<'s, v8::Object>,
+) -> Local<'s, v8::Value> {
+    if let Some(imp) = get_prop(scope, this, "__diting_impl").filter(|v| v.boolean_value(scope)) {
+        return imp;
+    }
+    let impl_o = v8::Object::new(scope);
+    if let Some(di_proto) = get_prop(scope, global, "DOMImplementation")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .filter(|v| v.is_object())
+    {
+        let _ = impl_o.set_prototype(scope, di_proto);
+    }
+    for (mname, arity, mode) in [
+        ("createHTMLDocument", 0, 0),
+        ("createDocument", 2, 1),
+        ("createDocumentType", 3, 2),
+        ("hasFeature", 0, 3),
+    ] {
+        let cfg = v8::Array::new(scope, 2);
+        let mv = v8::Integer::new(scope, mode);
+        cfg.set_index(scope, 0, mv.into());
+        cfg.set_index(scope, 1, this.into());
+        if let Some(f) = make_native_fn(scope, cb_doc_impl_mth, mname, arity, Some(cfg.into())) {
+            set_prop(scope, impl_o, mname, f.into());
+        }
+    }
+    let mut d = PropertyDescriptor::new_from_value_writable(impl_o.into(), false);
+    d.set_enumerable(false);
+    d.set_configurable(true);
+    let ik: Local<Name> = v8_str(scope, "__diting_impl").into();
+    let _ = this.define_property(scope, ik, &d);
+    if get_prop(scope, global, "__diting_demote_own").is_some_and(|v| v.is_function()) {
+        let _ = call_global(scope, global, "__diting_demote_own", &[]);
+    }
+    impl_o.into()
 }

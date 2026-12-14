@@ -486,7 +486,7 @@ pub(crate) fn absorb_set_cookies(
         return;
     }
     for val in headers.get_all(diting_wire::header::SET_COOKIE) {
-        if let Ok(s) = val.to_str() {
+        if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
             jar.set_cookie_in_context(s, current_url, cookie_ctx, "http");
         }
     }

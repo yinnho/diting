@@ -42,66 +42,148 @@ pub fn http_date(secs: i64) -> Option<String> {
     ))
 }
 
+/// RFC 6265 §5.1.1 delimiter predicate: `%x09 / %x20-2F / %x3B-40 / %x5B-60 / %x7B-7E`.
+fn is_cookie_date_delim(b: u8) -> bool {
+    b == 0x09
+        || (0x20..=0x2F).contains(&b)
+        || (0x3B..=0x40).contains(&b)
+        || (0x5B..=0x60).contains(&b)
+        || (0x7B..=0x7E).contains(&b)
+}
+
+fn parse_time_token(tok: &str) -> Option<(u64, u64, u64)> {
+    let b = tok.as_bytes();
+    let mut i = 0;
+    let read_1_2 = |pos: &mut usize| -> Option<u64> {
+        let start = *pos;
+        while *pos < b.len() && b[*pos].is_ascii_digit() && (*pos - start) < 2 {
+            *pos += 1;
+        }
+        if *pos == start {
+            return None;
+        }
+        tok[start..*pos].parse().ok()
+    };
+    let h = read_1_2(&mut i)?;
+    if b.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    let m = read_1_2(&mut i)?;
+    if b.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    let s = read_1_2(&mut i)?;
+    // RFC 6265 §5.1.1: trailing byte after seconds, if present, must be non-digit.
+    if b.get(i).is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((h, m, s))
+}
+
+fn leading_ascii_digits(tok: &str) -> &str {
+    let end = tok.bytes().take_while(|b| b.is_ascii_digit()).count();
+    &tok[..end]
+}
+
 pub(crate) fn parse_http_date(s: &str) -> Result<u64, ()> {
     let months = [
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
+    let mut found_time: Option<(u64, u64, u64)> = None;
+    let mut found_day: Option<u64> = None;
+    let mut found_month: Option<u64> = None;
+    let mut found_year: Option<u64> = None;
 
-    let s = s.replace('-', " ");
-    let parts: Vec<&str> = s.split_whitespace().collect();
-
-    if parts.len() < 5 {
-        return Err(());
+    for tok in s.split(|c: char| c.is_ascii() && is_cookie_date_delim(c as u8)) {
+        if tok.is_empty() {
+            continue;
+        }
+        if found_time.is_none() {
+            if let Some(t) = parse_time_token(tok) {
+                found_time = Some(t);
+                continue;
+            }
+        }
+        let digits = leading_ascii_digits(tok);
+        if found_day.is_none() && (1..=2).contains(&digits.len()) {
+            if let Ok(d) = digits.parse::<u64>() {
+                found_day = Some(d);
+                continue;
+            }
+        }
+        if found_month.is_none() && tok.len() >= 3 {
+            let prefix = tok.get(..3).unwrap_or("").to_ascii_lowercase();
+            if let Some(pos) = months.iter().position(|m| *m == prefix) {
+                found_month = Some(pos as u64 + 1);
+                continue;
+            }
+        }
+        if found_year.is_none() && (2..=4).contains(&digits.len()) {
+            if let Ok(y) = digits.parse::<u64>() {
+                found_year = Some(y);
+                continue;
+            }
+        }
     }
 
-    let day: u64 = parts[1].parse().map_err(|_| ())?;
-    let month = months
-        .iter()
-        .position(|m| parts[2].to_lowercase().starts_with(m))
-        .ok_or(())? as u64
-        + 1;
-    let year: u64 = parts[3].parse().map_err(|_| ())?;
+    let (hour, minute, second) = found_time.ok_or(())?;
+    let day = found_day.ok_or(())?;
+    let month = found_month.ok_or(())?;
+    let mut year = found_year.ok_or(())?;
+    if (70..=99).contains(&year) {
+        year += 1900;
+    } else if year <= 69 {
+        year += 2000;
+    }
 
-    let time_parts: Vec<&str> = parts[4].split(':').collect();
-    let hour: u64 = time_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let minute: u64 = time_parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let second: u64 = time_parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-
-    // Range-check before any arithmetic (#69): Expires is untrusted header
-    // input. An unbounded year turned the accumulation loop below into a
-    // single-header CPU burn (~10^11 iterations for year 99999999999),
-    // day=0 underflowed `day - 1` into a far-future "permanent" cookie,
-    // and an out-of-range hour could overflow the final seconds product.
-    // Out-of-range rejects like any unparsable date — session-cookie
-    // semantics. Second allows 60 for the HTTP-date leap second.
-    if !(1..=31).contains(&day)
-        || !(1601..=9999).contains(&year)
+    // Range-check before any arithmetic (#69): reject out-of-range fields and
+    // invalid calendar dates (e.g. Feb 30, Apr 31). Second allows 60 for leap second.
+    if !(1601..=9999).contains(&year)
+        || !(1..=12).contains(&month)
         || hour > 23
         || minute > 59
         || second > 60
     {
         return Err(());
     }
+    let is_leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days_in_month = [
+        0,
+        31,
+        if is_leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day < 1 || day > days_in_month[month as usize] {
+        return Err(());
+    }
     if year < 1970 {
         return Ok(0);
     }
 
-    let mut days_total: u64 = 0;
-    for y in 1970..year {
-        days_total += if y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400)) {
-            366
-        } else {
-            365
-        };
+    // O(1) civil_to_days (Hinnant) matching `http_date`.
+    let y = year as i64 - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = month as i64 + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    if days_since_epoch < 0 {
+        return Ok(0);
     }
-    let days_in_month = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let is_leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    for m in 1..month {
-        days_total += days_in_month[m as usize] + if m == 2 && is_leap { 1 } else { 0 };
-    }
-    days_total += day - 1;
 
-    Ok(days_total * 86400 + hour * 3600 + minute * 60 + second)
+    Ok((days_since_epoch as u64) * 86400 + hour * 3600 + minute * 60 + second)
 }
 
 pub(super) fn normalize_same_site(value: &str) -> String {
@@ -267,9 +349,12 @@ pub(super) fn resolve_cookie_domain(
     }
     // RFC 6265 §5.3 step 6: an explicit Domain attribute must domain-match
     // the request host; otherwise reject the cookie entirely.
-    if dom.trim_end_matches('.').contains('.')
-        && (origin == dom || origin.ends_with(&format!(".{dom}")))
-    {
+    // Single-label `localhost` (without trailing dot) is a special non-PSL
+    // domain (RFC 6761) whose explicit `Domain=localhost` / `Domain=.localhost`
+    // scopes across `*.localhost` subdomains; trailing-dot `localhost.` stays
+    // host-only.
+    let allows_subdomains = dom.trim_end_matches('.').contains('.') || dom == "localhost";
+    if allows_subdomains && (origin == dom || origin.ends_with(&format!(".{dom}"))) {
         Some((dom, false))
     } else if origin == dom {
         Some((origin, true))

@@ -340,6 +340,9 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
             }
             let html_ct = v8_str(scope, "text/html");
             def_own_hidden(scope, doc, "_contentType", html_ct.into());
+            if let Some(od) = owner_doc {
+                def_own_hidden(scope, doc, "_creatorDoc", od);
+            }
             if let Some(imp) = get_prop(scope, doc, "implementation")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -462,6 +465,9 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
             }
             let ctv = v8_str(scope, ct);
             def_own_hidden(scope, doc, "_contentType", ctv.into());
+            if let Some(od) = owner_doc {
+                def_own_hidden(scope, doc, "_creatorDoc", od);
+            }
             if let Some(dt) = dt_obj {
                 let _ = super::face_d1q::adopt_node_impl(scope, global, doc, dt.into());
                 let _ = call_method(scope, doc, "appendChild", &[dt.into()]);
