@@ -708,7 +708,10 @@ pub(crate) async fn session_network_handler(
         include_bodies: q.include_bodies.unwrap_or(false),
         include_headers: q.include_headers.unwrap_or(false),
         url_contains: q.url_contains,
-        body_max_chars: q.body_max_chars.unwrap_or(4000).min(2 * 1024 * 1024),
+        body_max_chars: match q.body_max_chars {
+            Some(0) | None => 4000,
+            Some(n) => n.min(2 * 1024 * 1024),
+        },
         reply,
     })
     .await
@@ -766,9 +769,14 @@ pub(crate) async fn session_har_handler(
     let text = session::send_command(&id, |reply| session::SessionCommand::Har { reply })
         .await
         .map_err(session_err)?;
-    let val: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| AppError::Internal(format!("har parse error: {}", e)))?;
-    Ok((StatusCode::OK, Json(val)))
+    Ok((
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        text,
+    ))
 }
 
 /// One-call risk-control report: every anti-bot challenge the session's

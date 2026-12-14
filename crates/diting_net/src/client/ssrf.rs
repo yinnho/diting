@@ -281,6 +281,112 @@ pub async fn forbidden_after_dns(ip: IpAddr) -> bool {
     !fake_ip_dns_active().await
 }
 
+/// Result of pre-vetting a hostname via local DNS before routing through an
+/// auto-proxy leg (which itself has no `SsrfGuardResolver`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoProxyVet {
+    /// Local DNS returned only non-forbidden addresses (or private network is
+    /// allowed, or host is already a validated IP literal).
+    Allowed,
+    /// Local DNS did not finish in time (or failed/NXDOMAIN — common for
+    /// remote-only / censored names). Safe to try proxy on failover, but
+    /// `HopPlan::Hedge` must downgrade to `FailoverOnly` so a slow-DNS
+    /// attacker cannot race the 1200ms hedge timer to reach metadata/loopback.
+    DeferredDns,
+    /// Local DNS resolved to a forbidden SSRF address (loopback, RFC1918,
+    /// link-local/metadata, etc.): block immediately without dialing proxy.
+    Blocked(String),
+}
+
+/// Pre-vet `url` before an auto-proxy hop (redirect coherence, subresource
+/// coherence, or hedged backup) so a public hostname resolving to internal
+/// addresses cannot bypass `SsrfGuardResolver` via the local auto-proxy.
+pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool) -> AutoProxyVet {
+    if allow_private_network || env_allows_private_network() {
+        return AutoProxyVet::Allowed;
+    }
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return AutoProxyVet::Allowed;
+    };
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        // IP literals were already validated by `validate_url`.
+        return AutoProxyVet::Allowed;
+    }
+    let key = host.to_ascii_lowercase();
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, AutoProxyVet)>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = CACHE.lock() {
+        if let Some((at, verdict)) = map.get(&key) {
+            if at.elapsed() < Duration::from_secs(10) {
+                return verdict.clone();
+            }
+        }
+    }
+    let verdict = match tokio::time::timeout(
+        Duration::from_millis(800),
+        tokio::net::lookup_host((host, 0)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => {
+            let mut blocked_msg = None;
+            for sa in addrs {
+                if forbidden_after_dns(sa.ip()).await {
+                    blocked_msg = Some(format!(
+                        "SSRF blocked before auto-proxy: '{}' resolves to forbidden address {}{}",
+                        host,
+                        sa.ip(),
+                        super::policy::PRIVATE_NETWORK_HINT
+                    ));
+                    break;
+                }
+            }
+            match blocked_msg {
+                Some(msg) => AutoProxyVet::Blocked(msg),
+                None => AutoProxyVet::Allowed,
+            }
+        }
+        _ => AutoProxyVet::DeferredDns,
+    };
+    if let Ok(mut map) = CACHE.lock() {
+        if map.len() >= 256 {
+            map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
+            if map.len() >= 256 {
+                map.clear();
+            }
+        }
+        map.insert(key, (std::time::Instant::now(), verdict.clone()));
+    }
+    verdict
+}
+
+/// Downgrade `HopPlan::Hedge` to `FailoverOnly` when local DNS has not yet
+/// cleared the target host (preventing the 1200ms hedge timer from firing the
+/// unguarded auto-proxy before direct `SsrfGuardResolver` completes).
+pub fn apply_auto_proxy_vet_to_plan(
+    plan: crate::hedge::HopPlan,
+    vet: AutoProxyVet,
+) -> Result<crate::hedge::HopPlan, crate::NetError> {
+    match vet {
+        AutoProxyVet::Blocked(msg) => Err(crate::NetError::Network(msg)),
+        AutoProxyVet::DeferredDns => Ok(match plan {
+            crate::hedge::HopPlan::Hedge {
+                primary_via_proxy: false,
+                ..
+            } => crate::hedge::HopPlan::FailoverOnly {
+                primary_via_proxy: false,
+            },
+            other => other,
+        }),
+        AutoProxyVet::Allowed => Ok(plan),
+    }
+}
+
 /// Resolve, then reject the whole request if ANY resolved address is in the
 /// SSRF deny-set (#247) — the check runs on the very addresses the client
 /// will dial, so a public name resolving to 127.0.0.1 / 169.254.169.254 /
@@ -382,5 +488,52 @@ mod fake_ip_tests {
             assert!(forbidden_after_dns(bad.parse().unwrap()).await, "{bad}");
         }
         assert!(!forbidden_after_dns("93.184.216.34".parse().unwrap()).await);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn round61_auto_proxy_vet_blocks_local_ssrf_and_downgrades_hedge() {
+        let _guard = crate::PRIVATE_NET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("DITING_ALLOW_PRIVATE_NETWORK").ok();
+        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+
+        // `localhost` resolves locally to 127.0.0.1 / ::1 -> Blocked before auto-proxy.
+        let local_url = url::Url::parse("http://localhost/meta").unwrap();
+        let vet = pre_vet_auto_proxy_host(&local_url, false).await;
+        assert!(
+            matches!(vet, AutoProxyVet::Blocked(_)),
+            "expected Blocked for localhost, got {vet:?}"
+        );
+        assert!(apply_auto_proxy_vet_to_plan(
+            crate::hedge::HopPlan::Single { via_proxy: true },
+            vet
+        )
+        .is_err());
+
+        // DeferredDns must downgrade Hedge(direct-primary) -> FailoverOnly so a
+        // slow-DNS attacker cannot race the hedge timer against SsrfGuardResolver.
+        let hedge = crate::hedge::HopPlan::Hedge {
+            primary_via_proxy: false,
+            hedge_delay: Duration::from_millis(1200),
+        };
+        let downgraded = apply_auto_proxy_vet_to_plan(hedge, AutoProxyVet::DeferredDns).unwrap();
+        assert_eq!(
+            downgraded,
+            crate::hedge::HopPlan::FailoverOnly {
+                primary_via_proxy: false
+            }
+        );
+
+        // When allow_private_network=true, pre-vetting passes cleanly.
+        assert_eq!(
+            pre_vet_auto_proxy_host(&local_url, true).await,
+            AutoProxyVet::Allowed
+        );
+
+        if let Some(v) = prev {
+            std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", v);
+        }
     }
 }

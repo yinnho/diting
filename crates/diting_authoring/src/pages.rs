@@ -128,12 +128,23 @@ pub async fn render_page_set(
 /// starts. The output pipeline uses this to hand the rgba off to a
 /// blocking-pool encoder while the V8 thread paints the next page —
 /// render and encode overlap instead of running back to back.
+/// Per-page and cumulative pixel ceilings for page-set rendering so extreme
+/// requested sizes or untrusted Slides CSS boxes cannot trigger multi-GB OOM.
+pub const MAX_PAGE_PIXELS: u64 = 16_777_216;
+pub const MAX_TOTAL_PIXELS: u64 = 134_217_728;
+const MAX_SLIDE_DIM: f32 = 8192.0;
+
 pub async fn render_page_set_with(
     page: &mut Page,
     opts: &PagePumpOptions,
     mut on_page: Option<&mut dyn FnMut(PageImage)>,
 ) -> Result<PageSet, PageError> {
     let (w, page_h) = opts.page_size;
+    if !(w.is_finite() && page_h.is_finite() && w >= 1.0 && page_h >= 1.0)
+        || (w.ceil() as u64).saturating_mul(page_h.ceil() as u64) > MAX_PAGE_PIXELS
+    {
+        return Err(PageError::PageCapExceeded { asked: 1, cap: 0 });
+    }
 
     // Probe band: forces a layout run and reports every img the tree is
     // missing (the collection walks the whole content extent, not just the
@@ -156,7 +167,17 @@ pub async fn render_page_set_with(
 
     let mut pages = Vec::with_capacity(bands.len());
     let mut text_ops = Vec::with_capacity(bands.len());
+    let mut total_pixels: u64 = 0;
     for band in bands {
+        let band_px =
+            (band.vw.ceil().max(1.0) as u64).saturating_mul(band.vh.ceil().max(1.0) as u64);
+        if band_px > MAX_PAGE_PIXELS || total_pixels.saturating_add(band_px) > MAX_TOTAL_PIXELS {
+            return Err(PageError::PageCapExceeded {
+                asked: pages.len() + 1,
+                cap: pages.len(),
+            });
+        }
+        total_pixels = total_pixels.saturating_add(band_px);
         // Missing images that surface per-page (fetch failures stay missing;
         // a painted placeholder beats a stall). Cut semantics: (x, y) is a
         // document-space origin, not a scroll offset (#60).
@@ -172,16 +193,26 @@ pub async fn render_page_set_with(
         }
         .ok_or(PageError::NoLiveDocument)?;
         text_ops.push(frame.text_ops);
+        let (fw, fh) = (frame.width, frame.height);
         let img = PageImage {
             rgba: frame.rgba,
-            width: frame.width,
-            height: frame.height,
+            width: fw,
+            height: fh,
             origin_y: band.y,
         };
         if let Some(cb) = on_page.as_mut() {
-            cb(img.clone());
+            // Hand RGBA ownership directly to the streaming encoder without
+            // cloning or retaining a duplicate full-page buffer in `pages`.
+            cb(img);
+            pages.push(PageImage {
+                rgba: Vec::new(),
+                width: fw,
+                height: fh,
+                origin_y: band.y,
+            });
+        } else {
+            pages.push(img);
         }
-        pages.push(img);
     }
     Ok(PageSet {
         pages,
@@ -354,6 +385,9 @@ fn slide_bands(page: &mut Page, selector: &str) -> Result<Vec<Band>, PageError> 
                 && h.is_finite()
                 && *w >= 1.0
                 && *h >= 1.0
+                && *w <= MAX_SLIDE_DIM
+                && *h <= MAX_SLIDE_DIM
+                && (w.ceil() as u64).saturating_mul(h.ceil() as u64) <= MAX_PAGE_PIXELS
         })
         .map(|(x, y, w, h)| Band { x, y, vw: w, vh: h })
         .collect())
@@ -1586,5 +1620,18 @@ html,body{margin:0;padding:0}
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "jpeg SOI magic");
         let png = png_of(2, 2, &rgba).expect("png");
         assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G'], "png magic");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn round61_pages_enforces_pixel_caps() {
+        let mut page = navigated("<!doctype html><html><body>hi</body></html>", "cap.html").await;
+        let huge_opts = PagePumpOptions {
+            mode: PageMode::Print,
+            page_size: (16_000.0, 16_000.0),
+            max_pages: 5,
+            collect_text: false,
+        };
+        let err = render_page_set(&mut page, &huge_opts).await.unwrap_err();
+        assert!(matches!(err, PageError::PageCapExceeded { .. }), "{err}");
     }
 }

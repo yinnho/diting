@@ -17,7 +17,7 @@ mod observer;
 pub mod policy;
 pub(crate) mod routing;
 mod shared_pool;
-mod ssrf;
+pub(crate) mod ssrf;
 mod stealth;
 
 pub use cache::HttpCache;
@@ -756,7 +756,7 @@ impl HttpClient {
             // route-following Accept-Language below.
             let is_idempotent = matches!(method, Method::GET | Method::HEAD);
             let subresource_initiator = (!is_navigation).then_some(referrer).flatten();
-            let (hop_plan, route_client, backup_client, via_proxy) = self
+            let (mut hop_plan, route_client, backup_client, via_proxy) = self
                 .plan_and_clients_for(
                     &current_url,
                     subresource_initiator,
@@ -764,6 +764,14 @@ impl HttpClient {
                     is_idempotent,
                 )
                 .await;
+            // Pre-vet auto-proxy targets (never explicit operator proxies) so
+            // redirect/subresource proxy coherence and the hedge timer cannot
+            // bypass `SsrfGuardResolver` for hosts resolving to internal IPs.
+            if self.proxy_url.is_none() && (via_proxy || backup_client.is_some()) {
+                let vet =
+                    ssrf::pre_vet_auto_proxy_host(&current_url, self.allow_private_network).await;
+                hop_plan = ssrf::apply_auto_proxy_vet_to_plan(hop_plan, vet)?;
+            }
             let ua = self.user_agent.read().await.clone();
             let (sec_ch_ua, platform) = derive_client_hints(&ua);
             let lang = crate::pipeline::effective_accept_language(

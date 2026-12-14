@@ -166,13 +166,41 @@ pub fn challenge_rows(
 /// `include_headers` the row also carries the request's outbound header set
 /// (#97) — page-JS customs like `x-s`/`x-s-common` ride here; off by default
 /// because headers can hold tokens the caller did not ask to see.
+fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+}
+
+fn redacted_headers_map(headers: &HashMap<String, String>) -> HashMap<String, String> {
+    headers
+        .iter()
+        .filter(|(k, _)| !is_sensitive_header(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn strip_url_userinfo(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return raw.to_string();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.to_string()
+}
+
 pub fn compact_events(events: &[NetworkEvent], include_headers: bool) -> Vec<Value> {
     events
         .iter()
         .map(|e| {
+            let safe_url = strip_url_userinfo(&e.url);
             let mut row = json!({
                 "method": e.method,
-                "url": e.url,
+                "url": safe_url,
                 "status": e.status,
                 "type": e.resource_type,
                 "size": e.body_size,
@@ -182,7 +210,7 @@ pub fn compact_events(events: &[NetworkEvent], include_headers: bool) -> Vec<Val
                 "nav": e.nav,
             });
             if include_headers {
-                row["headers"] = json!(e.headers);
+                row["headers"] = json!(redacted_headers_map(&e.headers));
             }
             if let Some(error) = &e.error {
                 row["error"] = json!(error);
@@ -192,13 +220,13 @@ pub fn compact_events(events: &[NetworkEvent], include_headers: bool) -> Vec<Val
             // and which hops (with the 3xx that sent it) it took. Leaned
             // on — straight-through rows keep their old shape untouched.
             if !e.final_url.is_empty() && e.final_url != e.url {
-                row["final_url"] = json!(e.final_url);
+                row["final_url"] = json!(strip_url_userinfo(&e.final_url));
             }
             if !e.redirects.is_empty() {
                 row["redirects"] = json!(e
                     .redirects
                     .iter()
-                    .map(|h| json!({ "url": h.url, "status": h.status }))
+                    .map(|h| json!({ "url": strip_url_userinfo(&h.url), "status": h.status }))
                     .collect::<Vec<_>>());
             }
             if let Some(kind) = challenge_kind(&e.url) {
@@ -265,17 +293,22 @@ pub fn xhr_bodies(
             .get("content-type")
             .cloned()
             .unwrap_or_default();
-        let (body_text, body_truncated) =
-            if body_max_chars > 0 && body.body.chars().count() > body_max_chars {
-                (
-                    body.body.chars().take(body_max_chars).collect::<String>(),
-                    true,
-                )
-            } else {
-                (body.body.clone(), false)
-            };
+        const HARD_MAX_XHR_BODY_CHARS: usize = 2 * 1024 * 1024;
+        let effective_cap = if body_max_chars == 0 {
+            HARD_MAX_XHR_BODY_CHARS
+        } else {
+            body_max_chars.min(HARD_MAX_XHR_BODY_CHARS)
+        };
+        let (body_text, body_truncated) = if body.body.chars().count() > effective_cap {
+            (
+                body.body.chars().take(effective_cap).collect::<String>(),
+                true,
+            )
+        } else {
+            (body.body.clone(), false)
+        };
         let mut row = json!({
-            "url": e.url,
+            "url": strip_url_userinfo(&e.url),
             "method": e.method,
             "status": e.status,
             "mime": mime,
@@ -286,7 +319,7 @@ pub fn xhr_bodies(
             "nav": e.nav,
         });
         if include_headers {
-            row["request_headers"] = json!(e.headers);
+            row["request_headers"] = json!(redacted_headers_map(&e.headers));
         }
         // Risk-control JSON answers 200 like any other API row — the tag is
         // the only thing separating it from a successful response.
@@ -431,6 +464,7 @@ fn status_text(status: u16) -> &'static str {
 fn header_pairs(headers: &HashMap<String, String>) -> Vec<Value> {
     headers
         .iter()
+        .filter(|(name, _)| !is_sensitive_header(name))
         .map(|(name, value)| json!({ "name": name, "value": value }))
         .collect()
 }
@@ -444,6 +478,8 @@ pub fn har_log(
     events: &[NetworkEvent],
     body_of: &dyn Fn(&str) -> Option<StoredResponseBody>,
 ) -> Value {
+    const MAX_HAR_ENTRIES: usize = 2_000;
+    const MAX_HAR_TOTAL_BODY_BYTES: usize = 16 * 1024 * 1024;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -453,9 +489,12 @@ pub fn har_log(
         .map(|e| iso8601(e.timestamp))
         .unwrap_or_else(|| iso8601(now));
 
+    let mut total_body_bytes: usize = 0;
     let entries: Vec<Value> = events
         .iter()
+        .take(MAX_HAR_ENTRIES)
         .map(|e| {
+            let safe_url = strip_url_userinfo(&e.url);
             let mime = e
                 .response_headers
                 .get("content-type")
@@ -465,11 +504,19 @@ pub fn har_log(
             content.insert("size".into(), json!(e.body_size));
             content.insert("mimeType".into(), json!(mime));
             if let Some(body) = body_of(&e.request_id) {
-                content.insert("text".into(), json!(body.body));
-                if body.base64_encoded {
-                    content.insert("encoding".into(), json!("base64"));
+                if total_body_bytes.saturating_add(body.body.len()) <= MAX_HAR_TOTAL_BODY_BYTES {
+                    total_body_bytes = total_body_bytes.saturating_add(body.body.len());
+                    content.insert("text".into(), json!(body.body));
+                    if body.base64_encoded {
+                        content.insert("encoding".into(), json!("base64"));
+                    }
                 }
             }
+            let redirect_url = e
+                .response_headers
+                .get("location")
+                .map(|s| strip_url_userinfo(s))
+                .unwrap_or_default();
             let mut entry = json!({
                 // #229: request start when the row knows it (script rows —
                 // `timestamp` is response completion there), else the row's
@@ -484,10 +531,10 @@ pub fn har_log(
                 "_resourceType": e.resource_type,
                 "request": {
                     "method": e.method,
-                    "url": e.url,
+                    "url": safe_url,
                     "httpVersion": "unknown",
                     "headers": header_pairs(&e.headers),
-                    "queryString": query_pairs(&e.url),
+                    "queryString": query_pairs(&safe_url),
                     "cookies": [],
                     "headersSize": -1,
                     "bodySize": 0,
@@ -499,7 +546,7 @@ pub fn har_log(
                     "headers": header_pairs(&e.response_headers),
                     "cookies": [],
                     "content": Value::Object(content),
-                    "redirectURL": e.response_headers.get("location").cloned().unwrap_or_default(),
+                    "redirectURL": redirect_url,
                     "headersSize": -1,
                     "bodySize": e.body_size,
                 },
@@ -514,10 +561,10 @@ pub fn har_log(
                 entry["_redirects"] = json!(e
                     .redirects
                     .iter()
-                    .map(|h| json!({ "url": h.url, "status": h.status }))
+                    .map(|h| json!({ "url": strip_url_userinfo(&h.url), "status": h.status }))
                     .collect::<Vec<_>>());
                 if !e.final_url.is_empty() && e.final_url != e.url {
-                    entry["_finalUrl"] = json!(e.final_url);
+                    entry["_finalUrl"] = json!(strip_url_userinfo(&e.final_url));
                 }
             }
             entry
@@ -1161,5 +1208,50 @@ mod tests {
         let e = &nav["log"]["entries"][0];
         assert_eq!(e["startedDateTime"], iso8601(50.0));
         assert_eq!(e["time"], serde_json::json!(-1.0));
+    }
+
+    #[test]
+    fn round61_har_and_xhr_redact_credentials_strip_userinfo_and_bound_caps() {
+        let mut ev = event(
+            "https://alice:secret@api.example.com/v1/me",
+            "Fetch",
+            200,
+            1.0,
+        );
+        ev.headers.insert("x-s".into(), "sig123".into());
+        ev.headers.insert("cookie".into(), "sid=TOPSECRET".into());
+        ev.headers
+            .insert("authorization".into(), "Bearer SECRET_JWT".into());
+        ev.response_headers = std::sync::Arc::new(HashMap::from([
+            ("content-type".into(), "application/json".into()),
+            ("set-cookie".into(), "sid=NEWSECRET; HttpOnly".into()),
+        ]));
+        let body = StoredResponseBody {
+            body: "{\"ok\":true}".into(),
+            base64_encoded: false,
+        };
+        let body_of = |_: &str| Some(body.clone());
+
+        let compact = compact_events(std::slice::from_ref(&ev), true);
+        let compact_s = compact[0].to_string();
+        assert!(!compact_s.contains("TOPSECRET"), "{compact_s}");
+        assert!(!compact_s.contains("SECRET_JWT"), "{compact_s}");
+        assert!(!compact_s.contains("alice:secret"), "{compact_s}");
+        assert!(compact_s.contains("sig123"), "{compact_s}");
+
+        let xhr = xhr_bodies(std::slice::from_ref(&ev), &[], 0, true, &body_of);
+        let xhr_s = xhr[0].to_string();
+        assert!(!xhr_s.contains("TOPSECRET"), "{xhr_s}");
+        assert!(!xhr_s.contains("SECRET_JWT"), "{xhr_s}");
+        assert!(!xhr_s.contains("alice:secret"), "{xhr_s}");
+        assert!(xhr_s.contains("sig123"), "{xhr_s}");
+
+        let log = har_log("t", std::slice::from_ref(&ev), &body_of);
+        let log_s = log.to_string();
+        assert!(!log_s.contains("TOPSECRET"), "{log_s}");
+        assert!(!log_s.contains("NEWSECRET"), "{log_s}");
+        assert!(!log_s.contains("SECRET_JWT"), "{log_s}");
+        assert!(!log_s.contains("alice:secret"), "{log_s}");
+        assert!(log_s.contains("sig123"), "{log_s}");
     }
 }

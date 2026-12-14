@@ -115,6 +115,15 @@ impl SessionActor {
             &mut self.console_subs,
         );
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        const MAX_PENDING_AWAITS: usize = 64;
+        if self.pending_awaits.len() >= MAX_PENDING_AWAITS {
+            return Some((
+                Err(format!(
+                    "too many concurrent pending async evaluations (cap {MAX_PENDING_AWAITS})"
+                )),
+                reply,
+            ));
+        }
         let now0 = Instant::now();
         let deadline = now0
             .checked_add(Duration::from_millis(timeout_ms.min(86_400_000)))

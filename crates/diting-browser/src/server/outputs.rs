@@ -233,7 +233,8 @@ pub fn do_video(req: crate::VideoRequest) -> Result<crate::VideoResponse> {
                 crate::authoring::video::render_timeline_video(&mut page.inner, &opts).await?;
             let final_url = page.url();
             let title: Option<String> = {
-                let v = page.evaluate("document.title");
+                let v =
+                    page.evaluate_with_timeout("document.title", std::time::Duration::from_secs(5));
                 v.as_str()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -269,6 +270,16 @@ pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
     run_on_local_runtime(move |rt| {
         Box::pin(async move {
             crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
+            let page_px = u64::from(req.width).saturating_mul(u64::from(req.height));
+            if page_px == 0 || page_px > crate::authoring::pages::MAX_PAGE_PIXELS {
+                anyhow::bail!(
+                    "requested page area {}x{} ({} px) exceeds max {} px",
+                    req.width,
+                    req.height,
+                    page_px,
+                    crate::authoring::pages::MAX_PAGE_PIXELS
+                );
+            }
             let browser = build_browser(req.use_proxy, &req.url, req.tls_fingerprint.as_deref())?;
             inject_cookies(&browser, &req.cookies, &req.url);
             let mut page = browser.new_page().await?;
@@ -304,7 +315,10 @@ pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
                 return Ok(crate::PdfResponse {
                     url: page.url(),
                     title: {
-                        let v = page.evaluate("document.title");
+                        let v = page.evaluate_with_timeout(
+                            "document.title",
+                            std::time::Duration::from_secs(5),
+                        );
                         v.as_str()
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
@@ -354,13 +368,24 @@ pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
             #[allow(clippy::rc_buffer)]
             let handles: std::rc::Rc<std::cell::RefCell<Vec<BandJob>>> =
                 std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let encode_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
             let set = if format != "png" {
                 let hh = handles.clone();
                 let quality = req.jpeg_quality;
+                let sem = encode_sem.clone();
+                let rt_handle = rt.handle().clone();
                 let mut on_page = move |img: crate::authoring::pages::PageImage| {
                     let (w, h, rgba) = (img.width, img.height, img.rgba);
-                    hh.borrow_mut().push(rt.spawn_blocking(move || {
-                        crate::authoring::pages::jpeg_of(w, h, &rgba, quality).map(|j| (w, h, j))
+                    let sem = sem.clone();
+                    let hnd = rt_handle.clone();
+                    hh.borrow_mut().push(rt_handle.spawn(async move {
+                        let _permit = sem.acquire_owned().await.map_err(|e| e.to_string())?;
+                        hnd.spawn_blocking(move || {
+                            crate::authoring::pages::jpeg_of(w, h, &rgba, quality)
+                                .map(|j| (w, h, j))
+                        })
+                        .await
+                        .map_err(|e| format!("encode panicked: {e}"))?
                     }));
                 };
                 crate::authoring::pages::render_page_set_with(
@@ -387,30 +412,37 @@ pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
             );
             let final_url = page.url();
             let title: Option<String> = {
-                let v = page.evaluate("document.title");
+                let v =
+                    page.evaluate_with_timeout("document.title", std::time::Duration::from_secs(5));
                 v.as_str()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             };
 
-            // PNG wants per-page PNGs; the other three formats all embed
-            // per-page JPEGs, so they share one encode pass.
+            const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
             let mut pngs: Vec<String> = Vec::new();
             let mut jpegs: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+            let mut total_encoded_bytes: usize = 0;
             if format == "png" {
                 for p in &set.pages {
                     let png = crate::authoring::pages::png_of(p.width, p.height, &p.rgba)
                         .map_err(anyhow::Error::msg)?;
+                    total_encoded_bytes = total_encoded_bytes.saturating_add(png.len());
+                    if total_encoded_bytes > MAX_OUTPUT_BYTES {
+                        anyhow::bail!("encoded PNG output exceeded {MAX_OUTPUT_BYTES} byte cap");
+                    }
                     pngs.push(base64_png(&png));
                 }
             } else {
-                // The pipeline encodes started per-page DURING the render
-                // (see the on_page hook above); join them in page order.
                 for h in encode_handles {
                     let encoded = h
                         .await
                         .map_err(|e| anyhow::anyhow!("encode panicked: {e}"))?
                         .map_err(anyhow::Error::msg)?;
+                    total_encoded_bytes = total_encoded_bytes.saturating_add(encoded.2.len());
+                    if total_encoded_bytes > MAX_OUTPUT_BYTES {
+                        anyhow::bail!("encoded page output exceeded {MAX_OUTPUT_BYTES} byte cap");
+                    }
                     jpegs.push(encoded);
                 }
             }
@@ -423,21 +455,30 @@ pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
                 .zip(set.text_ops.iter())
                 .map(|((w, h, j), ops)| (*w, *h, j.as_slice(), ops.as_slice()))
                 .collect();
+            let checked_b64 = |bytes: Vec<u8>| -> Result<String> {
+                if bytes.len() > MAX_OUTPUT_BYTES {
+                    anyhow::bail!(
+                        "packaged output ({} B) exceeded {MAX_OUTPUT_BYTES} B cap",
+                        bytes.len()
+                    );
+                }
+                Ok(base64_png(&bytes))
+            };
             let (pdf_base64, pptx_base64, docx_base64) = match format {
                 "pptx" => (
                     None,
-                    Some(base64_png(&crate::authoring::ooxml::pptx_of_pages(&refs))),
+                    Some(checked_b64(crate::authoring::ooxml::pptx_of_pages(&refs))?),
                     None,
                 ),
                 "docx" => (
                     None,
                     None,
-                    Some(base64_png(&crate::authoring::ooxml::docx_of_pages(&refs))),
+                    Some(checked_b64(crate::authoring::ooxml::docx_of_pages(&refs))?),
                 ),
                 "pdf" => (
-                    Some(base64_png(&crate::authoring::pages::pdf_of_pages(
+                    Some(checked_b64(crate::authoring::pages::pdf_of_pages(
                         &pdf_refs,
-                    ))),
+                    ))?),
                     None,
                     None,
                 ),

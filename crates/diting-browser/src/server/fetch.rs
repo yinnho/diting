@@ -848,7 +848,11 @@ pub fn do_fetch_with_prefetch(
                 })
                 .flatten();
             let xhr = if let Some(filters) = req.capture_xhr.as_ref() {
-                let body_cap = req.max_chars.min(8_000);
+                let body_cap = if req.max_chars == 0 {
+                    8_000
+                } else {
+                    req.max_chars.min(8_000)
+                };
                 // #97: the capture_xhr surface exists to read what the page's
                 // JS put on its API calls — the signed/custom outbound headers
                 // (x-s class) are half of that story, so rows carry them.

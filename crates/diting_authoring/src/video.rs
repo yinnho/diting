@@ -187,16 +187,76 @@ const AUDIO_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// caller bug, not a track.
 const MAX_SUBTITLE_BYTES: usize = 64 * 1024;
 
-/// RAII cleanup for temp files staged during a video render so early errors
-/// (subtitle validation, ffmpeg spawn failure, mid-render error) never leak
-/// multi-MB temp audio/mp4/srt artifacts in `std::env::temp_dir()`.
-struct TempFilesGuard(Vec<std::path::PathBuf>);
-impl Drop for TempFilesGuard {
-    fn drop(&mut self) {
-        for p in &self.0 {
-            let _ = std::fs::remove_file(p);
+/// Maximum encoded MP4 size read back into memory before base64 serialization.
+const MAX_VIDEO_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Private per-render `0700` temp directory (CWE-377/CWE-59 safe: atomic
+/// `DirBuilder::create` fails if a symlink/dir already exists, and Drop
+/// cleans up every audio/srt/mp4 artifact).
+struct TempDirGuard(std::path::PathBuf);
+impl TempDirGuard {
+    fn create() -> Result<Self, VideoError> {
+        static DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0..32u32 {
+            let seq = DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = base.join(format!("diting-vid-{pid}-{nanos:x}-{seq}-{attempt}"));
+            let mut db = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                db.mode(0o700);
+            }
+            match db.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(VideoError::FfmpegFailed(format!(
+                        "create private temp dir: {e}"
+                    )));
+                }
+            }
         }
+        Err(VideoError::FfmpegFailed(
+            "could not allocate unique private temp dir".into(),
+        ))
     }
+    fn child(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read_bounded_mp4(path: &std::path::Path) -> Result<Vec<u8>, VideoError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| VideoError::FfmpegFailed(format!("read output mp4: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| VideoError::FfmpegFailed(format!("stat output mp4: {e}")))?;
+    if !meta.is_file() || meta.len() > MAX_VIDEO_OUTPUT_BYTES {
+        return Err(VideoError::FfmpegFailed(format!(
+            "output mp4 exceeds {MAX_VIDEO_OUTPUT_BYTES} byte cap"
+        )));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+    file.take(MAX_VIDEO_OUTPUT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| VideoError::FfmpegFailed(format!("read output mp4: {e}")))?;
+    if buf.len() as u64 > MAX_VIDEO_OUTPUT_BYTES {
+        return Err(VideoError::FfmpegFailed(format!(
+            "output mp4 exceeded {MAX_VIDEO_OUTPUT_BYTES} byte cap"
+        )));
+    }
+    Ok(buf)
 }
 
 fn sanitize_audio_volume(v: f32) -> f32 {
@@ -654,13 +714,10 @@ pub async fn render_timeline_video(
             frame: 0,
         })?;
 
-    // MP4 muxing needs a seekable output, so the file goes to a temp path
-    // (read back and removed below) while frames stream through stdin.
-    static PUMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = PUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let out_path =
-        std::env::temp_dir().join(format!("diting-pump-{}-{seq}.mp4", std::process::id()));
-    let mut temp_guard = TempFilesGuard(vec![out_path.clone()]);
+    // MP4 muxing needs a seekable output, staged inside a private 0700 temp
+    // directory (no predictable shared /tmp filenames or symlink clobber).
+    let temp_dir = TempDirGuard::create()?;
+    let out_path = temp_dir.child("out.mp4");
 
     if opts.narration.len() > MAX_NARRATION_CLIPS {
         return Err(VideoError::AudioFetchFailed(format!(
@@ -696,10 +753,9 @@ pub async fn render_timeline_video(
     }
     let mut audio_paths: Vec<std::path::PathBuf> = Vec::with_capacity(audio_inputs.len());
     for (i, (bytes, ..)) in audio_inputs.iter().enumerate() {
-        let p = std::env::temp_dir().join(format!("diting-pump-{}-{seq}.a{i}", std::process::id()));
+        let p = temp_dir.child(&format!("a{i}"));
         std::fs::write(&p, bytes)
             .map_err(|e| VideoError::AudioFetchFailed(format!("audio temp write: {e}")))?;
-        temp_guard.0.push(p.clone());
         audio_paths.push(p);
     }
 
@@ -734,11 +790,9 @@ pub async fn render_timeline_video(
                     MAX_SUBTITLE_BYTES
                 )));
             }
-            let p =
-                std::env::temp_dir().join(format!("diting-pump-{}-{seq}.srt", std::process::id()));
+            let p = temp_dir.child("subtitles.srt");
             std::fs::write(&p, srt)
                 .map_err(|e| VideoError::SubtitleStaging(format!("subtitle temp write: {e}")))?;
-            temp_guard.0.push(p.clone());
             Ok(p)
         })
         .transpose()?;
@@ -941,9 +995,8 @@ pub async fn render_timeline_video(
     let status = child
         .wait()
         .map_err(|e| VideoError::FfmpegFailed(e.to_string()))?;
-    let mp4 = std::fs::read(&out_path).unwrap_or_default();
-    drop(temp_guard);
     if !status.success() {
+        drop(temp_dir);
         let tail: String = err_reader
             .join()
             .unwrap_or_default()
@@ -953,6 +1006,8 @@ pub async fn render_timeline_video(
             .collect();
         return Err(VideoError::FfmpegFailed(tail.chars().rev().collect()));
     }
+    let mp4 = read_bounded_mp4(&out_path)?;
+    drop(temp_dir);
     // Debug knob (DITING_VIDEO_TRACE=1): pump phase summary, the video
     // counterpart of DITING_LAYOUT_TRACE. `band` includes any relayout
     // ensure_layout_run triggered (LAYOUT_TRACE splits that phase further).
@@ -2019,15 +2074,24 @@ html,body{margin:0;padding:0;width:800px;height:450px;background:#ffffff}
         );
         assert_eq!(sanitize_subtitle_lang("   !!!   "), None);
 
-        let p = std::env::temp_dir().join(format!("diting-r33-guard-{}.tmp", std::process::id()));
-        std::fs::write(&p, b"temp").unwrap();
-        assert!(p.exists());
-        {
-            let _guard = TempFilesGuard(vec![p.clone()]);
-        }
+        let dir_path = {
+            let guard = TempDirGuard::create().unwrap();
+            let p = guard.child("probe.tmp");
+            std::fs::write(&p, b"temp").unwrap();
+            assert!(p.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&guard.0).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "private temp dir must be mode 0700");
+            }
+            let read_back = read_bounded_mp4(&p).unwrap();
+            assert_eq!(read_back, b"temp");
+            guard.0.clone()
+        };
         assert!(
-            !p.exists(),
-            "TempFilesGuard must remove staged temp files on drop"
+            !dir_path.exists(),
+            "TempDirGuard must remove private temp dir and files on drop"
         );
     }
 }

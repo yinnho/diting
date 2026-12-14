@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -18,6 +19,17 @@ use crate::session::{close_session_and_wait, send_command, SessionCommand, SESSI
 
 const MAX_WD_SESSIONS: usize = 64;
 const MAX_WD_WINDOWS: usize = 64;
+/// Global cap on WebDriver backing tabs across all sessions — strictly below
+/// `DITING_MAX_SESSIONS` (default 64) so WebDriver window bursts cannot thrash
+/// global LRU eviction and kill unrelated REST/CDP sessions.
+const MAX_WD_TOTAL_WINDOWS: usize = 48;
+/// Idle TTL for abandoned WebDriver sessions so unclosed sessions cannot pin
+/// `WdHub` slots forever.
+const WD_SESSION_IDLE_TTL: Duration = Duration::from_secs(1800);
+/// Caps on `element_value` (`sendKeys`) payloads to prevent multi-MB V8 loops.
+const MAX_WD_SEND_KEYS_BYTES: usize = 64 * 1024;
+const MAX_WD_SEND_KEYS_CHARS: usize = 16_384;
+const WD_INTERACTION_TIMEOUT_MS: u64 = 15_000;
 
 struct WdSession {
     windows: HashMap<String, String>,
@@ -26,9 +38,89 @@ struct WdSession {
     timeouts: (u64, u64, u64),
     cookie_jar: Arc<diting::diting_net::CookieJar>,
     http_cache: Arc<diting::diting_net::HttpCache>,
+    last_active: Instant,
 }
 
 type WdHub = Arc<Mutex<HashMap<String, WdSession>>>;
+
+fn total_wd_windows(hub: &HashMap<String, WdSession>) -> usize {
+    hub.values().map(|s| s.windows.len()).sum()
+}
+
+/// Reap abandoned (idle > `WD_SESSION_IDLE_TTL`) or dead (backing engine tab
+/// evicted from `SESSIONS`) WebDriver sessions and close any orphan tabs.
+async fn reap_stale_wd_sessions(hub: &WdHub) {
+    let stale_engines: Vec<String> = {
+        let mgr = SESSIONS.lock().await;
+        let mut guard = hub.lock().await;
+        let now = Instant::now();
+        let mut to_close = Vec::new();
+        let mut dead_sids = Vec::new();
+        for (sid, sess) in guard.iter_mut() {
+            if now.duration_since(sess.last_active) > WD_SESSION_IDLE_TTL {
+                dead_sids.push(sid.clone());
+                continue;
+            }
+            let dead_handles: Vec<String> = sess
+                .windows
+                .iter()
+                .filter(|(_, eng)| !mgr.has_live_session(eng))
+                .map(|(h, _)| h.clone())
+                .collect();
+            for h in dead_handles {
+                sess.windows.remove(&h);
+                sess.order.retain(|x| x != &h);
+            }
+            if sess.windows.is_empty() {
+                dead_sids.push(sid.clone());
+            } else if !sess.windows.contains_key(&sess.active) {
+                sess.active = sess.order.first().cloned().unwrap_or_default();
+            }
+        }
+        for sid in dead_sids {
+            if let Some(sess) = guard.remove(&sid) {
+                to_close.extend(sess.windows.into_values());
+            }
+        }
+        to_close
+    };
+    for eng in stale_engines {
+        close_session_and_wait(&eng).await;
+    }
+}
+
+fn wd_nav_url_allowed(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    url::Url::parse(trimmed)
+        .map(|u| matches!(u.scheme(), "http" | "https" | "data"))
+        .unwrap_or(false)
+}
+
+fn wd_cookie_host_matches(host: &str, cookie_domain: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let d = cookie_domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty() || d.is_empty() {
+        return false;
+    }
+    if h == d {
+        return true;
+    }
+    let unbracketed = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&h);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    h.len() > d.len() && h.ends_with(&d) && h.as_bytes()[h.len() - d.len() - 1] == b'.'
+}
 
 pub(crate) fn routes() -> Router {
     let hub: WdHub = Arc::new(Mutex::new(HashMap::new()));
@@ -138,14 +230,15 @@ async fn create_engine_tab(
 
 #[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
 async fn active_engine(hub: &WdHub, sid: &str) -> Result<String, Response> {
-    let guard = hub.lock().await;
-    let sess = guard.get(sid).ok_or_else(|| {
+    let mut guard = hub.lock().await;
+    let sess = guard.get_mut(sid).ok_or_else(|| {
         wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
             "session not found",
         )
     })?;
+    sess.last_active = Instant::now();
     sess.windows.get(&sess.active).cloned().ok_or_else(|| {
         wd_err(
             StatusCode::NOT_FOUND,
@@ -160,14 +253,15 @@ async fn active_engine_and_script_timeout(
     hub: &WdHub,
     sid: &str,
 ) -> Result<(String, u64), Response> {
-    let guard = hub.lock().await;
-    let sess = guard.get(sid).ok_or_else(|| {
+    let mut guard = hub.lock().await;
+    let sess = guard.get_mut(sid).ok_or_else(|| {
         wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
             "session not found",
         )
     })?;
+    sess.last_active = Instant::now();
     let engine = sess.windows.get(&sess.active).cloned().ok_or_else(|| {
         wd_err(
             StatusCode::NOT_FOUND,
@@ -215,12 +309,16 @@ async fn eval_val(engine: &str, script: String) -> Result<Value, Response> {
 }
 
 async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Response {
-    if hub.lock().await.len() >= MAX_WD_SESSIONS {
-        return wd_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "session not created",
-            "maximum WebDriver sessions reached",
-        );
+    reap_stale_wd_sessions(&hub).await;
+    {
+        let guard = hub.lock().await;
+        if guard.len() >= MAX_WD_SESSIONS || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS {
+            return wd_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "session not created",
+                "maximum WebDriver sessions reached",
+            );
+        }
     }
     let cookie_jar = Arc::new(diting::diting_net::CookieJar::new());
     let http_cache = Arc::new(diting::diting_net::HttpCache::new());
@@ -237,18 +335,31 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
     let sid = uuid::Uuid::new_v4().simple().to_string();
     let handle = uuid::Uuid::new_v4().simple().to_string();
     let mut windows = HashMap::new();
-    windows.insert(handle.clone(), engine);
-    hub.lock().await.insert(
-        sid.clone(),
-        WdSession {
-            windows,
-            order: vec![handle.clone()],
-            active: handle,
-            timeouts: (30_000, 300_000, 0),
-            cookie_jar,
-            http_cache,
-        },
-    );
+    windows.insert(handle.clone(), engine.clone());
+    {
+        let mut guard = hub.lock().await;
+        if guard.len() >= MAX_WD_SESSIONS || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS {
+            drop(guard);
+            close_session_and_wait(&engine).await;
+            return wd_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "session not created",
+                "maximum WebDriver sessions reached",
+            );
+        }
+        guard.insert(
+            sid.clone(),
+            WdSession {
+                windows,
+                order: vec![handle.clone()],
+                active: handle,
+                timeouts: (30_000, 300_000, 0),
+                cookie_jar,
+                http_cache,
+                last_active: Instant::now(),
+            },
+        );
+    }
     let version = format!("diting/{}", env!("CARGO_PKG_VERSION"));
     let platform = if cfg!(target_os = "macos") {
         "mac"
@@ -341,6 +452,13 @@ async fn set_url(
     let Some(url) = body.get("url").and_then(Value::as_str) else {
         return wd_err(StatusCode::BAD_REQUEST, "invalid argument", "missing url");
     };
+    if !wd_nav_url_allowed(url) {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "unsupported URL scheme for WebDriver navigation",
+        );
+    }
     let res = send_command(&engine, |reply| SessionCommand::Navigate {
         url: url.to_string(),
         reply,
@@ -506,6 +624,7 @@ async fn new_window(
     Path(sid): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    reap_stale_wd_sessions(&hub).await;
     let kind = body.get("type").and_then(Value::as_str).unwrap_or("tab");
     let (cookie_jar, http_cache) = {
         let guard = hub.lock().await;
@@ -516,7 +635,7 @@ async fn new_window(
                 "session not found",
             );
         };
-        if s.windows.len() >= MAX_WD_WINDOWS {
+        if s.windows.len() >= MAX_WD_WINDOWS || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS {
             return wd_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "unknown error",
@@ -531,6 +650,7 @@ async fn new_window(
     };
     let handle = uuid::Uuid::new_v4().simple().to_string();
     let mut guard = hub.lock().await;
+    let global_full = total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS;
     let Some(s) = guard.get_mut(&sid) else {
         drop(guard);
         close_session_and_wait(&engine).await;
@@ -540,7 +660,7 @@ async fn new_window(
             "session not found",
         );
     };
-    if s.windows.len() >= MAX_WD_WINDOWS {
+    if s.windows.len() >= MAX_WD_WINDOWS || global_full {
         drop(guard);
         close_session_and_wait(&engine).await;
         return wd_err(
@@ -549,6 +669,7 @@ async fn new_window(
             "maximum WebDriver windows reached",
         );
     }
+    s.last_active = Instant::now();
     s.windows.insert(handle.clone(), engine);
     s.order.push(handle.clone());
     wd_ok(json!({ "handle": handle, "type": kind }))
@@ -596,7 +717,7 @@ function __wdReg(el) {\
 }\
 function __wdGet(id) {\
     var el = __wd.map[id] || null;\
-    if (el && el.isConnected === false) return null;\
+    if (el && el.isConnected === false) { delete __wd.map[id]; return null; }\
     return el;\
 }\
 function __wdUnwrap(v, depth) {\
@@ -807,7 +928,7 @@ async fn find_impl(
         }})()",
         all = if all { "true" } else { "false" }
     );
-    match eval_val(&engine, js).await {
+    match eval_val_with_timeout(&engine, js, Some(WD_INTERACTION_TIMEOUT_MS)).await {
         Ok(v) => {
             if let Some(err) = v.get("__err").and_then(Value::as_str) {
                 return match err {
@@ -870,7 +991,7 @@ async fn eval_on_el(hub: &WdHub, sid: &str, eid: &str, body_js: &str) -> Respons
     let js = format!(
         "(function(){{ {WD_REGISTRY_JS} var el = __wdGet({eid_lit}); if (!el) return {{ __wd_stale: true }}; {body_js} }})()"
     );
-    match eval_val(&engine, js).await {
+    match eval_val_with_timeout(&engine, js, Some(WD_INTERACTION_TIMEOUT_MS)).await {
         Ok(v) => {
             if v.get("__wd_stale").and_then(Value::as_bool) == Some(true) {
                 return wd_err(
@@ -945,6 +1066,13 @@ async fn element_value(
                 .map(|arr| arr.iter().filter_map(Value::as_str).collect::<String>())
         })
         .unwrap_or_default();
+    if text.len() > MAX_WD_SEND_KEYS_BYTES || text.chars().count() > MAX_WD_SEND_KEYS_CHARS {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "sendKeys payload exceeds maximum allowed length",
+        );
+    }
     let text_lit = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into());
     let script = format!(
         "if (typeof el.focus === 'function') el.focus();\
@@ -970,9 +1098,9 @@ async fn element_value(
             }} else if (code === 0xE003) {{\
                 el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8, bubbles: true, cancelable: true }}));\
                 if ('value' in el && el.value.length > 0) {{\
-                    var cps = Array.from(el.value);\
-                    cps.pop();\
-                    el.value = cps.join('');\
+                    var __v = el.value, __n = __v.length;\
+                    var __cut = (__n >= 2 && __v.charCodeAt(__n - 1) >= 0xDC00 && __v.charCodeAt(__n - 1) <= 0xDFFF && __v.charCodeAt(__n - 2) >= 0xD800 && __v.charCodeAt(__n - 2) <= 0xDBFF) ? 2 : 1;\
+                    el.value = __v.slice(0, __n - __cut);\
                     el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
                 }}\
                 el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8, bubbles: true }}));\
@@ -1089,14 +1217,22 @@ async fn get_cookies(State(hub): State<WdHub>, Path(sid): Path<String>) -> Respo
         Ok(e) => e,
         Err(r) => return r,
     };
-    let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
-        op: crate::session::CdpCookieOp::Get {
+    let cur_href = eval_val(&engine, "location.href".into())
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    let op = match cur_href {
+        Some(u) => crate::session::CdpCookieOp::Get {
+            urls: Some(vec![u]),
+            all: false,
+        },
+        None => crate::session::CdpCookieOp::Get {
             urls: None,
             all: true,
         },
-        reply,
-    })
-    .await;
+    };
+    let res = send_command(&engine, |reply| SessionCommand::CdpCookies { op, reply }).await;
     match res {
         Ok(v) => wd_ok(v.get("cookies").cloned().unwrap_or_else(|| json!([]))),
         Err(e) => wd_err(
@@ -1136,27 +1272,92 @@ async fn add_cookie(
     };
     let value = c.get("value").and_then(Value::as_str).unwrap_or("");
     let path = c.get("path").and_then(Value::as_str).unwrap_or("/");
+    let has_ctl = |s: &str| s.bytes().any(|b| b < 0x20 || b == 0x7f);
+    if has_ctl(name)
+        || has_ctl(value)
+        || has_ctl(path)
+        || name.contains(';')
+        || name.contains('=')
+        || name.bytes().any(|b| b.is_ascii_whitespace())
+        || value.contains(';')
+        || path.contains(';')
+        || path.len() > 4096
+    {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "cookie contains invalid characters",
+        );
+    }
     let cur_href = eval_val(&engine, "location.href".into())
         .await
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default();
-    let domain = c
+    let cur_http_url = url::Url::parse(&cur_href)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"));
+    let explicit_domain = c
         .get("domain")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_domain = explicit_domain
         .map(str::to_string)
         .or_else(|| {
-            url::Url::parse(&cur_href)
-                .ok()
+            cur_http_url
+                .as_ref()
                 .and_then(|u| u.host_str().map(str::to_string))
         })
         .unwrap_or_default();
-    if domain.is_empty() {
+    let domain = raw_domain.trim_start_matches('.').to_ascii_lowercase();
+    if domain.is_empty()
+        || has_ctl(&domain)
+        || domain.contains(';')
+        || diting::diting_net::site::is_known_public_suffix(&domain)
+    {
         return wd_err(
             StatusCode::BAD_REQUEST,
             "invalid cookie domain",
-            "cannot set cookie without an active HTTP(S) document or explicit domain",
+            "cookie domain is missing, malformed, or a public suffix",
+        );
+    }
+    if let Some(ref active_url) = cur_http_url {
+        let active_host = active_url.host_str().unwrap_or("");
+        if !wd_cookie_host_matches(active_host, &domain) {
+            return wd_err(
+                StatusCode::BAD_REQUEST,
+                "invalid cookie domain",
+                "cookie domain does not match active document host",
+            );
+        }
+    }
+    let secure = c.get("secure").and_then(Value::as_bool).unwrap_or(false);
+    let same_site = c
+        .get("sameSite")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if same_site.eq_ignore_ascii_case("none") && !secure {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "SameSite=None cookies require Secure",
+        );
+    }
+    let host_only = explicit_domain.is_none();
+    if name.starts_with("__Secure-") && !secure {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "__Secure- cookies require Secure",
+        );
+    }
+    if name.starts_with("__Host-") && (!secure || !host_only || path != "/") {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid argument",
+            "__Host- cookies require Secure, Path=/, and no Domain attribute",
         );
     }
     let expires = c.get("expiry").and_then(Value::as_i64);
@@ -1165,16 +1366,12 @@ async fn add_cookie(
         value: value.to_string(),
         domain,
         path: path.to_string(),
-        secure: c.get("secure").and_then(Value::as_bool).unwrap_or(false),
+        secure,
         http_only: c.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
-        same_site: c
-            .get("sameSite")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        same_site,
         expires,
         expires_f64: expires.map(|e| e as f64),
-        host_only: None,
+        host_only: Some(host_only),
     };
     let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
         op: crate::session::CdpCookieOp::SetOne(info),
@@ -1204,10 +1401,17 @@ async fn delete_cookie(
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    let Some(cur_href) = cur_href else {
+        return wd_err(
+            StatusCode::BAD_REQUEST,
+            "invalid cookie domain",
+            "cannot delete named cookie without an active HTTP(S) document",
+        );
+    };
     let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
         op: crate::session::CdpCookieOp::Delete {
             name,
-            url: cur_href,
+            url: Some(cur_href),
             domain: None,
             path: None,
         },
@@ -1402,5 +1606,97 @@ mod tests {
         let (st, dead) = call_json(&app, "GET", &format!("/session/{sid}/url"), None).await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{dead}");
         assert_eq!(dead["value"]["error"], "invalid session id");
+    }
+
+    #[tokio::test]
+    async fn round61_webdriver_blocks_file_nav_psl_cookie_injection_and_oversized_sendkeys() {
+        let app = routes();
+        let (st, created) = call_json(&app, "POST", "/session", Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let sid = created["value"]["sessionId"].as_str().unwrap().to_string();
+
+        // 1. file:// and javascript: navigation must be rejected cleanly.
+        let (st, bad_nav) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/url"),
+            Some(json!({ "url": "file:///etc/passwd" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_nav}");
+
+        // 2. Public suffix supercookies and Cookie: header `;` injection must be rejected.
+        let (st, psl) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/cookie"),
+            Some(json!({ "cookie": { "name": "s", "value": "1", "domain": "com" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{psl}");
+        let (st, inj) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/cookie"),
+            Some(json!({ "cookie": { "name": "s", "value": "v; admin=1", "domain": "example.com" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{inj}");
+
+        // 3. Deleting a named cookie on about:blank must fail rather than wiping all domains.
+        let (st, del_blank) =
+            call_json(&app, "DELETE", &format!("/session/{sid}/cookie/any"), None).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{del_blank}");
+
+        // 4. Oversized sendKeys payload must be rejected before running in V8, and Backspace
+        // must slice UTF-16 surrogate pairs cleanly in O(1).
+        let _ = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/execute/sync"),
+            Some(json!({
+                "script": "const inp = document.createElement('input'); inp.id='k'; document.body.appendChild(inp);",
+                "args": []
+            })),
+        )
+        .await;
+        let (_, found) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/element"),
+            Some(json!({ "using": "css selector", "value": "#k" })),
+        )
+        .await;
+        let eid = found["value"]["element-6066-11e4-a52e-4f735466cecf"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, too_big) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/element/{eid}/value"),
+            Some(json!({ "text": "a".repeat(MAX_WD_SEND_KEYS_BYTES + 10) })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{too_big}");
+
+        let (st, _) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid}/element/{eid}/value"),
+            Some(json!({ "text": "ab🚀\u{E003}" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, prop) = call_json(
+            &app,
+            "GET",
+            &format!("/session/{sid}/element/{eid}/property/value"),
+            None,
+        )
+        .await;
+        assert_eq!(prop["value"], json!("ab"));
+
+        let _ = call_json(&app, "DELETE", &format!("/session/{sid}"), None).await;
     }
 }

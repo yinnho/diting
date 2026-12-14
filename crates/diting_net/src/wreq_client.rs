@@ -733,7 +733,7 @@ impl StealthHttpClient {
             let subresource_initiator = (!crate::client::metadata::is_navigation(resource_type))
                 .then_some(effective_initiator)
                 .flatten();
-            let hop_plan = if self.proxied_client.is_some() {
+            let mut hop_plan = if self.proxied_client.is_some() {
                 crate::hedge::HopPlan::Single { via_proxy: true }
             } else {
                 let base_plan = crate::hedge::plan_auto_hop_with_initiator(
@@ -751,6 +751,12 @@ impl StealthHttpClient {
                 )
             };
             let (route_client, backup_client, via_proxy) = self.select_hop_clients(hop_plan);
+            if self.proxied_client.is_none() && (via_proxy || backup_client.is_some()) {
+                let allow_priv = self.allow_private_network.load(Ordering::Relaxed);
+                let vet =
+                    crate::client::ssrf::pre_vet_auto_proxy_host(&current_url, allow_priv).await;
+                hop_plan = crate::client::ssrf::apply_auto_proxy_vet_to_plan(hop_plan, vet)?;
+            }
             let mut req = route_client.request(method.clone(), current_url.as_str());
 
             // Override the emulation's hardcoded Linux UA + en-US locale so the

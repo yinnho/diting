@@ -316,6 +316,10 @@ impl SessionManager {
     /// Create a CDP-backed session pinned to a browser-context-scoped cookie jar
     /// and HTTP cache so sibling targets in the same context share HTTP cache
     /// while separate `Target.createBrowserContext` contexts stay isolated.
+    pub fn has_live_session(&self, id: &str) -> bool {
+        self.sessions.contains_key(id)
+    }
+
     pub fn create_with_cookie_jar(
         &mut self,
         start_url: Option<&str>,
