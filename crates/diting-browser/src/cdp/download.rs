@@ -20,6 +20,8 @@ pub(super) struct DownloadConfig {
     pub events_enabled: bool,
     /// Browser-level session that enabled download events (if any).
     pub session_id: Option<String>,
+    /// Optional `browserContextId` scoping this download configuration.
+    pub context_id: Option<String>,
 }
 
 /// An in-flight download that can be canceled by `Browser.cancelDownload`.
@@ -31,6 +33,9 @@ pub(super) struct ActiveDownload {
     events_enabled: bool,
     total_bytes: u64,
     file_path: Option<PathBuf>,
+    /// True only once this download has actually written `file_path`, preventing
+    /// `Browser.cancelDownload` from deleting a pre-existing unrelated host file.
+    file_created: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// `Browser.cancelDownload`: cancel an active download and emit
@@ -51,8 +56,13 @@ pub(super) async fn cancel_download(
             if let Some(tx) = active.cancel_tx.take() {
                 let _ = tx.send(());
             }
-            if let Some(path) = &active.file_path {
-                let _ = std::fs::remove_file(path);
+            if active
+                .file_created
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                if let Some(path) = &active.file_path {
+                    let _ = std::fs::remove_file(path);
+                }
             }
             let progress_params = json!({
                 "guid": guid,
@@ -160,6 +170,66 @@ fn write_download_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Validate that `downloadPath` is inside `std::env::temp_dir()` (or optional
+/// `DITING_DOWNLOAD_DIR`) unless `--allow-file-access` / `DITING_ALLOW_FILE_ACCESS`
+/// is enabled, and contains no parent-traversal (`..`) components.
+pub(super) fn validate_download_dir(raw: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("downloadPath contains NUL byte".to_string());
+    }
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("downloadPath must not contain '..' components".to_string());
+    }
+    let resolved = if path.exists() {
+        std::fs::canonicalize(path).map_err(|e| format!("invalid downloadPath: {e}"))?
+    } else {
+        let mut cur = path;
+        let mut suffix = Vec::new();
+        while !cur.exists() {
+            let Some(name) = cur.file_name() else {
+                return Err("downloadPath has no existing ancestor directory".to_string());
+            };
+            suffix.push(name.to_os_string());
+            cur = cur
+                .parent()
+                .ok_or_else(|| "downloadPath has no existing ancestor directory".to_string())?;
+        }
+        let mut base =
+            std::fs::canonicalize(cur).map_err(|e| format!("invalid downloadPath: {e}"))?;
+        for seg in suffix.into_iter().rev() {
+            base.push(seg);
+        }
+        base
+    };
+    if !diting::diting_net::client::allow_file_access() {
+        let in_temp = std::fs::canonicalize(std::env::temp_dir())
+            .ok()
+            .is_some_and(|tmp| resolved.starts_with(&tmp));
+        #[cfg(unix)]
+        let in_unix_tmp = std::fs::canonicalize("/tmp")
+            .ok()
+            .is_some_and(|tmp| resolved.starts_with(&tmp));
+        #[cfg(not(unix))]
+        let in_unix_tmp = false;
+        let in_dl_dir = std::env::var("DITING_DOWNLOAD_DIR")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .is_some_and(|dir| resolved.starts_with(&dir));
+        if !in_temp && !in_unix_tmp && !in_dl_dir {
+            return Err(
+                "Refusing downloadPath outside temp dir (set DITING_ALLOW_FILE_ACCESS=1 or DITING_DOWNLOAD_DIR)"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(resolved)
+}
+
 /// `Browser.setDownloadBehavior`: validate parameters, record the client's
 /// download directory and event preference, and return `{}`.
 pub(super) async fn set_download_behavior(
@@ -174,11 +244,13 @@ pub(super) async fn set_download_behavior(
         return Err(invalid(&format!("Unknown download behavior: {behavior}")));
     }
     let path = optional_string(params, "downloadPath")?;
-    if let Some(p) = path {
-        if p.contains('\0') {
+    let validated_path = match path {
+        Some(p) if !p.trim().is_empty() => Some(validate_download_dir(p).map_err(|e| invalid(&e))?),
+        Some(p) if p.contains('\0') => {
             return Err(invalid("downloadPath contains NUL byte"));
         }
-    }
+        _ => None,
+    };
     let events_enabled = optional_boolean(params, "eventsEnabled")?.unwrap_or(false);
     let ctx = optional_string(params, "browserContextId")?;
     let mut hub = hub.lock().await;
@@ -189,15 +261,16 @@ pub(super) async fn set_download_behavior(
             )));
         }
     }
-    if matches!(behavior, "allow" | "allowAndName") && path.is_none_or(|p| p.trim().is_empty()) {
+    if matches!(behavior, "allow" | "allowAndName") && validated_path.is_none() {
         return Err(invalid("downloadPath not provided"));
     }
     if let Some(slot) = hub.clients.get_mut(&client) {
         slot.download = Some(DownloadConfig {
             behavior: behavior.to_string(),
-            download_path: path.map(str::to_string),
+            download_path: validated_path.map(|p| p.to_string_lossy().into_owned()),
             events_enabled,
             session_id: session.map(str::to_string),
+            context_id: ctx.map(str::to_string),
         });
     }
     Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
@@ -217,10 +290,14 @@ pub(super) fn on_download(
     let Some(page) = hub.pages.get(target) else {
         return;
     };
+    let page_ctx = page.context.as_str();
+    let cfg_matches_ctx =
+        |cfg: &DownloadConfig| cfg.context_id.as_deref().is_none_or(|cid| cid == page_ctx);
     let (cfg_client, cfg) = hub
         .clients
         .get(&page.owner)
         .and_then(|c| c.download.as_ref())
+        .filter(|cfg| cfg_matches_ctx(cfg))
         .map(|cfg| (page.owner, cfg.clone()))
         .or_else(|| {
             hub.sessions.values().find_map(|s| {
@@ -229,6 +306,7 @@ pub(super) fn on_download(
                         hub.clients
                             .get(&s.client)
                             .and_then(|c| c.download.as_ref())
+                            .filter(|cfg| cfg_matches_ctx(cfg))
                             .map(|cfg| (s.client, cfg.clone()))
                     })
                     .flatten()
@@ -339,6 +417,7 @@ pub(super) fn on_download(
         );
 
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let file_created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         hub.active_downloads.insert(
             guid.clone(),
             ActiveDownload {
@@ -349,6 +428,7 @@ pub(super) fn on_download(
                 events_enabled,
                 total_bytes,
                 file_path: dest_path.clone(),
+                file_created: file_created.clone(),
             },
         );
         let target_owned = target.to_string();
@@ -363,7 +443,13 @@ pub(super) fn on_download(
                 return;
             }
             let write_ok = match &dest_path {
-                Some(path) => write_download_nofollow(path, &bytes).is_ok(),
+                Some(path) => {
+                    let ok = write_download_nofollow(path, &bytes).is_ok();
+                    if ok {
+                        file_created.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    ok
+                }
                 None => true,
             };
             let state = if write_ok { "completed" } else { "canceled" };
@@ -459,6 +545,20 @@ mod round59_tests {
             let ok_file = dir.path().join("good.txt");
             write_download_nofollow(&ok_file, b"hello").unwrap();
             assert_eq!(std::fs::read(&ok_file).unwrap(), b"hello");
+        }
+    }
+
+    #[test]
+    fn round63_validate_download_dir_rejects_traversal_and_outside_paths() {
+        let tmp_sub = std::env::temp_dir().join("diting-round63-dl-test");
+        assert!(validate_download_dir(tmp_sub.to_str().unwrap()).is_ok());
+
+        let traversal = format!("{}/../etc", std::env::temp_dir().display());
+        assert!(validate_download_dir(&traversal).is_err());
+        assert!(validate_download_dir("/tmp/bad\0dir").is_err());
+        assert!(validate_download_dir("relative/path").is_err());
+        if !diting::diting_net::client::allow_file_access() {
+            assert!(validate_download_dir("/etc").is_err());
         }
     }
 }

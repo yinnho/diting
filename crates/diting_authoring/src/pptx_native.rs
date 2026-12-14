@@ -40,6 +40,10 @@ const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MEDIA_ITEMS: usize = 64;
 const MAX_TOTAL_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ELEMENTS_PER_SLIDE: usize = 2_000;
+const MAX_PPTX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMG_SRC_BYTES: usize = MAX_IMAGE_BYTES * 4 / 3 + 256;
+const MAX_SLIDE_COORD_PX: f64 = 1_000_000.0;
+const PPTX_EVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Walker — the JS side. Runs once, returns one record per selector match.
@@ -62,9 +66,13 @@ const WALKER_JS: &str = r#"function(sel, maxPages, maxEls) {
       bg: rs.backgroundColor, bgImage: rs.backgroundImage,
       elements: []
     };
-    const walk = (el) => {
+    const maxVisit = Math.max(maxEls * 4, 8192);
+    let visited = 0;
+    const walk = (el, depth) => {
+      if (depth > 64 || visited >= maxVisit || slide.elements.length >= maxEls) return;
       for (const c of el.children) {
-        if (slide.elements.length >= maxEls) return;
+        if (visited >= maxVisit || slide.elements.length >= maxEls) return;
+        visited++;
         if (skipTags.has(c.tagName)) continue;
         if (c.tagName.toLowerCase() === 'svg') continue;
         const st = getComputedStyle(c);
@@ -96,10 +104,10 @@ const WALKER_JS: &str = r#"function(sel, maxPages, maxEls) {
           text: text || null,
           img: c.tagName === 'IMG' ? c.getAttribute('src') : null
         });
-        walk(c);
+        walk(c, depth + 1);
       }
     };
-    walk(root);
+    walk(root, 0);
     return slide;
   });
   return { slides };
@@ -183,9 +191,10 @@ pub async fn pptx_native_deck(
     max_pages: usize,
 ) -> Result<(Vec<u8>, usize), PageError> {
     let lit = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
-    let val = page.evaluate(&format!(
-        "({WALKER_JS})({lit}, {max_pages}, {MAX_ELEMENTS_PER_SLIDE})"
-    ));
+    let val = page.evaluate_with_timeout(
+        &format!("({WALKER_JS})({lit}, {max_pages}, {MAX_ELEMENTS_PER_SLIDE})"),
+        PPTX_EVAL_TIMEOUT,
+    );
     let walked: WalkResult =
         serde_json::from_value(val).map_err(|_| PageError::NoSelectorMatches {
             selector: selector.to_string(),
@@ -196,7 +205,7 @@ pub async fn pptx_native_deck(
             cap: max_pages,
         });
     }
-    let slides = walked.slides;
+    let mut slides = walked.slides;
     if slides.is_empty() {
         return Err(PageError::NoSelectorMatches {
             selector: selector.to_string(),
@@ -208,8 +217,16 @@ pub async fn pptx_native_deck(
             cap: max_pages,
         });
     }
+    // Enforce per-slide element cap on the Rust side too so a page that tampers
+    // with JS prototypes/getters cannot bypass MAX_ELEMENTS_PER_SLIDE.
+    for s in &mut slides {
+        if s.elements.len() > MAX_ELEMENTS_PER_SLIDE {
+            s.elements.truncate(MAX_ELEMENTS_PER_SLIDE);
+        }
+    }
     let media = resolve_media(page, &slides).await;
-    Ok((pack(&slides, &media), slides.len()))
+    let bytes = pack_bounded(&slides, &media)?;
+    Ok((bytes, slides.len()))
 }
 
 // ---------------------------------------------------------------------------
@@ -231,8 +248,16 @@ fn is_on_slide(e: &WalkedElement, s: &WalkedSlide) -> bool {
         && e.h.is_finite()
         && s.w.is_finite()
         && s.h.is_finite()
+        && s.w >= 1.0
+        && s.h >= 1.0
+        && s.w <= MAX_SLIDE_COORD_PX
+        && s.h <= MAX_SLIDE_COORD_PX
+        && e.x.abs() <= MAX_SLIDE_COORD_PX
+        && e.y.abs() <= MAX_SLIDE_COORD_PX
         && e.w > 0.0
         && e.h > 0.0
+        && e.w <= MAX_SLIDE_COORD_PX
+        && e.h <= MAX_SLIDE_COORD_PX
         && e.x + e.w > 0.0
         && e.y + e.h > 0.0
         && e.x < s.w
@@ -253,6 +278,9 @@ async fn resolve_media(page: &Page, slides: &[WalkedSlide]) -> Media {
                 continue;
             }
             if let Some(src) = &e.img {
+                if src.len() > MAX_IMG_SRC_BYTES {
+                    continue;
+                }
                 let abs = absolutize(src, &base);
                 if !raw_aliases.contains_key(&abs) {
                     if urls.len() >= MAX_MEDIA_ITEMS {
@@ -380,12 +408,13 @@ fn absolutize(src: &str, base: &str) -> String {
 // Mapping: walked records → DrawingML. Pure functions, DOM order = z-order.
 // ---------------------------------------------------------------------------
 
-/// CSS px → EMU (914400 per inch at 96 dpi).
+/// CSS px → EMU (914400 per inch at 96 dpi), clamped to safe coordinate bounds.
 fn emu(px: f32) -> u64 {
     if !px.is_finite() {
         return 0;
     }
-    (px.max(0.0) * (crate::ooxml::PX_TO_EMU as f32)).round() as u64
+    let clamped = (px as f64).clamp(0.0, MAX_SLIDE_COORD_PX);
+    (clamped * crate::ooxml::PX_TO_EMU as f64).round() as u64
 }
 
 /// A shape fill: the three states an element's background can land in.
@@ -419,7 +448,8 @@ fn drawingml_angle(css_deg: f32) -> u64 {
     if !css_deg.is_finite() {
         return 0;
     }
-    ((90.0 - css_deg).rem_euclid(360.0) * 60000.0).round() as u64
+    let deg = (90.0 - css_deg as f64).rem_euclid(360.0);
+    ((deg * 60_000.0).round() as u64) % 21_600_000
 }
 
 fn hex_of(c: Color) -> String {
@@ -803,21 +833,51 @@ fn map_slide(s: &WalkedSlide, media: &Media) -> (String, String) {
     (slide, rels_xml)
 }
 
-/// Pure packaging: walked slides + resolved media → PPTX bytes. The deck
-/// carries one slide size (max width × max height); smaller slides anchor
-/// at the top-left, same posture as the image-based writer.
-fn pack(slides: &[WalkedSlide], media: &Media) -> Vec<u8> {
+/// Pure packaging: walked slides + resolved media → PPTX bytes, bounded by
+/// `MAX_PPTX_OUTPUT_BYTES` so adversarial text/shape density cannot OOM the
+/// ZIP packager.
+fn pack_bounded(slides: &[WalkedSlide], media: &Media) -> Result<Vec<u8>, PageError> {
+    let max_coord = MAX_SLIDE_COORD_PX as f32;
     let deck_w = slides
         .iter()
-        .map(|s| if s.w.is_finite() { s.w as f32 } else { 0.0 })
+        .map(|s| {
+            if s.w.is_finite() {
+                (s.w as f32).clamp(0.0, max_coord)
+            } else {
+                0.0
+            }
+        })
         .fold(0.0_f32, f32::max)
         .max(1.0);
     let deck_h = slides
         .iter()
-        .map(|s| if s.h.is_finite() { s.h as f32 } else { 0.0 })
+        .map(|s| {
+            if s.h.is_finite() {
+                (s.h as f32).clamp(0.0, max_coord)
+            } else {
+                0.0
+            }
+        })
         .fold(0.0_f32, f32::max)
         .max(1.0);
-    let out: Vec<(String, String)> = slides.iter().map(|s| map_slide(s, media)).collect();
+    let mut total_bytes: usize = media
+        .parts
+        .iter()
+        .fold(0usize, |acc, (_, b)| acc.saturating_add(b.len()));
+    let mut out: Vec<(String, String)> = Vec::with_capacity(slides.len());
+    for s in slides {
+        let (slide_xml, rels_xml) = map_slide(s, media);
+        total_bytes = total_bytes
+            .saturating_add(slide_xml.len())
+            .saturating_add(rels_xml.len());
+        if total_bytes > MAX_PPTX_OUTPUT_BYTES {
+            return Err(PageError::PageCapExceeded {
+                asked: total_bytes,
+                cap: MAX_PPTX_OUTPUT_BYTES,
+            });
+        }
+        out.push((slide_xml, rels_xml));
+    }
     let mut exts: BTreeSet<&str> = BTreeSet::new();
     for (path, _) in &media.parts {
         if let Some(ext) = path.rsplit('.').next() {
@@ -825,7 +885,19 @@ fn pack(slides: &[WalkedSlide], media: &Media) -> Vec<u8> {
         }
     }
     let exts: Vec<&str> = exts.into_iter().collect();
-    pptx_package(&out, &media.parts, emu(deck_w), emu(deck_h), &exts)
+    let bytes = pptx_package(&out, &media.parts, emu(deck_w), emu(deck_h), &exts);
+    if bytes.len() > MAX_PPTX_OUTPUT_BYTES {
+        return Err(PageError::PageCapExceeded {
+            asked: bytes.len(),
+            cap: MAX_PPTX_OUTPUT_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+fn pack(slides: &[WalkedSlide], media: &Media) -> Vec<u8> {
+    pack_bounded(slides, media).expect("test deck within PPTX output cap")
 }
 
 #[cfg(all(test, feature = "screenshot"))]

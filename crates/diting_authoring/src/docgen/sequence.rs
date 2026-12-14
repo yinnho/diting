@@ -60,8 +60,11 @@ fn message_y(index: usize) -> i32 {
 
 /// Does `text` still overflow `available` at its legible minimum?
 fn overflows_at_minimum(text: &str, available: i32, minimum: i32) -> bool {
-    let units = text_units(text) as i32;
-    units * TEXT_WIDTH_FACTOR * minimum > available * 10
+    let units = i64::try_from(text_units(text)).unwrap_or(i64::MAX);
+    units
+        .saturating_mul(i64::from(TEXT_WIDTH_FACTOR))
+        .saturating_mul(i64::from(minimum))
+        > i64::from(available).saturating_mul(10)
 }
 
 /// (stroke, width, dash, text fill) per message variant — sizes and dash

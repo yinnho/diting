@@ -179,7 +179,8 @@ fn host_of(headers: &HeaderMap) -> String {
     headers
         .get("host")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && crate::host_guard::parse_host_part(s).is_some())
         .unwrap_or("127.0.0.1:8089")
         .to_string()
 }
@@ -205,6 +206,10 @@ async fn version(headers: HeaderMap) -> Json<Value> {
     }))
 }
 
+const MAX_CDP_CLIENTS: usize = 256;
+const MAX_CDP_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CDP_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 async fn browser_ws(
     State(hub): State<SharedHub>,
     ws: WebSocketUpgrade,
@@ -213,8 +218,20 @@ async fn browser_ws(
     if id != browser_id() {
         return (StatusCode::NOT_FOUND, "unknown browser").into_response();
     }
-    let (client, home, inbox) = hub.lock().await.open(None);
-    ws.on_upgrade(move |socket| run_socket(hub, socket, client, home, inbox))
+    if hub.lock().await.clients.len() >= MAX_CDP_CLIENTS {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many CDP clients").into_response();
+    }
+    ws.max_message_size(MAX_CDP_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_CDP_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let opened = {
+                let mut g = hub.lock().await;
+                (g.clients.len() < MAX_CDP_CLIENTS).then(|| g.open(None))
+            };
+            if let Some((client, home, inbox)) = opened {
+                run_socket(hub, socket, client, home, inbox).await;
+            }
+        })
 }
 
 async fn page_ws(
@@ -222,16 +239,31 @@ async fn page_ws(
     ws: WebSocketUpgrade,
     Path(id): Path<String>,
 ) -> Response {
-    let opened = {
-        let mut hub = hub.lock().await;
-        hub.pages.contains_key(&id).then(|| hub.open(Some(id)))
-    };
-    match opened {
-        Some((client, home, inbox)) => {
-            ws.on_upgrade(move |socket| run_socket(hub, socket, client, home, inbox))
+    let check = {
+        let g = hub.lock().await;
+        if !g.pages.contains_key(&id) {
+            Err((StatusCode::NOT_FOUND, "unknown page"))
+        } else if g.clients.len() >= MAX_CDP_CLIENTS {
+            Err((StatusCode::SERVICE_UNAVAILABLE, "too many CDP clients"))
+        } else {
+            Ok(())
         }
-        None => (StatusCode::NOT_FOUND, "unknown page").into_response(),
+    };
+    if let Err(err_resp) = check {
+        return err_resp.into_response();
     }
+    ws.max_message_size(MAX_CDP_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_CDP_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let opened = {
+                let mut g = hub.lock().await;
+                (g.clients.len() < MAX_CDP_CLIENTS && g.pages.contains_key(&id))
+                    .then(|| g.open(Some(id)))
+            };
+            if let Some((client, home, inbox)) = opened {
+                run_socket(hub, socket, client, home, inbox).await;
+            }
+        })
 }
 
 /// One socket, browser or page. Commands come in from the socket, events

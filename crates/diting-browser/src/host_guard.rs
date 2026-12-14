@@ -31,7 +31,7 @@ pub fn disabled_by_env() -> bool {
 /// Host part of an authority (`host[:port]`, `[v6]:port`, bare v6), lowercased.
 /// Returns `None` for malformed authorities containing whitespace, control
 /// bytes, userinfo (`@`), path separators, or a non-numeric port.
-fn parse_host_part(authority: &str) -> Option<String> {
+pub(crate) fn parse_host_part(authority: &str) -> Option<String> {
     let a = authority.trim();
     if a.is_empty()
         || a.bytes().any(|b| {

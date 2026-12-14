@@ -468,6 +468,12 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
         if phase.label.trim().is_empty() {
             problems.push(format!("phase \"{}\" must have a label", phase.id));
         }
+        if phase.from_col > 5 || phase.to_col > 5 {
+            problems.push(format!(
+                "phase \"{}\" columns {}..{} out of range — workflow columns are 0..=5",
+                phase.id, phase.from_col, phase.to_col
+            ));
+        }
         if phase.from_col > phase.to_col {
             problems.push(format!(
                 "phase \"{}\" spans columns {}..{} backwards — fromCol must be ≤ toCol",
@@ -495,6 +501,12 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
             problems.push(format!(
                 "group \"{}\" sits in unknown lane \"{}\"",
                 group.id, group.lane
+            ));
+        }
+        if group.from_col > 5 || group.to_col > 5 {
+            problems.push(format!(
+                "group \"{}\" columns {}..{} out of range — workflow columns are 0..=5",
+                group.id, group.from_col, group.to_col
             ));
         }
         if group.from_col > group.to_col {
@@ -1289,5 +1301,56 @@ mod tests {
         // fitted_font must not overflow on extreme available width.
         let font = crate::docgen::svgutil::fitted_font("label", i32::MAX, 16, 10);
         assert_eq!(font, 16);
+    }
+
+    #[test]
+    fn round63_workflow_rejects_out_of_range_phase_and_group_cols() {
+        let wf = WorkflowSpec {
+            title: "Bounds".to_string(),
+            lanes: vec![Lane {
+                id: "l1".to_string(),
+                label: "L1".to_string(),
+                variant: None,
+            }],
+            nodes: vec![WorkflowNode {
+                id: "n1".to_string(),
+                kind: "process".to_string(),
+                label: "N1".to_string(),
+                lane: "l1".to_string(),
+                col: 0,
+                sublabel: None,
+                tag: None,
+                y_offset: None,
+            }],
+            edges: vec![],
+            phases: vec![Phase {
+                id: "p1".to_string(),
+                label: "P1".to_string(),
+                from_col: 0,
+                to_col: 6,
+                variant: None,
+            }],
+            groups: vec![NodeGroup {
+                id: "g1".to_string(),
+                label: "G1".to_string(),
+                lane: "l1".to_string(),
+                from_col: 0,
+                to_col: 7,
+                variant: None,
+            }],
+        };
+        let probs = validate_workflow(&wf);
+        assert!(
+            probs
+                .iter()
+                .any(|p| p.contains("phase \"p1\"") && p.contains("out of range")),
+            "expected phase out-of-range problem, got {probs:?}"
+        );
+        assert!(
+            probs
+                .iter()
+                .any(|p| p.contains("group \"g1\"") && p.contains("out of range")),
+            "expected group out-of-range problem, got {probs:?}"
+        );
     }
 }

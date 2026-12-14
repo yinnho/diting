@@ -66,7 +66,9 @@ pub(crate) fn format_snapshot_text(snap: &Value) -> String {
 }
 
 fn escape_name(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace(['\r', '\n'], " ")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 fn format_snapshot_json(parsed: &Value) -> Value {

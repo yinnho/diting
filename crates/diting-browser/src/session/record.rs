@@ -93,18 +93,21 @@ fn shell_quote(s: &str) -> String {
 /// or values containing quotes/newlines/CJK survive verbatim. Returns None
 /// for a storage object with nothing in it.
 pub(crate) fn inject_storage_js(storage: &Value) -> Option<String> {
-    let ls = storage.get("local_storage").filter(|v| v.is_object())?;
-    let ss = storage
-        .get("session_storage")
-        .cloned()
-        .unwrap_or(serde_json::json!({}));
+    let ls_opt = storage.get("local_storage").filter(|v| v.is_object());
+    let ss_opt = storage.get("session_storage").filter(|v| v.is_object());
+    if ls_opt.is_none() && ss_opt.is_none() {
+        return None;
+    }
+    let empty = serde_json::json!({});
+    let ls = ls_opt.unwrap_or(&empty);
+    let ss = ss_opt.unwrap_or(&empty);
     let ls_lit = serde_json::to_string(&serde_json::to_string(ls).ok()?).ok()?;
-    let ss_lit = serde_json::to_string(&serde_json::to_string(&ss).ok()?).ok()?;
+    let ss_lit = serde_json::to_string(&serde_json::to_string(ss).ok()?).ok()?;
     Some(format!(
-        "(function(){{ var n=0; var ls=JSON.parse({ls_lit}); \
-         for (var k in ls) {{ try {{ localStorage.setItem(k, String(ls[k])); n++; }} catch(e) {{}} }} \
-         var ss=JSON.parse({ss_lit}); \
-         for (var k in ss) {{ try {{ sessionStorage.setItem(k, String(ss[k])); n++; }} catch(e) {{}} }} \
+        "(function(){{ var n=0; var ls=JSON.parse({ls_lit}); var lk=Object.keys(ls); \
+         for (var i=0;i<lk.length;i++) {{ try {{ localStorage.setItem(lk[i], String(ls[lk[i]])); n++; }} catch(e) {{}} }} \
+         var ss=JSON.parse({ss_lit}); var sk=Object.keys(ss); \
+         for (var j=0;j<sk.length;j++) {{ try {{ sessionStorage.setItem(sk[j], String(ss[sk[j]])); n++; }} catch(e) {{}} }} \
          return n; }})()"
     ))
 }
@@ -117,7 +120,16 @@ pub fn replay_bash(jsonl: &str, default_base: &str) -> String {
     out.push_str("# Treat this file like credentials — it contains any cookies injected\n");
     out.push_str("# at session create.\n");
     out.push_str("set -eu\n");
-    out.push_str(&format!("BASE=\"${{DITING_URL:-{default_base}}}\"\n"));
+    let safe_base = !default_base.is_empty()
+        && default_base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'));
+    if safe_base {
+        out.push_str(&format!("BASE=\"${{DITING_URL:-{default_base}}}\"\n"));
+    } else {
+        out.push_str(&format!("DEFAULT_BASE={}\n", shell_quote(default_base)));
+        out.push_str("BASE=\"${DITING_URL:-$DEFAULT_BASE}\"\n");
+    }
     out.push_str("POST() { curl -sS -X POST \"$BASE/$1\" -H 'Content-Type: application/json' -d \"$2\"; }\n\n");
 
     let mut sid_bound = false;
@@ -214,4 +226,30 @@ pub fn replay_bash(jsonl: &str, default_base: &str) -> String {
         out.push_str("echo\n");
     }
     out
+}
+
+#[cfg(test)]
+mod round63_tests {
+    use super::{inject_storage_js, replay_bash};
+
+    #[test]
+    fn round63_replay_bash_quotes_hostile_default_base_and_injects_session_storage() {
+        let script = replay_bash("", "http://127.0.0.1:8080/$(id);rm -rf /");
+        assert!(
+            script.contains("DEFAULT_BASE='http://127.0.0.1:8080/$(id);rm -rf /'"),
+            "hostile default_base must be single-quoted, got:\n{script}"
+        );
+        assert!(
+            script.contains("BASE=\"${DITING_URL:-$DEFAULT_BASE}\""),
+            "must reference $DEFAULT_BASE safely"
+        );
+
+        let safe = replay_bash("", "http://127.0.0.1:8080");
+        assert!(safe.contains("BASE=\"${DITING_URL:-http://127.0.0.1:8080}\""));
+
+        let storage = serde_json::json!({"session_storage": {"k": "v"}});
+        let js = inject_storage_js(&storage).expect("session_storage-only blob must produce JS");
+        assert!(js.contains("Object.keys(ss)"));
+        assert!(js.contains("sessionStorage.setItem"));
+    }
 }

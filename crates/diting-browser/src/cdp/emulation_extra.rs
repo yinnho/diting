@@ -554,11 +554,49 @@ pub(super) async fn handle_browser_permissions(
 ) -> Result<Out, Failure> {
     match method {
         "Browser.getBrowserCommandLine" => {
-            let args: Vec<String> = std::env::args().collect();
+            // Expose only binary basename and safe flag names, never raw host
+            // paths, CIDR allowlists, proxy credentials, or auth tokens.
+            let mut safe_args = Vec::new();
+            let mut raw = std::env::args();
+            if let Some(prog) = raw.next() {
+                let name = std::path::Path::new(&prog)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("diting")
+                    .to_string();
+                safe_args.push(name);
+            }
+            let mut skip_next = false;
+            for arg in raw {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if let Some(flag) = arg.strip_prefix("--") {
+                    let key = flag.split('=').next().unwrap_or(flag);
+                    let sensitive = matches!(
+                        key,
+                        "token"
+                            | "proxy"
+                            | "font-dir"
+                            | "storage-dir"
+                            | "cookie-store-dir"
+                            | "allow-network"
+                            | "plugin-dir"
+                    );
+                    if sensitive {
+                        if !flag.contains('=') {
+                            skip_next = true;
+                        }
+                        continue;
+                    }
+                    safe_args.push(format!("--{key}"));
+                }
+            }
             Ok(Out::from_frames(vec![ok(
                 id,
                 session,
-                json!({ "arguments": args }),
+                json!({ "arguments": safe_args }),
             )]))
         }
         "Browser.grantPermissions" => {

@@ -164,9 +164,12 @@ fn encode_frame(
     }
     let dst_w = ((src_w as f64 * scale).round() as u32).max(1);
     let dst_h = ((src_h as f64 * scale).round() as u32).max(1);
+    if u64::from(dst_w).saturating_mul(u64::from(dst_h)) > super::screenshot::MAX_PIXELS {
+        return Err("screencast frame exceeds maximum pixel budget".to_string());
+    }
 
-    let rgba: Vec<u8> = if dst_w == src_w && dst_h == src_h {
-        image.rgba.as_ref().clone()
+    let resized: Option<Vec<u8>> = if dst_w == src_w && dst_h == src_h {
+        None
     } else {
         let out_bytes = (dst_w as usize)
             .checked_mul(dst_h as usize)
@@ -186,11 +189,12 @@ fn encode_frame(
                 }
             }
         }
-        out
+        Some(out)
     };
+    let rgba: &[u8] = resized.as_deref().unwrap_or(image.rgba.as_slice());
 
     let bytes = if format == "png" {
-        encode_png_rgba(dst_w, dst_h, &rgba)?
+        encode_png_rgba(dst_w, dst_h, rgba)?
     } else {
         let rgb_len = (dst_w as usize)
             .checked_mul(dst_h as usize)

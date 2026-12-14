@@ -42,6 +42,15 @@ fn emit_internal_console(
     }
     if let Some(rest) = text.strip_prefix(BINDING_PREFIX) {
         if let Ok(payload) = serde_json::from_str::<Value>(rest) {
+            let expected_nonce = hub
+                .pages
+                .get(target)
+                .map(|p| p.binding_nonce.as_str())
+                .unwrap_or("");
+            let got_nonce = payload.get("nonce").and_then(Value::as_str).unwrap_or("");
+            if expected_nonce.is_empty() || got_nonce != expected_nonce {
+                return true;
+            }
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
             let body = payload.get("payload").and_then(Value::as_str).unwrap_or("");
             let call_frame_id = payload.get("frameId").and_then(Value::as_str);
@@ -231,6 +240,9 @@ fn emit_internal_console(
                 if method == "Page.frameRequestedNavigation" && params.get("frameId").is_none() {
                     params["frameId"] = json!(target);
                 }
+                if !is_allowed_console_cdp_event(method) {
+                    return true;
+                }
                 to_sessions(
                     hub,
                     out,
@@ -243,10 +255,6 @@ fn emit_internal_console(
                             slot.network_on
                         } else if method.starts_with("Runtime.") {
                             slot.runtime_on
-                        } else if method.starts_with("Audits.") {
-                            slot.audits_on
-                        } else if method.starts_with("Log.") {
-                            slot.log_on
                         } else if method.starts_with("WebMCP.") {
                             slot.webmcp_on
                         } else if method.starts_with("DOM.") {
@@ -271,6 +279,44 @@ fn emit_internal_console(
         return true;
     }
     false
+}
+
+/// Explicit allowlist of CDP events that may ride the internal console bridge.
+/// Blocks untrusted page scripts from forging privileged events such as
+/// `Page.frameNavigated`, `Page.javascriptDialogOpening`, `Audits.*`, `Log.*`,
+/// or `Runtime.executionContextCreated`.
+pub(super) fn is_allowed_console_cdp_event(method: &str) -> bool {
+    matches!(
+        method,
+        "Page.frameRequestedNavigation"
+            | "Page.windowOpen"
+            | "Page.screencastVisibilityChanged"
+            | "Network.webSocketCreated"
+            | "Network.webSocketWillSendHandshakeRequest"
+            | "Network.webSocketHandshakeResponseReceived"
+            | "Network.webSocketFrameSent"
+            | "Network.webSocketFrameReceived"
+            | "Network.webSocketFrameError"
+            | "Network.webSocketClosed"
+            | "Network.eventSourceMessageReceived"
+            | "Network.requestWillBeSent"
+            | "Network.responseReceived"
+            | "Network.loadingFinished"
+            | "Network.loadingFailed"
+            | "Runtime.exceptionThrown"
+            | "WebMCP.toolsAdded"
+            | "WebMCP.toolsRemoved"
+            | "WebMCP.toolInvoked"
+            | "WebMCP.toolResponded"
+            | "DOM.attributeModified"
+            | "DOM.attributeRemoved"
+            | "DOM.characterDataModified"
+            | "DOM.childNodeCountUpdated"
+            | "DOM.childNodeInserted"
+            | "DOM.childNodeRemoved"
+            | "DOM.documentUpdated"
+            | "DOM.setChildNodes"
+    )
 }
 
 /// [`side_frames`](super::side_frames) for a page already in hand — what
@@ -457,5 +503,48 @@ pub(super) fn page_side_frames(
             "DOM.documentUpdated",
             || json!({}),
         );
+    }
+}
+
+#[cfg(test)]
+mod round63_tests {
+    use super::is_allowed_console_cdp_event;
+
+    #[test]
+    fn round63_console_cdp_event_allowlist_blocks_forged_sensitive_events() {
+        for allowed in [
+            "Page.windowOpen",
+            "Network.webSocketCreated",
+            "Network.webSocketClosed",
+            "Network.webSocketFrameSent",
+            "Network.webSocketFrameReceived",
+            "Network.eventSourceMessageReceived",
+            "WebMCP.toolInvoked",
+            "DOM.childNodeInserted",
+            "DOM.childNodeRemoved",
+            "DOM.attributeModified",
+            "DOM.characterDataModified",
+        ] {
+            assert!(
+                is_allowed_console_cdp_event(allowed),
+                "{allowed} should be allowed"
+            );
+        }
+        for forged in [
+            "Page.frameNavigated",
+            "Page.javascriptDialogOpening",
+            "Page.fileChooserOpened",
+            "Page.loadEventFired",
+            "Audits.issueAdded",
+            "Runtime.bindingCalled",
+            "Runtime.executionContextCreated",
+            "Target.attachedToTarget",
+            "Log.entryAdded",
+        ] {
+            assert!(
+                !is_allowed_console_cdp_event(forged),
+                "forged console event {forged} must be rejected"
+            );
+        }
     }
 }

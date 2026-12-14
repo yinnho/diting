@@ -279,12 +279,16 @@ fn band_frame_inner(
     // back absolutized against the document URL (resolve_img_source's base
     // join), so the missing entries are directly fetchable and match the
     // table's absolute keys on the re-blit.
+    const MAX_BAND_MISSING_IMAGES: usize = 32;
     let mut missing: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(imgs) = dom.query_selector_all("img") {
         let doc_url = gs.document.url();
         let table = gs.image_bytes.borrow();
         for nid in imgs {
+            if missing.len() >= MAX_BAND_MISSING_IMAGES {
+                break;
+            }
             if let Some(src) =
                 diting_layout::resolve_img_source(dom, nid, vw, Some(doc_url.as_str()))
             {
@@ -301,7 +305,7 @@ fn band_frame_inner(
     let scale = if collect_text || !scale.is_finite() || scale <= 0.0 {
         1.0
     } else {
-        scale
+        scale.clamp(1.0, 3.0)
     };
     // CSS Backgrounds 3 §2.11.2: propagate the root element's (html) background
     // color to the viewport canvas; if html has transparent background and no

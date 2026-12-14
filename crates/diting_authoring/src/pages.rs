@@ -133,6 +133,8 @@ pub async fn render_page_set(
 pub const MAX_PAGE_PIXELS: u64 = 16_777_216;
 pub const MAX_TOTAL_PIXELS: u64 = 134_217_728;
 const MAX_SLIDE_DIM: f32 = 8192.0;
+const MAX_PRINT_PAGES: usize = 1_000;
+const PAGE_EVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub async fn render_page_set_with(
     page: &mut Page,
@@ -156,7 +158,7 @@ pub async fn render_page_set_with(
 
     let bands = match &opts.mode {
         PageMode::Print => print_bands(page, w, page_h, opts.max_pages)?,
-        PageMode::Slides(selector) => slide_bands(page, selector)?,
+        PageMode::Slides(selector) => slide_bands(page, selector, opts.max_pages)?,
     };
     if bands.len() > opts.max_pages {
         return Err(PageError::PageCapExceeded {
@@ -240,13 +242,14 @@ fn print_bands(
     // and viewport height in one probe. Script/style and friends have no
     // visual box — their gBCR would fall back to synthetic grid cells and
     // poison the break search, so they're skipped in JS.
-    let probe = page.evaluate(
+    let probe = page.evaluate_with_timeout(
         "(() => { const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','LINK','META']); \
          const kids = (document.body && document.body.children) || []; \
          const out = []; \
          for (const e of kids) { if (skip.has(e.tagName)) continue; out.push(e.getBoundingClientRect().bottom); } \
          const d = document.documentElement; \
          return { b: out, sh: d.scrollHeight, ih: window.innerHeight }; })()",
+        PAGE_EVAL_TIMEOUT,
     );
     let obj = probe.as_object();
     let mut bottoms: Vec<f32> = obj
@@ -292,13 +295,15 @@ fn print_bands(
     let mut bands: Vec<Band> = Vec::new();
     let mut y = 0.0f32;
     // Allow one extra band before checking `max_pages` so a sub-MIN_TAIL tail
-    // page still gets a chance to merge into the preceding page (line below).
-    let loop_cap = max_pages.saturating_add(2);
+    // page still gets a chance to merge into the preceding page (line below),
+    // while clamping direct-caller max_pages against MAX_PRINT_PAGES.
+    let effective_cap = max_pages.min(MAX_PRINT_PAGES);
+    let loop_cap = effective_cap.saturating_add(2);
     while y < content_h {
         if bands.len() >= loop_cap {
             return Err(PageError::PageCapExceeded {
                 asked: bands.len(),
-                cap: max_pages,
+                cap: effective_cap,
             });
         }
         let remaining = content_h - y;
@@ -348,16 +353,36 @@ fn print_bands(
 /// own origin and size. Horizontal decks (the flex-row + translateX layout)
 /// share `y = 0` and differ only in `x` — the band must carry both axes or
 /// every match renders the first viewport's frame (#60).
-fn slide_bands(page: &mut Page, selector: &str) -> Result<Vec<Band>, PageError> {
+fn slide_bands(page: &mut Page, selector: &str, max_pages: usize) -> Result<Vec<Band>, PageError> {
     // The selector rides in as a JSON-encoded string literal — it is page
-    // input, never trusted JS source.
+    // input, never trusted JS source. Bound DOM inspection inside JS so a
+    // selector matching tens of thousands of nodes cannot stall layout/eval.
     let lit = serde_json::to_string(selector).unwrap_or_else(|_| "''".to_string());
-    let rects_json = page.evaluate(&format!(
-        "(() => {{ return Array.from(document.querySelectorAll({lit})) \
-         .map(e => {{ const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }}); }})()"
-    ));
+    let effective_cap = max_pages.min(MAX_PRINT_PAGES);
+    let max_scan = effective_cap.saturating_mul(4).clamp(256, 4096);
+    let rects_json = page.evaluate_with_timeout(
+        &format!(
+            "(() => {{ const nodes = document.querySelectorAll({lit}); \
+             if (nodes.length > {max_scan}) return {{ overflow: nodes.length }}; \
+             const out = []; \
+             for (const e of nodes) {{ \
+               const r = e.getBoundingClientRect(); \
+               out.push([r.x, r.y, r.width, r.height]); \
+               if (out.length > {effective_cap} + 16) break; \
+             }} \
+             return {{ rects: out, total: nodes.length }}; }})()"
+        ),
+        PAGE_EVAL_TIMEOUT,
+    );
+    if let Some(overflow) = rects_json.get("overflow").and_then(|v| v.as_u64()) {
+        return Err(PageError::PageCapExceeded {
+            asked: overflow as usize,
+            cap: max_pages,
+        });
+    }
     let rects: Vec<(f32, f32, f32, f32)> = rects_json
-        .as_array()
+        .get("rects")
+        .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
                 .filter_map(|v| {
@@ -371,12 +396,7 @@ fn slide_bands(page: &mut Page, selector: &str) -> Result<Vec<Band>, PageError> 
                 .collect()
         })
         .unwrap_or_default();
-    if rects.is_empty() {
-        return Err(PageError::NoSelectorMatches {
-            selector: selector.to_string(),
-        });
-    }
-    Ok(rects
+    let bands: Vec<Band> = rects
         .into_iter()
         .filter(|(x, y, w, h)| {
             x.is_finite()
@@ -390,7 +410,13 @@ fn slide_bands(page: &mut Page, selector: &str) -> Result<Vec<Band>, PageError> 
                 && (w.ceil() as u64).saturating_mul(h.ceil() as u64) <= MAX_PAGE_PIXELS
         })
         .map(|(x, y, w, h)| Band { x, y, vw: w, vh: h })
-        .collect())
+        .collect();
+    if bands.is_empty() {
+        return Err(PageError::NoSelectorMatches {
+            selector: selector.to_string(),
+        });
+    }
+    Ok(bands)
 }
 
 /// One band paint, the shared primitive. Cut semantics (#60): `(x, y)` is
@@ -476,12 +502,20 @@ pub fn pdf_of_pages(
     for (_, _, _, ops) in pages {
         for op in *ops {
             let PdfOp::Line(l) = op else { continue };
+            if !l.font_size.is_finite() || l.font_size <= 0.0 {
+                continue;
+            }
             for g in &l.glyphs {
+                let ratio = if g.advance.is_finite() {
+                    (g.advance / l.font_size.max(1.0)).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
                 widths
                     .entry(g.face)
                     .or_default()
                     .entry(g.gid)
-                    .or_insert(g.advance / l.font_size.max(1.0));
+                    .or_insert(ratio);
                 if !g.unicode.is_empty() {
                     to_unicode
                         .entry(g.face)
@@ -504,9 +538,15 @@ pub fn pdf_of_pages(
         metrics.insert(*f, m);
     }
     for (f, ws) in widths.iter_mut() {
-        let upem = metrics[f].2;
+        let raw_upem = metrics[f].2;
+        let upem = if raw_upem.is_finite() && raw_upem > 0.0 {
+            raw_upem
+        } else {
+            1000.0
+        };
         for w in ws.values_mut() {
-            *w = (*w * upem).round();
+            let scaled = (*w * upem).round();
+            *w = if scaled.is_finite() { scaled } else { 0.0 };
         }
     }
 
@@ -539,7 +579,10 @@ pub fn pdf_of_pages(
              /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
              1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
         );
-        let entries: Vec<(&u16, &String)> = to_unicode[f].iter().collect();
+        let entries: Vec<(&u16, &String)> = to_unicode
+            .get(f)
+            .map(|m| m.iter().collect())
+            .unwrap_or_default();
         for chunk in entries.chunks(100) {
             s.push_str(&format!("{} beginbfchar\n", chunk.len()));
             for (gid, text) in chunk {
@@ -611,12 +654,19 @@ pub fn pdf_of_pages(
                     if !x.is_finite() || !y.is_finite() || !cw.is_finite() || !ch.is_finite() {
                         continue;
                     }
+                    let clip_x = *x as f64 * PX_TO_PT;
+                    let clip_y = (h as f64 - (*y as f64 + *ch as f64)) * PX_TO_PT;
+                    let clip_w = *cw as f64 * PX_TO_PT;
+                    let clip_h = *ch as f64 * PX_TO_PT;
+                    if !clip_x.is_finite()
+                        || !clip_y.is_finite()
+                        || !clip_w.is_finite()
+                        || !clip_h.is_finite()
+                    {
+                        continue;
+                    }
                     content.push_str(&format!(
-                        "q {:.2} {:.2} {:.2} {:.2} re W n\n",
-                        *x as f64 * PX_TO_PT,
-                        (h as f64 - (*y + *ch) as f64) * PX_TO_PT,
-                        *cw as f64 * PX_TO_PT,
-                        *ch as f64 * PX_TO_PT,
+                        "q {clip_x:.2} {clip_y:.2} {clip_w:.2} {clip_h:.2} re W n\n",
                     ));
                     clip_depth += 1;
                 }
@@ -658,18 +708,26 @@ pub fn pdf_of_pages(
                         ));
                     }
                     content.push_str("ET\n");
-                    let th = (l.font_size / 16.0).round().max(1.0) as f64;
-                    for &(sx, sy, sw) in &l.strokes {
-                        if !sx.is_finite() || !sy.is_finite() || !sw.is_finite() {
-                            continue;
+                    let th = (l.font_size as f64 / 16.0).round().max(1.0);
+                    let th_pt = th * PX_TO_PT;
+                    if th_pt.is_finite() {
+                        for &(sx, sy, sw) in &l.strokes {
+                            if !sx.is_finite() || !sy.is_finite() || !sw.is_finite() {
+                                continue;
+                            }
+                            let stroke_x = sx as f64 * PX_TO_PT;
+                            let stroke_y = (h as f64 - (sy as f64 + th)) * PX_TO_PT;
+                            let stroke_w = sw as f64 * PX_TO_PT;
+                            if !stroke_x.is_finite()
+                                || !stroke_y.is_finite()
+                                || !stroke_w.is_finite()
+                            {
+                                continue;
+                            }
+                            content.push_str(&format!(
+                                "{stroke_x:.2} {stroke_y:.2} {stroke_w:.2} {th_pt:.2} re f\n",
+                            ));
                         }
-                        content.push_str(&format!(
-                            "{:.2} {:.2} {:.2} {:.2} re f\n",
-                            sx as f64 * PX_TO_PT,
-                            (h as f64 - (sy + th as f32) as f64) * PX_TO_PT,
-                            sw as f64 * PX_TO_PT,
-                            th * PX_TO_PT,
-                        ));
                     }
                 }
             }
@@ -1633,5 +1691,56 @@ html,body{margin:0;padding:0}
         };
         let err = render_page_set(&mut page, &huge_opts).await.unwrap_err();
         assert!(matches!(err, PageError::PageCapExceeded { .. }), "{err}");
+    }
+
+    #[test]
+    fn round63_pdf_handles_empty_unicode_face_and_nonfinite_metrics() {
+        use diting::diting_layout::paint::{PdfLine, PdfOp};
+        use diting::diting_layout::text::{PdfFace, PdfGlyph};
+
+        let ops = [
+            PdfOp::Clip {
+                x: 0.0,
+                y: f32::MAX,
+                w: 10.0,
+                h: f32::MAX,
+            },
+            PdfOp::Line(PdfLine {
+                font_size: 16.0,
+                color: [0, 0, 0, 255],
+                glyphs: vec![PdfGlyph {
+                    gid: 3,
+                    x: 10.0,
+                    y: 20.0,
+                    advance: f32::NAN,
+                    face: PdfFace::Regular,
+                    unicode: String::new(),
+                }],
+                strokes: vec![(0.0, f32::MAX, 10.0)],
+            }),
+            PdfOp::PopClip,
+        ];
+        let jpeg = [0xFFu8, 0xD8, 0xFF, 0xD9];
+        let pdf = pdf_of_pages(&[(100, 100, &jpeg[..], &ops[..])]);
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        // Inspect the textual PDF objects before the raw embedded FontFile2
+        // binary stream (content stream + CIDFont /W + FontDescriptor).
+        let font_bin = pdf
+            .windows(b"/Length1 ".len())
+            .position(|w| w == b"/Length1 ")
+            .unwrap_or(pdf.len());
+        let head = String::from_utf8_lossy(&pdf[..font_bin]);
+        assert!(!head.contains("NaN"), "PDF objects must never contain NaN");
+        assert!(!head.contains("inf"), "PDF objects must never contain inf");
+        assert!(
+            head.contains("/W [ 3 [0] ]"),
+            "NaN advance should clamp to 0 width, got: {head}"
+        );
+        // ToUnicode CMap after FontFile2 must exist even when all glyphs had
+        // empty unicode strings (used to panic indexing to_unicode[f]).
+        assert!(
+            pdf.windows(b"begincmap".len()).any(|w| w == b"begincmap"),
+            "ToUnicode CMap stream must be emitted without panicking"
+        );
     }
 }

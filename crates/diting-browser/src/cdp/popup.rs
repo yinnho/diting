@@ -886,6 +886,7 @@ async fn open_popup_target(
         paused_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         resumed_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         log_entries: std::sync::Mutex::new(Vec::new()),
+        binding_nonce: uuid::Uuid::new_v4().simple().to_string(),
     };
     let mut page = page;
     page.push_tx = super::push::follow(hub.clone(), child_target_id.clone(), &engine).await;

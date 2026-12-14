@@ -198,18 +198,19 @@ pub(super) async fn browser_storage_cookies(
     Ok(Out::from_frames(vec![ok(id, session, result)]))
 }
 
-fn binding_install_js(name_lit: &str) -> String {
+fn binding_install_js(name_lit: &str, nonce_lit: &str) -> String {
     let prefix_lit = serde_json::to_string(BINDING_PREFIX).unwrap_or_else(|_| "\"\"".into());
     format!(
         "(function(){{\
             var _emit = console.debug.bind(console);\
             var _pfx = {prefix_lit};\
+            var _nonce = {nonce_lit};\
             var name = {name_lit};\
             var fn = function(payload) {{\
                 if (arguments.length !== 1 || typeof payload !== 'string') {{\
                     throw new TypeError('Invalid arguments');\
                 }}\
-                _emit(_pfx + JSON.stringify({{ name: name, payload: payload, frameId: globalThis.__diting_frame_id || null }}));\
+                _emit(_pfx + JSON.stringify({{ name: name, payload: payload, nonce: _nonce, frameId: globalThis.__diting_frame_id || null }}));\
             }};\
             globalThis[name] = fn;\
             (globalThis.__diting_bindings || (globalThis.__diting_bindings = Object.create(null)))[name] = true;\
@@ -496,10 +497,15 @@ pub(super) async fn handle(
             let ctx_id = optional_integer(params, "executionContextId")?;
             let ctx_name = optional_string(params, "executionContextName")?.map(str::to_string);
             let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
-            let source = binding_install_js(&name_lit);
             let ident = format!("__binding:{name}");
-            let iso_target: Option<(i64, Option<String>)> = {
+            let (source, nonce_lit, iso_target): (String, String, Option<(i64, Option<String>)>) = {
                 let mut guard = hub.lock().await;
+                let page_nonce = page_of(&guard, session)
+                    .map(|p| p.binding_nonce.clone())
+                    .unwrap_or_default();
+                let nonce_lit =
+                    serde_json::to_string(&page_nonce).unwrap_or_else(|_| "\"\"".into());
+                let source = binding_install_js(&name_lit, &nonce_lit);
                 if let Ok(page) = page_of(&guard, session) {
                     if !page.bindings.contains_key(name)
                         && page.bindings.len() >= MAX_BINDINGS_PER_PAGE
@@ -512,7 +518,7 @@ pub(super) async fn handle(
                 if let Some(slot) = guard.sessions.get_mut(session) {
                     slot.bindings.insert(name.to_string());
                 }
-                if let Ok(page) = page_of_mut(&mut guard, session) {
+                let iso_target = if let Ok(page) = page_of_mut(&mut guard, session) {
                     let iso = ctx_id.and_then(|cid| {
                         page.worlds.iter().find(|w| {
                             w.id == cid
@@ -548,7 +554,8 @@ pub(super) async fn handle(
                     }
                 } else {
                     None
-                }
+                };
+                (source, nonce_lit, iso_target)
             };
             if let Some((wid, frame_id_opt)) = iso_target {
                 let prefix_lit =
@@ -567,12 +574,13 @@ pub(super) async fn handle(
                         var __iso = __getIso({wid}, {host_js});\
                         var _emit = console.debug.bind(console);\
                         var _pfx = {prefix_lit};\
+                        var _nonce = {nonce_lit};\
                         var name = {name_lit};\
                         __iso[name] = function(payload) {{\
                             if (arguments.length !== 1 || typeof payload !== 'string') {{\
                                 throw new TypeError('Invalid arguments');\
                             }}\
-                            _emit(_pfx + JSON.stringify({{ name: name, payload: payload, frameId: null }}));\
+                            _emit(_pfx + JSON.stringify({{ name: name, payload: payload, nonce: _nonce, frameId: null }}));\
                         }};\
                     }})()",
                     helper = super::frames::ISOLATED_WORLD_HELPER,

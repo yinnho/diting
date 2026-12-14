@@ -30,12 +30,15 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use serde::de::{Deserializer as _, MapAccess};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 use super::{params, Out, SharedHub};
+
+const MAX_IMMEDIATE_DISPATCHES: usize = 64;
 
 /// Per-socket command scheduler: preserves strict FIFO arrival order per
 /// `sessionId` (so pipelined `mouseMoved -> mousePressed -> mouseReleased` and
@@ -43,10 +46,20 @@ use super::{params, Out, SharedHub};
 /// threads), while fast-laning pause-resolution and close commands so an
 /// in-flight `Fetch.requestPaused` or `Page.javascriptDialogOpening` never
 /// deadlocks.
-#[derive(Default)]
 pub(super) struct SocketDispatcher {
     lanes: HashMap<Option<String>, mpsc::UnboundedSender<(String, bool)>>,
     io_lanes: HashMap<Option<String>, mpsc::UnboundedSender<String>>,
+    immediate_sem: Arc<Semaphore>,
+}
+
+impl Default for SocketDispatcher {
+    fn default() -> Self {
+        Self {
+            lanes: HashMap::new(),
+            io_lanes: HashMap::new(),
+            immediate_sem: Arc::new(Semaphore::new(MAX_IMMEDIATE_DISPATCHES)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,7 +88,12 @@ impl SocketDispatcher {
             });
         }
         if kind == DispatchLane::Immediate {
+            let sem = self.immediate_sem.clone();
             tokio::spawn(async move {
+                let _permit = match sem.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return,
+                };
                 let out = super::dispatch(hub, client, home.as_deref(), &text).await;
                 let _ = results_tx.send(out);
             });
@@ -86,10 +104,7 @@ impl SocketDispatcher {
             const MAX_IO_LANES_PER_SOCKET: usize = 512;
             if !self.io_lanes.contains_key(&lane) && self.io_lanes.len() >= MAX_IO_LANES_PER_SOCKET
             {
-                tokio::spawn(async move {
-                    let out = super::dispatch(hub, client, home.as_deref(), &text).await;
-                    let _ = results_tx.send(out);
-                });
+                let _ = results_tx.send(lane_overflow_error(&text));
                 return;
             }
             let lane_key = lane.clone();
@@ -129,12 +144,9 @@ impl SocketDispatcher {
         self.lanes.retain(|_, tx| !tx.is_closed());
         const MAX_LANES_PER_SOCKET: usize = 512;
         if !self.lanes.contains_key(&lane) && self.lanes.len() >= MAX_LANES_PER_SOCKET {
-            // Cap persistent lane tasks per socket so a flood of unknown
-            // sessionIds cannot grow memory/tasks without bound.
-            tokio::spawn(async move {
-                let out = super::dispatch(hub, client, home.as_deref(), &text).await;
-                let _ = results_tx.send(out);
-            });
+            // Reject overflow instead of spawning unbounded per-frame tasks when
+            // a hostile client floods distinct sessionIds.
+            let _ = results_tx.send(lane_overflow_error(&text));
             return;
         }
         let lane_key = lane.clone();
@@ -219,6 +231,25 @@ impl SocketDispatcher {
         });
         let _ = tx.send((text, spawn_inline));
     }
+}
+
+fn lane_overflow_error(text: &str) -> Out {
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let id = parsed
+        .as_ref()
+        .and_then(|v| v.get("id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let session = parsed
+        .as_ref()
+        .and_then(|v| v.get("sessionId"))
+        .and_then(Value::as_str);
+    Out::from_frames(vec![fail(
+        &id,
+        session,
+        -32000,
+        "Too many concurrent CDP session lanes",
+    )])
 }
 
 fn routing_hint(text: &str) -> (Option<String>, DispatchLane, bool, bool) {

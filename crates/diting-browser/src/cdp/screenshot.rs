@@ -60,10 +60,9 @@ const MAX_SCALE: f64 = 3.0;
 /// Rects this close to an edge are taken as on it: scroll offsets and
 /// Playwright's integer-enclosing rects are not always exact.
 const EDGE: f64 = 1.0;
-/// The most device pixels one image is padded out to. A rect past the edge
-/// of its capture costs a white field of its own size, and a page is no
-/// bound on that.
-const MAX_PIXELS: u64 = 1 << 28;
+/// The most device pixels one image is allocated for (64M px = 256 MiB RGBA8).
+/// Prevents single-call 1+ GiB OOM allocations via giant clips or viewports.
+pub(super) const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
 /// A `clip`: CSS pixels inside the document, rasterized at `scale`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -176,6 +175,7 @@ pub(super) async fn capture(
     let dpr = ratio["result"]["value"]
         .as_f64()
         .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
+        .map(|dpr| dpr.clamp(1.0, MAX_SCALE))
         .unwrap_or(1.0);
     let (take, scale) = plan(&geometry_of(&metrics, dpr), clip, beyond)?;
     let engine_session = {
@@ -242,13 +242,24 @@ fn geometry_of(metrics: &Value, dpr: f64) -> Geometry {
 /// says so, otherwise from the viewport band wherever it reaches.
 fn plan(geometry: &Geometry, clip: Option<Clip>, beyond: bool) -> Result<(Take, f64), String> {
     let Some(clip) = clip else {
+        let (w, h) = if beyond {
+            (geometry.content_width, geometry.content_height)
+        } else {
+            (geometry.view_width, geometry.view_height)
+        };
+        let eff_dpr = geometry.dpr.clamp(1.0, MAX_SCALE);
+        let px_w = (w.max(0.0) * eff_dpr).ceil();
+        let px_h = (h.max(0.0) * eff_dpr).ceil();
+        if !px_w.is_finite() || !px_h.is_finite() || px_w * px_h > MAX_PIXELS as f64 {
+            return Err("Unable to capture screenshot".to_string());
+        }
         return Ok((
             if beyond {
                 Take::Document
             } else {
                 Take::Viewport
             },
-            geometry.dpr,
+            eff_dpr,
         ));
     };
     let scale = clip.scale * geometry.dpr;
@@ -669,6 +680,7 @@ pub(super) async fn capture_viewport_rgba(
     let dpr = ratio["result"]["value"]
         .as_f64()
         .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
+        .map(|dpr| dpr.clamp(1.0, MAX_SCALE))
         .unwrap_or(1.0);
     let geom = geometry_of(&metrics, dpr);
     let engine_session = {

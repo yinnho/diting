@@ -553,6 +553,8 @@ pub(super) struct PageSlot {
     pub(super) resumed_notify: std::sync::Arc<tokio::sync::Notify>,
     /// Target-shared `Log.entryAdded` storage (replayed on `Log.enable`, cleared by `Log.clear`).
     pub(super) log_entries: std::sync::Mutex<Vec<serde_json::Value>>,
+    /// Per-page 128-bit random nonce authenticating `Runtime.addBinding` console callbacks.
+    pub(super) binding_nonce: String,
 }
 
 pub(super) struct World {

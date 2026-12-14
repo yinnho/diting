@@ -62,6 +62,16 @@ pub(crate) struct ZipWriter {
     entries: Vec<ZipEntry>,
 }
 
+/// Reject empty, oversized, absolute, backslash, NUL, or `..` traversal ZIP
+/// entry names so generated archives can never emit ZipSlip entries.
+pub(crate) fn is_valid_zip_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= u16::MAX as usize
+        && !name.starts_with('/')
+        && !name.bytes().any(|b| b == 0 || b == b'\\')
+        && !name.split('/').any(|seg| seg == "..")
+}
+
 impl ZipWriter {
     pub(crate) fn new() -> Self {
         Self {
@@ -70,10 +80,31 @@ impl ZipWriter {
         }
     }
 
-    pub(crate) fn add(&mut self, name: &str, data: &[u8]) {
-        let offset = self.out.len() as u32;
+    /// Append a stored entry; returns `false` and leaves the archive untouched
+    /// if the entry name is unsafe or 32-bit ZIP header bounds would overflow.
+    pub(crate) fn add(&mut self, name: &str, data: &[u8]) -> bool {
+        if !is_valid_zip_entry_name(name) || self.entries.len() >= u16::MAX as usize {
+            return false;
+        }
+        let Ok(offset) = u32::try_from(self.out.len()) else {
+            return false;
+        };
+        let Ok(size) = u32::try_from(data.len()) else {
+            return false;
+        };
+        let Ok(name_len) = u16::try_from(name.len()) else {
+            return false;
+        };
+        let end_after = self
+            .out
+            .len()
+            .checked_add(30)
+            .and_then(|n| n.checked_add(name.len()))
+            .and_then(|n| n.checked_add(data.len()));
+        if end_after.and_then(|n| u32::try_from(n).ok()).is_none() {
+            return false;
+        }
         let crc = crc32(data);
-        let size = data.len() as u32;
         self.out.extend_from_slice(&0x0403_4b50u32.to_le_bytes()); // local file header
         self.out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
         self.out.extend_from_slice(&0x0800u16.to_le_bytes()); // flags: UTF-8 names
@@ -83,8 +114,7 @@ impl ZipWriter {
         self.out.extend_from_slice(&crc.to_le_bytes());
         self.out.extend_from_slice(&size.to_le_bytes()); // compressed
         self.out.extend_from_slice(&size.to_le_bytes()); // uncompressed
-        self.out
-            .extend_from_slice(&(name.len() as u16).to_le_bytes());
+        self.out.extend_from_slice(&name_len.to_le_bytes());
         self.out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         self.out.extend_from_slice(name.as_bytes());
         self.out.extend_from_slice(data);
@@ -94,10 +124,12 @@ impl ZipWriter {
             size,
             offset,
         });
+        true
     }
 
     pub(crate) fn finish(mut self) -> Vec<u8> {
-        let cd_offset = self.out.len() as u32;
+        let cd_start = self.out.len();
+        let cd_offset = u32::try_from(cd_start).unwrap_or(u32::MAX);
         for e in &self.entries {
             self.out.extend_from_slice(&0x0201_4b50u32.to_le_bytes()); // central directory
             self.out.extend_from_slice(&20u16.to_le_bytes()); // version made by
@@ -119,8 +151,8 @@ impl ZipWriter {
             self.out.extend_from_slice(&e.offset.to_le_bytes());
             self.out.extend_from_slice(&e.name);
         }
-        let cd_size = self.out.len() as u32 - cd_offset;
-        let count = self.entries.len() as u16;
+        let cd_size = u32::try_from(self.out.len().saturating_sub(cd_start)).unwrap_or(u32::MAX);
+        let count = u16::try_from(self.entries.len()).unwrap_or(u16::MAX);
         self.out.extend_from_slice(&0x0605_4b50u32.to_le_bytes()); // end of central dir
         self.out.extend_from_slice(&0u16.to_le_bytes()); // this disk
         self.out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
@@ -187,6 +219,9 @@ pub(crate) fn pptx_package(
         r#"{XML_DECL}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>"#
     );
     for ext in media_exts {
+        if !matches!(*ext, "jpeg" | "png" | "gif") {
+            continue;
+        }
         content_types.push_str(&format!(
             r#"<Default Extension="{ext}" ContentType="{}"/>"#,
             media_content_type(ext)
@@ -564,5 +599,21 @@ mod tests {
             docx_of_pages(&[(794, 1123, &j1), (794, 200, &j2)]),
             "deterministic"
         );
+    }
+
+    #[test]
+    fn round63_zip_writer_rejects_traversal_and_unsafe_names() {
+        let mut zip = ZipWriter::new();
+        assert!(!zip.add("", b"x"));
+        assert!(!zip.add("../evil.xml", b"x"));
+        assert!(!zip.add("ppt/../../evil.xml", b"x"));
+        assert!(!zip.add("/abs/path.xml", b"x"));
+        assert!(!zip.add("bad\\slash.xml", b"x"));
+        assert!(!zip.add("nul\0byte.xml", b"x"));
+        assert!(zip.add("ppt/slides/slide1.xml", b"<p:sld/>"));
+        let bytes = zip.finish();
+        let entries = entries_of(&bytes);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "ppt/slides/slide1.xml");
     }
 }

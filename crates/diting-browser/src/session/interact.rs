@@ -87,26 +87,31 @@ const STATE_SCRIPT: &str = r#"
     // roots are unreachable from JS by design; the engine-side tree already
     // serves those through coordinate paths.
     var SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="link"], [onclick], [tabindex]';
-    function collectIn(root, out, seen) {
+    var MAX_STATE_ELEMENTS = 2000;
+    var MAX_SHADOW_DEPTH = 16;
+    function collectIn(root, out, seen, seenRoots, depth) {
+        if (!root || depth >= MAX_SHADOW_DEPTH || seenRoots.has(root) || out.length >= MAX_STATE_ELEMENTS) return;
+        seenRoots.add(root);
         var found = root.querySelectorAll(SELECTOR);
-        for (var i = 0; i < found.length; i++) {
+        for (var i = 0; i < found.length && out.length < MAX_STATE_ELEMENTS; i++) {
             if (!seen.has(found[i])) { out.push(found[i]); seen.add(found[i]); }
         }
         // Hosts carrying a shadow root: also count the host itself (it can
         // carry role/tabindex) and descend.
         var all = root.querySelectorAll('*');
-        for (var j = 0; j < all.length; j++) {
+        for (var j = 0; j < all.length && out.length < MAX_STATE_ELEMENTS; j++) {
             var sr = all[j].shadowRoot;
             if (sr) {
                 if (!seen.has(all[j]) && all[j].matches(SELECTOR)) { out.push(all[j]); seen.add(all[j]); }
-                collectIn(sr, out, seen);
+                collectIn(sr, out, seen, seenRoots, depth + 1);
             }
         }
     }
     var interactive = [];
     (function() {
         var seen = new Set();
-        collectIn(document, interactive, seen);
+        var seenRoots = new Set();
+        collectIn(document, interactive, seen, seenRoots, 0);
     })();
     // Elements with a JS-bound click listener (jQuery .click(), addEventListener)
     // are invisible to the selector above — a div-classed login button leaves the
@@ -198,7 +203,7 @@ const STATE_SCRIPT: &str = r#"
                          'placeholder', 'aria-label', 'title', 'src', 'alt', 'role'];
         for (var j = 0; j < attrNames.length; j++) {
             var v = el.getAttribute(attrNames[j]);
-            if (v !== null) info.attrs[attrNames[j]] = v;
+            if (v !== null) info.attrs[attrNames[j]] = v.length > 512 ? v.substring(0, 512) : v;
         }
         // Control state the agent would otherwise need a follow-up eval for:
         // checked (checkbox/radio), disabled, and the select's current option.
@@ -225,42 +230,54 @@ const STATE_SCRIPT: &str = r#"
         }
         elements.push(info);
         idx++;
+        if (idx >= MAX_STATE_ELEMENTS) break;
     }
-    window.__session_element_map = indexMap;
     return JSON.stringify({url: location.href, title: document.title,
                            viewport: {w: window.innerWidth, h: window.innerHeight},
-                           elements: elements});
+                           elements: elements,
+                           index_map: indexMap});
 })()
 "#;
 
-/// Run [`STATE_SCRIPT`], rebuild `element_map` from `window.__session_element_map`,
-/// and return the parsed JSON. Shared by compact `/state` text and `/snapshot` JSON.
+/// Run [`STATE_SCRIPT`], rebuild `element_map` directly from the returned JSON
+/// (avoiding page-tamperable `window.__session_element_map` round-trips), and
+/// return the parsed JSON. Shared by compact `/state` text and `/snapshot` JSON.
 pub(super) fn collect_interactive_raw(
     page: &mut Page,
     element_map: &mut HashMap<usize, u64>,
 ) -> Result<Value, String> {
-    let val = page.evaluate(STATE_SCRIPT);
+    let val = page.evaluate_with_timeout(STATE_SCRIPT, crate::page::INTERACTION_EVAL_TIMEOUT);
     let json_str = match val.as_str() {
         Some(s) => s.to_string(),
         None => return Err("state extraction returned non-string".into()),
     };
 
-    let parsed: Value =
+    let mut parsed: Value =
         serde_json::from_str(&json_str).map_err(|e| format!("state parse error: {}", e))?;
 
     element_map.clear();
-    let map_val = page.evaluate("JSON.stringify(window.__session_element_map)");
-    if let Some(map_str) = map_val.as_str() {
-        if let Ok(map_obj) = serde_json::from_str::<HashMap<String, u64>>(map_str) {
+    if let Some(map_val) = parsed
+        .as_object_mut()
+        .and_then(|obj| obj.remove("index_map"))
+    {
+        if let Some(map_obj) = map_val.as_object() {
             for (k, v) in map_obj {
-                if let Ok(idx) = k.parse::<usize>() {
-                    element_map.insert(idx, v);
+                if let (Ok(idx), Some(nid)) = (k.parse::<usize>(), v.as_u64()) {
+                    element_map.insert(idx, nid);
                 }
             }
         }
     }
 
     Ok(parsed)
+}
+
+fn sanitize_state_inline(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+}
+
+fn sanitize_state_attr(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").replace('"', "&quot;")
 }
 
 pub(crate) fn extract_indexed_state(
@@ -270,8 +287,8 @@ pub(crate) fn extract_indexed_state(
     let parsed = collect_interactive_raw(page, element_map)?;
 
     // Format compact text output.
-    let url = parsed.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let url = sanitize_state_inline(parsed.get("url").and_then(|v| v.as_str()).unwrap_or(""));
+    let title = sanitize_state_inline(parsed.get("title").and_then(|v| v.as_str()).unwrap_or(""));
     let mut out = String::new();
     out.push_str(&format!("url={}\n", url));
     out.push_str(&format!("title={}\n", title));
@@ -297,7 +314,7 @@ pub(crate) fn extract_indexed_state(
             let mut attr_parts = Vec::new();
             if let Some(attrs) = attrs {
                 for (k, v) in attrs {
-                    let vs = v.as_str().unwrap_or("");
+                    let vs = sanitize_state_attr(v.as_str().unwrap_or(""));
                     // Truncate long class values. Slice by chars, not bytes —
                     // multi-byte UTF-8 (—, CJK) panics on byte indexing.
                     if k == "class" && vs.chars().count() > 50 {
@@ -327,11 +344,12 @@ pub(crate) fn extract_indexed_state(
             if text.is_empty() {
                 out.push_str(&format!("[{}] <{}{}{} />\n", idx, tag, attr_str, rect));
             } else {
-                let display_text = if text.chars().count() > 80 {
-                    let t: String = text.chars().take(80).collect();
+                let clean_text = sanitize_state_inline(text);
+                let display_text = if clean_text.chars().count() > 80 {
+                    let t: String = clean_text.chars().take(80).collect();
                     format!("{}…", t)
                 } else {
-                    text.to_string()
+                    clean_text
                 };
                 out.push_str(&format!(
                     "[{}] <{}{}{}>{}</{}>\n",

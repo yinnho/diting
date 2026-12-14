@@ -61,15 +61,17 @@ async fn load_demanded_css_background_images(page: &mut Page) -> (bool, Option<S
   if (!rootBgUrl && document.body) {
     rootBgUrl = extractFirstUrl(getComputedStyle(document.body)?.backgroundImage);
   }
+  const MAX_BG_URLS = 32;
+  const MAX_BG_BYTES = 2 * 1024 * 1024;
   const els = document.querySelectorAll('*');
-  for (let i = 0; i < els.length; i++) {
+  for (let i = 0; i < els.length && bgUrls.length < MAX_BG_URLS; i++) {
     const cs = getComputedStyle(els[i]);
     if (!cs) continue;
     const bg = cs.backgroundImage;
     if (bg && bg !== 'none' && bg.indexOf('url(') !== -1) {
       urlRe.lastIndex = 0;
       let m;
-      while ((m = urlRe.exec(bg)) !== null) {
+      while ((m = urlRe.exec(bg)) !== null && bgUrls.length < MAX_BG_URLS) {
         const raw = m[1] || m[2] || m[3] || '';
         if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) continue;
         try {
@@ -102,6 +104,7 @@ async fn load_demanded_css_background_images(page: &mut Page) -> (bool, Option<S
         if (swResp !== null && swResp !== undefined) {
           swHandled = true;
           const ab = await swResp.arrayBuffer();
+          if (ab.byteLength > MAX_BG_BYTES) return;
           const swB64 = toBase64(ab);
           const swHdrs = {};
           if (swResp.headers && typeof swResp.headers.forEach === 'function') {
@@ -152,7 +155,7 @@ async fn load_demanded_css_background_images(page: &mut Page) -> (bool, Option<S
           '\0about:client'
         );
         const parsed = typeof rawRes === 'string' ? JSON.parse(rawRes) : rawRes;
-        if (parsed && parsed.status === 200 && typeof parsed.bodyBase64 === 'string' && parsed.bodyBase64.length > 0) {
+        if (parsed && parsed.status === 200 && typeof parsed.bodyBase64 === 'string' && parsed.bodyBase64.length > 0 && parsed.bodyBase64.length <= 2800000) {
           loaded.push({ url: abs, b64: parsed.bodyBase64 });
         }
       } catch (_) {}
@@ -170,15 +173,21 @@ async fn load_demanded_css_background_images(page: &mut Page) -> (bool, Option<S
             .map(str::to_string);
         if let Some(items) = obj.get("loaded").and_then(|v| v.as_array()) {
             use base64::{engine::general_purpose::STANDARD, Engine as _};
-            for item in items {
+            const MAX_BG_ITEMS: usize = 32;
+            const MAX_BG_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+            const MAX_BG_B64_BYTES: usize = (MAX_BG_IMAGE_BYTES / 3 + 2) * 4;
+            for item in items.iter().take(MAX_BG_ITEMS) {
                 let Some(u) = item.get("url").and_then(|v| v.as_str()) else {
                     continue;
                 };
                 let Some(b64) = item.get("b64").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                if b64.len() > MAX_BG_B64_BYTES {
+                    continue;
+                }
                 if let Ok(bytes) = STANDARD.decode(b64) {
-                    if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                    if !bytes.is_empty() && bytes.len() <= MAX_BG_IMAGE_BYTES {
                         page.inner.store_band_image(u.to_string(), bytes);
                         loaded_any = true;
                     }

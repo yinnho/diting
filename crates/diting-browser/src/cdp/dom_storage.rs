@@ -123,6 +123,7 @@ mod tests {
             opener_frame_id: None,
             can_access_opener: false,
             pending_popup_url: None,
+            binding_nonce: String::new(),
             title: String::new(),
             loader: 1,
             announced: Default::default(),

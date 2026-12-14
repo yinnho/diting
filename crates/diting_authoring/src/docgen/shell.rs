@@ -23,6 +23,75 @@ use super::spec::{
 use super::theme::Theme;
 use super::workflow::render_workflow;
 
+/// Reject dangerous URI schemes (`javascript:`, `vbscript:`, `data:`, `file:`)
+/// in markdown links and images while permitting safe relative URLs, `#` anchors,
+/// `http:`, `https:`, and `mailto:`.
+fn is_safe_md_url(raw: &str) -> bool {
+    let trimmed: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .collect();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return true;
+    }
+    if trimmed.starts_with("//") {
+        return false;
+    }
+    let before_path = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some((scheme, _)) = before_path.split_once(':') {
+        let lower = scheme.to_ascii_lowercase();
+        matches!(lower.as_str(), "http" | "https" | "mailto")
+    } else {
+        true
+    }
+}
+
+/// Sanitize untrusted markdown events before `push_html`: escape raw/inline HTML
+/// as plain text and strip disallowed link/image URI schemes. Trusted internal
+/// HTML (such as `split_heading_html`) is emitted directly after this step.
+fn sanitize_md_event<'a>(ev: Event<'a>) -> Event<'a> {
+    match ev {
+        Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => {
+            let dest_url = if is_safe_md_url(&dest_url) {
+                dest_url
+            } else {
+                pulldown_cmark::CowStr::Borrowed("")
+            };
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            })
+        }
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => {
+            let dest_url = if is_safe_md_url(&dest_url) {
+                dest_url
+            } else {
+                pulldown_cmark::CowStr::Borrowed("")
+            };
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            })
+        }
+        other => other,
+    }
+}
+
 /// The info string that routes a fence to the diagram pipeline.
 const FENCE_LANG: &str = "archify";
 
@@ -451,7 +520,7 @@ pub fn render(markdown: &str, theme: &'static Theme, motion: bool) -> RenderedDo
                         }
                         _ => complex = true,
                     }
-                    inner.push(events[j].clone());
+                    inner.push(sanitize_md_event(events[j].clone()));
                     j += 1;
                 }
                 if first_h1 {
@@ -476,7 +545,7 @@ pub fn render(markdown: &str, theme: &'static Theme, motion: bool) -> RenderedDo
                 i = j + 1;
                 continue;
             }
-            _ => plain.push(events[i].clone()),
+            _ => plain.push(sanitize_md_event(events[i].clone())),
         }
         i += 1;
     }
@@ -1285,5 +1354,46 @@ mod tests {
             .contains("figure[data-diagram-index=\"1\"] g[data-message-index=\"0\"]"));
         // Both caption strips ship, one per figure.
         assert_eq!(doc.html.matches("<div class=\"agx-caps\">").count(), 2);
+    }
+
+    #[test]
+    fn round63_docgen_shell_escapes_raw_html_and_strips_javascript_urls() {
+        let md = "\
+# Safe <img src=x onerror=alert(1)> Title
+
+<script>alert('xss')</script>
+
+Inline <svg onload=alert(1)> text.
+
+[bad](javascript:alert(1))
+[obf](java\tscript:alert(1))
+[data](data:text/html,<script>alert(1)</script>)
+[good](https://example.com/docs)
+[anchor](#section)
+";
+        let doc = render(md);
+        assert!(
+            !doc.html.contains("<script>alert"),
+            "raw <script> must be escaped, got: {}",
+            doc.html
+        );
+        assert!(
+            !doc.html.contains("<svg onload"),
+            "inline raw HTML must be escaped"
+        );
+        assert!(
+            !doc.html.contains("<img src=x onerror"),
+            "heading inline HTML must be escaped"
+        );
+        assert!(
+            !doc.html.contains("href=\"javascript:"),
+            "javascript: href must be stripped"
+        );
+        assert!(
+            !doc.html.contains("href=\"data:"),
+            "data: href must be stripped"
+        );
+        assert!(doc.html.contains("href=\"https://example.com/docs\""));
+        assert!(doc.html.contains("href=\"#section\""));
     }
 }

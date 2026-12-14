@@ -145,6 +145,21 @@ async fn try_sw_media_load(
     Some(Ok((status, headers, bytes)))
 }
 
+async fn context_http_client(hub: &SharedHub, target_id: &str) -> HttpClient {
+    let (ctx_jar, ctx_proxy) = {
+        let guard = hub.lock().await;
+        match guard.pages.get(target_id) {
+            Some(page) => (
+                guard.context_jars.get(&page.context).cloned(),
+                guard.context_proxies.get(&page.context).cloned(),
+            ),
+            None => (None, None),
+        }
+    };
+    let jar = ctx_jar.unwrap_or_else(|| std::sync::Arc::new(diting::diting_net::CookieJar::new()));
+    HttpClient::with_options(jar, ctx_proxy.as_deref())
+}
+
 async fn run_media_load(
     hub: SharedHub,
     target_id: String,
@@ -345,7 +360,7 @@ async fn run_media_load(
             return;
         }
     };
-    let client = HttpClient::new();
+    let client = context_http_client(&hub, &target_id).await;
     let mut extra = HashMap::new();
     if !headers_replaced {
         for (k, v) in &page_extra_headers {
@@ -833,7 +848,7 @@ async fn run_parser_media_item(
             return;
         }
     };
-    let client = HttpClient::new();
+    let client = context_http_client(&hub, &target_id).await;
     let mut extra = HashMap::new();
     if !headers_replaced {
         for (k, v) in &page_extra_headers {
@@ -1014,7 +1029,7 @@ pub(super) fn spawn_body_stylesheet_resume(
     tokio::spawn(async move {
         let css_text = if let Ok(parsed) = url::Url::parse(&stylesheet_url) {
             if matches!(parsed.scheme(), "http" | "https") {
-                let client = HttpClient::new();
+                let client = context_http_client(&hub, &target_id).await;
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(10),
                     client.fetch_with_callbacks(&parsed, None, ResourceType::Stylesheet, None),

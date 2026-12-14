@@ -181,14 +181,130 @@ impl Default for TimelineVideoOptions {
 /// Audio bodies get their own, larger cap — a three-minute 128 kbps MP3 is
 /// already ~2.8 MB, so the image cap would reject ordinary music files.
 const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
+/// Aggregate audio bytes across BGM + all narration clips.
+const MAX_TOTAL_AUDIO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NARRATION_CLIPS: usize = 32;
 const AUDIO_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// Inline SRT cap: subtitle text is kilobytes; anything past this is a
 /// caller bug, not a track.
 const MAX_SUBTITLE_BYTES: usize = 64 * 1024;
+const MAX_SUBTITLE_CUES: usize = 512;
+const MAX_SUBTITLE_CUE_BYTES: usize = 1024;
+/// Hard ceiling on video duration/frames even for direct Rust callers.
+const MAX_VIDEO_DURATION_SECS: f64 = 600.0;
+const MAX_VIDEO_FRAMES: u32 = 72_000;
+/// Bounds on ffmpeg stderr capture, process wait, and JS timeline probes.
+const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
+const FFMPEG_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const VIDEO_EVAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum encoded MP4 size read back into memory before base64 serialization.
 const MAX_VIDEO_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Strict magic-byte sniffer for audio containers so ffmpeg is always given an
+/// explicit `-f <demuxer>` and can never auto-probe playlists (`#EXTM3U`,
+/// `ffconcat`) or text payloads into reading local files or external URLs.
+fn sniff_audio_demuxer(b: &[u8]) -> Option<&'static str> {
+    if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WAVE" {
+        return Some("wav");
+    }
+    if b.len() >= 12 && &b[0..4] == b"FORM" && (&b[8..12] == b"AIFF" || &b[8..12] == b"AIFC") {
+        return Some("aiff");
+    }
+    if b.starts_with(b"OggS") {
+        return Some("ogg");
+    }
+    if b.starts_with(b"fLaC") {
+        return Some("flac");
+    }
+    if b.len() >= 12 && &b[4..8] == b"ftyp" {
+        return Some("mov");
+    }
+    if b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("matroska");
+    }
+    if b.starts_with(b"ID3") {
+        return Some("mp3");
+    }
+    // ADTS AAC frame sync: 12-bit 0xFFF with layer bits == 00.
+    if b.len() >= 7 && b[0] == 0xFF && (b[1] & 0xF6) == 0xF0 {
+        return Some("aac");
+    }
+    // MPEG audio frame sync (MP3/MP2/MP1): 11-bit sync, valid version & layer.
+    if b.len() >= 4
+        && b[0] == 0xFF
+        && (b[1] & 0xE0) == 0xE0
+        && (b[1] & 0x18) != 0x08
+        && (b[1] & 0x06) != 0x00
+    {
+        return Some("mp3");
+    }
+    None
+}
+
+/// Ensures the spawned ffmpeg child is killed and reaped on every exit path,
+/// including future cancellation mid-pump.
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn wait_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<std::process::ExitStatus, VideoError> {
+        let Some(mut child) = self.0.take() else {
+            return Err(VideoError::FfmpegFailed(
+                "ffmpeg child already consumed".into(),
+            ));
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => return Ok(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(VideoError::FfmpegFailed(format!(
+                            "ffmpeg timed out after {}s",
+                            timeout.as_secs()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(VideoError::FfmpegFailed(e.to_string()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+struct StagedAudio {
+    path: std::path::PathBuf,
+    demuxer: &'static str,
+    delay_ms: u64,
+    volume: f32,
+    looped: bool,
+}
 
 /// Private per-render `0700` temp directory (CWE-377/CWE-59 safe: atomic
 /// `DirBuilder::create` fails if a symlink/dir already exists, and Drop
@@ -338,14 +454,17 @@ struct CueTile {
 /// players that honor it, burn for everything else.
 struct Hardsub {
     cues: Vec<SubCue>,
-    tiles: Vec<Option<CueTile>>,
+    /// Single-slot cache for the currently active cue tile: frames render
+    /// monotonically in time, so keeping only the active tile gives full reuse
+    /// without retaining hundreds of multi-MB raster tiles simultaneously.
+    cached: Option<(usize, CueTile)>,
 }
 
 impl Hardsub {
     fn none() -> Self {
         Self {
             cues: Vec::new(),
-            tiles: Vec::new(),
+            cached: None,
         }
     }
 
@@ -354,6 +473,9 @@ impl Hardsub {
     fn parse(srt: &str) -> Self {
         let mut cues = Vec::new();
         for block in srt.replace("\r\n", "\n").split("\n\n") {
+            if cues.len() >= MAX_SUBTITLE_CUES {
+                break;
+            }
             let lines: Vec<&str> = block
                 .lines()
                 .map(str::trim)
@@ -372,13 +494,19 @@ impl Hardsub {
             if end <= start {
                 continue;
             }
-            let text = lines[t_i + 1..].join("\n");
+            let mut text = lines[t_i + 1..].join("\n");
+            if text.len() > MAX_SUBTITLE_CUE_BYTES {
+                let mut cut = MAX_SUBTITLE_CUE_BYTES;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+            }
             if !text.is_empty() {
                 cues.push(SubCue { start, end, text });
             }
         }
-        let tiles: Vec<Option<CueTile>> = (0..cues.len()).map(|_| None).collect();
-        Self { cues, tiles }
+        Self { cues, cached: None }
     }
 
     fn is_empty(&self) -> bool {
@@ -391,11 +519,16 @@ impl Hardsub {
         let Some(i) = self.cues.iter().rposition(|c| c.start <= t && t < c.end) else {
             return;
         };
-        let tile = self.tiles[i]
-            .get_or_insert_with(|| rasterize_cue_tile(&self.cues[i].text, w, h, fonts));
+        if self.cached.as_ref().map(|(idx, _)| *idx) != Some(i) {
+            let tile = rasterize_cue_tile(&self.cues[i].text, w, h, fonts);
+            self.cached = Some((i, tile));
+        }
+        let Some((_, tile)) = self.cached.as_ref() else {
+            return;
+        };
         let x0 = (w as i64 - tile.width as i64) / 2;
         let y0 = h as i64 - tile.height as i64 - (h / 12) as i64;
-        composite_tile(frame, w as usize, h as usize, TileRef::from(&*tile), x0, y0);
+        composite_tile(frame, w as usize, h as usize, TileRef::from(tile), x0, y0);
     }
 }
 
@@ -623,15 +756,19 @@ pub async fn render_timeline_video(
         // V8 numbers round-trip as JSON f64 even for whole values, so
         // as_u64() on Number(1.0) is None — read through as_f64.
         let count = page
-            .evaluate("Object.keys(window.__timelines || {}).length")
+            .evaluate_with_timeout(
+                "Object.keys(window.__timelines || {}).length",
+                VIDEO_EVAL_TIMEOUT,
+            )
             .as_f64()
             .unwrap_or(0.0) as u64;
         if count > 0 {
             timeline = page
-                .evaluate(
+                .evaluate_with_timeout(
                     "(() => { let d = 0; \
                      for (const k in window.__timelines) d = Math.max(d, +window.__timelines[k].duration() || 0); \
                      return d; })()",
+                    VIDEO_EVAL_TIMEOUT,
                 )
                 .as_f64()
                 .unwrap_or(0.0);
@@ -644,8 +781,9 @@ pub async fn render_timeline_video(
             // timeout. The read must target a normal element: gBCR on
             // documentElement/body is the viewport root and short-circuits to
             // a synthetic rect without running layout.
-            let _ = page.evaluate(
+            let _ = page.evaluate_with_timeout(
                 "(document.querySelector('body *') || document.body).getBoundingClientRect().width",
+                VIDEO_EVAL_TIMEOUT,
             );
             page.css_animation_extent()
         };
@@ -672,7 +810,7 @@ pub async fn render_timeline_video(
         0.0
     };
     let max_dur = if opts.max_duration_secs.is_finite() && opts.max_duration_secs > 0.0 {
-        opts.max_duration_secs
+        opts.max_duration_secs.min(MAX_VIDEO_DURATION_SECS)
     } else {
         120.0
     };
@@ -683,7 +821,14 @@ pub async fn render_timeline_video(
             cap: max_dur,
         });
     }
-    let frames = ((total * fps).ceil() as u64).max(1) as u32;
+    let frames_u64 = ((total * fps).ceil() as u64).max(1);
+    if frames_u64 > MAX_VIDEO_FRAMES as u64 {
+        return Err(VideoError::DurationCapped {
+            asked: total,
+            cap: MAX_VIDEO_FRAMES as f64 / fps,
+        });
+    }
+    let frames = frames_u64 as u32;
 
     // Even dimensions only: yuv420p chroma subsampling rejects odd sizes, so
     // the viewport floors to even before the first paint (and every later
@@ -713,6 +858,13 @@ pub async fn render_timeline_video(
             got: first.len(),
             frame: 0,
         })?;
+    if first.len() != expect {
+        return Err(VideoError::FrameSizeMismatch {
+            expect,
+            got: first.len(),
+            frame: 0,
+        });
+    }
 
     // MP4 muxing needs a seekable output, staged inside a private 0700 temp
     // directory (no predictable shared /tmp filenames or symlink clobber).
@@ -726,37 +878,64 @@ pub async fn render_timeline_video(
         )));
     }
 
-    // Audio, when requested: BGM track plus narration clips all become the
-    // same shape (fetched bytes + a place on the timeline), parked in temp
-    // files as ffmpeg inputs 1..N (stdin is the frame stream, input 0).
+    // Audio, when requested: BGM track plus narration clips are fetched,
+    // magic-byte sniffed against the audio demuxer allowlist, written straight
+    // to temp files and dropped from RAM before encoding starts.
     // `total` is known here so the fade can be clamped to the video length.
     let mut fade_out = 0.0_f64;
-    let mut audio_inputs: Vec<(Vec<u8>, u64, f32, bool)> = Vec::new();
+    let mut total_audio_bytes: usize = 0;
+    let mut audio_inputs: Vec<StagedAudio> = Vec::new();
+    let mut stage_audio = |idx: usize,
+                           bytes: Vec<u8>,
+                           demuxer: &'static str,
+                           delay_ms: u64,
+                           volume: f32,
+                           looped: bool|
+     -> Result<StagedAudio, VideoError> {
+        total_audio_bytes = total_audio_bytes.saturating_add(bytes.len());
+        if total_audio_bytes > MAX_TOTAL_AUDIO_BYTES {
+            return Err(VideoError::AudioFetchFailed(format!(
+                "total audio exceeds {MAX_TOTAL_AUDIO_BYTES} byte cap"
+            )));
+        }
+        let path = temp_dir.child(&format!("a{idx}"));
+        std::fs::write(&path, &bytes)
+            .map_err(|e| VideoError::AudioFetchFailed(format!("audio temp write: {e}")))?;
+        drop(bytes);
+        Ok(StagedAudio {
+            path,
+            demuxer,
+            delay_ms,
+            volume,
+            looped,
+        })
+    };
     if let Some(a) = &opts.audio {
-        audio_inputs.push((
-            fetch_audio(page, &a.url).await?,
+        let (bytes, demuxer) = fetch_audio(page, &a.url).await?;
+        let staged = stage_audio(
+            audio_inputs.len(),
+            bytes,
+            demuxer,
             0,
             sanitize_audio_volume(a.volume),
             a.loop_audio,
-        ));
+        )?;
+        audio_inputs.push(staged);
         if a.fade_out_secs.is_finite() {
             fade_out = (a.fade_out_secs.max(0.0) as f64).min(total);
         }
     }
     for clip in &opts.narration {
-        audio_inputs.push((
-            fetch_audio(page, &clip.url).await?,
+        let (bytes, demuxer) = fetch_audio(page, &clip.url).await?;
+        let staged = stage_audio(
+            audio_inputs.len(),
+            bytes,
+            demuxer,
             sanitize_clip_delay_ms(clip.start_secs, total),
             sanitize_audio_volume(clip.volume),
             false,
-        ));
-    }
-    let mut audio_paths: Vec<std::path::PathBuf> = Vec::with_capacity(audio_inputs.len());
-    for (i, (bytes, ..)) in audio_inputs.iter().enumerate() {
-        let p = temp_dir.child(&format!("a{i}"));
-        std::fs::write(&p, bytes)
-            .map_err(|e| VideoError::AudioFetchFailed(format!("audio temp write: {e}")))?;
-        audio_paths.push(p);
+        )?;
+        audio_inputs.push(staged);
     }
 
     // Subtitles, two layers from the same SRT: staged as the last input and
@@ -770,17 +949,8 @@ pub async fn render_timeline_video(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let mut hardsub = match (opts.burn_subtitles.unwrap_or(true), srt_text) {
-        (true, Some(srt)) => Hardsub::parse(srt),
-        _ => Hardsub::none(),
-    };
-    // font_book() re-parses its faces per call, so the burn path takes it
-    // once per render and hands the book around — cues rasterize lazily
-    // against it.
-    let hardsub_fonts = (!hardsub.is_empty()).then(diting::diting_fonts::font_book);
-    if let Some(fonts) = &hardsub_fonts {
-        hardsub.burn(&mut first, w, h, 0.0, fonts);
-    }
+    // Enforce MAX_SUBTITLE_BYTES BEFORE parsing or rasterizing cues so an
+    // oversized inline payload cannot burn CPU/RAM ahead of the cap check.
     let subtitles_path: Option<std::path::PathBuf> = srt_text
         .map(|srt| {
             if srt.len() > MAX_SUBTITLE_BYTES {
@@ -796,11 +966,24 @@ pub async fn render_timeline_video(
             Ok(p)
         })
         .transpose()?;
+    let mut hardsub = match (opts.burn_subtitles.unwrap_or(true), srt_text) {
+        (true, Some(srt)) => Hardsub::parse(srt),
+        _ => Hardsub::none(),
+    };
+    // font_book() re-parses its faces per call, so the burn path takes it
+    // once per render and hands the book around — cues rasterize lazily
+    // against it.
+    let hardsub_fonts = (!hardsub.is_empty()).then(diting::diting_fonts::font_book);
+    if let Some(fonts) = &hardsub_fonts {
+        hardsub.burn(&mut first, w, h, 0.0, fonts);
+    }
 
     let mut cmd = Command::new("ffmpeg");
     cmd.arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")
+        .arg("-protocol_whitelist")
+        .arg("pipe")
         .arg("-f")
         .arg("rawvideo")
         .arg("-pixel_format")
@@ -811,50 +994,70 @@ pub async fn render_timeline_video(
         .arg(format!("{fps}"))
         .arg("-i")
         .arg("pipe:0");
-    for (path, (_, _, _, looped)) in audio_paths.iter().zip(&audio_inputs) {
+    for a in &audio_inputs {
+        // Pin protocol whitelist + explicit sniffed demuxer so ffmpeg can never
+        // auto-probe playlists (`#EXTM3U`, `ffconcat`) or follow external
+        // references (`-enable_drefs 0` for MP4/MOV).
+        cmd.arg("-protocol_whitelist").arg("file");
+        if a.demuxer == "mov" {
+            cmd.arg("-enable_drefs").arg("0");
+        }
+        cmd.arg("-f")
+            .arg(a.demuxer)
+            .arg("-vn")
+            .arg("-sn")
+            .arg("-dn");
         // `-stream_loop` is an input option: it must precede this -i. Looping
         // makes the stream unbounded, so output length is pinned by -t below
         // instead of -shortest (which only checks stream ends).
-        if *looped {
+        if a.looped {
             cmd.arg("-stream_loop").arg("-1");
         }
-        cmd.arg("-i").arg(path);
+        cmd.arg("-i").arg(&a.path);
     }
     if let Some(sp) = &subtitles_path {
-        cmd.arg("-i").arg(sp);
+        cmd.arg("-protocol_whitelist")
+            .arg("file")
+            .arg("-f")
+            .arg("srt")
+            .arg("-i")
+            .arg(sp);
     }
-    if !audio_inputs.is_empty() {
+    if audio_inputs.is_empty() {
+        cmd.arg("-map").arg("0:v:0");
+    } else {
         // One audio source rides a plain -af chain; two or more need
         // filter_complex to delay each clip onto the timeline and amix them.
         if audio_inputs.len() == 1 {
-            let (_, delay_ms, volume, _) = &audio_inputs[0];
+            let a = &audio_inputs[0];
             let mut filters = Vec::new();
-            if (*volume - 1.0).abs() > f32::EPSILON {
-                filters.push(format!("volume={volume:.3}"));
+            if (a.volume - 1.0).abs() > f32::EPSILON {
+                filters.push(format!("volume={:.3}", a.volume));
             }
-            if *delay_ms > 0 {
-                filters.push(format!("adelay={delay_ms}:all=1"));
+            if a.delay_ms > 0 {
+                filters.push(format!("adelay={}:all=1", a.delay_ms));
             }
             if fade_out > 0.0 {
                 filters.push(format!(
                     "afade=t=out:st={:.3}:d={fade_out:.3}",
-                    total - fade_out
+                    (total - fade_out).max(0.0)
                 ));
             }
             if !filters.is_empty() {
                 cmd.arg("-af").arg(filters.join(","));
             }
+            cmd.arg("-map").arg("0:v:0").arg("-map").arg("1:a:0");
         } else {
             let mut graph = String::new();
             let mut refs: Vec<String> = Vec::new();
-            for (idx, (_, delay_ms, volume, _)) in audio_inputs.iter().enumerate() {
+            for (idx, a) in audio_inputs.iter().enumerate() {
                 // Input index idx+1: 0 is the rawvideo pipe.
                 let mut parts = Vec::new();
-                if (*volume - 1.0).abs() > f32::EPSILON {
-                    parts.push(format!("volume={volume:.3}"));
+                if (a.volume - 1.0).abs() > f32::EPSILON {
+                    parts.push(format!("volume={:.3}", a.volume));
                 }
-                if *delay_ms > 0 {
-                    parts.push(format!("adelay={delay_ms}:all=1"));
+                if a.delay_ms > 0 {
+                    parts.push(format!("adelay={}:all=1", a.delay_ms));
                 }
                 if parts.is_empty() {
                     // No filter needed — feed the input straight into amix.
@@ -874,14 +1077,14 @@ pub async fn render_timeline_video(
             if fade_out > 0.0 {
                 mix.push_str(&format!(
                     ",afade=t=out:st={:.3}:d={fade_out:.3}",
-                    total - fade_out
+                    (total - fade_out).max(0.0)
                 ));
             }
             graph.push_str(&format!("{mix}[aout]"));
             cmd.arg("-filter_complex")
                 .arg(graph)
                 .arg("-map")
-                .arg("0:v")
+                .arg("0:v:0")
                 .arg("-map")
                 .arg("[aout]");
         }
@@ -889,13 +1092,8 @@ pub async fn render_timeline_video(
         cmd.arg("-t").arg(format!("{total:.3}"));
     }
     if subtitles_path.is_some() {
-        // With 0-1 audio inputs ffmpeg's default stream selection picks the
-        // srt stream on its own; the explicit -map above disables defaults,
-        // so subtitles must be mapped explicitly there.
-        if audio_inputs.len() >= 2 {
-            cmd.arg("-map")
-                .arg(format!("{}:s:0", 1 + audio_inputs.len()));
-        }
+        cmd.arg("-map")
+            .arg(format!("{}:s:0", 1 + audio_inputs.len()));
         cmd.arg("-c:s").arg("mov_text");
         if let Some(lang) = opts
             .subtitles_language
@@ -909,6 +1107,8 @@ pub async fn render_timeline_video(
         .arg("libx264")
         .arg("-pix_fmt")
         .arg("yuv420p")
+        .arg("-fs")
+        .arg(MAX_VIDEO_OUTPUT_BYTES.to_string())
         .arg("-y")
         .arg(&out_path)
         .stdin(Stdio::piped())
@@ -917,11 +1117,26 @@ pub async fn render_timeline_video(
     let mut child = cmd.spawn().map_err(|_| VideoError::NoFfmpeg)?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stderr = child.stderr.take().expect("piped stderr");
-    // Drain ffmpeg's stderr off-thread: a chatty enough pipe would otherwise
-    // fill its buffer and deadlock the encoder mid-stream.
+    let mut child_guard = ChildGuard::new(child);
+    // Drain ffmpeg's stderr off-thread into a bounded rolling tail buffer:
+    // avoids pipe deadlock without allowing noisy codecs to exhaust RAM.
     let err_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > MAX_FFMPEG_STDERR_BYTES * 2 {
+                let drop_n = buf.len() - MAX_FFMPEG_STDERR_BYTES;
+                buf.drain(..drop_n);
+            }
+        }
+        if buf.len() > MAX_FFMPEG_STDERR_BYTES {
+            let drop_n = buf.len() - MAX_FFMPEG_STDERR_BYTES;
+            buf.drain(..drop_n);
+        }
         String::from_utf8_lossy(&buf).into_owned()
     });
 
@@ -959,8 +1174,15 @@ pub async fn render_timeline_video(
         written += 1;
         for i in 1..frames {
             let t = i as f64 / fps;
-            let (_, _, mut rgba) =
+            let (fw, fh, mut rgba) =
                 seek_and_paint(page, viewport, t, &mut phases, &mut reuse).await?;
+            if fw != w || fh != h || rgba.len() != expect {
+                return Err(VideoError::FrameSizeMismatch {
+                    expect,
+                    got: rgba.len(),
+                    frame: i,
+                });
+            }
             if let Some(fonts) = &hardsub_fonts {
                 hardsub.burn(&mut rgba, w, h, t, fonts);
             }
@@ -981,29 +1203,26 @@ pub async fn render_timeline_video(
         .join()
         .map_err(|_| VideoError::FfmpegFailed("writer panicked".into()));
     if let Err(err) = pump_res {
-        let _ = child.kill();
-        let _ = child.wait();
+        child_guard.kill_and_wait();
         let _ = err_reader.join();
         return Err(err);
     }
     if let Err(err) = writer_res.and_then(|r| r) {
-        let _ = child.kill();
-        let _ = child.wait();
+        child_guard.kill_and_wait();
         let _ = err_reader.join();
         return Err(err);
     }
-    let status = child
-        .wait()
-        .map_err(|e| VideoError::FfmpegFailed(e.to_string()))?;
-    if !status.success() {
+    let exit_status = match child_guard.wait_with_timeout(FFMPEG_WAIT_TIMEOUT) {
+        Ok(st) => st,
+        Err(e) => {
+            let _ = err_reader.join();
+            return Err(e);
+        }
+    };
+    let stderr_tail = err_reader.join().unwrap_or_default();
+    if !exit_status.success() {
         drop(temp_dir);
-        let tail: String = err_reader
-            .join()
-            .unwrap_or_default()
-            .chars()
-            .rev()
-            .take(400)
-            .collect();
+        let tail: String = stderr_tail.chars().rev().take(400).collect();
         return Err(VideoError::FfmpegFailed(tail.chars().rev().collect()));
     }
     let mp4 = read_bounded_mp4(&out_path)?;
@@ -1041,7 +1260,7 @@ pub async fn render_timeline_video(
 /// music-sized cap. SSRF policy is the client's own gate (context-level
 /// `allow_private_network`, re-validated per hop); a requested track that
 /// can't be fetched is an error, not a silent video.
-async fn fetch_audio(page: &Page, url: &str) -> Result<Vec<u8>, VideoError> {
+async fn fetch_audio(page: &Page, url: &str) -> Result<(Vec<u8>, &'static str), VideoError> {
     let err = |msg: String| Err(VideoError::AudioFetchFailed(msg));
     let Ok(parsed) = url::Url::parse(url) else {
         return err(format!("bad audio url {url:?}"));
@@ -1050,6 +1269,11 @@ async fn fetch_audio(page: &Page, url: &str) -> Result<Vec<u8>, VideoError> {
     if scheme != "http" && scheme != "https" {
         return err(format!(
             "audio url scheme {scheme:?} not allowed (http/https only)"
+        ));
+    }
+    if page.url_blocked(url) {
+        return err(format!(
+            "audio url blocked by Network.setBlockedURLs: {url}"
         ));
     }
     let base = page.url_string();
@@ -1066,7 +1290,13 @@ async fn fetch_audio(page: &Page, url: &str) -> Result<Vec<u8>, VideoError> {
                 && !resp.body.is_empty()
                 && resp.body.len() <= MAX_AUDIO_BYTES =>
         {
-            Ok(resp.body)
+            let Some(demuxer) = sniff_audio_demuxer(&resp.body) else {
+                return err(
+                    "audio payload failed container magic check (supported: wav/mp3/ogg/flac/mp4/mkv/aiff/aac)"
+                        .to_string(),
+                );
+            };
+            Ok((resp.body, demuxer))
         }
         Ok(Ok(resp)) => err(format!(
             "audio fetch: status {}, {} bytes (cap {})",
@@ -1112,7 +1342,7 @@ async fn seek_and_paint(
     );
     let gen_before = page.layout_rev();
     let t_eval = Instant::now();
-    let _ = page.evaluate(&seek);
+    let _ = page.evaluate_with_timeout(&seek, VIDEO_EVAL_TIMEOUT);
     // Drive the CSS animation clock to the same instant — declarative
     // SVG keyframes sample from it during the next layout run. Bumps the
     // layout rev (paint-only invalidation) only when t actually moved, so
@@ -2093,5 +2323,45 @@ html,body{margin:0;padding:0;width:800px;height:450px;background:#ffffff}
             !dir_path.exists(),
             "TempDirGuard must remove private temp dir and files on drop"
         );
+    }
+
+    #[test]
+    fn round63_sniff_audio_demuxer_accepts_containers_and_rejects_playlists() {
+        assert_eq!(
+            sniff_audio_demuxer(b"RIFF\x24\x00\x00\x00WAVEfmt "),
+            Some("wav")
+        );
+        assert_eq!(
+            sniff_audio_demuxer(b"FORM\x00\x00\x00\x04AIFF"),
+            Some("aiff")
+        );
+        assert_eq!(sniff_audio_demuxer(b"OggS\x00\x02"), Some("ogg"));
+        assert_eq!(sniff_audio_demuxer(b"fLaC\x00\x00"), Some("flac"));
+        assert_eq!(
+            sniff_audio_demuxer(b"\x00\x00\x00\x18ftypM4A "),
+            Some("mov")
+        );
+        assert_eq!(
+            sniff_audio_demuxer(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F]),
+            Some("matroska")
+        );
+        assert_eq!(sniff_audio_demuxer(b"ID3\x03\x00\x00"), Some("mp3"));
+        assert_eq!(sniff_audio_demuxer(&[0xFF, 0xFB, 0x90, 0x00]), Some("mp3"));
+        assert_eq!(
+            sniff_audio_demuxer(&[0xFF, 0xF1, 0x50, 0x80, 0x00, 0x1F, 0xFC]),
+            Some("aac")
+        );
+
+        // Playlists & text payloads that FFmpeg auto-probing would abuse for SSRF/LFI.
+        assert_eq!(
+            sniff_audio_demuxer(b"#EXTM3U\n#EXT-X-TARGETDURATION:10\nfile:///etc/passwd\n"),
+            None
+        );
+        assert_eq!(
+            sniff_audio_demuxer(b"ffconcat version 1.0\nfile '/etc/passwd'\n"),
+            None
+        );
+        assert_eq!(sniff_audio_demuxer(b"<html>not audio</html>"), None);
+        assert_eq!(sniff_audio_demuxer(b""), None);
     }
 }
