@@ -218,6 +218,8 @@ pub struct LinearGradient {
 /// interpolate between the nearest known neighbors (some missing), per the
 /// CSS rule. Anything else — `none`, `url(...)`, radial/repeating — is
 /// None so callers keep their fallback fill.
+const MAX_GRADIENT_STOPS: usize = 256;
+
 pub fn parse_linear_gradient(raw: &str) -> Option<LinearGradient> {
     let v = raw.trim().to_ascii_lowercase();
     let rest = v.strip_prefix("linear-gradient(")?.strip_suffix(')')?;
@@ -235,7 +237,12 @@ pub fn parse_linear_gradient(raw: &str) -> Option<LinearGradient> {
                 depth -= 1;
                 cur.push(ch);
             }
-            ',' if depth == 0 => parts.push(std::mem::take(&mut cur)),
+            ',' if depth == 0 => {
+                if parts.len() > MAX_GRADIENT_STOPS + 1 {
+                    return None;
+                }
+                parts.push(std::mem::take(&mut cur));
+            }
             _ => cur.push(ch),
         }
     }
@@ -251,7 +258,7 @@ pub fn parse_linear_gradient(raw: &str) -> Option<LinearGradient> {
     let mut stop_parts: &[String] = &parts;
     let first = parts[0].trim();
     if let Some(deg) = first.strip_suffix("deg") {
-        css_deg = deg.trim().parse().ok()?;
+        css_deg = deg.trim().css_f32()?;
         stop_parts = &parts[1..];
     } else if let Some(dir) = first.strip_prefix("to ") {
         css_deg = match dir.trim() {
@@ -262,6 +269,9 @@ pub fn parse_linear_gradient(raw: &str) -> Option<LinearGradient> {
             _ => return None, // corners: v1 doesn't map diagonal keywords
         };
         stop_parts = &parts[1..];
+    }
+    if stop_parts.len() > MAX_GRADIENT_STOPS {
+        return None;
     }
 
     // Stops: "<color> [pos%]" — color first (may contain spaces inside

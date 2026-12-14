@@ -3,14 +3,26 @@
 
 use serde_json::{json, Value};
 
-use super::params::integer;
+use super::params::{integer, invalid};
 use super::{page_of, Failure, SharedHub};
 use crate::session::{send_command, SessionCommand};
 
+const MAX_AUTOFILL_CARD_JSON_BYTES: usize = 64 * 1024;
+
 pub(super) async fn trigger(hub: &SharedHub, session: &str, params: &Value) -> Result<(), Failure> {
     let field_id = integer(params, "fieldId")?;
-    let card = params.get("card").cloned().unwrap_or_else(|| json!({}));
-    let card_json = serde_json::to_string(&card).unwrap_or_else(|_| "{}".to_string());
+    if field_id <= 0 {
+        return Err(invalid("fieldId must be positive"));
+    }
+    let card = match params.get("card") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => return Err(invalid("card must be an object")),
+    };
+    let card_json = serde_json::to_string(&card).map_err(|_| invalid("Invalid card"))?;
+    if card_json.len() > MAX_AUTOFILL_CARD_JSON_BYTES {
+        return Err(invalid("card payload exceeds maximum size"));
+    }
     let engine = {
         let guard = hub.lock().await;
         page_of(&guard, session)?.engine_session.clone()

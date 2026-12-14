@@ -65,10 +65,14 @@ const CDP_DRAG_HELPERS: &str = r#"
     return new File([bytes], String(fspec.name || ''), opts);
   }
 
-  function convertDirSpec(dspec, parentPath) {
-    var name = String(dspec.name || '');
+  function convertDirSpec(dspec, parentPath, depth) {
+    var d = depth || 0;
+    var name = String((dspec && dspec.name) || '');
     var fullPath = parentPath ? (parentPath + '/' + name) : ('/' + name);
     var children = [];
+    if (d >= 32 || !dspec || typeof dspec !== 'object') {
+      return { isDirectory: true, name: name, fullPath: fullPath, children: children };
+    }
     var files = dspec.files || [];
     for (var i = 0; i < files.length; i++) {
       var f = files[i];
@@ -82,13 +86,13 @@ const CDP_DRAG_HELPERS: &str = r#"
     }
     var dirs = dspec.directories || [];
     for (var j = 0; j < dirs.length; j++) {
-      children.push(convertDirSpec(dirs[j], fullPath));
+      children.push(convertDirSpec(dirs[j], fullPath, d + 1));
     }
     var rawChildren = dspec.children || [];
     for (var k = 0; k < rawChildren.length; k++) {
       var ch = rawChildren[k];
-      if (ch.isDirectory) {
-        children.push(convertDirSpec(ch, fullPath));
+      if (ch && ch.isDirectory) {
+        children.push(convertDirSpec(ch, fullPath, d + 1));
       } else {
         var fObj = materializeFile(ch);
         children.push({
@@ -330,6 +334,13 @@ const CDP_DRAG_HELPERS: &str = r#"
       globalThis.__diting_dragSession = { active: false, currentTarget: null, views: [] };
     }
     var sess = globalThis.__diting_dragSession;
+    function pushView(dt) {
+      sess.views.push(dt);
+      while (sess.views.length > 64) {
+        var old = sess.views.shift();
+        if (old) old._dtMode = 'disabled';
+      }
+    }
     var mask = (payload && typeof payload.dragOperationsMask === 'number') ? payload.dragOperationsMask : 1;
     var ea = maskToEffectAllowed(mask);
     var initDe = initialDropEffect(mask);
@@ -339,7 +350,7 @@ const CDP_DRAG_HELPERS: &str = r#"
         var leaveTarget = sess.currentTarget;
         if (leaveTarget) {
           var leaveDt = buildDataTransfer(payload, 'protected', 'none', ea);
-          sess.views.push(leaveDt);
+          pushView(leaveDt);
           leaveTarget.dispatchEvent(makeDragEvent('dragleave', x, y, modifiers, leaveDt, false));
         }
         disableSession(sess);
@@ -359,7 +370,7 @@ const CDP_DRAG_HELPERS: &str = r#"
       sess.currentTarget = target;
       sess.views = [];
       var enterDt = buildDataTransfer(payload, 'protected', initDe, ea);
-      sess.views.push(enterDt);
+      pushView(enterDt);
       target.dispatchEvent(makeDragEvent('dragenter', ex, ey, modifiers, enterDt, true));
       return;
     }
@@ -368,7 +379,7 @@ const CDP_DRAG_HELPERS: &str = r#"
       if (!sess.active) return;
       sess.currentTarget = target;
       var overDt = buildDataTransfer(payload, 'protected', initDe, ea);
-      sess.views.push(overDt);
+      pushView(overDt);
       target.dispatchEvent(makeDragEvent('dragover', ex, ey, modifiers, overDt, true));
       return;
     }
@@ -379,7 +390,7 @@ const CDP_DRAG_HELPERS: &str = r#"
 
       // Always negotiate dragover before deciding whether drop is accepted.
       var negDt = buildDataTransfer(payload, 'protected', initDe, ea);
-      sess.views.push(negDt);
+      pushView(negDt);
       var negEv = makeDragEvent('dragover', ex, ey, modifiers, negDt, true);
       target.dispatchEvent(negEv);
 
@@ -494,6 +505,7 @@ struct DragFsBudget {
     bytes: usize,
 }
 
+#[cfg(test)]
 fn read_fs_entry(path: &Path) -> Option<Value> {
     let mut budget = DragFsBudget {
         visited_dirs: std::collections::HashSet::new(),
@@ -550,7 +562,15 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
             return None;
         }
         let file = std::fs::File::open(path).ok()?;
-        let mut bytes = Vec::with_capacity(file_len.min(65_536));
+        let fd_meta = file.metadata().ok()?;
+        if !fd_meta.is_file() {
+            return None;
+        }
+        let fd_len = usize::try_from(fd_meta.len()).ok()?;
+        if fd_len > remaining {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(fd_len.min(65_536));
         file.take(remaining.saturating_add(1) as u64)
             .read_to_end(&mut bytes)
             .ok()?;
@@ -559,7 +579,7 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
         }
         budget.files += 1;
         budget.bytes = budget.bytes.saturating_add(bytes.len());
-        let last_modified = meta
+        let last_modified = fd_meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -579,10 +599,14 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
     }
 }
 
+const MAX_DRAG_ITEMS: usize = 256;
+const MAX_DRAG_FILES: usize = 256;
+const MAX_DRAG_DIRS: usize = 64;
+
 fn build_payload_json(data: &Value) -> Value {
     let mut items_out = Vec::new();
     if let Some(items) = data.get("items").and_then(Value::as_array) {
-        for it in items {
+        for it in items.iter().take(MAX_DRAG_ITEMS) {
             let mime = it
                 .get("mimeType")
                 .or_else(|| it.get("mime_type"))
@@ -595,10 +619,15 @@ fn build_payload_json(data: &Value) -> Value {
     }
 
     let mut files_out = Vec::new();
+    let mut fs_budget = DragFsBudget {
+        visited_dirs: std::collections::HashSet::new(),
+        files: 0,
+        bytes: 0,
+    };
     if let Some(files) = data.get("files").and_then(Value::as_array) {
-        for f in files {
+        for f in files.iter().take(MAX_DRAG_FILES) {
             if let Some(path_str) = f.as_str() {
-                if let Some(entry) = read_fs_entry(Path::new(path_str)) {
+                if let Some(entry) = read_fs_entry_rec(Path::new(path_str), 0, &mut fs_budget) {
                     files_out.push(entry);
                 }
             } else if f.is_object() {
@@ -632,10 +661,10 @@ fn build_payload_json(data: &Value) -> Value {
         }
     }
 
-    let dirs_out = data
+    let dirs_out: Vec<Value> = data
         .get("directories")
         .and_then(Value::as_array)
-        .cloned()
+        .map(|a| a.iter().take(MAX_DRAG_DIRS).cloned().collect())
         .unwrap_or_default();
 
     let mask = data
@@ -712,5 +741,38 @@ mod tests {
         // /dev/zero has meta.len() == 0 and is_dir() == false; reading it
         // without checking meta.is_file() + Read::take hangs until OOM.
         assert!(read_fs_entry(Path::new("/dev/zero")).is_none());
+    }
+
+    #[test]
+    fn round58_drag_payload_caps_items_files_dirs_and_shares_fs_budget() {
+        let items: Vec<Value> = (0..300)
+            .map(|i| json!({ "mimeType": "text/plain", "data": format!("d{i}") }))
+            .collect();
+        let dirs: Vec<Value> = (0..100)
+            .map(|i| json!({ "name": format!("dir{i}") }))
+            .collect();
+        let payload = build_payload_json(&json!({ "items": items, "directories": dirs }));
+        assert_eq!(payload["items"].as_array().unwrap().len(), MAX_DRAG_ITEMS);
+        assert_eq!(
+            payload["directories"].as_array().unwrap().len(),
+            MAX_DRAG_DIRS
+        );
+
+        // Shared fs budget across multiple file entries: 20 copies of a 2 MiB file
+        // must stop at the shared 32 MiB budget (<= 16 files), never 32 MiB * 20.
+        let tmp =
+            std::env::temp_dir().join(format!("diting_drag_budget_r58_{}.bin", std::process::id()));
+        let chunk = vec![b'A'; 2 * 1024 * 1024];
+        std::fs::write(&tmp, &chunk).expect("write temp drag file");
+        let paths: Vec<Value> = (0..20)
+            .map(|_| Value::String(tmp.to_string_lossy().into_owned()))
+            .collect();
+        let fp = build_payload_json(&json!({ "files": paths }));
+        let _ = std::fs::remove_file(&tmp);
+        let got = fp["files"].as_array().unwrap().len();
+        assert!(
+            got <= 16 && got > 0,
+            "shared 32 MiB budget should allow at most 16x 2MiB files, got {got}"
+        );
     }
 }

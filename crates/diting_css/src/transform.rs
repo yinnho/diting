@@ -115,6 +115,7 @@ fn split_balanced_args(args: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
+    let has_comma = has_top_level_comma(trimmed);
     let mut saw_comma = false;
     let mut saw_ws_sep = false;
     let bytes = trimmed.as_bytes();
@@ -142,8 +143,8 @@ fn split_balanced_args(args: &str) -> Option<Vec<&str>> {
             }
             c if depth == 0 && c.is_ascii_whitespace() && !saw_comma => {
                 // Only treat whitespace as a separator if no top-level comma
-                // appears later in `trimmed`.
-                if !has_top_level_comma(&trimmed[i..]) {
+                // appears in `trimmed`.
+                if !has_comma {
                     let seg = trimmed[start..i].trim();
                     if !seg.is_empty() {
                         parts.push(seg);
@@ -274,12 +275,20 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
         tx: Length::Px(0.0),
         ty: Length::Px(0.0),
     };
-    let compose_linear = |t: &mut Transform2D, fa: f32, fb: f32, fc: f32, fd: f32| {
+    let compose_linear = |t: &mut Transform2D, fa: f32, fb: f32, fc: f32, fd: f32| -> Option<()> {
         let (a, b, c, d) = (t.a, t.b, t.c, t.d);
-        t.a = a * fa + c * fb;
-        t.b = b * fa + d * fb;
-        t.c = a * fc + c * fd;
-        t.d = b * fc + d * fd;
+        let na = a * fa + c * fb;
+        let nb = b * fa + d * fb;
+        let nc = a * fc + c * fd;
+        let nd = b * fc + d * fd;
+        if !(na.is_finite() && nb.is_finite() && nc.is_finite() && nd.is_finite()) {
+            return None;
+        }
+        t.a = na;
+        t.b = nb;
+        t.c = nc;
+        t.d = nd;
+        Some(())
     };
     let compose_translate = |t: &mut Transform2D, x: Length, y: Length| -> Option<()> {
         if t.is_axis_aligned() {
@@ -287,20 +296,29 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
             t.ty = add_len(mul_len(y, t.d), t.ty)?;
         } else {
             let (px, py) = (px_only(x)?, px_only(y)?);
-            t.tx = add_len(Length::Px(t.a * px + t.c * py), t.tx)?;
-            t.ty = add_len(Length::Px(t.b * px + t.d * py), t.ty)?;
+            let dx = t.a * px + t.c * py;
+            let dy = t.b * px + t.d * py;
+            if !dx.is_finite() || !dy.is_finite() {
+                return None;
+            }
+            t.tx = add_len(Length::Px(dx), t.tx)?;
+            t.ty = add_len(Length::Px(dy), t.ty)?;
         }
         Some(())
     };
+    const MAX_TRANSFORM_FUNCS: usize = 256;
     let mut rest = v;
-    let mut saw_fn = false;
+    let mut fn_count = 0usize;
     loop {
         rest = rest.trim_start();
         if rest.is_empty() {
             break;
         }
+        fn_count += 1;
+        if fn_count > MAX_TRANSFORM_FUNCS {
+            return None;
+        }
         let (raw_name, args, tail) = next_transform_call(rest)?;
-        saw_fn = true;
         let parts = split_balanced_args(args)?;
         match raw_name.to_ascii_lowercase().as_str() {
             "translate" => {
@@ -325,8 +343,12 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
                     compose_translate(&mut t, a, Length::Px(0.0))?;
                 } else {
                     let v = px_only(a)?;
-                    t.tx = add_len(Length::Px(t.a * v), t.tx)?;
-                    t.ty = add_len(Length::Px(t.b * v), t.ty)?;
+                    let (dx, dy) = (t.a * v, t.b * v);
+                    if !dx.is_finite() || !dy.is_finite() {
+                        return None;
+                    }
+                    t.tx = add_len(Length::Px(dx), t.tx)?;
+                    t.ty = add_len(Length::Px(dy), t.ty)?;
                 }
             }
             "translatey" => {
@@ -336,8 +358,12 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
                     compose_translate(&mut t, Length::Px(0.0), b)?;
                 } else {
                     let v = px_only(b)?;
-                    t.tx = add_len(Length::Px(t.c * v), t.tx)?;
-                    t.ty = add_len(Length::Px(t.d * v), t.ty)?;
+                    let (dx, dy) = (t.c * v, t.d * v);
+                    if !dx.is_finite() || !dy.is_finite() {
+                        return None;
+                    }
+                    t.tx = add_len(Length::Px(dx), t.tx)?;
+                    t.ty = add_len(Length::Px(dy), t.ty)?;
                 }
             }
             "translatez" => {
@@ -355,7 +381,7 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
                     [x, y] => (scale_val(x)?, scale_val(y)?),
                     _ => return None,
                 };
-                compose_linear(&mut t, fsx, 0.0, 0.0, fsy);
+                compose_linear(&mut t, fsx, 0.0, 0.0, fsy)?;
             }
             "scale3d" => {
                 let [x, y, z] = parts.as_slice() else {
@@ -364,15 +390,15 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
                 if (scale_val(z)? - 1.0).abs() > 1e-6 {
                     return None;
                 }
-                compose_linear(&mut t, scale_val(x)?, 0.0, 0.0, scale_val(y)?);
+                compose_linear(&mut t, scale_val(x)?, 0.0, 0.0, scale_val(y)?)?;
             }
             "scalex" => {
                 let [x] = parts.as_slice() else { return None };
-                compose_linear(&mut t, scale_val(x)?, 0.0, 0.0, 1.0);
+                compose_linear(&mut t, scale_val(x)?, 0.0, 0.0, 1.0)?;
             }
             "scaley" => {
                 let [y] = parts.as_slice() else { return None };
-                compose_linear(&mut t, 1.0, 0.0, 0.0, scale_val(y)?);
+                compose_linear(&mut t, 1.0, 0.0, 0.0, scale_val(y)?)?;
             }
             "scalez" => {
                 let [z] = parts.as_slice() else { return None };
@@ -384,7 +410,7 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
                 let [arg] = parts.as_slice() else { return None };
                 let rad = angle(arg)?.to_radians();
                 let (s, c) = (rad.sin(), rad.cos());
-                compose_linear(&mut t, c, s, -s, c);
+                compose_linear(&mut t, c, s, -s, c)?;
             }
             "rotatex" | "rotatey" => {
                 let [arg] = parts.as_slice() else { return None };
@@ -406,7 +432,7 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
                         let sign = if rz < 0.0 { -1.0 } else { 1.0 };
                         let rad = (deg * sign).to_radians();
                         let (s, c) = (rad.sin(), rad.cos());
-                        compose_linear(&mut t, c, s, -s, c);
+                        compose_linear(&mut t, c, s, -s, c)?;
                     }
                 }
             }
@@ -416,15 +442,15 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
                     [x, y] => (angle(x)?.to_radians().tan(), angle(y)?.to_radians().tan()),
                     _ => return None,
                 };
-                compose_linear(&mut t, 1.0, ay, ax, 1.0);
+                compose_linear(&mut t, 1.0, ay, ax, 1.0)?;
             }
             "skewx" => {
                 let [arg] = parts.as_slice() else { return None };
-                compose_linear(&mut t, 1.0, 0.0, angle(arg)?.to_radians().tan(), 1.0);
+                compose_linear(&mut t, 1.0, 0.0, angle(arg)?.to_radians().tan(), 1.0)?;
             }
             "skewy" => {
                 let [arg] = parts.as_slice() else { return None };
-                compose_linear(&mut t, 1.0, angle(arg)?.to_radians().tan(), 0.0, 1.0);
+                compose_linear(&mut t, 1.0, angle(arg)?.to_radians().tan(), 0.0, 1.0)?;
             }
             "matrix" => {
                 let [fa, fb, fc, fd, fe, ff] = parts.as_slice() else {
@@ -433,7 +459,7 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
                 let (fa, fb, fc, fd) = (num(fa)?, num(fb)?, num(fc)?, num(fd)?);
                 let (fe, ff) = (num(fe)?, num(ff)?);
                 compose_translate(&mut t, Length::Px(fe), Length::Px(ff))?;
-                compose_linear(&mut t, fa, fb, fc, fd);
+                compose_linear(&mut t, fa, fb, fc, fd)?;
             }
             "matrix3d" => {
                 if parts.len() != 16 {
@@ -457,7 +483,7 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
                     return None;
                 }
                 compose_translate(&mut t, Length::Px(m[12]), Length::Px(m[13]))?;
-                compose_linear(&mut t, m[0], m[1], m[4], m[5]);
+                compose_linear(&mut t, m[0], m[1], m[4], m[5])?;
             }
             "perspective" => {
                 let [p] = parts.as_slice() else { return None };
@@ -469,5 +495,5 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
         }
         rest = tail;
     }
-    saw_fn.then_some(t)
+    (fn_count > 0).then_some(t)
 }

@@ -31,6 +31,11 @@ pub(super) async fn navigate(
     let referrer = super::params::optional_string(params, "referrer")?
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if let Some(ref r) = referrer {
+        if r.len() > 8192 || r.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(invalid("Invalid referrer"));
+        }
+    }
     if url::Url::parse(url.trim()).is_err() {
         return Err(Failure::from("Cannot navigate to invalid URL"));
     }
@@ -368,10 +373,12 @@ async fn load(
             });
             let mut guard = hub_shared.lock().await;
             if let Some(page) = guard.pages.get_mut(&target_id) {
-                if !page
-                    .audit_issues
-                    .iter()
-                    .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
+                const MAX_AUDIT_ISSUES: usize = 256;
+                if page.audit_issues.len() < MAX_AUDIT_ISSUES
+                    && !page
+                        .audit_issues
+                        .iter()
+                        .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
                 {
                     page.audit_issues.push(issue.clone());
                 }

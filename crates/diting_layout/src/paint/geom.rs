@@ -163,7 +163,12 @@ pub(super) fn shadow_corner_radius(radii: [(f32, f32); 4], qx: f64, qy: f64) -> 
     } else {
         3
     };
-    (radii[i].0 + radii[i].1) as f64 / 2.0
+    let mean = (f64::from(radii[i].0) + f64::from(radii[i].1)) / 2.0;
+    if mean.is_finite() {
+        mean.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 /// LOCAL-space border-ring containment (affine residuals batch): inside the
@@ -211,24 +216,34 @@ pub(super) fn border_ring_contains(
 /// falls through to the next ramp and the LATER stop's color owns the
 /// line itself — Chrome's behavior at the discontinuity.
 pub(crate) fn gradient_stop_color(stops: &[(f32, [u8; 4])], t: f32) -> [u8; 4] {
-    if t <= stops[0].0 {
+    if stops.is_empty() {
+        return [0, 0, 0, 0];
+    }
+    if !t.is_finite() || t <= stops[0].0 {
         return stops[0].1;
     }
     let last = stops.len() - 1;
     if t >= stops[last].0 {
         return stops[last].1;
     }
-    for w in stops.windows(2) {
-        let (p0, c0) = w[0];
-        let (p1, c1) = w[1];
-        if t < p1 {
-            // Windows tile [p0, last) and the outer clamps pin t >= p0,
-            // so the selected window always has span > 0.
-            let k = (t - p0) / (p1 - p0);
-            return lerp_premultiplied(c0, c1, k);
-        }
+    // `stops` is sorted ascending: `partition_point(|&(p, _)| p <= t)` yields
+    // the first index strictly greater than `t` in O(log n), preserving the
+    // hard-line semantics where duplicate positions select the later stop.
+    let hi = stops.partition_point(|&(p, _)| p <= t);
+    if hi == 0 {
+        return stops[0].1;
     }
-    stops[last].1
+    if hi >= stops.len() {
+        return stops[last].1;
+    }
+    let (p0, c0) = stops[hi - 1];
+    let (p1, c1) = stops[hi];
+    let span = p1 - p0;
+    if !span.is_finite() || span <= 0.0 {
+        return c0;
+    }
+    let k = ((t - p0) / span).clamp(0.0, 1.0);
+    lerp_premultiplied(c0, c1, k)
 }
 
 /// Interpolate two straight-alpha colors at `k` in premultiplied space:

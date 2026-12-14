@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::params::{
     boolean, integer, invalid, invalid_params, kinds, object, optional_boolean, optional_string,
-    string, Kind,
+    string, valid_proxy_server, validate_target_filter, validate_target_url, Kind,
 };
 use super::{
     browser_id, cdp_user_agent, context_of, event, info_of, lifecycle, loader_of, local_of, new_id,
@@ -28,6 +28,16 @@ use crate::session::{close_session_and_wait, send_command, SessionCommand, SESSI
 pub(super) use super::navigation::{
     nav_events, navigate, navigate_to_entry, navigation_history, reload, same_document_events,
 };
+
+const MAX_BROWSER_CONTEXTS: usize = 64;
+const MAX_CDP_PAGES: usize = 64;
+const MAX_CDP_SESSIONS: usize = 512;
+const MAX_TARGET_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SEND_MESSAGE_DEPTH: u8 = 4;
+
+tokio::task_local! {
+    static SEND_MESSAGE_DEPTH: std::cell::Cell<u8>;
+}
 
 pub(super) async fn browser_method(
     hub: SharedHub,
@@ -266,7 +276,15 @@ pub(super) async fn browser_method(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            if let Some(ref p) = proxy_server {
+                if !valid_proxy_server(p) {
+                    return Err(invalid("Invalid proxyServer"));
+                }
+            }
             let mut hub = hub.lock().await;
+            if hub.contexts.len() >= MAX_BROWSER_CONTEXTS {
+                return Err(Failure::from("Browser context limit reached"));
+            }
             let context = new_id().to_uppercase();
             hub.contexts.insert(context.clone());
             hub.context_jars.insert(
@@ -367,6 +385,7 @@ async fn set_auto_attach(
     let auto_attach = boolean(params, "autoAttach")?;
     let waiting = boolean(params, "waitForDebuggerOnStart")?;
     let flatten = optional_boolean(params, "flatten")?;
+    validate_target_filter(params)?;
     let mut hub = hub.lock().await;
     // Tab-level `Target.setAutoAttach`: reconcile child page target against `filter`.
     if let Some(sid) = session {
@@ -461,6 +480,7 @@ async fn set_discover(
     params: &Value,
 ) -> Result<Out, Failure> {
     let discover = boolean(params, "discover")?;
+    validate_target_filter(params)?;
     let mut hub = hub.lock().await;
     if let Some(sid) = session {
         if let Some(slot) = hub.sessions.get_mut(sid) {
@@ -635,6 +655,7 @@ async fn create_target(
 ) -> Result<Out, Failure> {
     // Every field is read before any value is looked at, as Chrome reads them.
     let url = string(params, "url")?;
+    validate_target_url(url)?;
     kinds(
         params,
         &[
@@ -652,6 +673,9 @@ async fn create_target(
     let for_tab = optional_boolean(params, "forTab")?.unwrap_or(false);
     let (context_jar, context_cache, context_proxy) = {
         let mut hub = hub.lock().await;
+        if hub.pages.len() >= MAX_CDP_PAGES {
+            return Err(Failure::from("Maximum number of targets reached"));
+        }
         if context != CONTEXT_ID && !hub.contexts.contains(context) {
             // Chrome 158 (`bctx2-probe.cjs`): the refusal is a plain
             // protocol error, spelt exactly so.
@@ -903,6 +927,9 @@ async fn attach_target(
         return attach_browser(hub, client, id, session).await;
     }
     let mut hub = hub.lock().await;
+    if hub.sessions.len() >= MAX_CDP_SESSIONS {
+        return Err(Failure::from("Maximum number of sessions reached"));
+    }
     let mut out = Out::default();
     let new = if let Some(page_tid) = target.strip_prefix("tab-") {
         attach_tab(&mut hub, page_tid, client, session, false, false, &mut out)?
@@ -930,6 +957,13 @@ async fn send_message_to_target(
     params: &Value,
 ) -> Result<Out, Failure> {
     let message = string(params, "message")?.to_string();
+    if message.len() > MAX_TARGET_MESSAGE_BYTES {
+        return Err(invalid("Message exceeds maximum size"));
+    }
+    let depth = SEND_MESSAGE_DEPTH.try_with(|d| d.get()).unwrap_or(0);
+    if depth >= MAX_SEND_MESSAGE_DEPTH {
+        return Err(invalid("Nested Target.sendMessageToTarget depth exceeded"));
+    }
     let named_session = optional_string(params, "sessionId")?.map(str::to_string);
     let named_target = optional_string(params, "targetId")?.map(str::to_string);
     let (target_session, target_tid, parent_level) = {
@@ -955,15 +989,19 @@ async fn send_message_to_target(
     };
     let inner_out = match super::envelope::read(&message) {
         Ok(frame) => {
-            match Box::pin(super::dispatch_method(
-                hub,
-                client,
-                &frame.id,
-                Some(&target_session),
-                &frame.method,
-                &frame.params,
-            ))
-            .await
+            match SEND_MESSAGE_DEPTH
+                .scope(
+                    std::cell::Cell::new(depth + 1),
+                    Box::pin(super::dispatch_method(
+                        hub,
+                        client,
+                        &frame.id,
+                        Some(&target_session),
+                        &frame.method,
+                        &frame.params,
+                    )),
+                )
+                .await
             {
                 Ok(out) => out,
                 Err(Failure::NotFound(m)) => Out::from_frames(vec![super::fail(
@@ -1039,6 +1077,9 @@ async fn attach_browser(
     session: Option<&str>,
 ) -> Result<Out, Failure> {
     let mut hub = hub.lock().await;
+    if hub.sessions.len() >= MAX_CDP_SESSIONS {
+        return Err(Failure::from("Maximum number of sessions reached"));
+    }
     let level = hub.level(session);
     let slot = SessionSlot::new(client, Attached::Browser(new_id()), session, false, false);
     let mut out = Out::default();

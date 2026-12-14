@@ -299,7 +299,7 @@ mod canvas;
 use band::MAX_SHADOW_BLUR;
 pub use canvas::Canvas;
 #[cfg(test)]
-use geom::gradient_stop_color;
+pub(crate) use geom::gradient_stop_color;
 #[cfg(test)]
 use geom::{lerp_premultiplied, sd_rounded_box};
 mod blend;

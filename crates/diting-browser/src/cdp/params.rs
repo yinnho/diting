@@ -155,3 +155,46 @@ pub(super) fn int32(value: &Value) -> Option<i64> {
         })
         .map(|number| number as i64)
 }
+
+pub(super) const MAX_TARGET_FILTER_ENTRIES: usize = 64;
+
+pub(super) fn valid_proxy_server(raw: &str) -> bool {
+    if raw.len() > 1024 || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    if raw.contains("://") {
+        url::Url::parse(raw).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h") && u.host_str().is_some()
+        })
+    } else {
+        url::Url::parse(&format!("http://{raw}")).is_ok_and(|u| {
+            u.host_str().is_some()
+                && u.query().is_none()
+                && u.fragment().is_none()
+                && matches!(u.path(), "" | "/")
+        })
+    }
+}
+
+pub(super) fn validate_target_filter(params: &Value) -> Result<(), Failure> {
+    if params
+        .get("filter")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.len() > MAX_TARGET_FILTER_ENTRIES)
+    {
+        return Err(invalid("Target filter exceeds maximum entries"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_target_url(url: &str) -> Result<(), Failure> {
+    let max_url_len = if url.starts_with("data:") {
+        2 * 1024 * 1024
+    } else {
+        64 * 1024
+    };
+    if url.len() > max_url_len || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(invalid("Invalid target URL"));
+    }
+    Ok(())
+}

@@ -488,3 +488,218 @@ async fn round57_cdp_runtime_guards_oversized_oid_args_get_properties_bindings_a
         "got {long_bind}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round58_cdp_target_nav_input_trace_webmcp_autofill_hardening() {
+    let (mut client, _) = connect(axum::Router::new()).await;
+    let target = client
+        .run("Target.createTarget", json!({ "url": "about:blank" }), None)
+        .await["targetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let session = client
+        .run(
+            "Target.attachToTarget",
+            json!({ "targetId": target, "flatten": true }),
+            None,
+        )
+        .await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let on = Some(session.as_str());
+
+    // 1. Recursive Target.sendMessageToTarget is depth-capped (no stack/task DoS).
+    let mut nested = json!({
+        "id": 99,
+        "method": "Runtime.evaluate",
+        "params": { "expression": "1+1", "returnByValue": true }
+    })
+    .to_string();
+    for depth in 0..6 {
+        nested = json!({
+            "id": 100 + depth,
+            "method": "Target.sendMessageToTarget",
+            "params": { "sessionId": session, "message": nested }
+        })
+        .to_string();
+    }
+    let _ = client
+        .run(
+            "Target.sendMessageToTarget",
+            json!({ "sessionId": session, "message": nested }),
+            None,
+        )
+        .await;
+    // The depth-exceeded error must surface inside Target.receivedMessageFromTarget.
+    let mut saw_depth_err = false;
+    while let Some(ev) = client.next_frame(Duration::from_millis(200)).await {
+        if ev
+            .to_string()
+            .contains("Nested Target.sendMessageToTarget depth exceeded")
+        {
+            saw_depth_err = true;
+            break;
+        }
+    }
+    assert!(
+        saw_depth_err,
+        "expected nested Target.sendMessageToTarget depth error event"
+    );
+    // Direct check: oversized message (>8 MiB) is rejected with -32602.
+    let huge_msg = "x".repeat(8 * 1024 * 1024 + 1);
+    let msg_err = client
+        .invalid(
+            "Target.sendMessageToTarget",
+            json!({ "sessionId": session, "message": huge_msg }),
+            None,
+        )
+        .await;
+    assert!(msg_err.contains("maximum size"), "got {msg_err}");
+
+    // 2. Target.createBrowserContext rejects malformed proxyServer and enforces 64 cap.
+    for bad in [
+        "http://127.0.0.1:8080\r\nX-Evil: 1",
+        "ftp://127.0.0.1:8080",
+        "127.0.0.1:8080/smuggled?a=1",
+        &format!("http://{}.example:8080", "a".repeat(1024)),
+    ] {
+        let err = client
+            .invalid(
+                "Target.createBrowserContext",
+                json!({ "proxyServer": bad }),
+                None,
+            )
+            .await;
+        assert!(err.contains("proxyServer"), "bad={bad} got {err}");
+    }
+    let mut created_ctxs = Vec::new();
+    for _ in 0..64 {
+        let id = client
+            .run(
+                "Target.createBrowserContext",
+                json!({ "proxyServer": "http://127.0.0.1:8080" }),
+                None,
+            )
+            .await["browserContextId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        created_ctxs.push(id);
+    }
+    let cap_err = client
+        .refusal("Target.createBrowserContext", json!({}), None)
+        .await;
+    assert!(cap_err.contains("limit"), "got {cap_err}");
+    for cid in created_ctxs {
+        let _ = client
+            .run(
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": cid }),
+                None,
+            )
+            .await;
+    }
+
+    // 3. Target.setDiscoverTargets / Target.setAutoAttach reject >64 filter entries,
+    //    and Target.createTarget rejects control characters in URL.
+    let big_filter: Vec<Value> = (0..65).map(|_| json!({ "type": "page" })).collect();
+    let disc_err = client
+        .invalid(
+            "Target.setDiscoverTargets",
+            json!({ "discover": true, "filter": big_filter }),
+            None,
+        )
+        .await;
+    assert!(disc_err.contains("filter"), "got {disc_err}");
+    let url_err = client
+        .invalid(
+            "Target.createTarget",
+            json!({ "url": "https://example.com/\r\nfoo" }),
+            None,
+        )
+        .await;
+    assert!(url_err.contains("Invalid target URL"), "got {url_err}");
+
+    // 4. Page.navigate rejects CRLF header injection in referrer.
+    let ref_err = client
+        .invalid(
+            "Page.navigate",
+            json!({ "url": "about:blank", "referrer": "https://a.test/\r\nX-Injected: 1" }),
+            on,
+        )
+        .await;
+    assert!(ref_err.contains("referrer"), "got {ref_err}");
+
+    // 5. Page.createIsolatedWorld rejects oversized worldName (>256).
+    let world_err = client
+        .invalid(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": target, "worldName": "w".repeat(300) }),
+            on,
+        )
+        .await;
+    assert!(world_err.contains("worldName"), "got {world_err}");
+
+    // 6. Input.dispatchTouchEvent rejects >64 touch points.
+    let too_many_pts: Vec<Value> = (0..65).map(|i| json!({ "x": i, "y": i })).collect();
+    let touch_err = client
+        .invalid(
+            "Input.dispatchTouchEvent",
+            json!({ "type": "touchStart", "touchPoints": too_many_pts }),
+            on,
+        )
+        .await;
+    assert!(touch_err.contains("touchPoints"), "got {touch_err}");
+
+    // 7. Tracing.start rejects invalid transferMode; syncId >256 rejected.
+    let mode_err = client
+        .invalid(
+            "Tracing.start",
+            json!({ "transferMode": "BogusMode" }),
+            None,
+        )
+        .await;
+    assert!(mode_err.contains("transferMode"), "got {mode_err}");
+    let _ = client.run("Tracing.start", json!({}), None).await;
+    let sync_err = client
+        .invalid(
+            "Tracing.recordClockSyncMarker",
+            json!({ "syncId": "s".repeat(300) }),
+            None,
+        )
+        .await;
+    assert!(sync_err.contains("syncId"), "got {sync_err}");
+    let _ = client.run("Tracing.end", json!({}), None).await;
+
+    // 8. WebMCP rejects oversized toolName / invocationId; Autofill rejects fieldId<=0 / non-object card.
+    let wm_err = client
+        .invalid(
+            "WebMCP.invokeTool",
+            json!({ "frameId": target, "toolName": "t".repeat(300) }),
+            on,
+        )
+        .await;
+    assert!(!wm_err.is_empty());
+    let wm_cancel_err = client
+        .invalid(
+            "WebMCP.cancelInvocation",
+            json!({ "invocationId": "i".repeat(300) }),
+            on,
+        )
+        .await;
+    assert!(!wm_cancel_err.is_empty());
+    let af_id_err = client
+        .invalid("Autofill.trigger", json!({ "fieldId": 0 }), on)
+        .await;
+    assert!(af_id_err.contains("fieldId"), "got {af_id_err}");
+    let af_card_err = client
+        .invalid(
+            "Autofill.trigger",
+            json!({ "fieldId": 1, "card": "not-an-object" }),
+            on,
+        )
+        .await;
+    assert!(af_card_err.contains("card"), "got {af_card_err}");
+}

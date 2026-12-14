@@ -3872,5 +3872,83 @@ mod css_cascade_via_layout_tests {
             .map(|(k, r)| (*k, (r.width, r.height)))
             .collect();
         let _ = crate::container_plan(&dtree, &dstyles, &dboxes, &dcontainers, drules.len());
+
+        // Round 58: nested extreme `zoom`, large multi-area grid-template-areas,
+        // and repeated `counters()` content expansion must stay finite and bounded.
+        let zoom_html = format!(
+            "<!doctype html><html><body>{}hi{}</body></html>",
+            "<div style=\"zoom: 1e20; width: 10px; font-size: 16px\">".repeat(20),
+            "</div>".repeat(20),
+        );
+        let ztree = diting_dom::tree_sink::parse_html(&zoom_html);
+        let zstyles = crate::compute_styles(&ztree, &[], (1280.0, 720.0));
+        for cs in zstyles.values() {
+            assert!(cs.zoom_accum.is_finite() && cs.zoom_accum > 0.0);
+            if let Some(fs) = cs.font_size {
+                assert!(fs.is_finite() && fs <= 10_000.0);
+            }
+        }
+        let (zrects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &ztree,
+            &zstyles,
+            &crate::diting_fonts::font_book(),
+            1280.0,
+            720.0,
+            None,
+            None,
+        );
+        for r in zrects.values() {
+            assert!(
+                r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite(),
+                "non-finite rect under nested extreme zoom: {r:?}"
+            );
+        }
+
+        // Repeated `counters()` inside nested counter scopes is capped at 64 KiB.
+        let sep = "X".repeat(256);
+        let content_expr = vec![format!("counters(c, \"{sep}\")"); 100].join(" ");
+        let counter_css =
+            format!("div {{ counter-reset: c 1; }} .leaf::before {{ content: {content_expr}; }}");
+        let crules = diting_css::parse_stylesheet_for(
+            &counter_css,
+            (1280.0, 720.0),
+            diting_css::CssMediaType::Screen,
+        );
+        let chtml = format!(
+            "<!doctype html><html><body>{}<span class=\"leaf\"></span>{}</body></html>",
+            "<div>".repeat(40),
+            "</div>".repeat(40),
+        );
+        let cdom = diting_dom::tree_sink::parse_html(&chtml);
+        let cstyle = crate::compute_styles(&cdom, &crules, (1280.0, 720.0));
+        for cs in cstyle.values() {
+            if let Some(pp) = cs.pseudos.as_ref() {
+                if let Some(before) = pp.before.as_ref() {
+                    if let Some(resolved) = before.content_resolved.as_ref() {
+                        assert!(
+                            resolved.len() <= 64 * 1024,
+                            "pseudo content exceeded 64 KiB cap: {}",
+                            resolved.len()
+                        );
+                    }
+                }
+            }
+        }
+
+        // Binary-searched gradient_stop_color preserves hard-line stops and NaN safety.
+        let stops = [
+            (0.0, [255, 0, 0, 255]),
+            (0.5, [0, 0, 255, 255]),
+            (0.5, [0, 255, 0, 255]),
+            (1.0, [255, 255, 255, 255]),
+        ];
+        assert_eq!(
+            crate::paint::gradient_stop_color(&stops, 0.5),
+            [0, 255, 0, 255]
+        );
+        assert_eq!(
+            crate::paint::gradient_stop_color(&stops, f32::NAN),
+            [255, 0, 0, 255]
+        );
     }
 }

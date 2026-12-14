@@ -6409,3 +6409,79 @@ fn round38_calc_color_anim_and_case_insensitive_at_rules() {
     sample_css_animation(&mut style, &kfs, Some(f64::NAN));
     assert!(style.opacity.unwrap().is_finite());
 }
+
+#[test]
+fn round58_css_extreme_values_and_deep_custom_chain_bounds() {
+    // 1. Deep acyclic custom-property chain (2,000 levels) must never stack-overflow.
+    let mut raw_custom = std::collections::HashMap::new();
+    raw_custom.insert("--v0".to_string(), "10px".to_string());
+    for i in 1..=2_000 {
+        raw_custom.insert(format!("--v{i}"), format!("var(--v{})", i - 1));
+    }
+    let mut cs = ComputedStyle::default();
+    crate::vars::resolve_custom_properties(&mut cs, &raw_custom, &FontCtx::default(), None);
+    assert_eq!(cs.custom.get("--v0").map(String::as_str), Some("10px"));
+    assert_eq!(cs.custom.get("--v50").map(String::as_str), Some("10px"));
+    // Beyond MAX_CUSTOM_CHAIN_DEPTH (128), resolution gracefully yields IACVT (absent) without overflow.
+    assert!(cs.custom.get("--v2000").is_none());
+
+    // 2. box-shadow & text-shadow reject >128 layers, accept normal counts.
+    let fonts = FontCtx::default();
+    let too_many_shadows = vec!["1px 1px 2px red"; 129].join(", ");
+    assert!(crate::shadow_parse::parse_box_shadow(&too_many_shadows, None, &fonts).is_none());
+    assert!(crate::shadow_parse::parse_text_shadow(&too_many_shadows, None, &fonts).is_none());
+    let ok_shadows = ["1px 1px 2px red"; 8].join(", ");
+    assert_eq!(
+        crate::shadow_parse::parse_box_shadow(&ok_shadows, None, &fonts)
+            .unwrap()
+            .len(),
+        8
+    );
+
+    // 3. linear-gradient rejects non-finite angle and >256 stops.
+    assert!(parse_linear_gradient("linear-gradient(NaNdeg, red, blue)").is_none());
+    assert!(parse_linear_gradient("linear-gradient(infdeg, red, blue)").is_none());
+    let many_stops = format!("linear-gradient({})", vec!["red"; 260].join(", "));
+    assert!(parse_linear_gradient(&many_stops).is_none());
+    assert!(parse_linear_gradient("linear-gradient(45deg, red 0%, blue 100%)").is_some());
+
+    // 4. transform rejects composed matrix overflow and >256 functions, handles long whitespace fast.
+    assert!(parse_transform(&"scale(1e30) ".repeat(6)).is_none());
+    let many_xf = "translateX(1px) ".repeat(260);
+    assert!(parse_transform(&many_xf).is_none());
+    let ws_args = format!("translate(10px{}20px)", " ".repeat(5_000));
+    assert!(parse_transform(&ws_args).is_some());
+
+    // 5. grid-template-areas rejects oversized row/col/cell counts.
+    let mut gs = ComputedStyle::default();
+    let wide_row = format!("\"{}\"", vec!["a"; 1_005].join(" "));
+    assert!(!apply_declarations(
+        &mut gs,
+        &format!("grid-template-areas: {wide_row}")
+    ));
+    let many_rows = vec!["\"a\""; 1_005].join(" ");
+    assert!(!apply_declarations(
+        &mut gs,
+        &format!("grid-template-areas: {many_rows}")
+    ));
+
+    // 6. stroke-dasharray rejects >1024 entries.
+    let mut svgs = ComputedStyle::default();
+    let long_dash = vec!["1"; 1_025].join(" ");
+    assert!(!apply_declarations(
+        &mut svgs,
+        &format!("stroke-dasharray: {long_dash}")
+    ));
+
+    // 7. scale_computed_px clamps extreme zoom factors and preserves MAX_FONT_SIZE_PX.
+    let mut zs = ComputedStyle::default();
+    apply_declarations(&mut zs, "font-size: 5000px; width: 1e35px; margin: 1e35px;");
+    scale_computed_px(&mut zs, 1e10);
+    assert!(zs.font_size.unwrap().is_finite());
+    assert!(zs.font_size.unwrap() <= 10_000.0);
+    if let Some(Length::Px(w)) = zs.width {
+        assert!(w.is_finite());
+    }
+    scale_computed_px(&mut zs, f32::INFINITY);
+    assert!(zs.font_size.unwrap().is_finite());
+}

@@ -178,7 +178,11 @@ pub(super) async fn maybe_harvest_page_profiler(hub: &SharedHub, target_id: &str
             if !evs.is_empty() {
                 let mut guard = hub.lock().await;
                 if let Some(rec) = guard.recording.as_mut() {
-                    rec.captured_profiles.extend(evs);
+                    const MAX_CAPTURED_PROFILES: usize = 256;
+                    let room = MAX_CAPTURED_PROFILES.saturating_sub(rec.captured_profiles.len());
+                    if room > 0 {
+                        rec.captured_profiles.extend(evs.into_iter().take(room));
+                    }
                 }
             }
         }
@@ -205,6 +209,9 @@ pub(super) async fn handle(
             let mode = optional_string(params, "transferMode")?
                 .unwrap_or("ReportEvents")
                 .to_string();
+            if !matches!(mode.as_str(), "ReportEvents" | "ReturnAsStream") {
+                return Err(Failure::Invalid(format!("Invalid transferMode: {mode}")));
+            }
             let cpu_profiler = wants_cpu_profiler(params);
             let open_targets: Vec<String> = {
                 let mut guard = hub.lock().await;
@@ -239,10 +246,21 @@ pub(super) async fn handle(
             Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
         }
         "Tracing.recordClockSyncMarker" => {
+            const MAX_SYNC_ID_BYTES: usize = 256;
+            const MAX_TRACE_SYNC_MARKERS: usize = 10_000;
             let sync = super::params::string(params, "syncId")?.to_string();
+            if sync.len() > MAX_SYNC_ID_BYTES {
+                return Err(Failure::Invalid(
+                    "syncId exceeds maximum length".to_string(),
+                ));
+            }
             let mut guard = hub.lock().await;
             match guard.recording.as_mut() {
-                Some(rec) => rec.syncs.push((sync, now_us())),
+                Some(rec) => {
+                    if rec.syncs.len() < MAX_TRACE_SYNC_MARKERS {
+                        rec.syncs.push((sync, now_us()));
+                    }
+                }
                 None => return Err(Failure::from("Tracing is not started")),
             }
             Ok(Out::from_frames(vec![ok(id, session, json!({}))]))

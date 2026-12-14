@@ -84,6 +84,9 @@ pub enum LaidTrack {
 
 const MAX_GRID_TRACKS: usize = 10_000;
 const MAX_GRID_LINE_NAMES: usize = 65_536;
+const MAX_GRID_AREA_ROWS: usize = 1_000;
+const MAX_GRID_AREA_COLS: usize = 1_000;
+const MAX_GRID_AREA_CELLS: usize = 100_000;
 
 fn parse_named_tracks(v: &str, fonts: &FontCtx) -> Option<NamedTracks> {
     parse_named_tracks_inner(v, fonts, false)
@@ -498,12 +501,18 @@ pub(crate) fn parse_grid_template_areas(v: &str) -> Option<Vec<Vec<String>>> {
         return None;
     }
     let mut rows = Vec::new();
+    let mut total_cells = 0usize;
     while !rest.is_empty() {
-        if !rest.starts_with('\'') && !rest.starts_with('"') {
+        if rows.len() >= MAX_GRID_AREA_ROWS || (!rest.starts_with('\'') && !rest.starts_with('"')) {
             return None;
         }
         let (content, after) = take_css_string(rest)?;
-        rows.push(area_cells(&content)?);
+        let cells = area_cells(&content)?;
+        total_cells = total_cells.saturating_add(cells.len());
+        if total_cells > MAX_GRID_AREA_CELLS {
+            return None;
+        }
+        rows.push(cells);
         rest = after.trim_start();
     }
     same_width(rows)
@@ -529,7 +538,11 @@ pub(crate) fn parse_grid_areas_template(v: &str, fonts: &FontCtx) -> Option<Grid
     let mut row_css = Vec::new();
     let mut leads = Vec::new();
     let mut trails = Vec::new();
+    let mut total_cells = 0usize;
     while !rest.is_empty() && !rest.starts_with('/') {
+        if areas.len() >= MAX_GRID_AREA_ROWS {
+            return None;
+        }
         let (lead, after_lead) = take_optional_names(rest)?;
         if after_lead.starts_with('[') {
             return None;
@@ -538,7 +551,12 @@ pub(crate) fn parse_grid_areas_template(v: &str, fonts: &FontCtx) -> Option<Grid
             return None;
         }
         let (content, after) = take_css_string(after_lead)?;
-        areas.push(area_cells(&content)?);
+        let cells = area_cells(&content)?;
+        total_cells = total_cells.saturating_add(cells.len());
+        if total_cells > MAX_GRID_AREA_CELLS {
+            return None;
+        }
+        areas.push(cells);
         rest = after.trim_start();
         let (track, css, after_size) = if rest.is_empty()
             || rest.starts_with('/')
@@ -643,7 +661,12 @@ pub(crate) fn grid_areas_css(areas: &[Vec<String>]) -> String {
 
 fn same_width(rows: Vec<Vec<String>>) -> Option<Vec<Vec<String>>> {
     let width = rows.first()?.len();
-    if width == 0 || rows.iter().any(|r| r.len() != width) {
+    if width == 0
+        || width > MAX_GRID_AREA_COLS
+        || rows.len() > MAX_GRID_AREA_ROWS
+        || rows.len().saturating_mul(width) > MAX_GRID_AREA_CELLS
+        || rows.iter().any(|r| r.len() != width)
+    {
         None
     } else {
         Some(rows)
@@ -651,16 +674,17 @@ fn same_width(rows: Vec<Vec<String>>) -> Option<Vec<Vec<String>>> {
 }
 
 fn area_cells(content: &str) -> Option<Vec<String>> {
-    let cells: Vec<String> = content
-        .split_whitespace()
-        .map(|tok| {
-            if tok.chars().all(|c| c == '.') {
-                ".".to_string()
-            } else {
-                tok.to_string()
-            }
-        })
-        .collect();
+    let mut cells = Vec::new();
+    for tok in content.split_whitespace() {
+        if cells.len() >= MAX_GRID_AREA_COLS {
+            return None;
+        }
+        if tok.chars().all(|c| c == '.') {
+            cells.push(".".to_string());
+        } else {
+            cells.push(tok.to_string());
+        }
+    }
     if cells.is_empty() {
         None
     } else {

@@ -455,7 +455,12 @@ fn compute_styles_impl(
         // UNSCALED px — em/% fold against unscaled ancestors — so the
         // geometry scaling happens only at the out.insert at the bottom,
         // on a clone.
-        let z = zoom_accum * cs.zoom_declared.unwrap_or(1.0);
+        let raw_z = zoom_accum * cs.zoom_declared.unwrap_or(1.0);
+        let z = if raw_z.is_finite() && raw_z > 0.0 {
+            raw_z.clamp(1e-4, 1e4)
+        } else {
+            1.0
+        };
         // CSS counters: apply this element's own reset/increment before its
         // pseudos resolve. The reset pushes a shadowing counter whose scope
         // lasts until this element's parent's subtree ends (see

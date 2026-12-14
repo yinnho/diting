@@ -932,24 +932,35 @@ fn template_areas_from_matrix(
     matrix: &[Vec<String>],
 ) -> Option<diting_taffy::style::GridTemplateAreas<String>> {
     use diting_taffy::style::GridTemplateArea;
+    use std::collections::HashMap;
+    const MAX_GRID_AREA_ROWS: usize = 1_000;
+    const MAX_GRID_AREA_COLS: usize = 1_000;
+    const MAX_GRID_AREA_CELLS: usize = 100_000;
     let cols = matrix.first()?.len();
-    if cols == 0 || matrix.iter().any(|r| r.len() != cols) {
+    if cols == 0
+        || cols > MAX_GRID_AREA_COLS
+        || matrix.len() > MAX_GRID_AREA_ROWS
+        || matrix.len().saturating_mul(cols) > MAX_GRID_AREA_CELLS
+        || matrix.iter().any(|r| r.len() != cols)
+    {
         return None;
     }
     let mut areas: Vec<GridTemplateArea<String>> = Vec::new();
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
     for (r, row) in matrix.iter().enumerate() {
         for (c, cell) in row.iter().enumerate() {
             if cell == "." {
                 continue;
             }
-            match areas.iter_mut().find(|a| a.name == *cell) {
-                Some(a) => {
-                    a.row_start = a.row_start.min((r + 1) as u16);
-                    a.row_end = a.row_end.max((r + 2) as u16);
-                    a.column_start = a.column_start.min((c + 1) as u16);
-                    a.column_end = a.column_end.max((c + 2) as u16);
-                }
-                None => areas.push(GridTemplateArea {
+            if let Some(&idx) = by_name.get(cell.as_str()) {
+                let a = &mut areas[idx];
+                a.row_start = a.row_start.min((r + 1) as u16);
+                a.row_end = a.row_end.max((r + 2) as u16);
+                a.column_start = a.column_start.min((c + 1) as u16);
+                a.column_end = a.column_end.max((c + 2) as u16);
+            } else {
+                by_name.insert(cell.as_str(), areas.len());
+                areas.push(GridTemplateArea {
                     name: cell.clone(),
                     // GridTemplateArea fields are 1-based LINE indices
                     // (row 1 = before the first track), matching how CSS
@@ -960,7 +971,7 @@ fn template_areas_from_matrix(
                     row_end: (r + 2) as u16,
                     column_start: (c + 1) as u16,
                     column_end: (c + 2) as u16,
-                }),
+                });
             }
         }
     }

@@ -68,13 +68,22 @@ pub enum MixBlendMode {
 /// against the `color` value cascaded so far (the spec's order-dependent
 /// currentColor rule). `inset` layers parse and report through the CSSOM
 /// but never reach the paint half — documented v1 divergence.
+/// Maximum comma-separated layers accepted in a single `box-shadow` or
+/// `text-shadow` declaration (prevents thousands of blur/SDF passes from a
+/// tiny hostile stylesheet).
+const MAX_SHADOW_LAYERS: usize = 128;
+
 pub fn parse_box_shadow(
     value: &str,
     current_color: Option<Color>,
     fonts: &FontCtx,
 ) -> Option<Vec<BoxShadow>> {
-    let mut layers = Vec::new();
-    for part in split_top_level_commas(value) {
+    let parts = split_top_level_commas(value);
+    if parts.len() > MAX_SHADOW_LAYERS {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(parts.len());
+    for part in parts {
         let mut inset = false;
         let mut color: Option<Color> = None;
         let mut lengths: Vec<f32> = Vec::new();
@@ -124,8 +133,12 @@ pub fn parse_text_shadow(
     current_color: Option<Color>,
     fonts: &FontCtx,
 ) -> Option<Vec<TextShadow>> {
-    let mut layers = Vec::new();
-    for part in split_top_level_commas(value) {
+    let parts = split_top_level_commas(value);
+    if parts.len() > MAX_SHADOW_LAYERS {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(parts.len());
+    for part in parts {
         let mut color: Option<Color> = None;
         let mut lengths: Vec<f32> = Vec::new();
         for tok in split_top_level_units(&part) {

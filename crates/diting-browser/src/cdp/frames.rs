@@ -124,16 +124,26 @@ pub(super) fn child_frame_object(f: &ChildFrame) -> Value {
     })
 }
 
-fn build_children(parent_id: &str, all: &[ChildFrame], depth: usize) -> Vec<Value> {
+const MAX_CHILD_FRAMES_PER_PAGE: usize = 256;
+const MAX_WORLDS_PER_PAGE: usize = 512;
+const MAX_WORLD_NAME_BYTES: usize = 256;
+
+fn build_children<'a>(
+    parent_id: &'a str,
+    all: &'a [ChildFrame],
+    depth: usize,
+    visited: &mut std::collections::HashSet<&'a str>,
+) -> Vec<Value> {
     if depth > 12 {
         return Vec::new();
     }
     let mut out = Vec::new();
     for f in all {
-        if f.parent_id != parent_id {
+        if f.parent_id != parent_id || !visited.insert(f.id.as_str()) {
             continue;
         }
-        let kids = build_children(&f.id, all, depth + 1);
+        let kids = build_children(&f.id, all, depth + 1, visited);
+        visited.remove(f.id.as_str());
         let mut node = json!({ "frame": child_frame_object(f) });
         if !kids.is_empty() {
             node["childFrames"] = Value::Array(kids);
@@ -147,7 +157,9 @@ fn build_children(parent_id: &str, all: &[ChildFrame], depth: usize) -> Vec<Valu
 /// any iframes are attached.
 pub(super) fn frame_tree_value(page: &PageSlot) -> Value {
     let mut root = json!({ "frame": frame_of(page) });
-    let kids = build_children(&page.target_id, &page.child_frames, 0);
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(page.target_id.as_str());
+    let kids = build_children(&page.target_id, &page.child_frames, 0, &mut visited);
     if !kids.is_empty() {
         root["childFrames"] = Value::Array(kids);
     }
@@ -184,14 +196,17 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
                 let mut guard = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut guard, session) {
                     for item in arr {
+                        if page.child_frames.len() >= MAX_CHILD_FRAMES_PER_PAGE {
+                            break;
+                        }
                         let Some(fid) = item.get("frameId").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                             continue;
                         };
-                        if page.child_frames.iter().any(|f| f.id == fid) {
+                        if fid == target_id || page.child_frames.iter().any(|f| f.id == fid) {
                             continue;
                         }
                         let raw_parent = item.get("parentFrameId").and_then(Value::as_str).unwrap_or("");
-                        let parent_id = if raw_parent.is_empty() {
+                        let parent_id = if raw_parent.is_empty() || raw_parent == fid {
                             target_id.clone()
                         } else {
                             raw_parent.to_string()
@@ -216,10 +231,11 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
 
 fn ensure_child_worlds(page: &mut PageSlot, fid: &str) -> Vec<(Option<String>, Value)> {
     let mut created = Vec::new();
-    if !page
-        .worlds
-        .iter()
-        .any(|w| w.frame_id.as_deref() == Some(fid) && w.name.is_none())
+    if page.worlds.len() < MAX_WORLDS_PER_PAGE
+        && !page
+            .worlds
+            .iter()
+            .any(|w| w.frame_id.as_deref() == Some(fid) && w.name.is_none())
     {
         let ctx_id = page.next_ctx;
         page.next_ctx += 1;
@@ -253,6 +269,9 @@ fn ensure_child_worlds(page: &mut PageSlot, fid: &str) -> Vec<(Option<String>, V
         }
     }
     for (owner_sess, wn) in world_specs {
+        if page.worlds.len() >= MAX_WORLDS_PER_PAGE {
+            break;
+        }
         if !page.worlds.iter().any(|w| {
             w.frame_id.as_deref() == Some(fid)
                 && w.name.as_deref() == Some(wn.as_str())
@@ -294,11 +313,14 @@ pub(super) fn handle_frame_event(
     else {
         return;
     };
+    if fid == target_id {
+        return;
+    }
     let raw_parent = payload
         .get("parentFrameId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let parent_id = if raw_parent.is_empty() {
+    let parent_id = if raw_parent.is_empty() || raw_parent == fid {
         target_id.to_string()
     } else {
         raw_parent.to_string()
@@ -319,7 +341,6 @@ pub(super) fn handle_frame_event(
             let mut newly_attached = false;
             let mut created_ctxs: Vec<(Option<String>, Value)> = Vec::new();
             if let Some(page) = hub.pages.get_mut(target_id) {
-                const MAX_CHILD_FRAMES_PER_PAGE: usize = 256;
                 if page.child_frames.len() < MAX_CHILD_FRAMES_PER_PAGE
                     && !page.child_frames.iter().any(|f| f.id == fid)
                 {
@@ -375,6 +396,9 @@ pub(super) fn handle_frame_event(
                         existing.loader += 1;
                         existing.clone()
                     } else {
+                        if page.child_frames.len() >= MAX_CHILD_FRAMES_PER_PAGE {
+                            return;
+                        }
                         let cf = ChildFrame {
                             id: fid.to_string(),
                             parent_id: parent_id.clone(),
@@ -861,6 +885,9 @@ pub(super) async fn create_world(
     let name = optional_string(params, "worldName")?
         .unwrap_or("")
         .to_string();
+    if name.len() > MAX_WORLD_NAME_BYTES {
+        return Err(invalid("worldName exceeds maximum length"));
+    }
     kinds(params, &[("grantUniveralAccess", Kind::Bool)])?;
     let mut hub = hub.lock().await;
     let local = local_of(&hub, session);
@@ -880,6 +907,9 @@ pub(super) async fn create_world(
         if let Some(w) = existing {
             (w.id, false)
         } else {
+            if page.worlds.len() >= MAX_WORLDS_PER_PAGE {
+                return Err(Failure::from("Maximum isolated worlds reached"));
+            }
             let ctx = page.next_ctx;
             page.next_ctx += 1;
             page.worlds.push(World {
@@ -942,5 +972,55 @@ pub(super) fn renew_worlds(page: &mut PageSlot) {
                 owner_session: Some(owner),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod round58_frame_tests {
+    use super::*;
+
+    #[test]
+    fn build_children_breaks_cyclic_parent_graphs() {
+        let frames = vec![
+            ChildFrame {
+                id: "f1".into(),
+                parent_id: "root".into(),
+                url: "about:blank".into(),
+                name: String::new(),
+                loader: 1,
+            },
+            ChildFrame {
+                id: "f2".into(),
+                parent_id: "f1".into(),
+                url: "about:blank".into(),
+                name: String::new(),
+                loader: 1,
+            },
+            // Cycle back to f1 and self-parent f3.
+            ChildFrame {
+                id: "f1".into(),
+                parent_id: "f2".into(),
+                url: "about:blank".into(),
+                name: String::new(),
+                loader: 1,
+            },
+            ChildFrame {
+                id: "f3".into(),
+                parent_id: "f3".into(),
+                url: "about:blank".into(),
+                name: String::new(),
+                loader: 1,
+            },
+        ];
+        let mut visited = std::collections::HashSet::new();
+        visited.insert("root");
+        let kids = build_children("root", &frames, 0, &mut visited);
+        assert_eq!(kids.len(), 1);
+        assert_eq!(kids[0]["frame"]["id"], "f1");
+        let grandkids = kids[0]["childFrames"].as_array().unwrap();
+        assert_eq!(grandkids.len(), 1);
+        assert_eq!(grandkids[0]["frame"]["id"], "f2");
+        // Cycle back to f1 must be stopped by `visited`.
+        assert!(grandkids[0].get("childFrames").is_none());
     }
 }

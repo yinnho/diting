@@ -101,13 +101,22 @@ pub(super) async fn handle_page(
             Ok(super::ack(id, session))
         }
         "WebMCP.invokeTool" => {
+            const MAX_WEBMCP_ID_BYTES: usize = 256;
+            const MAX_WEBMCP_INPUT_BYTES: usize = 2 * 1024 * 1024;
             let frame = string(params, "frameId")?;
             let tool = string(params, "toolName")?;
+            if frame.len() > MAX_WEBMCP_ID_BYTES || tool.len() > MAX_WEBMCP_ID_BYTES {
+                return Err(invalid_params());
+            }
             let input = match params.get("input") {
                 None | Some(Value::Null) => json!({}),
                 Some(v) if v.is_object() => v.clone(),
                 Some(_) => return Err(invalid_params()),
             };
+            let input_json = serde_json::to_string(&input).map_err(|_| invalid_params())?;
+            if input_json.len() > MAX_WEBMCP_INPUT_BYTES {
+                return Err(invalid_params());
+            }
             let target = {
                 let guard = hub.lock().await;
                 page_of(&guard, session)?.target_id.clone()
@@ -118,7 +127,7 @@ pub(super) async fn handle_page(
                  try{{return{{id:h.invoke({},{},{})}};}}catch(e){{return{{error:String(e&&e.message||e)}};}}}})()",
                 json!(frame),
                 json!(tool),
-                input
+                input_json
             );
             let res = eval(&hub, session, script).await?;
             if let Some(err) = res.get("error").and_then(Value::as_str) {
@@ -132,7 +141,11 @@ pub(super) async fn handle_page(
             )]))
         }
         "WebMCP.cancelInvocation" => {
+            const MAX_WEBMCP_ID_BYTES: usize = 256;
             let invocation = string(params, "invocationId")?;
+            if invocation.len() > MAX_WEBMCP_ID_BYTES {
+                return Err(invalid_params());
+            }
             let script = format!(
                 "(function(){{var h={HANDLE};return !!(h&&h.cancel({}));}})()",
                 json!(invocation)

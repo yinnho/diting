@@ -71,10 +71,24 @@ pub(crate) enum Importance {
 /// the now-scaled font size), and shadow offsets/blur/spread scale. The
 /// `zoom`/`zoom_accum` fields themselves are never touched here.
 pub fn scale_computed_px(c: &mut ComputedStyle, z: f32) {
+    if !z.is_finite() || z <= 0.0 {
+        return;
+    }
+    const MAX_SCALED_PX: f32 = 1e15;
+    fn safe_scale(v: f32, z: f32) -> f32 {
+        let out = v * z;
+        if out.is_finite() {
+            out.clamp(-MAX_SCALED_PX, MAX_SCALED_PX)
+        } else if v.is_finite() {
+            v.signum() * MAX_SCALED_PX
+        } else {
+            0.0
+        }
+    }
     fn scale_len(l: &mut Length, z: f32) {
         match l {
-            Length::Px(px) => *px *= z,
-            Length::Calc { px, .. } => *px *= z,
+            Length::Px(px) => *px = safe_scale(*px, z),
+            Length::Calc { px, .. } => *px = safe_scale(*px, z),
             _ => {}
         }
     }
@@ -117,27 +131,27 @@ pub fn scale_computed_px(c: &mut ComputedStyle, z: f32) {
         }
     }
     if let Some(fs) = c.font_size.as_mut() {
-        *fs *= z;
+        *fs = crate::apply_visual::sanitize_font_size(*fs * z, *fs);
     }
     if let Some(LineHeightSpec::Px(px)) = c.line_height.as_mut() {
-        *px *= z;
+        *px = safe_scale(*px, z).max(0.0);
     }
     if let Some(ws) = c.word_spacing.as_mut() {
-        *ws *= z;
+        *ws = safe_scale(*ws, z);
     }
     if let Some(layers) = c.box_shadow.as_mut() {
         for s in layers.iter_mut() {
-            s.dx *= z;
-            s.dy *= z;
-            s.blur *= z;
-            s.spread *= z;
+            s.dx = safe_scale(s.dx, z);
+            s.dy = safe_scale(s.dy, z);
+            s.blur = safe_scale(s.blur, z).max(0.0);
+            s.spread = safe_scale(s.spread, z);
         }
     }
     if let Some(layers) = c.text_shadow.as_mut() {
         for s in layers.iter_mut() {
-            s.dx *= z;
-            s.dy *= z;
-            s.blur *= z;
+            s.dx = safe_scale(s.dx, z);
+            s.dy = safe_scale(s.dy, z);
+            s.blur = safe_scale(s.blur, z).max(0.0);
         }
     }
 }

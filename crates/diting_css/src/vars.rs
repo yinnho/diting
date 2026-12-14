@@ -1,5 +1,12 @@
 //! `var()` substitution (god-file ratchet split from mod.rs, pure move).
 
+/// ASCII case-insensitive search for `"var("` without allocating a lowercased copy.
+fn find_var_ci(s: &str) -> Option<usize> {
+    s.as_bytes()
+        .windows(4)
+        .position(|w| w.eq_ignore_ascii_case(b"var("))
+}
+
 /// Replace every `var(--name[, fallback])` in `value` using `custom`.
 /// `None` when any reference is unresolvable (no such property AND no
 /// usable fallback) — the caller then drops the declaration (IACVT).
@@ -14,14 +21,13 @@ pub(crate) fn substitute_vars(
         return None;
     }
     // Fast path: no reference at all.
-    if !value.to_ascii_lowercase().contains("var(") {
+    if find_var_ci(value).is_none() {
         return Some(value.to_string());
     }
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find("var(") else {
+        let Some(start) = find_var_ci(rest) else {
             out.push_str(rest);
             break;
         };
@@ -108,6 +114,11 @@ enum RState {
     Done(Option<String>),
 }
 
+/// Maximum acyclic custom-property dependency chain depth resolved on the
+/// native stack (prevents stack overflow on thousands of chained `--v{i}: var(--v{i-1})`).
+const MAX_CUSTOM_CHAIN_DEPTH: usize = 128;
+
+#[allow(clippy::too_many_arguments)]
 fn substitute_vars_resolving(
     value: &str,
     raw_custom: &std::collections::HashMap<String, String>,
@@ -116,19 +127,19 @@ fn substitute_vars_resolving(
     parent: Option<&super::ComputedStyle>,
     memo: &mut std::collections::HashMap<String, RState>,
     depth: usize,
+    custom_depth: usize,
 ) -> Option<String> {
     const MAX_DEPTH: usize = 8;
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
         return None;
     }
-    if !value.to_ascii_lowercase().contains("var(") {
+    if find_var_ci(value).is_none() {
         return Some(value.to_string());
     }
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find("var(") else {
+        let Some(start) = find_var_ci(rest) else {
             out.push_str(rest);
             break;
         };
@@ -156,22 +167,30 @@ fn substitute_vars_resolving(
             Some((n, f)) => (n.trim(), Some(f)),
             None => (inner.trim(), None),
         };
-        let replacement =
-            match resolve_one_custom(name, raw_custom, base_custom, fonts, parent, memo) {
-                Some(resolved) => resolved,
-                None => {
-                    let f = fallback?;
-                    substitute_vars_resolving(
-                        f.trim(),
-                        raw_custom,
-                        base_custom,
-                        fonts,
-                        parent,
-                        memo,
-                        depth + 1,
-                    )?
-                }
-            };
+        let replacement = match resolve_one_custom(
+            name,
+            raw_custom,
+            base_custom,
+            fonts,
+            parent,
+            memo,
+            custom_depth + 1,
+        ) {
+            Some(resolved) => resolved,
+            None => {
+                let f = fallback?;
+                substitute_vars_resolving(
+                    f.trim(),
+                    raw_custom,
+                    base_custom,
+                    fonts,
+                    parent,
+                    memo,
+                    depth + 1,
+                    custom_depth,
+                )?
+            }
+        };
         out.push_str(&rest[..start]);
         out.push_str(&replacement);
         if out.len() > MAX_SUBSTITUTED_LEN {
@@ -189,7 +208,11 @@ fn resolve_one_custom(
     fonts: &super::FontCtx,
     parent: Option<&super::ComputedStyle>,
     memo: &mut std::collections::HashMap<String, RState>,
+    custom_depth: usize,
 ) -> Option<String> {
+    if custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
+        return None;
+    }
     if let Some(st) = memo.get(name) {
         return match st {
             RState::Visiting => None,
@@ -220,7 +243,16 @@ fn resolve_one_custom(
     } else if v.is_empty() {
         None
     } else {
-        match substitute_vars_resolving(v, raw_custom, base_custom, fonts, parent, memo, 0) {
+        match substitute_vars_resolving(
+            v,
+            raw_custom,
+            base_custom,
+            fonts,
+            parent,
+            memo,
+            0,
+            custom_depth,
+        ) {
             None => unset_val(),
             Some(sub) => match super::props::compute_registered(name, &sub, fonts) {
                 None => Some(sub),
@@ -248,7 +280,7 @@ pub(crate) fn resolve_custom_properties(
     let base_custom = (*style.custom).clone();
     let mut memo = std::collections::HashMap::with_capacity(raw_custom.len());
     for name in raw_custom.keys() {
-        let _ = resolve_one_custom(name, raw_custom, &base_custom, fonts, parent, &mut memo);
+        let _ = resolve_one_custom(name, raw_custom, &base_custom, fonts, parent, &mut memo, 0);
     }
     let target = std::sync::Arc::make_mut(&mut style.custom);
     for name in raw_custom.keys() {

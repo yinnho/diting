@@ -80,7 +80,7 @@ pub(crate) fn apply_counter_modifiers(
             entry.push((0, depth));
         }
         if let Some(last) = entry.last_mut() {
-            last.0 += *d as i64;
+            last.0 = last.0.saturating_add(*d as i64);
         }
     }
 }
@@ -112,6 +112,26 @@ fn quote_pair(quotes: Option<&[String]>, depth: usize) -> (&str, &str) {
     }
 }
 
+/// Cap total generated pseudo-element `content` length so repeated
+/// `counters(...)` over deeply nested scopes cannot exhaust memory.
+const MAX_RESOLVED_CONTENT_BYTES: usize = 64 * 1024;
+
+fn push_capped(out: &mut String, s: &str) {
+    if out.len() >= MAX_RESOLVED_CONTENT_BYTES {
+        return;
+    }
+    let rem = MAX_RESOLVED_CONTENT_BYTES - out.len();
+    if s.len() <= rem {
+        out.push_str(s);
+    } else {
+        let mut end = rem;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&s[..end]);
+    }
+}
+
 pub(crate) fn resolve_content_into(
     cv: &diting_css::ContentValue,
     tree: &DomTree,
@@ -121,13 +141,18 @@ pub(crate) fn resolve_content_into(
     out: &mut String,
 ) {
     use diting_css::ContentValue;
+    if out.len() >= MAX_RESOLVED_CONTENT_BYTES {
+        return;
+    }
     match cv {
-        ContentValue::Str(s) => out.push_str(s),
+        ContentValue::Str(s) => push_capped(out, s),
         ContentValue::Attr(name) => {
             let v = tree
                 .with_node(nid, |n| n.get_attribute(name).map(|s| s.to_string()))
                 .flatten();
-            out.push_str(&v.unwrap_or_default());
+            if let Some(val) = v {
+                push_capped(out, &val);
+            }
         }
         ContentValue::Counter { name, style } => {
             let v = state
@@ -136,43 +161,50 @@ pub(crate) fn resolve_content_into(
                 .and_then(|s| s.last())
                 .map(|e| e.0)
                 .unwrap_or(0);
-            out.push_str(&diting_css::format_counter_value(v, *style));
+            push_capped(out, &diting_css::format_counter_value(v, *style));
         }
         ContentValue::Counters { name, sep, style } => {
             let stack = state.map.get(name);
             match stack {
                 Some(s) if !s.is_empty() => {
-                    let parts: Vec<String> = s
-                        .iter()
-                        .map(|e| diting_css::format_counter_value(e.0, *style))
-                        .collect();
-                    out.push_str(&parts.join(sep));
+                    for (i, e) in s.iter().enumerate() {
+                        if out.len() >= MAX_RESOLVED_CONTENT_BYTES {
+                            break;
+                        }
+                        if i > 0 {
+                            push_capped(out, sep);
+                        }
+                        push_capped(out, &diting_css::format_counter_value(e.0, *style));
+                    }
                 }
-                _ => out.push_str(&diting_css::format_counter_value(0, *style)),
+                _ => push_capped(out, &diting_css::format_counter_value(0, *style)),
             }
         }
         ContentValue::OpenQuote => {
             let (open, _) = quote_pair(quotes, state.quote_depth);
-            out.push_str(open);
-            state.quote_depth += 1;
+            push_capped(out, open);
+            state.quote_depth = state.quote_depth.saturating_add(1);
         }
         ContentValue::CloseQuote => {
             // Unbalanced close-quote (nothing open) generates nothing.
             if state.quote_depth > 0 {
                 state.quote_depth -= 1;
                 let (_, close) = quote_pair(quotes, state.quote_depth);
-                out.push_str(close);
+                push_capped(out, close);
             }
         }
         ContentValue::NoQuote { close } => {
             if *close {
                 state.quote_depth = state.quote_depth.saturating_sub(1);
             } else {
-                state.quote_depth += 1;
+                state.quote_depth = state.quote_depth.saturating_add(1);
             }
         }
         ContentValue::List(parts) => {
             for part in parts {
+                if out.len() >= MAX_RESOLVED_CONTENT_BYTES {
+                    break;
+                }
                 resolve_content_into(part, tree, nid, state, quotes, out);
             }
         }

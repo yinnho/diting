@@ -377,6 +377,7 @@ globalThis.__diting_cdpTouch = function(kind, pts) {
       var id = (p.id !== undefined && p.id !== null) ? Number(p.id) : i;
       var st = S.active[id];
       if (!st) {
+        if (Object.keys(S.active).length >= 64) continue;
         var hit = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget(p.x, p.y) : null;
         var tgt = (hit && hit.el) || document.body || document.documentElement;
         var xy = tgt ? __mapToElFrame(tgt, p.x, p.y) : [p.x, p.y];
@@ -406,6 +407,7 @@ globalThis.__diting_cdpTouch = function(kind, pts) {
         if (firstKey !== undefined) { sm = S.active[firstKey]; mid = firstKey; }
       }
       if (!sm) {
+        if (Object.keys(S.active).length >= 64) continue;
         var hm = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget(pm.x, pm.y) : null;
         var tm = (hm && hm.el) || document.body || document.documentElement;
         sm = { id: mid, target: tm, rootX: pm.x, rootY: pm.y, cx: pm.x, cy: pm.y, rx: pm.rx || 1, ry: pm.ry || 1, rot: pm.rot || 0, f: pm.f || 0 };
@@ -564,6 +566,12 @@ async fn handle_touch(
         .get("touchPoints")
         .and_then(Value::as_array)
         .ok_or_else(|| Failure::Invalid("touchPoints must be an array".to_string()))?;
+    const MAX_TOUCH_POINTS: usize = 64;
+    if points.len() > MAX_TOUCH_POINTS {
+        return Err(Failure::Invalid(
+            "touchPoints exceeds maximum limit".to_string(),
+        ));
+    }
     let (engine, ignore) = {
         let mut guard = hub.lock().await;
         let page = page_of_mut(&mut guard, session)?;

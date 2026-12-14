@@ -373,17 +373,25 @@ pub(crate) fn apply_paint_text(
             _ => false,
         },
         "stroke-dasharray" => {
-            let list: Option<Vec<f32>> = v
+            const MAX_DASHARRAY_ITEMS: usize = 1024;
+            let mut list = Vec::new();
+            for t in v
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|t| !t.is_empty())
-                .map(|t| t.css_f32().filter(|n| n.is_finite() && *n >= 0.0))
-                .collect();
-            match list {
-                Some(l) if !l.is_empty() => {
-                    style.svg_dasharray = Some(l);
-                    true
+            {
+                if list.len() >= MAX_DASHARRAY_ITEMS {
+                    return Some(false);
                 }
-                _ => false,
+                match t.css_f32().filter(|n| n.is_finite() && *n >= 0.0) {
+                    Some(n) => list.push(n),
+                    None => return Some(false),
+                }
+            }
+            if !list.is_empty() {
+                style.svg_dasharray = Some(list);
+                true
+            } else {
+                false
             }
         }
         "stroke-dashoffset" => match v.parse::<f32>() {
