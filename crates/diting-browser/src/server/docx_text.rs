@@ -167,11 +167,40 @@ fn xml_unescape(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let ent = &after[..semi];
+        let decoded: Option<char> = match ent {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "amp" => Some('&'),
+            _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                u32::from_str_radix(&ent[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -193,5 +222,13 @@ mod tests {
         assert!(out.contains("Cell1"), "missing Cell1: {out:?}");
         assert!(out.contains("Cell2"), "missing Cell2: {out:?}");
         assert!(out.contains("Next & <ok>"), "missing second para: {out:?}");
+    }
+
+    #[test]
+    fn round42_xml_unescape_decodes_numeric_entities_without_double_unescaping() {
+        assert_eq!(
+            xml_unescape("it&#39;s &#x2014; &amp;lt;ok&gt; &unknown;"),
+            "it's \u{2014} &lt;ok> &unknown;"
+        );
     }
 }

@@ -618,17 +618,19 @@ fn loc_go_raw(
                 let dk = v8::String::new(tc, "disposition").unwrap();
                 let rsv = v8::String::new(tc, "scriptInitiated").unwrap();
                 let dv = v8::String::new(tc, "currentTab").unwrap();
-                let r_js = v8::String::new(tc, &r).unwrap();
-                params.set(tc, rsk.into(), rsv.into());
-                params.set(tc, uk.into(), r_js.into());
-                params.set(tc, dk.into(), dv.into());
-                payload.set(tc, mk.into(), mv.into());
-                payload.set(tc, pk.into(), params.into());
-                if let Some(j) = v8::json::stringify(tc, payload.into()) {
-                    let msg = format!("\0__diting_cdp_ev__:{}", j.to_rust_string_lossy(tc));
-                    let dbg = v8::String::new(tc, "debug").unwrap();
-                    let ms = v8::String::new(tc, &msg).unwrap();
-                    let _ = cf.call(tc, ops.into(), &[dbg.into(), ms.into()]);
+                if let Some(r_js) = v8::String::new(tc, &r) {
+                    params.set(tc, rsk.into(), rsv.into());
+                    params.set(tc, uk.into(), r_js.into());
+                    params.set(tc, dk.into(), dv.into());
+                    payload.set(tc, mk.into(), mv.into());
+                    payload.set(tc, pk.into(), params.into());
+                    if let Some(j) = v8::json::stringify(tc, payload.into()) {
+                        let msg = format!("\0__diting_cdp_ev__:{}", j.to_rust_string_lossy(tc));
+                        if let Some(ms) = v8::String::new(tc, &msg) {
+                            let dbg = v8::String::new(tc, "debug").unwrap();
+                            let _ = cf.call(tc, ops.into(), &[dbg.into(), ms.into()]);
+                        }
+                    }
                 }
             }
             if tc.has_caught() {
@@ -1067,21 +1069,25 @@ unsafe extern "C" fn cb_win_open(info: *const FunctionCallbackInfo) {
                 let k1 = v8::String::new(tc, "windowName").unwrap();
                 let k2 = v8::String::new(tc, "windowFeatures").unwrap();
                 let k3 = v8::String::new(tc, "userGesture").unwrap();
-                let v0 = v8::String::new(tc, &resolved).unwrap();
-                let v1 = v8::String::new(tc, &target).unwrap();
-                let v2 = v8::String::new(tc, &features).unwrap();
-                let v3 = v8::Boolean::new(tc, true);
-                params.set(tc, k0.into(), v0.into());
-                params.set(tc, k1.into(), v1.into());
-                params.set(tc, k2.into(), v2.into());
-                params.set(tc, k3.into(), v3.into());
-                payload.set(tc, mk.into(), mv.into());
-                payload.set(tc, pk.into(), params.into());
-                if let Some(j) = v8::json::stringify(tc, payload.into()) {
-                    let msg = format!("\0__diting_cdp_ev__:{}", j.to_rust_string_lossy(tc));
-                    let dbg = v8::String::new(tc, "debug").unwrap();
-                    let ms = v8::String::new(tc, &msg).unwrap();
-                    let _ = cf.call(tc, ops.into(), &[dbg.into(), ms.into()]);
+                if let (Some(v0), Some(v1), Some(v2)) = (
+                    v8::String::new(tc, &resolved),
+                    v8::String::new(tc, &target),
+                    v8::String::new(tc, &features),
+                ) {
+                    let v3 = v8::Boolean::new(tc, true);
+                    params.set(tc, k0.into(), v0.into());
+                    params.set(tc, k1.into(), v1.into());
+                    params.set(tc, k2.into(), v2.into());
+                    params.set(tc, k3.into(), v3.into());
+                    payload.set(tc, mk.into(), mv.into());
+                    payload.set(tc, pk.into(), params.into());
+                    if let Some(j) = v8::json::stringify(tc, payload.into()) {
+                        let msg = format!("\0__diting_cdp_ev__:{}", j.to_rust_string_lossy(tc));
+                        if let Some(ms) = v8::String::new(tc, &msg) {
+                            let dbg = v8::String::new(tc, "debug").unwrap();
+                            let _ = cf.call(tc, ops.into(), &[dbg.into(), ms.into()]);
+                        }
+                    }
                 }
             }
         }

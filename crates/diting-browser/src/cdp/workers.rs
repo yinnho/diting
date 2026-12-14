@@ -232,6 +232,16 @@ pub(super) fn on_worker_created(hub: &mut Hub, parent_target: &str, params: &Val
     let Some(context) = hub.pages.get(parent_target).map(|p| p.context.clone()) else {
         return;
     };
+    const MAX_WORKERS_PER_PAGE: usize = 64;
+    if hub
+        .workers
+        .values()
+        .filter(|w| w.parent_target == parent_target || w.clients.contains(parent_target))
+        .count()
+        >= MAX_WORKERS_PER_PAGE
+    {
+        return;
+    }
     if is_shared {
         // Deduplicate SharedWorker targets per (context, url, name) so a second
         // connecting page retains the existing target and its active sessions.

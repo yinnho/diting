@@ -387,13 +387,16 @@ pub(crate) async fn do_search_with_registry_and_plugins(
         }
     }
 
-    // Step 2: optionally grab body for the top fetch_top results (concurrent).
+    // Step 2: optionally grab body for the top fetch_top results (bounded concurrency).
     // Each fetch runs in its own blocking thread + current-thread runtime
-    // (V8 is !Send), so spawn_blocking gives natural isolation + concurrency.
-    // Cookies from the search session (e.g. sogou WeChat) are passed through
-    // so the diting browser can authenticate redirect URLs.
-    let n = req.fetch_top.min(items.len());
+    // (V8 is !Send), so spawn_blocking behind a semaphore gives isolation while
+    // preventing large `fetch_top` values from spawning dozens of simultaneous V8
+    // isolates and exhausting memory.
+    const MAX_FETCH_TOP: usize = 20;
+    const MAX_FETCH_TOP_CONCURRENCY: usize = 6;
+    let n = req.fetch_top.min(MAX_FETCH_TOP).min(items.len());
     if n > 0 {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_FETCH_TOP_CONCURRENCY));
         let mut handles = Vec::with_capacity(n);
         for (i, item) in items.iter_mut().enumerate().take(n) {
             // Image results: `url` is a binary image link, not a page — fetching
@@ -427,17 +430,21 @@ pub(crate) async fn do_search_with_registry_and_plugins(
                     cookies.len()
                 );
             }
-            handles.push(tokio::task::spawn_blocking(move || {
-                (
-                    i,
-                    fetch_url_text_with_cookies(url, use_proxy, wait, max_chars, &cookies),
-                )
+            let sem_clone = sem.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_clone.acquire_owned().await.ok();
+                let res = tokio::task::spawn_blocking(move || {
+                    fetch_url_text_with_cookies(url, use_proxy, wait, max_chars, &cookies)
+                })
+                .await;
+                (i, res)
             }));
         }
         for h in handles {
-            let (i, res) = h
+            let (i, inner) = h
                 .await
                 .map_err(|e| SearchError::Other(format!("fetch task panicked: {e}")))?;
+            let res = inner.map_err(|e| SearchError::Other(format!("fetch task panicked: {e}")))?;
             match res {
                 Ok((content, truncated, final_url)) => {
                     // Redirect-hop re-check (#175): a result whose fetch

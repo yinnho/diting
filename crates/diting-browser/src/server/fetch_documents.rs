@@ -99,14 +99,17 @@ pub(super) async fn embedded_documents_text(
     // response-transfer room that tail comment promises.
     const EMBED_DOC_DEADLINE_MS: u64 = 18_000;
     const EMBED_DOC_MAX: usize = 2;
+    const EMBED_DOC_MAX_ATTEMPTS: usize = 6;
     if started.elapsed().as_millis() as u64 >= EMBED_DOC_DEADLINE_MS {
         return None;
     }
     let urls: Vec<String> =
         serde_json::from_str(page.evaluate(EMBEDDED_DOC_PROBE_JS).as_str()?).ok()?;
     let mut parts: Vec<String> = Vec::new();
+    let mut attempts = 0usize;
     for url in urls {
         if parts.len() >= EMBED_DOC_MAX
+            || attempts >= EMBED_DOC_MAX_ATTEMPTS
             || started.elapsed().as_millis() as u64 > EMBED_DOC_DEADLINE_MS
         {
             break;
@@ -131,6 +134,7 @@ pub(super) async fn embedded_documents_text(
         {
             continue;
         }
+        attempts += 1;
         if let Some(text) = binary_document_text(&url, req.use_proxy).await {
             tracing::info!(
                 url = %url,

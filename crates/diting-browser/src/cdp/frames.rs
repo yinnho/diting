@@ -319,7 +319,10 @@ pub(super) fn handle_frame_event(
             let mut newly_attached = false;
             let mut created_ctxs: Vec<(Option<String>, Value)> = Vec::new();
             if let Some(page) = hub.pages.get_mut(target_id) {
-                if !page.child_frames.iter().any(|f| f.id == fid) {
+                const MAX_CHILD_FRAMES_PER_PAGE: usize = 256;
+                if page.child_frames.len() < MAX_CHILD_FRAMES_PER_PAGE
+                    && !page.child_frames.iter().any(|f| f.id == fid)
+                {
                     page.child_frames.push(ChildFrame {
                         id: fid.to_string(),
                         parent_id: parent_id.clone(),

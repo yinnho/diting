@@ -247,7 +247,7 @@ fn print_bands(
     // never scrollHeight, which for it is just the viewport wearing a hat.
     // (The test viewport is persona-random, so the old numbers were flaky
     // by whole pages.)
-    let content_h = if sh.is_finite() && sh > 0.0 && sh > ih {
+    let content_h = if sh.is_finite() && sh > 0.0 && sh <= f32::MAX as f64 && sh > ih {
         sh as f32
     } else {
         let block_h = bottoms.last().copied().unwrap_or(0.0);
@@ -347,7 +347,14 @@ fn slide_bands(page: &mut Page, selector: &str) -> Result<Vec<Band>, PageError> 
     }
     Ok(rects
         .into_iter()
-        .filter(|(_, _, w, h)| *w >= 1.0 && *h >= 1.0)
+        .filter(|(x, y, w, h)| {
+            x.is_finite()
+                && y.is_finite()
+                && w.is_finite()
+                && h.is_finite()
+                && *w >= 1.0
+                && *h >= 1.0
+        })
         .map(|(x, y, w, h)| Band { x, y, vw: w, vh: h })
         .collect())
 }

@@ -147,7 +147,7 @@ fn split_media_and(q: &str) -> Vec<&str> {
         match bytes[i] {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && q[i..].starts_with("and") => {
+            _ if depth == 0 && bytes[i..].starts_with(b"and") => {
                 let before_ok =
                     i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
                 let after = i + 3;
@@ -230,18 +230,41 @@ fn eval_media_feature(expr: &str, vw: f64, vh: f64) -> bool {
             _ => true,
         })
     };
-    for op in ["<=", ">=", "<", ">", "="] {
-        if let Some((lhs, rhs)) = expr.split_once(op) {
-            // Handle double-bound range `A <= width <= B` by checking right side too.
-            for op2 in ["<=", ">=", "<", ">", "="] {
-                if let Some((mid, end)) = rhs.split_once(op2) {
-                    let r1 = eval_cmp(lhs, op, mid).unwrap_or(true);
-                    let r2 = eval_cmp(mid, op2, end).unwrap_or(true);
-                    return r1 && r2;
+    fn find_first_cmp(s: &str) -> Option<(usize, &'static str)> {
+        let bytes = s.as_bytes();
+        for i in 0..bytes.len() {
+            match bytes[i] {
+                b'<' => {
+                    return Some(if bytes.get(i + 1) == Some(&b'=') {
+                        (i, "<=")
+                    } else {
+                        (i, "<")
+                    });
                 }
+                b'>' => {
+                    return Some(if bytes.get(i + 1) == Some(&b'=') {
+                        (i, ">=")
+                    } else {
+                        (i, ">")
+                    });
+                }
+                b'=' => return Some((i, "=")),
+                _ => {}
             }
-            return eval_cmp(lhs, op, rhs).unwrap_or(true);
         }
+        None
+    }
+    if let Some((pos1, op1)) = find_first_cmp(expr) {
+        let lhs = &expr[..pos1];
+        let rhs = &expr[pos1 + op1.len()..];
+        if let Some((pos2, op2)) = find_first_cmp(rhs) {
+            let mid = &rhs[..pos2];
+            let end = &rhs[pos2 + op2.len()..];
+            let r1 = eval_cmp(lhs, op1, mid).unwrap_or(true);
+            let r2 = eval_cmp(mid, op2, end).unwrap_or(true);
+            return r1 && r2;
+        }
+        return eval_cmp(lhs, op1, rhs).unwrap_or(true);
     }
     true
 }
@@ -533,4 +556,25 @@ pub(crate) fn poster<'a, D: Dom + ?Sized>(
     (tag == "video")
         .then(|| direct_attribute(dom, node, "poster", true))
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_media_matches_desktop;
+
+    #[test]
+    fn round42_media_query_multibyte_utf8_and_double_bound_ranges() {
+        // Multibyte UTF-8 characters inside `media` previously panicked in
+        // `q[i..].starts_with("and")` when `i` stepped into a continuation byte.
+        assert!(source_media_matches_desktop(
+            "(min-width: 10px) /* 中文 */ and (max-width: 2000px)"
+        ));
+        assert!(!source_media_matches_desktop(
+            "screen /* 日本語 */ and (max-width: 600px)"
+        ));
+        // Double-bound MQ Level 4 range `760px < width <= 1024px`: desktop is 1280px,
+        // so it must NOT match (previously `<=` matched before `<` and returned true).
+        assert!(!source_media_matches_desktop("(760px < width <= 1024px)"));
+        assert!(source_media_matches_desktop("(760px < width <= 1440px)"));
+    }
 }
