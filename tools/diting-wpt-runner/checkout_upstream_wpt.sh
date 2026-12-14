@@ -12,22 +12,30 @@ if [ ! -d "${TARGET_DIR}/.git" ]; then
 fi
 
 cd "${TARGET_DIR}"
+# Git sparse-checkout defaults to --cone mode, which automatically materializes
+# root files (`wpt`) and immediate files inside parent dirs (`tools/__init__.py`,
+# `tools/localpaths.py`) when subdirectories are listed; pass directories only.
 git sparse-checkout set \
-  wpt \
   resources \
   common \
   interfaces \
   images \
   tools/wptserve \
+  tools/serve \
+  tools/manifest \
+  tools/gitignore \
+  tools/metadata \
+  tools/wpt \
   tools/certs \
-  tools/localpaths.py \
-  tools/__init__.py \
   tools/third_party/six \
   tools/third_party/h2 \
   tools/third_party/hyperframe \
   tools/third_party/hpack \
   tools/third_party/pywebsocket3 \
   tools/third_party/websockets \
+  tools/third_party/html5lib \
+  tools/third_party/webencodings \
+  tools/third_party/atomicwrites \
   dom \
   domparsing \
   domxpath \
@@ -72,7 +80,9 @@ git sparse-checkout set \
   performance-timeline \
   resource-timing \
   trusted-types \
-  subresource-integrity
+  subresource-integrity \
+  content-security-policy \
+  webmcp
 
 echo "[diting-wpt] Ready at commit $(git rev-parse HEAD) ($(git log -1 --format=%ci))"
 du -sh "${TARGET_DIR}"

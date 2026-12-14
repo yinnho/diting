@@ -21,6 +21,21 @@ from pathlib import Path
 TESTHARNESSREPORT_JS = b"""(function (global) {
   "use strict";
 
+  if (typeof global.generate_tests !== "function" && typeof global.test === "function") {
+    global.generate_tests = function generate_tests(func, args, properties) {
+      const isArray = Array.isArray(properties);
+      Array.prototype.forEach.call(args, function (x, i) {
+        global.test(
+          function () {
+            func.apply(this, x.slice(1));
+          },
+          x[0],
+          isArray ? properties[i] : properties
+        );
+      });
+    };
+  }
+
   const SUBTEST_STATUS = {
     0: "PASS",
     1: "FAIL",
@@ -209,9 +224,24 @@ def main() -> int:
         sys.stderr.write(f"wptserve not found under {wptserve_dir}\n")
         return 2
 
+    sys.path.insert(0, str(wpt_root))
     sys.path.insert(0, str(tools_dir))
+    try:
+        import localpaths  # type: ignore  # noqa: F401
+    except Exception:
+        pass
     sys.path.insert(0, str(wptserve_dir))
-    for tp in ("six", "h2", "hyperframe", "hpack", "pywebsocket3", "websockets"):
+    for tp in (
+        "six",
+        "h2",
+        "hyperframe",
+        "hpack",
+        "pywebsocket3",
+        "websockets",
+        "html5lib",
+        "webencodings",
+        "atomicwrites",
+    ):
         p = tools_dir / "third_party" / tp
         if p.is_dir():
             sys.path.insert(0, str(p))
@@ -219,18 +249,26 @@ def main() -> int:
             if src_p.is_dir():
                 sys.path.insert(0, str(src_p))
 
+    import inspect
     import logging
     from wptserve import config as wpt_config  # type: ignore
     from wptserve import handlers as wpt_handlers  # type: ignore
     from wptserve import routes as wpt_routes  # type: ignore
     from wptserve import server as wpt_server  # type: ignore
+    from wptserve import stash as wpt_stash  # type: ignore
+
+    wpt_serve = None
+    try:
+        from serve import serve as wpt_serve  # type: ignore
+    except Exception:
+        wpt_serve = None
 
     logger = logging.getLogger("diting-wptserve")
     logger.setLevel(logging.ERROR)
     if not logger.handlers:
         logger.addHandler(logging.NullHandler())
 
-    p_http1, p_http2, p_https1, p_https2 = alloc_free_ports(4)
+    p_http1, p_http2, p_https1, p_https2, p_ws, p_wss = alloc_free_ports(6)
     key_file, cert_file = ensure_tls_cert(wpt_root)
 
     raw_cfg = {
@@ -240,7 +278,15 @@ def main() -> int:
         "server_host": "127.0.0.1",
         "ports": {
             "http": [p_http1, p_http2],
+            "http-local": [p_http1],
+            "http-public": [p_http1],
             "https": [p_https1, p_https2],
+            "https-local": [p_https1],
+            "https-public": [p_https1],
+            "h2": [p_https1],
+            "ws": [p_ws],
+            "wss": [p_wss],
+            "websocket-h3-https": [p_https1],
         },
         "check_subdomains": False,
         "ssl": {
@@ -264,58 +310,114 @@ def main() -> int:
         response.headers.set(b"Cache-Control", b"no-store")
         return TESTDRIVER_VENDOR_JS
 
+    if wpt_serve is not None:
+        rb = wpt_serve.RoutesBuilder()
+        base_routes = list(rb.get_routes())
+        rewrites = list(getattr(wpt_serve, "rewrites", []))
+    else:
+        base_routes = list(wpt_routes.routes)
+        rewrites = []
+
     custom_routes = [
         ("GET", "/resources/testharnessreport.js", serve_testharnessreport),
         ("GET", "/resources/testdriver-vendor.js", serve_testdriver_vendor),
-    ] + list(wpt_routes.routes)
+    ] + base_routes
 
-    with wpt_config.ConfigBuilder(logger, **raw_cfg) as cfg:
-        started_servers = []
-        for scheme, ports in (("http", [p_http1, p_http2]), ("https", [p_https1, p_https2])):
-            for port in ports:
-                httpd = wpt_server.WebTestHttpd(
-                    host="127.0.0.1",
-                    port=port,
-                    doc_root=str(wpt_root),
-                    routes=custom_routes,
-                    config=cfg,
-                    use_ssl=(scheme == "https"),
-                    key_file=str(key_file) if scheme == "https" else None,
-                    certificate=str(cert_file) if scheme == "https" else None,
-                )
-                httpd.start(block=False)
-                started_servers.append(httpd)
+    def start_httpd(httpd) -> None:
+        sig = inspect.signature(httpd.start)
+        if "block" in sig.parameters:
+            httpd.start(block=False)
+        else:
+            httpd.start()
 
-        info = {
-            "status": "ready",
-            "backend": "wptserve",
-            "http_port": p_http1,
-            "http_alt_port": p_http2,
-            "https_port": p_https1,
-            "https_alt_port": p_https2,
-            "wpt_root": str(wpt_root),
-        }
-        sys.stdout.write(json.dumps(info) + "\n")
-        sys.stdout.flush()
+    subdomains = getattr(wpt_serve, "_subdomains", {"www", "www1", "www2"})
+    not_subdomains = getattr(wpt_serve, "_not_subdomains", {"nonexistent"})
 
-        stop = False
+    with wpt_stash.StashServer():
+        with wpt_config.ConfigBuilder(
+            logger,
+            subdomains=subdomains,
+            not_subdomains=not_subdomains,
+            **raw_cfg,
+        ) as cfg:
+            started_servers = []
+            for scheme, ports in (("http", [p_http1, p_http2]), ("https", [p_https1, p_https2])):
+                for port in ports:
+                    httpd = wpt_server.WebTestHttpd(
+                        host="127.0.0.1",
+                        port=port,
+                        doc_root=str(wpt_root),
+                        routes=custom_routes,
+                        rewrites=rewrites,
+                        config=cfg,
+                        use_ssl=(scheme == "https"),
+                        key_file=str(key_file) if scheme == "https" else None,
+                        certificate=str(cert_file) if scheme == "https" else None,
+                    )
+                    start_httpd(httpd)
+                    started_servers.append(httpd)
 
-        def handle_sig(_signum, _frame):
-            nonlocal stop
-            stop = True
-
-        signal.signal(signal.SIGTERM, handle_sig)
-        signal.signal(signal.SIGINT, handle_sig)
-
-        try:
-            while not stop:
-                time.sleep(0.2)
-        finally:
-            for httpd in started_servers:
+            ws_handlers_root = wpt_root / "websockets" / "handlers"
+            if wpt_serve is not None and ws_handlers_root.is_dir():
                 try:
-                    httpd.stop()
-                except Exception:
-                    pass
+                    ws_daemon = wpt_serve.WebSocketDaemon(
+                        "127.0.0.1",
+                        str(p_ws),
+                        str(wpt_root),
+                        str(ws_handlers_root),
+                        True,
+                        ssl_config=None,
+                    )
+                    ws_daemon.start()
+                    started_servers.append(ws_daemon)
+                    wss_daemon = wpt_serve.WebSocketDaemon(
+                        "127.0.0.1",
+                        str(p_wss),
+                        str(wpt_root),
+                        str(ws_handlers_root),
+                        True,
+                        ssl_config={
+                            "key_path": str(key_file),
+                            "cert_path": str(cert_file),
+                        },
+                    )
+                    wss_daemon.start()
+                    started_servers.append(wss_daemon)
+                except Exception as exc:
+                    sys.stderr.write(f"warning: websocket daemon disabled: {exc}\n")
+
+            info = {
+                "status": "ready",
+                "backend": "wptserve",
+                "http_port": p_http1,
+                "http_alt_port": p_http2,
+                "https_port": p_https1,
+                "https_alt_port": p_https2,
+                "ws_port": p_ws,
+                "wss_port": p_wss,
+                "wpt_root": str(wpt_root),
+            }
+            sys.stdout.write(json.dumps(info) + "\n")
+            sys.stdout.flush()
+
+            stop = False
+
+            def handle_sig(_signum, _frame):
+                nonlocal stop
+                stop = True
+
+            signal.signal(signal.SIGTERM, handle_sig)
+            signal.signal(signal.SIGINT, handle_sig)
+
+            try:
+                while not stop:
+                    time.sleep(0.2)
+            finally:
+                for httpd in started_servers:
+                    try:
+                        httpd.stop()
+                    except Exception:
+                        pass
     return 0
 
 
