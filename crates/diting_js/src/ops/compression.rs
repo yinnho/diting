@@ -11,6 +11,7 @@ use std::io::Read as _;
 /// 输出上限：gzip 炸弹膨胀比上千，64MiB 兜底——宁可这条流失败，不让一个
 /// 恶意压缩包吃光 isolate 堆（heap_guard 会救，但流语义应该是失败不是拖死）。
 const MAX_INFLATE_OUT: u64 = 64 * 1024 * 1024;
+const MAX_INFLATE_IN_B64: usize = 88 * 1024 * 1024;
 
 /// `op_inflate(format, data_b64) -> b64`：format = gzip / deflate /
 /// deflate-raw（Compression Streams 规范的三个枚举值）；任何一步失败
@@ -24,6 +25,9 @@ pub(super) fn op_inflate(
     #[string] data_b64: String,
 ) -> String {
     let _ = state;
+    if data_b64.len() > MAX_INFLATE_IN_B64 {
+        return String::new();
+    }
     std::panic::catch_unwind(|| {
         use base64::Engine as _;
         let raw = match base64::engine::general_purpose::STANDARD.decode(data_b64) {

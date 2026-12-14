@@ -61,12 +61,36 @@ pub(super) fn op_bypass_service_worker(state: &OpState) -> bool {
         .get()
 }
 
+const MAX_SW_REGS: usize = 64;
+const MAX_SW_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SW_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// True iff both `doc_url` and `candidate_url` are HTTP(S) URLs with the exact
+/// same tuple origin. Prevents cross-origin ServiceWorker registration
+/// poisoning, source disclosure across navigations, and cross-origin removal.
+pub(crate) fn sw_origin_matches_doc(doc_url: &str, candidate_url: &str) -> bool {
+    let (Ok(du), Ok(cu)) = (url::Url::parse(doc_url), url::Url::parse(candidate_url)) else {
+        return false;
+    };
+    if !matches!(du.scheme(), "http" | "https") || !matches!(cu.scheme(), "http" | "https") {
+        return false;
+    }
+    let d_orig = du.origin();
+    d_orig.is_tuple() && d_orig == cu.origin()
+}
+
 #[diting_op]
 pub(super) fn op_sw_state_flags(state: &OpState) -> i32 {
     let gs = state.borrow::<SharedState>();
     let gs = gs.borrow();
+    let doc_url = gs.document.url();
     let bypass = gs.bypass_service_worker.get() as i32;
-    let has_regs = (!gs.sw_registrations.borrow().is_empty() as i32) << 1;
+    let has_regs = (gs
+        .sw_registrations
+        .borrow()
+        .iter()
+        .any(|r| sw_origin_matches_doc(&doc_url, &r.scope_url)) as i32)
+        << 1;
     bypass | has_regs
 }
 
@@ -75,9 +99,11 @@ pub(super) fn op_sw_state_flags(state: &OpState) -> i32 {
 pub(super) fn op_sw_list_regs(state: &OpState) -> String {
     let gs = state.borrow::<SharedState>();
     let gs = gs.borrow();
+    let doc_url = gs.document.url();
     let regs = gs.sw_registrations.borrow();
     let tuples: Vec<(&str, &str, &str)> = regs
         .iter()
+        .filter(|r| sw_origin_matches_doc(&doc_url, &r.scope_url))
         .map(|r| {
             (
                 r.scope_url.as_str(),
@@ -98,11 +124,26 @@ pub(super) fn op_sw_store_reg(
 ) {
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
+    let doc_url = gs.document.url();
+    if !sw_origin_matches_doc(&doc_url, scope_url)
+        || !sw_origin_matches_doc(&doc_url, script_url)
+        || script_code.len() > MAX_SW_SCRIPT_BYTES
+    {
+        return;
+    }
     let mut regs = gs.sw_registrations.borrow_mut();
+    let existing_len = regs
+        .iter()
+        .find(|r| r.scope_url == scope_url)
+        .map_or(0, |r| r.script_code.len());
+    let total_bytes: usize = regs.iter().map(|r| r.script_code.len()).sum();
+    if total_bytes.saturating_sub(existing_len) + script_code.len() > MAX_SW_TOTAL_BYTES {
+        return;
+    }
     if let Some(existing) = regs.iter_mut().find(|r| r.scope_url == scope_url) {
         existing.script_url = script_url.to_string();
         existing.script_code = script_code.to_string();
-    } else if regs.len() < 64 {
+    } else if regs.len() < MAX_SW_REGS {
         regs.push(super::state::StoredSwRegistration {
             scope_url: scope_url.to_string(),
             script_url: script_url.to_string(),
@@ -115,6 +156,10 @@ pub(super) fn op_sw_store_reg(
 pub(super) fn op_sw_remove_reg(state: &OpState, #[string] scope_url: &str) -> bool {
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
+    let doc_url = gs.document.url();
+    if !sw_origin_matches_doc(&doc_url, scope_url) {
+        return false;
+    }
     let mut regs = gs.sw_registrations.borrow_mut();
     let before = regs.len();
     regs.retain(|r| r.scope_url != scope_url);

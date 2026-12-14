@@ -12,9 +12,11 @@ use url::Url;
 use super::SharedState;
 use crate::security::{check_x_frame_options, verify_subresource_integrity, CspPolicyList};
 
+const MAX_CSP_META_BYTES: usize = 64 * 1024;
+
 #[diting_op]
 pub(super) fn op_csp_add_meta(state: &OpState, #[string] content: String) {
-    if content.trim().is_empty() {
+    if content.trim().is_empty() || content.len() > MAX_CSP_META_BYTES {
         return;
     }
     let shared = state.borrow::<SharedState>().clone();
@@ -172,9 +174,7 @@ pub(super) fn op_csp_allows_framing(
         }
     }
     if !xfo_header.trim().is_empty() {
-        if let Some(fu) = frame_u.as_ref() {
-            return check_x_frame_options(&xfo_header, fu, &ancestors);
-        }
+        return check_x_frame_options(&xfo_header, frame_u.as_ref(), &ancestors);
     }
     true
 }

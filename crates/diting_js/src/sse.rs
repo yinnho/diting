@@ -21,7 +21,62 @@ const SSE_STREAM_CAP: usize = 16;
 const SSE_INBOUND_CAP: usize = 512;
 const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SSE_LAST_EVENT_ID_BYTES: usize = 64 * 1024;
 const SSE_MAX_REDIRECTS: usize = 20;
+const SSE_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn sse_doc_origin(doc_url: &str) -> Option<String> {
+    if doc_url.is_empty() {
+        return None;
+    }
+    Some(
+        url::Url::parse(doc_url)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|_| "null".to_string()),
+    )
+}
+
+fn sse_site_url(doc_url: &str) -> Option<url::Url> {
+    let inner = doc_url
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("blob:"))
+        .map(|_| &doc_url[5..])
+        .unwrap_or(doc_url);
+    url::Url::parse(inner)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+fn sanitize_last_event_id(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    if clean.len() <= MAX_SSE_LAST_EVENT_ID_BYTES {
+        clean
+    } else {
+        let mut end = MAX_SSE_LAST_EVENT_ID_BYTES;
+        while end > 0 && !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        clean[..end].to_string()
+    }
+}
+
+fn sse_cors_allows_response(
+    headers: &diting_net::wire::header::HeaderMap,
+    eff_origin: &str,
+    with_credentials: bool,
+) -> bool {
+    let acao = super::ops::combined_cors_header_value(headers, "access-control-allow-origin");
+    let acac = super::ops::combined_cors_header_value(headers, "access-control-allow-credentials");
+    let creds = if with_credentials {
+        super::ops::FetchCredentials::Include
+    } else {
+        super::ops::FetchCredentials::SameOrigin
+    };
+    super::ops::cors_response_allows(creds, eff_origin, &acao, &acac)
+}
 
 pub(crate) enum SseInbound {
     Open,
@@ -278,7 +333,7 @@ pub(crate) async fn op_sse_open_body(
     if let Err(e) = super::ops::validate_fetch_url(&parsed) {
         return sse_err_json(&e, true);
     }
-    let (http_client, cookie_jar, doc_parsed, blocked_urls) = {
+    let (http_client, cookie_jar, doc_origin, doc_site_url, blocked_urls) = {
         let gs = gs_cell.borrow();
         if let Some(pattern) = gs
             .blocked_urls
@@ -295,10 +350,12 @@ pub(crate) async fn op_sse_open_body(
         (
             gs.http_client.clone(),
             gs.cookie_jar.clone(),
-            url::Url::parse(&doc_url_str).ok(),
+            sse_doc_origin(&doc_url_str),
+            sse_site_url(&doc_url_str),
             gs.blocked_urls.clone(),
         )
     };
+    let last_event_id = sanitize_last_event_id(&last_event_id);
 
     let (in_tx, in_rx) = mpsc::channel::<SseInbound>(SSE_INBOUND_CAP);
     let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
@@ -324,6 +381,7 @@ pub(crate) async fn op_sse_open_body(
 
     tokio::spawn(async move {
         let mut cur_url = parsed;
+        let mut tainted_origin = false;
         let resp = 'hop: {
             for hop in 0..=SSE_MAX_REDIRECTS {
                 // Route through the owning HttpClient's unified proxy router
@@ -349,13 +407,22 @@ pub(crate) async fn op_sse_open_body(
                         }
                     }
                 };
-                let same_origin = doc_parsed
-                    .as_ref()
-                    .is_some_and(|d| d.origin() == cur_url.origin());
+                let cur_origin = cur_url.origin().ascii_serialization();
+                let same_origin = match doc_origin.as_deref() {
+                    Some(orig) => !tainted_origin && orig != "null" && orig == cur_origin,
+                    None => true,
+                };
+                let eff_origin = if tainted_origin {
+                    "null"
+                } else {
+                    doc_origin.as_deref().unwrap_or("")
+                };
+                let needs_cors = !same_origin && doc_origin.is_some();
                 let cookie_header = if with_credentials || same_origin {
-                    let cross_site = doc_parsed
-                        .as_ref()
-                        .is_some_and(|d| !diting_net::site::is_same_site(d, &cur_url));
+                    let cross_site = match doc_site_url.as_ref() {
+                        Some(d) => !diting_net::site::is_same_site(d, &cur_url),
+                        None => doc_origin.is_some(),
+                    };
                     let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
                     cookie_jar
                         .as_ref()
@@ -368,6 +435,9 @@ pub(crate) async fn op_sse_open_body(
                     .get(cur_url.as_str())
                     .header("Accept", "text/event-stream")
                     .header("Cache-Control", "no-cache");
+                if needs_cors && !eff_origin.is_empty() {
+                    req = req.header("Origin", eff_origin);
+                }
                 if !last_event_id.is_empty() {
                     req = req.header("Last-Event-ID", &last_event_id);
                 }
@@ -376,9 +446,9 @@ pub(crate) async fn op_sse_open_body(
                 }
                 let r = tokio::select! {
                     _ = &mut abort_rx => return,
-                    res = req.send() => match res {
-                        Ok(r) => r,
-                        Err(_) => {
+                    res = tokio::time::timeout(SSE_HANDSHAKE_TIMEOUT, req.send()) => match res {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(_)) | Err(_) => {
                             let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: false }).await;
                             return;
                         }
@@ -386,6 +456,14 @@ pub(crate) async fn op_sse_open_body(
                 };
                 let status = r.status().as_u16();
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if needs_cors
+                        && !sse_cors_allows_response(r.headers(), eff_origin, with_credentials)
+                    {
+                        let _ =
+                            send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
+                                .await;
+                        return;
+                    }
                     if hop == SSE_MAX_REDIRECTS {
                         let _ =
                             send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
@@ -417,8 +495,18 @@ pub(crate) async fn op_sse_open_body(
                                 .await;
                         return;
                     }
+                    if needs_cors && next_url.origin().ascii_serialization() != cur_origin {
+                        tainted_origin = true;
+                    }
                     cur_url = next_url;
                     continue;
+                }
+                if needs_cors
+                    && !sse_cors_allows_response(r.headers(), eff_origin, with_credentials)
+                {
+                    let _ = send_inbound(&in_tx, &mut abort_rx, SseInbound::Error { fatal: true })
+                        .await;
+                    return;
                 }
                 break 'hop r;
             }
@@ -549,5 +637,36 @@ mod tests {
             }
         }
         assert!(!ok, "oversized SSE line must trip MAX_SSE_LINE_BYTES");
+    }
+
+    #[test]
+    fn round53_sse_cors_and_last_event_id_sanitization() {
+        use diting_net::wire::header::{HeaderMap, HeaderValue};
+
+        let empty = HeaderMap::new();
+        assert!(!sse_cors_allows_response(&empty, "https://a.test", false));
+        assert!(!sse_cors_allows_response(&empty, "https://a.test", true));
+
+        let mut star = HeaderMap::new();
+        star.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+        assert!(sse_cors_allows_response(&star, "https://a.test", false));
+        assert!(!sse_cors_allows_response(&star, "https://a.test", true));
+
+        let mut cred_ok = HeaderMap::new();
+        cred_ok.insert(
+            "access-control-allow-origin",
+            HeaderValue::from_static("https://a.test"),
+        );
+        cred_ok.insert(
+            "access-control-allow-credentials",
+            HeaderValue::from_static("true"),
+        );
+        assert!(sse_cors_allows_response(&cred_ok, "https://a.test", true));
+        assert!(!sse_cors_allows_response(&cred_ok, "https://b.test", true));
+
+        assert_eq!(sanitize_last_event_id("id1\r\nX-Evil: 1\0"), "id1X-Evil: 1");
+        let long_utf8 = "中".repeat(MAX_SSE_LAST_EVENT_ID_BYTES);
+        let capped = sanitize_last_event_id(&long_utf8);
+        assert!(capped.len() <= MAX_SSE_LAST_EVENT_ID_BYTES);
     }
 }

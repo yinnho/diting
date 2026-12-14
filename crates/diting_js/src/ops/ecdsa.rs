@@ -135,6 +135,8 @@ fn ec_other_curve(check: impl FnOnce() -> bool) -> deno_error::JsErrorBox {
 /// "d" (`is_scalar` true, already length-checked). For a jwk, `expect_sec1` is
 /// the uncompressed point its x/y spell (already validated on the curve); the
 /// key's own public point must equal it. Returns the full flat payload.
+const MAX_EC_KEY_BYTES: usize = 16 * 1024;
+
 #[diting_op]
 #[buffer]
 pub(crate) fn op_subtle_ecdsa_import_private(
@@ -143,6 +145,9 @@ pub(crate) fn op_subtle_ecdsa_import_private(
     #[buffer] material: &[u8],
     #[buffer] expect_sec1: &[u8],
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    if material.len() > MAX_EC_KEY_BYTES || expect_sec1.len() > MAX_EC_KEY_BYTES {
+        return Err(crypto_err(EC_INVALID));
+    }
     if is_scalar {
         return ecdsa_curves!(curve, {
             use ec::ecdsa::SigningKey;
@@ -218,6 +223,9 @@ pub(crate) fn op_subtle_ecdsa_import_public(
     #[string] curve: &str,
     #[buffer] material: &[u8],
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    if material.len() > MAX_EC_KEY_BYTES {
+        return Err(crypto_err(EC_INVALID));
+    }
     ecdsa_curves!(curve, {
         use ec::ecdsa::VerifyingKey;
         use ec::elliptic_curve::pkcs8::EncodePublicKey;

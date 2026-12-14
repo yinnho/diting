@@ -154,7 +154,7 @@ pub fn check_corp_headers(
 /// Ignored when the response also carries a CSP `frame-ancestors` directive (CSP3 §6.1.4.2).
 pub fn check_x_frame_options(
     xfo_header: &str,
-    frame_url: &Url,
+    frame_url: Option<&Url>,
     ancestor_origins: &[String],
 ) -> bool {
     let mut saw_deny = false;
@@ -171,7 +171,10 @@ pub fn check_x_frame_options(
         return false;
     }
     if saw_sameorigin {
-        let target_origin = frame_url.origin().ascii_serialization();
+        let Some(fu) = frame_url else {
+            return false;
+        };
+        let target_origin = fu.origin().ascii_serialization();
         if target_origin == "null" {
             return false;
         }
@@ -642,6 +645,8 @@ pub struct CspPolicyList {
     policies: Vec<CspPolicy>,
 }
 
+const MAX_CSP_POLICIES: usize = 64;
+
 impl CspPolicyList {
     pub fn is_empty(&self) -> bool {
         self.policies.is_empty()
@@ -657,6 +662,9 @@ impl CspPolicyList {
     /// `Content-Security-Policy` header.
     pub fn add_header_value(&mut self, header_value: &str) {
         for part in header_value.split(',') {
+            if self.policies.len() >= MAX_CSP_POLICIES {
+                break;
+            }
             if let Some(policy) = CspPolicy::parse(part, false) {
                 self.policies.push(policy);
             }
@@ -667,6 +675,9 @@ impl CspPolicyList {
     /// `<meta http-equiv="Content-Security-Policy" content="...">` element.
     pub fn add_meta_content(&mut self, content: &str) {
         for part in content.split(',') {
+            if self.policies.len() >= MAX_CSP_POLICIES {
+                break;
+            }
             if let Some(policy) = CspPolicy::parse(part, true) {
                 self.policies.push(policy);
             }

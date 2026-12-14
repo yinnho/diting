@@ -6995,3 +6995,142 @@ async fn round51_internal_fetch_xhr_ws_flags_cannot_bypass_csp_or_inject_headers
         "spoofed Sec-Fetch-Dest via __diting_resource_type: {raw}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round53_sw_isolation_and_eventsource_cors_enforcement() {
+    let _g = net_test_guard();
+    let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+    let origin_a = format!("http://127.0.0.1:{port_a}");
+
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener_a.incoming().take(4) {
+            let Ok(mut s) = stream else { break };
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let body = "<!DOCTYPE html><html><body>originA</body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let origin_a_clone = origin_a.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener_b.incoming().take(8) {
+            let Ok(mut s) = stream else { break };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /victim ") {
+                let body = "<!DOCTYPE html><html><body>victim</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else if first.starts_with("GET /sse-no-cors ") {
+                let body = "data: secret-data\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else if first.starts_with("GET /sse-star ") {
+                let body = "data: star-secret\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else if first.starts_with("GET /sse-ok ") {
+                let body = "data: allowed-event\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: {origin_a_clone}\r\nAccess-Control-Allow-Credentials: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    // 1. Register a legitimate ServiceWorker on origin B.
+    let mut p = test_page();
+    let victim_scope = format!("http://127.0.0.1:{port_b}/");
+    let victim_script = format!("http://127.0.0.1:{port_b}/sw.js");
+    p.navigate(&format!("http://127.0.0.1:{port_b}/victim"))
+        .await
+        .unwrap();
+    p.evaluate(&format!(
+        "_OPS.op_sw_store_reg({victim_scope:?}, {victim_script:?}, '/* victim-secret-sw */');"
+    ));
+    assert!(
+        p.evaluate("_OPS.op_sw_list_regs()")
+            .as_str()
+            .unwrap_or("")
+            .contains("victim-secret-sw"),
+        "same-origin SW must be visible on origin B"
+    );
+
+    // 2. Navigate to cross-origin A: must NOT see, overwrite, or delete origin B's SW.
+    p.navigate(&format!("http://127.0.0.1:{port_a}/attacker"))
+        .await
+        .unwrap();
+    assert_eq!(
+        p.evaluate("_OPS.op_sw_list_regs()"),
+        "[]",
+        "cross-origin A must not read origin B's SW registrations"
+    );
+    p.evaluate(&format!(
+        "_OPS.op_sw_store_reg({victim_scope:?}, {victim_script:?}, '/* PWNED */');"
+    ));
+    assert_eq!(
+        p.evaluate(&format!("_OPS.op_sw_remove_reg({victim_scope:?})")),
+        false,
+        "cross-origin A must not remove origin B's SW"
+    );
+
+    // 3. Cross-origin EventSource CORS enforcement from origin A -> origin B.
+    p.evaluate(&format!(
+        r#"
+        window.__sse = {{ noCors: 'pending', starCred: 'pending', okCred: 'pending' }};
+        const es1 = new EventSource("http://127.0.0.1:{port_b}/sse-no-cors");
+        es1.onmessage = e => {{ window.__sse.noCors = 'LEAK:' + e.data; es1.close(); }};
+        es1.onerror = () => {{ if (window.__sse.noCors === 'pending') window.__sse.noCors = 'BLOCKED'; es1.close(); }};
+
+        const es2 = new EventSource("http://127.0.0.1:{port_b}/sse-star", {{ withCredentials: true }});
+        es2.onmessage = e => {{ window.__sse.starCred = 'LEAK:' + e.data; es2.close(); }};
+        es2.onerror = () => {{ if (window.__sse.starCred === 'pending') window.__sse.starCred = 'BLOCKED'; es2.close(); }};
+
+        const es3 = new EventSource("http://127.0.0.1:{port_b}/sse-ok", {{ withCredentials: true }});
+        es3.onmessage = e => {{ window.__sse.okCred = 'OK:' + e.data; es3.close(); }};
+        es3.onerror = () => {{ if (window.__sse.okCred === 'pending') window.__sse.okCred = 'ERR'; es3.close(); }};
+        "#
+    ));
+    p.pump_event_loop_slice(350).await;
+    assert_eq!(p.evaluate("window.__sse.noCors"), "BLOCKED");
+    assert_eq!(p.evaluate("window.__sse.starCred"), "BLOCKED");
+    assert_eq!(p.evaluate("window.__sse.okCred"), "OK:allowed-event");
+
+    // 4. Return to origin B: original SW must remain intact and unpoisoned.
+    p.navigate(&format!("http://127.0.0.1:{port_b}/victim"))
+        .await
+        .unwrap();
+    let list_b = p.evaluate("_OPS.op_sw_list_regs()");
+    let list_b_str = list_b.as_str().unwrap_or("");
+    assert!(list_b_str.contains("victim-secret-sw"));
+    assert!(!list_b_str.contains("PWNED"));
+}

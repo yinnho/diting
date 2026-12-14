@@ -2,6 +2,7 @@
 //! 新 op 进对应族文件（state/script_start/dom*/layout_run/console/
 //! fetch_ops/storage/nav/timers/url_ops/svg 或既有子 mod），hub 只挂
 //! 声明、桩和注册行——别再往这文件里写函数体（god-file 棘轮已退役 #75）。
+pub(crate) use cors::{combined_cors_header_value, cors_response_allows};
 pub(crate) use fetch_ops::{
     glob_match, op_fetch_url_body, FetchCredentials, FetchSettlements, FETCH_REDIRECT_LIMIT,
 };

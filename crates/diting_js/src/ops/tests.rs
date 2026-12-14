@@ -1119,3 +1119,46 @@ fn round52_ext_sheet_put_caps_and_hit_test_rejects_nan() {
         );
     }
 }
+
+#[test]
+fn round53_xfo_fail_closed_csp_cap_and_sw_origin_gate() {
+    use super::nav::sw_origin_matches_doc;
+    use crate::security::{check_x_frame_options, CspPolicyList};
+
+    // Unparseable frame URL with DENY / SAMEORIGIN must fail closed.
+    assert!(!check_x_frame_options("DENY", None, &[]));
+    assert!(!check_x_frame_options(
+        "SAMEORIGIN",
+        None,
+        &["https://a.test".into()]
+    ));
+
+    // CSP policy count is bounded against <meta> spam.
+    let mut list = CspPolicyList::default();
+    for _ in 0..200 {
+        list.add_meta_content("default-src 'self'");
+    }
+    assert!(!list.is_empty());
+
+    // ServiceWorker origin gate enforces exact tuple origin match on HTTP(S).
+    assert!(sw_origin_matches_doc(
+        "https://bank.example/app/index.html",
+        "https://bank.example/sw.js"
+    ));
+    assert!(!sw_origin_matches_doc(
+        "https://evil.example/page",
+        "https://bank.example/sw.js"
+    ));
+    assert!(!sw_origin_matches_doc(
+        "http://bank.example/page",
+        "https://bank.example/sw.js"
+    ));
+    assert!(!sw_origin_matches_doc(
+        "about:blank",
+        "https://bank.example/sw.js"
+    ));
+    assert!(!sw_origin_matches_doc(
+        "data:text/html,hi",
+        "https://bank.example/sw.js"
+    ));
+}

@@ -114,6 +114,11 @@ pub(super) fn op_mo_new(state: &OpState) -> i32 {
 /// attribute local names (empty = no filter). Returns the live registration
 /// count so JS can mirror it as a fast-path gate cache (never read for
 /// semantics — Rust is the only matcher).
+const MAX_MO_OBSERVERS: usize = 2048;
+const MAX_MO_TARGETS_PER_OBSERVER: usize = 4096;
+const MAX_MO_QUEUE_PER_OBSERVER: usize = 16_384;
+const MAX_MO_FILTER_LEN: usize = 512;
+
 #[diting_op]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn op_mo_observe(
@@ -135,12 +140,23 @@ pub(super) fn op_mo_observe(
         if rest.is_empty() {
             Some(Vec::new())
         } else {
-            Some(rest.split('\0').map(|s| s.to_string()).collect())
+            Some(
+                rest.split('\0')
+                    .take(MAX_MO_FILTER_LEN)
+                    .map(|s| s.to_string())
+                    .collect(),
+            )
         }
     } else if filter.is_empty() {
         None
     } else {
-        Some(filter.split(',').map(|s| s.to_string()).collect())
+        Some(
+            filter
+                .split(',')
+                .take(MAX_MO_FILTER_LEN)
+                .map(|s| s.to_string())
+                .collect(),
+        )
     };
     let options = MoOptions {
         child_list,
@@ -159,6 +175,9 @@ pub(super) fn op_mo_observe(
     let obs = match entry {
         Some(o) => o,
         None => {
+            if reg.observers.len() >= MAX_MO_OBSERVERS {
+                return reg.observers.len() as i32;
+            }
             reg.observers.push((
                 moid,
                 MoObserver {
@@ -171,11 +190,13 @@ pub(super) fn op_mo_observe(
     };
     let nid = NodeId::new(target);
     obs.targets.retain(|t| t.nid != nid);
-    obs.targets.push(MoTarget {
-        nid,
-        options,
-        transient: false,
-    });
+    if obs.targets.len() < MAX_MO_TARGETS_PER_OBSERVER {
+        obs.targets.push(MoTarget {
+            nid,
+            options,
+            transient: false,
+        });
+    }
     reg.observers.len() as i32
 }
 
@@ -307,8 +328,12 @@ pub(crate) fn mo_emit_with_ns(
             let in_subtree = if !direct && t.options.subtree {
                 if chain.is_none() {
                     let mut v = Vec::new();
+                    let max_anc = dom.node_slot_count().saturating_add(1);
                     let mut cur = dom.get_node(target).and_then(|n| n.parent);
                     while let Some(p) = cur {
+                        if v.len() >= max_anc {
+                            break;
+                        }
                         v.push(p);
                         cur = dom.get_node(p).and_then(|n| n.parent);
                     }
@@ -356,21 +381,28 @@ pub(crate) fn mo_emit_with_ns(
                 _ => {}
             }
         }
-        obs.targets.extend(new_transients);
+        for nt in new_transients {
+            if obs.targets.len() >= MAX_MO_TARGETS_PER_OBSERVER {
+                break;
+            }
+            obs.targets.push(nt);
+        }
         if matched_obs {
             matched_any = true;
-            obs.queue.push(MoRecord {
-                seq,
-                kind: kind_static,
-                target,
-                added: added.to_vec(),
-                removed: removed.to_vec(),
-                attr_name: attr_name.map(|a| a.to_string()),
-                attr_ns: norm_ns.map(|s| s.to_string()),
-                eff_old: if wants_old { old.clone() } else { None },
-                prev,
-                next,
-            });
+            if obs.queue.len() < MAX_MO_QUEUE_PER_OBSERVER {
+                obs.queue.push(MoRecord {
+                    seq,
+                    kind: kind_static,
+                    target,
+                    added: added.to_vec(),
+                    removed: removed.to_vec(),
+                    attr_name: attr_name.map(|a| a.to_string()),
+                    attr_ns: norm_ns.map(|s| s.to_string()),
+                    eff_old: if wants_old { old.clone() } else { None },
+                    prev,
+                    next,
+                });
+            }
         }
     }
     if matched_any {

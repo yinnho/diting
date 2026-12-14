@@ -888,19 +888,23 @@ pub(crate) async fn op_ws_open_body(
         }
     }
 
-    let protocols: Vec<String> =
+    let mut protocols: Vec<String> =
         serde_json::from_str::<Vec<String>>(&protocols_json).unwrap_or_default();
+    if protocols.len() > 64 {
+        protocols.truncate(64);
+    }
 
     let (http_client, cookie_jar, cookie_header, origin) = {
         let gs = gs_cell.borrow();
         if gs.ws_registry.sockets.len() >= WS_SOCKET_CAP {
             return ws_error_json("too many open WebSocket connections");
         }
+        let doc_url = gs.document.url();
         (
             gs.http_client.clone(),
             gs.cookie_jar.clone(),
-            translated_cookie_header(&parsed, &gs.cookie_jar),
-            origin_of(&gs.document.url()),
+            translated_cookie_header(&parsed, &doc_url, &gs.cookie_jar),
+            origin_of(&doc_url),
         )
     };
     // The client's UA/header state lives in tokio RwLocks; await them outside
@@ -980,10 +984,12 @@ pub(crate) async fn op_ws_open_body(
                 | "sec-websocket-key"
                 | "sec-websocket-version"
                 | "sec-websocket-protocol"
+                | "sec-websocket-extensions"
                 | "origin"
                 | "cookie"
                 | "user-agent"
-        ) {
+        ) || lower.starts_with("__diting_")
+        {
             continue;
         }
         builder = builder.header(k.as_str(), v.as_str());
@@ -1006,7 +1012,12 @@ pub(crate) async fn op_ws_open_body(
 
     let id = {
         let mut gs = gs_cell.borrow_mut();
-        gs.ws_registry.next_id += 1;
+        loop {
+            gs.ws_registry.next_id = gs.ws_registry.next_id.wrapping_add(1).max(1);
+            if !gs.ws_registry.sockets.contains_key(&gs.ws_registry.next_id) {
+                break;
+            }
+        }
         let id = gs.ws_registry.next_id;
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -1034,26 +1045,42 @@ pub(crate) async fn op_ws_open_body(
 
 fn translated_cookie_header(
     ws_url: &url::Url,
+    document_url: &str,
     jar: &Option<Arc<diting_net::cookies::CookieJar>>,
 ) -> String {
     let Some(jar) = jar else { return String::new() };
-    match translate_ws_url(ws_url) {
-        Some(secure_form) => jar.get_cookie_header(&secure_form),
-        None => String::new(),
-    }
+    let Some(secure_form) = translate_ws_url(ws_url) else {
+        return String::new();
+    };
+    // Enforce RFC 6265bis SameSite subresource gating on WebSocket upgrades so
+    // cross-site / opaque-origin documents cannot leak SameSite=Strict or
+    // SameSite=Lax cookies (CSWSH).
+    let cross_site = if document_url.is_empty() {
+        false
+    } else {
+        let site_src = document_url
+            .get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("blob:"))
+            .map(|_| &document_url[5..])
+            .unwrap_or(document_url);
+        match url::Url::parse(site_src) {
+            Ok(doc) if matches!(doc.scheme(), "http" | "https") => {
+                !diting_net::site::is_same_site(&doc, &secure_form)
+            }
+            _ => true,
+        }
+    };
+    let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
+    jar.get_cookie_header_for(&secure_form, &send_ctx)
 }
 
 fn origin_of(document_url: &str) -> String {
+    if document_url.is_empty() {
+        return String::new();
+    }
     match url::Url::parse(document_url) {
-        // The url crate normalizes default ports away at parse time, so a
-        // Some(port) here is always non-default — Origin serialization wants
-        // exactly that.
-        Ok(u) => match (u.host_str(), u.port()) {
-            (Some(host), Some(port)) => format!("{}://{host}:{port}", u.scheme()),
-            (Some(host), None) => format!("{}://{host}", u.scheme()),
-            _ => String::new(),
-        },
-        Err(_) => String::new(),
+        Ok(u) => u.origin().ascii_serialization(),
+        Err(_) => "null".to_string(),
     }
 }
 
@@ -1153,6 +1180,11 @@ fn finish_event(gs: &mut super::ops::JsState, id: u32, ev: WsInbound) -> String 
                 ("upgrade".to_string(), "websocket".to_string()),
                 ("connection".to_string(), "Upgrade".to_string()),
             ]);
+            const MAX_JS_NETWORK_EVENTS: usize = 4096;
+            if gs.js_network_events.len() >= MAX_JS_NETWORK_EVENTS {
+                let drop_n = gs.js_network_events.len() - MAX_JS_NETWORK_EVENTS + 1;
+                gs.js_network_events.drain(..drop_n);
+            }
             gs.js_network_events.push(super::ops::JsNetworkEvent {
                 request_id: format!("ws-{id}"),
                 url: sock.url.clone(),
@@ -1195,6 +1227,15 @@ pub(crate) fn op_ws_send(state: &OpState, id: u32, #[string] kind: &str, #[strin
     let Some(sock) = gs.ws_registry.sockets.get(&id) else {
         return;
     };
+    let cur = sock.outbound_bytes.load(Ordering::Relaxed);
+    let est_len = if kind == "binary" {
+        (payload.len() / 4).saturating_mul(3)
+    } else {
+        payload.len()
+    };
+    if cur.saturating_add(est_len) > WS_OUTBOUND_MAX_BYTES {
+        return;
+    }
     let (msg, byte_len) = if kind == "binary" {
         use base64::Engine as _;
         match base64::engine::general_purpose::STANDARD.decode(payload) {
@@ -1209,7 +1250,6 @@ pub(crate) fn op_ws_send(state: &OpState, id: u32, #[string] kind: &str, #[strin
         let n = s.len();
         (WsOutbound::Text(s), n)
     };
-    let cur = sock.outbound_bytes.load(Ordering::Relaxed);
     if cur.saturating_add(byte_len) > WS_OUTBOUND_MAX_BYTES {
         return;
     }
@@ -1293,5 +1333,62 @@ mod tests {
         }
         assert_eq!(out, expected);
         assert!(chunked.is_done());
+    }
+
+    #[test]
+    fn round53_ws_samesite_cookies_blocked_cross_site_and_origin_serialized() {
+        let jar = Some(std::sync::Arc::new(diting_net::cookies::CookieJar::new()));
+        let bank_https = url::Url::parse("https://bank.example/").unwrap();
+        jar.as_ref()
+            .unwrap()
+            .set_cookie("strict=s1; Path=/; Secure; SameSite=Strict", &bank_https);
+        jar.as_ref()
+            .unwrap()
+            .set_cookie("lax=l1; Path=/; Secure; SameSite=Lax", &bank_https);
+        jar.as_ref()
+            .unwrap()
+            .set_cookie("none=n1; Path=/; Secure; SameSite=None", &bank_https);
+
+        let ws_url = url::Url::parse("wss://bank.example/ws").unwrap();
+
+        // Same-site document receives all three cookies.
+        let same = super::translated_cookie_header(&ws_url, "https://bank.example/app", &jar);
+        assert!(
+            same.contains("strict=s1"),
+            "same-site missing strict: {same}"
+        );
+        assert!(same.contains("lax=l1"), "same-site missing lax: {same}");
+        assert!(same.contains("none=n1"), "same-site missing none: {same}");
+
+        // Cross-site document must NOT receive SameSite=Strict or SameSite=Lax (CSWSH).
+        let cross = super::translated_cookie_header(&ws_url, "https://evil.example/x", &jar);
+        assert!(
+            !cross.contains("strict=s1"),
+            "cross-site leaked strict: {cross}"
+        );
+        assert!(!cross.contains("lax=l1"), "cross-site leaked lax: {cross}");
+        assert!(
+            cross.contains("none=n1"),
+            "cross-site missing SameSite=None: {cross}"
+        );
+
+        // Opaque document (data:/file:) is treated as cross-site.
+        let opaque = super::translated_cookie_header(&ws_url, "data:text/html,hi", &jar);
+        assert!(!opaque.contains("strict=s1"));
+        assert!(!opaque.contains("lax=l1"));
+        assert!(opaque.contains("none=n1"));
+
+        // Origin serialization handles http/https, blob:, and opaque schemes per RFC 6455.
+        assert_eq!(
+            super::origin_of("https://app.example:8443/p"),
+            "https://app.example:8443"
+        );
+        assert_eq!(
+            super::origin_of("blob:https://app.example/uuid"),
+            "https://app.example"
+        );
+        assert_eq!(super::origin_of("data:text/html,hi"), "null");
+        assert_eq!(super::origin_of("file:///etc/passwd"), "null");
+        assert_eq!(super::origin_of(""), "");
     }
 }
