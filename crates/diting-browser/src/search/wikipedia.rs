@@ -45,7 +45,7 @@ impl SearchEngine for WikipediaEngine {
             .to_lowercase();
         let lang = if lang.is_empty() { "en" } else { &lang };
         // 10 per page; sroffset is the 0-based item offset.
-        let offset = params.pageno.saturating_sub(1) * 10;
+        let offset = params.pageno.saturating_sub(1).saturating_mul(10);
         let url = format!(
             "https://{}.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=10&sroffset={}&srsearch={}",
             lang,

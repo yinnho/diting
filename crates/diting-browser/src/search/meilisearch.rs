@@ -55,7 +55,7 @@ impl SearchEngine for MeilisearchEngine {
         query: &str,
         params: SearchParams,
     ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-        let offset = (params.pageno.max(1) - 1) * 10;
+        let offset = params.pageno.saturating_sub(1).saturating_mul(10);
         let url = format!("{}/indexes/{}/search", self.base_url, self.index);
 
         let mut req = self

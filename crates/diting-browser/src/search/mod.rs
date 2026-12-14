@@ -497,7 +497,7 @@ pub async fn native_search(
         let query = query.to_string();
         let params = SearchParams {
             language: params.language.clone(),
-            pageno: params.pageno,
+            pageno: params.pageno.clamp(1, 1000),
             use_proxy: params.use_proxy,
             timeout_secs: params.timeout_secs,
             engine_filter: Vec::new(),
@@ -982,14 +982,15 @@ fn diversify_by_host(merged: Vec<SearchResultItem>, max_results: usize) -> Vec<S
 // ---------------------------------------------------------------------------
 
 /// Unescape common HTML entities. Shared by image-search engines; Baidu image
-/// titles and Bing `m.t` fields arrive HTML-entity-encoded.
+/// titles and Bing `m.t` fields arrive HTML-entity-encoded. Decode `&amp;` last
+/// so doubly-encoded strings like `&amp;lt;` become `&lt;`, not `<`.
 pub fn html_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
 }
 
 /// Strip inline markup (`<em>` highlights and friends) from a text run

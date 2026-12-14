@@ -46,6 +46,36 @@ impl SearchEngine for SogouWechatEngine {
     }
 }
 
+/// Strict host+path check for Sogou WeChat `/link` redirect URLs so untrusted
+/// HTML cannot trick the resolver into sending Sogou session cookies to an
+/// arbitrary or private host containing `weixin.sogou.com/link` in its path/query.
+fn is_sogou_wechat_link(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .map(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("weixin.sogou.com"))
+                && u.path() == "/link"
+        })
+        .unwrap_or(false)
+}
+
+/// Strict HTTP(S) host check for resolved WeChat article URLs (`mp.weixin.qq.com`
+/// or `*.weixin.qq.com`), preventing `javascript:` / `file:` / attacker URLs
+/// carrying `mp.weixin.qq.com` as a substring from being adopted.
+fn is_weixin_article_url(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .map(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some_and(|h| {
+                    h.eq_ignore_ascii_case("mp.weixin.qq.com")
+                        || h.eq_ignore_ascii_case("weixin.qq.com")
+                        || h.to_ascii_lowercase().ends_with(".weixin.qq.com")
+                })
+        })
+        .unwrap_or(false)
+}
+
 /// Search weixin.sogou.com and resolve /link redirect URLs.
 /// Returns Err(Captcha) when CAPTCHA is detected, so the engine gets suspended.
 async fn search_and_resolve(
@@ -133,9 +163,9 @@ async fn search_and_resolve(
         return Ok(results);
     }
 
-    // Step 3: Resolve /link redirect URLs.
-    for result in results.iter_mut() {
-        if !result.url.contains("weixin.sogou.com/link") {
+    // Step 3: Resolve /link redirect URLs (bounded at 20 hops per page).
+    for result in results.iter_mut().take(20) {
+        if !is_sogou_wechat_link(&result.url) {
             continue;
         }
 
@@ -161,7 +191,7 @@ async fn search_and_resolve(
                         let loc = location.to_str().unwrap_or("");
                         if loc.contains("/antispider") {
                             tracing::debug!("sogou_wechat: /link hit antispider");
-                        } else if loc.contains("mp.weixin.qq.com") {
+                        } else if is_weixin_article_url(loc) {
                             tracing::debug!("sogou_wechat: resolved {} -> {}", result.url, loc);
                             result.url = loc.to_string();
                         } else if let Ok(hop_url) = url::Url::parse(loc) {
@@ -178,7 +208,7 @@ async fn search_and_resolve(
                                     if next.status().is_redirection() {
                                         if let Some(loc2) = next.headers().get("location") {
                                             let loc2_str = loc2.to_str().unwrap_or("");
-                                            if loc2_str.contains("mp.weixin.qq.com") {
+                                            if is_weixin_article_url(loc2_str) {
                                                 tracing::debug!(
                                                     "sogou_wechat: resolved {} -> {}",
                                                     result.url,
@@ -238,7 +268,7 @@ fn extract_weixin_url_from_html(html: &str) -> Option<String> {
     }
     if !fragments.is_empty() {
         let full_url: String = fragments.join("");
-        if full_url.contains("mp.weixin.qq.com") || full_url.contains("weixin.qq") {
+        if is_weixin_article_url(&full_url) {
             tracing::debug!(
                 "sogou_wechat: reconstructed URL from {} fragments: {}",
                 fragments.len(),
@@ -253,7 +283,7 @@ fn extract_weixin_url_from_html(html: &str) -> Option<String> {
         let rest = &html[start + 4..];
         let end = rest.find(['"', '\'', ';', ' ']).unwrap_or(rest.len());
         let url = &rest[..end];
-        if url.contains("mp.weixin.qq.com") {
+        if is_weixin_article_url(url) {
             return Some(url.to_string());
         }
     }
@@ -271,7 +301,7 @@ fn extract_weixin_url_from_html(html: &str) -> Option<String> {
             let rest = &html[start + pattern.len()..];
             let end = rest.find(['"', '\'']).unwrap_or(rest.len());
             let url = &rest[..end];
-            if url.contains("mp.weixin.qq.com") {
+            if is_weixin_article_url(url) {
                 return Some(url.to_string());
             }
         }
@@ -289,7 +319,7 @@ fn extract_weixin_url_from_html(html: &str) -> Option<String> {
             .find(['"', '\'', '<', ' ', '\\', '\n'])
             .unwrap_or(url_start.len());
         let url = &url_start[..end];
-        if url.starts_with("http") && url.contains("weixin.qq") {
+        if is_weixin_article_url(url) {
             return Some(url.to_string());
         }
     }
@@ -395,4 +425,31 @@ fn extract_snippet(item: &crate::htmlq::ElementRef) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round45_sogou_wechat_link_and_article_url_reject_ssrf_substrings() {
+        assert!(is_sogou_wechat_link(
+            "https://weixin.sogou.com/link?url=abc"
+        ));
+        assert!(!is_sogou_wechat_link(
+            "http://127.0.0.1:8080/internal?q=weixin.sogou.com/link"
+        ));
+        assert!(!is_sogou_wechat_link(
+            "https://evil.example/weixin.sogou.com/link"
+        ));
+        assert!(!is_sogou_wechat_link("file:///weixin.sogou.com/link"));
+
+        assert!(is_weixin_article_url("https://mp.weixin.qq.com/s/abc"));
+        assert!(!is_weixin_article_url(
+            "javascript:alert('mp.weixin.qq.com')"
+        ));
+        assert!(!is_weixin_article_url(
+            "https://attacker.example/?x=mp.weixin.qq.com"
+        ));
+    }
 }

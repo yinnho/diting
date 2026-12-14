@@ -55,7 +55,7 @@ impl SearchEngine for RubygemsEngine {
         let body =
             super::get_direct_first_if(&url, RG_HEADERS, super::proxied_plain_client, is_gem_array)
                 .await?;
-        let skip = params.pageno.saturating_sub(1) * 10;
+        let skip = params.pageno.saturating_sub(1).saturating_mul(10);
         parse_rubygems_json(&body, skip, 10)
     }
 }

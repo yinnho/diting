@@ -33,7 +33,7 @@ impl SearchEngine for ArxivEngine {
         query: &str,
         params: SearchParams,
     ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-        let start = (params.pageno.max(1) - 1) * 10;
+        let start = params.pageno.saturating_sub(1).saturating_mul(10);
         // https: the http:// endpoint 301s to it and our search clients don't
         // follow redirects (redirect policy none, for CAPTCHA detection).
         let url = format!(

@@ -36,7 +36,7 @@ impl SearchEngine for BingEngine {
         // 302-redirects to cn.bing.com, which plain_fetch treats as a transient
         // error (redirect policy is "none" for CAPTCHA detection). Using the
         // China endpoint directly avoids the redirect entirely.
-        let offset = (params.pageno.saturating_sub(1)) * 10;
+        let offset = params.pageno.saturating_sub(1).saturating_mul(10);
         // qft interval: Bing 的日期窗（天数）。date filter 在国际 Bing 是
         // filters=ex1，cn.bing 接受轻量 qft 形式；两者都不响应时结果
         // 不变（只是没过滤），无害。

@@ -133,8 +133,10 @@ pub fn import(
         let bad = |s: &str| s.contains(';') || s.chars().any(|c| c.is_control());
         if host.is_empty()
             || bad(host)
+            || host.bytes().any(|b| b <= 0x20)
             || r.name.is_empty()
             || r.name.contains('=')
+            || r.name.bytes().any(|b| b <= 0x20)
             || bad(&r.name)
             || bad(&r.value)
             || bad(&r.path)
@@ -164,8 +166,21 @@ fn locate(browser: Browser, profile: Option<&str>) -> Result<PathBuf, String> {
         Browser::Firefox => "cookies.sqlite",
     };
     if let Some(p) = profile.filter(|p| p.contains('/') || p.contains('\\')) {
+        if p.contains('\0') {
+            return Err("profile path contains NUL byte".into());
+        }
         let p = PathBuf::from(p);
         return Ok(if p.is_dir() { p.join(file) } else { p });
+    }
+    if let Some(name) = profile {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('\0')
+            || name.contains(':')
+        {
+            return Err(format!("invalid profile name {name:?}"));
+        }
     }
     match browser {
         Browser::Chrome => {
@@ -234,17 +249,39 @@ fn denied_or(path: &Path, e: std::io::Error) -> String {
     }
 }
 
+/// Cap on copied cookie DB / WAL file size so pointing import at a non-DB
+/// huge file or device node (`/dev/zero`, FIFO) cannot fill `/tmp` or hang.
+const MAX_COOKIE_DB_BYTES: u64 = 256 * 1024 * 1024;
+
+fn check_regular_bounded(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("no cookie db at {}", path.display())
+        } else {
+            denied_or(path, e)
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "cookie db is not a regular file: {}",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_COOKIE_DB_BYTES {
+        return Err(format!(
+            "cookie db exceeds {} bytes: {}",
+            MAX_COOKIE_DB_BYTES,
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Copy `db` (+ `-wal`, `-shm` when present) into a fresh private TempDir and
 /// open the copy read-only. The TempDir (credentials inside) is deleted when
 /// the returned guard drops.
 fn snapshot(db: &Path) -> Result<(tempfile::TempDir, rusqlite::Connection), String> {
-    if !db.exists() {
-        // exists() is false on EPERM too: tell the two apart by statting.
-        return Err(match std::fs::metadata(db) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => denied_or(db, e),
-            _ => format!("no cookie db at {}", db.display()),
-        });
-    }
+    check_regular_bounded(db)?;
     let dir = tempfile::Builder::new()
         .prefix("diting-import-")
         .tempdir()
@@ -256,6 +293,7 @@ fn snapshot(db: &Path) -> Result<(tempfile::TempDir, rusqlite::Connection), Stri
         src.push(side);
         let src = PathBuf::from(src);
         if src.exists() {
+            check_regular_bounded(&src)?;
             let mut dst = copy.as_os_str().to_owned();
             dst.push(side);
             std::fs::copy(&src, PathBuf::from(dst)).map_err(|e| denied_or(&src, e))?;
@@ -631,5 +669,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = read_firefox(&dir.path().join("nope/cookies.sqlite")).unwrap_err();
         assert!(err.starts_with("no cookie db at "), "{err}");
+    }
+
+    #[test]
+    fn round45_locate_rejects_dotdot_and_snapshot_rejects_non_regular_files() {
+        assert!(locate(Browser::Firefox, Some("..")).is_err());
+        assert!(locate(Browser::Firefox, Some(".")).is_err());
+        assert!(locate(Browser::Firefox, Some("C:bad")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        // Passing a directory or /dev/zero must fail before std::fs::copy.
+        assert!(snapshot(dir.path()).is_err());
+        #[cfg(unix)]
+        assert!(snapshot(Path::new("/dev/zero")).is_err());
     }
 }

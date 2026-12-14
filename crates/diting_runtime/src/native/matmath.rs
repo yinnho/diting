@@ -43,9 +43,12 @@ pub(crate) fn mul(a: &M16, b: &M16) -> M16 {
 /// Exact values at right angles — Chrome's rotate(90) answers a crisp 0,
 /// not cos(π/2) = 6.1e-17; 45°+90°·n rounds to SQRT2/2 (truth ro.rotate45).
 pub(crate) fn cos_sin(deg: f64) -> (f64, f64) {
+    // Only snap within IEEE-754 exact integer range (|k| < 2^53); outside it
+    // `k as i64` saturates to i64::MAX/MIN and produces bogus quadrants.
+    const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
     if deg.is_finite() {
         let k = deg / 90.0;
-        if k.fract() == 0.0 {
+        if k.fract() == 0.0 && k.abs() < MAX_EXACT_INT {
             let q = ((k as i64) % 4 + 4) % 4;
             return match q {
                 0 => (1.0, 0.0),
@@ -55,7 +58,7 @@ pub(crate) fn cos_sin(deg: f64) -> (f64, f64) {
             };
         }
         let h = deg / 45.0;
-        if h.fract() == 0.0 {
+        if h.fract() == 0.0 && h.abs() < MAX_EXACT_INT {
             let s2 = std::f64::consts::SQRT_2 / 2.0;
             let q = ((h as i64) % 8 + 8) % 8;
             match q {
@@ -195,10 +198,17 @@ pub(crate) struct Parsed {
     pub is2d: bool,
 }
 
+/// CSS Syntax Level 3 §4.2 whitespace (strictly ASCII so UTF-8 continuation
+/// bytes `0x85` / `0xA0` are never treated as whitespace).
+#[inline]
+fn is_css_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
 fn skip_css_ws_comments(b: &[u8], i: &mut usize) -> Result<(), ParseErr> {
     let n = b.len();
     loop {
-        while *i < n && (b[*i] as char).is_whitespace() {
+        while *i < n && is_css_ws(b[*i]) {
             *i += 1;
         }
         if *i + 1 < n && b[*i] == b'/' && b[*i + 1] == b'*' {
@@ -235,7 +245,7 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
     if i + 4 <= n && b[i..i + 4].eq_ignore_ascii_case(b"none") {
         let mut after = i + 4;
         if after == n
-            || (b[after] as char).is_whitespace()
+            || is_css_ws(b[after])
             || (after + 1 < n && b[after] == b'/' && b[after + 1] == b'*')
         {
             skip_css_ws_comments(b, &mut after)?;
@@ -519,6 +529,10 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
                 Err(e) => return Err(e),
             };
             args.push(v);
+            if args.len() > 16 {
+                bad = true;
+                break None;
+            }
             p.skip_ws()?;
             if p.i < n && p.b[p.i] == b',' {
                 if sep_mode == 2 {
@@ -708,6 +722,17 @@ mod tests {
         assert!(is_identity16(&parse_transform_list("").unwrap().m));
         assert!(is_identity16(&parse_transform_list("none").unwrap().m));
         assert!(parse_transform_list(" none ").unwrap().is2d);
+        // UTF-8 bytes 0x85 / 0xA0 (e.g. NBSP U+00A0 or CJK '你' = E4 BD A0)
+        // must NOT be treated as CSS whitespace.
+        assert!(parse_transform_list("none\u{00A0}").is_err());
+        assert!(parse_transform_list("translateX(10px)\u{00A0}").is_err());
+        // Huge finite angles outside exact integer range must not saturate `as i64`.
+        let (c, s) = cos_sin(1e30);
+        let rad = 1e30_f64 * std::f64::consts::PI / 180.0;
+        assert_eq!((c, s), (rad.cos(), rad.sin()));
+        // Overlong argument list fails fast.
+        let huge = format!("scale({})", vec!["1"; 50].join(","));
+        assert!(parse_transform_list(&huge).is_err());
     }
 
     #[test]

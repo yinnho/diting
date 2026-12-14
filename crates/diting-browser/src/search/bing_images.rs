@@ -33,7 +33,11 @@ impl SearchEngine for BingImagesEngine {
         params: SearchParams,
     ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
         let count = 35usize;
-        let first = (params.pageno.saturating_sub(1)) * count + 1;
+        let first = params
+            .pageno
+            .saturating_sub(1)
+            .saturating_mul(count)
+            .saturating_add(1);
         let enc = urlencoding::encode(query);
         let lang = urlencoding::encode(&params.language);
         let url = format!(

@@ -40,10 +40,37 @@ pub(super) type StreamMap = Arc<AsyncMutex<HashMap<String, (Vec<u8>, usize)>>>;
 
 static IO_STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(super) async fn register_io_stream(streams: &StreamMap, bytes: Vec<u8>) -> String {
+const MAX_IO_STREAMS: usize = 256;
+
+/// Insert a new `io-<seq>` handle into `streams`, evicting the oldest `io-*`
+/// stream if the table reaches `MAX_IO_STREAMS` so unclosed streams cannot OOM.
+async fn insert_io_stream(streams: &StreamMap, bytes: Vec<u8>) -> String {
     let handle = format!("io-{}", IO_STREAM_SEQ.fetch_add(1, Ordering::Relaxed));
-    streams.lock().await.insert(handle.clone(), (bytes, 0));
+    let mut map = streams.lock().await;
+    while map.len() >= MAX_IO_STREAMS {
+        let oldest = map
+            .keys()
+            .filter_map(|k| {
+                k.strip_prefix("io-")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .map(|n| (n, k.clone()))
+            })
+            .min_by_key(|(n, _)| *n)
+            .map(|(_, k)| k)
+            .or_else(|| map.keys().next().cloned());
+        match oldest {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+    map.insert(handle.clone(), (bytes, 0));
     handle
+}
+
+pub(super) async fn register_io_stream(streams: &StreamMap, bytes: Vec<u8>) -> String {
+    insert_io_stream(streams, bytes).await
 }
 
 /// The page-level interception state the hub keeps while any session has
@@ -345,8 +372,7 @@ pub(super) async fn resolve(
         }
         let bytes = req.response_body.take().unwrap_or_default();
         drop(map);
-        let handle = format!("io-{}", IO_STREAM_SEQ.fetch_add(1, Ordering::Relaxed));
-        streams.lock().await.insert(handle.clone(), (bytes, 0));
+        let handle = insert_io_stream(&streams, bytes).await;
         return Ok(Out::from_frames(vec![ok(
             id,
             Some(session),
@@ -1198,6 +1224,10 @@ fn patterns(params: &Value) -> Result<Vec<FetchPattern>, Failure> {
     let Some(items) = value.as_array() else {
         return Err(super::params::invalid_params());
     };
+    const MAX_FETCH_PATTERNS: usize = 256;
+    if items.len() > MAX_FETCH_PATTERNS {
+        return Err(super::params::invalid_params());
+    }
     let mut out = Vec::new();
     for item in items {
         let Some(obj) = item.as_object() else {
@@ -1249,6 +1279,10 @@ fn header_entries(params: &Value) -> Result<Option<HashMap<String, String>>, Fai
     let Some(items) = value.as_array() else {
         return Err(super::params::invalid_params());
     };
+    const MAX_FETCH_HEADERS: usize = 256;
+    if items.len() > MAX_FETCH_HEADERS {
+        return Err(super::params::invalid_params());
+    }
     let mut map = HashMap::new();
     for item in items {
         let name = item

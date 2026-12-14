@@ -55,7 +55,7 @@ impl SearchEngine for BaiduImagesEngine {
         }
 
         let rn = 10usize;
-        let pn = (params.pageno.saturating_sub(1)) * rn;
+        let pn = params.pageno.saturating_sub(1).saturating_mul(rn);
         let enc = urlencoding::encode(query);
         let url = format!(
             "https://image.baidu.com/search/acjson?tn=resultjson_com&ipn=rj&fp=result&queryWord={enc}&cl=2&lm=-1&ie=utf-8&oe=utf-8&word={enc}&pn={pn}&rn={rn}&st=-1&face=0&istype=2&nc=1"

@@ -58,7 +58,7 @@ impl SearchEngine for HuggingFaceEngine {
         // The API paginates via cursor tokens; page param maps to `limit` +
         // skip semantics only loosely. Keep it simple: fetch the top 20 by
         // trending (direction=-1) and slice client-side per page.
-        let _page_skip = (params.pageno.max(1) - 1) * 10;
+        let _page_skip = params.pageno.saturating_sub(1).saturating_mul(10);
         let url = format!(
             "https://huggingface.co/api/{}?search={}&direction=-1&limit=20",
             self.endpoint,

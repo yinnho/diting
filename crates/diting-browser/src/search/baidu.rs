@@ -29,7 +29,7 @@ impl SearchEngine for BaiduEngine {
         query: &str,
         params: SearchParams,
     ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-        let offset = (params.pageno.saturating_sub(1)) * 10;
+        let offset = params.pageno.saturating_sub(1).saturating_mul(10);
         // gpc=stf:<start_ms>.<now_ms>|stftype:1 — 百度的自定义时间窗
         // （stf= 时间过滤，毫秒 epoch；stftype=1 表示定界区间）。
         let gpc = baidu_gpc_window(params.time_range);

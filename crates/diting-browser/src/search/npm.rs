@@ -32,7 +32,7 @@ impl SearchEngine for NpmEngine {
         params: SearchParams,
     ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
         // npms.io paginates with from/size (25 default; keep 10 to match).
-        let from = (params.pageno.max(1) - 1) * 10;
+        let from = params.pageno.saturating_sub(1).saturating_mul(10);
         let url = format!(
             "https://api.npms.io/v2/search?q={}&from={}&size=10",
             urlencoding::encode(query),
