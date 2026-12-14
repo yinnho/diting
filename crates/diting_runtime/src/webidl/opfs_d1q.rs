@@ -94,16 +94,26 @@ fn p_reject_dom<'s>(
     p_reject(scope, err)
 }
 
+const MAX_OPFS_ENTRY_NAME_BYTES: usize = 512;
+const MAX_OPFS_PATH_BYTES: usize = 4096;
+
 fn valid_entry_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
+    !name.is_empty()
+        && name.len() <= MAX_OPFS_ENTRY_NAME_BYTES
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
 }
 
-fn join_path(parent: &str, child: &str) -> String {
-    if parent.is_empty() {
+fn join_path(parent: &str, child: &str) -> Option<String> {
+    let joined = if parent.is_empty() {
         child.to_string()
     } else {
         format!("{parent}/{child}")
-    }
+    };
+    (joined.len() <= MAX_OPFS_PATH_BYTES).then_some(joined)
 }
 
 fn base_name(path: &str) -> &str {
@@ -111,6 +121,28 @@ fn base_name(path: &str) -> &str {
         Some(i) => &path[i + 1..],
         None => path,
     }
+}
+
+fn set_opfs_priv(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+    val: Local<'_, v8::Value>,
+) {
+    let pk = super::v8_util::priv_key(scope, key);
+    let _ = obj.set_private(scope, pk, val);
+}
+
+fn get_opfs_priv<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let pk = super::v8_util::priv_key(scope, key);
+    if obj.has_private(scope, pk) != Some(true) {
+        return None;
+    }
+    obj.get_private(scope, pk)
 }
 
 fn mint_handle<'s>(
@@ -127,34 +159,10 @@ fn mint_handle<'s>(
     let pv = v8_str(scope, path);
     let kv = v8_str(scope, kind);
     let nv = v8_str(scope, base_name(path));
-    let k_orig = v8_str(scope, "_opfsOrigin");
-    let k_path = v8_str(scope, "_opfsPath");
-    let k_kind = v8_str(scope, "_opfsKind");
-    let k_name = v8_str(scope, "_opfsName");
-    let _ = obj.define_own_property(
-        scope,
-        k_orig.into(),
-        ov.into(),
-        PropertyAttribute::DONT_ENUM,
-    );
-    let _ = obj.define_own_property(
-        scope,
-        k_path.into(),
-        pv.into(),
-        PropertyAttribute::DONT_ENUM,
-    );
-    let _ = obj.define_own_property(
-        scope,
-        k_kind.into(),
-        kv.into(),
-        PropertyAttribute::DONT_ENUM,
-    );
-    let _ = obj.define_own_property(
-        scope,
-        k_name.into(),
-        nv.into(),
-        PropertyAttribute::DONT_ENUM,
-    );
+    set_opfs_priv(scope, obj, "diting:opfs_origin", ov.into());
+    set_opfs_priv(scope, obj, "diting:opfs_path", pv.into());
+    set_opfs_priv(scope, obj, "diting:opfs_kind", kv.into());
+    set_opfs_priv(scope, obj, "diting:opfs_name", nv.into());
     Some(obj)
 }
 
@@ -173,20 +181,28 @@ pub(crate) fn mint_opfs_handle_value<'s>(
     mint_handle(scope, global, proto_name, origin, path, kind).map(Into::into)
 }
 
+pub(crate) fn read_opfs_handle_meta(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<(String, String, String)> {
+    let origin = get_opfs_priv(scope, obj, "diting:opfs_origin")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    let path = get_opfs_priv(scope, obj, "diting:opfs_path")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    let kind = get_opfs_priv(scope, obj, "diting:opfs_kind")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    Some((origin, path, kind))
+}
+
 pub(crate) fn try_clone_opfs_handle<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let origin = get_prop(scope, obj, "_opfsOrigin")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))?;
-    let path = get_prop(scope, obj, "_opfsPath")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))?;
-    let kind = get_prop(scope, obj, "_opfsKind")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))?;
+    let (origin, path, kind) = read_opfs_handle_meta(scope, obj)?;
     mint_opfs_handle_value(scope, global, &origin, &path, &kind)
 }
 
@@ -194,16 +210,7 @@ fn handle_meta(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<(String, String, String)> {
-    let origin = get_prop(scope, obj, "_opfsOrigin")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))?;
-    let path = get_prop(scope, obj, "_opfsPath")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))?;
-    let kind = get_prop(scope, obj, "_opfsKind")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))?;
-    Some((origin, path, kind))
+    read_opfs_handle_meta(scope, obj)
 }
 
 fn get_dirs_files<'s>(
@@ -274,7 +281,16 @@ unsafe extern "C" fn cb_storage_get_directory(info: *const FunctionCallbackInfo)
         return;
     }
     if let Some(shared) = crate::worker_bridge::shared_opfs_of(scope) {
-        shared.ensure_origin(&origin);
+        if !shared.ensure_origin(&origin) {
+            if let Some(p) = p_reject_dom(
+                scope,
+                "OPFS origin storage quota exceeded.",
+                "QuotaExceededError",
+            ) {
+                rv.set(p);
+            }
+            return;
+        }
     } else if let Some(roots) = get_opfs_root_slot(scope, global, slot) {
         let _ = origin_store(scope, roots, &origin);
     }
@@ -298,7 +314,7 @@ unsafe extern "C" fn cb_fs_handle_kind(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    if let Some(v) = get_prop(scope, args.this(), "_opfsKind") {
+    if let Some(v) = get_opfs_priv(scope, args.this(), "diting:opfs_kind") {
         rv.set(v);
     }
 }
@@ -309,7 +325,7 @@ unsafe extern "C" fn cb_fs_handle_name(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    if let Some(v) = get_prop(scope, args.this(), "_opfsName") {
+    if let Some(v) = get_opfs_priv(scope, args.this(), "diting:opfs_name") {
         rv.set(v);
     }
 }
@@ -436,7 +452,16 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                 .ok()
                 .and_then(|o| get_prop(scope, o, "create"))
                 .is_some_and(|v| v.boolean_value(scope));
-            let target = join_path(&dir_path, &name);
+            let Some(target) = join_path(&dir_path, &name) else {
+                if let Some(p) = p_reject_dom(
+                    scope,
+                    "OPFS path length exceeds limit.",
+                    "QuotaExceededError",
+                ) {
+                    rv.set(p);
+                }
+                return;
+            };
             let (is_dir, is_file) = if let Some(ref shared) = shared_opt {
                 shared
                     .with_origin_read(&origin, |d| {
@@ -471,10 +496,36 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                         return;
                     }
                     if let Some(ref shared) = shared_opt {
-                        shared.with_origin_write(&origin, |d| {
-                            d.dirs.insert(target.clone());
-                        });
+                        match shared.with_origin_write(&origin, |d| d.insert_dir(target.clone())) {
+                            Some(Ok(())) => {}
+                            Some(Err(msg)) => {
+                                if let Some(p) = p_reject_dom(scope, msg, "QuotaExceededError") {
+                                    rv.set(p);
+                                }
+                                return;
+                            }
+                            None => {
+                                if let Some(p) = p_reject_dom(
+                                    scope,
+                                    "OPFS origin storage quota exceeded.",
+                                    "QuotaExceededError",
+                                ) {
+                                    rv.set(p);
+                                }
+                                return;
+                            }
+                        }
                     } else if let Some((dirs, _)) = local_df {
+                        if dirs.size() >= crate::worker_bridge::MAX_OPFS_DIRS_PER_ORIGIN {
+                            if let Some(p) = p_reject_dom(
+                                scope,
+                                "OPFS directory quota exceeded.",
+                                "QuotaExceededError",
+                            ) {
+                                rv.set(p);
+                            }
+                            return;
+                        }
                         let tv = v8_str(scope, &target);
                         let _ = dirs.add(scope, tv.into());
                     }
@@ -510,10 +561,38 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                         return;
                     }
                     if let Some(ref shared) = shared_opt {
-                        shared.with_origin_write(&origin, |d| {
-                            d.files.insert(target.clone(), std::sync::Arc::from([]));
-                        });
+                        match shared.with_origin_write(&origin, |d| {
+                            d.insert_file(target.clone(), std::sync::Arc::from([]))
+                        }) {
+                            Some(Ok(())) => {}
+                            Some(Err(msg)) => {
+                                if let Some(p) = p_reject_dom(scope, msg, "QuotaExceededError") {
+                                    rv.set(p);
+                                }
+                                return;
+                            }
+                            None => {
+                                if let Some(p) = p_reject_dom(
+                                    scope,
+                                    "OPFS origin storage quota exceeded.",
+                                    "QuotaExceededError",
+                                ) {
+                                    rv.set(p);
+                                }
+                                return;
+                            }
+                        }
                     } else if let Some((_, files)) = local_df {
+                        if files.size() >= crate::worker_bridge::MAX_OPFS_FILES_PER_ORIGIN {
+                            if let Some(p) = p_reject_dom(
+                                scope,
+                                "OPFS file count quota exceeded.",
+                                "QuotaExceededError",
+                            ) {
+                                rv.set(p);
+                            }
+                            return;
+                        }
                         let tv = v8_str(scope, &target);
                         if let Some(empty) = v8_u8_from_slice(scope, &[]) {
                             let _ = files.set(scope, tv.into(), empty.into());
@@ -549,10 +628,15 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                 .ok()
                 .and_then(|o| get_prop(scope, o, "recursive"))
                 .is_some_and(|v| v.boolean_value(scope));
-            let target = join_path(&dir_path, &name);
+            let Some(target) = join_path(&dir_path, &name) else {
+                if let Some(p) = p_reject_dom(scope, "Entry not found.", "NotFoundError") {
+                    rv.set(p);
+                }
+                return;
+            };
             if let Some(ref shared) = shared_opt {
                 let outcome = shared.with_origin_write(&origin, |d| {
-                    if d.files.remove(&target).is_some() {
+                    if d.remove_file(&target) {
                         return Ok(());
                     }
                     if !d.dirs.contains(&target) {
@@ -567,8 +651,7 @@ unsafe extern "C" fn cb_fs_dir_method(info: *const FunctionCallbackInfo) {
                             "InvalidModificationError",
                         ));
                     }
-                    d.files.retain(|k, _| !k.starts_with(&prefix));
-                    d.dirs.retain(|k| k != &target && !k.starts_with(&prefix));
+                    d.remove_subtree(&target, &prefix);
                     Ok(())
                 });
                 match outcome {
@@ -921,14 +1004,13 @@ unsafe extern "C" fn cb_fs_file_method(info: *const FunctionCallbackInfo) {
         let z = v8::Integer::new(scope, 0);
         let fls = v8::Boolean::new(scope, false);
         for (k, v) in [
-            ("_opfsOrigin", ov.into()),
-            ("_opfsPath", pv.into()),
-            ("_opfsBuf", u8_buf.into()),
-            ("_opfsPos", z.into()),
-            ("_opfsClosed", fls.into()),
+            ("diting:opfs_origin", ov.into()),
+            ("diting:opfs_path", pv.into()),
+            ("diting:opfs_buf", u8_buf.into()),
+            ("diting:opfs_pos", z.into()),
+            ("diting:opfs_closed", fls.into()),
         ] {
-            let kv = v8_str(scope, k);
-            let _ = w.define_own_property(scope, kv.into(), v, PropertyAttribute::DONT_ENUM);
+            set_opfs_priv(scope, w, k, v);
         }
         if let Some(p) = p_resolve(scope, w.into()) {
             rv.set(p);
@@ -962,7 +1044,15 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
     };
     let (slot, op) = (packed >> 4, packed & 15);
     let global = scope.get_current_context().global(scope);
-    if get_prop(scope, this, "_opfsClosed").is_some_and(|v| v.boolean_value(scope)) {
+    if get_opfs_priv(scope, this, "diting:opfs_origin").is_none() {
+        let msg = v8_str(scope, "Invalid FileSystemWritableFileStream.");
+        let err = v8::Exception::type_error(scope, msg);
+        if let Some(p) = p_reject(scope, err) {
+            rv.set(p);
+        }
+        return;
+    }
+    if get_opfs_priv(scope, this, "diting:opfs_closed").is_some_and(|v| v.boolean_value(scope)) {
         let msg = v8_str(scope, "Writable stream is closed.");
         let err = v8::Exception::type_error(scope, msg);
         if let Some(p) = p_reject(scope, err) {
@@ -970,10 +1060,10 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let mut buf = get_prop(scope, this, "_opfsBuf")
+    let mut buf = get_opfs_priv(scope, this, "diting:opfs_buf")
         .and_then(|v| u8_bytes_from_v8(scope, v))
         .unwrap_or_default();
-    let mut pos = get_prop(scope, this, "_opfsPos")
+    let mut pos = get_opfs_priv(scope, this, "diting:opfs_pos")
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0) as usize;
 
@@ -1058,10 +1148,10 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
                 }
             }
             if let Some(u8_buf) = v8_u8_from_slice(scope, &buf) {
-                set_prop(scope, this, "_opfsBuf", u8_buf.into());
+                set_opfs_priv(scope, this, "diting:opfs_buf", u8_buf.into());
             }
             let pv = v8::Integer::new_from_unsigned(scope, pos as u32);
-            set_prop(scope, this, "_opfsPos", pv.into());
+            set_opfs_priv(scope, this, "diting:opfs_pos", pv.into());
             let undef = v8::undefined(scope);
             if let Some(p) = p_resolve(scope, undef.into()) {
                 rv.set(p);
@@ -1071,7 +1161,7 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
             // seek(position)
             let new_pos = args.get(0).uint32_value(scope).unwrap_or(0);
             let pv = v8::Integer::new_from_unsigned(scope, new_pos);
-            set_prop(scope, this, "_opfsPos", pv.into());
+            set_opfs_priv(scope, this, "diting:opfs_pos", pv.into());
             let undef = v8::undefined(scope);
             if let Some(p) = p_resolve(scope, undef.into()) {
                 rv.set(p);
@@ -1097,10 +1187,10 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
                 pos = sz;
             }
             if let Some(u8_buf) = v8_u8_from_slice(scope, &buf) {
-                set_prop(scope, this, "_opfsBuf", u8_buf.into());
+                set_opfs_priv(scope, this, "diting:opfs_buf", u8_buf.into());
             }
             let pv = v8::Integer::new_from_unsigned(scope, pos as u32);
-            set_prop(scope, this, "_opfsPos", pv.into());
+            set_opfs_priv(scope, this, "diting:opfs_pos", pv.into());
             let undef = v8::undefined(scope);
             if let Some(p) = p_resolve(scope, undef.into()) {
                 rv.set(p);
@@ -1109,18 +1199,34 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
         3 => {
             // close(): commit atomically to origin store
             let tru = v8::Boolean::new(scope, true);
-            set_prop(scope, this, "_opfsClosed", tru.into());
-            let origin = get_prop(scope, this, "_opfsOrigin")
+            set_opfs_priv(scope, this, "diting:opfs_closed", tru.into());
+            let origin = get_opfs_priv(scope, this, "diting:opfs_origin")
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let path = get_prop(scope, this, "_opfsPath")
+            let path = get_opfs_priv(scope, this, "diting:opfs_path")
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
             if let Some(shared) = crate::worker_bridge::shared_opfs_of(scope) {
                 let arc_buf: std::sync::Arc<[u8]> = buf.into();
-                shared.with_origin_write(&origin, |d| {
-                    d.files.insert(path.clone(), arc_buf);
-                });
+                match shared.with_origin_write(&origin, |d| d.insert_file(path.clone(), arc_buf)) {
+                    Some(Ok(())) => {}
+                    Some(Err(msg)) => {
+                        if let Some(p) = p_reject_dom(scope, msg, "QuotaExceededError") {
+                            rv.set(p);
+                        }
+                        return;
+                    }
+                    None => {
+                        if let Some(p) = p_reject_dom(
+                            scope,
+                            "OPFS origin storage quota exceeded.",
+                            "QuotaExceededError",
+                        ) {
+                            rv.set(p);
+                        }
+                        return;
+                    }
+                }
             } else if let Some(roots) = get_opfs_root_slot(scope, global, slot) {
                 let st = origin_store(scope, roots, &origin);
                 if let Some((_, files)) = get_dirs_files(scope, st) {
@@ -1137,7 +1243,7 @@ unsafe extern "C" fn cb_fs_writable_method(info: *const FunctionCallbackInfo) {
         }
         4 => {
             let tru = v8::Boolean::new(scope, true);
-            set_prop(scope, this, "_opfsClosed", tru.into());
+            set_opfs_priv(scope, this, "diting:opfs_closed", tru.into());
             let undef = v8::undefined(scope);
             if let Some(p) = p_resolve(scope, undef.into()) {
                 rv.set(p);

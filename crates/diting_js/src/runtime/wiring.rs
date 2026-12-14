@@ -104,10 +104,15 @@ impl JsRuntime {
 
     pub fn set_url(&self, url: &str) {
         self.state.borrow().document.set_url(url);
+        self.module_loader.set_base_url(url);
     }
 
     pub fn attach_document(&self, document: std::rc::Rc<crate::Document>) {
+        let doc_url = document.url();
         self.state.borrow_mut().document = document;
+        if !doc_url.is_empty() {
+            self.module_loader.set_base_url(&doc_url);
+        }
     }
 
     pub fn adopt_layout_policy(&self, policy: crate::LayoutPolicy) {

@@ -341,6 +341,52 @@ where
     }
 }
 
+/// Redact userinfo (`user:pass@`) from a proxy URL before placing it in logs or
+/// error strings, preserving scheme, host, and port for diagnostics.
+pub(crate) fn redact_proxy_url(raw: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(raw) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            let _ = parsed.set_password(None);
+            return parsed.to_string();
+        }
+        return raw.to_string();
+    }
+    if let Some(scheme_end) = raw.find("://") {
+        let after_scheme = &raw[scheme_end + 3..];
+        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!(
+                "{}***@{}",
+                &raw[..scheme_end + 3],
+                &after_scheme[at_pos + 1..]
+            );
+        }
+    }
+    raw.to_string()
+}
+
+fn scrub_proxy_secret(mut text: String, raw_proxy: Option<&str>) -> String {
+    let Some(proxy) = raw_proxy else {
+        return text;
+    };
+    let redacted = redact_proxy_url(proxy);
+    if redacted != proxy {
+        if text.contains(proxy) {
+            text = text.replace(proxy, &redacted);
+        }
+        if let Ok(parsed) = Url::parse(proxy) {
+            if let Some(pw) = parsed.password().filter(|p| !p.is_empty()) {
+                if text.contains(pw) {
+                    text = text.replace(pw, "***");
+                }
+            }
+        }
+    }
+    text
+}
+
 /// Whether a connect-phase failure qualifies for a single 1-second retry.
 pub(crate) fn should_retry_connect(
     err: &diting_wire::Error,
@@ -348,6 +394,9 @@ pub(crate) fn should_retry_connect(
     has_backup: bool,
     method: &Method,
 ) -> bool {
+    if crate::client::is_ssrf_error(err) {
+        return false;
+    }
     (err.is_connect() || err.is_proxy_connect())
         && !connect_retried
         // A hedged/failover hop already tried the other leg.
@@ -356,7 +405,8 @@ pub(crate) fn should_retry_connect(
 }
 
 /// Format a transport error, naming an unreachable configured upstream proxy
-/// instead of blaming the target URL (obscura#491).
+/// instead of blaming the target URL (obscura#491) while redacting any proxy
+/// credentials.
 pub(crate) fn transport_error(
     err: &diting_wire::Error,
     kind: crate::NetFailure,
@@ -364,23 +414,21 @@ pub(crate) fn transport_error(
     proxy_url: Option<&str>,
     include_source: bool,
 ) -> NetError {
-    let unreachable = err.is_connect() || err.is_proxy_connect();
-    match (proxy_url, unreachable) {
-        (Some(proxy), true) => NetError::Transport {
-            kind,
-            message: format!(
-                "upstream proxy {} unreachable while fetching {}: {} — unset DITING_PROXY to connect directly",
-                proxy, current_url, err
-            ),
-        },
-        _ if include_source => NetError::Transport {
-            kind,
-            message: format!("{}: {} (source: {:?})", current_url, err, err.source()),
-        },
-        _ => NetError::Transport {
-            kind,
-            message: format!("{}: {}", current_url, err),
-        },
+    let unreachable =
+        (err.is_connect() || err.is_proxy_connect()) && !crate::client::is_ssrf_error(err);
+    let raw_msg = match (proxy_url, unreachable) {
+        (Some(proxy), true) => format!(
+            "upstream proxy {} unreachable while fetching {}: {} — unset DITING_PROXY to connect directly",
+            redact_proxy_url(proxy),
+            current_url,
+            err
+        ),
+        _ if include_source => format!("{}: {} (source: {:?})", current_url, err, err.source()),
+        _ => format!("{}: {}", current_url, err),
+    };
+    NetError::Transport {
+        kind,
+        message: scrub_proxy_secret(raw_msg, proxy_url),
     }
 }
 

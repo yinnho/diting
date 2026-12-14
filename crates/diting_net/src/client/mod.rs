@@ -37,7 +37,10 @@ pub use policy::{
 };
 
 pub use crate::chrome_headers::derive_client_hints;
-pub use ssrf::{forbidden_after_dns, is_forbidden_base, is_forbidden_ip, SsrfGuardResolver};
+pub use ssrf::{
+    forbidden_after_dns, is_forbidden_base, is_forbidden_ip, is_ssrf_error, SsrfBlockedError,
+    SsrfGuardResolver,
+};
 
 /// The international Accept-Language a leg advertises when the route or the
 /// variant table says so (the geo-variant class, LexBench challenge
@@ -427,141 +430,12 @@ impl HttpClient {
         self.offline.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn base_builder(&self) -> diting_wire::ClientBuilder {
+    pub(super) fn base_builder(&self) -> diting_wire::ClientBuilder {
         if self.emulate_chrome {
             crate::chrome_client_builder()
         } else {
             client_builder_no_env_proxy()
         }
-    }
-
-    /// The option set every plain (non-stealth) client shares — see
-    /// [`tuned_builder`] (module level, also the shared-pool recipe).
-    async fn get_client(&self) -> &Client {
-        &**self
-            .client
-            .get_or_init(|| async {
-                // Shared-pool fast path (DITING_SHARED_POOL): the previous
-                // /fetch already paid this proxy's CONNECT + TLS — ride it.
-                if !self.fresh_pool {
-                    if let Some(shared) = shared_pool::shared_client(
-                        shared_pool::Flavor::Proxied(self.proxy_url.clone().unwrap_or_default()),
-                        self.emulate_chrome,
-                    ) {
-                        return shared;
-                    }
-                }
-                let mut builder = tuned_builder(self.base_builder());
-                // No manual Accept-Encoding header: with the gzip/brotli/
-                // deflate/zstd features the client advertises and decodes on
-                // its own, by the RESPONSE's Content-Encoding (pinned by
-                // render.rs's unconditional-gzip fixture test), so Aliyun
-                // Tengine fronts that compress unrequested still decode. A
-                // manual Accept-Encoding disables the auto-decode and raw
-                // gzip then reaches the HTML parser.
-
-                if let Some(ref proxy) = self.proxy_url {
-                    if let Ok(p) = diting_wire::Proxy::all(proxy.as_str()) {
-                        builder = builder.proxy(p);
-                    }
-                }
-
-                Arc::new(builder.build().expect("failed to build HTTP client"))
-            })
-            .await
-    }
-
-    /// Build (once) a direct-connect client with no upstream proxy.
-    async fn get_direct_client(&self) -> &Client {
-        &**self
-            .direct_client
-            .get_or_init(|| async {
-                if !self.fresh_pool {
-                    if let Some(shared) = shared_pool::shared_client(
-                        shared_pool::Flavor::Direct {
-                            ssrf_private: self.allow_private_network,
-                        },
-                        self.emulate_chrome,
-                    ) {
-                        return shared;
-                    }
-                }
-                // SSRF guard: reject hostnames that resolve to a
-                // private/loopback IP at connect time (replaces the old
-                // TOCTOU pre-resolution check). Only on the direct client —
-                // with a proxy, the proxy resolves target DNS and the only
-                // local lookup is the proxy host itself, which is often
-                // deliberately a loopback address (e.g. socks5://127.0.0.1).
-                Arc::new(
-                    tuned_builder(self.base_builder())
-                        .dns_resolver(Arc::new(SsrfGuardResolver::new(Arc::new(
-                            std::sync::atomic::AtomicBool::new(self.allow_private_network),
-                        ))))
-                        .build()
-                        .expect("failed to build direct HTTP client"),
-                )
-            })
-            .await
-    }
-
-    /// Pick the client for this request. An explicitly configured proxy
-    /// (`context proxy_url`) routes ALL traffic — that is the operator's
-    /// opt-in. Without one, requests go direct except known-blocked domains
-    /// (the same list /fetch and download honor), which ride
-    /// `DITING_PROXY` when set. That per-request fallback is what keeps
-    /// page/session/CDP navigations working on the CN boundary: a session
-    /// created without use_proxy used to hard-fail on wikipedia while /fetch
-    /// succeeded for the same origin.
-    async fn get_insecure_client(&self) -> &Client {
-        &**self
-            .insecure_client
-            .get_or_init(|| async {
-                let mut builder = tuned_builder(self.base_builder()).tls_cert_verification(false);
-                if let Some(ref proxy) = self.proxy_url {
-                    if let Ok(p) = diting_wire::Proxy::all(proxy.as_str()) {
-                        builder = builder.proxy(p);
-                    }
-                } else {
-                    builder = builder.dns_resolver(Arc::new(SsrfGuardResolver::new(Arc::new(
-                        std::sync::atomic::AtomicBool::new(self.allow_private_network),
-                    ))));
-                }
-                Arc::new(
-                    builder
-                        .build()
-                        .expect("failed to build insecure HTTP client"),
-                )
-            })
-            .await
-    }
-
-    async fn get_client_for(&self, url: &Url) -> (&Client, bool) {
-        if self
-            .ignore_cert_errors
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return (self.get_insecure_client().await, self.proxy_url.is_some());
-        }
-        if self.proxy_url.is_some() {
-            return (self.get_client().await, true);
-        }
-        if let Some(c) = self.get_auto_proxy_client(url).await {
-            return (c, true);
-        }
-        (self.get_direct_client().await, false)
-    }
-
-    /// Proxied client for known-blocked domains, built once from
-    /// `DITING_PROXY`. `None` when the domain isn't listed or no proxy
-    /// is configured — callers fall through to the direct client.
-    ///
-    /// Like `get_client`, no SSRF DNS resolver here: with a proxy the target
-    /// resolves at the proxy, and the proxy host itself is often loopback.
-    async fn get_auto_proxy_client(&self, url: &Url) -> Option<&Client> {
-        if !diting_env::env_knobs::should_auto_proxy(url.as_str()) {
-            return None;
-        }
-        self.get_auto_proxy_client_raw().await
     }
 
     /// Read-only accessor for the proxy URL the client was configured with
@@ -874,6 +748,8 @@ impl HttpClient {
         // body itself is a borrow of the caller's buffer.
         let mut body_override: Option<Vec<u8>> = None;
         let mut redirect_pinned_proxy = false;
+        let mut ever_cross_origin = false;
+        let mut tainted_origin = false;
         for _redirect_count in 0..max_redirects {
             // Route picked up front: the via-proxy flag also drives the
             // route-following Accept-Language below.
@@ -972,7 +848,11 @@ impl HttpClient {
                         && method != Method::HEAD
                         && !headers.contains_key(diting_wire::header::ORIGIN)
                     {
-                        let origin_value = source.origin().ascii_serialization();
+                        let origin_value = if tainted_origin {
+                            "null".to_string()
+                        } else {
+                            source.origin().ascii_serialization()
+                        };
                         if let Ok(v) = HeaderValue::from_str(&origin_value) {
                             headers.insert(diting_wire::header::ORIGIN, v);
                         }
@@ -999,8 +879,19 @@ impl HttpClient {
             // CORS subresources (`<script type="module">`, `<script crossorigin>`,
             // `<link rel="stylesheet" crossorigin>`): cross-origin hops carry
             // `Origin`, omitting cookies unless `use-credentials` was requested.
-            let cors_hop =
-                metadata::cross_origin_cors(resource_type, initiator.as_ref(), &current_url);
+            if initiator
+                .as_ref()
+                .is_some_and(|i| i.origin() != current_url.origin())
+            {
+                ever_cross_origin = true;
+            }
+            let cors_hop = metadata::cross_origin_cors_hop(
+                resource_type,
+                initiator.as_ref(),
+                &current_url,
+                tainted_origin,
+                ever_cross_origin,
+            );
             if let Some((origin, _)) = &cors_hop {
                 if let Ok(v) = HeaderValue::from_str(origin) {
                     headers.insert(diting_wire::header::ORIGIN, v);
@@ -1281,7 +1172,7 @@ impl HttpClient {
                 resp.headers(),
                 &current_url,
                 &cookie_ctx,
-                true,
+                !omit_cookies,
             );
 
             let response_headers = crate::collect_response_headers(resp.headers());
@@ -1327,6 +1218,13 @@ impl HttpClient {
                         .map(|b| String::from_utf8_lossy(b).into_owned());
                 }
                 redirect_pinned_proxy |= actual_via_proxy;
+                if current_url.origin() != redirect.next_url.origin()
+                    && initiator
+                        .as_ref()
+                        .is_some_and(|i| i.origin() != current_url.origin())
+                {
+                    tainted_origin = true;
+                }
                 current_url = redirect.next_url;
                 if redirect.downgrade_to_get {
                     method = Method::GET;

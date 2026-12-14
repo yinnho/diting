@@ -151,11 +151,17 @@ pub(super) fn worker_source_for<'s>(
                 .map(|u| u.origin().ascii_serialization())
                 .unwrap_or_default()
         };
-        if !caller_origin.is_empty() && caller_origin != "null" && blob_origin != caller_origin {
+        if !caller_origin.is_empty() && blob_origin != caller_origin {
             let r = make_source_res(scope, null_v, null_v, null_v);
             return promise_resolve(scope, global, r.into());
         }
-        if let Some(entry) = crate::worker_bridge::blob_registry_get(scope, &url) {
+        let (_, caller_part) = super::worker_d1m::context_partition_key(scope, global);
+        if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+            scope,
+            &url,
+            &caller_origin,
+            &caller_part,
+        ) {
             let text_s = String::from_utf8_lossy(&entry.bytes);
             let text_v = v8_str(scope, &text_s);
             let r = make_source_res(scope, text_v.into(), null_v, null_v);

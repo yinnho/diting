@@ -1278,7 +1278,13 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
     {
-        let blob = if let Some(entry) = crate::worker_bridge::blob_registry_get(scope, &url) {
+        let (caller_origin, caller_part) = super::worker_d1m::context_partition_key(scope, global);
+        let blob = if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+            scope,
+            &url,
+            &caller_origin,
+            &caller_part,
+        ) {
             let b_obj = v8::Object::new(scope);
             let ab = v8::ArrayBuffer::new(scope, entry.bytes.len());
             if !entry.bytes.is_empty() {

@@ -410,8 +410,10 @@ pub(crate) fn note_inflight_register<'s>(
         .get_index(scope, ST_INFLIGHT)
         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
     {
-        let sv = v8_str(scope, scope_str);
-        let _ = inf.add(scope, sv.into());
+        if inf.size() < 128 {
+            let sv = v8_str(scope, scope_str);
+            let _ = inf.add(scope, sv.into());
+        }
     }
 }
 
@@ -455,7 +457,9 @@ pub(crate) fn sw_ready_promise<'s>(
             .get_index(scope, ST_READY_WAITERS)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
-            waiters.set_index(scope, waiters.length(), res_fn.into());
+            if waiters.length() < 1024 {
+                waiters.set_index(scope, waiters.length(), res_fn.into());
+            }
         }
         return Some(p);
     }
@@ -465,7 +469,9 @@ pub(crate) fn sw_ready_promise<'s>(
             .get_index(scope, ST_READY_WAITERS)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
-            waiters.set_index(scope, waiters.length(), res_fn.into());
+            if waiters.length() < 1024 {
+                waiters.set_index(scope, waiters.length(), res_fn.into());
+            }
         }
         return Some(p);
     }
@@ -838,7 +844,9 @@ unsafe extern "C" fn cb_sw_wself_fn(info: *const FunctionCallbackInfo) {
                         return;
                     }
                 }
-                list.set_index(scope, list.length(), cb);
+                if list.length() < 1024 {
+                    list.set_index(scope, list.length(), cb);
+                }
             } else {
                 let fresh = v8::Array::new(scope, 0);
                 let mut idx = 0u32;
@@ -980,12 +988,17 @@ unsafe extern "C" fn cb_sw_clients_fn(info: *const FunctionCallbackInfo) {
         }
         2 => {
             let want = args.get(0).to_rust_string_lossy(scope);
-            let (doc_href, _) = doc_href_and_origin(scope, global);
-            let val: Local<v8::Value> = if want == "client-document-1" {
-                make_sw_client_obj(scope, global, entry, &doc_href).into()
-            } else {
-                v8::undefined(scope).into()
-            };
+            let (doc_href, doc_origin) = doc_href_and_origin(scope, global);
+            let sc = entry
+                .get_index(scope, RE_SCOPE)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let val: Local<v8::Value> =
+                if want == "client-document-1" && url_origin(scope, global, &sc) == doc_origin {
+                    make_sw_client_obj(scope, global, entry, &doc_href).into()
+                } else {
+                    v8::undefined(scope).into()
+                };
             if let Some(resolver) = v8::PromiseResolver::new(scope) {
                 let _ = resolver.resolve(scope, val);
                 rv.set(resolver.get_promise(scope).into());
@@ -1030,7 +1043,8 @@ fn boot_service_worker<'s>(
     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     .unwrap_or_else(|| v8::Object::new(scope));
 
-    let listeners = v8::Object::new(scope);
+    let null_proto = v8::null(scope);
+    let listeners = v8::Object::with_prototype_and_properties(scope, null_proto.into(), &[], &[]);
     def_own_val(scope, wself, "_swListeners", listeners.into(), false);
 
     let f_add = mk_ctx_fn(
@@ -1206,6 +1220,9 @@ unsafe extern "C" fn cb_sw_wait_until(info: *const FunctionCallbackInfo) {
     let Ok(wait_arr) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
+    if wait_arr.length() >= 256 {
+        return;
+    }
     if let Some(pctor) =
         get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {

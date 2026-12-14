@@ -1,13 +1,44 @@
 //! SSRF deny-set + the DNS-resolver guard — split from the module root
 //! (god-file ratchet). One coherent topic: which IPs the engine must never
 //! dial, and the resolver that enforces it at connect time.
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use diting_wire::dns::{Addrs, Name, Resolve, Resolving};
 
 use super::policy::{env_allows_private_network, scoped_allow_network};
+
+/// Typed error raised by [`SsrfGuardResolver`] when DNS resolution returns a
+/// forbidden address. Walking an error's `source()` chain with
+/// [`is_ssrf_error`] lets retry/failover layers distinguish an intentional SSRF
+/// policy block from transient transport/connect failures (so an SSRF denial
+/// never fails over to an unguarded auto-proxy leg or retries after 1s).
+#[derive(Debug)]
+pub struct SsrfBlockedError(pub String);
+
+impl fmt::Display for SsrfBlockedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SsrfBlockedError {}
+
+/// True when `err` or any error in its `source()` chain is an
+/// [`SsrfBlockedError`].
+pub fn is_ssrf_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.downcast_ref::<SsrfBlockedError>().is_some() {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
 
 /// True when `ip` must never be the target of an outbound request from the
 /// engine, UNLESS a scoped allow-network entry (`--allow-network` /
@@ -78,8 +109,20 @@ pub fn is_forbidden_base(ip: IpAddr) -> bool {
                 return true;
             }
             let seg = v6.segments();
-            // 2001:db8::/32 documentation, ::/96-adjacent discard (100::/64).
+            // fec0::/10 deprecated site-local (RFC 3879).
+            if (seg[0] & 0xffc0) == 0xfec0 {
+                return true;
+            }
+            // 64:ff9b:1::/48 local-use NAT64 private translation prefix (RFC 8215).
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                return true;
+            }
+            // 2001:db8::/32 documentation, 2001:2::/48 benchmarking (RFC 5180),
+            // and 100::/64 discard-only (RFC 6666).
             if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+                return true;
+            }
+            if seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0 {
                 return true;
             }
             if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
@@ -136,10 +179,18 @@ fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
             seg[2] as u8,
         ));
     }
-    // NAT64 prefixes 64:ff9b::/96 (well-known, RFC 6052) and 64:ff9b:1::/48
-    // (local-use, RFC 8215) — in both the embedded v4 is the low 32 bits, so
-    // one prefix pair check covers both forms.
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052). (Local-use 64:ff9b:1::/48
+    // is blocked unconditionally above as a private prefix.)
     if seg[0] == 0x0064 && seg[1] == 0xff9b {
+        return Some(std::net::Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            seg[6] as u8,
+            (seg[7] >> 8) as u8,
+            seg[7] as u8,
+        ));
+    }
+    // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765 SIIT, ::ffff:0:0:0/96).
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0 {
         return Some(std::net::Ipv4Addr::new(
             (seg[6] >> 8) as u8,
             seg[6] as u8,
@@ -256,10 +307,19 @@ impl Resolve for SsrfGuardResolver {
         let allow = self.allow_flag.load(Ordering::Relaxed) || env_allows_private_network();
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
-                .collect();
+            let addrs: Vec<SocketAddr> = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("DNS resolution timed out for '{host}'"),
+                ))
+            })?
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+            .collect();
             if !allow {
                 let mut bad = None;
                 for sa in &addrs {
@@ -269,13 +329,14 @@ impl Resolve for SsrfGuardResolver {
                     }
                 }
                 if let Some(bad) = bad {
-                    return Err(format!(
-                        "SSRF blocked: '{}' resolves to forbidden address {}{}",
-                        host,
-                        bad.ip(),
-                        super::policy::PRIVATE_NETWORK_HINT
-                    )
-                    .into());
+                    let err: Box<dyn std::error::Error + Send + Sync> =
+                        Box::new(SsrfBlockedError(format!(
+                            "SSRF blocked: '{}' resolves to forbidden address {}{}",
+                            host,
+                            bad.ip(),
+                            super::policy::PRIVATE_NETWORK_HINT
+                        )));
+                    return Err(err);
                 }
             }
             let iter: Addrs = Box::new(addrs.into_iter());

@@ -411,8 +411,17 @@ pub(super) fn apply_local_xhr(
     let mut ctype = String::new();
     {
         v8::tc_scope!(let tc, scope);
-        if url.starts_with("blob:") {
-            if let Some(entry) = crate::worker_bridge::blob_registry_get(tc, url) {
+        if url
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
+        {
+            let (caller_origin, caller_part) = super::worker_d1m::context_partition_key(tc, global);
+            if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+                tc,
+                url,
+                &caller_origin,
+                &caller_part,
+            ) {
                 let ab = v8::ArrayBuffer::new(tc, entry.bytes.len());
                 if !entry.bytes.is_empty() {
                     let store = ab.get_backing_store();

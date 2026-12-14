@@ -751,10 +751,20 @@ pub(super) fn build_worker_surface<'s>(
     set_prop(scope, surf, "navigator", wnav.into());
 
     // W3C Service Workers §5.4 (`WindowOrWorkerGlobalScope.caches`): expose the
-    // origin's real `CacheStorage` implementation inside workers instead of a
-    // rejecting stub so PWA/Workbox/Angular service workers can use `caches.open`.
-    if let Some(g_caches) = get_prop(scope, global, "caches").filter(|v| v.is_object()) {
-        set_prop(scope, surf, "caches", g_caches);
+    // origin's real `CacheStorage` implementation inside non-opaque workers so
+    // PWA/Workbox/Angular service workers can use `caches.open`. Opaque
+    // (`data:`) workers must NOT inherit the parent page's `caches`.
+    if resolved_origin != "null" {
+        if let Some(g_caches) = get_prop(scope, global, "caches").filter(|v| v.is_object()) {
+            set_prop(scope, surf, "caches", g_caches);
+        } else {
+            let caches = v8::Object::new(scope);
+            let f_open = mk_fn(scope, cb_surface_fn, "open", 0, 2);
+            let f_keys = mk_fn(scope, cb_surface_fn, "keys", 0, 3);
+            set_prop(scope, caches, "open", f_open.into());
+            set_prop(scope, caches, "keys", f_keys.into());
+            set_prop(scope, surf, "caches", caches.into());
+        }
     } else {
         let caches = v8::Object::new(scope);
         let f_open = mk_fn(scope, cb_surface_fn, "open", 0, 2);
@@ -1028,7 +1038,13 @@ fn load_import_script_sync<'s>(
 ) -> Option<(Local<'s, v8::Value>, String)> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("blob:") {
-        if let Some(entry) = crate::worker_bridge::blob_registry_get(scope, url) {
+        let (caller_origin, caller_part) = super::worker_d1m::context_partition_key(scope, global);
+        if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+            scope,
+            url,
+            &caller_origin,
+            &caller_part,
+        ) {
             if !entry.mime.trim().is_empty() && !is_worker_js_mime(&entry.mime) {
                 return None;
             }
@@ -1302,7 +1318,14 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
             return;
         };
         let prepared_blob = if u.to_ascii_lowercase().starts_with("blob:") {
-            let snap = if let Some(entry) = crate::worker_bridge::blob_registry_get(scope, &u) {
+            let (caller_origin, caller_part) =
+                super::worker_d1m::context_partition_key(scope, global);
+            let snap = if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+                scope,
+                &u,
+                &caller_origin,
+                &caller_part,
+            ) {
                 if entry.mime.trim().is_empty() || is_worker_js_mime(&entry.mime) {
                     let s = String::from_utf8_lossy(&entry.bytes);
                     Some(v8_str(scope, &s).into())

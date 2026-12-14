@@ -92,7 +92,7 @@ fn build(flavor: Flavor, chrome: bool) -> Client {
             } else {
                 tracing::warn!(
                     "shared_pool: invalid proxy '{}' — falling back to SSRF-guarded direct client",
-                    proxy
+                    crate::pipeline::redact_proxy_url(proxy)
                 );
                 builder.dns_resolver(Arc::new(crate::client::ssrf::SsrfGuardResolver::new(
                     Arc::new(std::sync::atomic::AtomicBool::new(false)),

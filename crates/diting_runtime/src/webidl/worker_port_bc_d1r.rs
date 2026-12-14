@@ -59,7 +59,7 @@ fn attach_endpoint_to_port(
     port: Local<'_, v8::Object>,
     ep: Arc<CrossThreadPortEndpoint>,
 ) -> Option<u64> {
-    let id = with_realm_bridge(scope, |bridge| bridge.register_remote_port(ep))?;
+    let id = with_realm_bridge(scope, |bridge| bridge.register_remote_port(ep)).flatten()?;
     let pk = port_bridge_priv_key(scope);
     let id_v = v8::Number::new(scope, id as f64);
     let _ = port.set_private(scope, pk, id_v.into());
@@ -170,14 +170,20 @@ pub(crate) fn bridge_ports_for_cross_thread_transfer<'s>(
         // second end of a simultaneous `[port1, port2]` transfer).
         if let Some(existing_ep) = detach_endpoint_from_port(scope, global, port) {
             if let Ok(mut iq) = existing_ep.initial_queue.lock() {
-                iq.extend(queued);
-                if let Ok(rx) = existing_ep.rx.lock() {
-                    while let Ok(pkt) = rx.try_recv() {
-                        match pkt {
-                            CrossThreadPortPacket::Message(m) => iq.push(m),
-                            CrossThreadPortPacket::Close => {
-                                existing_ep.peer_closed.store(true, Ordering::SeqCst);
+                for m in queued {
+                    if iq.len() < crate::worker_bridge::MAX_INITIAL_PORT_QUEUE {
+                        iq.push(m);
+                    }
+                }
+                for pkt in existing_ep.drain_packets() {
+                    match pkt {
+                        CrossThreadPortPacket::Message(m) => {
+                            if iq.len() < crate::worker_bridge::MAX_INITIAL_PORT_QUEUE {
+                                iq.push(m);
                             }
+                        }
+                        CrossThreadPortPacket::Close => {
+                            existing_ep.peer_closed.store(true, Ordering::SeqCst);
                         }
                     }
                 }
@@ -192,7 +198,12 @@ pub(crate) fn bridge_ports_for_cross_thread_transfer<'s>(
         let (local_peer_ep, transferred_ep) = CrossThreadPortEndpoint::new_entangled_pair();
         if !queued.is_empty() {
             if let Ok(mut iq) = transferred_ep.initial_queue.lock() {
-                iq.extend(queued);
+                for m in queued
+                    .into_iter()
+                    .take(crate::worker_bridge::MAX_INITIAL_PORT_QUEUE)
+                {
+                    iq.push(m);
+                }
             }
         }
         let local_peer = rec
@@ -271,7 +282,7 @@ pub(super) fn try_remote_port_post_message<'s>(
         .is_some_and(|v| v.boolean_value(scope));
     if !is_closed {
         if let Some(ep) = with_realm_bridge(scope, |b| b.get_remote_port(id)).flatten() {
-            ep.send_message(payload);
+            let _ = ep.send_message(payload);
         }
     }
     true
@@ -296,10 +307,8 @@ pub fn poll_remote_ports(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     }
     let mut ready: Vec<(u64, CrossThreadPortPacket)> = Vec::new();
     for (id, ep) in endpoints {
-        if let Ok(rx) = ep.rx.lock() {
-            while let Ok(pkt) = rx.try_recv() {
-                ready.push((id, pkt));
-            }
+        for pkt in ep.drain_packets() {
+            ready.push((id, pkt));
         }
     }
     if ready.is_empty() {
@@ -419,16 +428,8 @@ pub fn poll_remote_broadcasts(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> usize {
-    let packets: Vec<BroadcastPacket> = with_realm_bridge(scope, |b| {
-        let mut list = Vec::new();
-        if let Ok(rx) = b.broadcast_ep.rx.lock() {
-            while let Ok(pkt) = rx.try_recv() {
-                list.push(pkt);
-            }
-        }
-        list
-    })
-    .unwrap_or_default();
+    let packets: Vec<BroadcastPacket> =
+        with_realm_bridge(scope, |b| b.broadcast_ep.drain_packets()).unwrap_or_default();
     if packets.is_empty() {
         return 0;
     }

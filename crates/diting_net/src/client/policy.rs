@@ -267,7 +267,11 @@ pub(crate) async fn fetch_file_url(url: &Url) -> Result<super::Response, NetErro
     let path = url
         .to_file_path()
         .map_err(|_| NetError::Network("Invalid file URL".to_string()))?;
-    let meta = tokio::fs::metadata(&path)
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| NetError::Network(format!("Failed to read file: {}", e)))?;
+    let meta = file
+        .metadata()
         .await
         .map_err(|e| NetError::Network(format!("Failed to read file: {}", e)))?;
     if !meta.is_file() {
@@ -281,9 +285,18 @@ pub(crate) async fn fetch_file_url(url: &Url) -> Result<super::Response, NetErro
             "file:// target exceeded maximum allowed size ({limit} bytes)"
         )));
     }
-    let body = tokio::fs::read(&path)
+    use tokio::io::AsyncReadExt;
+    let cap_plus_one = (limit as u64).saturating_add(1);
+    let mut body = Vec::with_capacity((meta.len() as usize).min(limit).min(256 * 1024));
+    file.take(cap_plus_one)
+        .read_to_end(&mut body)
         .await
         .map_err(|e| NetError::Network(format!("Failed to read file: {}", e)))?;
+    if body.len() > limit {
+        return Err(NetError::Network(format!(
+            "file:// target exceeded maximum allowed size ({limit} bytes)"
+        )));
+    }
 
     let mut headers = std::collections::HashMap::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {

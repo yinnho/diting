@@ -450,15 +450,38 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                 .map(|v| v.to_rust_string_lossy(scope))
                 .filter(|s| !s.is_empty());
             if let Some(loc_s) = loc {
+                const MAX_SW_REDIRECTS: i32 = 20;
+                let redir_pk = super::v8_util::priv_key(scope, "diting:sw_redir_count");
+                let cur_hops = fctx
+                    .get_index(scope, 6)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .filter(|o| o.has_private(scope, redir_pk) == Some(true))
+                    .and_then(|o| o.get_private(scope, redir_pk))
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                if cur_hops >= MAX_SW_REDIRECTS {
+                    throw_type_error(scope, "Failed to fetch");
+                    return;
+                }
                 let req_url = fctx
                     .get_index(scope, 1)
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
-                let next_url = url::Url::parse(&req_url)
-                    .ok()
+                let parsed_req = url::Url::parse(&req_url).ok();
+                let parsed_next = parsed_req
+                    .as_ref()
                     .and_then(|b| b.join(&loc_s).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| loc_s.clone());
+                    .or_else(|| url::Url::parse(&loc_s).ok());
+                let Some(next_parsed) =
+                    parsed_next.filter(|u| matches!(u.scheme(), "http" | "https"))
+                else {
+                    throw_type_error(scope, "Failed to fetch");
+                    return;
+                };
+                let cross_origin_redir = parsed_req
+                    .as_ref()
+                    .is_some_and(|r| r.origin() != next_parsed.origin());
+                let next_url = next_parsed.to_string();
                 let nuv = v8_str(scope, &next_url);
                 let orig_method = fctx
                     .get_index(scope, 5)
@@ -469,6 +492,8 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                     || (matches!(status_num, 301 | 302)
                         && orig_method.eq_ignore_ascii_case("POST"));
                 let follow_init = v8::Object::new(scope);
+                let next_hops_v = v8::Integer::new(scope, cur_hops + 1);
+                let _ = follow_init.set_private(scope, redir_pk, next_hops_v.into());
                 let next_method = if downgrade {
                     "GET"
                 } else {
@@ -502,7 +527,23 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                         if let Some(hv) =
                             get_prop(scope, orig_init, "headers").filter(|x| !x.is_undefined())
                         {
-                            set_prop(scope, follow_init, "headers", hv);
+                            if cross_origin_redir {
+                                if let Some(hctor) = get_prop(scope, global, "Headers")
+                                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                                {
+                                    v8::tc_scope!(let tc, scope);
+                                    if let Some(cloned_h) = hctor.new_instance(tc, &[hv]) {
+                                        let ak = v8_str(tc, "authorization");
+                                        let _ = call_method(tc, cloned_h, "delete", &[ak.into()]);
+                                        set_prop(tc, follow_init, "headers", cloned_h.into());
+                                    }
+                                    if tc.has_caught() {
+                                        tc.reset();
+                                    }
+                                }
+                            } else {
+                                set_prop(scope, follow_init, "headers", hv);
+                            }
                         }
                     }
                     super::v8_util::copy_fetch_internal_privs(scope, orig_init, follow_init);
@@ -935,7 +976,9 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
                 let tag = args.get(0).to_rust_string_lossy(scope);
                 if let Ok(set) = Local::<v8::Set>::try_from(state) {
                     let tv = v8_str(scope, &tag);
-                    let _ = set.add(scope, tv.into());
+                    if set.has(scope, tv.into()).unwrap_or(false) || set.size() < 256 {
+                        let _ = set.add(scope, tv.into());
+                    }
                 }
                 let u = v8::undefined(scope);
                 promise_resolve(scope, global, u.into())

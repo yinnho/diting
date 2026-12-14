@@ -311,24 +311,25 @@ impl StealthHttpClient {
             .tcp_keepalive(Duration::from_secs(30))
             .redirect(diting_wire::redirect::Policy::none());
 
-        // #247: the post-DNS SSRF gate on the direct path, shared with the
-        // plain clients. DNS is invisible to the TLS/JA3 fingerprint, so the
-        // emulation is untouched.
-        if let Some(flag) = ssrf_flag {
-            builder = builder.dns_resolver(Arc::new(crate::client::SsrfGuardResolver::new(flag)));
-        }
-
+        let mut has_proxy = false;
         if let Some(proxy) = proxy_url {
-            // Proxy::all intercepts both http and https requests. Proxy::http
-            // only catches plain http, so https sites (the common case) would
-            // bypass the proxy entirely and connect directly — which is why
-            // foreign sites behind a SOCKS5 proxy appeared unreachable. wreq's
-            // SOCKS support (behind the `socks` feature) handles socks5://
-            // URLs through either entry point.
             match diting_wire::Proxy::all(proxy) {
-                Ok(p) => builder = builder.proxy(p),
-                Err(e) => tracing::warn!("stealth proxy '{}' ignored: {}", proxy, e),
+                Ok(p) => {
+                    builder = builder.proxy(p);
+                    has_proxy = true;
+                }
+                Err(e) => tracing::warn!(
+                    "stealth proxy '{}' ignored ({}); falling back to SSRF-guarded direct client",
+                    crate::pipeline::redact_proxy_url(proxy),
+                    e
+                ),
             }
+        }
+        // #247: attach the post-DNS SSRF gate whenever the client connects
+        // directly (including fallback from an invalid proxy URL).
+        if !has_proxy {
+            let flag = ssrf_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            builder = builder.dns_resolver(Arc::new(crate::client::SsrfGuardResolver::new(flag)));
         }
 
         builder
@@ -699,6 +700,8 @@ impl StealthHttpClient {
         let mut body = body;
         let mut content_type = content_type;
         let mut redirect_pinned_proxy = false;
+        let mut ever_cross_origin = false;
+        let mut tainted_origin = false;
 
         for _ in 0..20 {
             // Circuit breaker before any work: a host that keeps refusing
@@ -890,12 +893,19 @@ impl StealthHttpClient {
             // CORS subresources (`<script type="module">`, `<script crossorigin>`,
             // `<link rel="stylesheet" crossorigin>`): cross-origin hops carry
             // `Origin`, omitting cookies unless `use-credentials` was requested.
-            let cors_hop = crate::client::metadata::cross_origin_cors(
+            let parsed_initiator = effective_initiator.and_then(|s| url::Url::parse(s).ok());
+            if parsed_initiator
+                .as_ref()
+                .is_some_and(|i| i.origin() != current_url.origin())
+            {
+                ever_cross_origin = true;
+            }
+            let cors_hop = crate::client::metadata::cross_origin_cors_hop(
                 resource_type,
-                effective_initiator
-                    .and_then(|s| url::Url::parse(s).ok())
-                    .as_ref(),
+                parsed_initiator.as_ref(),
                 &current_url,
+                tainted_origin,
+                ever_cross_origin,
             );
             if let Some((origin, _)) = &cors_hop {
                 if !request_local("origin") {
@@ -1046,7 +1056,7 @@ impl StealthHttpClient {
                 } else {
                     req.send().await.map(|r| (r, via_proxy))
                 };
-            let (resp, actual_via_proxy) = match resp {
+            let (resp, mut actual_via_proxy) = match resp {
                 Ok((resp, actual_via_proxy)) => {
                     crate::progress::mark_response_started();
                     if crate::host_gate::breaker_enabled() {
@@ -1075,7 +1085,7 @@ impl StealthHttpClient {
                         continue;
                     }
                     let kind = crate::classify_transport(&e);
-                    if crate::host_gate::breaker_enabled() {
+                    if crate::host_gate::breaker_enabled() && !crate::client::is_ssrf_error(&e) {
                         let key = crate::host_gate::gate_key(&current_url);
                         let closed = self
                             .host_gate
@@ -1112,7 +1122,7 @@ impl StealthHttpClient {
                 resp.headers(),
                 &current_url,
                 &cookie_ctx,
-                include_cookies,
+                include_cookies && !omit_cookies,
             );
 
             let mut response_headers = crate::collect_response_headers(resp.headers());
@@ -1134,6 +1144,13 @@ impl StealthHttpClient {
                 }
                 tracing::info!("stealth redirect {} -> {}", current_url, redirect.next_url);
                 redirect_pinned_proxy |= actual_via_proxy;
+                if current_url.origin() != redirect.next_url.origin()
+                    && parsed_initiator
+                        .as_ref()
+                        .is_some_and(|i| i.origin() != current_url.origin())
+                {
+                    tainted_origin = true;
+                }
                 current_url = redirect.next_url;
                 if redirect.downgrade_to_get {
                     method = diting_wire::Method::GET;
@@ -1202,6 +1219,7 @@ impl StealthHttpClient {
                 Ok((bytes, Some((b_status, b_headers)))) => {
                     status = b_status;
                     response_headers = b_headers;
+                    actual_via_proxy = true;
                     bytes
                 }
                 Ok((bytes, None)) => bytes,

@@ -813,7 +813,13 @@ fn ensure_module_graph_opts<'s>(
     }
 
     if lower.starts_with("blob:") {
-        let entry_opt = crate::worker_bridge::blob_registry_get(scope, req_url);
+        let (caller_origin, caller_part) = super::worker_d1m::context_partition_key(scope, global);
+        let entry_opt = crate::worker_bridge::blob_registry_get_for_context(
+            scope,
+            req_url,
+            &caller_origin,
+            &caller_part,
+        );
         let mime_opt = entry_opt.as_ref().map(|e| e.mime.clone()).or_else(|| {
             get_prop(scope, global, "__blobObjs")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())

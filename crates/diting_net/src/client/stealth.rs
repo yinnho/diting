@@ -262,6 +262,10 @@ impl HttpClient {
         if *stealth.extra_headers.read().await != extra {
             stealth.set_extra_headers(extra).await;
         }
+        stealth.allow_private_network.store(
+            self.allow_private_network,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         stealth
     }
 

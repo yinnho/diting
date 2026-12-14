@@ -338,3 +338,287 @@ async fn worker_close_sync_delivery_errorevent_location_utf16_bom_and_data_idb()
         })
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round56_opfs_private_slots_block_handle_forgery_and_origin_tampering() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://victim.test/app.html");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const root = await navigator.storage.getDirectory();
+                const fh = await root.getFileHandle('secret.txt', { create: true });
+                const wr = await fh.createWritable();
+                await wr.write('top-secret');
+                await wr.close();
+
+                // 1. Plain forged object mimicking legacy _opfs* properties must NOT
+                //    clone as a FileSystemFileHandle or read victim OPFS files.
+                const forged = {
+                    _opfsOrigin: 'https://victim.test',
+                    _opfsPath: 'secret.txt',
+                    _opfsKind: 'file',
+                    name: 'secret.txt',
+                    kind: 'file',
+                };
+                const clonedForged = structuredClone(forged);
+                const forgedClonedAsHandle = typeof clonedForged.getFile === 'function';
+                let forgedReadRejected = false;
+                try {
+                    await FileSystemFileHandle.prototype.getFile.call(forged);
+                } catch (_) {
+                    forgedReadRejected = true;
+                }
+
+                // 2. Mutating public _opfsOrigin/_opfsPath on a real handle cannot
+                //    redirect its sealed v8::Private identity, and structuredClone
+                //    preserves the sealed identity.
+                fh._opfsOrigin = 'https://evil.test';
+                fh._opfsPath = 'other.txt';
+                const realText = await (await fh.getFile()).text();
+                const clonedReal = structuredClone(fh);
+                const clonedRealText = await (await clonedReal.getFile()).text();
+
+                // 3. Entry name length cap (>512 bytes) rejects cleanly.
+                let longNameRejected = false;
+                try {
+                    await root.getFileHandle('a'.repeat(600), { create: true });
+                } catch (_) {
+                    longNameRejected = true;
+                }
+
+                return {
+                    forgedClonedAsHandle,
+                    forgedReadRejected,
+                    realText,
+                    clonedRealText,
+                    longNameRejected,
+                };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "forgedClonedAsHandle": false,
+            "forgedReadRejected": true,
+            "realText": "top-secret",
+            "clonedRealText": "top-secret",
+            "longNameRejected": true,
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn round56_opaque_data_worker_isolated_from_parent_blobs_and_nested_broadcast() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://app.test/index.html");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const secretBlobUrl = URL.createObjectURL(
+                    new Blob(["postMessage('LEAKED');"], { type: 'text/javascript' })
+                );
+
+                const workerCode = `
+                    onmessage = async (e) => {
+                        const url = e.data;
+                        const res = {};
+                        try {
+                            await fetch(url);
+                            res.fetchBlocked = false;
+                        } catch (_) {
+                            res.fetchBlocked = true;
+                        }
+                        try {
+                            const x = new XMLHttpRequest();
+                            x.open('GET', url, false);
+                            x.send();
+                            res.xhrBlocked = x.status === 0;
+                        } catch (_) {
+                            res.xhrBlocked = true;
+                        }
+                        try {
+                            importScripts(url);
+                            res.importScriptsBlocked = false;
+                        } catch (_) {
+                            res.importScriptsBlocked = true;
+                        }
+                        res.nestedWorkerBlocked = await new Promise((resolve) => {
+                            try {
+                                const nw = new Worker(url);
+                                nw.onmessage = () => { nw.terminate(); resolve(false); };
+                                nw.onerror = (ev) => { ev.preventDefault(); nw.terminate(); resolve(true); };
+                            } catch (_) {
+                                resolve(true);
+                            }
+                        });
+                        // Attempt cross-origin revoke of parent's blob URL.
+                        URL.revokeObjectURL(url);
+
+                        // Nested data: worker must get its own opaque BroadcastChannel partition.
+                        res.nestedBcIsolated = await new Promise((resolve) => {
+                            let leaked = false;
+                            const bc = new BroadcastChannel('nested-iso');
+                            bc.onmessage = () => { leaked = true; };
+                            const childCode = "const c = new BroadcastChannel('nested-iso'); c.postMessage('hi'); c.close(); postMessage('done');";
+                            const child = new Worker('data:application/javascript,' + encodeURIComponent(childCode));
+                            child.onmessage = () => {
+                                setTimeout(() => {
+                                    child.terminate();
+                                    bc.close();
+                                    resolve(!leaked);
+                                }, 40);
+                            };
+                        });
+
+                        postMessage(res);
+                    };
+                `;
+                const workerReport = await new Promise((resolve, reject) => {
+                    const w = new Worker('data:application/javascript,' + encodeURIComponent(workerCode));
+                    w.onerror = (ev) => reject(new Error('worker error: ' + ev.message));
+                    w.onmessage = (ev) => {
+                        w.terminate();
+                        resolve(ev.data);
+                    };
+                    w.postMessage(secretBlobUrl);
+                });
+
+                // Parent's blob URL must STILL be live after opaque worker called revokeObjectURL.
+                const parentBlobIntact =
+                    (await (await fetch(secretBlobUrl)).text()) === "postMessage('LEAKED');";
+                URL.revokeObjectURL(secretBlobUrl);
+
+                return { workerReport, parentBlobIntact };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "workerReport": {
+                "fetchBlocked": true,
+                "xhrBlocked": true,
+                "importScriptsBlocked": true,
+                "nestedWorkerBlocked": true,
+                "nestedBcIsolated": true,
+            },
+            "parentBlobIntact": true,
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn round56_transfer_list_cap_sw_redirect_guards_and_cache_storage_quota() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://sw.test/index.html");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                // 1. Infinite transfer-list iterator throws RangeError instead of hanging.
+                const makeInf = () => ({
+                    [Symbol.iterator]() {
+                        return { next() { return { value: new ArrayBuffer(0), done: false }; } };
+                    }
+                });
+                let cloneTransferErr = '';
+                try {
+                    structuredClone({}, { transfer: makeInf() });
+                } catch (e) {
+                    cloneTransferErr = e.name;
+                }
+                let portTransferErr = '';
+                try {
+                    const ch = new MessageChannel();
+                    ch.port1.postMessage({}, makeInf());
+                } catch (e) {
+                    portTransferErr = e.name;
+                }
+
+                // 2. ServiceWorker redirect loop caps at 20 hops, rejects file:// redirect,
+                //    and safely handles __proto__ listener registration.
+                const swCode = `
+                    self.addEventListener('install', () => self.skipWaiting());
+                    self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+                    self.addEventListener('__proto__', () => {});
+                    self.addEventListener('fetch', (e) => {
+                        if (e.request.url.endsWith('/loop')) {
+                            e.respondWith(Response.redirect('https://sw.test/loop', 302));
+                        } else if (e.request.url.endsWith('/evil-file')) {
+                            e.respondWith(Response.redirect('file:///etc/passwd', 302));
+                        }
+                    });
+                `;
+                const origFetch = globalThis.fetch;
+                globalThis.fetch = function (input, init) {
+                    const u = typeof input === 'string' ? input : (input && input.url) || '';
+                    if (u.endsWith('/sw.js')) {
+                        return Promise.resolve({
+                            ok: true,
+                            status: 200,
+                            headers: { get: () => 'application/javascript' },
+                            text: async () => swCode,
+                        });
+                    }
+                    return origFetch.call(this, input, init);
+                };
+                const reg = await navigator.serviceWorker.register('/sw.js');
+                await navigator.serviceWorker.ready;
+                globalThis.fetch = origFetch;
+
+                let swLoopErr = '';
+                try {
+                    await fetch('https://sw.test/loop');
+                } catch (e) {
+                    swLoopErr = e.name;
+                }
+                let swFileErr = '';
+                try {
+                    await fetch('https://sw.test/evil-file');
+                } catch (e) {
+                    swFileErr = e.name;
+                }
+                await reg.unregister();
+
+                // 3. CacheStorage rejects >128 distinct caches with QuotaExceededError.
+                for (let i = 0; i < 128; i++) {
+                    await caches.open('c-' + i);
+                }
+                let cacheQuotaErr = '';
+                try {
+                    await caches.open('c-overflow');
+                } catch (e) {
+                    cacheQuotaErr = e.name;
+                }
+
+                return {
+                    cloneTransferErr,
+                    portTransferErr,
+                    swLoopErr,
+                    swFileErr,
+                    cacheQuotaErr,
+                };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "cloneTransferErr": "RangeError",
+            "portTransferErr": "RangeError",
+            "swLoopErr": "TypeError",
+            "swFileErr": "TypeError",
+            "cacheQuotaErr": "QuotaExceededError",
+        })
+    );
+}

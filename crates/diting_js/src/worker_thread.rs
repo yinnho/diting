@@ -674,8 +674,12 @@ impl WorkerHost for JsWorkerSupervisorHandle {
         let worker_busy = Arc::new(AtomicBool::new(true));
         let pending_cmds = Arc::new(AtomicUsize::new(0));
         let pending_out_events = Arc::new(AtomicUsize::new(0));
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerInboundCmd>();
-        let (evt_tx, evt_rx) = mpsc::channel::<WorkerOutboundEvent>();
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerInboundCmd>(
+            diting_runtime::worker_bridge::MAX_CHANNEL_MESSAGES,
+        );
+        let (evt_tx, evt_rx) = mpsc::sync_channel::<WorkerOutboundEvent>(
+            diting_runtime::worker_bridge::MAX_CHANNEL_MESSAGES,
+        );
         let worker_notify = Arc::new(tokio::sync::Notify::new());
         let isolate_slot: Arc<Mutex<Option<IsolateHandle>>> = Arc::new(Mutex::new(None));
         let stale_term = Arc::new(AtomicBool::new(false));
@@ -797,7 +801,7 @@ fn run_dedicated_worker_thread(
     spec: WorkerSpawnSpec,
     ctrl: Arc<ThreadedWorkerControl>,
     cmd_rx: mpsc::Receiver<WorkerInboundCmd>,
-    evt_tx: mpsc::Sender<WorkerOutboundEvent>,
+    evt_tx: mpsc::SyncSender<WorkerOutboundEvent>,
     worker_notify: Arc<tokio::sync::Notify>,
     isolate_slot: Arc<Mutex<Option<IsolateHandle>>>,
     stale_term: Arc<AtomicBool>,
@@ -807,7 +811,10 @@ fn run_dedicated_worker_thread(
         .build()
     else {
         ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
-        if evt_tx.send(WorkerOutboundEvent::BootstrapError).is_err() {
+        if evt_tx
+            .try_send(WorkerOutboundEvent::BootstrapError)
+            .is_err()
+        {
             ctrl.dec_pending_out_event();
         }
         ctrl.worker_busy.store(false, Ordering::SeqCst);
@@ -835,7 +842,7 @@ fn run_dedicated_worker_thread(
             Err(_) => {
                 if !ctrl.terminated.load(Ordering::SeqCst) {
                     ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
-                    if evt_tx.send(WorkerOutboundEvent::BootstrapError).is_ok() {
+                    if evt_tx.try_send(WorkerOutboundEvent::BootstrapError).is_ok() {
                         if let Some(ref w) = spec.parent_waker {
                             w();
                         }
@@ -880,7 +887,7 @@ fn run_dedicated_worker_thread(
                 Ok(v) => v,
                 Err(_) => {
                     ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
-                    if evt_tx.send(WorkerOutboundEvent::BootstrapError).is_err() {
+                    if evt_tx.try_send(WorkerOutboundEvent::BootstrapError).is_err() {
                         ctrl.dec_pending_out_event();
                     }
                     ctrl.worker_busy.store(false, Ordering::SeqCst);
@@ -926,6 +933,16 @@ fn run_dedicated_worker_thread(
             state_rc.borrow().import_map.clone(),
             sup.origin_ctx.blobs.clone(),
         ));
+        let worker_blob_part = if top_script
+            .effective_url
+            .to_ascii_lowercase()
+            .starts_with("data:")
+        {
+            format!("opaque:worker:{}", spec.wid)
+        } else {
+            spec.partition_key.clone()
+        };
+        module_loader.set_blob_partition_key(worker_blob_part);
         if let Some(ref hc) = state_rc.borrow().http_client {
             module_loader.set_http_client(hc.clone());
         }
@@ -1148,7 +1165,7 @@ fn run_dedicated_worker_thread(
             let _ = profiler_running;
             if !ctrl.terminated.load(Ordering::SeqCst) {
                 ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
-                if evt_tx.send(WorkerOutboundEvent::BootstrapError).is_ok() {
+                if evt_tx.try_send(WorkerOutboundEvent::BootstrapError).is_ok() {
                     parent_waker();
                 } else {
                     ctrl.dec_pending_out_event();

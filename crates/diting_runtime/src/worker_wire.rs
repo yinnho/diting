@@ -79,7 +79,7 @@ pub enum WireVal {
 
 #[derive(Clone)]
 pub enum WireNode {
-    ArrayBuffer(Vec<u8>),
+    ArrayBuffer(Arc<[u8]>),
     TypedArray {
         kind: TypedArrayKind,
         buf_node: NodeId,
@@ -116,7 +116,7 @@ pub enum WireNode {
     ImageData {
         width: u32,
         height: u32,
-        data: Vec<u8>,
+        data: Arc<[u8]>,
     },
     DomException {
         name: String,
@@ -167,6 +167,70 @@ impl WirePayload {
             root: self.root.clone(),
             ports: Vec::new(),
         })
+    }
+
+    /// Approximate heap byte footprint for cross-thread queue accounting.
+    pub fn approx_bytes(&self) -> usize {
+        fn val_bytes(v: &WireVal) -> usize {
+            match v {
+                WireVal::Str(u) => u.len().saturating_mul(2),
+                WireVal::BigInt { words, .. } => words.len().saturating_mul(8),
+                _ => 16,
+            }
+        }
+        let mut total = val_bytes(&self.root)
+            .saturating_add(self.nodes.len().saturating_mul(32))
+            .saturating_add(self.ports.len().saturating_mul(64));
+        for n in &self.nodes {
+            let add = match n {
+                WireNode::ArrayBuffer(b) | WireNode::ImageData { data: b, .. } => b.len(),
+                WireNode::Blob { bytes, mime } => bytes.len().saturating_add(mime.len()),
+                WireNode::File {
+                    bytes, mime, name, ..
+                } => bytes
+                    .len()
+                    .saturating_add(mime.len())
+                    .saturating_add(name.len().saturating_mul(2)),
+                WireNode::BoxedString(u) => u.len().saturating_mul(2),
+                WireNode::BoxedBigInt { words, .. } => words.len().saturating_mul(8),
+                WireNode::RegExp { source, flags } => {
+                    source.len().saturating_mul(2).saturating_add(flags.len())
+                }
+                WireNode::DomException { name, message } => {
+                    name.len().saturating_add(message.len().saturating_mul(2))
+                }
+                WireNode::Error {
+                    ctor,
+                    message,
+                    stack,
+                    cause,
+                    ..
+                } => ctor
+                    .len()
+                    .saturating_add(message.len().saturating_mul(2))
+                    .saturating_add(stack.as_ref().map_or(0, |s| s.len().saturating_mul(2)))
+                    .saturating_add(cause.as_ref().map_or(0, val_bytes)),
+                WireNode::OpfsHandle { origin, path, kind } => origin
+                    .len()
+                    .saturating_add(path.len())
+                    .saturating_add(kind.len()),
+                WireNode::Array { entries, .. } | WireNode::Map { entries } => {
+                    entries.iter().fold(0usize, |a, (k, v)| {
+                        a.saturating_add(val_bytes(k)).saturating_add(val_bytes(v))
+                    })
+                }
+                WireNode::Object { props } => props.iter().fold(0usize, |a, (k, v)| {
+                    a.saturating_add(k.len().saturating_mul(2))
+                        .saturating_add(val_bytes(v))
+                }),
+                WireNode::Set { items } => items
+                    .iter()
+                    .fold(0usize, |a, v| a.saturating_add(val_bytes(v))),
+                _ => 0,
+            };
+            total = total.saturating_add(add);
+        }
+        total.max(64)
     }
 }
 
@@ -301,11 +365,26 @@ fn parse_transfer_list<'s>(
     let seen_tx = v8::Set::new(scope);
     let mut abs = Vec::new();
     let mut ports = Vec::new();
+    const MAX_TRANSFER_LIST: usize = 4096;
+    let mut count = 0usize;
     loop {
+        if (count & 0xff) == 0 && scope.is_execution_terminating() {
+            return None;
+        }
         let step = call_method(scope, iter_obj, "next", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
         if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
             break;
+        }
+        count += 1;
+        if count > MAX_TRANSFER_LIST {
+            let msg = v8_str(
+                scope,
+                "Failed to execute 'postMessage': Transfer list exceeds maximum length.",
+            );
+            let err = v8::Exception::range_error(scope, msg);
+            scope.throw_exception(err);
+            return None;
         }
         let item = get_prop(scope, step, "value")?;
         if !item.is_object() || item.is_null() {
@@ -373,17 +452,48 @@ fn parse_transfer_list<'s>(
 }
 
 const MAX_WIRE_DEPTH: usize = 128;
+const MAX_WIRE_NODES: usize = 100_000;
+const MAX_WIRE_BYTES: usize = 64 * 1024 * 1024;
 
 struct WireEncoder {
     nodes: Vec<WireNode>,
     depth: usize,
+    total_bytes: usize,
 }
 
 impl WireEncoder {
-    fn alloc_placeholder(&mut self, placeholder: WireNode) -> NodeId {
+    fn charge_bytes(&mut self, scope: &mut v8::PinScope<'_, '_>, add: usize) -> Option<()> {
+        let next = self.total_bytes.saturating_add(add);
+        if next > MAX_WIRE_BYTES {
+            let msg = v8_str(
+                scope,
+                "Failed to execute 'postMessage': Serialized payload exceeds maximum byte budget.",
+            );
+            let err = v8::Exception::range_error(scope, msg);
+            scope.throw_exception(err);
+            return None;
+        }
+        self.total_bytes = next;
+        Some(())
+    }
+
+    fn alloc_placeholder(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        placeholder: WireNode,
+    ) -> Option<NodeId> {
+        if self.nodes.len() >= MAX_WIRE_NODES {
+            let msg = v8_str(
+                scope,
+                "Failed to execute 'postMessage': Serialized object graph exceeds maximum node count.",
+            );
+            let err = v8::Exception::range_error(scope, msg);
+            scope.throw_exception(err);
+            return None;
+        }
         let id = self.nodes.len();
         self.nodes.push(placeholder);
-        id
+        Some(id)
     }
 
     fn encode_ab<'s>(
@@ -407,8 +517,9 @@ impl WireEncoder {
             );
             return None;
         }
-        let bytes = copy_ab_bytes(ab);
-        let id = self.alloc_placeholder(WireNode::ArrayBuffer(bytes));
+        self.charge_bytes(scope, ab.byte_length())?;
+        let bytes: Arc<[u8]> = copy_ab_bytes(ab).into();
+        let id = self.alloc_placeholder(scope, WireNode::ArrayBuffer(bytes))?;
         let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
         let _ = seen.set(scope, ab_v, id_v.into());
         Some(id)
@@ -484,11 +595,13 @@ impl WireEncoder {
         }
         if let Ok(bi) = Local::<v8::BigInt>::try_from(val) {
             let wc = bi.word_count();
+            self.charge_bytes(scope, wc.saturating_mul(8))?;
             let mut words = vec![0u64; wc];
             let (sign_bit, _) = bi.to_words_array(&mut words);
             return Some(WireVal::BigInt { sign_bit, words });
         }
         if let Ok(s) = Local::<v8::String>::try_from(val) {
+            self.charge_bytes(scope, s.length().saturating_mul(2))?;
             return Some(WireVal::Str(read_wtf16(scope, s)));
         }
         if val.is_function()
@@ -542,7 +655,7 @@ impl WireEncoder {
                     elem_len: blen / bpe,
                 }
             };
-            let id = self.alloc_placeholder(node);
+            let id = self.alloc_placeholder(scope, node)?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -554,19 +667,11 @@ impl WireEncoder {
             return Some(WireVal::Node(id));
         }
 
-        // OPFS FileSystemHandle
-        if let (Some(origin), Some(path), Some(kind)) = (
-            get_prop(scope, obj, "_opfsOrigin")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope)),
-            get_prop(scope, obj, "_opfsPath")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope)),
-            get_prop(scope, obj, "_opfsKind")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope)),
-        ) {
-            let id = self.alloc_placeholder(WireNode::OpfsHandle { origin, path, kind });
+        // OPFS FileSystemHandle (verified via unforgeable v8::Private slots)
+        if let Some((origin, path, kind)) =
+            crate::webidl::opfs_d1q::read_opfs_handle_meta(scope, obj)
+        {
+            let id = self.alloc_placeholder(scope, WireNode::OpfsHandle { origin, path, kind })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -578,6 +683,7 @@ impl WireEncoder {
             .is_some_and(|fc| val.instance_of(scope, fc.into()).unwrap_or(false))
         {
             let bytes: Arc<[u8]> = copy_u8_prop(scope, obj, "_bytes").into();
+            self.charge_bytes(scope, bytes.len())?;
             let mime = get_prop(scope, obj, "type")
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -589,12 +695,15 @@ impl WireEncoder {
             let last_modified = get_prop(scope, obj, "lastModified")
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(0.0);
-            let id = self.alloc_placeholder(WireNode::File {
-                bytes,
-                mime,
-                name,
-                last_modified,
-            });
+            let id = self.alloc_placeholder(
+                scope,
+                WireNode::File {
+                    bytes,
+                    mime,
+                    name,
+                    last_modified,
+                },
+            )?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -606,11 +715,12 @@ impl WireEncoder {
             .is_some_and(|bc| val.instance_of(scope, bc.into()).unwrap_or(false))
         {
             let bytes: Arc<[u8]> = copy_u8_prop(scope, obj, "_bytes").into();
+            self.charge_bytes(scope, bytes.len())?;
             let mime = get_prop(scope, obj, "type")
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let id = self.alloc_placeholder(WireNode::Blob { bytes, mime });
+            let id = self.alloc_placeholder(scope, WireNode::Blob { bytes, mime })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -618,7 +728,7 @@ impl WireEncoder {
 
         // Date
         if let Ok(dt) = Local::<v8::Date>::try_from(val) {
-            let id = self.alloc_placeholder(WireNode::Date(dt.value_of()));
+            let id = self.alloc_placeholder(scope, WireNode::Date(dt.value_of()))?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -630,11 +740,12 @@ impl WireEncoder {
                 .and_then(|v| Local::<v8::String>::try_from(v).ok())
                 .map(|s| read_wtf16(scope, s))
                 .unwrap_or_else(|| Arc::from([]));
+            self.charge_bytes(scope, source.len().saturating_mul(2))?;
             let flags = get_prop(scope, obj, "flags")
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let id = self.alloc_placeholder(WireNode::RegExp { source, flags });
+            let id = self.alloc_placeholder(scope, WireNode::RegExp { source, flags })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -651,12 +762,16 @@ impl WireEncoder {
             let height = get_prop(scope, obj, "height")
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(1);
-            let data = copy_u8_prop(scope, obj, "data");
-            let id = self.alloc_placeholder(WireNode::ImageData {
-                width,
-                height,
-                data,
-            });
+            let data: Arc<[u8]> = copy_u8_prop(scope, obj, "data").into();
+            self.charge_bytes(scope, data.len())?;
+            let id = self.alloc_placeholder(
+                scope,
+                WireNode::ImageData {
+                    width,
+                    height,
+                    data,
+                },
+            )?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -675,7 +790,8 @@ impl WireEncoder {
                 .and_then(|v| v.to_string(scope))
                 .map(|s| read_wtf16(scope, s))
                 .unwrap_or_else(|| Arc::from([]));
-            let id = self.alloc_placeholder(WireNode::DomException { name, message });
+            self.charge_bytes(scope, message.len().saturating_mul(2))?;
+            let id = self.alloc_placeholder(scope, WireNode::DomException { name, message })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -702,16 +818,23 @@ impl WireEncoder {
 
         // Map
         if let Ok(src_map) = Local::<v8::Map>::try_from(val) {
-            let id = self.alloc_placeholder(WireNode::Map {
-                entries: Vec::new(),
-            });
+            let id = self.alloc_placeholder(
+                scope,
+                WireNode::Map {
+                    entries: Vec::new(),
+                },
+            )?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             let pairs = src_map.as_array(scope);
             let len = pairs.length();
-            let mut entries = Vec::with_capacity((len / 2) as usize);
+            self.charge_bytes(scope, (len as usize).saturating_mul(16))?;
+            let mut entries = Vec::with_capacity(((len / 2) as usize).min(4096));
             let mut i = 0;
             while i + 1 < len {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    return None;
+                }
                 let k = pairs.get_index(scope, i)?;
                 let v = pairs.get_index(scope, i + 1)?;
                 let ck = self.encode_val(scope, global, k, seen)?;
@@ -725,12 +848,16 @@ impl WireEncoder {
 
         // Set
         if let Ok(src_set) = Local::<v8::Set>::try_from(val) {
-            let id = self.alloc_placeholder(WireNode::Set { items: Vec::new() });
+            let id = self.alloc_placeholder(scope, WireNode::Set { items: Vec::new() })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             let arr = src_set.as_array(scope);
-            let mut items = Vec::with_capacity(arr.length() as usize);
+            self.charge_bytes(scope, (arr.length() as usize).saturating_mul(16))?;
+            let mut items = Vec::with_capacity((arr.length() as usize).min(4096));
             for i in 0..arr.length() {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    return None;
+                }
                 let v = arr.get_index(scope, i)?;
                 items.push(self.encode_val(scope, global, v, seen)?);
             }
@@ -743,7 +870,7 @@ impl WireEncoder {
             let b = call_method(scope, obj, "valueOf", &[])
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
-            let id = self.alloc_placeholder(WireNode::BoxedBool(b));
+            let id = self.alloc_placeholder(scope, WireNode::BoxedBool(b))?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -752,7 +879,7 @@ impl WireEncoder {
             let n = call_method(scope, obj, "valueOf", &[])
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(f64::NAN);
-            let id = self.alloc_placeholder(WireNode::BoxedNumber(n));
+            let id = self.alloc_placeholder(scope, WireNode::BoxedNumber(n))?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -762,7 +889,8 @@ impl WireEncoder {
                 .and_then(|v| v.to_string(scope))
                 .map(|s| read_wtf16(scope, s))
                 .unwrap_or_else(|| Arc::from([]));
-            let id = self.alloc_placeholder(WireNode::BoxedString(s));
+            self.charge_bytes(scope, s.len().saturating_mul(2))?;
+            let id = self.alloc_placeholder(scope, WireNode::BoxedString(s))?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -776,7 +904,8 @@ impl WireEncoder {
                     (sb, w)
                 })
                 .unwrap_or((false, Vec::new()));
-            let id = self.alloc_placeholder(WireNode::BoxedBigInt { sign_bit, words });
+            self.charge_bytes(scope, words.len().saturating_mul(8))?;
+            let id = self.alloc_placeholder(scope, WireNode::BoxedBigInt { sign_bit, words })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
@@ -800,13 +929,16 @@ impl WireEncoder {
                 | "URIError" => nm_str,
                 _ => "Error".to_string(),
             };
-            let id = self.alloc_placeholder(WireNode::Error {
-                ctor: ctor.clone(),
-                has_message: false,
-                message: Arc::from([]),
-                stack: None,
-                cause: None,
-            });
+            let id = self.alloc_placeholder(
+                scope,
+                WireNode::Error {
+                    ctor: ctor.clone(),
+                    has_message: false,
+                    message: Arc::from([]),
+                    stack: None,
+                    cause: None,
+                },
+            )?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
 
@@ -853,10 +985,13 @@ impl WireEncoder {
         // Array (preserves length, sparse holes, and expando own enumerable properties)
         if let Ok(arr) = Local::<v8::Array>::try_from(val) {
             let len = arr.length();
-            let id = self.alloc_placeholder(WireNode::Array {
-                len,
-                entries: Vec::new(),
-            });
+            let id = self.alloc_placeholder(
+                scope,
+                WireNode::Array {
+                    len,
+                    entries: Vec::new(),
+                },
+            )?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             let args = v8::GetPropertyNamesArgsBuilder::new()
@@ -865,7 +1000,11 @@ impl WireEncoder {
                 .build();
             let mut entries = Vec::new();
             if let Some(keys) = obj.get_own_property_names(scope, args) {
+                self.charge_bytes(scope, (keys.length() as usize).saturating_mul(24))?;
                 for i in 0..keys.length() {
+                    if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                        return None;
+                    }
                     let Some(kv) = keys.get_index(scope, i) else {
                         continue;
                     };
@@ -889,7 +1028,7 @@ impl WireEncoder {
         }
 
         // Plain Object
-        let id = self.alloc_placeholder(WireNode::Object { props: Vec::new() });
+        let id = self.alloc_placeholder(scope, WireNode::Object { props: Vec::new() })?;
         let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
         let _ = seen.set(scope, val, id_v.into());
         let args = v8::GetPropertyNamesArgsBuilder::new()
@@ -898,7 +1037,11 @@ impl WireEncoder {
             .build();
         let mut props = Vec::new();
         if let Some(keys) = obj.get_own_property_names(scope, args) {
+            self.charge_bytes(scope, (keys.length() as usize).saturating_mul(24))?;
             for i in 0..keys.length() {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    return None;
+                }
                 let Some(kv) = keys.get_index(scope, i) else {
                     continue;
                 };
@@ -934,12 +1077,13 @@ pub fn serialize_wire_value<'s>(
     let mut enc = WireEncoder {
         nodes: Vec::new(),
         depth: 0,
+        total_bytes: 0,
     };
 
     // Pre-assign transferred MessagePorts in `seen` so references inside `value`
     // (`{ port: ch.port2 }`) resolve to the exact `MessageEvent.ports[idx]` object.
     for (port_idx, port_obj) in tx.ports.iter().enumerate() {
-        let node_id = enc.alloc_placeholder(WireNode::TransferredPort(port_idx));
+        let node_id = enc.alloc_placeholder(scope, WireNode::TransferredPort(port_idx))?;
         let id_v = v8::Integer::new_from_unsigned(scope, node_id as u32);
         let pv: Local<v8::Value> = (*port_obj).into();
         let _ = seen.set(scope, pv, id_v.into());

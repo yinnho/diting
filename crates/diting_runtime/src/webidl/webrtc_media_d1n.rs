@@ -925,6 +925,18 @@ unsafe extern "C" fn cb_cache_method(info: *const FunctionCallbackInfo) {
                     }
                 }
                 cache_array_retain_indices(scope, entries, &keep);
+                const MAX_CACHE_ENTRIES: u32 = 2048;
+                if entries.length() >= MAX_CACHE_ENTRIES {
+                    let err = super::convert::new_dom_exception(
+                        scope,
+                        "Cache entry quota exceeded.",
+                        "QuotaExceededError",
+                    );
+                    if let Some(p) = promise_reject(scope, global, err) {
+                        rv.set(p);
+                    }
+                    return;
+                }
                 let c = clone_resp(scope, res);
                 let entry = make_cache_entry(scope, qreq, c);
                 let end = entries.length();
@@ -1010,14 +1022,29 @@ unsafe extern "C" fn cb_caches_method(info: *const FunctionCallbackInfo) {
         0 => {
             let ks = args.get(0).to_rust_string_lossy(scope);
             let kv = v8_str(scope, &ks);
-            let entries = by_name
+            const MAX_CACHES: usize = 128;
+            let entries = match by_name
                 .get(scope, kv.into())
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .unwrap_or_else(|| {
+            {
+                Some(existing) => existing,
+                None => {
+                    if by_name.size() >= MAX_CACHES {
+                        let err = super::convert::new_dom_exception(
+                            scope,
+                            "CacheStorage cache count quota exceeded.",
+                            "QuotaExceededError",
+                        );
+                        if let Some(p) = promise_reject(scope, global, err) {
+                            rv.set(p);
+                        }
+                        return;
+                    }
                     let list = v8::Array::new(scope, 0);
                     let _ = by_name.set(scope, kv.into(), list.into());
                     list
-                });
+                }
+            };
             let cobj = make_cache_obj(scope, entries);
             if let Some(p) = promise_resolve(scope, global, cobj.into()) {
                 rv.set(p);

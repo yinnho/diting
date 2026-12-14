@@ -756,10 +756,10 @@ fn js_math_random(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object
     0.0
 }
 
-fn mint_blob_url<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+fn blob_caller_context(
+    scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-) -> Local<'s, v8::String> {
+) -> (String, String) {
     let worker_origin = get_prop(scope, global, "__ditingWinSlot")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|ws| get_prop(scope, ws, "self"))
@@ -768,23 +768,39 @@ fn mint_blob_url<'s>(
         .and_then(|so| get_prop(scope, so, "origin"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope));
-    let origin = worker_origin.unwrap_or_else(|| {
+    let (ctx_origin, ctx_part) = super::worker_d1m::context_partition_key(scope, global);
+    if let Some(wo) = worker_origin {
+        if wo == "null" && ctx_origin != "null" {
+            return ("null".to_string(), "opaque:inline-worker".to_string());
+        }
+        return (wo, ctx_part);
+    }
+    let origin = if !ctx_origin.is_empty() && ctx_origin != "null" {
+        ctx_origin
+    } else {
         get_prop(scope, global, "location")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|loc| get_prop(scope, loc, "origin"))
             .filter(|v| v.boolean_value(scope))
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s != "null")
             .or_else(|| {
                 get_prop(scope, global, "origin")
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(scope))
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && s != "null")
             })
             .unwrap_or_else(|| "null".to_string())
-    });
+    };
+    (origin, ctx_part)
+}
 
+fn mint_blob_url<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    origin: &str,
+) -> Local<'s, v8::String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     const VAR: &[u8; 4] = b"89ab";
     let mut u = String::with_capacity(36);
@@ -837,8 +853,9 @@ unsafe extern "C" fn cb_create_object_url(info: *const FunctionCallbackInfo) {
         return;
     }
     let blob_val = args.get(0);
+    let (caller_origin, caller_part) = blob_caller_context(scope, global);
     if blob_val.is_object() && is_instance_of_global(scope, global, blob_val, "MediaSource") {
-        let id = mint_blob_url(scope, global);
+        let id = mint_blob_url(scope, global, &caller_origin);
         let ms_map = match get_prop(scope, global, "__mediaSources")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -869,7 +886,7 @@ unsafe extern "C" fn cb_create_object_url(info: *const FunctionCallbackInfo) {
         return;
     }
 
-    let id = mint_blob_url(scope, global);
+    let id = mint_blob_url(scope, global, &caller_origin);
     let id_rust = id.to_rust_string_lossy(scope);
 
     if let Some(objs) =
@@ -901,7 +918,14 @@ unsafe extern "C" fn cb_create_object_url(info: *const FunctionCallbackInfo) {
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    crate::worker_bridge::blob_registry_insert(scope, &id_rust, raw_bytes, &mime_rust);
+    crate::worker_bridge::blob_registry_insert_for_context(
+        scope,
+        &id_rust,
+        raw_bytes,
+        &mime_rust,
+        &caller_origin,
+        &caller_part,
+    );
 
     rv.set(id.into());
 }
@@ -913,19 +937,34 @@ unsafe extern "C" fn cb_revoke_object_url(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let url = args.get(0);
+    let (caller_origin, caller_part) = blob_caller_context(scope, global);
 
+    let mut allowed_local = true;
     if let Some(url_s) = url.to_string(scope) {
         let url_rust = url_s.to_rust_string_lossy(scope);
-        crate::worker_bridge::blob_registry_remove(scope, &url_rust);
-    }
-    if let Some(s) = get_prop(scope, global, "__blobObjs") {
-        if let Ok(obj) = Local::<v8::Object>::try_from(s) {
-            del_prop(scope, obj, url);
+        let url_orig = crate::worker_bridge::extract_blob_url_origin(&url_rust);
+        if !crate::worker_bridge::blob_access_allowed(&url_orig, "", &caller_origin, "") {
+            allowed_local = false;
+        }
+        if allowed_local {
+            crate::worker_bridge::blob_registry_remove_for_context(
+                scope,
+                &url_rust,
+                &caller_origin,
+                &caller_part,
+            );
         }
     }
-    if let Some(s) = get_prop(scope, global, "__mediaSources") {
-        if let Ok(obj) = Local::<v8::Object>::try_from(s) {
-            del_prop(scope, obj, url);
+    if allowed_local {
+        if let Some(s) = get_prop(scope, global, "__blobObjs") {
+            if let Ok(obj) = Local::<v8::Object>::try_from(s) {
+                del_prop(scope, obj, url);
+            }
+        }
+        if let Some(s) = get_prop(scope, global, "__mediaSources") {
+            if let Ok(obj) = Local::<v8::Object>::try_from(s) {
+                del_prop(scope, obj, url);
+            }
         }
     }
 }

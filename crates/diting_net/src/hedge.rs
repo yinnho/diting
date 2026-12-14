@@ -202,7 +202,14 @@ fn looks_single_use(url: &str) -> bool {
 
 /// True when a `diting_wire::Error` represents a pre-response transport
 /// failure where trying the alternate route is safe and useful.
+///
+/// Intentional SSRF blocks from `SsrfGuardResolver` are NEVER failover-worthy:
+/// bouncing a direct SSRF denial onto an auto-proxy leg would bypass the local
+/// DNS SSRF guard.
 pub fn is_failover_worthy(err: &diting_wire::Error) -> bool {
+    if crate::client::is_ssrf_error(err) {
+        return false;
+    }
     err.is_connect() || err.is_proxy_connect() || err.is_timeout() || err.is_connection_reset()
 }
 
@@ -296,10 +303,11 @@ where
     tokio::select! {
         res = &mut primary_fut => match res {
             Ok(v) => Ok(make_outcome(v, primary_via_proxy, started, false)),
-            Err(e1) => backup_fut
+            Err(e1) if should_failover(&e1) => backup_fut
                 .await
                 .map(|v| make_outcome(v, !primary_via_proxy, b_started, true))
                 .map_err(|_| e1),
+            Err(e1) => Err(e1),
         },
         res = &mut backup_fut => match res {
             Ok(v) => Ok(make_outcome(v, !primary_via_proxy, b_started, true)),

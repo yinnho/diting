@@ -1531,3 +1531,228 @@ async fn round40_resolve_redirect_ignores_304_and_stealth_redirect_keeps_identit
     );
     server.abort();
 }
+
+/// Build a tiny (~280-byte) valid RFC 1952 gzip payload that expands to
+/// `1 + repeats * 258` zero bytes via fixed-Huffman deflate back-references.
+fn build_gzip_zero_bomb(repeats: usize) -> Vec<u8> {
+    fn push_lsb(bits: &mut Vec<u8>, val: u32, n: u8) {
+        for i in 0..n {
+            bits.push(((val >> i) & 1) as u8);
+        }
+    }
+    fn push_msb(bits: &mut Vec<u8>, val: u32, n: u8) {
+        for i in (0..n).rev() {
+            bits.push(((val >> i) & 1) as u8);
+        }
+    }
+    let mut bits: Vec<u8> = Vec::new();
+    // BFINAL=1, BTYPE=01 (fixed Huffman)
+    push_lsb(&mut bits, 1, 1);
+    push_lsb(&mut bits, 1, 2);
+    // Literal 0x00: fixed code 00110000 (8 bits MSB-first)
+    push_msb(&mut bits, 0b0011_0000, 8);
+    // Symbol 285 (length 258): fixed code 11000101 (8 bits MSB-first) + distance 1 (code 00000, 5 bits)
+    for _ in 0..repeats {
+        push_msb(&mut bits, 0b1100_0101, 8);
+        push_msb(&mut bits, 0b00000, 5);
+    }
+    // End-of-block symbol 256: fixed code 0000000 (7 bits)
+    push_msb(&mut bits, 0b000_0000, 7);
+
+    let mut deflate = Vec::with_capacity(bits.len().div_ceil(8));
+    for chunk in bits.chunks(8) {
+        let mut byte = 0u8;
+        for (i, &b) in chunk.iter().enumerate() {
+            byte |= b << i;
+        }
+        deflate.push(byte);
+    }
+
+    let total_len = 1 + repeats * 258;
+    let mut crc = 0xFFFF_FFFFu32;
+    for _ in 0..total_len {
+        crc ^= 0;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc ^= 0xFFFF_FFFF;
+
+    let mut gz = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff];
+    gz.extend_from_slice(&deflate);
+    gz.extend_from_slice(&crc.to_le_bytes());
+    gz.extend_from_slice(&(total_len as u32).to_le_bytes());
+    gz
+}
+
+#[tokio::test]
+async fn round56_net_decompression_bomb_ssrf_cors_and_proxy_redaction() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Gzip decompression bomb (~1 KiB compressed -> 258 KiB decompressed)
+    //    must fail with TooLarge at a 4 KiB cap instead of buffering everything.
+    let bomb = build_gzip_zero_bomb(1000);
+    assert!(
+        bomb.len() < 2048,
+        "bomb payload should be compact on wire: {} bytes",
+        bomb.len()
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bomb_srv = bomb.clone();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bomb_srv.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&bomb_srv).await;
+        }
+    });
+    let raw_client = diting_wire::Client::builder().build().unwrap();
+    let resp = raw_client
+        .get(format!("http://{addr}/bomb"))
+        .send()
+        .await
+        .unwrap();
+    let res = crate::pipeline::read_response_body_capped(resp, 4096).await;
+    assert!(
+        matches!(
+            res,
+            Err(crate::pipeline::BodyReadError::TooLarge { limit: 4096 })
+        ),
+        "gzip bomb must trip read_response_body_capped"
+    );
+    srv.abort();
+
+    // 2. Proxy credential redaction preserves host:port while stripping user:pass.
+    assert_eq!(
+        crate::pipeline::redact_proxy_url("http://alice:s3cr3t@proxy.corp:8080"),
+        "http://***@proxy.corp:8080/"
+    );
+    assert_eq!(
+        crate::pipeline::redact_proxy_url("http://127.0.0.1:1"),
+        "http://127.0.0.1:1"
+    );
+    assert_eq!(
+        crate::pipeline::redact_proxy_url("socks5://bob:hunter2@[bad host"),
+        "socks5://***@[bad host"
+    );
+
+    // 3. Expanded IPv6 SSRF deny-set (site-local, RFC 8215 NAT64, benchmarking, SIIT).
+    for forbidden in [
+        "fec0::1",
+        "64:ff9b:1::101:101",
+        "2001:2::1",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:169.254.169.254",
+    ] {
+        assert!(
+            super::is_forbidden_base(forbidden.parse().unwrap()),
+            "{forbidden} must be forbidden"
+        );
+    }
+    assert!(!super::is_forbidden_base(
+        "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+    ));
+
+    // 4. Typed SsrfBlockedError blocks hedge/failover even in Phase 2.
+    let ssrf_err = super::SsrfBlockedError("SSRF blocked: test".into());
+    assert!(super::is_ssrf_error(&ssrf_err));
+    let backup_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bflag = backup_ran.clone();
+    let race_err = crate::hedge::race_or_failover(
+        false,
+        Some(std::time::Duration::from_millis(10)),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            Err::<(), &'static str>("ssrf-denied")
+        },
+        move || {
+            bflag.store(true, std::sync::atomic::Ordering::SeqCst);
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok::<(), &'static str>(())
+            }
+        },
+        |e| *e != "ssrf-denied",
+    )
+    .await;
+    assert_eq!(race_err.unwrap_err(), "ssrf-denied");
+
+    // 5. Cross-origin anonymous CORS subresource:
+    //    - Must NOT absorb Set-Cookie into CookieJar.
+    //    - Redirect bounce (a -> b -> a) keeps omit_cookies=true and taints Origin to "null".
+    let init = Url::parse("https://a.example/page").unwrap();
+    let other = Url::parse("https://b.example/mod.js").unwrap();
+    let hop1 = super::metadata::cross_origin_cors_hop(
+        ResourceType::ModuleScript,
+        Some(&init),
+        &other,
+        false,
+        true,
+    );
+    assert_eq!(hop1, Some(("https://a.example".to_string(), true)));
+    let hop2_bounce = super::metadata::cross_origin_cors_hop(
+        ResourceType::ModuleScript,
+        Some(&init),
+        &init,
+        true,
+        true,
+    );
+    assert_eq!(hop2_bounce, Some(("null".to_string(), true)));
+
+    let cors_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cors_addr = cors_listener.local_addr().unwrap();
+    let cors_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = cors_listener.accept().await {
+            let mut req_buf = [0u8; 2048];
+            let _ = sock.read(&mut req_buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nSet-Cookie: anon_leak=1; Path=/\r\nContent-Type: application/javascript\r\nContent-Length: 2\r\nConnection: close\r\n\r\n//";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let jar = Arc::new(CookieJar::new());
+    let hc = HttpClient::with_full_options(jar.clone(), None, true);
+    let mod_url = Url::parse(&format!("http://{cors_addr}/mod.js")).unwrap();
+    let r = hc
+        .fetch_with_callbacks(
+            &mod_url,
+            None,
+            ResourceType::ModuleScript,
+            Some("https://other.example/"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200);
+    assert!(
+        jar.get_cookie_header(&mod_url).is_empty(),
+        "anonymous cross-origin CORS subresource must not store Set-Cookie"
+    );
+    cors_srv.abort();
+
+    // 6. Unknown internal __diting_* headers are stripped before the wire.
+    assert_eq!(
+        super::metadata::extra_header_wire_name("__diting_doc_cache_control", true),
+        Some("Cache-Control")
+    );
+    assert_eq!(
+        super::metadata::extra_header_wire_name("__diting_doc_cache_control", false),
+        None
+    );
+    assert_eq!(
+        super::metadata::extra_header_wire_name("__diting_secret_flag", true),
+        None
+    );
+    assert_eq!(
+        super::metadata::extra_header_wire_name("X-Normal", false),
+        Some("X-Normal")
+    );
+}

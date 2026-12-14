@@ -71,20 +71,23 @@ pub(crate) fn is_navigation(rt: ResourceType) -> bool {
 }
 
 /// Cross-origin CORS metadata for subresources (`<script type="module">`,
-/// `<script crossorigin>`, `<link rel="stylesheet" crossorigin>`).
+/// `<script crossorigin>`, `<link rel="stylesheet" crossorigin>`), accounting
+/// for cross-origin redirect chains (Fetch §4.4 & §4.6).
 ///
-/// Returns `Some((origin, omit_cookies))` when `rt` is a CORS-mode subresource
-/// crossing an origin boundary from `initiator` to `target`:
-/// - Anonymous / same-origin credentials (`ModuleScript`, `CorsScript`,
-///   `CorsStylesheet`): `Origin` on, `Cookie` omitted (`omit_cookies = true`).
-/// - `use-credentials` (`CorsScriptCredentials`, `CorsStylesheetCredentials`):
-///   `Origin` on, `Cookie` kept (`omit_cookies = false`).
-pub(crate) fn cross_origin_cors(
+/// - When `tainted_origin` is true (a cross-origin redirect crossed another
+///   origin boundary), `Origin` serializes as `"null"`.
+/// - For `same-origin` credentials mode (`ModuleScript`, `CorsScript`,
+///   `CorsStylesheet`), once any hop in the chain is cross-origin
+///   (`ever_cross_origin`), cookies remain omitted even if a redirect bounces
+///   back to the initiator's origin.
+pub(crate) fn cross_origin_cors_hop(
     rt: ResourceType,
     initiator: Option<&url::Url>,
     target: &url::Url,
+    tainted_origin: bool,
+    ever_cross_origin: bool,
 ) -> Option<(String, bool)> {
-    let omit_cookies = match rt {
+    let same_origin_creds = match rt {
         ResourceType::ModuleScript | ResourceType::CorsScript | ResourceType::CorsStylesheet => {
             true
         }
@@ -92,8 +95,24 @@ pub(crate) fn cross_origin_cors(
         _ => return None,
     };
     let initiator = initiator?;
-    (initiator.origin() != target.origin())
-        .then(|| (initiator.origin().ascii_serialization(), omit_cookies))
+    let cross = initiator.origin() != target.origin();
+    if !cross && !ever_cross_origin && !tainted_origin {
+        return None;
+    }
+    let origin = if tainted_origin {
+        "null".to_string()
+    } else {
+        initiator.origin().ascii_serialization()
+    };
+    Some((origin, same_origin_creds))
+}
+
+pub(crate) fn cross_origin_cors(
+    rt: ResourceType,
+    initiator: Option<&url::Url>,
+    target: &url::Url,
+) -> Option<(String, bool)> {
+    cross_origin_cors_hop(rt, initiator, target, false, false)
 }
 
 /// CDP `Network.ResourceType`-shaped label for a request. Drives
@@ -169,10 +188,16 @@ impl ResourceType {
 /// Map an `extra_headers` entry key to its wire header name for a request hop.
 /// Internal navigation-only reload directives (`__diting_doc_cache_control`)
 /// translate to `Cache-Control` on navigation hops and are skipped on
-/// subresources so fresh cacheable subresources can still hit HTTP cache.
+/// subresources; any other internal `__diting_*` sentinel is never sent on the
+/// wire.
 pub(crate) fn extra_header_wire_name(name: &str, is_navigation: bool) -> Option<&str> {
-    if name == "__diting_doc_cache_control" {
+    if name.eq_ignore_ascii_case("__diting_doc_cache_control") {
         is_navigation.then_some("Cache-Control")
+    } else if name
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("__diting_"))
+    {
+        None
     } else {
         Some(name)
     }

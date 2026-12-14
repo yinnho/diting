@@ -112,6 +112,13 @@ impl Drop for InflightGuard {
 
 pub struct DitingModuleLoader {
     pub base_url: String,
+    /// Updated when `JsRuntime::set_url` / `attach_document` changes the
+    /// document URL after runtime creation so `resolve`, `blob:`, and dynamic
+    /// module CORS checks see the live document origin.
+    dynamic_base_url: RefCell<Option<String>>,
+    /// Storage partition key for `blob:` URL isolation (non-empty for opaque
+    /// `data:` workers so they cannot load parent or sibling opaque blobs).
+    blob_partition_key: RefCell<String>,
     /// Proxy URL threaded through to every dynamic ES-module fetch (#139).
     /// `None` keeps the pre-#139 direct-connection behaviour for callers
     /// that haven't been updated.
@@ -149,12 +156,29 @@ impl DitingModuleLoader {
     ) -> Self {
         DitingModuleLoader {
             base_url: base_url.to_string(),
+            dynamic_base_url: RefCell::new(None),
+            blob_partition_key: RefCell::new(String::new()),
             proxy_url,
             import_map,
             blob_store,
             http_client: RefCell::new(None),
             cache: Rc::new(RefCell::new(ModuleCache::default())),
         }
+    }
+
+    pub(crate) fn set_base_url(&self, url: &str) {
+        *self.dynamic_base_url.borrow_mut() = Some(url.to_string());
+    }
+
+    pub(crate) fn set_blob_partition_key(&self, key: String) {
+        *self.blob_partition_key.borrow_mut() = key;
+    }
+
+    fn effective_base_url(&self) -> String {
+        self.dynamic_base_url
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.base_url.clone())
     }
 
     pub(crate) fn set_http_client(&self, client: std::sync::Arc<diting_net::HttpClient>) {
@@ -518,15 +542,23 @@ fn data_module_source(
 fn blob_module_source(
     _module_specifier: &ModuleSpecifier,
     url: &str,
+    base_url: &str,
+    partition_key: &str,
     blob_store: &diting_runtime::worker_bridge::SharedBlobRegistry,
     module_type: RequestedModuleType,
 ) -> Result<ModuleSource, ModuleLoaderError> {
-    let entry = blob_store.get(url).ok_or_else(|| {
-        io_err(format!(
-            "Failed to fetch module {}: blob URL not found (revoked or never created)",
-            url
-        ))
-    })?;
+    let caller_origin = url::Url::parse(base_url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    let entry = blob_store
+        .get_for_context(url, &caller_origin, partition_key)
+        .ok_or_else(|| {
+            io_err(format!(
+                "Failed to fetch module {}: blob URL not found (revoked, cross-origin, or never created)",
+                url
+            ))
+        })?;
     let code = String::from_utf8_lossy(&entry.bytes).into_owned();
     validate_and_synthesize_module_source(
         url,
@@ -550,9 +582,9 @@ impl ModuleLoader for DitingModuleLoader {
         // resolves <script type=module src> as a resource URL before it
         // starts a graph; the document import map must not remap that root
         // URL.
+        let eff_base = self.effective_base_url();
         if referrer == "." {
-            return resolve_import(specifier, &self.base_url)
-                .map_err(|error| io_err(error.to_string()));
+            return resolve_import(specifier, &eff_base).map_err(|error| io_err(error.to_string()));
         }
 
         // V8 hands the host callback the import() call site's resource
@@ -567,7 +599,7 @@ impl ModuleLoader for DitingModuleLoader {
             || referrer == "about:blank"
             || referrer == "undefined"
         {
-            &self.base_url
+            eff_base.as_str()
         } else {
             referrer
         };
@@ -609,9 +641,13 @@ impl ModuleLoader for DitingModuleLoader {
                 ));
             }
             "blob" => {
+                let eff_base = self.effective_base_url();
+                let part_key = self.blob_partition_key.borrow().clone();
                 return ModuleLoadResponse::Sync(blob_module_source(
                     module_specifier,
                     &url,
+                    &eff_base,
+                    &part_key,
                     &self.blob_store,
                     module_type,
                 ));
@@ -689,7 +725,7 @@ impl ModuleLoader for DitingModuleLoader {
         // plain Option<String> rather than borrowing &self across an `await`.
         let proxy_url = self.proxy_url.clone();
         let http_client = self.http_client.borrow().clone();
-        let referrer = self.base_url.clone();
+        let referrer = self.effective_base_url();
         let guard = InflightGuard {
             cache: self.cache.clone(),
             url: url.clone(),

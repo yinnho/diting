@@ -26,7 +26,8 @@ use super::worker_net_d1m::{
 use super::worker_scope_d1m::{ensure_worker_ifaces, WORKER_MAIN_ONLY};
 use super::worker_threaded_d1r::{priv_key, snapshot_local_blob_fallback};
 use crate::worker_bridge::{
-    blob_registry_get, with_realm_bridge, RealmWaker, WorkerNavigatorInit, WorkerOutboundEvent,
+    blob_registry_get_for_context, with_realm_bridge, RealmWaker, WorkerNavigatorInit,
+    WorkerOutboundEvent,
 };
 use crate::worker_wire::{deserialize_wire_value, serialize_wire_value, WirePayload};
 
@@ -54,7 +55,7 @@ pub struct WorkerGlobalInit {
     pub closing: Arc<AtomicBool>,
     pub terminated: Arc<AtomicBool>,
     pub pending_out_events: Arc<AtomicUsize>,
-    pub outbound_tx: mpsc::Sender<WorkerOutboundEvent>,
+    pub outbound_tx: mpsc::SyncSender<WorkerOutboundEvent>,
     pub parent_waker: Option<RealmWaker>,
     pub sync_import_fetcher: SyncImportFetcher,
 }
@@ -79,7 +80,7 @@ pub struct WorkerSelfBridge {
     pub closing: Arc<AtomicBool>,
     pub terminated: Arc<AtomicBool>,
     pub pending_out_events: Arc<AtomicUsize>,
-    pub outbound_tx: mpsc::Sender<WorkerOutboundEvent>,
+    pub outbound_tx: mpsc::SyncSender<WorkerOutboundEvent>,
     pub parent_waker: Option<RealmWaker>,
     pub sync_import_fetcher: SyncImportFetcher,
 }
@@ -90,7 +91,7 @@ impl WorkerSelfBridge {
             return;
         }
         self.pending_out_events.fetch_add(1, Ordering::SeqCst);
-        if self.outbound_tx.send(ev).is_ok() {
+        if self.outbound_tx.try_send(ev).is_ok() {
             if let Some(ref w) = self.parent_waker {
                 w();
             }
@@ -467,8 +468,10 @@ unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInf
             return;
         };
         let snap_blob = if resolved.to_ascii_lowercase().starts_with("blob:") {
+            let (caller_origin, caller_part) =
+                super::worker_d1m::context_partition_key(scope, global);
             let entry = if crate::worker_bridge::has_realm_bridge(scope) {
-                blob_registry_get(scope, &resolved)
+                blob_registry_get_for_context(scope, &resolved, &caller_origin, &caller_part)
             } else {
                 snapshot_local_blob_fallback(scope, global, &resolved)
             };
@@ -806,7 +809,9 @@ pub fn dress_dedicated_worker_global_scope(
 
     let (resolved_origin, wloc_state) =
         compute_worker_origin_and_location(scope, global, &init.effective_url, &init.caller_origin);
-    let eff_part_key = if resolved_origin == "null" && init.caller_origin != "null" {
+    let eff_part_key = if init.effective_url.to_ascii_lowercase().starts_with("data:")
+        || (resolved_origin == "null" && init.caller_origin != "null")
+    {
         format!("opaque:worker:{}", init.wid)
     } else {
         init.partition_key.clone()

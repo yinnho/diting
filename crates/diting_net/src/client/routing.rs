@@ -1,12 +1,138 @@
-//! Per-request dual-pool routing and hedged racing for plain [`HttpClient`] hops.
+//! Per-request dual-pool routing, wire client construction, and hedged racing
+//! for plain [`HttpClient`] hops.
+
+use std::sync::Arc;
 
 use diting_wire::header::{HeaderMap, HeaderValue};
 use diting_wire::{Client, Method};
 use url::Url;
 
-use super::{shared_pool, tuned_builder, HttpClient};
+use super::{shared_pool, tuned_builder, HttpClient, SsrfGuardResolver};
+
+pub(super) fn attach_proxy_or_ssrf_guard(
+    mut builder: diting_wire::ClientBuilder,
+    proxy_url: Option<&str>,
+    allow_private_network: bool,
+) -> diting_wire::ClientBuilder {
+    let mut has_proxy = false;
+    if let Some(proxy) = proxy_url {
+        match diting_wire::Proxy::all(proxy) {
+            Ok(p) => {
+                builder = builder.proxy(p);
+                has_proxy = true;
+            }
+            Err(e) => tracing::warn!(
+                "proxy '{}' ignored ({}); falling back to SSRF-guarded direct client",
+                crate::pipeline::redact_proxy_url(proxy),
+                e
+            ),
+        }
+    }
+    if !has_proxy {
+        builder = builder.dns_resolver(Arc::new(SsrfGuardResolver::new(Arc::new(
+            std::sync::atomic::AtomicBool::new(allow_private_network),
+        ))));
+    }
+    builder
+}
 
 impl HttpClient {
+    /// The option set every plain (non-stealth) client shares — see
+    /// [`tuned_builder`] (module level, also the shared-pool recipe).
+    pub(super) async fn get_client(&self) -> &Client {
+        &**self
+            .client
+            .get_or_init(|| async {
+                if !self.fresh_pool {
+                    if let Some(shared) = shared_pool::shared_client(
+                        shared_pool::Flavor::Proxied(self.proxy_url.clone().unwrap_or_default()),
+                        self.emulate_chrome,
+                    ) {
+                        return shared;
+                    }
+                }
+                // No manual Accept-Encoding header: with the gzip/brotli/
+                // deflate/zstd features the client advertises and decodes on
+                // its own, by the RESPONSE's Content-Encoding.
+                let builder = attach_proxy_or_ssrf_guard(
+                    tuned_builder(self.base_builder()),
+                    self.proxy_url.as_deref(),
+                    self.allow_private_network,
+                );
+                Arc::new(builder.build().expect("failed to build HTTP client"))
+            })
+            .await
+    }
+
+    /// Build (once) a direct-connect client with no upstream proxy.
+    pub(super) async fn get_direct_client(&self) -> &Client {
+        &**self
+            .direct_client
+            .get_or_init(|| async {
+                if !self.fresh_pool {
+                    if let Some(shared) = shared_pool::shared_client(
+                        shared_pool::Flavor::Direct {
+                            ssrf_private: self.allow_private_network,
+                        },
+                        self.emulate_chrome,
+                    ) {
+                        return shared;
+                    }
+                }
+                Arc::new(
+                    attach_proxy_or_ssrf_guard(
+                        tuned_builder(self.base_builder()),
+                        None,
+                        self.allow_private_network,
+                    )
+                    .build()
+                    .expect("failed to build direct HTTP client"),
+                )
+            })
+            .await
+    }
+
+    pub(super) async fn get_insecure_client(&self) -> &Client {
+        &**self
+            .insecure_client
+            .get_or_init(|| async {
+                let builder = attach_proxy_or_ssrf_guard(
+                    tuned_builder(self.base_builder()).tls_cert_verification(false),
+                    self.proxy_url.as_deref(),
+                    self.allow_private_network,
+                );
+                Arc::new(
+                    builder
+                        .build()
+                        .expect("failed to build insecure HTTP client"),
+                )
+            })
+            .await
+    }
+
+    pub(super) async fn get_client_for(&self, url: &Url) -> (&Client, bool) {
+        if self
+            .ignore_cert_errors
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return (self.get_insecure_client().await, self.proxy_url.is_some());
+        }
+        if self.proxy_url.is_some() {
+            return (self.get_client().await, true);
+        }
+        if let Some(c) = self.get_auto_proxy_client(url).await {
+            return (c, true);
+        }
+        (self.get_direct_client().await, false)
+    }
+
+    pub(super) async fn get_auto_proxy_client(&self, url: &Url) -> Option<&Client> {
+        if !diting_env::env_knobs::should_auto_proxy(url.as_str()) {
+            return None;
+        }
+        self.get_auto_proxy_client_raw().await
+    }
+
     pub(super) async fn get_auto_proxy_client_raw(&self) -> Option<&Client> {
         let proxy = diting_env::env_knobs::proxy_from_env()?;
         self.auto_proxy_client
@@ -20,7 +146,10 @@ impl HttpClient {
                     }
                 }
                 let Ok(p) = diting_wire::Proxy::all(&proxy) else {
-                    tracing::warn!("auto-proxy URL '{}' is invalid; ignoring", proxy);
+                    tracing::warn!(
+                        "auto-proxy URL '{}' is invalid; ignoring",
+                        crate::pipeline::redact_proxy_url(&proxy)
+                    );
                     return None;
                 };
                 let builder = tuned_builder(self.base_builder()).proxy(p);

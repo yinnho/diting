@@ -33,12 +33,46 @@ static NEXT_REALM_BUS_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_BLOB_ENTRIES: usize = 512;
 const MAX_BLOB_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_OPFS_ORIGINS: usize = 64;
+pub const MAX_OPFS_DIRS_PER_ORIGIN: usize = 4096;
+pub const MAX_OPFS_FILES_PER_ORIGIN: usize = 4096;
+pub const MAX_OPFS_BYTES_PER_ORIGIN: usize = 64 * 1024 * 1024;
+pub const MAX_CHANNEL_MESSAGES: usize = 4096;
+pub const MAX_CHANNEL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BC_SUBSCRIBERS: usize = 512;
+const MAX_BC_BUCKETS_PER_REALM: usize = 4096;
+const MAX_REMOTE_PORTS_PER_REALM: usize = 4096;
+pub const MAX_INITIAL_PORT_QUEUE: usize = 4096;
+pub const MAX_PARENT_STAGING: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct SharedBlobEntry {
     pub bytes: Arc<[u8]>,
     pub mime: String,
     pub origin: String,
+    pub partition_key: String,
+}
+
+/// True when a caller with `(caller_origin, caller_part)` is allowed to read or
+/// revoke a `blob:` URL registered under `(entry_origin, entry_part)`.
+pub fn blob_access_allowed(
+    entry_origin: &str,
+    entry_part: &str,
+    caller_origin: &str,
+    caller_part: &str,
+) -> bool {
+    if !caller_origin.is_empty() && !entry_origin.is_empty() && entry_origin != caller_origin {
+        return false;
+    }
+    if (entry_part.starts_with("opaque:") || caller_part.starts_with("opaque:"))
+        && entry_part != caller_part
+    {
+        return false;
+    }
+    if !caller_part.is_empty() && !entry_part.is_empty() && entry_part != caller_part {
+        return false;
+    }
+    true
 }
 
 #[derive(Default)]
@@ -58,11 +92,33 @@ impl SharedBlobRegistry {
         Self::default()
     }
 
-    pub fn insert(&self, url: String, bytes: impl Into<Arc<[u8]>>, mime: String, origin: String) {
+    pub fn insert(
+        &self,
+        url: String,
+        bytes: impl Into<Arc<[u8]>>,
+        mime: String,
+        origin: String,
+    ) -> bool {
+        self.insert_with_partition(url, bytes, mime, origin, String::new())
+    }
+
+    pub fn insert_with_partition(
+        &self,
+        url: String,
+        bytes: impl Into<Arc<[u8]>>,
+        mime: String,
+        origin: String,
+        partition_key: String,
+    ) -> bool {
         let bytes: Arc<[u8]> = bytes.into();
         let entry_len = bytes.len();
+        // Reject a single blob exceeding the registry byte ceiling instead of
+        // evicting every entry and still exceeding MAX_BLOB_TOTAL_BYTES.
+        if entry_len > MAX_BLOB_TOTAL_BYTES {
+            return false;
+        }
         let Ok(mut g) = self.inner.write() else {
-            return;
+            return false;
         };
         if let Some(prev) = g.entries.remove(&url) {
             g.total_bytes = g.total_bytes.saturating_sub(prev.bytes.len());
@@ -88,8 +144,10 @@ impl SharedBlobRegistry {
                 bytes,
                 mime,
                 origin,
+                partition_key,
             },
         );
+        true
     }
 
     pub fn get(&self, url: &str) -> Option<SharedBlobEntry> {
@@ -97,13 +155,52 @@ impl SharedBlobRegistry {
         self.inner.read().ok()?.entries.get(key).cloned()
     }
 
+    pub fn get_for_context(
+        &self,
+        url: &str,
+        caller_origin: &str,
+        caller_part: &str,
+    ) -> Option<SharedBlobEntry> {
+        let entry = self.get(url)?;
+        if !blob_access_allowed(
+            &entry.origin,
+            &entry.partition_key,
+            caller_origin,
+            caller_part,
+        ) {
+            return None;
+        }
+        Some(entry)
+    }
+
     pub fn remove(&self, url: &str) -> bool {
+        let key = strip_blob_fragment(url);
         let Ok(mut g) = self.inner.write() else {
             return false;
         };
-        if let Some(prev) = g.entries.remove(url) {
+        if let Some(prev) = g.entries.remove(key) {
             g.total_bytes = g.total_bytes.saturating_sub(prev.bytes.len());
-            g.fifo.retain(|k| k != url);
+            g.fifo.retain(|k| k != key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_for_context(&self, url: &str, caller_origin: &str, caller_part: &str) -> bool {
+        let key = strip_blob_fragment(url);
+        let Ok(mut g) = self.inner.write() else {
+            return false;
+        };
+        let allowed = g.entries.get(key).is_some_and(|e| {
+            blob_access_allowed(&e.origin, &e.partition_key, caller_origin, caller_part)
+        });
+        if !allowed {
+            return false;
+        }
+        if let Some(prev) = g.entries.remove(key) {
+            g.total_bytes = g.total_bytes.saturating_sub(prev.bytes.len());
+            g.fifo.retain(|k| k != key);
             true
         } else {
             false
@@ -148,6 +245,7 @@ pub fn extract_blob_url_origin(blob_url: &str) -> String {
 pub struct OriginOpfsData {
     pub dirs: HashSet<String>,
     pub files: HashMap<String, Arc<[u8]>>,
+    pub total_bytes: usize,
 }
 
 impl OriginOpfsData {
@@ -157,7 +255,58 @@ impl OriginOpfsData {
         Self {
             dirs,
             files: HashMap::new(),
+            total_bytes: 0,
         }
+    }
+
+    pub fn insert_dir(&mut self, path: String) -> Result<(), &'static str> {
+        if self.dirs.contains(&path) {
+            return Ok(());
+        }
+        if self.dirs.len() >= MAX_OPFS_DIRS_PER_ORIGIN {
+            return Err("OPFS directory quota exceeded.");
+        }
+        self.dirs.insert(path);
+        Ok(())
+    }
+
+    pub fn insert_file(&mut self, path: String, data: Arc<[u8]>) -> Result<(), &'static str> {
+        let prev_len = self.files.get(&path).map(|b| b.len());
+        if prev_len.is_none() && self.files.len() >= MAX_OPFS_FILES_PER_ORIGIN {
+            return Err("OPFS file count quota exceeded.");
+        }
+        let next_total = self
+            .total_bytes
+            .saturating_sub(prev_len.unwrap_or(0))
+            .saturating_add(data.len());
+        if next_total > MAX_OPFS_BYTES_PER_ORIGIN {
+            return Err("OPFS origin storage quota exceeded.");
+        }
+        self.total_bytes = next_total;
+        self.files.insert(path, data);
+        Ok(())
+    }
+
+    pub fn remove_file(&mut self, path: &str) -> bool {
+        if let Some(prev) = self.files.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_subtree(&mut self, target: &str, prefix: &str) {
+        let mut freed = 0usize;
+        self.files.retain(|k, v| {
+            let drop = k.starts_with(prefix);
+            if drop {
+                freed = freed.saturating_add(v.len());
+            }
+            !drop
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        self.dirs.retain(|k| k != target && !k.starts_with(prefix));
     }
 }
 
@@ -171,11 +320,18 @@ impl SharedOpfsStore {
         Self::default()
     }
 
-    pub fn ensure_origin(&self, origin: &str) {
+    pub fn ensure_origin(&self, origin: &str) -> bool {
         if let Ok(mut g) = self.inner.write() {
-            g.entry(origin.to_string())
-                .or_insert_with(OriginOpfsData::new_with_root);
+            if g.contains_key(origin) {
+                return true;
+            }
+            if g.len() >= MAX_OPFS_ORIGINS {
+                return false;
+            }
+            g.insert(origin.to_string(), OriginOpfsData::new_with_root());
+            return true;
         }
+        false
     }
 
     pub fn with_origin_read<R>(
@@ -183,7 +339,9 @@ impl SharedOpfsStore {
         origin: &str,
         f: impl FnOnce(&OriginOpfsData) -> R,
     ) -> Option<R> {
-        self.ensure_origin(origin);
+        if !self.ensure_origin(origin) {
+            return None;
+        }
         let g = self.inner.read().ok()?;
         let data = g.get(origin)?;
         Some(f(data))
@@ -195,9 +353,13 @@ impl SharedOpfsStore {
         f: impl FnOnce(&mut OriginOpfsData) -> R,
     ) -> Option<R> {
         let mut g = self.inner.write().ok()?;
-        let data = g
-            .entry(origin.to_string())
-            .or_insert_with(OriginOpfsData::new_with_root);
+        if !g.contains_key(origin) {
+            if g.len() >= MAX_OPFS_ORIGINS {
+                return None;
+            }
+            g.insert(origin.to_string(), OriginOpfsData::new_with_root());
+        }
+        let data = g.get_mut(origin)?;
         Some(f(data))
     }
 }
@@ -206,14 +368,43 @@ impl SharedOpfsStore {
 // 3. Cross-Isolate BroadcastChannel Pub/Sub Bus
 // ============================================================================
 
+fn try_reserve_bytes(counter: &AtomicUsize, add: usize, cap: usize) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(add) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn release_bytes(counter: &AtomicUsize, sub: usize) {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(sub);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 pub struct BroadcastPacket {
     pub bucket_key: String,
     pub sender_origin: String,
     pub payload: WirePayload,
+    pub approx_bytes: usize,
 }
 
 struct BroadcastSubscriber {
-    tx: mpsc::Sender<BroadcastPacket>,
+    tx: mpsc::SyncSender<BroadcastPacket>,
+    queued_bytes: Arc<AtomicUsize>,
     waker: Arc<Mutex<Option<RealmWaker>>>,
     buckets: HashMap<String, usize>,
 }
@@ -226,8 +417,26 @@ pub struct SharedBroadcastBus {
 pub struct RealmBroadcastEndpoint {
     pub realm_id: u64,
     pub rx: Mutex<mpsc::Receiver<BroadcastPacket>>,
+    pub queued_bytes: Arc<AtomicUsize>,
     pub waker: Arc<Mutex<Option<RealmWaker>>>,
     bus: SharedBroadcastBus,
+}
+
+impl RealmBroadcastEndpoint {
+    pub fn drain_packets(&self) -> Vec<BroadcastPacket> {
+        let mut list = Vec::new();
+        let mut freed = 0usize;
+        if let Ok(rx) = self.rx.lock() {
+            while let Ok(pkt) = rx.try_recv() {
+                freed = freed.saturating_add(pkt.approx_bytes);
+                list.push(pkt);
+            }
+        }
+        if freed > 0 {
+            release_bytes(&self.queued_bytes, freed);
+        }
+        list
+    }
 }
 
 impl Drop for RealmBroadcastEndpoint {
@@ -245,21 +454,26 @@ impl SharedBroadcastBus {
 
     pub fn attach_realm(&self) -> Arc<RealmBroadcastEndpoint> {
         let realm_id = NEXT_REALM_BUS_ID.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MAX_CHANNEL_MESSAGES);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let waker = Arc::new(Mutex::new(None));
         if let Ok(mut subs) = self.subscribers.lock() {
-            subs.insert(
-                realm_id,
-                BroadcastSubscriber {
-                    tx,
-                    waker: waker.clone(),
-                    buckets: HashMap::new(),
-                },
-            );
+            if subs.len() < MAX_BC_SUBSCRIBERS {
+                subs.insert(
+                    realm_id,
+                    BroadcastSubscriber {
+                        tx,
+                        queued_bytes: queued_bytes.clone(),
+                        waker: waker.clone(),
+                        buckets: HashMap::new(),
+                    },
+                );
+            }
         }
         Arc::new(RealmBroadcastEndpoint {
             realm_id,
             rx: Mutex::new(rx),
+            queued_bytes,
             waker,
             bus: self.clone(),
         })
@@ -268,7 +482,11 @@ impl SharedBroadcastBus {
     pub fn subscribe_bucket(&self, realm_id: u64, bucket_key: &str) {
         if let Ok(mut subs) = self.subscribers.lock() {
             if let Some(sub) = subs.get_mut(&realm_id) {
-                *sub.buckets.entry(bucket_key.to_string()).or_insert(0) += 1;
+                if sub.buckets.contains_key(bucket_key)
+                    || sub.buckets.len() < MAX_BC_BUCKETS_PER_REALM
+                {
+                    *sub.buckets.entry(bucket_key.to_string()).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -302,7 +520,12 @@ impl SharedBroadcastBus {
         sender_origin: &str,
         payload: &WirePayload,
     ) {
-        let targets: Vec<(mpsc::Sender<BroadcastPacket>, Option<RealmWaker>)> = {
+        let approx_bytes = payload.approx_bytes();
+        let targets: Vec<(
+            mpsc::SyncSender<BroadcastPacket>,
+            Arc<AtomicUsize>,
+            Option<RealmWaker>,
+        )> = {
             let Ok(subs) = self.subscribers.lock() else {
                 return;
             };
@@ -312,20 +535,32 @@ impl SharedBroadcastBus {
                 })
                 .map(|(_, sub)| {
                     let w = sub.waker.lock().ok().and_then(|g| g.clone());
-                    (sub.tx.clone(), w)
+                    (sub.tx.clone(), sub.queued_bytes.clone(), w)
                 })
                 .collect()
         };
-        for (tx, waker) in targets {
-            if let Some(cloned) = payload.try_clone_without_ports() {
-                let _ = tx.send(BroadcastPacket {
+        for (tx, queued_bytes, waker) in targets {
+            if !try_reserve_bytes(&queued_bytes, approx_bytes, MAX_CHANNEL_BYTES) {
+                continue;
+            }
+            let Some(cloned) = payload.try_clone_without_ports() else {
+                release_bytes(&queued_bytes, approx_bytes);
+                continue;
+            };
+            if tx
+                .try_send(BroadcastPacket {
                     bucket_key: bucket_key.to_string(),
                     sender_origin: sender_origin.to_string(),
                     payload: cloned,
-                });
+                    approx_bytes,
+                })
+                .is_ok()
+            {
                 if let Some(w) = waker {
                     w();
                 }
+            } else {
+                release_bytes(&queued_bytes, approx_bytes);
             }
         }
     }
@@ -341,18 +576,24 @@ pub enum CrossThreadPortPacket {
 }
 
 pub struct CrossThreadPortEndpoint {
-    pub tx: mpsc::Sender<CrossThreadPortPacket>,
+    pub tx: mpsc::SyncSender<CrossThreadPortPacket>,
     pub rx: Mutex<mpsc::Receiver<CrossThreadPortPacket>>,
+    my_queued_bytes: Arc<AtomicUsize>,
+    peer_queued_bytes: Arc<AtomicUsize>,
     pub my_waker: Arc<Mutex<Option<RealmWaker>>>,
     pub peer_waker: Arc<Mutex<Option<RealmWaker>>>,
     pub peer_closed: Arc<AtomicBool>,
+    peer_peer_closed: Arc<AtomicBool>,
+    close_delivered: AtomicBool,
     pub initial_queue: Mutex<Vec<WirePayload>>,
 }
 
 impl CrossThreadPortEndpoint {
     pub fn new_entangled_pair() -> (Arc<Self>, Arc<Self>) {
-        let (tx_ab, rx_ba) = mpsc::channel();
-        let (tx_ba, rx_ab) = mpsc::channel();
+        let (tx_ab, rx_ba) = mpsc::sync_channel(MAX_CHANNEL_MESSAGES);
+        let (tx_ba, rx_ab) = mpsc::sync_channel(MAX_CHANNEL_MESSAGES);
+        let qbytes_a = Arc::new(AtomicUsize::new(0));
+        let qbytes_b = Arc::new(AtomicUsize::new(0));
         let waker_a = Arc::new(Mutex::new(None));
         let waker_b = Arc::new(Mutex::new(None));
         let closed_a = Arc::new(AtomicBool::new(false));
@@ -361,17 +602,25 @@ impl CrossThreadPortEndpoint {
         let end_a = Arc::new(Self {
             tx: tx_ab,
             rx: Mutex::new(rx_ab),
+            my_queued_bytes: qbytes_a.clone(),
+            peer_queued_bytes: qbytes_b.clone(),
             my_waker: waker_a.clone(),
             peer_waker: waker_b.clone(),
-            peer_closed: closed_b,
+            peer_closed: closed_b.clone(),
+            peer_peer_closed: closed_a.clone(),
+            close_delivered: AtomicBool::new(false),
             initial_queue: Mutex::new(Vec::new()),
         });
         let end_b = Arc::new(Self {
             tx: tx_ba,
             rx: Mutex::new(rx_ba),
+            my_queued_bytes: qbytes_b,
+            peer_queued_bytes: qbytes_a,
             my_waker: waker_b,
             peer_waker: waker_a,
             peer_closed: closed_a,
+            peer_peer_closed: closed_b,
+            close_delivered: AtomicBool::new(false),
             initial_queue: Mutex::new(Vec::new()),
         });
         (end_a, end_b)
@@ -383,19 +632,58 @@ impl CrossThreadPortEndpoint {
         }
     }
 
-    pub fn send_message(&self, payload: WirePayload) {
+    pub fn send_message(&self, payload: WirePayload) -> bool {
+        let approx = payload.approx_bytes();
+        if !try_reserve_bytes(&self.peer_queued_bytes, approx, MAX_CHANNEL_BYTES) {
+            return false;
+        }
         if self
             .tx
-            .send(CrossThreadPortPacket::Message(payload))
+            .try_send(CrossThreadPortPacket::Message(payload))
             .is_ok()
         {
             self.wake_peer();
+            true
+        } else {
+            release_bytes(&self.peer_queued_bytes, approx);
+            false
         }
     }
 
     pub fn send_close(&self) {
-        let _ = self.tx.send(CrossThreadPortPacket::Close);
+        self.peer_peer_closed.store(true, Ordering::SeqCst);
+        let _ = self.tx.try_send(CrossThreadPortPacket::Close);
         self.wake_peer();
+    }
+
+    pub fn drain_packets(&self) -> Vec<CrossThreadPortPacket> {
+        let mut out = Vec::new();
+        let mut saw_close = false;
+        let mut freed = 0usize;
+        if let Ok(rx) = self.rx.lock() {
+            while let Ok(pkt) = rx.try_recv() {
+                match &pkt {
+                    CrossThreadPortPacket::Message(wp) => {
+                        freed = freed.saturating_add(wp.approx_bytes());
+                    }
+                    CrossThreadPortPacket::Close => {
+                        saw_close = true;
+                        self.close_delivered.store(true, Ordering::SeqCst);
+                    }
+                }
+                out.push(pkt);
+            }
+        }
+        if freed > 0 {
+            release_bytes(&self.my_queued_bytes, freed);
+        }
+        if !saw_close
+            && self.peer_closed.load(Ordering::SeqCst)
+            && !self.close_delivered.swap(true, Ordering::SeqCst)
+        {
+            out.push(CrossThreadPortPacket::Close);
+        }
+        out
     }
 
     pub fn wake_peer(&self) {
@@ -475,13 +763,15 @@ impl RealmBridgeState {
         self.waker.lock().ok().and_then(|g| g.clone())
     }
 
-    pub fn register_remote_port(&self, ep: Arc<CrossThreadPortEndpoint>) -> u64 {
+    pub fn register_remote_port(&self, ep: Arc<CrossThreadPortEndpoint>) -> Option<u64> {
         let id = NEXT_PORT_BRIDGE_ID.fetch_add(1, Ordering::Relaxed);
-        ep.bind_realm_waker(self.current_waker());
-        if let Ok(mut g) = self.remote_ports.lock() {
-            g.insert(id, ep);
+        let mut g = self.remote_ports.lock().ok()?;
+        if g.len() >= MAX_REMOTE_PORTS_PER_REALM {
+            return None;
         }
-        id
+        ep.bind_realm_waker(self.current_waker());
+        g.insert(id, ep);
+        Some(id)
     }
 
     pub fn get_remote_port(&self, id: u64) -> Option<Arc<CrossThreadPortEndpoint>> {
@@ -629,7 +919,7 @@ pub struct ThreadedWorkerControl {
     pub worker_busy: Arc<AtomicBool>,
     pub pending_cmds: Arc<AtomicUsize>,
     pub pending_out_events: Arc<AtomicUsize>,
-    pub cmd_tx: mpsc::Sender<WorkerInboundCmd>,
+    pub cmd_tx: mpsc::SyncSender<WorkerInboundCmd>,
     pub evt_rx: Mutex<mpsc::Receiver<WorkerOutboundEvent>>,
     pub parent_staging: Mutex<VecDeque<WorkerOutboundEvent>>,
     pub worker_waker: Arc<dyn Fn() + Send + Sync>,
@@ -667,7 +957,7 @@ impl ThreadedWorkerControl {
         if tracks_pending {
             self.pending_cmds.fetch_add(1, Ordering::SeqCst);
         }
-        let ok = self.cmd_tx.send(cmd).is_ok();
+        let ok = self.cmd_tx.try_send(cmd).is_ok();
         if ok {
             (self.worker_waker)();
         } else if tracks_pending {
@@ -721,22 +1011,67 @@ pub fn blob_registry_insert(
     url: &str,
     bytes: impl Into<Arc<[u8]>>,
     mime: &str,
-) {
+) -> bool {
     let origin = extract_blob_url_origin(url);
-    let _ = with_realm_bridge(scope, |bridge| {
-        bridge
-            .origin_ctx
-            .blobs
-            .insert(url.to_string(), bytes, mime.to_string(), origin);
-    });
+    blob_registry_insert_for_context(scope, url, bytes, mime, &origin, "")
+}
+
+pub fn blob_registry_insert_for_context(
+    scope: &v8::Isolate,
+    url: &str,
+    bytes: impl Into<Arc<[u8]>>,
+    mime: &str,
+    origin: &str,
+    partition_key: &str,
+) -> bool {
+    with_realm_bridge(scope, |bridge| {
+        bridge.origin_ctx.blobs.insert_with_partition(
+            url.to_string(),
+            bytes,
+            mime.to_string(),
+            origin.to_string(),
+            partition_key.to_string(),
+        )
+    })
+    .unwrap_or(false)
 }
 
 pub fn blob_registry_get(scope: &v8::Isolate, url: &str) -> Option<SharedBlobEntry> {
     with_realm_bridge(scope, |bridge| bridge.origin_ctx.blobs.get(url)).flatten()
 }
 
+pub fn blob_registry_get_for_context(
+    scope: &v8::Isolate,
+    url: &str,
+    caller_origin: &str,
+    caller_part: &str,
+) -> Option<SharedBlobEntry> {
+    with_realm_bridge(scope, |bridge| {
+        bridge
+            .origin_ctx
+            .blobs
+            .get_for_context(url, caller_origin, caller_part)
+    })
+    .flatten()
+}
+
 pub fn blob_registry_remove(scope: &v8::Isolate, url: &str) -> bool {
     with_realm_bridge(scope, |bridge| bridge.origin_ctx.blobs.remove(url)).unwrap_or(false)
+}
+
+pub fn blob_registry_remove_for_context(
+    scope: &v8::Isolate,
+    url: &str,
+    caller_origin: &str,
+    caller_part: &str,
+) -> bool {
+    with_realm_bridge(scope, |bridge| {
+        bridge
+            .origin_ctx
+            .blobs
+            .remove_for_context(url, caller_origin, caller_part)
+    })
+    .unwrap_or(false)
 }
 
 pub fn shared_opfs_of(scope: &v8::Isolate) -> Option<SharedOpfsStore> {
@@ -757,4 +1092,189 @@ pub fn realm_waker_of(scope: &v8::Isolate) -> Option<RealmWaker> {
 
 pub fn has_realm_bridge(scope: &v8::Isolate) -> bool {
     with_realm_bridge(scope, |_| ()).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker_wire::{WireNode, WireVal};
+
+    fn make_payload_bytes(len: usize) -> WirePayload {
+        let buf: Arc<[u8]> = vec![0xABu8; len].into();
+        WirePayload {
+            nodes: vec![WireNode::ArrayBuffer(buf)],
+            root: WireVal::Node(0),
+            ports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn round56_blob_registry_rejects_oversized_entry_and_enforces_context_isolation() {
+        let reg = SharedBlobRegistry::new();
+        assert!(reg.insert_with_partition(
+            "blob:https://a.test/1".to_string(),
+            vec![1u8, 2, 3],
+            "text/plain".to_string(),
+            "https://a.test".to_string(),
+            "https://a.test".to_string(),
+        ));
+
+        // Single blob exceeding MAX_BLOB_TOTAL_BYTES is rejected WITHOUT evicting
+        // existing healthy entries.
+        let oversized = vec![0u8; MAX_BLOB_TOTAL_BYTES + 1];
+        assert!(!reg.insert_with_partition(
+            "blob:https://a.test/huge".to_string(),
+            oversized,
+            "application/octet-stream".to_string(),
+            "https://a.test".to_string(),
+            "https://a.test".to_string(),
+        ));
+        assert!(reg
+            .get_for_context("blob:https://a.test/1", "https://a.test", "https://a.test")
+            .is_some());
+
+        // Cross-origin and cross-partition callers are rejected for both get and remove.
+        assert!(reg
+            .get_for_context("blob:https://a.test/1", "https://b.test", "https://b.test")
+            .is_none());
+        assert!(reg
+            .get_for_context(
+                "blob:https://a.test/1",
+                "https://a.test",
+                "https://other-top.test"
+            )
+            .is_none());
+        assert!(reg
+            .get_for_context("blob:https://a.test/1", "null", "opaque:worker:1")
+            .is_none());
+        assert!(!reg.remove_for_context(
+            "blob:https://a.test/1",
+            "https://b.test",
+            "https://b.test"
+        ));
+        assert!(!reg.remove_for_context("blob:https://a.test/1", "null", "opaque:worker:1"));
+
+        // Opaque partition isolation: two opaque realms ("null") with distinct
+        // `opaque:` keys cannot read each other's blobs, nor can an unpartitioned
+        // caller read an opaque worker's blob.
+        assert!(reg.insert_with_partition(
+            "blob:null/opaque-1".to_string(),
+            vec![9u8],
+            "text/javascript".to_string(),
+            "null".to_string(),
+            "opaque:worker:1".to_string(),
+        ));
+        assert!(reg
+            .get_for_context("blob:null/opaque-1", "null", "opaque:worker:2")
+            .is_none());
+        assert!(reg
+            .get_for_context("blob:null/opaque-1", "null", "")
+            .is_none());
+        assert!(reg
+            .get_for_context("blob:null/opaque-1", "null", "opaque:worker:1")
+            .is_some());
+
+        // Same-origin + same-partition revoke succeeds.
+        assert!(reg.remove_for_context(
+            "blob:https://a.test/1",
+            "https://a.test",
+            "https://a.test"
+        ));
+        assert!(reg.get("blob:https://a.test/1").is_none());
+    }
+
+    #[test]
+    fn round56_opfs_store_enforces_origin_dir_file_and_byte_quotas() {
+        let store = SharedOpfsStore::new();
+
+        // Origin count quota (MAX_OPFS_ORIGINS = 64).
+        for i in 0..MAX_OPFS_ORIGINS {
+            assert!(store.ensure_origin(&format!("https://o{i}.test")));
+        }
+        assert!(!store.ensure_origin("https://overflow.test"));
+
+        // Byte quota and reclamation via overwrite, remove_file, and remove_subtree.
+        let origin = "https://o0.test";
+        let half = MAX_OPFS_BYTES_PER_ORIGIN / 2;
+        let big: Arc<[u8]> = vec![7u8; half].into();
+        let res1 = store
+            .with_origin_write(origin, |d| d.insert_file("a.bin".to_string(), big.clone()))
+            .unwrap();
+        assert!(res1.is_ok());
+        let res2 = store
+            .with_origin_write(origin, |d| {
+                d.insert_file("dir/b.bin".to_string(), big.clone())
+            })
+            .unwrap();
+        assert!(res2.is_ok());
+
+        // Adding 1 more byte overflows MAX_OPFS_BYTES_PER_ORIGIN.
+        let overflow = store
+            .with_origin_write(origin, |d| {
+                d.insert_file("c.bin".to_string(), Arc::from(&[1u8][..]))
+            })
+            .unwrap();
+        assert!(overflow.is_err());
+
+        // Overwriting a.bin with a tiny slice reclaims space.
+        let shrink = store
+            .with_origin_write(origin, |d| {
+                d.insert_file("a.bin".to_string(), Arc::from(&[1u8, 2][..]))
+            })
+            .unwrap();
+        assert!(shrink.is_ok());
+
+        // Removing subtree reclaims dir/b.bin bytes cleanly.
+        store.with_origin_write(origin, |d| {
+            d.insert_dir("dir".to_string()).unwrap();
+            d.remove_subtree("dir", "dir/");
+            assert_eq!(d.total_bytes, 2);
+            assert!(d.remove_file("a.bin"));
+            assert_eq!(d.total_bytes, 0);
+        });
+    }
+
+    #[test]
+    fn round56_bounded_port_and_broadcast_channels_drop_overflow_and_preserve_close() {
+        // 1. MessagePort pipe: flooding past MAX_CHANNEL_MESSAGES never blocks,
+        //    send_close() still delivers Close via atomic flag even when full,
+        //    and drain_packets() reclaims queued_bytes.
+        let (a, b) = CrossThreadPortEndpoint::new_entangled_pair();
+        let mut accepted = 0usize;
+        for _ in 0..(MAX_CHANNEL_MESSAGES + 64) {
+            if a.send_message(WirePayload {
+                nodes: Vec::new(),
+                root: WireVal::Number(1.0),
+                ports: Vec::new(),
+            }) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, MAX_CHANNEL_MESSAGES);
+        // Channel is now completely full; send_close() must still reach peer B.
+        a.send_close();
+        let drained = b.drain_packets();
+        assert_eq!(drained.len(), MAX_CHANNEL_MESSAGES + 1);
+        assert!(matches!(drained.last(), Some(CrossThreadPortPacket::Close)));
+        assert_eq!(b.my_queued_bytes.load(Ordering::Relaxed), 0);
+
+        // 2. BroadcastChannel bus: byte ceiling drops oversized bursts without
+        //    blocking and drain_packets() frees capacity for subsequent posts.
+        let bus = SharedBroadcastBus::new();
+        let sender = bus.attach_realm();
+        let recv = bus.attach_realm();
+        bus.subscribe_bucket(recv.realm_id, "origin|ch");
+        let chunk = make_payload_bytes(8 * 1024 * 1024); // 8 MiB
+        for _ in 0..16 {
+            bus.publish(sender.realm_id, "origin|ch", "https://a.test", &chunk);
+        }
+        let first_batch = recv.drain_packets();
+        assert!(!first_batch.is_empty());
+        assert!(first_batch.len() <= MAX_CHANNEL_BYTES / (8 * 1024 * 1024));
+        assert_eq!(recv.queued_bytes.load(Ordering::Relaxed), 0);
+
+        // After draining, fresh messages flow again.
+        bus.publish(sender.realm_id, "origin|ch", "https://a.test", &chunk);
+        assert_eq!(recv.drain_packets().len(), 1);
+    }
 }

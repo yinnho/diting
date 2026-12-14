@@ -119,11 +119,26 @@ fn collect_transfer_list<'s>(
     let seen_tx = v8::Set::new(scope);
     let mut abs = Vec::new();
     let mut ports = Vec::new();
+    const MAX_TRANSFER_LIST: usize = 4096;
+    let mut count = 0usize;
     loop {
+        if (count & 0xff) == 0 && scope.is_execution_terminating() {
+            return None;
+        }
         let step = call_method(scope, iter_obj, "next", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
         if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
             break;
+        }
+        count += 1;
+        if count > MAX_TRANSFER_LIST {
+            let msg = v8_str(
+                scope,
+                "Failed to execute 'structuredClone': Transfer list exceeds maximum length.",
+            );
+            let err = v8::Exception::range_error(scope, msg);
+            scope.throw_exception(err);
+            return None;
         }
         let item = get_prop(scope, step, "value")?;
         if !item.is_object() || item.is_null() {

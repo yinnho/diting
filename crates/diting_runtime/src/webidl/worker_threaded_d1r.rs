@@ -18,8 +18,8 @@ use super::worker_d1m::{call_method, fire_worker_bootstrap_error};
 use super::worker_module_d1m::is_worker_js_mime;
 use super::worker_net_d1m::{close_worker_owned_ports, terminate_child_workers};
 use crate::worker_bridge::{
-    blob_registry_get, with_realm_bridge, worker_host_of, SharedBlobEntry, WorkerInboundCmd,
-    WorkerNavigatorInit, WorkerOutboundEvent, WorkerSpawnSpec,
+    blob_registry_get_for_context, with_realm_bridge, worker_host_of, SharedBlobEntry,
+    WorkerInboundCmd, WorkerNavigatorInit, WorkerOutboundEvent, WorkerSpawnSpec,
 };
 use crate::worker_wire::{deserialize_wire_value, serialize_wire_value};
 
@@ -191,6 +191,7 @@ pub(super) fn snapshot_local_blob_fallback(
         bytes: raw.into(),
         mime,
         origin: crate::worker_bridge::extract_blob_url_origin(key),
+        partition_key: String::new(),
     })
 }
 
@@ -230,7 +231,7 @@ pub(super) fn try_construct_threaded_worker(
 
     let snapshotted_blob = if lower.starts_with("blob:") {
         let blob_origin = crate::worker_bridge::extract_blob_url_origin(resolved_url);
-        if !caller_origin.is_empty() && caller_origin != "null" && blob_origin != caller_origin {
+        if !caller_origin.is_empty() && blob_origin != caller_origin {
             let pk = priv_key(scope, "diting:threaded_wid");
             let wv = v8_str(scope, wid);
             let _ = worker.set_private(scope, pk, wv.into());
@@ -238,7 +239,7 @@ pub(super) fn try_construct_threaded_worker(
             return true;
         }
         let entry = if crate::worker_bridge::has_realm_bridge(scope) {
-            blob_registry_get(scope, resolved_url)
+            blob_registry_get_for_context(scope, resolved_url, &caller_origin, &partition_key)
         } else {
             snapshot_local_blob_fallback(scope, global, resolved_url)
         };
@@ -514,8 +515,12 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
         if let Ok(rx) = ctrl.evt_rx.lock() {
             if let Ok(mut staging) = ctrl.parent_staging.lock() {
                 while let Ok(ev) = rx.try_recv() {
-                    staging.push_back(ev);
-                    moved += 1;
+                    if staging.len() < crate::worker_bridge::MAX_PARENT_STAGING {
+                        staging.push_back(ev);
+                        moved += 1;
+                    } else {
+                        ctrl.dec_pending_out_event();
+                    }
                 }
             }
         }
