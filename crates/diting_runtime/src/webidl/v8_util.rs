@@ -436,3 +436,78 @@ pub(crate) fn uint8_array_from_slice<'s>(
     }
     v8::Uint8Array::new(scope, ab, 0, data.len()).unwrap()
 }
+
+pub(crate) const PRIV_FETCH_SKIP_DOC_CSP: &str = "diting:fetch_skip_doc_csp";
+pub(crate) const PRIV_FETCH_SW_HOP: &str = "diting:fetch_sw_hop";
+pub(crate) const PRIV_FETCH_RESOURCE_TYPE: &str = "diting:fetch_resource_type";
+pub(crate) const PRIV_FETCH_WORKER_WID: &str = "diting:fetch_worker_wid";
+pub(crate) const PRIV_FETCH_WORKER_OPAQUE: &str = "diting:fetch_worker_opaque";
+pub(crate) const PRIV_XHR_IS_WORKER: &str = "diting:xhr_is_worker";
+pub(crate) const PRIV_XHR_WORKER_WID: &str = "diting:xhr_worker_wid";
+pub(crate) const PRIV_WS_WORKER_FLAG: &str = "diting:ws_worker_flag";
+
+pub(crate) fn set_priv_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+    val: Local<'_, v8::Value>,
+) {
+    let k = priv_key(scope, name);
+    let _ = obj.set_private(scope, k, val);
+}
+
+pub(crate) fn get_priv_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let k = priv_key(scope, name);
+    obj.get_private(scope, k)
+        .filter(|v| !v.is_undefined() && !v.is_null())
+}
+
+pub(crate) fn set_priv_bool(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+    val: bool,
+) {
+    let bv = v8::Boolean::new(scope, val);
+    set_priv_val(scope, obj, name, bv.into());
+}
+
+pub(crate) fn get_priv_bool(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+) -> bool {
+    let k = priv_key(scope, name);
+    obj.get_private(scope, k).is_some_and(|v| v.is_true())
+}
+
+pub(crate) fn set_priv_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+    val: &str,
+) {
+    let sv = v8::String::new(scope, val).unwrap();
+    set_priv_val(scope, obj, name, sv.into());
+}
+
+pub(crate) fn copy_fetch_internal_privs(
+    scope: &mut v8::PinScope<'_, '_>,
+    src: Local<'_, v8::Object>,
+    dst: Local<'_, v8::Object>,
+) {
+    for name in [
+        PRIV_FETCH_SKIP_DOC_CSP,
+        PRIV_FETCH_RESOURCE_TYPE,
+        PRIV_FETCH_WORKER_WID,
+        PRIV_FETCH_WORKER_OPAQUE,
+    ] {
+        if let Some(v) = get_priv_val(scope, src, name) {
+            set_priv_val(scope, dst, name, v);
+        }
+    }
+}

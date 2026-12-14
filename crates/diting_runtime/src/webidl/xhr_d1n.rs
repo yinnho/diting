@@ -741,8 +741,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             } else {
                 args.get(2).boolean_value(scope)
             };
-            let is_worker_xhr = get_prop(scope, this, "__diting_worker_wid")
-                .is_some_and(|v| v.is_string() && v.boolean_value(scope));
+            let is_worker_xhr =
+                super::v8_util::get_priv_bool(scope, this, super::v8_util::PRIV_XHR_IS_WORKER);
             if !is_async
                 && !is_worker_xhr
                 && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
@@ -974,7 +974,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             // CSP3 `connect-src` gate for local `data:`/`blob:` and synchronous XHR
             // (worker XHRs enforce the worker's own response CSP instead).
             let is_worker_xhr_csp =
-                get_prop(scope, this, "__diting_worker_wid").is_some_and(|v| v.is_string());
+                super::v8_util::get_priv_bool(scope, this, super::v8_util::PRIV_XHR_IS_WORKER);
             let ops_opt =
                 get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let csp_blocked = !is_worker_xhr_csp
@@ -1251,8 +1251,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
-            let is_worker_xhr = get_prop(scope, this, "__diting_worker_wid")
-                .is_some_and(|v| v.is_string() && v.boolean_value(scope));
+            let is_worker_xhr =
+                super::v8_util::get_priv_bool(scope, this, super::v8_util::PRIV_XHR_IS_WORKER);
             if !is_async
                 && !is_worker_xhr
                 && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
@@ -1287,8 +1287,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         12 => {
             // set timeout
             let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
-            let is_worker_xhr = get_prop(scope, this, "__diting_worker_wid")
-                .is_some_and(|v| v.is_string() && v.boolean_value(scope));
+            let is_worker_xhr =
+                super::v8_util::get_priv_bool(scope, this, super::v8_util::PRIV_XHR_IS_WORKER);
             if !is_async
                 && !is_worker_xhr
                 && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())

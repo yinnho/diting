@@ -112,12 +112,35 @@ pub(crate) const RSA_TOO_SMALL: &str = "RSA modulus too small";
 /// empty DataError on the JS side, probed.
 pub(crate) const RSA_KEY_INVALID: &str = "RSA key data invalid";
 
+const MAX_RSA_DER_BYTES: usize = 64 * 1024;
+const MAX_RSA_INT_RAW_BYTES: usize = 64 * 1024;
+const MAX_RSA_INT_SIG_BYTES: usize = RSA_MAX_BITS / 8;
+
+/// Construct a `BoxedUint` from big-endian bytes only after verifying both
+/// the raw slice and the zero-trimmed integer fit within `RSA_MAX_BITS`,
+/// preventing multi-MB BigUint allocations from page-controlled JWK/DER inputs.
+fn bounded_uint(raw: &[u8]) -> Result<rsa::BoxedUint, deno_error::JsErrorBox> {
+    if raw.len() > MAX_RSA_INT_RAW_BYTES {
+        return Err(crypto_err(RSA_KEY_INVALID));
+    }
+    let first_nz = raw.iter().position(|&b| b != 0).unwrap_or(raw.len());
+    let trimmed = &raw[first_nz..];
+    if trimmed.len() > MAX_RSA_INT_SIG_BYTES {
+        return Err(crypto_err(RSA_KEY_INVALID));
+    }
+    Ok(rsa::BoxedUint::from_be_slice_vartime(trimmed))
+}
+
 fn rsa_public(
     n: rsa::BoxedUint,
     e: rsa::BoxedUint,
 ) -> Result<rsa::RsaPublicKey, deno_error::JsErrorBox> {
-    if (n.bits_vartime() as usize) < RSA_MIN_BITS {
+    let n_bits = n.bits_vartime() as usize;
+    if n_bits < RSA_MIN_BITS {
         return Err(crypto_err(RSA_TOO_SMALL));
+    }
+    if n_bits > RSA_MAX_BITS || (e.bits_vartime() as usize) > RSA_MAX_BITS {
+        return Err(crypto_err(RSA_KEY_INVALID));
     }
     rsa::RsaPublicKey::new_with_size_limits(n, e, RSA_MIN_BITS..=rsa::RsaPublicKey::MAX_SIZE)
         .map_err(crypto_err)
@@ -190,8 +213,8 @@ pub(crate) fn op_subtle_rsa_import_public(
     #[buffer] e: &[u8],
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     let pk = rsa_public(
-        rsa::BoxedUint::from_be_slice_vartime(n),
-        rsa::BoxedUint::from_be_slice_vartime(e),
+        bounded_uint(n).map_err(|_| crypto_err(""))?,
+        bounded_uint(e).map_err(|_| crypto_err(""))?,
     )
     .map_err(|err| {
         if err.to_string() == RSA_TOO_SMALL {
@@ -209,6 +232,10 @@ pub(crate) fn op_subtle_rsa_import_public(
 pub(crate) fn op_subtle_rsa_import_spki(
     #[buffer] spki: &[u8],
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    rsa_import_spki(spki)
+}
+
+fn rsa_import_spki(spki: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     // Decoded by hand (rsa's own SPKI decode ends in RsaPublicKey::new, i.e.
     // the 1024-bit floor); same steps: rsaEncryption OID, then the PKCS#1
     // RSAPublicKey inside the bit string.
@@ -219,6 +246,9 @@ pub(crate) fn op_subtle_rsa_import_spki(
     use rsa::pkcs8::der::Decode as _;
     fn invalid<E>(_: E) -> deno_error::JsErrorBox {
         crypto_err(RSA_KEY_INVALID)
+    }
+    if spki.len() > MAX_RSA_DER_BYTES {
+        return Err(crypto_err(RSA_KEY_INVALID));
     }
     let info = rsa::pkcs8::SubjectPublicKeyInfoRef::from_der(spki).map_err(invalid)?;
     if info.algorithm.oid != rsa::pkcs1::ALGORITHM_OID
@@ -232,8 +262,8 @@ pub(crate) fn op_subtle_rsa_import_spki(
         .ok_or_else(|| crypto_err(RSA_KEY_INVALID))?;
     let k = rsa::pkcs1::RsaPublicKeyRef::from_der(bits).map_err(invalid)?;
     let pk = rsa_public(
-        rsa::BoxedUint::from_be_slice_vartime(k.modulus.as_bytes()),
-        rsa::BoxedUint::from_be_slice_vartime(k.public_exponent.as_bytes()),
+        bounded_uint(k.modulus.as_bytes())?,
+        bounded_uint(k.public_exponent.as_bytes())?,
     )
     .map_err(|e| {
         if e.to_string() == RSA_TOO_SMALL {
@@ -258,11 +288,11 @@ pub(crate) fn op_subtle_rsa_import_private(
     #[buffer] q: &[u8],
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     let sk = private_from_components(
-        rsa::BoxedUint::from_be_slice_vartime(n),
-        rsa::BoxedUint::from_be_slice_vartime(e),
-        rsa::BoxedUint::from_be_slice_vartime(d),
-        rsa::BoxedUint::from_be_slice_vartime(p),
-        rsa::BoxedUint::from_be_slice_vartime(q),
+        bounded_uint(n)?,
+        bounded_uint(e)?,
+        bounded_uint(d)?,
+        bounded_uint(p)?,
+        bounded_uint(q)?,
     )?;
     rsa_key_flat(&sk)
 }
@@ -273,6 +303,10 @@ pub(crate) fn op_subtle_rsa_import_private(
 pub(crate) fn op_subtle_rsa_import_pkcs8(
     #[buffer] pkcs8: &[u8],
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    rsa_import_pkcs8(pkcs8)
+}
+
+fn rsa_import_pkcs8(pkcs8: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     // Decoded by hand: rsa's own PKCS#8 decode keeps only (n, e, d, p, q) and
     // recomputes the CRT members, so a key whose stored dp/dq/qi are wrong
     // (or merely unreduced, dp + (p-1)) imported fine here and Chrome refuses
@@ -283,6 +317,9 @@ pub(crate) fn op_subtle_rsa_import_pkcs8(
     fn invalid<E>(_: E) -> deno_error::JsErrorBox {
         crypto_err(RSA_KEY_INVALID)
     }
+    if pkcs8.len() > MAX_RSA_DER_BYTES {
+        return Err(crypto_err(RSA_KEY_INVALID));
+    }
     let info = rsa::pkcs8::PrivateKeyInfoRef::from_der(pkcs8).map_err(invalid)?;
     if info.algorithm.oid != rsa::pkcs1::ALGORITHM_OID {
         return Err(crypto_err(RSA_KEY_INVALID));
@@ -291,12 +328,11 @@ pub(crate) fn op_subtle_rsa_import_pkcs8(
     if k.other_prime_infos.is_some() {
         return Err(crypto_err(RSA_KEY_INVALID));
     }
-    let u = |x: rsa::pkcs1::UintRef<'_>| rsa::BoxedUint::from_be_slice_vartime(x.as_bytes());
-    let n = u(k.modulus);
-    let e = u(k.public_exponent);
-    let d = u(k.private_exponent);
-    let p1 = u(k.prime1);
-    let p2 = u(k.prime2);
+    let n = bounded_uint(k.modulus.as_bytes())?;
+    let e = bounded_uint(k.public_exponent.as_bytes())?;
+    let d = bounded_uint(k.private_exponent.as_bytes())?;
+    let p1 = bounded_uint(k.prime1.as_bytes())?;
+    let p2 = bounded_uint(k.prime2.as_bytes())?;
     let n_bits = n.bits_vartime() as usize;
     if n_bits < RSA_MIN_BITS {
         return Err(crypto_err(RSA_TOO_SMALL));
@@ -343,10 +379,7 @@ pub(crate) fn rsa_oaep(
     q: &[u8],
     data: &[u8],
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
-    let pk = rsa_public(
-        rsa::BoxedUint::from_be_slice_vartime(n),
-        rsa::BoxedUint::from_be_slice_vartime(e),
-    )?;
+    let pk = rsa_public(bounded_uint(n)?, bounded_uint(e)?)?;
     // rc takes the label as raw bytes — arbitrary WebCrypto labels now pass
     // through exactly (the 0.9 lossy-utf8 bend is gone).
     macro_rules! run {
@@ -361,11 +394,11 @@ pub(crate) fn rsa_oaep(
                     .map_err(|_| crypto_err(""))?
             } else {
                 let sk = private_from_components(
-                    rsa::BoxedUint::from_be_slice_vartime(n),
-                    rsa::BoxedUint::from_be_slice_vartime(e),
-                    rsa::BoxedUint::from_be_slice_vartime(d),
-                    rsa::BoxedUint::from_be_slice_vartime(p),
-                    rsa::BoxedUint::from_be_slice_vartime(q),
+                    bounded_uint(n)?,
+                    bounded_uint(e)?,
+                    bounded_uint(d)?,
+                    bounded_uint(p)?,
+                    bounded_uint(q)?,
                 )?;
                 sk.decrypt(scheme, data).map_err(|_| crypto_err(""))?
             }
@@ -414,11 +447,11 @@ pub(crate) fn rsa_pkcs1v15_sign(
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     let prehash = rsassa_prehash(hash, data)?;
     let sk = private_from_components(
-        rsa::BoxedUint::from_be_slice_vartime(n),
-        rsa::BoxedUint::from_be_slice_vartime(e),
-        rsa::BoxedUint::from_be_slice_vartime(d),
-        rsa::BoxedUint::from_be_slice_vartime(p),
-        rsa::BoxedUint::from_be_slice_vartime(q),
+        bounded_uint(n)?,
+        bounded_uint(e)?,
+        bounded_uint(d)?,
+        bounded_uint(p)?,
+        bounded_uint(q)?,
     )?;
     macro_rules! run {
         ($digest:ty) => {{
@@ -447,10 +480,7 @@ pub(crate) fn op_subtle_rsa_pkcs1v15_verify(
     #[buffer] data: &[u8],
 ) -> Result<bool, deno_error::JsErrorBox> {
     let prehash = rsassa_prehash(hash, data)?;
-    let pk = rsa_public(
-        rsa::BoxedUint::from_be_slice_vartime(n),
-        rsa::BoxedUint::from_be_slice_vartime(e),
-    )?;
+    let pk = rsa_public(bounded_uint(n)?, bounded_uint(e)?)?;
     macro_rules! run {
         ($digest:ty) => {{
             pk.verify(rsa::Pkcs1v15Sign::new::<$digest>(), &prehash, signature)
@@ -483,14 +513,17 @@ pub(crate) fn rsa_pss_sign(
     salt_len: u32,
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     let prehash = rsassa_prehash(hash, data)?;
-    let sk = private_from_components(
-        rsa::BoxedUint::from_be_slice_vartime(n),
-        rsa::BoxedUint::from_be_slice_vartime(e),
-        rsa::BoxedUint::from_be_slice_vartime(d),
-        rsa::BoxedUint::from_be_slice_vartime(p),
-        rsa::BoxedUint::from_be_slice_vartime(q),
-    )?;
     let salt = salt_len as usize;
+    if salt > MAX_RSA_INT_SIG_BYTES {
+        return Err(crypto_err(""));
+    }
+    let sk = private_from_components(
+        bounded_uint(n)?,
+        bounded_uint(e)?,
+        bounded_uint(d)?,
+        bounded_uint(p)?,
+        bounded_uint(q)?,
+    )?;
     macro_rules! run {
         ($digest:ty) => {{
             sk.sign_with_rng(
@@ -522,12 +555,23 @@ pub(crate) fn op_subtle_rsa_pss_verify(
     #[buffer] data: &[u8],
     salt_len: u32,
 ) -> Result<bool, deno_error::JsErrorBox> {
+    rsa_pss_verify(hash, n, e, signature, data, salt_len)
+}
+
+fn rsa_pss_verify(
+    hash: &str,
+    n: &[u8],
+    e: &[u8],
+    signature: &[u8],
+    data: &[u8],
+    salt_len: u32,
+) -> Result<bool, deno_error::JsErrorBox> {
     let prehash = rsassa_prehash(hash, data)?;
-    let pk = rsa_public(
-        rsa::BoxedUint::from_be_slice_vartime(n),
-        rsa::BoxedUint::from_be_slice_vartime(e),
-    )?;
     let salt = salt_len as usize;
+    if salt > MAX_RSA_INT_SIG_BYTES {
+        return Ok(false);
+    }
+    let pk = rsa_public(bounded_uint(n)?, bounded_uint(e)?)?;
     macro_rules! run {
         ($digest:ty) => {{
             pk.verify(
@@ -557,5 +601,46 @@ mod tests {
         assert!(rsa_generate_flat(512, 1).is_err());
         assert!(rsa_generate_flat(512, 2).is_err());
         assert!(rsa_generate_flat(512, 4).is_err());
+    }
+
+    #[test]
+    fn rsa_bounded_uint_and_der_reject_oversized_inputs() {
+        // Leading-zero bomb (>64 KiB raw buffer) must be rejected before allocation.
+        let huge_zeros = vec![0u8; MAX_RSA_INT_RAW_BYTES + 1];
+        assert!(bounded_uint(&huge_zeros).is_err());
+
+        // Significant bytes exceeding RSA_MAX_BITS/8 must be rejected.
+        let mut too_wide = vec![0x01u8; MAX_RSA_INT_SIG_BYTES + 1];
+        assert!(bounded_uint(&too_wide).is_err());
+        too_wide.pop();
+        assert!(bounded_uint(&too_wide).is_ok());
+
+        // Oversized SPKI / PKCS#8 DER buffers must fail fast.
+        let huge_der = vec![0x30u8; MAX_RSA_DER_BYTES + 1];
+        assert!(rsa_import_spki(&huge_der).is_err());
+        assert!(rsa_import_pkcs8(&huge_der).is_err());
+
+        // Excessive RSA-PSS salt_len must fail cleanly on sign and return false on verify.
+        let dummy = vec![0x01u8; 64];
+        assert!(rsa_pss_sign(
+            "SHA-256",
+            &dummy,
+            &[0x01, 0x00, 0x01],
+            &dummy,
+            &dummy,
+            &dummy,
+            b"hi",
+            (MAX_RSA_INT_SIG_BYTES as u32) + 1
+        )
+        .is_err());
+        assert!(!rsa_pss_verify(
+            "SHA-256",
+            &dummy,
+            &[0x01, 0x00, 0x01],
+            &dummy,
+            b"hi",
+            (MAX_RSA_INT_SIG_BYTES as u32) + 1
+        )
+        .unwrap());
     }
 }

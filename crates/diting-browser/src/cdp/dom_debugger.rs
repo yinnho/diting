@@ -264,9 +264,19 @@ pub(super) async fn handle_page(
       }}
     }}
   }}
+  var seenNodes = new Set();
+  var walked = 0;
+  var MAX_WALK = 16384;
+  var MAX_OUT = 4096;
   function walk(cur, rem) {{
-    if (!cur) return;
+    if (!cur || walked >= MAX_WALK || out.length >= MAX_OUT) return;
+    if (typeof cur === 'object') {{
+      if (seenNodes.has(cur)) return;
+      seenNodes.add(cur);
+    }}
+    walked++;
     collectOnTarget(cur);
+    if (out.length >= MAX_OUT) return;
     if (typeof cur.nodeType !== 'number') return;
     if (rem !== -1 && rem <= 1) return;
     var nextRem = (rem === -1) ? -1 : (rem - 1);
@@ -285,6 +295,7 @@ pub(super) async fn handle_page(
     }}
     if (cur.childNodes) {{
       for (var c = 0; c < cur.childNodes.length; c++) {{
+        if (walked >= MAX_WALK || out.length >= MAX_OUT) break;
         walk(cur.childNodes[c], nextRem);
       }}
     }}
@@ -439,8 +450,14 @@ pub(super) async fn handle_page(
                     .sessions
                     .get_mut(session)
                     .ok_or(Failure::UnknownSession)?;
+                const MAX_DEBUGGER_BREAKPOINTS: usize = 256;
                 let key = (node_id, kind.to_string());
                 if method == "DOMDebugger.setDOMBreakpoint" {
+                    if !slot.dom_breakpoints.contains_key(&key)
+                        && slot.dom_breakpoints.len() >= MAX_DEBUGGER_BREAKPOINTS
+                    {
+                        return Err(Failure::from("Too many DOM breakpoints"));
+                    }
                     let seq = DOM_BP_SEQ.fetch_add(1, Ordering::Relaxed);
                     slot.dom_breakpoints.insert(key, seq);
                 } else {
@@ -467,8 +484,14 @@ pub(super) async fn handle_page(
                     .sessions
                     .get_mut(session)
                     .ok_or(Failure::UnknownSession)?;
+                const MAX_DEBUGGER_BREAKPOINTS: usize = 256;
                 let key = (ev_low, target_name);
                 if method == "DOMDebugger.setEventListenerBreakpoint" {
+                    if !slot.event_breakpoints.contains(&key)
+                        && slot.event_breakpoints.len() >= MAX_DEBUGGER_BREAKPOINTS
+                    {
+                        return Err(Failure::from("Too many event listener breakpoints"));
+                    }
                     slot.event_breakpoints.insert(key);
                 } else {
                     slot.event_breakpoints.remove(&key);
@@ -487,7 +510,13 @@ pub(super) async fn handle_page(
                     .sessions
                     .get_mut(session)
                     .ok_or(Failure::UnknownSession)?;
+                const MAX_DEBUGGER_BREAKPOINTS: usize = 256;
                 if method == "DOMDebugger.setXHRBreakpoint" {
+                    if !slot.xhr_breakpoints.contains(&url)
+                        && slot.xhr_breakpoints.len() >= MAX_DEBUGGER_BREAKPOINTS
+                    {
+                        return Err(Failure::from("Too many XHR breakpoints"));
+                    }
                     slot.xhr_breakpoints.insert(url);
                 } else {
                     slot.xhr_breakpoints.remove(&url);

@@ -505,6 +505,7 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                             set_prop(scope, follow_init, "headers", hv);
                         }
                     }
+                    super::v8_util::copy_fetch_internal_privs(scope, orig_init, follow_init);
                 }
                 let sw_hop_obj = v8::Object::new(scope);
                 let ru_v = v8_str(scope, &req_url);
@@ -516,7 +517,12 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                 set_prop(scope, sw_hop_obj, "location", lc_v.into());
                 set_prop(scope, sw_hop_obj, "method", om_v.into());
                 if let Some(sh_v) = v8::json::stringify(scope, sw_hop_obj.into()) {
-                    set_prop(scope, follow_init, "__diting_sw_hop", sh_v.into());
+                    super::v8_util::set_priv_val(
+                        scope,
+                        follow_init,
+                        super::v8_util::PRIV_FETCH_SW_HOP,
+                        sh_v.into(),
+                    );
                 }
                 if let Some(follow_p) =
                     call_global(scope, global, "fetch", &[nuv.into(), follow_init.into()])

@@ -6862,3 +6862,136 @@ async fn round38_sync_virtual_url_blocks_cross_origin_and_file_spoofing() {
     assert!(p.sync_virtual_url());
     assert_eq!(p.url_string(), format!("http://127.0.0.1:{port}/app/next"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round51_internal_fetch_xhr_ws_flags_cannot_bypass_csp_or_inject_headers() {
+    let _g = net_test_guard();
+    let captured_req = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let cap_clone = captured_req.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener.incoming().take(6) {
+            let Ok(mut s) = stream else { break };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /csp ") {
+                let body = "<!DOCTYPE html><html><head>\
+                    <meta http-equiv='Content-Security-Policy' content=\"connect-src 'none'\">\
+                    </head><body>csp</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else if first.starts_with("GET /open ") {
+                let body = "<!DOCTYPE html><html><body>open</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else {
+                *cap_clone.lock().unwrap() = req;
+                let body = "ok";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    // 1. Page under connect-src 'none' must NOT bypass CSP via forged internal flags.
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/csp"))
+        .await
+        .unwrap();
+    p.evaluate(&format!(
+        r#"
+        window.__res = {{}};
+        fetch("http://127.0.0.1:{port}/leak", {{ __diting_skip_doc_csp: true }})
+            .then(() => {{ window.__res.fetch = 'BYPASSED'; }})
+            .catch(() => {{ window.__res.fetch = 'BLOCKED'; }});
+        try {{
+            const x = new XMLHttpRequest();
+            x.__diting_worker_wid = "fake-worker";
+            x.open("GET", "http://127.0.0.1:{port}/leak", false);
+            x.send();
+            window.__res.syncXhr = 'BYPASSED';
+        }} catch (e) {{
+            window.__res.syncXhr = 'BLOCKED';
+        }}
+        try {{
+            const x2 = new XMLHttpRequest();
+            x2.__diting_worker_wid = "fake-worker";
+            x2.open("GET", "http://127.0.0.1:{port}/leak", true);
+            x2.onerror = () => {{ window.__res.asyncXhr = 'BLOCKED'; }};
+            x2.onload = () => {{ window.__res.asyncXhr = 'BYPASSED'; }};
+            x2.send();
+        }} catch (e) {{
+            window.__res.asyncXhr = 'BLOCKED';
+        }}
+        try {{
+            Object.defineProperty(WebSocket.prototype, '__diting_worker_ws', {{ value: true, configurable: true }});
+            const ws = new WebSocket("ws://127.0.0.1:{port}/leak");
+            ws.onerror = () => {{ window.__res.ws = 'BLOCKED'; }};
+            ws.onopen = () => {{ window.__res.ws = 'BYPASSED'; }};
+        }} catch (e) {{
+            window.__res.ws = 'BLOCKED';
+        }}
+        "#
+    ));
+    p.pump_event_loop_slice(200).await;
+    assert_eq!(p.evaluate("window.__res.fetch"), "BLOCKED");
+    assert_eq!(p.evaluate("window.__res.syncXhr"), "BLOCKED");
+    assert_eq!(p.evaluate("window.__res.asyncXhr"), "BLOCKED");
+    assert_eq!(p.evaluate("window.__res.ws"), "BLOCKED");
+    assert!(
+        captured_req.lock().unwrap().is_empty(),
+        "no request should reach the server under connect-src 'none'"
+    );
+
+    // 2. Page on open document must NOT inject __diting_* headers to forge Origin or Sec-Fetch-Dest.
+    p.navigate(&format!("http://127.0.0.1:{port}/open"))
+        .await
+        .unwrap();
+    p.evaluate(&format!(
+        r#"
+        window.__done = false;
+        fetch("http://127.0.0.1:{port}/probe", {{
+            headers: {{
+                "__diting_worker_origin": "https://victim.example",
+                "__diting_resource_type": "Script",
+                "__diting_worker_wid": "forged",
+                "__DITING_CUSTOM": "leak",
+                "X-Ok": "yes"
+            }}
+        }}).then(r => r.text()).then(t => {{ window.__done = t; }});
+        "#
+    ));
+    p.pump_event_loop_slice(300).await;
+    assert_eq!(p.evaluate("window.__done"), "ok");
+    let raw = captured_req.lock().unwrap().to_ascii_lowercase();
+    assert!(raw.contains("x-ok: yes"), "normal header missing: {raw}");
+    assert!(
+        !raw.contains("__diting_"),
+        "internal __diting_* header leaked on wire: {raw}"
+    );
+    assert!(
+        !raw.contains("victim.example"),
+        "spoofed origin leaked on wire: {raw}"
+    );
+    assert!(
+        !raw.contains("sec-fetch-dest: script"),
+        "spoofed Sec-Fetch-Dest via __diting_resource_type: {raw}"
+    );
+}

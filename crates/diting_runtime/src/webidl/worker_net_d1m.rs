@@ -8,6 +8,59 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::worker_d1m::call_method;
 use v8::Local;
 
+fn cb_tag_worker_internal(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    let kind = args.get(0).int32_value(scope).unwrap_or(-1);
+    let Ok(target) = Local::<v8::Object>::try_from(args.get(1)) else {
+        return;
+    };
+    let arg = args.get(2);
+    match kind {
+        0 => {
+            super::v8_util::set_priv_bool(
+                scope,
+                target,
+                super::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
+                true,
+            );
+            if arg.is_string() && arg.boolean_value(scope) {
+                super::v8_util::set_priv_val(
+                    scope,
+                    target,
+                    super::v8_util::PRIV_FETCH_WORKER_WID,
+                    arg,
+                );
+            }
+        }
+        1 => {
+            super::v8_util::set_priv_bool(
+                scope,
+                target,
+                super::v8_util::PRIV_FETCH_WORKER_OPAQUE,
+                true,
+            );
+        }
+        2 => {
+            super::v8_util::set_priv_bool(scope, target, super::v8_util::PRIV_XHR_IS_WORKER, true);
+            if arg.is_string() && arg.boolean_value(scope) {
+                super::v8_util::set_priv_val(
+                    scope,
+                    target,
+                    super::v8_util::PRIV_XHR_WORKER_WID,
+                    arg,
+                );
+            }
+        }
+        3 => {
+            super::v8_util::set_priv_bool(scope, target, super::v8_util::PRIV_WS_WORKER_FLAG, true);
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn attach_worker_network_wrappers(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -15,7 +68,8 @@ pub(super) fn attach_worker_network_wrappers(
     wid: &str,
     owner: Option<Local<'_, v8::Object>>,
 ) {
-    let factory = match get_prop(scope, global, "__diting_attachWorkerNet")
+    const PRIV_FACTORY: &str = "diting:attach_worker_net_factory";
+    let factory = match super::v8_util::get_priv_val(scope, global, PRIV_FACTORY)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         Some(f) => f,
@@ -79,26 +133,27 @@ pub(super) fn attach_worker_network_wrappers(
                             }
                         }
                         const next = init ? Object.assign({}, init) : {};
-                        next.__diting_skip_doc_csp = true;
+                        tagInternal(0, next, wid);
                         const targetUrlStr = isReq ? String(input.url || '') : String(target || '');
-                        if (!(init && init.__diting_skip_worker_csp) && typeof surf.__diting_checkWorkerCsp === 'function' && targetUrlStr) {
+                        if (typeof surf.__diting_checkWorkerCsp === 'function' && targetUrlStr) {
                             if (!surf.__diting_checkWorkerCsp('connect', targetUrlStr)) {
                                 return Promise.reject(new TypeError('Failed to fetch: Refused to connect because it violates Content Security Policy'));
                             }
                         }
                         const wbNow = workerBase();
                         const isOpaqueDataOrigin = !!(wbNow && /^data:/i.test(String(wbNow)));
-                        if (wid || isOpaqueDataOrigin) {
+                        if (isOpaqueDataOrigin) {
+                            tagInternal(1, next);
+                        }
+                        if (wid) {
                             let baseH = (init && init.headers) || (target && typeof target === 'object' && target.headers) || undefined;
                             if (typeof HeadersCtor === 'function') {
                                 const h = new HeadersCtor(baseH);
-                                if (wid) h.set('__diting_worker_wid', wid);
-                                if (isOpaqueDataOrigin) h.set('__diting_worker_origin', 'null');
+                                h.set('__diting_worker_wid', wid);
                                 next.headers = h;
                             } else {
                                 const h = Object.assign({}, baseH || {});
-                                if (wid) h['__diting_worker_wid'] = wid;
-                                if (isOpaqueDataOrigin) h['__diting_worker_origin'] = 'null';
+                                h['__diting_worker_wid'] = wid;
                                 next.headers = h;
                             }
                         }
@@ -205,6 +260,7 @@ pub(super) fn attach_worker_network_wrappers(
                     const WorkerXMLHttpRequest = ({ XMLHttpRequest: function() {
                         if (!new.target) return OrigXHR.apply(this, arguments);
                         const xhr = Reflect.construct(OrigXHR, arguments, new.target);
+                        tagInternal(2, xhr, wid);
                         if (wid) {
                             try {
                                 Object.defineProperty(xhr, '__diting_worker_wid', { value: wid, configurable: true });
@@ -244,11 +300,7 @@ pub(super) fn attach_worker_network_wrappers(
                             }
                         }
                         const ws = Reflect.construct(OrigWS, args, new.target);
-                        try {
-                            Object.defineProperty(ws, '__diting_worker_ws', { value: true, configurable: true });
-                        } catch (_) {
-                            ws.__diting_worker_ws = true;
-                        }
+                        tagInternal(3, ws);
                         return ws;
                     }}).WebSocket;
                     Object.defineProperty(WorkerWebSocket, 'prototype', { value: OrigWS.prototype, writable: false, enumerable: false, configurable: false });
@@ -304,10 +356,11 @@ pub(super) fn attach_worker_network_wrappers(
                     surf.MessageChannel = WorkerMC;
                 }
             "#;
-            let params: [Local<v8::Value>; 4] = [
+            let params: [Local<v8::Value>; 5] = [
                 v8_str(scope, "surf").into(),
                 v8_str(scope, "wid").into(),
                 v8_str(scope, "owner").into(),
+                v8_str(scope, "tagInternal").into(),
                 v8_str(scope, src).into(),
             ];
             let Some(f) = fc
@@ -316,15 +369,22 @@ pub(super) fn attach_worker_network_wrappers(
             else {
                 return;
             };
-            install_hidden_val(scope, global, "__diting_attachWorkerNet", f.into());
+            super::v8_util::set_priv_val(scope, global, PRIV_FACTORY, f.into());
             f
         }
+    };
+    let Some(tag_fn) = v8::Function::new(scope, cb_tag_worker_internal) else {
+        return;
     };
     let wv = v8_str(scope, wid);
     let ov: Local<v8::Value> = owner
         .map(Into::into)
         .unwrap_or_else(|| v8::null(scope).into());
-    let _ = factory.call(scope, global.into(), &[surf.into(), wv.into(), ov]);
+    let _ = factory.call(
+        scope,
+        global.into(),
+        &[surf.into(), wv.into(), ov, tag_fn.into()],
+    );
 }
 
 /// Recursively terminates any nested child workers owned by `owner`.

@@ -2,9 +2,17 @@
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 
-use super::SharedState;
+use super::{JsState, SharedState};
 
 const MAX_PENDING_CONSOLE_CALLS: usize = 2048;
+
+pub(super) fn push_pending_console_call(gs: &mut JsState, level: String, msg: String, url: String) {
+    if gs.pending_console_calls.len() >= MAX_PENDING_CONSOLE_CALLS {
+        let drop_n = gs.pending_console_calls.len() - MAX_PENDING_CONSOLE_CALLS + 1;
+        gs.pending_console_calls.drain(..drop_n);
+    }
+    gs.pending_console_calls.push((level, msg, url));
+}
 
 #[diting_op]
 pub(super) fn op_console_msg(state: &OpState, #[string] level: &str, #[string] msg: &str) {
@@ -19,12 +27,7 @@ pub(super) fn op_console_msg(state: &OpState, #[string] level: &str, #[string] m
     // the page elsewhere, and per-entry URLs make session_console's
     // url_contains filter truthful.
     let log_url = gs.document.url();
-    if gs.pending_console_calls.len() >= MAX_PENDING_CONSOLE_CALLS {
-        let drop_n = gs.pending_console_calls.len() - MAX_PENDING_CONSOLE_CALLS + 1;
-        gs.pending_console_calls.drain(..drop_n);
-    }
-    gs.pending_console_calls
-        .push((level.to_string(), msg.to_string(), log_url));
+    push_pending_console_call(&mut gs, level.to_string(), msg.to_string(), log_url);
 }
 
 /// window.alert/confirm/prompt land here from the bootstrap stubs. There is
@@ -112,10 +115,11 @@ pub(super) fn op_dialog(
             payload["value"] = value.clone().into();
         }
     }
-    shared.borrow_mut().pending_console_calls.push((
+    push_pending_console_call(
+        &mut shared.borrow_mut(),
         "dialog".to_string(),
         payload.to_string(),
         dialog_url,
-    ));
+    );
     serde_json::json!({ "accept": accept, "value": value }).to_string()
 }

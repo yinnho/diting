@@ -3,9 +3,18 @@
 //! (`Reporting-Endpoints` / `Report-To`) delivery.
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::worker_d1m::call_method;
 use v8::Local;
+
+fn cb_mark_skip_doc_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_>,
+) {
+    if let Ok(obj) = Local::<v8::Object>::try_from(args.get(0)) {
+        super::v8_util::set_priv_bool(scope, obj, super::v8_util::PRIV_FETCH_SKIP_DOC_CSP, true);
+    }
+}
 
 /// Check whether the creating document's CSP (`worker-src` -> `child-src` ->
 /// `script-src` -> `default-src`) allows loading a worker script from `url`.
@@ -132,7 +141,8 @@ pub(super) fn install_worker_csp_checker(
     owner: Local<'_, v8::Object>,
     et_opt: Option<Local<'_, v8::Object>>,
 ) {
-    let factory = match get_prop(scope, global, "__diting_makeWorkerCspChecker")
+    const PRIV_FACTORY: &str = "diting:make_worker_csp_checker";
+    let factory = match super::v8_util::get_priv_val(scope, global, PRIV_FACTORY)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         Some(f) => f,
@@ -228,13 +238,13 @@ pub(super) fn install_worker_csp_checker(
                     const prevHint = globalThis._initiatorHint;
                     globalThis._initiatorHint = '__skip__';
                     try {
-                        const p = origFetch.call(globalThis, endpointUrl, {
+                        const reportInit = {
                             method: 'POST',
-                            __diting_skip_doc_csp: true,
-                            __diting_skip_worker_csp: true,
                             headers: { 'Content-Type': 'application/reports+json' },
                             body: JSON.stringify(payload),
-                        });
+                        };
+                        markSkipDocCsp(reportInit);
+                        const p = origFetch.call(globalThis, endpointUrl, reportInit);
                         if (p && typeof p.catch === 'function') p.catch(function () {});
                     } catch (_) {
                     } finally {
@@ -292,10 +302,11 @@ pub(super) fn install_worker_csp_checker(
                     return !blocked;
                 };
             "#;
-            let params: [Local<v8::Value>; 4] = [
+            let params: [Local<v8::Value>; 5] = [
                 v8_str(scope, "surf").into(),
                 v8_str(scope, "owner").into(),
                 v8_str(scope, "et").into(),
+                v8_str(scope, "markSkipDocCsp").into(),
                 v8_str(scope, src).into(),
             ];
             let Some(f) = fc
@@ -304,14 +315,21 @@ pub(super) fn install_worker_csp_checker(
             else {
                 return;
             };
-            install_hidden_val(scope, global, "__diting_makeWorkerCspChecker", f.into());
+            super::v8_util::set_priv_val(scope, global, PRIV_FACTORY, f.into());
             f
         }
+    };
+    let Some(mark_fn) = v8::Function::new(scope, cb_mark_skip_doc_csp) else {
+        return;
     };
     let et_v: Local<v8::Value> = et_opt
         .map(Into::into)
         .unwrap_or_else(|| v8::null(scope).into());
-    if let Some(checker) = factory.call(scope, global.into(), &[surf.into(), owner.into(), et_v]) {
+    if let Some(checker) = factory.call(
+        scope,
+        global.into(),
+        &[surf.into(), owner.into(), et_v, mark_fn.into()],
+    ) {
         let k = v8_str(scope, "__diting_checkWorkerCsp");
         let _ =
             surf.define_own_property(scope, k.into(), checker, v8::PropertyAttribute::DONT_ENUM);
@@ -361,7 +379,8 @@ pub(super) fn report_doc_csp_report_only(
     .filter(|v| v.is_string() && v.boolean_value(scope)) else {
         return;
     };
-    let deliver = match get_prop(scope, global, "__diting_deliverDocCspReportOnly")
+    const PRIV_DELIVER: &str = "diting:deliver_doc_csp_report_only";
+    let deliver = match super::v8_util::get_priv_val(scope, global, PRIV_DELIVER)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         Some(f) => f,
@@ -448,12 +467,13 @@ pub(super) fn report_doc_csp_report_only(
                         const prevHint = globalThis._initiatorHint;
                         globalThis._initiatorHint = '__skip__';
                         try {
-                            const p = origFetch.call(globalThis, ep, {
+                            const reportInit = {
                                 method: 'POST',
-                                __diting_skip_doc_csp: true,
                                 headers: { 'Content-Type': 'application/reports+json' },
                                 body: JSON.stringify(payload),
-                            });
+                            };
+                            markSkipDocCsp(reportInit);
+                            const p = origFetch.call(globalThis, ep, reportInit);
                             if (p && typeof p.catch === 'function') p.catch(function () {});
                         } catch (_) {
                         } finally {
@@ -462,9 +482,10 @@ pub(super) fn report_doc_csp_report_only(
                     }
                 }
             "#;
-            let params: [Local<v8::Value>; 3] = [
+            let params: [Local<v8::Value>; 4] = [
                 v8_str(scope, "rawJson").into(),
                 v8_str(scope, "blockedUri").into(),
+                v8_str(scope, "markSkipDocCsp").into(),
                 v8_str(scope, src).into(),
             ];
             let Some(f) = fc
@@ -473,9 +494,12 @@ pub(super) fn report_doc_csp_report_only(
             else {
                 return;
             };
-            install_hidden_val(scope, global, "__diting_deliverDocCspReportOnly", f.into());
+            super::v8_util::set_priv_val(scope, global, PRIV_DELIVER, f.into());
             f
         }
     };
-    let _ = deliver.call(scope, global.into(), &[raw_v, uv.into()]);
+    let Some(mark_fn) = v8::Function::new(scope, cb_mark_skip_doc_csp) else {
+        return;
+    };
+    let _ = deliver.call(scope, global.into(), &[raw_v, uv.into(), mark_fn.into()]);
 }

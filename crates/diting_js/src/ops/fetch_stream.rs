@@ -34,9 +34,12 @@ pub(crate) fn announce_worker_request(
     });
     let msg = format!("\u{0}__diting_cdp_ev__:{payload}");
     let gs = state.borrow::<SharedState>().clone();
-    gs.borrow_mut()
-        .pending_console_calls
-        .push(("debug".to_string(), msg, String::new()));
+    super::console::push_pending_console_call(
+        &mut gs.borrow_mut(),
+        "debug".to_string(),
+        msg,
+        String::new(),
+    );
 }
 
 pub(crate) fn resource_type_sec_fetch_dest(rt: &str) -> Option<&'static str> {
@@ -113,9 +116,11 @@ pub(crate) fn handle_sw_record_op(
         .get("__diting_sw_status")
         .and_then(|v| v.as_u64())
         .unwrap_or(200) as u16;
+    const MAX_SW_HEADERS: usize = 256;
+    const MAX_SW_RECORD_B64_BYTES: usize = 88 * 1024 * 1024;
     let mut response_headers = std::collections::HashMap::new();
     if let Some(obj) = meta.get("__diting_sw_headers").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
+        for (k, v) in obj.iter().take(MAX_SW_HEADERS) {
             if let Some(s) = v.as_str() {
                 response_headers.insert(k.to_ascii_lowercase(), s.to_string());
             }
@@ -125,7 +130,12 @@ pub(crate) fn handle_sw_record_op(
     if let Some(d) = dest {
         request_headers.insert("sec-fetch-dest".to_string(), d.to_string());
     }
-    let raw_bytes = BASE64.decode(body_b64).unwrap_or_default();
+    let capped_b64 = if body_b64.len() <= MAX_SW_RECORD_B64_BYTES {
+        body_b64
+    } else {
+        ""
+    };
+    let raw_bytes = BASE64.decode(capped_b64).unwrap_or_default();
     let stored_text = diting_net::decode_devtools_body(
         &raw_bytes,
         response_headers.get("content-type").map(String::as_str),
@@ -138,7 +148,7 @@ pub(crate) fn handle_sw_record_op(
         request_headers,
         body_size: raw_bytes.len(),
         stored_text,
-        resp_body_base64: body_b64.to_string(),
+        resp_body_base64: capped_b64.to_string(),
         final_url: url.to_string(),
         redirects: Vec::new(),
         started,
@@ -318,20 +328,35 @@ pub(super) fn finish_blocked_fetch(
     )
 }
 
+const MAX_LIVE_FETCH_STREAMS: usize = 64;
+
 pub(crate) fn register_live_stream(
     state: &Rc<RefCell<OpState>>,
     stream: LiveFetchStream,
     json: &mut String,
 ) {
-    let sid = {
+    let (sid, evicted) = {
         let op_state = state.borrow();
         let shared = op_state.borrow::<SharedState>();
         let gs = shared.borrow();
+        let mut streams = gs.fetch_streams.borrow_mut();
+        let mut evicted = Vec::new();
+        while streams.len() >= MAX_LIVE_FETCH_STREAMS {
+            let Some(&oldest_id) = streams.keys().min() else {
+                break;
+            };
+            if let Some(old) = streams.remove(&oldest_id) {
+                evicted.push(old);
+            }
+        }
         let id = gs.next_fetch_stream_id.get();
         gs.next_fetch_stream_id.set(id.wrapping_add(1).max(1));
-        gs.fetch_streams.borrow_mut().insert(id, Arc::new(stream));
-        id
+        streams.insert(id, Arc::new(stream));
+        (id, evicted)
     };
+    for old in evicted {
+        let _ = old.aborted.send(true);
+    }
     if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(json) {
         if let Some(obj) = val.as_object_mut() {
             obj.insert("streamId".to_string(), serde_json::json!(sid));

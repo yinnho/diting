@@ -147,6 +147,10 @@ fn continue_network_fetch<'s>(
                         if let (Some(k), Some(v)) =
                             (pair.get_index(scope, 0), pair.get_index(scope, 1))
                         {
+                            let ks = k.to_rust_string_lossy(scope);
+                            if ks.len() >= 9 && ks[..9].eq_ignore_ascii_case("__diting_") {
+                                continue;
+                            }
                             let _ = hdr_obj.set(scope, k, v);
                         }
                     }
@@ -230,8 +234,26 @@ fn continue_network_fetch<'s>(
         let one = v8_str(scope, "1");
         set_prop(scope, hdr_obj, "__diting_body_b64", one.into());
     }
-    if let Some(sh) = get_prop(scope, init, "__diting_sw_hop").filter(|v| v.is_string()) {
+    if let Some(sh) = super::v8_util::get_priv_val(scope, init, super::v8_util::PRIV_FETCH_SW_HOP)
+        .filter(|v| v.is_string())
+    {
         set_prop(scope, hdr_obj, "__diting_sw_hop", sh);
+    }
+    if let Some(rt) =
+        super::v8_util::get_priv_val(scope, init, super::v8_util::PRIV_FETCH_RESOURCE_TYPE)
+            .filter(|v| v.is_string())
+    {
+        set_prop(scope, hdr_obj, "__diting_resource_type", rt);
+    }
+    if let Some(wid) =
+        super::v8_util::get_priv_val(scope, init, super::v8_util::PRIV_FETCH_WORKER_WID)
+            .filter(|v| v.is_string())
+    {
+        set_prop(scope, hdr_obj, "__diting_worker_wid", wid);
+    }
+    if super::v8_util::get_priv_bool(scope, init, super::v8_util::PRIV_FETCH_WORKER_OPAQUE) {
+        let null_s = v8_str(scope, "null");
+        set_prop(scope, hdr_obj, "__diting_worker_origin", null_s.into());
     }
     let hdrs_json =
         v8::json::stringify(scope, hdr_obj.into()).unwrap_or_else(|| v8_str(scope, "{}"));
@@ -1161,7 +1183,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     // CSP3 `connect-src` enforcement for `fetch()` and async `XMLHttpRequest`
     // (worker-originated requests enforce the worker's own response CSP instead).
     let skip_doc_csp =
-        get_prop(scope, init, "__diting_skip_doc_csp").is_some_and(|v| v.boolean_value(scope));
+        super::v8_util::get_priv_bool(scope, init, super::v8_util::PRIV_FETCH_SKIP_DOC_CSP);
     if !skip_doc_csp {
         if let Some(ops) = fetch_ops(scope, global, slot) {
             super::worker_csp_d1m::report_doc_csp_report_only(scope, global, ops, "connect", &url);

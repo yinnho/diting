@@ -1020,3 +1020,54 @@ fn round50_inner_text_uses_style_cache_without_building_box_tree() {
         "innerText must NOT increment Taffy layout solves"
     );
 }
+
+#[test]
+fn round51_fetch_origin_blocks_spoofing_and_console_queue_is_capped() {
+    use super::console::push_pending_console_call;
+    use super::fetch_ops::resolve_fetch_page_origin;
+    use super::state::JsState;
+
+    // Hostile __diting_worker_origin cannot spoof an arbitrary origin.
+    assert_eq!(
+        resolve_fetch_page_origin(
+            "https://attacker.example",
+            Some("https://victim.example"),
+            "https://attacker.example/page",
+            "https://victim.example/api",
+        ),
+        "https://attacker.example"
+    );
+    // Opaque data: worker downgrade to "null" is still honoured.
+    assert_eq!(
+        resolve_fetch_page_origin(
+            "https://app.example",
+            Some("null"),
+            "https://app.example/page",
+            "https://api.example/x",
+        ),
+        "null"
+    );
+    // Empty origin anchors on authoritative document_url, not the target URL.
+    assert_eq!(
+        resolve_fetch_page_origin(
+            "",
+            None,
+            "https://doc.example/a",
+            "https://target.example/b",
+        ),
+        "https://doc.example"
+    );
+
+    // Unified console queue cap applies to all callers (console/dialog/worker).
+    let mut gs = JsState::default();
+    for i in 0..2500 {
+        push_pending_console_call(
+            &mut gs,
+            "dialog".to_string(),
+            format!("m{i}"),
+            String::new(),
+        );
+    }
+    assert_eq!(gs.pending_console_calls.len(), 2048);
+    assert_eq!(gs.pending_console_calls.last().unwrap().1, "m2499");
+}

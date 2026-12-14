@@ -883,10 +883,9 @@ fn ensure_module_graph_opts<'s>(
     let init = v8::Object::new(scope);
     let cors_s = v8_str(scope, "cors");
     let creds_s = v8_str(scope, &creds);
-    let tv = v8::Boolean::new(scope, true);
     set_prop(scope, init, "mode", cors_s.into());
     set_prop(scope, init, "credentials", creds_s.into());
-    set_prop(scope, init, "__diting_skip_doc_csp", tv.into());
+    super::v8_util::set_priv_bool(scope, init, super::v8_util::PRIV_FETCH_SKIP_DOC_CSP, true);
     if !ref_pol.is_empty() {
         let rpv = v8_str(scope, &ref_pol);
         let rfv = v8_str(scope, &root_url);
@@ -894,10 +893,7 @@ fn ensure_module_graph_opts<'s>(
         set_prop(scope, init, "referrer", rfv.into());
     }
     if is_dynamic && root_url.to_ascii_lowercase().starts_with("data:") {
-        let hdrs = v8::Object::new(scope);
-        let null_s = v8_str(scope, "null");
-        set_prop(scope, hdrs, "__diting_worker_origin", null_s.into());
-        set_prop(scope, init, "headers", hdrs.into());
+        super::v8_util::set_priv_bool(scope, init, super::v8_util::PRIV_FETCH_WORKER_OPAQUE, true);
     }
     let fp = call_global(scope, global, "fetch", &[uv.into(), init.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;

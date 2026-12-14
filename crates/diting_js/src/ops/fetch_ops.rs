@@ -98,16 +98,16 @@ pub(super) fn gather_fetch_parts(
     started: f64,
 ) -> Result<(FetchRequestInit, bool), String> {
     let parsed_hdrs = serde_json::from_str::<serde_json::Value>(headers_json).ok();
-    let req_dest = parsed_hdrs.as_ref().and_then(|v| {
-        v.get("__diting_resource_type")
-            .and_then(|x| x.as_str())
-            .and_then(super::fetch_stream::resource_type_sec_fetch_dest)
-    });
-    let req_wid = parsed_hdrs.as_ref().and_then(|v| {
-        v.get("__diting_worker_wid")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-    });
+    let hdr_ci = |name: &str| {
+        parsed_hdrs
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
+            .and_then(|(_, x)| x.as_str())
+    };
+    let req_dest = hdr_ci("__diting_resource_type")
+        .and_then(super::fetch_stream::resource_type_sec_fetch_dest);
+    let req_wid = hdr_ci("__diting_worker_wid").map(str::to_string);
     let intercept_active = {
         let gs = state.borrow::<SharedState>().clone();
         let gs = gs.borrow();
@@ -176,14 +176,7 @@ pub(super) fn gather_fetch_parts(
     // base64-encoded raw bytes (upstream obscura #716). Detected from the
     // original headers_json, before any interception rewrite, since a
     // Continue rewrite supplies a plain-text body, never the base64 wire form.
-    let body_is_base64 = serde_json::from_str::<serde_json::Value>(headers_json)
-        .ok()
-        .and_then(|v| {
-            v.get("__diting_body_b64")
-                .and_then(|x| x.as_str())
-                .map(|s| s == "1")
-        })
-        .unwrap_or(false);
+    let body_is_base64 = hdr_ci("__diting_body_b64") == Some("1");
 
     let (init, blocked_pattern) = {
         let gs = state.borrow::<SharedState>().clone();
@@ -562,10 +555,10 @@ pub(crate) async fn op_fetch_url_body(
     };
     let mut custom_headers: std::collections::HashMap<String, String> =
         serde_json::from_str(&headers_json).unwrap_or_default();
-    custom_headers.remove("__diting_body_b64");
-    custom_headers.remove("__diting_sync_timeout_ms");
-    let preload_dest = custom_headers.remove("__diting_preload_dest");
-    let custom_rt = custom_headers.remove("__diting_resource_type");
+    take_header_ci(&mut custom_headers, "__diting_body_b64");
+    take_header_ci(&mut custom_headers, "__diting_sync_timeout_ms");
+    let preload_dest = take_header_ci(&mut custom_headers, "__diting_preload_dest");
+    let custom_rt = take_header_ci(&mut custom_headers, "__diting_resource_type");
     let fetch_rt = custom_rt.as_deref().unwrap_or("Fetch");
     let rt_sec_fetch_dest = super::fetch_stream::resource_type_sec_fetch_dest(fetch_rt);
     if let Some(dest) = rt_sec_fetch_dest {
@@ -576,29 +569,31 @@ pub(crate) async fn op_fetch_url_body(
             custom_headers.insert("Sec-Fetch-Dest".to_string(), dest.to_string());
         }
     }
-    let sw_initial_hop: Option<(String, u16, String, String)> = custom_headers
-        .remove("__diting_sw_hop")
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| {
-            let u = v.get("url")?.as_str()?.to_string();
-            let s = v.get("status")?.as_u64()? as u16;
-            let loc = v.get("location")?.as_str()?.to_string();
-            let m = v.get("method")?.as_str()?.to_string();
-            Some((u, s, loc, m))
-        });
+    let sw_initial_hop: Option<(String, u16, String, String)> =
+        take_header_ci(&mut custom_headers, "__diting_sw_hop")
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                let u = v.get("url")?.as_str()?.to_string();
+                let s = v.get("status")?.as_u64()? as u16;
+                let loc = v.get("location")?.as_str()?.to_string();
+                let m = v.get("method")?.as_str()?.to_string();
+                Some((u, s, loc, m))
+            });
 
-    let worker_origin_override = custom_headers.remove("__diting_worker_origin");
-    let initial_request_origin = request_origin(&url).unwrap_or_default();
-    let page_origin = if let Some(wo) = worker_origin_override {
-        wo
-    } else if origin.is_empty() {
-        initial_request_origin
-    } else {
-        origin
-    };
+    let worker_origin_override = take_header_ci(&mut custom_headers, "__diting_worker_origin");
+    let page_origin = resolve_fetch_page_origin(
+        &origin,
+        worker_origin_override.as_deref(),
+        &document_url,
+        &url,
+    );
 
-    let worker_wid = custom_headers.get("__diting_worker_wid").cloned();
-    let base_custom_headers = custom_headers.clone();
+    let worker_wid = custom_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("__diting_worker_wid"))
+        .map(|(_, v)| v.clone());
+    let mut base_custom_headers = custom_headers.clone();
+    base_custom_headers.retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
     let mut hop_headers_replaced = false;
     let mut intercept_row_id: Option<String> = None;
     let intercept_tx_post = intercept_tx.clone();
@@ -681,7 +676,7 @@ pub(crate) async fn op_fetch_url_body(
         );
         intercept_row_id = Some(row_id);
     }
-    custom_headers.remove("__diting_worker_wid");
+    custom_headers.retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
 
     // W3C Preload §3: reuse an in-flight or completed document script preload
     // (`<link rel="preload" as="script">` / parser `<script src>`) instead of
@@ -1017,6 +1012,47 @@ pub(crate) const REFERRER_POLICY_TOKENS: [&str; 7] = [
     "unsafe-url",
 ];
 
+/// Resolve the effective `page_origin` for `op_fetch_url` / `op_fetch_url_sync`.
+///
+/// `__diting_worker_origin` is ONLY honoured when it downgrades an opaque
+/// `data:` worker to `"null"` — never allowing an arbitrary user-supplied
+/// request header to spoof another origin and bypass SOP/CORS/cookie isolation.
+/// When `origin` is empty on an HTTP(S) document, anchor on the authoritative
+/// Rust `document_url` origin instead of adopting the target request's origin.
+pub(super) fn resolve_fetch_page_origin(
+    origin: &str,
+    worker_origin_override: Option<&str>,
+    document_url: &str,
+    target_url: &str,
+) -> String {
+    if worker_origin_override == Some("null") {
+        return "null".to_string();
+    }
+    if !origin.is_empty() {
+        return origin.to_string();
+    }
+    request_origin(document_url)
+        .or_else(|| request_origin(target_url))
+        .unwrap_or_default()
+}
+
+fn take_header_ci(map: &mut HashMap<String, String>, name: &str) -> Option<String> {
+    let mut found = None;
+    let keys: Vec<String> = map
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case(name))
+        .cloned()
+        .collect();
+    for k in keys {
+        if let Some(v) = map.remove(&k) {
+            if found.is_none() {
+                found = Some(v);
+            }
+        }
+    }
+    found
+}
+
 pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
     if pattern == "*" {
         return true;
@@ -1172,35 +1208,42 @@ pub(super) fn op_fetch_url_sync(
     };
     let mut custom_headers: std::collections::HashMap<String, String> =
         serde_json::from_str(&headers_json).unwrap_or_default();
-    custom_headers.remove("__diting_body_b64");
-    let worker_wid = custom_headers.get("__diting_worker_wid").cloned();
+    take_header_ci(&mut custom_headers, "__diting_body_b64");
+    take_header_ci(&mut custom_headers, "__diting_preload_dest");
+    take_header_ci(&mut custom_headers, "__diting_resource_type");
+    take_header_ci(&mut custom_headers, "__diting_sw_hop");
+    let worker_wid = custom_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("__diting_worker_wid"))
+        .map(|(_, v)| v.clone());
     let intercept_row_id = if intercept_tx.is_some() {
         Some(mint_fetch_row_id(state))
     } else if let Some(wid) = worker_wid.as_deref() {
-        custom_headers.remove("__diting_worker_wid");
+        take_header_ci(&mut custom_headers, "__diting_worker_wid");
         let row_id = mint_fetch_row_id(state);
         super::fetch_stream::announce_worker_request(state, wid, &row_id, &url, &method, "XHR");
         Some(row_id)
     } else {
-        custom_headers.remove("__diting_worker_wid");
+        take_header_ci(&mut custom_headers, "__diting_worker_wid");
         None
     };
-    let timeout_cap_ms = custom_headers
-        .remove("__diting_sync_timeout_ms")
+    let timeout_cap_ms = take_header_ci(&mut custom_headers, "__diting_sync_timeout_ms")
         .and_then(|s| s.parse::<u64>().ok())
         .map(|ms| ms.max(50));
 
-    let worker_origin_override = custom_headers.remove("__diting_worker_origin");
-    let initial_request_origin = request_origin(&url).unwrap_or_default();
-    let page_origin = if let Some(wo) = worker_origin_override {
-        wo
-    } else if origin.is_empty() {
-        initial_request_origin
-    } else {
-        origin
-    };
+    let worker_origin_override = take_header_ci(&mut custom_headers, "__diting_worker_origin");
+    let page_origin = resolve_fetch_page_origin(
+        &origin,
+        worker_origin_override.as_deref(),
+        &document_url,
+        &url,
+    );
 
-    let base_custom_headers = custom_headers.clone();
+    let mut base_custom_headers = custom_headers.clone();
+    base_custom_headers.retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
+    if intercept_tx.is_none() {
+        custom_headers.retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
+    }
     let mut deps = FetchWalkDeps {
         url,
         method,

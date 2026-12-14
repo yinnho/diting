@@ -261,8 +261,13 @@ pub(super) fn worker_source_for<'s>(
         };
         let creds_v = v8_str(scope, eff_creds);
         set_prop(scope, init_o, "credentials", creds_v.into());
-        let tv = v8::Boolean::new(scope, true);
-        set_prop(scope, init_o, "__diting_skip_doc_csp", tv.into());
+        super::v8_util::set_priv_bool(scope, init_o, super::v8_util::PRIV_FETCH_SKIP_DOC_CSP, true);
+        super::v8_util::set_priv_str(
+            scope,
+            init_o,
+            super::v8_util::PRIV_FETCH_RESOURCE_TYPE,
+            "Script",
+        );
         let hdrs_o = v8::Object::new(scope);
         let script_rt = v8_str(scope, "Script");
         set_prop(scope, hdrs_o, "__diting_resource_type", script_rt.into());

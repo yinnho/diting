@@ -72,11 +72,9 @@ pub(crate) fn build_paused_headers(
 ) -> HashMap<String, String> {
     let mut view = HashMap::with_capacity(custom_headers.len() + 1);
     for (k, v) in custom_headers {
-        if k == "__diting_body_b64"
-            || k == "__diting_preload_dest"
-            || k == "__diting_resource_type"
-            || k == "__diting_sync_timeout_ms"
-            || k == "__diting_sw_hop"
+        if k.len() >= 9
+            && k[..9].eq_ignore_ascii_case("__diting_")
+            && !k.eq_ignore_ascii_case("__diting_worker_wid")
         {
             continue;
         }
@@ -530,7 +528,8 @@ pub(crate) async fn run_sync_walk_with_intercept(
             }
         }
     }
-    deps.custom_headers.remove("__diting_worker_wid");
+    deps.custom_headers
+        .retain(|k, _| !(k.len() >= 9 && k[..9].eq_ignore_ascii_case("__diting_")));
     super::fetch_walk::fetch_url_walk(deps).await
 }
 

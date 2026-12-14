@@ -709,9 +709,11 @@ pub(super) fn send_sync_xhr(
             if let Some(keys) = req_hdrs.get_own_property_names(tc, Default::default()) {
                 for i in 0..keys.length() {
                     if let Some(k) = keys.get_index(tc, i) {
-                        if k.to_rust_string_lossy(tc)
-                            .eq_ignore_ascii_case("content-type")
-                        {
+                        let ks = k.to_rust_string_lossy(tc);
+                        if ks.len() >= 9 && ks[..9].eq_ignore_ascii_case("__diting_") {
+                            continue;
+                        }
+                        if ks.eq_ignore_ascii_case("content-type") {
                             has_ct = true;
                         }
                         if let Some(v) = req_hdrs.get(tc, k) {
@@ -902,25 +904,31 @@ pub(super) fn attach_xhr_worker_opts(
     bag: Local<'_, v8::Object>,
     opts: Local<'_, v8::Object>,
 ) {
-    if let Some(wid) = get_prop(scope, xhr, "__diting_worker_wid").filter(|v| v.is_string()) {
-        let cloned_hdrs = v8::Object::new(scope);
-        if let Some(orig_h) =
-            get_prop(scope, opts, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(keys) = orig_h.get_own_property_names(scope, Default::default()) {
-                for i in 0..keys.length() {
-                    if let Some(k) = keys.get_index(scope, i) {
-                        if let Some(v) = orig_h.get(scope, k) {
-                            let _ = cloned_hdrs.set(scope, k, v);
+    let is_worker_xhr =
+        super::v8_util::get_priv_bool(scope, xhr, super::v8_util::PRIV_XHR_IS_WORKER);
+    if is_worker_xhr {
+        let wid_opt = super::v8_util::get_priv_val(scope, xhr, super::v8_util::PRIV_XHR_WORKER_WID)
+            .filter(|v| v.is_string());
+        if let Some(wid) = wid_opt {
+            let cloned_hdrs = v8::Object::new(scope);
+            if let Some(orig_h) =
+                get_prop(scope, opts, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(keys) = orig_h.get_own_property_names(scope, Default::default()) {
+                    for i in 0..keys.length() {
+                        if let Some(k) = keys.get_index(scope, i) {
+                            if let Some(v) = orig_h.get(scope, k) {
+                                let _ = cloned_hdrs.set(scope, k, v);
+                            }
                         }
                     }
                 }
             }
+            set_prop(scope, cloned_hdrs, "__diting_worker_wid", wid);
+            set_prop(scope, opts, "headers", cloned_hdrs.into());
+            super::v8_util::set_priv_val(scope, opts, super::v8_util::PRIV_FETCH_WORKER_WID, wid);
         }
-        set_prop(scope, cloned_hdrs, "__diting_worker_wid", wid);
-        set_prop(scope, opts, "headers", cloned_hdrs.into());
-        let tv = v8::Boolean::new(scope, true);
-        set_prop(scope, opts, "__diting_skip_doc_csp", tv.into());
+        super::v8_util::set_priv_bool(scope, opts, super::v8_util::PRIV_FETCH_SKIP_DOC_CSP, true);
     }
     if let Some(ac_ctor) = get_prop(scope, global, "AbortController")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -1149,8 +1157,8 @@ pub(super) fn xhr_set_with_credentials(
         return;
     }
     let is_async = get_prop(scope, bag, "async").is_some_and(|v| v.boolean_value(scope));
-    let is_worker_xhr = get_prop(scope, xhr, "__diting_worker_wid")
-        .is_some_and(|v| v.is_string() && v.boolean_value(scope));
+    let is_worker_xhr =
+        super::v8_util::get_priv_bool(scope, xhr, super::v8_util::PRIV_XHR_IS_WORKER);
     if !is_async
         && !is_worker_xhr
         && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
