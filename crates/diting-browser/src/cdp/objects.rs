@@ -35,11 +35,22 @@ fn parts(spelled: &str) -> Result<(Option<i64>, Option<i64>, bool), ()> {
         .ok_or(())
 }
 
+/// Maximum byte length of a wire `objectId` accepted before parsing — real
+/// Chrome/Diting ids are under ~100 bytes; rejecting huge inputs up front
+/// avoids allocating multi-MB JSON parse trees on garbage handles.
+const MAX_OBJECT_ID_BYTES: usize = 1024;
+const MAX_OBJECT_GROUPS: usize = 256;
+const MAX_OBJECTS_PER_GROUP: usize = 4096;
+const MAX_OBJECT_FRAMES: usize = 4096;
+
 /// A wire id read once into the IR's [`HandleParts`] — for commands that
 /// cross the session boundary carrying ids the thread will have to ask
 /// the engine about. The spelling itself never leaves the face.
 pub(super) fn handle_parts(object_id: &str) -> HandleParts {
     let spelled = object_id.trim_start();
+    if spelled.len() > MAX_OBJECT_ID_BYTES {
+        return HandleParts::NoId;
+    }
     match parts(spelled) {
         Err(()) => HandleParts::NoId,
         Ok((realm, number, strict)) => {
@@ -96,4 +107,34 @@ fn lenient_parts(spelled: &str) -> Option<(Option<i64>, Option<i64>)> {
     let id_at = spelled[realm_at..].find("\"id\"")? + realm_at;
     let number = part(&spelled[id_at + "\"id\"".len()..])?.ok()?;
     Some((realm, number))
+}
+
+/// Record optional `objectGroup` / `child_frame` associations for a minted
+/// remote object while bounding per-page tracking tables so long-lived CDP
+/// sessions cannot grow `object_groups` or `object_frames` without limit.
+pub(super) fn record_object_tracking(
+    page: &mut super::hub::PageSlot,
+    session: &str,
+    group: Option<&str>,
+    child_frame: Option<&str>,
+    oid: &str,
+) {
+    if let Some(group) = group {
+        let key = format!("{session}:{group}");
+        if page.object_groups.contains_key(&key) || page.object_groups.len() < MAX_OBJECT_GROUPS {
+            let ids = page.object_groups.entry(key).or_default();
+            if ids.len() >= MAX_OBJECTS_PER_GROUP {
+                ids.remove(0);
+            }
+            ids.push(oid.to_string());
+        }
+    }
+    if let Some(fid) = child_frame {
+        if page.object_frames.len() >= MAX_OBJECT_FRAMES && !page.object_frames.contains_key(oid) {
+            if let Some(victim) = page.object_frames.keys().next().cloned() {
+                page.object_frames.remove(&victim);
+            }
+        }
+        page.object_frames.insert(oid.to_string(), fid.to_string());
+    }
 }

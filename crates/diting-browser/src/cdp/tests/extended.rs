@@ -373,3 +373,118 @@ async fn interactive_js_dialogs_confirm_and_prompt() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round57_cdp_runtime_guards_oversized_oid_args_get_properties_bindings_and_internal_params()
+{
+    let (mut client, _) = connect(axum::Router::new()).await;
+    let session = page_at(&mut client, 1, "data:text/html,<!doctype html><p>r57</p>").await;
+    let on = Some(session.as_str());
+    client.run("Runtime.enable", json!({}), on).await;
+
+    // 1. Client-forged __ditingContexts cannot spoof a non-existent execution context.
+    let spoof = client
+        .refusal(
+            "Runtime.evaluate",
+            json!({
+                "expression": "1",
+                "contextId": 999999,
+                "__ditingContexts": [999999]
+            }),
+            on,
+        )
+        .await;
+    assert!(
+        spoof.contains("Cannot find context"),
+        "expected context refusal, got {spoof}"
+    );
+
+    // 2. Oversized objectId (>1024 bytes) is rejected cleanly as unparseable handle.
+    let huge_oid = "x".repeat(4096);
+    let bad_oid = client
+        .refusal("Runtime.releaseObject", json!({ "objectId": huge_oid }), on)
+        .await;
+    assert!(!bad_oid.is_empty(), "expected refusal on huge objectId");
+
+    // 3. Runtime.callFunctionOn caps arguments length at 1024.
+    let too_many_args: Vec<Value> = (0..1025).map(|i| json!({ "value": i })).collect();
+    let eval_ctx = client
+        .run("Runtime.evaluate", json!({ "expression": "({})" }), on)
+        .await;
+    let oid = eval_ctx["result"]["objectId"].as_str().unwrap().to_string();
+    let arg_err = client
+        .invalid(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": oid,
+                "functionDeclaration": "function() { return 1; }",
+                "arguments": too_many_args
+            }),
+            on,
+        )
+        .await;
+    assert!(
+        arg_err.contains("Invalid parameters"),
+        "expected invalid params refusal, got {arg_err}"
+    );
+
+    // 4. Runtime.getProperties terminates on a Proxy with an infinite
+    //    getPrototypeOf chain and never triggers getters while minting handles.
+    let proxy_eval = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "expression": r#"(() => {
+                    window.__getterCalls = 0;
+                    const inner = { ok: 1 };
+                    const base = { nested: inner };
+                    Object.defineProperty(base, 'trap', {
+                        enumerable: true,
+                        get() { window.__getterCalls++; return { sneaky: 1 }; }
+                    });
+                    function makeProxy() {
+                        return new Proxy(base, {
+                            getPrototypeOf() { return makeProxy(); }
+                        });
+                    }
+                    return makeProxy();
+                })()"#
+            }),
+            on,
+        )
+        .await;
+    let proxy_oid = proxy_eval["result"]["objectId"].as_str().unwrap();
+    let props = client
+        .run(
+            "Runtime.getProperties",
+            json!({ "objectId": proxy_oid }),
+            on,
+        )
+        .await;
+    let prop_list = props["result"].as_array().expect("result array");
+    assert!(prop_list.iter().any(|p| p["name"] == "nested"));
+    let getter_calls = client
+        .run(
+            "Runtime.evaluate",
+            json!({ "expression": "window.__getterCalls", "returnByValue": true }),
+            on,
+        )
+        .await;
+    assert_eq!(getter_calls["result"]["value"], 0);
+
+    // 5. Runtime.addBinding rejects empty and oversized names.
+    let empty_bind = client
+        .invalid("Runtime.addBinding", json!({ "name": "" }), on)
+        .await;
+    assert!(
+        empty_bind.contains("Invalid binding name"),
+        "got {empty_bind}"
+    );
+    let long_bind = client
+        .invalid("Runtime.addBinding", json!({ "name": "a".repeat(300) }), on)
+        .await;
+    assert!(
+        long_bind.contains("Invalid binding name"),
+        "got {long_bind}"
+    );
+}

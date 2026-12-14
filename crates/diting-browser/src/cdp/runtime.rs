@@ -382,6 +382,10 @@ fn context_is_live(params: &Value, context: i64) -> bool {
         .any(|id| id.as_i64() == Some(context))
 }
 
+/// Maximum arguments accepted in a single `Runtime.callFunctionOn` call so a
+/// pathological request cannot generate a huge JS setup script or blow V8's stack.
+const MAX_CALL_ARGUMENTS: usize = 1024;
+
 /// `arguments`: each one an object, carrying an `objectId` that is a string
 /// and an `unserializableValue` that is a string.
 fn arguments(params: &Value) -> Result<Vec<Value>, Failure> {
@@ -389,6 +393,9 @@ fn arguments(params: &Value) -> Result<Vec<Value>, Failure> {
         return Ok(Vec::new());
     };
     let list = list.as_array().ok_or_else(invalid_params)?;
+    if list.len() > MAX_CALL_ARGUMENTS {
+        return Err(invalid_params());
+    }
     for argument in list {
         let Some(object) = argument.as_object() else {
             return Err(invalid_params());
@@ -497,9 +504,12 @@ fn mouse_event_script(params: &Value) -> Result<Option<String>, Failure> {
         None => "left",
     };
     let code = mouse_button_code(button);
-    let buttons = buttons.map_or_else(|| mouse_button_mask(button), |buttons| buttons as u64);
-    let click_count = click_count.map_or(1, |count| count as u64);
-    let modifiers = modifiers.unwrap_or(0) as u64;
+    let buttons = buttons.map_or_else(
+        || mouse_button_mask(button),
+        |buttons| buttons.clamp(0, 0xFFFF) as u64,
+    );
+    let click_count = click_count.map_or(1, |count| count.clamp(0, 100) as u64);
+    let modifiers = modifiers.unwrap_or(0).clamp(0, 0xFF) as u64;
     let script = match kind {
         "mousePressed" => mouse_down_js(x, y, code, buttons, click_count, modifiers),
         "mouseReleased" => mouse_up_js(x, y, code, click_count, modifiers),
@@ -762,7 +772,7 @@ pub(super) async fn dom_run(
             let depth = params
                 .get("depth")
                 .and_then(Value::as_i64)
-                .map(|d| d.to_string())
+                .map(|d| d.clamp(-1, 64).to_string())
                 .unwrap_or_else(|| "null".to_string());
             let pierce = params
                 .get("pierce")

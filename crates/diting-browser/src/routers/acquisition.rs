@@ -455,9 +455,36 @@ pub(crate) async fn engines_handler() -> impl IntoResponse {
     }))
 }
 
+const MAX_COOKIES_PER_REQ: usize = 512;
+const MAX_CAPTURE_XHR_PATTERNS: usize = 128;
+
 pub(crate) async fn fetch_handler(
-    Json(req): Json<FetchRequest>,
+    Json(mut req): Json<FetchRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if req.cookies.len() > MAX_COOKIES_PER_REQ {
+        return Err(AppError::BadRequest(format!(
+            "too many cookies ({} > max {MAX_COOKIES_PER_REQ})",
+            req.cookies.len()
+        )));
+    }
+    if req
+        .capture_xhr
+        .as_ref()
+        .is_some_and(|v| v.len() > MAX_CAPTURE_XHR_PATTERNS)
+    {
+        return Err(AppError::BadRequest(format!(
+            "too many capture_xhr patterns (max {MAX_CAPTURE_XHR_PATTERNS})"
+        )));
+    }
+    if let Some(w) = req.wait_secs.as_mut() {
+        *w = (*w).min(120);
+    }
+    if let Some(t) = req.timeout_ms.as_mut() {
+        *t = (*t).min(300_000);
+    }
+    if let Some(js) = req.js_extract.as_mut() {
+        js.timeout_ms = js.timeout_ms.min(60_000);
+    }
     // robots.txt gate before the cache — a policy flip applies to cached
     // content too, and the robots policy itself is host-cached so this is
     // cheap on the hot path.
@@ -484,9 +511,12 @@ pub(crate) async fn fetch_handler(
     Ok((StatusCode::OK, Json(resp)))
 }
 
-/// Cache key: the request fields that change the response.
+/// Cache key: SHA-256 over the request fields that change the response.
+/// Fixed 64-byte hex key prevents oversized URLs/cookies/expressions from
+/// bloating the cache map and avoids retaining plaintext cookies in keys.
 fn fetch_cache_key(req: &FetchRequest) -> String {
-    format!(
+    use sha2::{Digest as _, Sha256};
+    let raw = format!(
         "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}",
         req.url,
         req.format,
@@ -505,7 +535,14 @@ fn fetch_cache_key(req: &FetchRequest) -> String {
         req.js_extract,
         req.wait_until,
         req.timeout_ms,
-    )
+    );
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 /// Max entries before triggering eviction.
@@ -520,15 +557,39 @@ fn fetch_cache_get(key: &str) -> Option<FetchResponse> {
 
 fn fetch_cache_put(key: &str, resp: &FetchResponse) {
     const MAX_CACHED_CONTENT_BYTES: usize = 2 * 1024 * 1024;
-    if resp.content.len() > MAX_CACHED_CONTENT_BYTES {
+    let xhr_bytes: usize = resp
+        .xhr
+        .iter()
+        .map(|v| {
+            v.get("body")
+                .and_then(|b| b.as_str())
+                .map_or(128, |s| s.len().saturating_add(128))
+        })
+        .sum();
+    let media_bytes: usize = resp.media.iter().map(String::len).sum();
+    let approx_total = resp
+        .content
+        .len()
+        .saturating_add(xhr_bytes)
+        .saturating_add(media_bytes);
+    if approx_total > MAX_CACHED_CONTENT_BYTES {
         return;
     }
     FETCH_CACHE.put(key, resp, cache_ttl_secs());
 }
 
 pub(crate) async fn click_handler(
-    Json(req): Json<ClickRequest>,
+    Json(mut req): Json<ClickRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if req.cookies.len() > MAX_COOKIES_PER_REQ {
+        return Err(AppError::BadRequest(format!(
+            "too many cookies ({} > max {MAX_COOKIES_PER_REQ})",
+            req.cookies.len()
+        )));
+    }
+    if let Some(w) = req.wait_secs.as_mut() {
+        *w = (*w).min(120);
+    }
     // /click fetches the URL autonomously before acting on it — same robots
     // gate as /fetch (see robots.rs for the contract).
     robots::assert_allowed(&req.url)
@@ -545,8 +606,17 @@ pub(crate) async fn click_handler(
 }
 
 pub(crate) async fn eval_handler(
-    Json(req): Json<EvalRequest>,
+    Json(mut req): Json<EvalRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if req.cookies.len() > MAX_COOKIES_PER_REQ {
+        return Err(AppError::BadRequest(format!(
+            "too many cookies ({} > max {MAX_COOKIES_PER_REQ})",
+            req.cookies.len()
+        )));
+    }
+    if let Some(w) = req.wait_secs.as_mut() {
+        *w = (*w).min(120);
+    }
     // /eval fetches the URL autonomously to run the script on it — same
     // robots gate as /fetch (see robots.rs for the contract).
     robots::assert_allowed(&req.url)
@@ -562,8 +632,12 @@ pub(crate) async fn eval_handler(
 }
 
 pub(crate) async fn search_handler(
-    Json(req): Json<SearchRequest>,
+    Json(mut req): Json<SearchRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    req.max_results = req.max_results.clamp(1, 100);
+    req.fetch_top = req.fetch_top.min(20);
+    req.wait_secs = req.wait_secs.min(30);
+    req.max_chars_per = req.max_chars_per.min(200_000);
     let categories = req.categories.clone();
     let resp = do_search(req).await.map_err(|e| match e {
         SearchError::Other(msg) => AppError::Internal(msg),
@@ -815,5 +889,30 @@ mod tests {
             serde_json::to_value(RenderTier::Browser).unwrap(),
             serde_json::json!("browser")
         );
+    }
+
+    #[test]
+    fn round57_fetch_cache_key_is_fixed_sha256_and_caps_xhr_payloads() {
+        let mut r1 = req("https://e.com/page");
+        r1.cookies = vec!["session=SUPER_SECRET_COOKIE_TOKEN".into()];
+        let k1 = fetch_cache_key(&r1);
+        assert_eq!(k1.len(), 64, "SHA-256 hex digest must be fixed 64 bytes");
+        assert!(k1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!k1.contains("SUPER_SECRET_COOKIE_TOKEN"));
+
+        let mut r2 = r1.clone();
+        r2.cookies = vec!["session=OTHER_COOKIE".into()];
+        assert_ne!(k1, fetch_cache_key(&r2));
+
+        // Oversized XHR payload must skip caching even when content is empty.
+        let mut huge_xhr = resp("https://e.com/huge-xhr");
+        huge_xhr.content.clear();
+        huge_xhr.xhr.push(serde_json::json!({
+            "url": "https://e.com/api",
+            "body": "x".repeat(3 * 1024 * 1024),
+        }));
+        let key = format!("test_huge_xhr:{}", crate::now_secs());
+        fetch_cache_put(&key, &huge_xhr);
+        assert!(fetch_cache_get(&key).is_none());
     }
 }

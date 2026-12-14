@@ -794,7 +794,12 @@ async fn status_handler() -> axum::response::Html<String> {
         .filter_map(|e| e.get("name").and_then(|v| v.as_str()))
         .take(12)
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;");
     let version = env!("CARGO_PKG_VERSION");
     let caps = [
         ("screenshot", cfg!(feature = "screenshot")),

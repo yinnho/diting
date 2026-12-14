@@ -158,7 +158,25 @@ fn load_at(root: &Path, id: &str) -> Result<String, OpenError> {
         }
         let target = root.join(rel);
         const MAX_TEMPLATE_BYTES: u64 = 4 * 1024 * 1024;
-        let meta = std::fs::metadata(&target).map_err(|e| OpenError::NoFile {
+        let canon_root = std::fs::canonicalize(root).map_err(|e| OpenError::NoFile {
+            id: id.to_string(),
+            why: format!("{file}: {e}"),
+        })?;
+        let canon_target = std::fs::canonicalize(&target).map_err(|e| OpenError::NoFile {
+            id: id.to_string(),
+            why: format!("{file}: {e}"),
+        })?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(OpenError::NoFile {
+                id: id.to_string(),
+                why: format!("{file}: template escapes templates root"),
+            });
+        }
+        let f = std::fs::File::open(&canon_target).map_err(|e| OpenError::NoFile {
+            id: id.to_string(),
+            why: format!("{file}: {e}"),
+        })?;
+        let meta = f.metadata().map_err(|e| OpenError::NoFile {
             id: id.to_string(),
             why: format!("{file}: {e}"),
         })?;
@@ -168,9 +186,23 @@ fn load_at(root: &Path, id: &str) -> Result<String, OpenError> {
                 why: format!("{file}: not a bounded regular file"),
             });
         }
-        return std::fs::read_to_string(&target).map_err(|e| OpenError::NoFile {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        f.take(MAX_TEMPLATE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| OpenError::NoFile {
+                id: id.to_string(),
+                why: format!("{file}: {e}"),
+            })?;
+        if buf.len() as u64 > MAX_TEMPLATE_BYTES {
+            return Err(OpenError::NoFile {
+                id: id.to_string(),
+                why: format!("{file}: exceeds {MAX_TEMPLATE_BYTES} bytes"),
+            });
+        }
+        return String::from_utf8(buf).map_err(|e| OpenError::NoFile {
             id: id.to_string(),
-            why: format!("{file}: {e}"),
+            why: format!("{file}: invalid UTF-8: {e}"),
         });
     }
     if let Some((_, html)) = BUILTIN.iter().find(|(k, _)| *k == id) {
@@ -395,5 +427,22 @@ mod tests {
             load_at(&evil, "esc"),
             Err(OpenError::NoFile { id, .. }) if id == "esc"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round57_tmpl_load_at_rejects_symlink_escape_outside_root() {
+        let root = fixture(r#"{"templates":[{"id":"sym","file":"escape.html"}]}"#, &[]);
+        let outside =
+            std::env::temp_dir().join(format!("diting-tmpl-outside-{}", std::process::id()));
+        std::fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape.html")).unwrap();
+        let res = load_at(&root, "sym");
+        assert!(
+            matches!(res, Err(OpenError::NoFile { ref id, ref why }) if id == "sym" && why.contains("escapes")),
+            "expected symlink escape refusal, got {res:?}"
+        );
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

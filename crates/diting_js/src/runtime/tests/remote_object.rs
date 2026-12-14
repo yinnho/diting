@@ -1128,3 +1128,74 @@ async fn string_of_argument(
     rt.call_function_on("function(a){ return String(a) }", None, arguments, true)
         .await
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round57_remote_object_null_proto_dag_depth_and_unserializable_guards() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+
+    // 1. __diting_objects uses a null prototype so Object.prototype keys never
+    //    spoof held handle checks.
+    assert_eq!(
+        rt.evaluate("Object.getPrototypeOf(globalThis.__diting_objects) === null")
+            .unwrap(),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        rt.evaluate("'toString' in globalThis.__diting_objects")
+            .unwrap(),
+        serde_json::json!(false)
+    );
+
+    // 2. Deeply nested object (>256 levels) and exponential shared DAG (2^40
+    //    leaves) both terminate quickly with "Object reference chain is too long".
+    let deep = rt
+        .evaluate_remote(
+            "(() => { let o = { v: 1 }; for (let i = 0; i < 300; i++) o = { next: o }; return o; })()",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let deep_oid = deep.object_id.as_deref().unwrap();
+    let deep_err = rt.value_of(deep_oid).unwrap_err();
+    assert_eq!(deep_err, "Object reference chain is too long");
+
+    let dag = rt
+        .evaluate_remote(
+            "(() => { let x = { a: 1 }; for (let i = 0; i < 40; i++) x = { l: x, r: x }; return x; })()",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let dag_oid = dag.object_id.as_deref().unwrap();
+    let dag_err = rt.value_of(dag_oid).unwrap_err();
+    assert_eq!(dag_err, "Object reference chain is too long");
+
+    // 3. unserializableValue strictly rejects arbitrary JS (no un-watchdogged eval)
+    //    while still supporting spec values (NaN, -0, Infinity, -Infinity, BigInt).
+    let hang_err = string_of_argument(
+        &mut rt,
+        &[serde_json::json!({ "unserializableValue": "while(1){}" })],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(hang_err, BAD_CALL_ARGUMENT);
+
+    for (raw, expect) in [
+        ("NaN", "NaN"),
+        ("Infinity", "Infinity"),
+        ("-Infinity", "-Infinity"),
+        ("-0", "0"),
+        ("42n", "42"),
+        ("-99n", "-99"),
+    ] {
+        let info = string_of_argument(
+            &mut rt,
+            &[serde_json::json!({ "unserializableValue": raw })],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{raw}: {e}"));
+        assert_eq!(info.value.unwrap(), expect, "raw={raw}");
+    }
+}

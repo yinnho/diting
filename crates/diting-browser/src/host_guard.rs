@@ -29,19 +29,45 @@ pub fn disabled_by_env() -> bool {
 }
 
 /// Host part of an authority (`host[:port]`, `[v6]:port`, bare v6), lowercased.
-fn host_part(authority: &str) -> String {
+/// Returns `None` for malformed authorities containing whitespace, control
+/// bytes, userinfo (`@`), path separators, or a non-numeric port.
+fn parse_host_part(authority: &str) -> Option<String> {
     let a = authority.trim();
+    if a.is_empty()
+        || a.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+        })
+    {
+        return None;
+    }
     let host = if let Some(rest) = a.strip_prefix('[') {
-        match rest.find(']') {
-            Some(end) => &a[..end + 2],
-            None => a,
+        let end = rest.find(']')?;
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
         }
+        &a[..end + 2]
     } else if a.matches(':').count() == 1 {
-        a.split(':').next().unwrap_or(a)
+        let (h, port) = a.split_once(':')?;
+        if h.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
     } else {
         a
     };
-    host.trim_end_matches('.').to_ascii_lowercase()
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+#[cfg(test)]
+fn host_part(authority: &str) -> String {
+    parse_host_part(authority).unwrap_or_default()
 }
 
 /// Is `host` (already the host part) one of the loopback names we accept?
@@ -49,15 +75,24 @@ pub fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
-/// Host part of an `Origin` header value; `None` for `null` / unparsable.
+/// Host part of an `Origin` header value; `None` for `null`, non-HTTP(S)
+/// schemes, userinfo/path tricks, or unparsable values.
 fn origin_host(origin: &str) -> Option<String> {
     let o = origin.trim();
-    let (_, rest) = o.split_once("://")?;
-    let authority = rest.split('/').next().unwrap_or(rest);
-    if authority.is_empty() {
+    let (scheme, rest) = o.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    Some(host_part(authority))
+    // RFC 6454 serialized origins carry only `scheme "://" host [ ":" port ]`
+    // — reject any path/query/fragment/userinfo/whitespace tricks.
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
+    {
+        return None;
+    }
+    parse_host_part(rest)
 }
 
 /// The guard predicate: `Ok(())` lets the request through, `Err` names why not.
@@ -66,7 +101,13 @@ pub fn check(
     host: Option<&str>,
     origin: Option<&str>,
 ) -> Result<(), &'static str> {
-    let host = host.map(host_part);
+    let host = match host {
+        Some(raw) => match parse_host_part(raw) {
+            Some(h) => Some(h),
+            None => return Err("malformed Host header refused (DNS rebinding guard)"),
+        },
+        None => None,
+    };
     if loopback_bind {
         if let Some(h) = &host {
             if !is_loopback_host(h) {
@@ -114,10 +155,32 @@ pub async fn guard(loopback_bind: bool, req: Request, next: Next) -> Response {
     } else {
         req.uri().authority().map(|a| a.as_str().to_owned())
     };
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .map(|v| v.to_str().unwrap_or("null").to_owned());
+    let origin_headers: Vec<&header::HeaderValue> =
+        req.headers().get_all(header::ORIGIN).iter().collect();
+    let origin = if origin_headers.len() > 1 {
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "forbidden: multiple Origin headers refused (cross-site request guard); set DITING_TOKEN, or {ALLOW_ANY_HOST_ENV}=1 to disable"
+            ),
+        )
+            .into_response();
+    } else if let Some(val) = origin_headers.first() {
+        match val.to_str() {
+            Ok(s) => Some(s.to_owned()),
+            Err(_) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "forbidden: malformed Origin header refused (cross-site request guard); set DITING_TOKEN, or {ALLOW_ANY_HOST_ENV}=1 to disable"
+                    ),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
     match check(loopback_bind, host.as_deref(), origin.as_deref()) {
         Ok(()) => next.run(req).await,
         Err(why) => (
@@ -213,6 +276,70 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(dup_host).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn round57_host_guard_blocks_non_http_origins_userinfo_malformed_host_and_duplicate_origin(
+    ) {
+        use axum::{body::Body, routing::get, Router};
+        use tower::ServiceExt as _;
+
+        // Non-HTTP(S) schemes, userinfo, and path suffixes in Origin must be rejected.
+        for bad_origin in [
+            "javascript://localhost",
+            "file://localhost",
+            "data://127.0.0.1",
+            "http://evil.com@127.0.0.1:8089",
+            "http://127.0.0.1:8089/extra",
+            "http://localhost:notaport",
+        ] {
+            assert!(
+                check(true, Some("127.0.0.1:8089"), Some(bad_origin)).is_err(),
+                "must refuse origin {bad_origin}"
+            );
+        }
+        // Malformed Host headers with userinfo / bad port must be rejected.
+        for bad_host in [
+            "evil.com@127.0.0.1:8089",
+            "localhost:notaport",
+            "127.0.0.1/path",
+            "[::1]:bad",
+        ] {
+            assert!(
+                check(true, Some(bad_host), None).is_err(),
+                "must refuse host {bad_host}"
+            );
+        }
+
+        let app =
+            Router::new()
+                .route("/", get(|| async { "ok" }))
+                .layer(axum::middleware::from_fn(|req, next| {
+                    guard(true, req, next)
+                }));
+        // Duplicate Origin headers must be rejected.
+        let dup_origin = axum::http::Request::builder()
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:8089")
+            .header(header::ORIGIN, "http://127.0.0.1:8089")
+            .header(header::ORIGIN, "https://evil.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(dup_origin).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Non-UTF8 Origin header must be rejected.
+        let bad_origin = axum::http::Request::builder()
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:8089")
+            .header(
+                header::ORIGIN,
+                header::HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(bad_origin).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }

@@ -14,6 +14,10 @@ use super::{JsRuntime, RemoteObjectInfo, StackFrame};
 /// larger budget instead of hitting a silent-null (0.4.1 taobao report).
 pub const DEFAULT_AWAIT_BUDGET_MS: u64 = 5000;
 
+/// Cap on simultaneously pinned CDP/remote object handles per realm so
+/// long-lived sessions never accumulate unbounded V8 GC roots.
+pub const MAX_HELD_REMOTE_OBJECTS: usize = 4096;
+
 /// V8's answer to an `unserializableValue` of a call argument that will not
 /// run as a script.
 pub const BAD_CALL_ARGUMENT: &str = "Couldn't parse value object in call argument";
@@ -465,8 +469,23 @@ impl JsRuntime {
     fn hold(&mut self, oid: &str, info: &RemoteObjectInfo) -> Result<(), String> {
         match info.object_id.as_deref() {
             Some(id) => {
-                self.object_store
-                    .insert(id.to_string(), Self::object_slot(id));
+                while self.object_store.len() >= MAX_HELD_REMOTE_OBJECTS {
+                    let Some(oldest) = self.object_store_fifo.pop_front() else {
+                        break;
+                    };
+                    if self.object_store.remove(&oldest).is_some() {
+                        let code = format!("delete {};", Self::object_slot(&oldest));
+                        let _ = self.runtime.execute_script("<evict-oid>", &code);
+                    }
+                }
+                let id_owned = id.to_string();
+                if self
+                    .object_store
+                    .insert(id_owned.clone(), Self::object_slot(id))
+                    .is_none()
+                {
+                    self.object_store_fifo.push_back(id_owned);
+                }
                 Ok(())
             }
             None => self
@@ -646,6 +665,7 @@ impl JsRuntime {
     pub fn release_object(&mut self, object_id: &str) {
         let object_id = Self::id_key(object_id);
         if self.object_store.remove(object_id).is_some() {
+            self.object_store_fifo.retain(|k| k != object_id);
             let code = format!("delete {};", Self::object_slot(object_id));
             let _ = self.runtime.execute_script("<release>", &code);
         }
@@ -793,8 +813,10 @@ impl JsRuntime {
             } else if let Some(text) = arg.get("unserializableValue").and_then(|v| v.as_str()) {
                 self.object_counter += 1;
                 let slot = Self::object_slot(&self.make_oid(self.object_counter));
+                let code = Self::call_argument_code(text, &slot)
+                    .ok_or_else(|| BAD_CALL_ARGUMENT.to_string())?;
                 self.runtime
-                    .execute_script("<callArgument>", &Self::call_argument_code(text, &slot))
+                    .execute_script("<callArgument>", &code)
                     .map_err(|_| BAD_CALL_ARGUMENT.to_string())?;
                 setup_lines.push(format!(
                     "var {arg_name} = (function() {{ var value = {slot}; delete {slot}; return value; }})();"

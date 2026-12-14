@@ -121,6 +121,41 @@ pub fn available_workflows() -> Vec<String> {
     names
 }
 
+const MAX_FLOW_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RECIPE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_BUNDLED_RECIPES: usize = 64;
+
+/// Read a bounded regular UTF-8 file contained within `root`, rejecting
+/// symlinks that escape `root`, non-regular files (FIFOs/devices), and files
+/// larger than `max_bytes`.
+fn read_contained_bounded_utf8(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    let canon_root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let canon_path = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err("path escapes workflow directory".into());
+    }
+    let f = std::fs::File::open(&canon_path).map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(format!(
+            "not a bounded regular file (max {max_bytes} bytes)"
+        ));
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("file exceeds {max_bytes} bytes"));
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
 /// Resolve the flow document to run: inline, or by name from the workflow
 /// directory.
 pub fn resolve_flow_doc(flow: Option<Value>, name: Option<&str>) -> Result<Value, String> {
@@ -141,15 +176,16 @@ pub fn resolve_flow_doc(flow: Option<Value>, name: Option<&str>) -> Result<Value
             "invalid workflow name {name:?} (lowercase/digits/dashes only)"
         ));
     }
-    let path = workflow_dir().join(name).join("flow.json");
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    let wf_root = workflow_dir();
+    let path = wf_root.join(name).join("flow.json");
+    if let Ok(text) = read_contained_bounded_utf8(&wf_root, &path, MAX_FLOW_JSON_BYTES) {
         let mut doc: Value = serde_json::from_str(&text)
             .map_err(|e| format!("workflow {name:?} is not valid JSON: {e}"))?;
         // Flow-bundled recipes: `recipes/<name>.js` siblings join the run
         // (the preload step resolves them when the builtin registry has no
         // such name). Local disk is the user's own package — reading it is
         // the same trust level as reading flow.json itself.
-        let bundled = load_bundled_recipes(&workflow_dir().join(name).join("recipes"));
+        let bundled = load_bundled_recipes(&wf_root, &wf_root.join(name).join("recipes"));
         if !bundled.is_empty() {
             if let Some(obj) = doc.as_object_mut() {
                 obj.insert("__bundled_recipes".into(), Value::Object(bundled));
@@ -167,12 +203,15 @@ pub fn resolve_flow_doc(flow: Option<Value>, name: Option<&str>) -> Result<Value
 /// Read a flow package's `recipes/` directory into the bundled-recipe map
 /// (`<file stem> → source`). Missing dir → empty map; non-.js entries are
 /// ignored so a stray README doesn't become a recipe.
-fn load_bundled_recipes(dir: &std::path::Path) -> Map<String, Value> {
+fn load_bundled_recipes(wf_root: &std::path::Path, dir: &std::path::Path) -> Map<String, Value> {
     let mut map = Map::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return map;
     };
     for entry in entries.flatten() {
+        if map.len() >= MAX_BUNDLED_RECIPES {
+            break;
+        }
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("js") {
             continue;
@@ -183,7 +222,7 @@ fn load_bundled_recipes(dir: &std::path::Path) -> Map<String, Value> {
         if !is_workflow_name(stem) {
             continue;
         }
-        if let Ok(src) = std::fs::read_to_string(&path) {
+        if let Ok(src) = read_contained_bounded_utf8(wf_root, &path, MAX_RECIPE_BYTES) {
             map.insert(stem.to_string(), Value::String(src));
         }
     }

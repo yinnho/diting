@@ -295,11 +295,19 @@ pub(super) async fn handle(
                     var ownOnly = {own_only};\
                     var accOnly = {accessor_only};\
                     var nonIdx = {non_indexed_only};\
+                    var MAX_PROPS = 10000;\
+                    var MAX_PROTO_HOPS = 64;\
+                    var MAX_STR_CHARS = 16384;\
+                    function clip(s) {{\
+                        s = String(s);\
+                        return s.length > MAX_STR_CHARS ? s.slice(0, MAX_STR_CHARS) : s;\
+                    }}\
                     function describe(v) {{\
                         if (v === undefined) return {{ type: 'undefined' }};\
                         if (v === null) return {{ type: 'object', subtype: 'null', value: null }};\
                         var t = typeof v;\
-                        if (t === 'boolean' || t === 'string') return {{ type: t, value: v }};\
+                        if (t === 'boolean') return {{ type: 'boolean', value: v }};\
+                        if (t === 'string') return {{ type: 'string', value: clip(v) }};\
                         if (t === 'number') {{\
                             if (Number.isNaN(v)) return {{ type: 'number', unserializableValue: 'NaN', description: 'NaN' }};\
                             if (v === Infinity) return {{ type: 'number', unserializableValue: 'Infinity', description: 'Infinity' }};\
@@ -307,31 +315,45 @@ pub(super) async fn handle(
                             if (Object.is(v, -0)) return {{ type: 'number', unserializableValue: '-0', description: '-0' }};\
                             return {{ type: 'number', value: v, description: String(v) }};\
                         }}\
-                        if (t === 'bigint') return {{ type: 'bigint', unserializableValue: v.toString() + 'n', description: v.toString() + 'n' }};\
-                        if (t === 'symbol') return {{ type: 'symbol', description: String(v) }};\
-                        if (t === 'function') return {{ type: 'function', className: 'Function', description: Function.prototype.toString.call(v) }};\
-                        var cn = (v.constructor && v.constructor.name) || 'Object';\
-                        var out = {{ type: 'object', className: cn, description: cn }};\
-                        if (Array.isArray(v)) {{ out.subtype = 'array'; out.description = 'Array(' + v.length + ')'; }}\
-                        else if (v instanceof Date) {{ out.subtype = 'date'; out.description = String(v); }}\
-                        else if (v instanceof RegExp) {{ out.subtype = 'regexp'; out.description = String(v); }}\
-                        else if (v instanceof Map) {{ out.subtype = 'map'; out.description = 'Map(' + v.size + ')'; }}\
-                        else if (v instanceof Set) {{ out.subtype = 'set'; out.description = 'Set(' + v.size + ')'; }}\
-                        else if (v instanceof Error) {{ out.subtype = 'error'; out.description = v.stack || String(v); }}\
-                        else if (typeof Node !== 'undefined' && v instanceof Node) {{ out.subtype = 'node'; }}\
+                        if (t === 'bigint') {{ var bs = clip(v.toString()) + 'n'; return {{ type: 'bigint', unserializableValue: bs, description: bs }}; }}\
+                        if (t === 'symbol') return {{ type: 'symbol', description: clip(v) }};\
+                        if (t === 'function') {{\
+                            var fd = 'function () {{ [native code] }}';\
+                            try {{ fd = clip(Function.prototype.toString.call(v)); }} catch (_) {{}}\
+                            return {{ type: 'function', className: 'Function', description: fd }};\
+                        }}\
+                        var cn = 'Object';\
+                        try {{ cn = (v.constructor && v.constructor.name) || 'Object'; }} catch (_) {{}}\
+                        var out = {{ type: 'object', className: clip(cn), description: clip(cn) }};\
+                        try {{\
+                            if (Array.isArray(v)) {{ out.subtype = 'array'; out.description = 'Array(' + v.length + ')'; }}\
+                            else if (v instanceof Date) {{ out.subtype = 'date'; out.description = clip(v); }}\
+                            else if (v instanceof RegExp) {{ out.subtype = 'regexp'; out.description = clip(v); }}\
+                            else if (v instanceof Map) {{ out.subtype = 'map'; out.description = 'Map(' + v.size + ')'; }}\
+                            else if (v instanceof Set) {{ out.subtype = 'set'; out.description = 'Set(' + v.size + ')'; }}\
+                            else if (v instanceof Error) {{ out.subtype = 'error'; out.description = clip(v.stack || v); }}\
+                            else if (typeof Node !== 'undefined' && v instanceof Node) {{ out.subtype = 'node'; }}\
+                        }} catch (_) {{}}\
                         return out;\
                     }}\
                     var result = [];\
                     var seen = Object.create(null);\
+                    var seenProtos = [];\
                     var cur = target;\
                     var isOwn = true;\
-                    while (cur != null) {{\
-                        var names = Object.getOwnPropertyNames(cur);\
-                        for (var i = 0; i < names.length; i++) {{\
+                    var hops = 0;\
+                    while (cur != null && hops < MAX_PROTO_HOPS && result.length < MAX_PROPS) {{\
+                        if (seenProtos.indexOf(cur) !== -1) break;\
+                        seenProtos.push(cur);\
+                        hops++;\
+                        var names = [];\
+                        try {{ names = Object.getOwnPropertyNames(cur); }} catch (_) {{ break; }}\
+                        for (var i = 0; i < names.length && result.length < MAX_PROPS; i++) {{\
                             var k = names[i];\
                             if (seen[k]) continue;\
                             if (nonIdx && /^(0|[1-9][0-9]*)$/.test(k)) continue;\
-                            var d = Object.getOwnPropertyDescriptor(cur, k);\
+                            var d;\
+                            try {{ d = Object.getOwnPropertyDescriptor(cur, k); }} catch (_) {{ continue; }}\
                             if (!d) continue;\
                             var isAcc = ('get' in d || 'set' in d);\
                             if (accOnly && !isAcc) continue;\
@@ -352,7 +374,7 @@ pub(super) async fn handle(
                             result.push(entry);\
                         }}\
                         if (ownOnly) break;\
-                        cur = Object.getPrototypeOf(cur);\
+                        try {{ cur = Object.getPrototypeOf(cur); }} catch (_) {{ break; }}\
                         isOwn = false;\
                     }}\
                     var internal = [];\
@@ -400,7 +422,7 @@ pub(super) async fn handle(
                             if let Ok((sub_out, _, _, _)) =
                                 send_command(&engine, |reply| SessionCommand::CallOn {
                                     args: CallOnRequest {
-                                        declaration: "function(k){ return this[k]; }".to_string(),
+                                        declaration: "function(k){ var d = Object.getOwnPropertyDescriptor(this, k); return d && !('get' in d || 'set' in d) ? d.value : undefined; }".to_string(),
                                         object_id: Some(object_id.to_string()),
                                         arguments: vec![json!({ "value": key })],
                                         by_value: false,
@@ -430,7 +452,12 @@ pub(super) async fn handle(
             (val, side_value(calls, write_nav, params))
         }
         "Runtime.addBinding" => {
+            const MAX_BINDING_NAME_LEN: usize = 256;
+            const MAX_BINDINGS_PER_PAGE: usize = 256;
             let name = string(params, "name")?;
+            if name.is_empty() || name.len() > MAX_BINDING_NAME_LEN {
+                return Err(super::params::invalid("Invalid binding name"));
+            }
             let ctx_id = optional_integer(params, "executionContextId")?;
             let ctx_name = optional_string(params, "executionContextName")?.map(str::to_string);
             let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
@@ -438,6 +465,15 @@ pub(super) async fn handle(
             let ident = format!("__binding:{name}");
             let iso_target: Option<(i64, Option<String>)> = {
                 let mut guard = hub.lock().await;
+                if let Ok(page) = page_of(&guard, session) {
+                    if !page.bindings.contains_key(name)
+                        && page.bindings.len() >= MAX_BINDINGS_PER_PAGE
+                    {
+                        return Err(Failure::from(format!(
+                            "Runtime.addBinding: binding limit ({MAX_BINDINGS_PER_PAGE}) exceeded"
+                        )));
+                    }
+                }
                 if let Some(slot) = guard.sessions.get_mut(session) {
                     slot.bindings.insert(name.to_string());
                 }

@@ -230,9 +230,10 @@ pub(crate) async fn flow_run_handler(
     let mut doc =
         flow::resolve_flow_doc(body.flow, body.name.as_deref()).map_err(AppError::BadRequest)?;
     // Caller budget wins over the document's own max_steps — one read path
-    // inside run_flow.
+    // inside run_flow. Clamp at the edge so an extreme u64 cannot overflow
+    // downstream counters.
     if let (Some(ms), Some(obj)) = (body.max_steps, doc.as_object_mut()) {
-        obj.insert("max_steps".into(), serde_json::json!(ms));
+        obj.insert("max_steps".into(), serde_json::json!(ms.clamp(1, 100_000)));
     }
     let vars = body
         .vars
@@ -348,6 +349,22 @@ pub struct QrQuery {
     pub json: Option<String>,
 }
 
+/// Allowlisted raster image MIME types for `GET /session/:id/qr`.
+/// Deliberately excludes `image/svg+xml` so a malicious page cannot inject an
+/// active SVG `<script>` payload served same-origin on the Diting API host.
+fn allowed_qr_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Cap encoded QR data-URI payload before base64 decoding (8 MiB b64 ≈ 6 MiB raw).
+const MAX_QR_BASE64_BYTES: usize = 8 * 1024 * 1024;
+
 /// `GET /session/:id/qr` → the current QR image (404 when the page shows none);
 /// `?json=1` → `{url, qr, landed}` without the bytes.
 pub(crate) async fn session_qr_handler(
@@ -368,18 +385,26 @@ pub(crate) async fn session_qr_handler(
     let v: serde_json::Value = serde_json::from_str(&raw_s).unwrap_or(serde_json::Value::Null);
     let url = v["u"].as_str().unwrap_or("").to_string();
     let b64 = v["qr"].as_str();
+    let safe_mime = v["mime"].as_str().and_then(allowed_qr_mime);
+    let has_safe_qr = b64.is_some() && safe_mime.is_some();
     if q.json.is_some() {
-        let landed = qr_landed(&url, b64.is_some());
+        let landed = qr_landed(&url, has_safe_qr);
         return Ok(
-            Json(serde_json::json!({ "url": url, "qr": b64.is_some(), "landed": landed }))
+            Json(serde_json::json!({ "url": url, "qr": has_safe_qr, "landed": landed }))
                 .into_response(),
         );
     }
-    let (Some(b64), Some(mime)) = (b64, v["mime"].as_str()) else {
+    let (Some(b64), Some(mime)) = (b64, safe_mime) else {
         return Err(AppError::NotFound(
             "no QR code on the page right now".into(),
         ));
     };
+    if b64.len() > MAX_QR_BASE64_BYTES {
+        return Err(AppError::PayloadTooLarge(format!(
+            "QR image payload exceeds {} bytes",
+            MAX_QR_BASE64_BYTES
+        )));
+    }
     let bytes = {
         {
             use base64::Engine as _;
@@ -390,8 +415,13 @@ pub(crate) async fn session_qr_handler(
     Ok((
         StatusCode::OK,
         [
-            (axum::http::header::CONTENT_TYPE, mime.to_string()),
-            (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
+            (axum::http::header::CONTENT_TYPE, mime),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox",
+            ),
         ],
         bytes,
     )
@@ -459,5 +489,19 @@ mod tests {
             "https://login.taobao.com/member/login.jhtml",
             false
         ));
+    }
+
+    #[test]
+    fn round57_qr_mime_allowlist_blocks_svg_xss_and_accepts_raster() {
+        assert_eq!(allowed_qr_mime("image/png"), Some("image/png"));
+        assert_eq!(allowed_qr_mime("IMAGE/JPEG"), Some("image/jpeg"));
+        assert_eq!(allowed_qr_mime("image/webp"), Some("image/webp"));
+        assert_eq!(allowed_qr_mime("image/gif"), Some("image/gif"));
+        // Active HTML/SVG MIME types must be rejected so untrusted pages cannot
+        // serve same-origin script payloads through /session/:id/qr.
+        assert_eq!(allowed_qr_mime("image/svg+xml"), None);
+        assert_eq!(allowed_qr_mime("image/svg+xml; charset=utf-8"), None);
+        assert_eq!(allowed_qr_mime("text/html"), None);
+        assert_eq!(allowed_qr_mime("application/javascript"), None);
     }
 }

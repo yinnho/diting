@@ -83,6 +83,7 @@ pub struct JsRuntime {
     pub(crate) worker_supervisor: std::sync::Arc<crate::worker_thread::JsWorkerSupervisorHandle>,
     pub(crate) bridge_waker_notify: std::sync::Arc<tokio::sync::Notify>,
     object_store: HashMap<String, String>,
+    object_store_fifo: std::collections::VecDeque<String>,
     object_counter: u64,
     /// Which realm this runtime is, as its object ids say — see
     /// [`ObjectIdState::Gone`].
@@ -319,7 +320,7 @@ impl JsRuntime {
         runtime
             .execute_script(
                 "<anonymous>",
-                "globalThis.__diting_objects = {}; globalThis.__diting_oid = 0; globalThis.__diting_init();",
+                "globalThis.__diting_objects = Object.create(null); globalThis.__diting_oid = 0; globalThis.__diting_init();",
             )
             .expect("init should not fail");
         let init_ms = t_init.elapsed().as_micros();
@@ -397,6 +398,7 @@ impl JsRuntime {
             worker_supervisor,
             bridge_waker_notify,
             object_store: HashMap::new(),
+            object_store_fifo: std::collections::VecDeque::new(),
             object_counter: 0,
             realm: remote_eval::take_realm_serial(),
             isolate_handle,

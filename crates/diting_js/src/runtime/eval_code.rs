@@ -75,19 +75,30 @@ impl JsRuntime {
         Self::trampoline(&Self::literal(script), forgiving)
     }
 
-    /// An `unserializableValue` of a call argument, as V8 reads it
-    /// (`InjectedScript::resolveCallArgument`): the text is run as a script
-    /// of its own, and the three that are names — `NaN`, `Infinity`,
-    /// `-Infinity` — go through `Number("…")`, so the page cannot have
-    /// swapped what they mean.
-    pub(super) fn call_argument_code(text: &str, slot: &str) -> String {
-        let literal = Self::literal(text);
-        let value = if matches!(text, "NaN" | "Infinity" | "-Infinity") {
-            format!("Number({literal})")
-        } else {
-            format!("(0, eval)({literal})")
+    /// Parse a CDP `Runtime.UnserializableValue` (`NaN`, `Infinity`,
+    /// `-Infinity`, `-0`, or signed decimal BigInt literal `-?[0-9]+n`) into a
+    /// pure JS syntax assignment without invoking `eval` — eliminates
+    /// un-watchdogged arbitrary script execution in `build_args` and is immune
+    /// to page shadowing of `Number`/`BigInt`.
+    pub(super) fn call_argument_code(text: &str, slot: &str) -> Option<String> {
+        let expr = match text {
+            "NaN" => "(0/0)".to_string(),
+            "Infinity" => "(1/0)".to_string(),
+            "-Infinity" => "(-1/0)".to_string(),
+            "-0" => "(-0)".to_string(),
+            other => {
+                let digits = other.strip_suffix('n')?;
+                let digits = digits.strip_prefix('-').unwrap_or(digits);
+                if digits.is_empty()
+                    || digits.len() > 1024
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                format!("({other})")
+            }
         };
-        format!("{slot} = {value};")
+        Some(format!("{slot} = {expr};"))
     }
 
     /// Meta-code for Runtime.evaluate. The await variant is the #114 shape:
@@ -306,7 +317,8 @@ impl JsRuntime {
                 var t = typeof v, st = null, cn = '', desc = '', val, unser, stk = '';
                 var tag = function() { return Object.prototype.toString.call(v); };
                 function data(v, key) {
-                    for (var p = v; p; p = Object.getPrototypeOf(p)) {
+                    var hops = 0;
+                    for (var p = v; p && hops++ < 64; p = Object.getPrototypeOf(p)) {
                         var own = Object.getOwnPropertyDescriptor(p, key);
                         if (own) return (own.get || own.set) ? undefined : own.value;
                     }
@@ -373,8 +385,8 @@ impl JsRuntime {
                     else if (t === 'object') {
                         // The class is the constructor's name; a class with
                         // none is known by the one it extends.
-                        var ctor = data(v, 'constructor'), own = '';
-                        for (; typeof ctor === 'function' && !(own = ctor.name); ctor = Object.getPrototypeOf(ctor)) {}
+                        var ctor = data(v, 'constructor'), own = '', chops = 0;
+                        for (; typeof ctor === 'function' && !(own = ctor.name) && chops++ < 64; ctor = Object.getPrototypeOf(ctor)) {}
                         cn = own || 'Object';
                         desc = cn;
                         tag = tag();
@@ -442,7 +454,8 @@ impl JsRuntime {
     pub(super) fn by_value_js(var_name: &str) -> String {
         format!(
             r#"(function(v) {{
-                var RING = {{}}, PLAIN = {{}}, stack = [];
+                var RING = {{}}, PLAIN = {{}}, stack = [], nodes = 0;
+                var MAX_DEPTH = 256, MAX_NODES = 100000, MAX_JSON_CHARS = 32 * 1024 * 1024;
                 function copy(x) {{
                     if (x === null) return null;
                     var t = typeof x;
@@ -451,18 +464,28 @@ impl JsRuntime {
                     if (t === 'function') return {{}};
                     if (t === 'undefined') return undefined;
                     if (t !== 'object') throw PLAIN;
-                    if (stack.indexOf(x) !== -1) throw RING;
+                    if (stack.indexOf(x) !== -1 || stack.length >= MAX_DEPTH || ++nodes > MAX_NODES) throw RING;
                     stack.push(x);
-                    var out = Array.isArray(x) ? [] : {{}}, keys = Object.keys(x);
+                    var isArr = Array.isArray(x), out = isArr ? [] : {{}}, keys = Object.keys(x);
                     for (var i = 0; i < keys.length; i++) {{
                         var k = keys[i], w = copy(x[k]);
-                        if (w !== undefined) out[k] = w;
+                        if (w !== undefined) {{
+                            if (!isArr && k === '__proto__') {{
+                                Object.defineProperty(out, k, {{ value: w, enumerable: true, configurable: true, writable: true }});
+                            }} else {{
+                                out[k] = w;
+                            }}
+                        }}
                     }}
                     stack.pop();
                     return out;
                 }}
                 if (v === undefined) return 'n';
-                try {{ return 'v' + JSON.stringify(copy(v)); }}
+                try {{
+                    var json = JSON.stringify(copy(v));
+                    if (json.length > MAX_JSON_CHARS) return 'p';
+                    return 'v' + json;
+                }}
                 catch (e) {{ return e === RING ? 'c' : e === PLAIN ? 'p' : 'x'; }}
             }})({var_name})"#,
             var_name = var_name,

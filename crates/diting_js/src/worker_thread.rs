@@ -969,7 +969,7 @@ fn run_dedicated_worker_thread(
             .execute_script(
                 "<anonymous>",
                 "delete globalThis.__diting_reorder_window; delete globalThis.__diting_window_accessors; \
-                 globalThis.__diting_objects = {}; globalThis.__diting_oid = 0; globalThis.__diting_init();",
+                 globalThis.__diting_objects = Object.create(null); globalThis.__diting_oid = 0; globalThis.__diting_init();",
             )
             .is_err()
         {

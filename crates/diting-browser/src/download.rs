@@ -80,6 +80,12 @@ pub struct DownloadResponse {
 /// Runs entirely on Tokio (no V8 state involved), safe to await directly from
 /// the axum runtime.
 pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
+    if req.cookies.len() > 512 {
+        return Err(anyhow!(
+            "too many cookies ({} > max 512)",
+            req.cookies.len()
+        ));
+    }
     crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
     let start_url =
         Url::parse(req.url.trim()).with_context(|| format!("invalid url: {}", req.url))?;
@@ -185,26 +191,30 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
                     .unwrap_or_else(|| DEFAULT_FILENAME.to_string())
             }),
     };
+    let root = download_dir()?;
     let dir = match req.dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(sub) => {
-            let dir = download_dir()?.join(resolve_download_subdir(sub)?);
+            let dir = root.join(resolve_download_subdir(sub)?);
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("create download subdir {}", dir.display()))?;
+            verify_contained_dir(&root, &dir)?;
             dir
         }
-        None => download_dir()?,
+        None => root,
     };
     let final_path = dir.join(&filename);
     let part_path = dir.join(format!("{}.part", filename));
+    reject_symlink_path(&part_path)?;
+    reject_symlink_path(&final_path)?;
 
     // Resume: if a partial file exists under the resolved name, re-issue a
     // ranged GET and continue from its length. 206 → append; 416 → rejected;
     // 200 → server ignored Range, restart from zero below. The offset is the
     // length of `.part` — the file the 206 body gets appended to — never of
     // an older finished file that happens to share the name.
-    let existing_len = std::fs::metadata(&part_path)
+    let existing_len = std::fs::symlink_metadata(&part_path)
         .ok()
-        .filter(|m| m.len() > 0)
+        .filter(|m| m.is_file() && m.len() > 0 && m.len() < MAX_FILE_BYTES)
         .map(|m| m.len());
     if req.resume {
         if let Some(len) = existing_len {
@@ -271,14 +281,17 @@ async fn stream_to_file(
     // Append mode only when continuing a ranged transfer; a plain 200 always
     // rewrites from zero (server ignored our Range).
     let appending = start_offset > 0;
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    #[cfg(unix)]
+    open_opts.custom_flags(libc::O_NOFOLLOW);
     let mut file = if appending {
-        tokio::fs::OpenOptions::new()
+        open_opts
             .append(true)
             .open(part_path)
             .await
             .with_context(|| format!("open partial {}", part_path.display()))?
     } else {
-        tokio::fs::OpenOptions::new()
+        open_opts
             .create(true)
             .truncate(true)
             .write(true)
@@ -286,6 +299,16 @@ async fn stream_to_file(
             .await
             .with_context(|| format!("create {}", part_path.display()))?
     };
+    let opened_meta = file
+        .metadata()
+        .await
+        .with_context(|| format!("stat {}", part_path.display()))?;
+    if !opened_meta.is_file() {
+        return Err(anyhow!(
+            "refusing non-regular download target {}",
+            part_path.display()
+        ));
+    }
 
     let hasher = Arc::new(Mutex::new(Sha256::new()));
     if appending {
@@ -395,6 +418,32 @@ async fn stream_to_file(
         sha256,
         resumed: resumed_flag,
     })
+}
+
+fn verify_contained_dir(root: &Path, dir: &Path) -> Result<()> {
+    let canon_root = std::fs::canonicalize(root)
+        .with_context(|| format!("canonicalize download root {}", root.display()))?;
+    let canon_dir = std::fs::canonicalize(dir)
+        .with_context(|| format!("canonicalize download subdir {}", dir.display()))?;
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(anyhow!(
+            "download subdir escapes download root via symlink: {}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn reject_symlink_path(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(anyhow!(
+            "refusing symlink or non-regular path in download directory: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!("stat {}: {e}", path.display())),
+    }
 }
 
 fn ensure_http_scheme(url: &Url) -> Result<()> {
@@ -1025,5 +1074,29 @@ mod tests {
             assert!(err.to_string().contains("must not contain"));
         })
         .await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round57_download_rejects_symlink_subdir_escape_and_symlink_targets() {
+        let root = PathBuf::from(tempfile_dir("symlink_root"));
+        let outside = PathBuf::from(tempfile_dir("symlink_outside"));
+        let escape_sub = root.join("escape");
+        std::os::unix::fs::symlink(&outside, &escape_sub).unwrap();
+        assert!(
+            verify_contained_dir(&root, &escape_sub).is_err(),
+            "symlink subdir escaping root must be rejected"
+        );
+
+        let outside_file = outside.join("victim.txt");
+        std::fs::write(&outside_file, b"keep").unwrap();
+        let symlink_part = root.join("foo.part");
+        std::os::unix::fs::symlink(&outside_file, &symlink_part).unwrap();
+        assert!(
+            reject_symlink_path(&symlink_part).is_err(),
+            "symlink .part file must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

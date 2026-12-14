@@ -183,8 +183,9 @@ pub struct SessionScrollRequest {
 pub(crate) fn max_body_bytes() -> usize {
     std::env::var("DITING_MAX_BODY_BYTES")
         .ok()
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(64 * 1024 * 1024)
+        .clamp(1024, 512 * 1024 * 1024)
 }
 
 fn default_scroll_direction() -> session::ScrollDirection {
@@ -251,9 +252,20 @@ pub struct SessionNavigateRequest {
 // Session handlers
 // ---------------------------------------------------------------------------
 
+const MAX_SESSION_COOKIES: usize = 512;
+const MAX_PRELOAD_SCRIPTS: usize = 64;
+const MAX_PRELOAD_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SET_FILES: usize = 64;
+
 pub(crate) async fn session_create_handler(
     Json(req): Json<SessionCreateRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if req.cookies.len() > MAX_SESSION_COOKIES {
+        return Err(AppError::BadRequest(format!(
+            "too many cookies ({} > max {MAX_SESSION_COOKIES})",
+            req.cookies.len()
+        )));
+    }
     let account = match req.account.as_deref() {
         None => None,
         Some(name) => {
@@ -269,7 +281,10 @@ pub(crate) async fn session_create_handler(
     }
     let mut mgr = session::SESSIONS.lock().await;
     mgr.evict_expired();
-    let pin = match (req.width, req.height) {
+    let pin = match (
+        req.width.map(|w| w.clamp(1, 16384)),
+        req.height.map(|h| h.clamp(1, 16384)),
+    ) {
         (None, None) => None,
         (w, h) => Some((w, h, req.mobile)),
     };
@@ -351,6 +366,18 @@ pub(crate) async fn session_preload_handler(
     Json(body): Json<SessionPreloadBody>,
 ) -> Result<impl IntoResponse, AppError> {
     let scripts = body.scripts;
+    if scripts.len() > MAX_PRELOAD_SCRIPTS {
+        return Err(AppError::BadRequest(format!(
+            "too many preload scripts ({} > max {MAX_PRELOAD_SCRIPTS})",
+            scripts.len()
+        )));
+    }
+    let total_bytes: usize = scripts.iter().map(String::len).sum();
+    if total_bytes > MAX_PRELOAD_TOTAL_BYTES {
+        return Err(AppError::PayloadTooLarge(format!(
+            "preload scripts total size ({total_bytes}B) exceeds {MAX_PRELOAD_TOTAL_BYTES}B limit"
+        )));
+    }
     if let Some(name) = body
         .recipe
         .as_deref()
@@ -557,7 +584,7 @@ pub(crate) async fn session_console_handler(
         level: q.level,
         since_ts: q.since_ts,
         url_contains: q.url_contains,
-        limit: q.limit,
+        limit: q.limit.map(|l| l.min(500)),
     };
     let text = session::send_command(&id, |reply| session::SessionCommand::Console {
         filter,
@@ -681,7 +708,7 @@ pub(crate) async fn session_network_handler(
         include_bodies: q.include_bodies.unwrap_or(false),
         include_headers: q.include_headers.unwrap_or(false),
         url_contains: q.url_contains,
-        body_max_chars: q.body_max_chars.unwrap_or(4000),
+        body_max_chars: q.body_max_chars.unwrap_or(4000).min(2 * 1024 * 1024),
         reply,
     })
     .await
@@ -805,11 +832,16 @@ pub(crate) async fn session_click_xy_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SessionClickXyRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if !req.x.is_finite() || !req.y.is_finite() {
+        return Err(AppError::BadRequest(
+            "click_xy coordinates must be finite numbers".into(),
+        ));
+    }
     let text = session::send_command(&id, |reply| session::SessionCommand::ClickXY {
         x: req.x,
         y: req.y,
         button: req.button.unwrap_or_else(|| "left".to_string()),
-        click_count: req.click_count.unwrap_or(1),
+        click_count: req.click_count.unwrap_or(1).clamp(1, 20),
         reply,
     })
     .await
@@ -845,14 +877,29 @@ pub(crate) async fn session_drag_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SessionDragRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if !req.from.x.is_finite()
+        || !req.from.y.is_finite()
+        || !req.to.x.is_finite()
+        || !req.to.y.is_finite()
+    {
+        return Err(AppError::BadRequest(
+            "drag coordinates must be finite numbers".into(),
+        ));
+    }
     let humanize = req.humanize.unwrap_or(true);
     let text = session::send_command(&id, |reply| session::SessionCommand::Drag {
         from_x: req.from.x,
         from_y: req.from.y,
         to_x: req.to.x,
         to_y: req.to.y,
-        steps: req.steps.unwrap_or(if humanize { 24 } else { 10 }),
-        delay_ms: req.delay_ms.unwrap_or(if humanize { 18 } else { 30 }),
+        steps: req
+            .steps
+            .unwrap_or(if humanize { 24 } else { 10 })
+            .clamp(1, 200),
+        delay_ms: req
+            .delay_ms
+            .unwrap_or(if humanize { 18 } else { 30 })
+            .min(1000),
         humanize,
         reply,
     })
@@ -890,6 +937,12 @@ pub(crate) async fn session_set_files_handler(
         return Err(AppError::BadRequest(
             "files must not be empty — to clear a selection, send one 0-byte file or clear via eval".to_string(),
         ));
+    }
+    if req.files.len() > MAX_SET_FILES {
+        return Err(AppError::BadRequest(format!(
+            "too many files ({} > max {MAX_SET_FILES})",
+            req.files.len()
+        )));
     }
     let specs: Vec<serde_json::Value> = req
         .files
@@ -935,8 +988,8 @@ pub(crate) async fn session_viewport_handler(
     Json(req): Json<SessionViewportRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let viewport = session::send_command(&id, |reply| session::SessionCommand::Viewport {
-        width: req.width,
-        height: req.height,
+        width: req.width.map(|w| w.clamp(1, 16384)),
+        height: req.height.map(|h| h.clamp(1, 16384)),
         mobile: req.mobile,
         reply,
     })
@@ -959,14 +1012,18 @@ pub(crate) async fn session_screenshot_handler(
     req: Option<Json<SessionScreenshotRequest>>,
 ) -> Result<impl IntoResponse, AppError> {
     let req = req.map(|Json(r)| r).unwrap_or_default();
+    let dpr = req
+        .dpr
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| d.clamp(1.0, 3.0));
     let shot = session::send_screenshot(
         &id,
-        req.width,
-        req.height,
+        req.width.map(|w| w.clamp(1, 16384)),
+        req.height.map(|h| h.clamp(1, 16384)),
         req.full_page,
         req.selector.as_deref(),
         req.selector_all,
-        req.dpr,
+        dpr,
     )
     .await
     .map_err(session_err)?;
@@ -1017,43 +1074,48 @@ pub(crate) async fn session_eval_handler(
 /// timeout so a session pinned inside a long eval can't wedge the listing
 /// (it reports `url: null` instead).
 pub(crate) async fn sessions_handler() -> Result<impl IntoResponse, AppError> {
-    let mut mgr = session::SESSIONS.lock().await;
-    mgr.evict_expired();
-    let entries = mgr.list();
-    let mut out = Vec::with_capacity(entries.len());
-    for e in &entries {
-        // Dormant shells carry their snapshot URL — probing them would
-        // either wake the page or time out on a thread that doesn't exist.
-        // Live entries ride the cheap Url probe, read-only: a listing must
-        // not renew idle TTLs (hosted-incident 10-14).
-        let (url, dormant) = if e.dormant {
-            (e.url.clone(), true)
-        } else {
-            let url = match tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                mgr.send_readonly(&e.session_id, |reply| session::SessionCommand::Url {
-                    reply,
-                }),
-            )
-            .await
-            {
-                Ok(Ok(u)) => Some(u),
-                // Busy (mid-eval), expired, or gone — identity probe is best
-                // effort; the listing must never block on one session.
-                _ => None,
+    // Snapshot the session list and release the global lock BEFORE probing
+    // individual actors: holding `SESSIONS` across per-session 250ms awaits
+    // would freeze all session creation/commands across the server whenever
+    // sessions are mid-eval.
+    let entries = {
+        let mut mgr = session::SESSIONS.lock().await;
+        mgr.evict_expired();
+        mgr.list()
+    };
+    let mut probe_tasks = Vec::with_capacity(entries.len());
+    for e in entries {
+        probe_tasks.push(async move {
+            let (url, dormant) = if e.dormant {
+                (e.url.clone(), true)
+            } else {
+                let url = match tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    session::send_command_readonly(&e.session_id, |reply| {
+                        session::SessionCommand::Url { reply }
+                    }),
+                )
+                .await
+                {
+                    Ok(Ok(u)) => Some(u),
+                    // Busy (mid-eval), expired, or gone — identity probe is best
+                    // effort; the listing must never block on one session.
+                    _ => None,
+                };
+                (url, false)
             };
-            (url, false)
-        };
-        out.push(serde_json::json!({
-            "session_id": e.session_id,
-            "url": url,
-            "idle_secs": e.idle_secs,
-            "expires_in_secs": e.expires_in_secs,
-            "keepalive": e.keepalive,
-            "persistent": e.persistent,
-            "dormant": dormant,
-        }));
+            serde_json::json!({
+                "session_id": e.session_id,
+                "url": url,
+                "idle_secs": e.idle_secs,
+                "expires_in_secs": e.expires_in_secs,
+                "keepalive": e.keepalive,
+                "persistent": e.persistent,
+                "dormant": dormant,
+            })
+        });
     }
+    let out = futures::future::join_all(probe_tasks).await;
     Ok((
         StatusCode::OK,
         Json(serde_json::json!({
@@ -1115,7 +1177,7 @@ pub(crate) async fn session_wait_handler(
     let out = session::send_command(&id, |reply| session::SessionCommand::Wait {
         selector: req.selector.clone(),
         predicate: req.predicate.clone(),
-        timeout_ms: req.timeout_ms,
+        timeout_ms: req.timeout_ms.clamp(1, 120_000),
         reply,
     })
     .await

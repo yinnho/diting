@@ -370,9 +370,18 @@ pub struct ScreenshotResponse {
 }
 
 #[cfg(feature = "screenshot")]
+const MAX_OUTPUT_COOKIES: usize = 512;
+
+#[cfg(feature = "screenshot")]
 pub(crate) async fn screenshot_handler(
     Json(mut req): Json<ScreenshotRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if req.cookies.len() > MAX_OUTPUT_COOKIES {
+        return Err(AppError::BadRequest(format!(
+            "too many cookies ({} > max {MAX_OUTPUT_COOKIES})",
+            req.cookies.len()
+        )));
+    }
     // Request-supplied viewport sizes buffers downstream (viewport pin,
     // band paint, canvas): bound it at the edge.
     req.width = req.width.clamp(1, 16384);
@@ -382,6 +391,9 @@ pub(crate) async fn screenshot_handler(
     } else {
         1.0
     };
+    if let Some(w) = req.wait_secs.as_mut() {
+        *w = (*w).min(120);
+    }
     // Literal-HTML renders never touch the network — the robots contract
     // (autonomous fetching of a URL) can't apply and the data: URL would
     // trip the scheme gate anyway.
@@ -411,6 +423,30 @@ pub(crate) async fn screenshot_handler(
 pub(crate) async fn video_handler(
     Json(mut req): Json<VideoRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if req.cookies.len() > MAX_OUTPUT_COOKIES {
+        return Err(AppError::BadRequest(format!(
+            "too many cookies ({} > max {MAX_OUTPUT_COOKIES})",
+            req.cookies.len()
+        )));
+    }
+    if req.narration.len() > 32 {
+        return Err(AppError::BadRequest(format!(
+            "too many narration clips ({} > max 32)",
+            req.narration.len()
+        )));
+    }
+    if let Some(audio) = req.audio.as_mut() {
+        audio.fade_out_secs = if audio.fade_out_secs.is_finite() {
+            audio.fade_out_secs.clamp(0.0, 60.0)
+        } else {
+            0.0
+        };
+        audio.volume = if audio.volume.is_finite() {
+            audio.volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+    }
     req.width = req.width.clamp(2, 4096);
     req.height = req.height.clamp(2, 4096);
     req.fps = if req.fps.is_finite() && req.fps > 0.0 {
@@ -453,6 +489,12 @@ pub(crate) async fn video_handler(
 pub(crate) async fn pdf_handler(
     Json(mut req): Json<PdfRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if req.cookies.len() > MAX_OUTPUT_COOKIES {
+        return Err(AppError::BadRequest(format!(
+            "too many cookies ({} > max {MAX_OUTPUT_COOKIES})",
+            req.cookies.len()
+        )));
+    }
     req.width = req.width.clamp(1, 16384);
     req.height = req.height.clamp(1, 16384);
     req.max_pages = req.max_pages.clamp(1, 1000);

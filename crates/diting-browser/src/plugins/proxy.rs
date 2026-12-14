@@ -133,7 +133,30 @@ async fn forward_to_plugin(
     parts
         .headers
         .remove(HeaderName::from_static(HDR_BYPASS_PLUGIN));
-    for hop in ["connection", "keep-alive", "proxy-connection", "upgrade"] {
+    // Strip RFC 9110 §7.6.1 hop-by-hop headers plus any headers nominated by
+    // the incoming Connection header and proxy credentials before forwarding.
+    let conn_nominated: Vec<HeaderName> = parts
+        .headers
+        .get_all(HeaderName::from_static("connection"))
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .filter_map(|tok| HeaderName::from_bytes(tok.trim().as_bytes()).ok())
+        .collect();
+    for nominated in conn_nominated {
+        parts.headers.remove(&nominated);
+    }
+    for hop in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    ] {
         parts.headers.remove(HeaderName::from_static(hop));
     }
     // Never forward the host's master DITING_TOKEN bearer/query secret to an
@@ -262,7 +285,18 @@ pub async fn plugin_docs_handler(
             .into_response();
     };
     const MAX_PLUGIN_DOCS_BYTES: u64 = 2 * 1024 * 1024;
-    match tokio::fs::metadata(path).await {
+    use tokio::io::AsyncReadExt as _;
+    let file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(err) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "plugin_docs_unreadable", "detail": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    match file.metadata().await {
         Ok(meta) if meta.is_file() && meta.len() <= MAX_PLUGIN_DOCS_BYTES => {}
         Ok(_) => {
             return (
@@ -279,16 +313,33 @@ pub async fn plugin_docs_handler(
                 .into_response();
         }
     }
-    match tokio::fs::read_to_string(path).await {
-        Ok(md) => (
-            StatusCode::OK,
-            [(
-                HeaderName::from_static("content-type"),
-                HeaderValue::from_static("text/markdown; charset=utf-8"),
-            )],
-            md,
+    let mut buf = Vec::new();
+    match file
+        .take(MAX_PLUGIN_DOCS_BYTES + 1)
+        .read_to_end(&mut buf)
+        .await
+    {
+        Ok(_) if buf.len() as u64 > MAX_PLUGIN_DOCS_BYTES => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "plugin_docs_too_large", "plugin": id })),
         )
             .into_response(),
+        Ok(_) => match String::from_utf8(buf) {
+            Ok(md) => (
+                StatusCode::OK,
+                [(
+                    HeaderName::from_static("content-type"),
+                    HeaderValue::from_static("text/markdown; charset=utf-8"),
+                )],
+                md,
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "plugin_docs_unreadable", "detail": err.to_string() })),
+            )
+                .into_response(),
+        },
         Err(err) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "plugin_docs_unreadable", "detail": err.to_string() })),

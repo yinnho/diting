@@ -579,6 +579,7 @@ impl SessionManager {
     /// promotion — the manager-side face for read-only probes (the /sessions
     /// listing's url identity probe): a listing must not keep sessions
     /// alive, and a dormant shell must not be woken by being looked at.
+    #[cfg(test)]
     pub async fn send_readonly<T: Send + 'static, E: Into<SessionError> + Send + 'static>(
         &mut self,
         session_id: &str,

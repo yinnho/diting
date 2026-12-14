@@ -878,6 +878,8 @@ async fn forward(
     // A `params` that is no object goes on as it is, for the session thread
     // to refuse; it has no fields to add to.
     if let Some(fields) = params.as_object_mut() {
+        // Never allow an external CDP client to forge internal bridge keys.
+        fields.retain(|k, _| !k.starts_with("__diting"));
         if matches!(
             method,
             "DOM.describeNode"
@@ -966,15 +968,13 @@ async fn forward(
             if group.is_some() || child_frame.is_some() {
                 let mut hub = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut hub, session) {
-                    if let Some(group) = group {
-                        page.object_groups
-                            .entry(format!("{session}:{group}"))
-                            .or_default()
-                            .push(oid.to_string());
-                    }
-                    if let Some(ref fid) = child_frame {
-                        page.object_frames.insert(oid.to_string(), fid.clone());
-                    }
+                    objects::record_object_tracking(
+                        page,
+                        session,
+                        group,
+                        child_frame.as_deref(),
+                        oid,
+                    );
                 }
             }
         }
@@ -1051,15 +1051,13 @@ async fn forward(
             if group.is_some() || child_frame.is_some() {
                 let mut hub = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut hub, session) {
-                    if let Some(group) = group {
-                        page.object_groups
-                            .entry(format!("{session}:{group}"))
-                            .or_default()
-                            .push(oid.to_string());
-                    }
-                    if let Some(ref fid) = child_frame {
-                        page.object_frames.insert(oid.to_string(), fid.clone());
-                    }
+                    objects::record_object_tracking(
+                        page,
+                        session,
+                        group,
+                        child_frame.as_deref(),
+                        oid,
+                    );
                 }
             }
         }
@@ -1075,6 +1073,7 @@ async fn forward(
     // IR: the id and its parts go down, the engine lets the handle go.
     if method == "Runtime.releaseObject" {
         let (object_id, parts) = runtime::release_params(&params)?;
+        let released_id = object_id.clone();
         send_command(&engine, |reply| SessionCommand::ReleaseObject {
             object_id,
             parts,
@@ -1082,6 +1081,10 @@ async fn forward(
         })
         .await
         .map_err(|err| runtime::engine_failure(session_msg(err)))?;
+        let mut hub = hub.lock().await;
+        if let Ok(page) = page_of_mut(&mut hub, session) {
+            page.object_frames.remove(&released_id);
+        }
         return Ok(json!({}));
     }
     // The five `DOM.*` node commands — IR `CallOn`s orchestrated in
