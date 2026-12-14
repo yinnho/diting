@@ -184,6 +184,82 @@ TESTDRIVER_VENDOR_JS = b"""(function (global) {
   internal.set_permission = async function () {
     return undefined;
   };
+
+  function expireDocCookies(doc) {
+    if (!doc) return;
+    let raw = "";
+    try { raw = String(doc.cookie || ""); } catch (_) { return; }
+    if (!raw) return;
+    let pathname = "/";
+    let host = "";
+    let secure = false;
+    try {
+      const loc = doc.location || (doc.defaultView && doc.defaultView.location);
+      if (loc) {
+        pathname = String(loc.pathname || "/");
+        host = String(loc.hostname || "");
+        secure = loc.protocol === "https:" || host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1";
+      }
+    } catch (_) {}
+    const paths = new Set(["/"]);
+    const segs = pathname.split("/");
+    for (let i = 1; i < segs.length; i++) {
+      const p = "/" + segs.slice(1, i + 1).join("/");
+      paths.add(p);
+      if (p.length > 1 && p.endsWith("/")) paths.add(p.slice(0, -1));
+    }
+    const domains = [""];
+    if (host) {
+      domains.push("; Domain=" + host);
+      const parts = host.split(".");
+      if (parts.length > 1) {
+        for (let i = 1; i < parts.length; i++) {
+          domains.push("; Domain=" + parts.slice(i).join("."));
+        }
+      }
+    }
+    const items = raw.split(";");
+    for (const item of items) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      const prefix = eq >= 0 ? trimmed.slice(0, eq).trim() + "=" : "=x";
+      // Also expire nameless form if a cookie value itself contained '=' (e.g. `=test=2` -> `test=2`).
+      const prefixes = eq >= 0 ? [prefix, "=x"] : [prefix];
+      for (const pf of prefixes) {
+        for (const p of paths) {
+          for (const d of domains) {
+            try {
+              doc.cookie = pf + "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=" + p + d;
+              if (secure) {
+                doc.cookie = pf + "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=" + p + d + "; Secure";
+              }
+            } catch (_) {}
+          }
+        }
+      }
+    }
+  }
+
+  internal.delete_all_cookies = async function (context) {
+    const wins = [];
+    if (context && context.document) wins.push(context);
+    if (global && global.document && wins.indexOf(global) < 0) wins.push(global);
+    try {
+      const topWin = global.top;
+      if (topWin && topWin.document && wins.indexOf(topWin) < 0) wins.push(topWin);
+    } catch (_) {}
+    for (const w of wins) {
+      try { expireDocCookies(w.document); } catch (_) {}
+      try {
+        const frames = w.document && w.document.querySelectorAll ? w.document.querySelectorAll("iframe") : [];
+        for (const f of frames) {
+          try { if (f.contentDocument) expireDocCookies(f.contentDocument); } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    return undefined;
+  };
 })(typeof window !== "undefined" ? window : globalThis);
 """
 
