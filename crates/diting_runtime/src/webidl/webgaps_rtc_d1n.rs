@@ -464,7 +464,15 @@ unsafe extern "C" fn cb_tr_member(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            let copy = v8::Array::new(scope, ext_arr.length() as i32);
+            const MAX_HDR_EXTS: u32 = 4_096;
+            if ext_arr.length() > MAX_HDR_EXTS {
+                throw_type_err(
+                    scope,
+                    "Failed to execute 'setHeaderExtensionsToNegotiate' on 'RTCRtpTransceiver': Too many header extensions.",
+                );
+                return;
+            }
+            let copy = v8::Array::new(scope, 0);
             for i in 0..ext_arr.length() {
                 let ok_item = ext_arr
                     .get_index(scope, i)

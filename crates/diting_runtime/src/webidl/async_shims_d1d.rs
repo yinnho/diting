@@ -183,7 +183,8 @@ unsafe extern "C" fn cb_probe_inflight_fetches(info: *const FunctionCallbackInfo
                 } else {
                     "fetch settlement lost"
                 };
-                let ms = v8::String::new(scope, msg_s).unwrap();
+                let ms = v8::String::new(scope, msg_s)
+                    .unwrap_or_else(|| v8::String::new(scope, "fetch failed").unwrap());
                 let err = v8::Exception::type_error(scope, ms);
                 let _ = rf.call(scope, ent.into(), &[err]);
             }
@@ -192,12 +193,21 @@ unsafe extern "C" fn cb_probe_inflight_fetches(info: *const FunctionCallbackInfo
                 let tag = v8::String::new(scope, "takeok").unwrap();
                 let _ = sf.call(scope, global.into(), &[tag.into(), key]);
             }
-            if let Some(rf) = ent
-                .get(scope, resk.into())
+            if let Some(rs) = v8::String::new(scope, &raw) {
+                if let Some(rf) = ent
+                    .get(scope, resk.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let _ = rf.call(scope, ent.into(), &[rs.into()]);
+                }
+            } else if let Some(rf) = ent
+                .get(scope, rejk.into())
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
-                let rs = v8::String::new(scope, &raw).unwrap();
-                let _ = rf.call(scope, ent.into(), &[rs.into()]);
+                let ms = v8::String::new(scope, "fetch response exceeds JS string length limit")
+                    .unwrap();
+                let err = v8::Exception::range_error(scope, ms);
+                let _ = rf.call(scope, ent.into(), &[err]);
             }
         }
     }

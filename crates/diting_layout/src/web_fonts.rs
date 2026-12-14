@@ -78,6 +78,35 @@ fn read_uint_base128(data: &[u8], pos: &mut usize) -> Option<u32> {
     None
 }
 
+/// Maximum decompressed WOFF2 stream size accepted during validation (64 MiB).
+/// Prevents a tiny crafted Brotli bomb in `@font-face` / `FontFace` from
+/// exhausting memory while validating a font payload whose decompressed bytes
+/// are immediately discarded.
+const MAX_WOFF2_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+struct LimitedSink {
+    written: usize,
+    limit: usize,
+}
+
+impl std::io::Write for LimitedSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "woff2 decompressed payload exceeds limit",
+            ));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn validate_woff2(bytes: &[u8]) -> bool {
     if bytes.len() < 48 {
         return false;
@@ -90,6 +119,7 @@ fn validate_woff2(bytes: &[u8]) -> bool {
     if length != bytes.len()
         || num_tables == 0
         || total_sfnt_size == 0
+        || total_sfnt_size > MAX_WOFF2_DECOMPRESSED_BYTES
         || total_compressed_size == 0
     {
         return false;
@@ -130,8 +160,11 @@ fn validate_woff2(bytes: &[u8]) -> bool {
     }
     let compressed = &bytes[pos..comp_end];
     let mut input = Cursor::new(compressed);
-    let mut output = Vec::new();
-    brotli_decompressor::BrotliDecompress(&mut input, &mut output).is_ok() && !output.is_empty()
+    let mut sink = LimitedSink {
+        written: 0,
+        limit: MAX_WOFF2_DECOMPRESSED_BYTES,
+    };
+    brotli_decompressor::BrotliDecompress(&mut input, &mut sink).is_ok() && sink.written > 0
 }
 
 /// Decode a `data:` URL containing a font payload.
@@ -887,4 +920,57 @@ pub(crate) fn try_advance_width(text: &str, font_size: f32) -> Option<f32> {
         }
         matched_any.then_some(total)
     })
+}
+
+#[cfg(test)]
+mod woff2_tests {
+    use super::*;
+
+    fn build_minimal_woff2(total_sfnt_size: u32, compressed: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 48];
+        out[0..4].copy_from_slice(b"wOF2");
+        out[4..8].copy_from_slice(b"\x00\x01\x00\x00");
+        out[12..14].copy_from_slice(&1u16.to_be_bytes()); // numTables = 1
+        out[16..20].copy_from_slice(&total_sfnt_size.to_be_bytes());
+        out[20..24].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
+        // 1 table directory entry: known_idx = 0 (cmap), transform_ver = 0 -> no transformLength,
+        // orig_len = 4 (base128 = 0x04).
+        out.push(0x00);
+        out.push(0x04);
+        out.extend_from_slice(compressed);
+        let total_len = out.len() as u32;
+        out[8..12].copy_from_slice(&total_len.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn round40_woff2_rejects_oversized_sfnt_and_bounds_brotli_decompression() {
+        // Valid 4-byte brotli stream decoding to b"test" (RFC 7932 meta-block):
+        // WBITS=16 (0), ISLAST=1 (1), ISLASTEMPTY=0 (0), MNIBBLES=4 (00),
+        // MLEN-1=3 (0011), ISUNCOMPRESSED=1 (1) -> low bits of byte 0..2,
+        // byte-aligned payload "test". Simpler: raw uncompressed brotli stream of 4 bytes:
+        // byte 0 = 0x1b (WBITS=16:0, ISLAST=1:1, ISLASTEMPTY=0:0, MNIBBLES=00 -> 0b00_0_1_0 = 0x02;
+        // actually use a known valid brotli-encoded "hello" vector).
+        let valid_br: &[u8] = &[0x0b, 0x02, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x03];
+        let good = build_minimal_woff2(1024, valid_br);
+        assert!(
+            matches!(decode_font_bytes(&good), Some(DecodedFont::ValidatedOnly)),
+            "valid small WOFF2 should validate"
+        );
+
+        let huge_header = build_minimal_woff2(u32::MAX, valid_br);
+        assert!(
+            decode_font_bytes(&huge_header).is_none(),
+            "oversized totalSfntSize must be rejected before decompression"
+        );
+
+        // LimitedSink must reject writes past its cap without allocating.
+        let mut sink = LimitedSink {
+            written: 0,
+            limit: 16,
+        };
+        assert!(std::io::Write::write_all(&mut sink, &[0u8; 16]).is_ok());
+        assert_eq!(sink.written, 16);
+        assert!(std::io::Write::write_all(&mut sink, &[0u8; 1]).is_err());
+    }
 }

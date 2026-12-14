@@ -351,11 +351,14 @@ fn san_from_config<'s>(
     let Ok(cfg) = Local::<v8::Object>::try_from(config_v) else {
         return st;
     };
+    const MAX_SANITIZER_ITEMS: u32 = 16_384;
     if let Some(elems_in) =
         get_prop(scope, cfg, "elements").and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        let out = v8::Array::new(scope, elems_in.length() as i32);
-        for i in 0..elems_in.length() {
+        let n = elems_in.length().min(MAX_SANITIZER_ITEMS);
+        let out = v8::Array::new(scope, 0);
+        let mut out_len = 0u32;
+        for i in 0..n {
             if let Some(it) = elems_in.get_index(scope, i) {
                 let (nm, ns) = san_item_name_ns(scope, it);
                 let o = v8::Object::new(scope);
@@ -365,7 +368,8 @@ fn san_from_config<'s>(
                 set_prop(scope, o, "name", nv.into());
                 set_prop(scope, o, "namespace", nsv.into());
                 set_prop(scope, o, "removeAttributes", ra.into());
-                out.set_index(scope, i, o.into());
+                out.set_index(scope, out_len, o.into());
+                out_len += 1;
             }
         }
         set_prop(scope, st, "elements", out.into());
@@ -373,8 +377,10 @@ fn san_from_config<'s>(
     if let Some(rep_in) = get_prop(scope, cfg, "replaceWithChildrenElements")
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        let out = v8::Array::new(scope, rep_in.length() as i32);
-        for i in 0..rep_in.length() {
+        let n = rep_in.length().min(MAX_SANITIZER_ITEMS);
+        let out = v8::Array::new(scope, 0);
+        let mut out_len = 0u32;
+        for i in 0..n {
             if let Some(it) = rep_in.get_index(scope, i) {
                 let (nm, ns) = san_item_name_ns(scope, it);
                 let o = v8::Object::new(scope);
@@ -382,7 +388,8 @@ fn san_from_config<'s>(
                 let nsv = v8_str(scope, &ns);
                 set_prop(scope, o, "name", nv.into());
                 set_prop(scope, o, "namespace", nsv.into());
-                out.set_index(scope, i, o.into());
+                out.set_index(scope, out_len, o.into());
+                out_len += 1;
             }
         }
         set_prop(scope, st, "replaced", out.into());

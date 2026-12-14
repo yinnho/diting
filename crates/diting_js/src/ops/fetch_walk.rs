@@ -11,9 +11,8 @@ use diting_net::cookies::CookieJar;
 use diting_net::HttpClient;
 
 use super::cors::{
-    combined_cors_header_value, cors_response_allows, cors_unsafe_request_header_names,
-    is_cors_safelisted_method, parse_cors_header_list, preflight_allows_header,
-    preflight_allows_method, request_origin,
+    combined_cors_header_value, cors_preflight, cors_response_allows,
+    cors_unsafe_request_header_names, is_cors_safelisted_method, request_origin,
 };
 use super::fetch_body_byte_limit;
 use super::fetch_gate::validate_fetch_url;
@@ -150,214 +149,6 @@ impl Drop for InFlightEntryGuard {
 /// (custom headers win over browser defaults).
 fn header_present(headers: &HashMap<String, String>, name: &str) -> bool {
     headers.keys().any(|k| k.eq_ignore_ascii_case(name))
-}
-
-/// Convert a buffered `diting_net::Response` (the stealth-first preflight,
-/// #116) into the CORS preflight decision tuple: headers as a HeaderMap for
-/// the method/header list parsers below, the two CORS answer headers, the
-/// status.
-fn buffered_preflight_parts(
-    fr: &diting_net::Response,
-) -> (diting_net::wire::header::HeaderMap, String, String, u16) {
-    let mut headers = diting_net::wire::header::HeaderMap::new();
-    for (name, value) in &fr.headers {
-        if let (Ok(n), Ok(v)) = (
-            diting_net::wire::header::HeaderName::try_from(name.as_str()),
-            diting_net::wire::header::HeaderValue::try_from(value.as_str()),
-        ) {
-            headers.insert(n, v);
-        }
-    }
-    (
-        headers,
-        fr.header("access-control-allow-origin")
-            .unwrap_or("")
-            .to_string(),
-        fr.header("access-control-allow-credentials")
-            .unwrap_or("")
-            .to_string(),
-        fr.status,
-    )
-}
-
-/// CORS preflight (Fetch §4.8): an OPTIONS request carrying Origin and the
-/// Access-Control-Request-* pair, answered by the method/header allow
-/// lists. A transport failure or a refusal is the fetch's network error;
-/// failure events go to `deps.failures` like every other hop.
-#[allow(clippy::too_many_arguments)]
-async fn cors_preflight(
-    deps: &mut FetchWalkDeps,
-    client: &diting_net::wire::Client,
-    http_client: &Option<Arc<HttpClient>>,
-    url: &str,
-    method: &str,
-    page_origin: &str,
-    credentials: FetchCredentials,
-    req_method: &diting_net::wire::Method,
-    unsafe_header_names: &[String],
-) -> Result<(), deno_error::JsErrorBox> {
-    // Owned copies so the body reads exactly as it did inline (preflight
-    // is the rare cross-origin non-simple path; three small clones).
-    let (url, method, page_origin) = (url.to_string(), method.to_string(), page_origin.to_string());
-    let mut preflight_request = client
-        .request(diting_net::wire::Method::OPTIONS, &url)
-        .header("Origin", &page_origin)
-        .header("Access-Control-Request-Method", method.as_str());
-    if !unsafe_header_names.is_empty() {
-        preflight_request = preflight_request.header(
-            "Access-Control-Request-Headers",
-            unsafe_header_names.join(","),
-        );
-    }
-    // The preflight's three headers (never cookies — a CORS preflight
-    // is never credentialed), as one map so both transports send the
-    // same request.
-    let mut preflight_headers: HashMap<String, String> = HashMap::new();
-    preflight_headers.insert("Origin".to_string(), page_origin.clone());
-    preflight_headers.insert("Access-Control-Request-Method".to_string(), method.clone());
-    if !unsafe_header_names.is_empty() {
-        preflight_headers.insert(
-            "Access-Control-Request-Headers".to_string(),
-            unsafe_header_names.join(","),
-        );
-    }
-    // #116: the preflight rides the same transport the main request
-    // will — stealth-first on a stealth page, before the plain client.
-    // `None` (plain context) leaves the plain path exactly as it was.
-    let stealth_preflight = match http_client.as_ref() {
-        Some(hc) => match url::Url::parse(&url) {
-            Ok(u) => {
-                let doc_init =
-                    (!deps.document_url.is_empty()).then_some(deps.document_url.as_str());
-                hc.scripted_stealth_hop_with_initiator(
-                    &diting_net::wire::Method::OPTIONS,
-                    &u,
-                    doc_init,
-                    None,
-                    None,
-                    Some(&preflight_headers),
-                    false,
-                )
-                .await
-            }
-            Err(_) => None,
-        },
-        None => None,
-    };
-    let (pf_headers, allowed_origin, allow_credentials, preflight_status) = match &stealth_preflight
-    {
-        Some(Ok(fr)) => buffered_preflight_parts(fr),
-        // #62: no plain retry for a preflight the stealth stack could not
-        // carry — same one-face-per-session rule as the main hop. Chrome
-        // rejects the fetch (network failure) instead of re-asking on a
-        // second, un-emulated TLS stack.
-        Some(Err(se)) => {
-            let error = format!("CORS preflight failed: {se}");
-            deps.failures.push(FetchFailure {
-                url: url.clone(),
-                method: method.clone(),
-                reason: error.clone(),
-                kind: diting_net::NetFailure::Other,
-                final_url: url.clone(),
-                redirects: Vec::new(),
-                started: deps.started_unix,
-            });
-            return Err(deno_error::JsErrorBox::generic(error));
-        }
-        None => match preflight_request.send().await {
-            Ok(p) => (
-                p.headers().clone(),
-                combined_cors_header_value(p.headers(), "access-control-allow-origin"),
-                combined_cors_header_value(p.headers(), "access-control-allow-credentials"),
-                p.status().as_u16(),
-            ),
-            Err(e) => {
-                let error = format!("CORS preflight failed: {e}");
-                deps.failures.push(FetchFailure {
-                    url: url.clone(),
-                    method: method.clone(),
-                    reason: error.clone(),
-                    kind: diting_net::NetFailure::Other,
-                    final_url: url.clone(),
-                    redirects: Vec::new(),
-                    started: deps.started_unix,
-                });
-                return Err(deno_error::JsErrorBox::generic(error));
-            }
-        },
-    };
-
-    // Every preflight rejection below is an early exit the JS side sees as
-    // a rejected promise — each must leave a status-0 network event with
-    // the reason, or the request vanishes from /network (the same ghost
-    // the taobao punished-mtop report chased on the response-side gate).
-    let mut reject_preflight = |message: String| -> deno_error::JsErrorBox {
-        deps.failures.push(FetchFailure {
-            url: url.clone(),
-            method: method.clone(),
-            reason: message.clone(),
-            kind: diting_net::NetFailure::Other,
-            final_url: url.clone(),
-            redirects: Vec::new(),
-            started: deps.started_unix,
-        });
-        deno_error::JsErrorBox::generic(message)
-    };
-
-    // Fetch validates the preflight's HTTP status before its CORS headers;
-    // the only observable difference is which error a 403-without-ACAO
-    // preflight reports.
-    if !(200..300).contains(&preflight_status) {
-        return Err(reject_preflight(format!(
-            "CORS preflight returned HTTP {}",
-            preflight_status
-        )));
-    }
-    if !cors_response_allows(
-        credentials,
-        &page_origin,
-        &allowed_origin,
-        &allow_credentials,
-    ) {
-        return Err(reject_preflight(format!(
-            "CORS preflight: Origin '{}' not allowed by Access-Control-Allow-Origin '{}'",
-            page_origin, allowed_origin
-        )));
-    }
-
-    // The preflight must actually authorize the method and the unsafe
-    // headers — a server that allows the origin but never listed the
-    // method/headers does not consent to this request (obscura "enforce
-    // CORS preflight permissions" fix, 04f0475).
-    let allowed_methods = parse_cors_header_list(&pf_headers, "access-control-allow-methods")
-        .ok_or_else(|| {
-            reject_preflight(
-                "CORS preflight returned an invalid Access-Control-Allow-Methods value".to_string(),
-            )
-        })?;
-    let allowed_headers = parse_cors_header_list(&pf_headers, "access-control-allow-headers")
-        .ok_or_else(|| {
-            reject_preflight(
-                "CORS preflight returned an invalid Access-Control-Allow-Headers value".to_string(),
-            )
-        })?;
-    let credentialed = credentials == FetchCredentials::Include;
-    if !preflight_allows_method(req_method, &allowed_methods, credentialed) {
-        return Err(reject_preflight(format!(
-            "CORS preflight did not allow method '{}'",
-            req_method
-        )));
-    }
-    if let Some(name) = unsafe_header_names
-        .iter()
-        .find(|name| !preflight_allows_header(name, &allowed_headers, credentialed))
-    {
-        return Err(reject_preflight(format!(
-            "CORS preflight did not allow request header '{}'",
-            name
-        )));
-    }
-    Ok(())
 }
 
 /// The transport half of op_fetch_url, shared verbatim by the deferred async
@@ -751,22 +542,45 @@ pub(crate) async fn fetch_url_walk(
             // client — adopt the trail (target+status hops and the
             // url-only chain) so the network face reports the wander
             // on the stealth build too, not just the final URL.
+            // Mirror the plain walk's intermediate-hop CORS + same-origin +
+            // Fetch §4.4 step 10 tainted-origin checks so a stealth redirect
+            // chain cannot bypass intermediate ACAO or `Origin: null` rules.
+            let mut hop_from_url = current_url.as_str();
             for hop in &buffered.redirect_hops {
-                if request_origin(&hop.url)
-                    .is_some_and(|o| !page_origin.is_empty() && o != page_origin)
-                {
-                    cors_tainted = true;
-                    if mode == "same-origin" {
+                let hop_from_cross_origin = request_origin(hop_from_url)
+                    .is_some_and(|o| !page_origin.is_empty() && o != page_origin);
+                if mode == "cors" && cors_tainted {
+                    let expected_origin = if tainted_origin {
+                        "null"
+                    } else {
+                        page_origin.as_str()
+                    };
+                    let allowed = hop
+                        .headers
+                        .get("access-control-allow-origin")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let allow_credentials = hop
+                        .headers
+                        .get("access-control-allow-credentials")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if !cors_response_allows(
+                        credentials,
+                        expected_origin,
+                        allowed,
+                        allow_credentials,
+                    ) {
                         let error = format!(
-                            "Same-origin mode error: redirect to cross-origin URL '{}' blocked",
-                            hop.url
+                            "CORS error: redirect to '{}' blocked: Origin '{}' not in Access-Control-Allow-Origin '{}'",
+                            hop.url, expected_origin, allowed
                         );
                         deps.failures.push(FetchFailure {
                             url: url.clone(),
                             method: current_method.as_str().to_string(),
                             reason: error.clone(),
                             kind: diting_net::NetFailure::Other,
-                            final_url: hop.url.clone(),
+                            final_url: hop_from_url.to_string(),
                             redirects: redirect_hops.clone(),
                             started: deps.started_unix,
                         });
@@ -776,8 +590,8 @@ pub(crate) async fn fetch_url_walk(
                                 "body": "",
                                 "url": url,
                                 "headers": {},
-                                "blocked": true,
-                                "error": error,
+                                "corsBlocked": true,
+                                "corsError": error,
                                 "redirect_chain": redirect_chain,
                             })
                             .to_string(),
@@ -785,10 +599,46 @@ pub(crate) async fn fetch_url_walk(
                         });
                     }
                 }
+                let next_is_cross_origin = request_origin(&hop.url)
+                    .is_some_and(|o| !page_origin.is_empty() && o != page_origin);
+                if next_is_cross_origin && mode == "same-origin" {
+                    let error = format!(
+                        "Same-origin mode error: redirect to cross-origin URL '{}' blocked",
+                        hop.url
+                    );
+                    deps.failures.push(FetchFailure {
+                        url: url.clone(),
+                        method: current_method.as_str().to_string(),
+                        reason: error.clone(),
+                        kind: diting_net::NetFailure::Other,
+                        final_url: hop.url.clone(),
+                        redirects: redirect_hops.clone(),
+                        started: deps.started_unix,
+                    });
+                    return Ok(FetchWalkOutcome {
+                        json: serde_json::json!({
+                            "status": 0,
+                            "body": "",
+                            "url": url,
+                            "headers": {},
+                            "blocked": true,
+                            "error": error,
+                            "redirect_chain": redirect_chain,
+                        })
+                        .to_string(),
+                        network: None,
+                    });
+                }
+                if request_origin(&hop.url) != request_origin(hop_from_url) && hop_from_cross_origin
+                {
+                    tainted_origin = true;
+                }
+                cors_tainted |= next_is_cross_origin;
+                redirect_hops.push(hop.clone());
+                redirect_chain.push(hop.url.clone());
+                redirects_followed += 1;
+                hop_from_url = hop.url.as_str();
             }
-            redirects_followed += buffered.redirect_hops.len();
-            redirect_hops.extend(buffered.redirect_hops.iter().cloned());
-            redirect_chain.extend(buffered.redirect_hops.iter().map(|h| h.url.clone()));
             break OpFetchOutcome::Buffered(buffered);
         }
         if let Some(Err(e)) = stealth_hop {
@@ -1390,13 +1240,13 @@ pub(crate) async fn fetch_url_walk(
                         return Err(deno_error::JsErrorBox::generic(e.to_string()));
                     }
                 };
-                bytes.extend_from_slice(&chunk);
-                if bytes.len() > body_limit {
+                if bytes.len().saturating_add(chunk.len()) > body_limit {
                     return Err(deno_error::JsErrorBox::generic(format!(
                         "fetch response body exceeded limit of {} bytes",
                         body_limit
                     )));
                 }
+                bytes.extend_from_slice(&chunk);
             }
             bytes
         }

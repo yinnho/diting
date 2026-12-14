@@ -420,7 +420,14 @@ pub(crate) fn resolve_redirect(
     redirects: &mut Vec<Url>,
     redirect_hops: &mut Vec<RedirectHop>,
 ) -> Result<Option<RedirectDecision>, NetError> {
-    if !status.is_redirection() {
+    if !matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    ) {
         return Ok(None);
     }
     let Some(location) = headers.get(diting_wire::header::LOCATION) else {

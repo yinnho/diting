@@ -177,7 +177,13 @@ pub(crate) fn paint_text_decorations(
     let b0 = baseline_offset(m.ascent, m.descent, line_height);
     let thickness = (font_size / 16.0).round().max(1.0);
     let mut stroke = |lx: f32, ly: f32, w: f32, li: usize| {
-        if w <= 0.0 {
+        if !lx.is_finite()
+            || !ly.is_finite()
+            || !w.is_finite()
+            || w <= 0.0
+            || !dx.is_finite()
+            || !dy.is_finite()
+        {
             return;
         }
         if let Some(g) = gradient.filter(|g| g.stops.len() >= 2) {
@@ -218,12 +224,16 @@ pub(crate) fn paint_text_decorations(
                 out.blit_rgba_affine(&tile, tw, th, lx as f64, ly as f64);
             } else {
                 let (x0, y0) = ((lx - dx).round() as i64, (ly - dy).round() as i64);
-                let c_lo = (-x0).clamp(0, tw as i64) as usize;
-                let c_hi = (out.width as i64 - x0).clamp(0, tw as i64) as usize;
-                for c in c_lo..c_hi {
-                    let t = (((lx + c as f32) as f64 - ccx) * dux / len + row).clamp(0.0, 1.0);
+                let x0_128 = x0 as i128;
+                let x1_128 = x0_128 + tw as i128;
+                let gx_lo = x0_128.max(0).min(out.width as i128);
+                let gx_hi = x1_128.max(gx_lo).min(out.width as i128);
+                let th_i64 = th.min(i64::MAX as usize) as i64;
+                for gx in gx_lo..gx_hi {
+                    let c = (gx - x0_128) as f64;
+                    let t = (((lx as f64) + c - ccx) * dux / len + row).clamp(0.0, 1.0);
                     let col = gradient_stop_color(&g.stops, t as f32);
-                    out.fill_rect(x0 + c as i64, y0, 1, th as i64, col);
+                    out.fill_rect(gx as i64, y0, 1, th_i64, col);
                 }
             }
             return;

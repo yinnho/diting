@@ -2843,3 +2843,160 @@ fn round36_canvas_clips_giant_blit_image_and_guards_i64_max_and_nan_coords() {
     );
     assert_eq!(px(&c, 4, 4), [10, 20, 30, 255]);
 }
+
+#[test]
+fn round40_blend_transparent_backdrop_deep_nesting_extreme_border_and_sliding_blur() {
+    let fonts = crate::diting_fonts::font_book();
+
+    // 1. mix-blend-mode over a fully transparent backdrop (ba == 0) previously
+    //    panicked with divide-by-zero in straight(c, ba), and 64 nested blend
+    //    groups previously allocated 64 full offscreen canvases.
+    let mut items = vec![
+        PaintItem::BlendBegin {
+            mode: MixBlendMode::Multiply,
+        },
+        PaintItem::Bg {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            color: [120, 80, 40, 200],
+            radius: 0.0,
+        },
+        PaintItem::BlendEnd,
+    ];
+    let mut c = Canvas::new_transparent(4, 4);
+    execute(&items, &fonts, &mut c);
+    // Single over() onto transparent stores premultiplied [120*200/255, 80*200/255, 40*200/255, 200].
+    assert_eq!(px(&c, 1, 1)[3], 200);
+
+    items.clear();
+    for _ in 0..64 {
+        items.push(PaintItem::BlendBegin {
+            mode: MixBlendMode::Screen,
+        });
+    }
+    items.push(PaintItem::Bg {
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+        },
+        color: [50, 100, 150, 255],
+        radius: 0.0,
+    });
+    for _ in 0..64 {
+        items.push(PaintItem::BlendEnd);
+    }
+    let mut nested = Canvas::new_transparent(4, 4);
+    execute(&items, &fonts, &mut nested);
+    assert_eq!(px(&nested, 2, 2), [50, 100, 150, 255]);
+
+    // 2. Extreme square border dimensions/widths and extreme gradient text-decoration
+    //    coordinates previously overflowed i64 or panicked in .clamp(0, -1).
+    let extreme = vec![
+        PaintItem::Border {
+            rect: Rect {
+                x: 1e30,
+                y: 1e30,
+                width: 1e30,
+                height: 1e30,
+            },
+            widths: [1e30, f32::INFINITY, 1e30, 1e30],
+            color: [255, 0, 0, 255],
+            radii: [(0.0, 0.0); 4],
+        },
+        PaintItem::Replaced {
+            rect: Rect {
+                x: 1e30,
+                y: 0.0,
+                width: 1e30,
+                height: 20.0,
+            },
+            alt: Some(("hi".into(), 16.0, false, 18.0, [0, 0, 0, 255])),
+            fill_placeholder: false,
+            widget: None,
+            form: None,
+            alpha: 1.0,
+            caret: None,
+            form_rtl: false,
+        },
+    ];
+    let mut ec = Canvas::new_filled(8, 8, [255, 255, 255, 255]);
+    execute(&extreme, &fonts, &mut ec);
+
+    let grad = super::super::TextGradient {
+        stops: vec![(0.0, [255, 0, 0, 255]), (1.0, [0, 0, 255, 255])],
+        css_deg: 90.0,
+        area: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 20.0,
+        },
+        clone_lines: Vec::new(),
+        clone_per_line: false,
+    };
+    let mut dc = Canvas::new_filled(16, 16, [255, 255, 255, 255]);
+    super::text_deco::paint_text_decorations(
+        &mut dc,
+        &fonts,
+        "hello",
+        16.0,
+        false,
+        [0, 0, 0, 255],
+        20.0,
+        -1e30,
+        2.0,
+        1e30,
+        TextDecorations {
+            underline: true,
+            ..TextDecorations::default()
+        },
+        Some(&grad),
+        false,
+        0.0,
+        None,
+        WhiteSpace::Normal,
+        false,
+        None,
+        None,
+        0.0,
+        0.0,
+        None,
+    );
+
+    // 3. Sliding-window box_blur_alpha must match the naive reference bit-for-bit
+    //    across multiple radii and non-square dimensions.
+    let (w, h) = (17usize, 11usize);
+    let src: Vec<u8> = (0..w * h).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+    for r in [0usize, 1, 2, 5, 20] {
+        for horiz in [true, false] {
+            let got = box_blur_alpha(&src, w, h, r, horiz);
+            let mut want = vec![0u8; src.len()];
+            if horiz {
+                for y in 0..h {
+                    for x in 0..w {
+                        let lo = x.saturating_sub(r);
+                        let hi = x.saturating_add(r).saturating_add(1).min(w);
+                        let sum: u64 = (lo..hi).map(|k| src[y * w + k] as u64).sum();
+                        want[y * w + x] = (sum / (hi - lo) as u64) as u8;
+                    }
+                }
+            } else {
+                for x in 0..w {
+                    for y in 0..h {
+                        let lo = y.saturating_sub(r);
+                        let hi = y.saturating_add(r).saturating_add(1).min(h);
+                        let sum: u64 = (lo..hi).map(|k| src[k * w + x] as u64).sum();
+                        want[y * w + x] = (sum / (hi - lo) as u64) as u8;
+                    }
+                }
+            }
+            assert_eq!(got, want, "box_blur_alpha mismatch r={r} horiz={horiz}");
+        }
+    }
+}

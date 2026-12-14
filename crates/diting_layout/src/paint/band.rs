@@ -3,7 +3,7 @@
 //! `execute` is the unshifted face and calls `execute_band`. This module
 //! names the canvas, the text measure, and the form painters it replays.
 
-use diting_css::{MixBlendMode, TextShadow, WhiteSpace};
+use diting_css::{TextShadow, WhiteSpace};
 
 use super::alpha_color;
 use super::blend;
@@ -27,7 +27,7 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
     // Open blend groups (#222): the saved canvas is the backdrop layer,
     // the redirected `out` collects the group in isolation until BlendEnd
     // blends it back. Empty on pages without mix-blend-mode — zero cost.
-    let mut blend_stack: Vec<(Canvas, MixBlendMode)> = Vec::new();
+    let mut blend_stack: Vec<blend::BlendFrame> = Vec::new();
     // Whether a text tile's ink can reach the band. Line count comes from
     // the same wrap model rasterize_wrapped uses; `top` can lift ink above
     // the line-box top by up to a line's leading, so the top edge gets a
@@ -272,7 +272,7 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     // antialiasing. Exact-zero sides still paint nothing;
                     // integer widths stay bit-for-bit the old bands.
                     let band = |cw: f32| -> (i64, [u8; 4]) {
-                        if cw <= 0.0 {
+                        if !cw.is_finite() || cw <= 0.0 {
                             return (0, *color);
                         }
                         let pix = (cw.round() as i64).max(1);
@@ -285,10 +285,17 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     let (bp, bc) = band(b);
                     let (lp, lc) = band(l);
                     let (rp, rc) = band(r);
+                    let side_h = h.saturating_sub(tp).saturating_sub(bp);
                     out.fill_rect(x, y, w, tp, tc);
-                    out.fill_rect(x, y + h - bp, w, bp, bc);
-                    out.fill_rect(x, y + tp, lp, h - tp - bp, lc);
-                    out.fill_rect(x + w - rp, y + tp, rp, h - tp - bp, rc);
+                    out.fill_rect(x, y.saturating_add(h).saturating_sub(bp), w, bp, bc);
+                    out.fill_rect(x, y.saturating_add(tp), lp, side_h, lc);
+                    out.fill_rect(
+                        x.saturating_add(w).saturating_sub(rp),
+                        y.saturating_add(tp),
+                        rp,
+                        side_h,
+                        rc,
+                    );
                 } else {
                     // Rounded ring: outer rounded box minus the widths-inset
                     // inner rounded box — Chrome's border shape when
@@ -485,7 +492,7 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                                 // ink clips to the box (batch 6e): a broken-image
                                 // alt that wraps past the bottom is cut there,
                                 // like every browser.
-                                out.push_clip(x, y, x + w, y + h);
+                                out.push_clip(x, y, x.saturating_add(w), y.saturating_add(h));
                                 let r = fonts.rasterize_wrapped(
                                     text,
                                     *font_size,
@@ -607,7 +614,10 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     // by the mapped bbox of the same estimated tile box the
                     // band check below uses, widened by the shadow extent so
                     // an offset/blur reaching the canvas isn't skipped.
-                    let pad = shadow_pad.unwrap_or(0.0) as i64;
+                    let pad = shadow_pad
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1e9) as i64;
                     let est_w = est_width(text, *font_size).max(*wrap_at);
                     let lines = (est_width(text, *font_size) / wrap_at.max(1.0))
                         .ceil()
@@ -618,10 +628,10 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                         est_w as f64,
                         ((lines + 1.0) * *line_height) as f64,
                     );
-                    if bx1 + pad <= 0
-                        || by1 + pad <= 0
-                        || bx0 - pad >= out.width as i64
-                        || by0 - pad >= out.height as i64
+                    if bx1.saturating_add(pad) <= 0
+                        || by1.saturating_add(pad) <= 0
+                        || bx0.saturating_sub(pad) >= out.width as i64
+                        || by0.saturating_sub(pad) >= out.height as i64
                     {
                         continue;
                     }
@@ -1006,29 +1016,46 @@ pub(crate) fn box_blur_alpha(
     horizontal: bool,
 ) -> Vec<u8> {
     let mut out = vec![0u8; src.len()];
+    if w == 0 || h == 0 || src.len() < w.saturating_mul(h) {
+        return out;
+    }
     if horizontal {
         for y in 0..h {
             let row = y * w;
+            let mut lo = 0usize;
+            let mut hi = r.saturating_add(1).min(w);
+            let mut sum: u64 = src[row..row + hi].iter().map(|&v| v as u64).sum();
             for x in 0..w {
-                let lo = x.saturating_sub(r);
-                let hi = x.saturating_add(r).saturating_add(1).min(w);
-                let mut sum = 0u32;
-                for k in lo..hi {
-                    sum += src[row + k] as u32;
+                out[row + x] = (sum / (hi - lo) as u64) as u8;
+                let next_lo = (x + 1).saturating_sub(r);
+                if next_lo > lo {
+                    sum -= src[row + lo] as u64;
+                    lo = next_lo;
                 }
-                out[row + x] = (sum / (hi - lo) as u32) as u8;
+                let next_hi = (x + 1).saturating_add(r).saturating_add(1).min(w);
+                if next_hi > hi {
+                    sum += src[row + hi] as u64;
+                    hi = next_hi;
+                }
             }
         }
     } else {
         for x in 0..w {
+            let mut lo = 0usize;
+            let mut hi = r.saturating_add(1).min(h);
+            let mut sum: u64 = (0..hi).map(|k| src[k * w + x] as u64).sum();
             for y in 0..h {
-                let lo = y.saturating_sub(r);
-                let hi = y.saturating_add(r).saturating_add(1).min(h);
-                let mut sum = 0u32;
-                for k in lo..hi {
-                    sum += src[k * w + x] as u32;
+                out[y * w + x] = (sum / (hi - lo) as u64) as u8;
+                let next_lo = (y + 1).saturating_sub(r);
+                if next_lo > lo {
+                    sum -= src[lo * w + x] as u64;
+                    lo = next_lo;
                 }
-                out[y * w + x] = (sum / (hi - lo) as u32) as u8;
+                let next_hi = (y + 1).saturating_add(r).saturating_add(1).min(h);
+                if next_hi > hi {
+                    sum += src[hi * w + x] as u64;
+                    hi = next_hi;
+                }
             }
         }
     }

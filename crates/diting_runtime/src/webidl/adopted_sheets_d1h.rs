@@ -335,8 +335,9 @@ fn adopted_owner_sheets<'s>(
     if let Some(arr) = get_prop(scope, owner, "_adoptedStyleSheets")
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        sheets.reserve(arr.length() as usize);
-        for i in 0..arr.length() {
+        let capped = arr.length().min(65_536);
+        sheets.reserve(capped.min(1_024) as usize);
+        for i in 0..capped {
             if let Some(sv) = arr.get_index(scope, i) {
                 sheets.push(sv);
             }

@@ -170,6 +170,19 @@ fn blend_rgb(mode: MixBlendMode, cb: [u32; 3], cs: [u32; 3]) -> [u32; 3] {
     }
 }
 
+/// Maximum nesting depth of active `mix-blend-mode` offscreen groups.
+const MAX_BLEND_DEPTH: usize = 32;
+/// Maximum cumulative offscreen RGBA bytes held on the blend group stack (128 MiB).
+const MAX_BLEND_STACK_BYTES: usize = 128 * 1024 * 1024;
+
+/// One frame on `execute_band`'s `mix-blend-mode` stack. When nesting depth or
+/// cumulative offscreen buffer memory exceeds budget, `Skipped` keeps
+/// `BlendBegin`/`BlendEnd` balanced without allocating another full-canvas copy.
+pub(super) enum BlendFrame {
+    Group(Canvas, MixBlendMode),
+    Skipped,
+}
+
 /// Composite one blend group onto the backdrop (#222): per pixel the
 /// compositing spec's blending formula
 ///   Co·αo = αs·(1−αb)·Cs + αs·αb·B(Cb,Cs) + (1−αs)·αb·Cb,
@@ -191,12 +204,22 @@ fn blend_group(dst: &mut Canvas, group: &Canvas, mode: MixBlendMode) {
             continue;
         }
         let ba = dst.data[i + 3] as u32;
-        // Un-premultiply: round(c·255/α), identity at α=255.
+        if ba == 0 {
+            // αb == 0: Co·αo = αs·Cs and αo = αs — the group pixel is already
+            // premultiplied, so copy verbatim and avoid dividing by ba == 0.
+            dst.data[i..i + 4].copy_from_slice(&group.data[i..i + 4]);
+            continue;
+        }
+        // Un-premultiply: round(c·255/α), identity at α=255. Clamp to 255 so
+        // any premultiplied rounding overshoot cannot underflow `255 - c` in
+        // separable blend formulas.
         let straight = |c: u32, a: u32| -> u32 {
-            if a >= 255 {
-                c
+            if a == 0 {
+                0
+            } else if a >= 255 {
+                c.min(255)
             } else {
-                (c * 510 + a) / (2 * a)
+                ((c * 510 + a) / (2 * a)).min(255)
             }
         };
         let cb = [
@@ -214,9 +237,9 @@ fn blend_group(dst: &mut Canvas, group: &Canvas, mode: MixBlendMode) {
         for ch in 0..3 {
             let prem = sa * (255 - ba) * cs[ch] + sa * ba * b[ch] + (255 - sa) * ba * cb[ch];
             // Premultiplied storage: prem sits at 255² scale.
-            dst.data[i + ch] = ((prem + 32512) / 65025) as u8;
+            dst.data[i + ch] = ((prem + 32512) / 65025).min(255) as u8;
         }
-        dst.data[i + 3] = ((ao_num + 127) / 255) as u8;
+        dst.data[i + 3] = ((ao_num + 127) / 255).min(255) as u8;
     }
 }
 
@@ -224,22 +247,36 @@ fn blend_group(dst: &mut Canvas, group: &Canvas, mode: MixBlendMode) {
 /// transparent canvas — same size (the coordinate space is shared), with
 /// the CURRENT clip and transform stacks copied so the group's content
 /// lands exactly where it would have painted un-blended.
-pub(super) fn redirect(
-    out: &mut Canvas,
-    stack: &mut Vec<(Canvas, MixBlendMode)>,
-    mode: MixBlendMode,
-) {
+pub(super) fn redirect(out: &mut Canvas, stack: &mut Vec<BlendFrame>, mode: MixBlendMode) {
+    let mut live_groups = 0usize;
+    let mut live_bytes = 0usize;
+    for frame in stack.iter() {
+        if let BlendFrame::Group(c, _) = frame {
+            live_groups += 1;
+            live_bytes = live_bytes.saturating_add(c.data.len());
+        }
+    }
+    let next_bytes = out
+        .width
+        .checked_mul(out.height)
+        .and_then(|px| px.checked_mul(4));
+    let within_budget = live_groups < MAX_BLEND_DEPTH
+        && next_bytes.is_some_and(|b| live_bytes.saturating_add(b) <= MAX_BLEND_STACK_BYTES);
+    if !within_budget {
+        stack.push(BlendFrame::Skipped);
+        return;
+    }
     let mut group = Canvas::new_transparent(out.width, out.height);
     group.clip = out.clip.clone();
     group.xf_stack = out.xf_stack.clone();
     let saved = std::mem::replace(out, group);
-    stack.push((saved, mode));
+    stack.push(BlendFrame::Group(saved, mode));
 }
 
 /// Close the innermost blend group: composite it onto the saved backdrop
 /// canvas and put that canvas back as the paint target.
-pub(super) fn restore(out: &mut Canvas, stack: &mut Vec<(Canvas, MixBlendMode)>) {
-    if let Some((saved, mode)) = stack.pop() {
+pub(super) fn restore(out: &mut Canvas, stack: &mut Vec<BlendFrame>) {
+    if let Some(BlendFrame::Group(saved, mode)) = stack.pop() {
         let group = std::mem::replace(out, saved);
         blend_group(out, &group, mode);
     }

@@ -194,8 +194,13 @@ fn build_table_rows(
         }
         let (row_fs, _, row_lh) = font_context(tree, row_dom, styles, fonts);
         let mut cells: Vec<CellSlot> = Vec::new();
+        // Upper bound on total columns per table (matches MAX_AUTHORED_COLS)
+        // so adversarial `colspan="1000"` × thousands of cells/rows cannot
+        // allocate gigabytes in `occupied`, `col_gutter`, or `col_max`.
+        const MAX_TABLE_COLS: usize = 10_000;
+        let mut first_free = 0usize;
         for item in items {
-            let (cell_dom, col_span, anon) = match &item {
+            let (cell_dom, mut col_span, anon) = match &item {
                 RowItem::Cell(cid) => (*cid, span_attr(*cid, "colspan").min(1000), false),
                 RowItem::Anon(group) => (group[0], 1, true),
             };
@@ -207,17 +212,32 @@ fn build_table_rows(
                     .min(n_rows - row_idx)
                     .max(1)
             };
-            // Leftmost run of col_span free slots in this row.
-            let mut col = 0usize;
+            // Leftmost run of col_span free slots in this row. Advance past
+            // any leading occupied prefix and jump straight over busy slots
+            // so wide rows stay O(N) instead of O(N² × colspan).
+            let occ_row = &mut occupied[row_idx];
+            while first_free < occ_row.len() && occ_row[first_free] {
+                first_free += 1;
+            }
+            let mut col = first_free;
             loop {
-                while occupied[row_idx].len() < col + col_span {
-                    occupied[row_idx].push(false);
-                }
-                if (col..col + col_span).all(|i| !occupied[row_idx][i]) {
+                if col >= MAX_TABLE_COLS {
                     break;
                 }
-                col += 1;
+                let span_end = col.saturating_add(col_span).min(MAX_TABLE_COLS);
+                if let Some(busy_rel) = occ_row
+                    .get(col..span_end.min(occ_row.len()))
+                    .and_then(|sl| sl.iter().position(|&b| b))
+                {
+                    col += busy_rel + 1;
+                    continue;
+                }
+                break;
             }
+            if col >= MAX_TABLE_COLS {
+                break;
+            }
+            col_span = col_span.min(MAX_TABLE_COLS - col).max(1);
             let Some(cell_node) = (match &item {
                 RowItem::Cell(cid) => build_element(
                     tree,
@@ -378,7 +398,9 @@ fn build_table_rows(
             }
             // Claim the slots in this row and (for a rowspan) the rows below.
             for occ in &mut occupied[row_idx..row_idx + row_span] {
-                occ.resize(col + col_span, false);
+                if occ.len() < col + col_span {
+                    occ.resize(col + col_span, false);
+                }
                 occ[col..col + col_span].fill(true);
             }
             if row_span > 1 {
@@ -998,4 +1020,70 @@ pub(crate) fn build_table(
         &row_gutter,
     );
     Some(table_node)
+}
+
+#[cfg(test)]
+mod table_audit_tests {
+    #[test]
+    fn round40_right_hand_rowspan_does_not_truncate_occupied_and_huge_colspan_is_bounded() {
+        let fonts = crate::diting_fonts::font_book();
+        // Row 0 has normal cell (col 0) and rowspan=2 cell (col 1).
+        // Row 1 has two cells: cell C must land in col 0 and cell D must skip col 1
+        // (occupied by row 0's rowspan) and land in col 2, NOT collide with col 1.
+        let html = r#"<html><body style="margin:0"><table style="border-collapse:collapse">
+            <tr>
+                <td id="a" style="width:40px;height:20px">A</td>
+                <td id="b" rowspan="2" style="width:40px;height:40px">B</td>
+                <td id="e" style="width:40px;height:20px">E</td>
+            </tr>
+            <tr>
+                <td id="c" style="width:40px;height:20px">C</td>
+                <td id="d" style="width:40px;height:20px">D</td>
+            </tr>
+        </table></body></html>"#;
+        let dom = diting_dom::parse_html(html);
+        let rules =
+            diting_css::parse_stylesheet_for("", (400.0, 200.0), diting_css::CssMediaType::Screen);
+        let styles = crate::compute_styles(&dom, &rules, (400.0, 200.0));
+        let (rects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &dom, &styles, &fonts, 400.0, 200.0, None, None,
+        );
+        let find = |id: &str| {
+            let nid = dom.get_element_by_id(id).unwrap();
+            *rects.get(&nid).unwrap()
+        };
+        let rb = find("b");
+        let rc = find("c");
+        let rd = find("d");
+        assert!(
+            rd.x >= rb.x + rb.width - 1.0,
+            "cell D (x={}) must land to the right of rowspan cell B (x={}, w={}), C={:?}",
+            rd.x,
+            rb.x,
+            rb.width,
+            rc
+        );
+
+        // Adversarial colspan="1000" rowspan="20" grid must stay bounded and fast.
+        let mut wide = String::from("<html><body><table>");
+        for _ in 0..20 {
+            wide.push_str("<tr>");
+            for _ in 0..20 {
+                wide.push_str("<td colspan='1000' rowspan='20'>x</td>");
+            }
+            wide.push_str("</tr>");
+        }
+        wide.push_str("</table></body></html>");
+        let wide_dom = diting_dom::parse_html(&wide);
+        let wide_styles = crate::compute_styles(&wide_dom, &rules, (400.0, 200.0));
+        let _ = crate::layout_dom_with_paint_order_and_images(
+            &wide_dom,
+            &wide_styles,
+            &fonts,
+            400.0,
+            200.0,
+            None,
+            None,
+        );
+    }
 }

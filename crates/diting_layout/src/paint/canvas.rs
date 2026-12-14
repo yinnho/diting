@@ -107,10 +107,12 @@ impl ClipShape {
                     return false;
                 }
                 let clamp = |r: (f32, f32), w: i64, h: i64| clamp_radii(r, w as f32, h as f32);
-                let (rx0, ry0) = clamp(radii[0], x1 - x0, y1 - y0);
-                let (rx1, ry1) = clamp(radii[1], x1 - x0, y1 - y0);
-                let (rx2, ry2) = clamp(radii[2], x1 - x0, y1 - y0);
-                let (rx3, ry3) = clamp(radii[3], x1 - x0, y1 - y0);
+                let rw = x1.saturating_sub(x0);
+                let rh = y1.saturating_sub(y0);
+                let (rx0, ry0) = clamp(radii[0], rw, rh);
+                let (rx1, ry1) = clamp(radii[1], rw, rh);
+                let (rx2, ry2) = clamp(radii[2], rw, rh);
+                let (rx3, ry3) = clamp(radii[3], rw, rh);
                 let centers = [
                     (x0 as f64 + rx0 as f64, y0 as f64 + ry0 as f64),
                     (x1 as f64 - rx1 as f64, y0 as f64 + ry1 as f64),

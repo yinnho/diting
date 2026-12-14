@@ -448,7 +448,7 @@ pub(super) fn key_usages_vec(
     if let Some(arr) =
         get_prop(scope, key, "usages").and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        for i in 0..arr.length() {
+        for i in 0..arr.length().min(256) {
             if let Some(u) = arr.get_index(scope, i) {
                 out.push(u.to_rust_string_lossy(scope));
             }

@@ -768,12 +768,16 @@ impl StealthHttpClient {
             // (UA 154 + CH 145), measured on httpbin 2026-10-19.
             let (sec_ch_ua, platform) = crate::client::derive_client_hints(&ua);
             // Request-local scripted headers (the fetch()/XHR hop) win over
-            // both the transport defaults and extra_headers.
+            // both the transport defaults and extra_headers — on the first hop
+            // only, matching line 920 where `request_headers` are attached only
+            // while `redirects.is_empty()`.
+            let is_first_hop = redirects.is_empty();
             let request_local = |name: &str| {
-                request_headers
-                    .iter()
-                    .flat_map(|h| h.keys())
-                    .any(|k| k.eq_ignore_ascii_case(name))
+                is_first_hop
+                    && request_headers
+                        .iter()
+                        .flat_map(|h| h.keys())
+                        .any(|k| k.eq_ignore_ascii_case(name))
             };
             // Owned clone, not a held guard: the guard's block spans
             // `req.send().await` and `resp.bytes().await` below, and one
@@ -961,20 +965,22 @@ impl StealthHttpClient {
             }
             let orig_order = {
                 let navigation = crate::client::metadata::is_navigation(resource_type);
-                let authored = request_headers
-                    .map(|h| {
-                        crate::chrome_headers::has_author_headers(h.keys().map(|k| k.as_str()))
-                    })
-                    .unwrap_or(false)
+                let authored = (redirects.is_empty()
+                    && request_headers
+                        .map(|h| {
+                            crate::chrome_headers::has_author_headers(h.keys().map(|k| k.as_str()))
+                        })
+                        .unwrap_or(false))
                     || crate::chrome_headers::has_author_headers(extra.keys().map(|k| k.as_str()));
                 // `accept: */*` is what the browser itself sends when the page
                 // set nothing, and the page layer mirrors it into
                 // `request_headers`; only a different value is author-set (its
                 // slot in Blink's author-header map is what the list models).
-                let authored_accept = request_headers
-                    .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("accept")))
-                    .map(|(_, v)| v.trim() != "*/*")
-                    .unwrap_or(false);
+                let authored_accept = redirects.is_empty()
+                    && request_headers
+                        .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("accept")))
+                        .map(|(_, v)| v.trim() != "*/*")
+                        .unwrap_or(false);
                 crate::chrome_headers::header_order(navigation, authored, authored_accept)
             };
             req = req.orig_headers(orig_order.clone());

@@ -176,7 +176,9 @@ unsafe extern "C" fn cb_ce_attr_invoke(info: *const FunctionCallbackInfo) {
             if s.is_empty() {
                 v8::null(scope).into()
             } else {
-                v8::String::new(scope, &s).unwrap().into()
+                v8::String::new(scope, &s)
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::String::empty(scope).into())
             }
         };
         v8::tc_scope!(let tc, scope);

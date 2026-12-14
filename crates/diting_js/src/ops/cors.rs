@@ -231,3 +231,189 @@ pub(crate) fn preflight_allows_header(name: &str, allowed: &[&str], credentialed
         .any(|allowed| allowed.eq_ignore_ascii_case(name))
         || (!name.eq_ignore_ascii_case("authorization") && !credentialed && allowed.contains(&"*"))
 }
+
+/// Convert a buffered `diting_net::Response` (the stealth-first preflight,
+/// #116) into the CORS preflight decision tuple: headers as a HeaderMap for
+/// the method/header list parsers below, the two CORS answer headers, the
+/// status.
+pub(crate) fn buffered_preflight_parts(
+    fr: &diting_net::Response,
+) -> (diting_net::wire::header::HeaderMap, String, String, u16) {
+    let mut headers = diting_net::wire::header::HeaderMap::new();
+    for (name, value) in &fr.headers {
+        if let (Ok(n), Ok(v)) = (
+            diting_net::wire::header::HeaderName::try_from(name.as_str()),
+            diting_net::wire::header::HeaderValue::try_from(value.as_str()),
+        ) {
+            headers.append(n, v);
+        }
+    }
+    (
+        headers,
+        fr.header("access-control-allow-origin")
+            .unwrap_or("")
+            .to_string(),
+        fr.header("access-control-allow-credentials")
+            .unwrap_or("")
+            .to_string(),
+        fr.status,
+    )
+}
+
+/// CORS preflight (Fetch §4.8): an OPTIONS request carrying Origin and the
+/// Access-Control-Request-* pair, answered by the method/header allow
+/// lists. A transport failure or a refusal is the fetch's network error;
+/// failure events go to `deps.failures` like every other hop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cors_preflight(
+    deps: &mut super::fetch_walk::FetchWalkDeps,
+    client: &diting_net::wire::Client,
+    http_client: &Option<std::sync::Arc<diting_net::HttpClient>>,
+    url: &str,
+    method: &str,
+    page_origin: &str,
+    credentials: FetchCredentials,
+    req_method: &diting_net::wire::Method,
+    unsafe_header_names: &[String],
+) -> Result<(), deno_error::JsErrorBox> {
+    let (url, method, page_origin) = (url.to_string(), method.to_string(), page_origin.to_string());
+    let mut preflight_request = client
+        .request(diting_net::wire::Method::OPTIONS, &url)
+        .header("Origin", &page_origin)
+        .header("Access-Control-Request-Method", method.as_str());
+    if !unsafe_header_names.is_empty() {
+        preflight_request = preflight_request.header(
+            "Access-Control-Request-Headers",
+            unsafe_header_names.join(","),
+        );
+    }
+    let mut preflight_headers: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    preflight_headers.insert("Origin".to_string(), page_origin.clone());
+    preflight_headers.insert("Access-Control-Request-Method".to_string(), method.clone());
+    if !unsafe_header_names.is_empty() {
+        preflight_headers.insert(
+            "Access-Control-Request-Headers".to_string(),
+            unsafe_header_names.join(","),
+        );
+    }
+    let stealth_preflight = match http_client.as_ref() {
+        Some(hc) => match url::Url::parse(&url) {
+            Ok(u) => {
+                let doc_init =
+                    (!deps.document_url.is_empty()).then_some(deps.document_url.as_str());
+                hc.scripted_stealth_hop_with_initiator(
+                    &diting_net::wire::Method::OPTIONS,
+                    &u,
+                    doc_init,
+                    None,
+                    None,
+                    Some(&preflight_headers),
+                    false,
+                )
+                .await
+            }
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let (pf_headers, allowed_origin, allow_credentials, preflight_status) = match &stealth_preflight
+    {
+        Some(Ok(fr)) => buffered_preflight_parts(fr),
+        Some(Err(se)) => {
+            let error = format!("CORS preflight failed: {se}");
+            deps.failures.push(super::fetch_walk::FetchFailure {
+                url: url.clone(),
+                method: method.clone(),
+                reason: error.clone(),
+                kind: diting_net::NetFailure::Other,
+                final_url: url.clone(),
+                redirects: Vec::new(),
+                started: deps.started_unix,
+            });
+            return Err(deno_error::JsErrorBox::generic(error));
+        }
+        None => match preflight_request.send().await {
+            Ok(p) => (
+                p.headers().clone(),
+                combined_cors_header_value(p.headers(), "access-control-allow-origin"),
+                combined_cors_header_value(p.headers(), "access-control-allow-credentials"),
+                p.status().as_u16(),
+            ),
+            Err(e) => {
+                let error = format!("CORS preflight failed: {e}");
+                deps.failures.push(super::fetch_walk::FetchFailure {
+                    url: url.clone(),
+                    method: method.clone(),
+                    reason: error.clone(),
+                    kind: diting_net::NetFailure::Other,
+                    final_url: url.clone(),
+                    redirects: Vec::new(),
+                    started: deps.started_unix,
+                });
+                return Err(deno_error::JsErrorBox::generic(error));
+            }
+        },
+    };
+
+    let mut reject_preflight = |message: String| -> deno_error::JsErrorBox {
+        deps.failures.push(super::fetch_walk::FetchFailure {
+            url: url.clone(),
+            method: method.clone(),
+            reason: message.clone(),
+            kind: diting_net::NetFailure::Other,
+            final_url: url.clone(),
+            redirects: Vec::new(),
+            started: deps.started_unix,
+        });
+        deno_error::JsErrorBox::generic(message)
+    };
+
+    if !(200..300).contains(&preflight_status) {
+        return Err(reject_preflight(format!(
+            "CORS preflight returned HTTP {}",
+            preflight_status
+        )));
+    }
+    if !cors_response_allows(
+        credentials,
+        &page_origin,
+        &allowed_origin,
+        &allow_credentials,
+    ) {
+        return Err(reject_preflight(format!(
+            "CORS preflight: Origin '{}' not allowed by Access-Control-Allow-Origin '{}'",
+            page_origin, allowed_origin
+        )));
+    }
+
+    let allowed_methods = parse_cors_header_list(&pf_headers, "access-control-allow-methods")
+        .ok_or_else(|| {
+            reject_preflight(
+                "CORS preflight returned an invalid Access-Control-Allow-Methods value".to_string(),
+            )
+        })?;
+    let allowed_headers = parse_cors_header_list(&pf_headers, "access-control-allow-headers")
+        .ok_or_else(|| {
+            reject_preflight(
+                "CORS preflight returned an invalid Access-Control-Allow-Headers value".to_string(),
+            )
+        })?;
+    let credentialed = credentials == FetchCredentials::Include;
+    if !preflight_allows_method(req_method, &allowed_methods, credentialed) {
+        return Err(reject_preflight(format!(
+            "CORS preflight did not allow method '{}'",
+            req_method
+        )));
+    }
+    if let Some(name) = unsafe_header_names
+        .iter()
+        .find(|name| !preflight_allows_header(name, &allowed_headers, credentialed))
+    {
+        return Err(reject_preflight(format!(
+            "CORS preflight did not allow request header '{}'",
+            name
+        )));
+    }
+    Ok(())
+}

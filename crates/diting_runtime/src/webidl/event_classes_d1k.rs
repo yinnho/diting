@@ -193,8 +193,9 @@ unsafe extern "C" fn cb_evx_props(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    let mut keys = Vec::with_capacity(keys_arr.length() as usize);
-    for i in 0..keys_arr.length() {
+    let n = keys_arr.length().min(4_096);
+    let mut keys = Vec::with_capacity(n as usize);
+    for i in 0..n {
         if let Some(v) = keys_arr.get_index(scope, i) {
             keys.push(v.to_rust_string_lossy(scope));
         }
@@ -216,8 +217,9 @@ unsafe extern "C" fn cb_evx_ro(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
-    let mut keys = Vec::with_capacity(keys_arr.length() as usize);
-    for i in 0..keys_arr.length() {
+    let n = keys_arr.length().min(4_096);
+    let mut keys = Vec::with_capacity(n as usize);
+    for i in 0..n {
         if let Some(v) = keys_arr.get_index(scope, i) {
             keys.push(v.to_rust_string_lossy(scope));
         }
@@ -582,8 +584,19 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
                 .filter(|v| !v.is_undefined())
             {
                 if let Ok(arr) = Local::<v8::Array>::try_from(raw_p) {
-                    let copy = v8::Array::new(scope, arr.length() as i32);
-                    for i in 0..arr.length() {
+                    const MAX_EVENT_PORTS: u32 = 4_096;
+                    if arr.length() > MAX_EVENT_PORTS {
+                        let msg = v8_str(
+                            scope,
+                            "Failed to construct 'MessageEvent': 'ports' sequence exceeds maximum length.",
+                        );
+                        let err = v8::Exception::range_error(scope, msg);
+                        scope.throw_exception(err);
+                        return;
+                    }
+                    let n = arr.length();
+                    let copy = v8::Array::new(scope, n as i32);
+                    for i in 0..n {
                         if let Some(el) = arr.get_index(scope, i) {
                             copy.set_index(scope, i, el);
                         }

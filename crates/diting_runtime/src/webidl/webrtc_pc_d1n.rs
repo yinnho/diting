@@ -177,6 +177,17 @@ fn rtc_norm_config<'s>(
             if let Some(servers) = get_prop(scope, cfg, "iceServers")
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             {
+                const MAX_ICE_SERVERS: u32 = 1_024;
+                const MAX_ICE_URLS: u32 = 1_024;
+                if servers.length() > MAX_ICE_SERVERS {
+                    throw_dom_exc(
+                        scope,
+                        global,
+                        "Failed to execute 'setConfiguration' on 'RTCPeerConnection': Too many ICE servers.",
+                        "SyntaxError",
+                    );
+                    return None;
+                }
                 let url_ctor = get_prop(scope, global, "URL")
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok());
                 for i in 0..servers.length() {
@@ -190,6 +201,15 @@ fn rtc_norm_config<'s>(
                             get_prop(scope, s_obj, "urls").filter(|v| !v.is_null_or_undefined())
                         {
                             if let Ok(ua) = Local::<v8::Array>::try_from(u_raw) {
+                                if ua.length() > MAX_ICE_URLS {
+                                    throw_dom_exc(
+                                        scope,
+                                        global,
+                                        "Failed to execute 'setConfiguration' on 'RTCPeerConnection': Too many ICE server URLs.",
+                                        "SyntaxError",
+                                    );
+                                    return None;
+                                }
                                 for j in 0..ua.length() {
                                     if let Some(item) = ua.get_index(scope, j) {
                                         urls_arr.set_index(scope, ulen, item);

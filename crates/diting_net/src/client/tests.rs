@@ -1427,3 +1427,107 @@ async fn response_body_cap_rejects_oversize_http_and_special_file_urls() {
         );
     }
 }
+
+#[tokio::test]
+async fn round40_resolve_redirect_ignores_304_and_stealth_redirect_keeps_identity_headers() {
+    use diting_wire::header::{HeaderMap, HeaderValue, LOCATION};
+    use diting_wire::StatusCode;
+
+    // 1. 304 Not Modified with a Location header must NOT be followed as an HTTP redirect.
+    let base = Url::parse("http://127.0.0.1:8080/resource").unwrap();
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(LOCATION, HeaderValue::from_static("/other"));
+    let mut redirects = Vec::new();
+    let mut hops = Vec::new();
+    let res304 = crate::pipeline::resolve_redirect(
+        StatusCode::NOT_MODIFIED,
+        &hdrs,
+        &base,
+        true,
+        &mut redirects,
+        &mut hops,
+    )
+    .unwrap();
+    assert!(res304.is_none(), "304 must not follow Location");
+    assert!(redirects.is_empty() && hops.is_empty());
+
+    let res302 = crate::pipeline::resolve_redirect(
+        StatusCode::FOUND,
+        &hdrs,
+        &base,
+        true,
+        &mut redirects,
+        &mut hops,
+    )
+    .unwrap();
+    assert_eq!(
+        res302.as_ref().map(|d| d.next_url.as_str()),
+        Some("http://127.0.0.1:8080/other")
+    );
+
+    // 2. StealthHttpClient hop 2 after a 302 must still send the client's User-Agent
+    //    and extra_headers even when hop 1 passed request_headers overriding them.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hop2_headers = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let hop2_sink = hop2_headers.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                .await
+                .unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            if req_text.starts_with("GET /start ") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+            } else {
+                *hop2_sink.lock().await = req_text;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let jar = Arc::new(CookieJar::new());
+    let sc = crate::StealthHttpClient::with_proxy(jar, None);
+    sc.allow_private_network
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    sc.set_user_agent("DitingAuditUA/40.0").await;
+    let mut extra = HashMap::new();
+    extra.insert("X-Audit-Extra".to_string(), "keep-on-hop2".to_string());
+    sc.set_extra_headers(extra).await;
+
+    let mut hop1_req_headers = HashMap::new();
+    hop1_req_headers.insert("User-Agent".to_string(), "Hop1OverrideUA/1.0".to_string());
+    hop1_req_headers.insert("X-Audit-Extra".to_string(), "hop1-only".to_string());
+    let start_url = Url::parse(&format!("http://{addr}/start")).unwrap();
+    let resp = sc
+        .fetch_with_body(
+            &start_url,
+            None,
+            "GET",
+            None,
+            None,
+            Some(&hop1_req_headers),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let captured = hop2_headers.lock().await.to_ascii_lowercase();
+    assert!(
+        captured.contains("user-agent: ditingauditua/40.0"),
+        "hop 2 must restore client User-Agent instead of suppressing it: {captured}"
+    );
+    assert!(
+        captured.contains("x-audit-extra: keep-on-hop2"),
+        "hop 2 must restore extra_headers instead of suppressing them: {captured}"
+    );
+    server.abort();
+}

@@ -2724,3 +2724,75 @@ async fn round38_op_sleep_infinity_and_huge_ms_never_panic() {
         .unwrap();
     assert_eq!(result.value, Some(serde_json::json!("armed_ok")));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn round40_sparse_webidl_arrays_do_not_hang_or_oom() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const catchName = fn => { try { fn(); return ''; } catch (e) { return e && e.name || String(e); } };
+                const sparse = [];
+                sparse.length = 0x7FFFFFFF;
+
+                // 1. MessageEvent({ ports: sparse }) must reject immediately without hanging.
+                const msgErr = catchName(() => new MessageEvent('x', { ports: sparse }));
+
+                // 2. Sanitizer({ elements: sparse, replaceWithChildrenElements: sparse }) must not hang.
+                let sanOk = true;
+                if (typeof Sanitizer === 'function') {
+                    const s = new Sanitizer({ elements: sparse, replaceWithChildrenElements: sparse });
+                    sanOk = typeof s === 'object' && s !== null;
+                }
+
+                // 3. RTCPeerConnection({ iceServers: sparse }) & nested urls: sparse must reject cleanly.
+                let rtcServersErr = '';
+                let rtcUrlsErr = '';
+                let rtcHdrErr = '';
+                if (typeof RTCPeerConnection === 'function') {
+                    rtcServersErr = catchName(() => new RTCPeerConnection({ iceServers: sparse }));
+                    rtcUrlsErr = catchName(() => new RTCPeerConnection({ iceServers: [{ urls: sparse }] }));
+                    const pc = new RTCPeerConnection();
+                    const tr = pc.addTransceiver('audio');
+                    if (tr && typeof tr.setHeaderExtensionsToNegotiate === 'function') {
+                        rtcHdrErr = catchName(() => tr.setHeaderExtensionsToNegotiate(sparse));
+                    }
+                    pc.close();
+                }
+
+                // 4. Forged sparse key.usages on SubtleCrypto must not hang.
+                let cryptoErr = '';
+                if (crypto && crypto.subtle) {
+                    const rawKey = await crypto.subtle.importKey(
+                        'raw',
+                        new Uint8Array(16),
+                        { name: 'AES-GCM' },
+                        false,
+                        ['encrypt'],
+                    );
+                    Object.defineProperty(rawKey, 'usages', { value: sparse, configurable: true });
+                    try {
+                        await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, rawKey, new Uint8Array(4));
+                    } catch (e) {
+                        cryptoErr = e && e.name || String(e);
+                    }
+                }
+
+                return JSON.stringify({ msgErr, sanOk, rtcServersErr, rtcUrlsErr, rtcHdrErr, cryptoErr });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["msgErr"], "RangeError", "{v}");
+    assert_eq!(v["sanOk"], true, "{v}");
+    assert_eq!(v["rtcServersErr"], "SyntaxError", "{v}");
+    assert_eq!(v["rtcUrlsErr"], "SyntaxError", "{v}");
+    assert_eq!(v["rtcHdrErr"], "TypeError", "{v}");
+    assert_ne!(v["cryptoErr"], "", "{v}");
+}
