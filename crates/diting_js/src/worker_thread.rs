@@ -44,8 +44,11 @@ use crate::runtime::{
 };
 use crate::worker_fetch::{build_sync_import_fetcher, resolve_top_level_worker_script};
 
-const MAX_LIVE_WORKERS_PER_PAGE: usize = 64;
-const MAX_GLOBAL_LIVE_WORKERS: usize = 128;
+// WPT `hr-time/clamped-time-origin.html` spawns 99 sequential Dedicated Workers
+// without terminating them; 128 per page / 256 globally keeps WPT green while
+// preventing single-page and multi-tab worker fork bombs.
+const MAX_LIVE_WORKERS_PER_PAGE: usize = 128;
+const MAX_GLOBAL_LIVE_WORKERS: usize = 256;
 const MAX_WORKER_NESTING_DEPTH: u32 = 8;
 const WORKER_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKER_CONSOLE_CALLS: usize = 2048;
