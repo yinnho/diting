@@ -39,15 +39,25 @@ impl SessionActor {
                 source,
                 run_immediately,
             } => {
-                self.page.inner.add_preload_script(source.clone());
-                self.cdp_init_scripts.push((identifier, source.clone()));
-                if run_immediately {
-                    self.page
-                        .inner
-                        .evaluate_remote_outcome(&source, false, false, 30_000, None)
-                        .await;
+                const MAX_ACTOR_INIT_SCRIPTS: usize = 256;
+                const MAX_ACTOR_INIT_BYTES: usize = 16 * 1024 * 1024;
+                let existing_bytes: usize =
+                    self.cdp_init_scripts.iter().map(|(_, s)| s.len()).sum();
+                if self.cdp_init_scripts.len() >= MAX_ACTOR_INIT_SCRIPTS
+                    || existing_bytes.saturating_add(source.len()) > MAX_ACTOR_INIT_BYTES
+                {
+                    Err("Maximum init scripts reached".to_string())
+                } else {
+                    self.page.inner.add_preload_script(source.clone());
+                    self.cdp_init_scripts.push((identifier, source.clone()));
+                    if run_immediately {
+                        self.page
+                            .inner
+                            .evaluate_remote_outcome(&source, false, true, 30_000, None)
+                            .await;
+                    }
+                    Ok(())
                 }
-                Ok(())
             }
             PageOp::RemoveInitScript { identifier } => {
                 match self
@@ -87,6 +97,10 @@ impl SessionActor {
                 }
                 Ok(())
             }
+            PageOp::ClearCache => {
+                self.page.inner.clear_cache();
+                Ok(())
+            }
             PageOp::BypassServiceWorker { bypass } => {
                 self.page.inner.set_bypass_service_worker(bypass);
                 Ok(())
@@ -114,14 +128,14 @@ impl SessionActor {
             }
             PageOp::ResetNavigationHistory => {
                 let cur = self.page.url();
-                let js_len = self.page.inner.js.as_mut().and_then(|js| {
-                    js.evaluate(
+                let js_len = self
+                    .page
+                    .evaluate_with_timeout(
                         "(function(){ var h = typeof __diting_history === 'function' ? __diting_history() : null; return (h && Array.isArray(h.stack)) ? h.stack.length : 0; })()",
+                        std::time::Duration::from_secs(2),
                     )
-                    .ok()
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize)
-                });
+                    .as_u64()
+                    .map(|n| n as usize);
                 self.page.inner.history = vec![cur];
                 self.page.inner.history_index = 0;
                 self.page.inner.history_reset_js_len = js_len;
@@ -135,6 +149,7 @@ impl SessionActor {
                 self.page
                     .inner
                     .commit_error_document(&unreachable_url, &error_text);
+                self.sync_isolate_handle();
                 self.poll_pending_awaits().await;
                 Ok(())
             }

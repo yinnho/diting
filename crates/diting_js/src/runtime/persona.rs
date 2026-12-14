@@ -6,7 +6,7 @@ use super::JsRuntime;
 
 impl JsRuntime {
     pub fn set_user_agent(&mut self, ua: &str) {
-        let escaped = ua.replace('\\', "\\\\").replace('\'', "\\'");
+        let ua_lit = serde_json::to_string(ua).unwrap_or_else(|_| "\"\"".to_string());
         // After the UA lands, refresh the platform persona (GPU pool, screen,
         // dpr, hw/memory). The runtime constructor ran __diting_init before
         // any UA was known, so the persona materialized from the linux
@@ -14,10 +14,10 @@ impl JsRuntime {
         let _ = self.runtime.execute_script(
             "<set-ua>",
             &format!(
-                "globalThis.__diting_ua = '{}'; \
+                "globalThis.__diting_ua = {}; \
                  globalThis._fpCache = null; globalThis.__diting_hw_plat = undefined; \
                  globalThis.__diting_setPersona();",
-                escaped
+                ua_lit
             ),
         );
     }

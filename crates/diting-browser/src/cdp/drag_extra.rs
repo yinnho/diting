@@ -515,12 +515,49 @@ fn read_fs_entry(path: &Path) -> Option<Value> {
     read_fs_entry_rec(path, 0, &mut budget)
 }
 
+/// Validate that a CDP host-filesystem read path (`DOM.setFileInputFiles`,
+/// `Input.dispatchDragEvent`) is inside `std::env::temp_dir()` (or optional
+/// `DITING_UPLOAD_DIR`) unless `--allow-file-access` / `DITING_ALLOW_FILE_ACCESS`
+/// is enabled, and verify it is not a FIFO/device before opening.
+pub(super) fn check_host_file_read_allowed(
+    path: &Path,
+    allow_dir: bool,
+) -> Result<std::path::PathBuf, String> {
+    let raw_s = path.to_string_lossy();
+    if raw_s.contains('\0') {
+        return Err("path contains NUL byte".to_string());
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("Failed to stat {raw_s}: {e}"))?;
+    if !meta.is_file() && !(allow_dir && meta.is_dir()) {
+        return Err(format!("Path is not a regular file: {raw_s}"));
+    }
+    let canon =
+        std::fs::canonicalize(path).map_err(|e| format!("Failed to resolve {raw_s}: {e}"))?;
+    if !diting::diting_net::client::allow_file_access() {
+        let in_temp = std::fs::canonicalize(std::env::temp_dir())
+            .ok()
+            .is_some_and(|tmp| canon.starts_with(&tmp));
+        let in_upload_dir = std::env::var("DITING_UPLOAD_DIR")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .is_some_and(|dir| canon.starts_with(&dir));
+        if !in_temp && !in_upload_dir {
+            return Err(format!(
+                "Refusing host file outside temp dir (set DITING_ALLOW_FILE_ACCESS=1 or DITING_UPLOAD_DIR): {raw_s}"
+            ));
+        }
+    }
+    Ok(canon)
+}
+
 fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Option<Value> {
     use base64::Engine as _;
     if depth >= MAX_DRAG_FS_DEPTH {
         return None;
     }
-    let meta = std::fs::metadata(path).ok()?;
+    let canon_entry = check_host_file_read_allowed(path, true).ok()?;
+    let meta = std::fs::metadata(&canon_entry).ok()?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())

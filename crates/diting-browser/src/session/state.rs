@@ -138,10 +138,21 @@ pub(crate) fn drain_console(
     if calls.is_empty() {
         return calls;
     }
+    const MAX_CONSOLE_RING_TEXT_BYTES: usize = 16 * 1024;
     let ts_ms = crate::now_millis();
-    for (level, msg, log_url) in &calls {
+    let start = calls.len().saturating_sub(CONSOLE_RING_CAP);
+    for (level, msg, log_url) in &calls[start..] {
+        let bounded = if msg.len() > MAX_CONSOLE_RING_TEXT_BYTES {
+            let mut cut = MAX_CONSOLE_RING_TEXT_BYTES;
+            while cut > 0 && !msg.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            &msg[..cut]
+        } else {
+            msg.as_str()
+        };
         ring.push_back(serde_json::json!({
-            "ts_ms": ts_ms, "level": level, "text": msg, "url": log_url,
+            "ts_ms": ts_ms, "level": level, "text": bounded, "url": log_url,
         }));
     }
     while ring.len() > CONSOLE_RING_CAP {

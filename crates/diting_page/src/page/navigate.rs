@@ -227,6 +227,10 @@ impl Page {
             return result.map(|_| true);
         }
         if let Some((url, method, body)) = self.take_pending_navigation_with_mode() {
+            if cross_scheme_to_file(&self.url_string(), &url) {
+                tracing::warn!("blocked cross-scheme pending navigation to file://: {url}");
+                return Ok(false);
+            }
             // A navigation the page asked for itself is document-initiated:
             // the first hop carries a referrer per
             // strict-origin-when-cross-origin, unlike direct automation

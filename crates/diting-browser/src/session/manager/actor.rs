@@ -10,6 +10,7 @@
 //! `nav_deferred`, replayed after the load lands.
 
 mod cdp_cookies;
+pub(crate) use cdp_cookies::to_cdp_cookie;
 mod emulate;
 mod eval_remote;
 mod failure;
@@ -54,7 +55,7 @@ fn try_inject_storage(page: &mut crate::page::Page, pending: &mut Option<Value>)
         }
     }
     if let Some(js) = inject_storage_js(blob) {
-        let v = page.evaluate(&js);
+        let v = page.evaluate_with_timeout(&js, std::time::Duration::from_secs(5));
         if let Some(n) = v.as_i64() {
             tracing::info!("session: restored {n} storage entries");
         }
@@ -662,6 +663,14 @@ struct SessionActor {
     last_registered_realm: Option<i64>,
 }
 
+impl Drop for SessionActor {
+    fn drop(&mut self) {
+        super::pause_eval::clear_pause_handle(&self.session_id);
+        super::pause_eval::clear_isolate_handle(&self.session_id);
+        super::pause_eval::clear_session_worker_handles(&self.session_id);
+    }
+}
+
 impl SessionActor {
     /// Report the create-time navigation without repeating it. Session
     /// creation is deliberately fire-and-forget for the HTTP face; CDP's
@@ -688,7 +697,7 @@ impl SessionActor {
         // built the blank realm it was meant to skip.
         let title = if self.page.inner.has_js() {
             self.page
-                .evaluate("document.title")
+                .evaluate_with_timeout("document.title", std::time::Duration::from_secs(5))
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
@@ -815,7 +824,10 @@ impl SessionActor {
                     Ok(()) => {
                         let final_url = page.url();
                         let title = page
-                            .evaluate("document.title")
+                            .evaluate_with_timeout(
+                                "document.title",
+                                std::time::Duration::from_secs(5),
+                            )
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .map(|s| s.to_string());
@@ -918,7 +930,7 @@ impl SessionActor {
         let result = match page.goto(&url).await {
             Ok(()) => {
                 let title = page
-                    .evaluate("document.title")
+                    .evaluate_with_timeout("document.title", std::time::Duration::from_secs(5))
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());

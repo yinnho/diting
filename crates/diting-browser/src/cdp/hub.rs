@@ -183,7 +183,12 @@ pub(super) async fn handle_page_registry_op(
     use crate::session::{send_command, PageOp, SessionCommand};
 
     if method == "Page.addScriptToEvaluateOnNewDocument" {
+        const MAX_INIT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_INIT_SCRIPTS_PER_PAGE: usize = 256;
         let source = params::string(params, "source")?;
+        if source.len() > MAX_INIT_SCRIPT_BYTES {
+            return Err(params::invalid("init script exceeds maximum size"));
+        }
         kinds(
             params,
             &[
@@ -203,6 +208,24 @@ pub(super) async fn handle_page_registry_op(
             .map(str::to_string);
         let (local_id, engine_id, is_world_script) = {
             let mut guard = hub.lock().await;
+            if let Ok(page) = page_of_mut(&mut guard, session) {
+                let existing_count = page.init_scripts.len() + page.init_worlds.len();
+                let existing_bytes: usize = page
+                    .init_scripts
+                    .iter()
+                    .map(|(_, _, _, s)| s.len())
+                    .sum::<usize>()
+                    + page
+                        .init_world_scripts
+                        .iter()
+                        .map(|(_, _, _, s)| s.len())
+                        .sum::<usize>();
+                if existing_count >= MAX_INIT_SCRIPTS_PER_PAGE
+                    || existing_bytes.saturating_add(source.len()) > MAX_INIT_SCRIPT_BYTES
+                {
+                    return Err(Failure::from("Maximum init scripts reached"));
+                }
+            }
             let slot = guard
                 .sessions
                 .get_mut(session)
@@ -298,8 +321,12 @@ pub(super) async fn handle_page_registry_op(
         return Ok(json!({}));
     }
     if method == "Network.setBlockedURLs" {
-        let urls: Vec<String> = params::texts(params, "urls")?
-            .unwrap_or_default()
+        const MAX_BLOCKED_URLS: usize = 1024;
+        let raw_urls = params::texts(params, "urls")?.unwrap_or_default();
+        if raw_urls.len() > MAX_BLOCKED_URLS {
+            return Err(params::invalid("Too many blocked URL patterns"));
+        }
+        let urls: Vec<String> = raw_urls
             .into_iter()
             .filter(|u| {
                 let low = u.trim_start().to_ascii_lowercase();
@@ -390,6 +417,17 @@ pub(super) struct Hub {
     pub(super) activation_order: Vec<String>,
     /// DedicatedWorker CDP targets (`target_id -> WorkerSlot`).
     pub(super) workers: HashMap<String, super::workers::WorkerSlot>,
+    /// Concurrent in-flight page target creations (closes TOCTOU bypass of `MAX_CDP_PAGES`).
+    pub(super) in_flight_page_creates: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Cancellation-safe RAII reservation for `Hub::in_flight_page_creates`.
+pub(super) struct InFlightPageGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlightPageGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// An open socket. `outbox` is how another socket's command reaches it:
@@ -1029,18 +1067,47 @@ impl Hub {
         }
     }
 
+    pub(super) fn reserve_page_slot(&self, cap: usize) -> Option<InFlightPageGuard> {
+        let in_flight = self
+            .in_flight_page_creates
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self.pages.len().saturating_add(in_flight) >= cap {
+            return None;
+        }
+        self.in_flight_page_creates
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Some(InFlightPageGuard(self.in_flight_page_creates.clone()))
+    }
+
     pub(super) fn record_object_ids(&mut self, session: &str, value: &serde_json::Value) {
+        const MAX_OWNED_OBJECTS: usize = 8192;
         if let Some(slot) = self.sessions.get_mut(session) {
             let mut stack = vec![value];
             while let Some(v) = stack.pop() {
                 match v {
                     serde_json::Value::Object(map) => {
                         if let Some(oid) = map.get("objectId").and_then(serde_json::Value::as_str) {
-                            if !oid.is_empty() {
+                            if !oid.is_empty()
+                                && oid.len() <= super::objects::MAX_OBJECT_ID_BYTES
+                                && matches!(
+                                    super::objects::handle_parts(oid),
+                                    crate::session::HandleParts::Parts {
+                                        canonical: true,
+                                        ..
+                                    }
+                                )
+                                && slot.owned_objects.len() < MAX_OWNED_OBJECTS
+                            {
                                 slot.owned_objects.insert(oid.to_string());
                             }
                         }
-                        for child in map.values() {
+                        for (k, child) in map {
+                            // Never walk page-controlled `returnByValue` payloads —
+                            // otherwise untrusted JS returning `{ objectId }` could
+                            // steal peer sessions' object handle ownership or flood RAM.
+                            if k == "value" {
+                                continue;
+                            }
                             stack.push(child);
                         }
                     }
@@ -1071,11 +1138,12 @@ impl Hub {
     }
 
     pub(super) fn effective_blocked_urls(&self, target_id: &str) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
         let mut union = Vec::new();
         for slot in self.sessions.values() {
             if slot.on(target_id) && slot.network_on {
                 for pat in &slot.blocked_urls {
-                    if !union.contains(pat) {
+                    if seen.insert(pat.as_str()) {
                         union.push(pat.clone());
                     }
                 }
@@ -1309,6 +1377,12 @@ impl Hub {
             let Some(page) = self.pages.remove(target) else {
                 continue;
             };
+            if let Ok(mut pk) = page.pause_kind.lock() {
+                *pk = None;
+            }
+            page.resumed_notify.notify_waiters();
+            self.popup_targets
+                .retain(|(op, _), child| op != target && child != target);
             if self.active_target.as_deref() == Some(target.as_str()) {
                 self.active_target = None;
                 closed_active = true;

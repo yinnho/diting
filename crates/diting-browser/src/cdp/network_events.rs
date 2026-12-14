@@ -878,6 +878,17 @@ pub(super) async fn request_post_data(
     let (engine, request_id) = {
         let hub = hub.lock().await;
         let page = page_of(&hub, session)?;
+        let slot = hub.sessions.get(session);
+        let network_on = slot.is_some_and(|s| s.network_on);
+        let seen = slot.is_some_and(|s| {
+            s.network_seen_ids
+                .lock()
+                .ok()
+                .is_some_and(|set| set.contains(&request_id))
+        });
+        if !network_on || !seen {
+            return Err(Failure::from("No post data available for the request"));
+        }
         let request_id = page
             .doc_rows
             .get(&request_id)

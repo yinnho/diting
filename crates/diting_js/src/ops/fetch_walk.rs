@@ -356,17 +356,26 @@ pub(crate) async fn fetch_url_walk(
             if let Some(ref jar) = cookie_jar {
                 if let Ok(parsed_url) = url::Url::parse(&current_url) {
                     // SameSite send gate: fetch()/XHR are subresources, so
-                    // Lax/Strict cookies never ride a cross-site hop.
+                    // Lax/Strict cookies never ride a cross-site hop or a
+                    // redirect chain that traversed a cross-site origin.
+                    let redirect_crossed = redirect_hops.iter().any(|h| {
+                        url::Url::parse(&h.url)
+                            .ok()
+                            .is_some_and(|u| !diting_net::site::is_same_site(&u, &parsed_url))
+                    });
                     let send_ctx = diting_net::cookies::SendContext::subresource(
-                        !diting_net::site::is_same_site(&fetch_initiator, &parsed_url),
+                        redirect_crossed
+                            || !diting_net::site::is_same_site(&fetch_initiator, &parsed_url),
                     );
                     let cookie_header = jar.get_cookie_header_for(&parsed_url, &send_ctx);
-                    if !cookie_header.is_empty() {
+                    if let Some(cookie_val) =
+                        diting_net::cookies::cookie_header_value(&cookie_header)
+                    {
                         // #228: the cookie rides `req` only — `hop_headers`
                         // (fed to the stealth hop) must not carry it or the
                         // stealth stack would double-send its own jar copy.
-                        hop_cookie_header = Some(cookie_header.clone());
-                        req = req.header("Cookie", &cookie_header);
+                        hop_cookie_header = cookie_val.to_str().ok().map(str::to_string);
+                        req = req.header("Cookie", cookie_val);
                     }
                 }
             }
@@ -685,8 +694,14 @@ pub(crate) async fn fetch_url_walk(
         if credentials_allowed {
             if let Some(ref jar) = cookie_jar {
                 if let Ok(parsed_url) = url::Url::parse(&current_url) {
+                    let redirect_crossed = redirect_hops.iter().any(|h| {
+                        url::Url::parse(&h.url)
+                            .ok()
+                            .is_some_and(|u| !diting_net::site::is_same_site(&u, &parsed_url))
+                    });
                     let send_ctx = diting_net::cookies::SendContext::subresource(
-                        !diting_net::site::is_same_site(&fetch_initiator, &parsed_url),
+                        redirect_crossed
+                            || !diting_net::site::is_same_site(&fetch_initiator, &parsed_url),
                     );
                     for val in resp.headers().get_all(diting_net::wire::header::SET_COOKIE) {
                         if let Ok(s) = val.to_str() {

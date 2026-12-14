@@ -358,9 +358,14 @@ pub(crate) async fn fetch_worker_http_script(
                 .get(cur_url.as_str())
                 .header("Accept", "application/javascript, text/javascript, */*");
             if let Some(ref jar) = env.cookie_jar {
-                let cookie_hdr = jar.get_cookie_header(&cur_url);
-                if !cookie_hdr.is_empty() {
-                    req_builder = req_builder.header("Cookie", cookie_hdr);
+                let cross_site = url::Url::parse(referrer)
+                    .ok()
+                    .map(|init| !diting_net::site::is_same_site(&init, &cur_url))
+                    .unwrap_or(true);
+                let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
+                let cookie_hdr = jar.get_cookie_header_for(&cur_url, &send_ctx);
+                if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_hdr) {
+                    req_builder = req_builder.header("Cookie", cookie_val);
                 }
             }
             let mut resp = req_builder.send().await.map_err(|e| {
@@ -587,7 +592,7 @@ pub(crate) fn build_sync_import_fetcher(
                                 &env,
                                 &wid_owned,
                                 &url_owned,
-                                &url_owned,
+                                &origin_owned,
                                 false,
                                 None,
                                 (!origin_owned.is_empty()).then_some(origin_owned.as_str()),

@@ -17,7 +17,7 @@
 //! queuing behind the blocked session actor.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ use tokio::sync::oneshot;
 use super::super::commands::{InspectorHandle, SessionCommand};
 use super::super::state::SessionError;
 
-static PAUSE_EVAL_CALL_ID: AtomicI32 = AtomicI32::new(100_000);
+static PAUSE_EVAL_CALL_ID: AtomicI32 = AtomicI32::new(1_000_000_000);
 static PAUSE_OID_SEQ: AtomicU64 = AtomicU64::new(1_000_000);
 
 type PauseEntry = (InspectorHandle, Arc<AtomicBool>);
@@ -278,6 +278,37 @@ fn active_pause_tx(
     }
 }
 
+const MAX_PAUSED_EVAL_INFLIGHT: usize = 32;
+static PAUSED_EVAL_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct PausedEvalPermit;
+
+impl PausedEvalPermit {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = PAUSED_EVAL_INFLIGHT.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_PAUSED_EVAL_INFLIGHT {
+                return None;
+            }
+            match PAUSED_EVAL_INFLIGHT.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for PausedEvalPermit {
+    fn drop(&mut self) {
+        PAUSED_EVAL_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn dispatch_pause_eval_blocking(
     tx: &std::sync::mpsc::Sender<diting::diting_js::InspectorCommand>,
     script: &str,
@@ -291,6 +322,7 @@ fn dispatch_pause_eval_blocking(
             "contextId": 1,
             "returnByValue": true,
             "silent": true,
+            "timeout": 10000,
         }
     })
     .to_string();
@@ -469,6 +501,8 @@ const PACK_REMOTE_HELPER: &str = "function __pack(v, oid) {\
     }\
     if (t === 'bigint') return { type: 'bigint', unserializableValue: v.toString() + 'n', description: v.toString() + 'n' };\
     var store = globalThis.__diting_objects || (globalThis.__diting_objects = Object.create(null));\
+    var keys = Object.keys(store);\
+    if (keys.length >= 4096) { delete store[keys[0]]; }\
     store[oid] = v;\
     var sub = undefined;\
     var cls = '';\
@@ -501,7 +535,14 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
     };
     match cmd {
         SessionCommand::Eval { script, reply, .. } => {
+            let Some(_permit) = PausedEvalPermit::try_acquire() else {
+                let _ = reply.send(Err(SessionError::Eval(
+                    "too many concurrent paused evaluations".to_string(),
+                )));
+                return None;
+            };
             tokio::task::spawn_blocking(move || {
+                let _permit = _permit;
                 let res = dispatch_pause_eval_blocking(&tx, &script).and_then(|parsed| {
                     let outcome = outcome_from_inspector_eval(&parsed)?;
                     if let Some(ex) = outcome.exception {
@@ -514,7 +555,12 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             None
         }
         SessionCommand::PageMetrics { reply } => {
+            let Some(_permit) = PausedEvalPermit::try_acquire() else {
+                let _ = reply.send(Err("too many concurrent paused evaluations".to_string()));
+                return None;
+            };
             tokio::task::spawn_blocking(move || {
+                let _permit = _permit;
                 let res =
                     dispatch_pause_eval_blocking(&tx, PAUSED_LAYOUT_METRICS).and_then(|parsed| {
                         let outcome = outcome_from_inspector_eval(&parsed)?;
@@ -534,7 +580,12 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             reply,
             ..
         } => {
+            let Some(_permit) = PausedEvalPermit::try_acquire() else {
+                let _ = reply.send(Err("too many concurrent paused evaluations".to_string()));
+                return None;
+            };
             tokio::task::spawn_blocking(move || {
+                let _permit = _permit;
                 let res = dispatch_pause_eval_blocking(&tx, &script)
                     .and_then(|parsed| outcome_from_inspector_eval(&parsed))
                     .map(|outcome| (outcome, None, Vec::new(), false));
@@ -549,6 +600,10 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             reply,
             ..
         } => {
+            let Some(_permit) = PausedEvalPermit::try_acquire() else {
+                let _ = reply.send(Err("too many concurrent paused evaluations".to_string()));
+                return None;
+            };
             let oid = mint_paused_oid(realm_id);
             let script_lit = serde_json::to_string(&script).unwrap_or_else(|_| "\"\"".to_string());
             let oid_lit = serde_json::to_string(&oid).unwrap_or_else(|_| "\"\"".to_string());
@@ -564,6 +619,7 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
                 }})()"
             );
             tokio::task::spawn_blocking(move || {
+                let _permit = _permit;
                 let res = dispatch_pause_eval_blocking(&tx, &wrapped)
                     .and_then(|parsed| {
                         let outer = outcome_from_inspector_eval(&parsed)?;
@@ -579,6 +635,16 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             None
         }
         SessionCommand::CallOn { args, reply } if !args.await_promise => {
+            if args.arguments.len() > 1024 {
+                let _ = reply.send(Err(
+                    "too many arguments in paused callFunctionOn".to_string()
+                ));
+                return None;
+            }
+            let Some(_permit) = PausedEvalPermit::try_acquire() else {
+                let _ = reply.send(Err("too many concurrent paused evaluations".to_string()));
+                return None;
+            };
             let want_value = args.by_value || args.return_by_value;
             let mut arg_setup = String::new();
             for (idx, a) in args.arguments.iter().enumerate() {
@@ -607,7 +673,8 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             } else {
                 "var __this = globalThis;".to_string()
             };
-            let decl = args.declaration;
+            let decl_lit = serde_json::to_string(&format!("({}\n)", args.declaration))
+                .unwrap_or_else(|_| "\"(undefined)\"".to_string());
             let new_oid = mint_paused_oid(realm_id);
             let new_oid_lit =
                 serde_json::to_string(&new_oid).unwrap_or_else(|_| "\"\"".to_string());
@@ -625,7 +692,7 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
                     var __args = [];\
                     {arg_setup}\
                     try {{\
-                        var __fn = ({decl});\
+                        var __fn = (0, eval)({decl_lit});\
                         if (typeof __fn !== 'function') return {{ threw: true, desc: 'Given expression does not evaluate to a function' }};\
                         var __v = __fn.apply(__this, __args);\
                         {ret_expr}\
@@ -635,6 +702,7 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
                 }})()"
             );
             tokio::task::spawn_blocking(move || {
+                let _permit = _permit;
                 let res = dispatch_pause_eval_blocking(&tx, &script)
                     .and_then(|parsed| {
                         let outer = outcome_from_inspector_eval(&parsed)?;

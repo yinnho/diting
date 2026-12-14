@@ -70,7 +70,10 @@ impl SessionActor {
             }
             resp.has_inflight_iframes = self
                 .page
-                .evaluate("(globalThis.__diting_inflightIframes || 0) > 0")
+                .evaluate_with_timeout(
+                    "(globalThis.__diting_inflightIframes || 0) > 0",
+                    std::time::Duration::from_secs(2),
+                )
                 .as_bool()
                 .unwrap_or(false);
             resp.pending_parser_media = std::mem::take(&mut self.page.inner.pending_parser_media)
@@ -98,7 +101,10 @@ impl SessionActor {
         }
         let has_inflight_iframes = self
             .page
-            .evaluate("(globalThis.__diting_inflightIframes || 0) > 0")
+            .evaluate_with_timeout(
+                "(globalThis.__diting_inflightIframes || 0) > 0",
+                std::time::Duration::from_secs(2),
+            )
             .as_bool()
             .unwrap_or(false);
         let pending_parser_media: Vec<(String, String)> =
@@ -435,6 +441,12 @@ impl SessionActor {
         sink: mpsc::UnboundedSender<SessionEvent>,
         reply: oneshot::Sender<Result<(), String>>,
     ) {
+        const MAX_CONSOLE_SUBS: usize = 32;
+        self.console_subs.retain(|s| !s.is_closed());
+        if self.console_subs.len() >= MAX_CONSOLE_SUBS {
+            let _ = reply.send(Err("too many event subscribers".to_string()));
+            return;
+        }
         self.console_subs.push(sink);
         let _ = reply.send(Ok(()));
     }
@@ -457,7 +469,7 @@ impl SessionActor {
             // network log — collect their DOM sources and
             // merge them in as candidates.
             let dom = page
-                .evaluate(DOM_MEDIA_SCRIPT)
+                .evaluate_with_timeout(DOM_MEDIA_SCRIPT, crate::page::INTERACTION_EVAL_TIMEOUT)
                 .as_str()
                 .unwrap_or("[]")
                 .to_string();

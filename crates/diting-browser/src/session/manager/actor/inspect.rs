@@ -77,7 +77,7 @@ impl SessionActor {
                                 try { for (var i=0;i<localStorage.length;i++){ var k=localStorage.key(i); ls[k]=localStorage.getItem(k); } } catch(e) {} \
                                 try { for (var i=0;i<sessionStorage.length;i++){ var k=sessionStorage.key(i); ss[k]=sessionStorage.getItem(k); } } catch(e) {} \
                                 return {local_storage: ls, session_storage: ss}; })()";
-        let v = page.evaluate(collect);
+        let v = page.evaluate_with_timeout(collect, std::time::Duration::from_secs(5));
         let payload = serde_json::json!({
             "url": page.url(),
             "local_storage": v.get("local_storage").cloned().unwrap_or(serde_json::json!({})),
@@ -218,7 +218,7 @@ impl SessionActor {
         let Self { page, .. } = self;
         let record = page.inner.navigation_record();
         let title = page
-            .evaluate("document.title")
+            .evaluate_with_timeout("document.title", std::time::Duration::from_secs(5))
             .as_str()
             .unwrap_or("")
             .to_string();

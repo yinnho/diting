@@ -239,12 +239,13 @@ fn routing_hint(text: &str) -> (Option<String>, DispatchLane, bool, bool) {
             false,
         );
     }
-    let spawn_inline = matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn")
-        && val
-            .get("params")
-            .and_then(|p| p.get("awaitPromise"))
-            .and_then(Value::as_bool)
-            == Some(true);
+    let spawn_inline = method == "Runtime.awaitPromise"
+        || (matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn")
+            && val
+                .get("params")
+                .and_then(|p| p.get("awaitPromise"))
+                .and_then(Value::as_bool)
+                == Some(true));
     let is_nav_supersede = matches!(method, "Page.navigate" | "Page.reload");
     let immediate = matches!(
         method,

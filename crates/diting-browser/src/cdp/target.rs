@@ -30,7 +30,7 @@ pub(super) use super::navigation::{
 };
 
 const MAX_BROWSER_CONTEXTS: usize = 64;
-const MAX_CDP_PAGES: usize = 64;
+pub(super) const MAX_CDP_PAGES: usize = 64;
 const MAX_CDP_SESSIONS: usize = 512;
 const MAX_TARGET_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SEND_MESSAGE_DEPTH: u8 = 4;
@@ -319,6 +319,7 @@ pub(super) async fn browser_method(
                 hub.context_jars.remove(context);
                 hub.context_caches.remove(context);
                 hub.context_proxies.remove(context);
+                hub.context_blobs.remove(context);
                 // The context's pages go with it, each announced as closed.
                 let doomed: Vec<String> = hub
                     .pages
@@ -329,6 +330,7 @@ pub(super) async fn browser_method(
                 hub.close_pages(&doomed, client, &mut out)
             };
             close_engine(hub.clone(), engine).await;
+            diting::diting_js::ops::clear_storage_partition(&format!("cdp:ctx:{context}::"));
             diting::diting_js::ops::clear_storage_partition(&format!("cdp:{client}:{context}::"));
             out.frames.push(ok(id, session, json!({})));
             Ok(out)
@@ -671,11 +673,11 @@ async fn create_target(
     let context = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
     let background = optional_boolean(params, "background")?.unwrap_or(false);
     let for_tab = optional_boolean(params, "forTab")?.unwrap_or(false);
-    let (context_jar, context_cache, context_proxy) = {
+    let (_page_slot_guard, context_jar, context_cache, context_proxy) = {
         let mut hub = hub.lock().await;
-        if hub.pages.len() >= MAX_CDP_PAGES {
+        let Some(slot_guard) = hub.reserve_page_slot(MAX_CDP_PAGES) else {
             return Err(Failure::from("Maximum number of targets reached"));
-        }
+        };
         if context != CONTEXT_ID && !hub.contexts.contains(context) {
             // Chrome 158 (`bctx2-probe.cjs`): the refusal is a plain
             // protocol error, spelt exactly so.
@@ -683,19 +685,29 @@ async fn create_target(
                 "Failed to find browser context with id {context}"
             )));
         }
+        let jar = hub
+            .context_jars
+            .entry(context.to_string())
+            .or_insert_with(|| std::sync::Arc::new(diting::diting_net::CookieJar::new()))
+            .clone();
         let cache = hub
             .context_caches
             .entry(context.to_string())
             .or_insert_with(|| std::sync::Arc::new(diting::diting_net::HttpCache::new()))
             .clone();
         (
-            hub.context_jars.get(context).cloned(),
+            slot_guard,
+            Some(jar),
             cache,
             hub.context_proxies.get(context).cloned(),
         )
     };
     let requested_url = if url.is_empty() { "about:blank" } else { url };
-    let storage_partition = format!("cdp:{client}:{context}");
+    let storage_partition = if context == CONTEXT_ID {
+        format!("cdp:{client}:{context}")
+    } else {
+        format!("cdp:ctx:{context}")
+    };
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
@@ -821,6 +833,14 @@ async fn create_target(
     let mut out = Out::default();
     let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
+    if context != CONTEXT_ID && !hub.contexts.contains(context) {
+        let dead_engine = page.engine_session.clone();
+        drop(hub);
+        close_session_and_wait(&dead_engine).await;
+        return Err(Failure::from(format!(
+            "Failed to find browser context with id {context}"
+        )));
+    }
     let committed_real_url = !page.url.is_empty() && page.url != "about:blank";
     let info = info_of(&hub, &page);
     for to in hub.discover_targets() {

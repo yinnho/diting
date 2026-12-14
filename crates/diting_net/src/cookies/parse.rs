@@ -131,6 +131,7 @@ pub(super) fn cookie_prefix_ok(
     secure: bool,
     trustworthy: bool,
     host_only: bool,
+    has_domain_attr: bool,
     path_attr: Option<&str>,
 ) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -138,9 +139,20 @@ pub(super) fn cookie_prefix_ok(
         return secure && trustworthy;
     }
     if lower.starts_with("__host-") {
-        return secure && trustworthy && host_only && path_attr == Some("/");
+        return secure && trustworthy && host_only && !has_domain_attr && path_attr == Some("/");
     }
     true
+}
+
+/// RFC 6265bis §5.6 step 5/21: a nameless cookie whose value starts with
+/// `__Host-` or `__Secure-` (case-insensitive) must be rejected so insecure
+/// origins cannot forge a prefix cookie on the wire (`Cookie: __Host-x=1`).
+pub(super) fn nameless_prefix_forbidden(name: &str, value: &str) -> bool {
+    if !name.is_empty() {
+        return false;
+    }
+    let lower = value.trim_start().to_ascii_lowercase();
+    lower.starts_with("__host-") || lower.starts_with("__secure-")
 }
 
 /// True when the origin Chromium would consider potentially trustworthy for
@@ -255,7 +267,9 @@ pub(super) fn resolve_cookie_domain(
     }
     // RFC 6265 §5.3 step 6: an explicit Domain attribute must domain-match
     // the request host; otherwise reject the cookie entirely.
-    if dom.contains('.') && (origin == dom || origin.ends_with(&format!(".{dom}"))) {
+    if dom.trim_end_matches('.').contains('.')
+        && (origin == dom || origin.ends_with(&format!(".{dom}")))
+    {
         Some((dom, false))
     } else if origin == dom {
         Some((origin, true))

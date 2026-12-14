@@ -663,6 +663,7 @@ pub(super) fn wrap_call_on_for_frame(
     init_scripts: &[(String, String)],
 ) -> String {
     let fid_lit = serde_json::to_string(frame_id).unwrap_or_else(|_| "\"\"".into());
+    let decl_lit = serde_json::to_string(declaration).unwrap_or_else(|_| "\"\"".into());
     let prelude = child_init_prelude(init_scripts);
     format!(
         "function(){{\
@@ -678,7 +679,7 @@ pub(super) fn wrap_call_on_for_frame(
             globalThis.__diting_current_win = __w;\
             try {{\
                 var __fn = (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
-                    return ({declaration});\
+                    return eval('(' + {decl_lit} + '\\n)');\
                 }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
                 return __fn.apply(this === globalThis ? __w : this, arguments);\
             }} finally {{\
@@ -824,6 +825,7 @@ pub(super) fn wrap_call_on_for_isolated_world(
     declaration: &str,
     world_scripts: &[(String, String)],
 ) -> String {
+    let decl_lit = serde_json::to_string(declaration).unwrap_or_else(|_| "\"\"".into());
     let prelude = iso_world_init_prelude(world_id, world_scripts);
     if let Some(fid) = frame_id {
         let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
@@ -844,7 +846,7 @@ pub(super) fn wrap_call_on_for_isolated_world(
                 globalThis.__diting_current_iso_world = {world_id};\
                 try {{\
                     var __fn = (function(window, document, self, globalThis){{\
-                        with (__iso) {{ return ({declaration}); }}\
+                        with (__iso) {{ return eval('(' + {decl_lit} + '\\n)'); }}\
                     }}).call(__iso, __iso, __d, __iso, __iso);\
                     return __fn.apply(this === globalThis ? __iso : this, arguments);\
                 }} finally {{\
@@ -863,7 +865,7 @@ pub(super) fn wrap_call_on_for_isolated_world(
             globalThis.__diting_current_iso_world = {world_id};\
             try {{\
                 var __fn = (function(window, self, globalThis){{\
-                    with (__iso) {{ return ({declaration}); }}\
+                    with (__iso) {{ return eval('(' + {decl_lit} + '\\n)'); }}\
                 }}).call(__iso, __iso, __iso, __iso);\
                 return __fn.apply(this === globalThis ? __iso : this, arguments);\
             }} finally {{\
@@ -958,6 +960,9 @@ pub(super) fn renew_worlds(page: &mut PageSlot) {
         .map(|(owner, _, w)| (owner.clone(), w.clone()))
         .collect();
     for (owner, wn) in init_worlds {
+        if page.worlds.len() >= MAX_WORLDS_PER_PAGE {
+            break;
+        }
         if !page.worlds.iter().any(|w| {
             w.frame_id.is_none()
                 && w.name.as_deref() == Some(wn.as_str())
@@ -978,6 +983,24 @@ pub(super) fn renew_worlds(page: &mut PageSlot) {
 #[cfg(test)]
 mod round58_frame_tests {
     use super::*;
+
+    #[test]
+    fn round62_wrap_call_on_escapes_declaration_against_wrapper_breakout() {
+        let hostile = "function(){}})(); globalThis.escaped = 1; //";
+        let frame_js = wrap_call_on_for_frame("f1", hostile, &[]);
+        let iso_js = wrap_call_on_for_isolated_world(None, 2, hostile, &[]);
+        let iso_child_js = wrap_call_on_for_isolated_world(Some("f1"), 3, hostile, &[]);
+        for js in [&frame_js, &iso_js, &iso_child_js] {
+            assert!(
+                js.contains("eval('(' + "),
+                "must compile declaration via eval literal"
+            );
+            assert!(
+                !js.contains("return (function(){}})();"),
+                "raw declaration must not be spliced outside string literal"
+            );
+        }
+    }
 
     #[test]
     fn build_children_breaks_cyclic_parent_graphs() {

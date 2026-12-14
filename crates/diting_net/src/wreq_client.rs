@@ -836,12 +836,17 @@ impl StealthHttpClient {
             if !scripted_this_hop("sec-fetch-mode") {
                 req = req.header("sec-fetch-mode", metadata.mode);
             }
+            let redirect_crossed_site = redirects
+                .iter()
+                .any(|u| !crate::site::is_same_site(u, &current_url));
             if !scripted_this_hop("sec-fetch-site") {
                 let initiator = effective_initiator.and_then(|s| url::Url::parse(s).ok());
-                req = req.header(
-                    "sec-fetch-site",
-                    crate::site::sec_fetch_site(initiator.as_ref(), &current_url),
-                );
+                let sfs = if redirect_crossed_site {
+                    "cross-site"
+                } else {
+                    crate::site::sec_fetch_site(initiator.as_ref(), &current_url)
+                };
+                req = req.header("sec-fetch-site", sfs);
             }
             if crate::client::metadata::is_navigation(resource_type) {
                 // Chrome marks navigations with these two; the emulation
@@ -878,10 +883,11 @@ impl StealthHttpClient {
             // use navigation SameSite semantics even when a Referer is present.
             let (cookie_ctx, cookie_header) = {
                 let initiator = effective_initiator.and_then(|s| url::Url::parse(s).ok());
-                let cross_site = initiator
-                    .as_ref()
-                    .map(|i| !crate::site::is_same_site(i, &current_url))
-                    .unwrap_or(false);
+                let cross_site = redirect_crossed_site
+                    || initiator
+                        .as_ref()
+                        .map(|i| !crate::site::is_same_site(i, &current_url))
+                        .unwrap_or(false);
                 let ctx = if crate::client::metadata::is_navigation(resource_type) {
                     crate::cookies::SendContext::navigation(
                         cross_site,
@@ -916,8 +922,10 @@ impl StealthHttpClient {
                 }
             }
             let omit_cookies = cors_hop.as_ref().is_some_and(|(_, omit)| *omit);
-            if include_cookies && !omit_cookies && !cookie_header.is_empty() {
-                req = req.header("Cookie", &cookie_header);
+            if include_cookies && !omit_cookies {
+                if let Some(val) = crate::cookies::cookie_header_value(&cookie_header) {
+                    req = req.header("Cookie", val);
+                }
             }
 
             let is_nav = crate::client::metadata::is_navigation(resource_type);

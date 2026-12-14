@@ -628,10 +628,8 @@ impl HttpClient {
         let cookie_header = self
             .cookie_jar
             .get_cookie_header_for(current_url, &cookie_ctx);
-        if !cookie_header.is_empty() {
-            if let Ok(val) = HeaderValue::from_str(&cookie_header) {
-                headers.insert(diting_wire::header::COOKIE, val);
-            }
+        if let Some(val) = crate::cookies::cookie_header_value(&cookie_header) {
+            headers.insert(diting_wire::header::COOKIE, val);
         }
         for (k, v) in self.extra_headers.read().await.iter() {
             let Some(wire_k) = super::metadata::extra_header_wire_name(k, true) else {

@@ -185,6 +185,8 @@ pub enum PageOp {
     CacheDisabled {
         disabled: bool,
     },
+    /// `Network.clearBrowserCache`: clear both shared context HTTP cache and page memory cache.
+    ClearCache,
     /// `Network.setBypassServiceWorker`: bypass active Service Worker fetch interception.
     BypassServiceWorker {
         bypass: bool,

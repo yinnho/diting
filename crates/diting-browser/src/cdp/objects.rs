@@ -38,7 +38,7 @@ fn parts(spelled: &str) -> Result<(Option<i64>, Option<i64>, bool), ()> {
 /// Maximum byte length of a wire `objectId` accepted before parsing — real
 /// Chrome/Diting ids are under ~100 bytes; rejecting huge inputs up front
 /// avoids allocating multi-MB JSON parse trees on garbage handles.
-const MAX_OBJECT_ID_BYTES: usize = 1024;
+pub(super) const MAX_OBJECT_ID_BYTES: usize = 1024;
 const MAX_OBJECT_GROUPS: usize = 256;
 const MAX_OBJECTS_PER_GROUP: usize = 4096;
 const MAX_OBJECT_FRAMES: usize = 4096;

@@ -441,7 +441,10 @@ pub(crate) async fn op_sse_open_body(
                 if !last_event_id.is_empty() {
                     req = req.header("Last-Event-ID", &last_event_id);
                 }
-                if let Some(c) = cookie_header {
+                if let Some(c) = cookie_header
+                    .as_deref()
+                    .and_then(diting_net::cookies::cookie_header_value)
+                {
                     req = req.header("Cookie", c);
                 }
                 let r = tokio::select! {

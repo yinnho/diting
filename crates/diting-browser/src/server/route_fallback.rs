@@ -2,7 +2,7 @@
 //! for `/fetch`. Per-hop transport routing lives in `diting_env::routing` and
 //! `diting_net::hedge`.
 
-use super::browser::{build_browser, inject_cookies};
+use super::browser::inject_cookies;
 use crate::browser::Browser;
 use crate::FetchRequest;
 use anyhow::Result;
@@ -148,8 +148,13 @@ pub(super) async fn proxy_retry_pair(
             ));
         }
     };
-    let browser2 = build_browser(true, &req.url, req.tls_fingerprint.as_deref())
-        .map_err(|e| anyhow::anyhow!("{cause}; proxy retry failed to start: {e}"))?;
+    let browser2 = super::browser::build_browser_with_jar(
+        true,
+        &req.url,
+        req.tls_fingerprint.as_deref(),
+        req.cookies.is_empty(),
+    )
+    .map_err(|e| anyhow::anyhow!("{cause}; proxy retry failed to start: {e}"))?;
     inject_cookies(&browser2, &req.cookies, &req.url);
     let mut page2 = browser2
         .new_page()

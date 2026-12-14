@@ -28,6 +28,7 @@ pub struct SessionManager {
 }
 
 mod actor;
+pub(crate) use actor::to_cdp_cookie;
 pub(crate) mod pause_eval;
 mod persist;
 
@@ -644,21 +645,28 @@ impl SessionManager {
             }
         }
         if let Some(session) = self.sessions.get_mut(session_id) {
-            if !session.is_expired() {
+            if session.cmd_tx.is_closed() {
+                let revive = session.persistent;
+                self.close_inner(session_id, !revive);
+                if !revive {
+                    return Err(SessionError::ThreadDied("session thread died".to_string()));
+                }
+            } else if !session.is_expired() {
                 if renew {
                     session.last_active = Instant::now();
                 }
                 return Ok((session.cmd_tx.clone(), session.thread));
-            }
-            // Idle-expired on access — same policy as send(): a persistent
-            // session falls through to revival, anything else is Expired.
-            let revive = session.persistent;
-            self.close_inner(session_id, !revive);
-            if !revive {
-                return Err(SessionError::Expired(format!(
-                    "session expired: {}",
-                    session_id
-                )));
+            } else {
+                // Idle-expired on access — same policy as send(): a persistent
+                // session falls through to revival, anything else is Expired.
+                let revive = session.persistent;
+                self.close_inner(session_id, !revive);
+                if !revive {
+                    return Err(SessionError::Expired(format!(
+                        "session expired: {}",
+                        session_id
+                    )));
+                }
             }
         }
         if self.revive_session(session_id) {
@@ -751,6 +759,7 @@ impl SessionManager {
         pause_eval::terminate_execution(session_id);
         pause_eval::clear_pause_handle(session_id);
         pause_eval::clear_isolate_handle(session_id);
+        pause_eval::clear_session_worker_handles(session_id);
         self.dormant.remove(session_id);
         if let Some(session) = self.sessions.remove(session_id) {
             let (tx, _rx) = oneshot::channel();
@@ -768,6 +777,7 @@ impl SessionManager {
         pause_eval::terminate_execution(session_id);
         pause_eval::clear_pause_handle(session_id);
         pause_eval::clear_isolate_handle(session_id);
+        pause_eval::clear_session_worker_handles(session_id);
         if let Some(session) = self.sessions.remove(session_id) {
             self.snapshots.delete(session_id);
             let (tx, rx) = oneshot::channel();

@@ -5,10 +5,75 @@ use url::Url;
 mod parse;
 pub(crate) use parse::parse_http_date;
 use parse::{
-    cookie_prefix_ok, domain_matches, has_cookie_ctl, is_trustworthy_origin, normalize_same_site,
-    parse_max_age_expires, path_matches, resolve_cookie_domain,
+    cookie_prefix_ok, domain_matches, has_cookie_ctl, is_trustworthy_origin,
+    nameless_prefix_forbidden, normalize_same_site, parse_max_age_expires, path_matches,
+    resolve_cookie_domain,
 };
 pub use parse::{default_cookie_path, http_date};
+
+/// Maximum outbound `Cookie:` header length serialized by a single request
+/// (prevents a compromised subdomain from triggering permanent HTTP 431 DoS).
+const MAX_COOKIE_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum cookies accepted in a single CDP `Network.setCookies` / `Storage.setCookies` batch.
+pub const MAX_CDP_COOKIE_BATCH: usize = 4096;
+
+/// Public RFC 6265bis helper for callers (e.g. CDP `Network.getCookies`) that
+/// must enforce identical domain-match & IP-literal semantics as `CookieJar`.
+pub fn domain_matches_host(host: &str, cookie_domain: &str) -> bool {
+    domain_matches(host, cookie_domain)
+}
+
+/// Public RFC 6265bis helper matching `CookieJar`'s trustworthy-origin rules
+/// (`https://` anywhere, or `http://` on loopback).
+pub fn is_trustworthy_cookie_url(url: &Url) -> bool {
+    is_trustworthy_origin(url)
+}
+
+/// Sanitize a serialized `Cookie:` header string into a valid HTTP `HeaderValue`,
+/// dropping only individual non-ASCII pairs (e.g. UTF-8 `document.cookie` values)
+/// instead of failing the entire request or dropping valid ASCII session cookies.
+pub fn cookie_header_value(raw: &str) -> Option<diting_wire::header::HeaderValue> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.is_ascii() {
+        if let Ok(val) = diting_wire::header::HeaderValue::from_str(raw) {
+            return Some(val);
+        }
+    }
+    let filtered: String = raw
+        .split("; ")
+        .filter(|pair| {
+            !pair.is_empty()
+                && pair.is_ascii()
+                && diting_wire::header::HeaderValue::from_str(pair).is_ok()
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if filtered.is_empty() {
+        None
+    } else {
+        diting_wire::header::HeaderValue::from_str(&filtered).ok()
+    }
+}
+
+fn join_bounded_cookie_header(matching: Vec<&CookieEntry>) -> String {
+    let mut out = String::new();
+    for entry in matching {
+        let sep_len = if out.is_empty() { 0 } else { 2 };
+        let pair_len = entry.name.len() + 1 + entry.value.len();
+        if !out.is_empty() && out.len() + sep_len + pair_len > MAX_COOKIE_HEADER_BYTES {
+            break;
+        }
+        if sep_len > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(&entry.name);
+        out.push('=');
+        out.push_str(&entry.value);
+    }
+    out
+}
 
 const DEFAULT_SAME_SITE: &str = "Lax";
 /// RFC 6265bis / Chromium 104+ maximum cookie lifetime: 400 days in seconds.
@@ -51,14 +116,15 @@ fn evict_jar_to_caps(cookies: &mut HashMap<String, DomainCookies>, target_domain
             .map(|(_, dc)| dc.len())
             .sum();
         while site_after > MAX_COOKIES_PER_DOMAIN {
-            // RFC 6265bis §5.7: evict non-Secure cookies before Secure cookies
-            // so plain-HTTP floods cannot evict HTTPS session cookies.
+            // RFC 6265bis §5.7: evict non-Secure before Secure, and non-HttpOnly
+            // before HttpOnly so plain-HTTP or XSS floods cannot evict HTTPS /
+            // HttpOnly session cookies while lower-privilege cookies exist.
             let victim = cookies
                 .iter()
                 .filter(|(dom, _)| crate::site::registrable_domain(dom) == target_site)
                 .flat_map(|(dom, dc)| {
                     dc.iter()
-                        .map(move |(k, e)| (dom, k, (e.secure, e.creation_seq)))
+                        .map(move |(k, e)| (dom, k, (e.secure, e.http_only, e.creation_seq)))
                 })
                 .min_by_key(|(_, _, prio)| *prio)
                 .map(|(dom, k, _)| (dom.clone(), k.clone()));
@@ -89,7 +155,7 @@ fn evict_jar_to_caps(cookies: &mut HashMap<String, DomainCookies>, target_domain
                 .iter()
                 .flat_map(|(dom, dc)| {
                     dc.iter()
-                        .map(move |(k, e)| (dom, k, (e.secure, e.creation_seq)))
+                        .map(move |(k, e)| (dom, k, (e.secure, e.http_only, e.creation_seq)))
                 })
                 .min_by_key(|(_, _, prio)| *prio)
                 .map(|(dom, k, _)| (dom.clone(), k.clone()));
@@ -111,12 +177,13 @@ fn evict_jar_to_caps(cookies: &mut HashMap<String, DomainCookies>, target_domain
 }
 
 /// RFC 6265bis §5.7 ("Leave Secure Cookies Alone"): an untrustworthy (plain
-/// HTTP) origin must not overwrite or delete an existing unexpired `Secure`
-/// cookie with the same name whose domain and path match the incoming write.
+/// HTTP) origin must not overwrite, delete, or shadow (including via parent
+/// domain cookie tossing) an existing unexpired `Secure` cookie with the same
+/// name whose domain and path overlap the incoming write.
 fn has_conflicting_secure_cookie(
     cookies: &HashMap<String, DomainCookies>,
-    request_host: &str,
     target_domain: &str,
+    new_host_only: bool,
     name: &str,
     path: &str,
     now: u64,
@@ -129,9 +196,6 @@ fn has_conflicting_secure_cookie(
         return true;
     }
     for (dom, dc) in cookies.iter() {
-        if !domain_matches(request_host, dom) && !domain_matches(target_domain, dom) {
-            continue;
-        }
         for entry in dc.values() {
             if !entry.secure || entry.name != name {
                 continue;
@@ -139,7 +203,10 @@ fn has_conflicting_secure_cookie(
             if entry.expires.is_some_and(|exp| exp <= now) {
                 continue;
             }
-            if entry.host_only && !request_host.eq_ignore_ascii_case(dom) {
+            let domain_overlaps = dom.eq_ignore_ascii_case(target_domain)
+                || (!new_host_only && domain_matches(dom, target_domain))
+                || (!entry.host_only && domain_matches(target_domain, dom));
+            if !domain_overlaps {
                 continue;
             }
             if path_matches(path, &entry.path) || path_matches(&entry.path, path) {
@@ -367,6 +434,7 @@ impl CookieJar {
             None => return,
         };
         if (name.is_empty() && value.is_empty())
+            || nameless_prefix_forbidden(&name, &value)
             || name.len().saturating_add(value.len()) > MAX_COOKIE_PAIR_BYTES
             || has_cookie_ctl(&name)
             || has_cookie_ctl(&value)
@@ -430,9 +498,6 @@ impl CookieJar {
         if has_cookie_ctl(&path) || path.len() > MAX_COOKIE_PATH_BYTES {
             return;
         }
-        if has_cookie_ctl(&path) || path.len() > MAX_COOKIE_PATH_BYTES {
-            return;
-        }
         // RFC 6265 §5.3 step 3: Max-Age takes strict precedence over Expires
         // regardless of attribute order. Cap persistent lifetime at 400 days.
         let now_cap = std::time::SystemTime::now()
@@ -477,7 +542,14 @@ impl CookieJar {
         // Reject before storage AND before the expiry-delete branch below —
         // a prefix-violating cookie is ignored entirely, so it must not even
         // serve as a deletion of a previously-valid same-name cookie.
-        if !cookie_prefix_ok(&name, secure, trustworthy, host_only, path_attr.as_deref()) {
+        if !cookie_prefix_ok(
+            &name,
+            secure,
+            trustworthy,
+            host_only,
+            domain_attr.is_some(),
+            path_attr.as_deref(),
+        ) {
             return;
         }
 
@@ -492,12 +564,7 @@ impl CookieJar {
                 let mut cookies = self.jar_write();
                 if !trustworthy
                     && has_conflicting_secure_cookie(
-                        &cookies,
-                        &request_host,
-                        &domain,
-                        &name,
-                        &path,
-                        now,
+                        &cookies, &domain, host_only, &name, &path, now,
                     )
                 {
                     return;
@@ -548,14 +615,7 @@ impl CookieJar {
         {
             let mut cookies = self.jar_write();
             if !trustworthy
-                && has_conflicting_secure_cookie(
-                    &cookies,
-                    &request_host,
-                    &domain,
-                    &name,
-                    &path,
-                    now,
-                )
+                && has_conflicting_secure_cookie(&cookies, &domain, host_only, &name, &path, now)
             {
                 return;
             }
@@ -630,11 +690,7 @@ impl CookieJar {
         }
 
         sort_matching_cookies(&mut matching);
-        matching
-            .into_iter()
-            .map(|entry| format!("{}={}", entry.name, entry.value))
-            .collect::<Vec<_>>()
-            .join("; ")
+        join_bounded_cookie_header(matching)
     }
 
     pub fn get_cookie_header(&self, url: &Url) -> String {
@@ -674,11 +730,7 @@ impl CookieJar {
         }
 
         sort_matching_cookies(&mut matching);
-        matching
-            .into_iter()
-            .map(|entry| format!("{}={}", entry.name, entry.value))
-            .collect::<Vec<_>>()
-            .join("; ")
+        join_bounded_cookie_header(matching)
     }
 
     pub fn get_all_cookies(&self) -> Vec<CookieInfo> {
@@ -805,6 +857,11 @@ impl CookieJar {
     }
 
     pub fn set_cookies_from_cdp(&self, cookies: Vec<CookieInfo>) {
+        let _ = self.set_cookies_from_cdp_checked(cookies);
+    }
+
+    /// Validated CDP/seed batch insert returning the number of accepted cookies.
+    pub fn set_cookies_from_cdp_checked(&self, cookies: Vec<CookieInfo>) -> usize {
         // Seeded state (import/curl, account revival): no response URL rode
         // these in, but the ring still owes the reader the login-state
         // baseline — when each cookie appeared.
@@ -814,40 +871,62 @@ impl CookieJar {
             .unwrap_or(0.0);
         let max_exp_f64 = now_f64 + MAX_COOKIE_LIFETIME_SECS as f64;
         let max_exp_u64 = max_exp_f64.floor() as u64;
-        let mut seeded: Vec<CookieEntry> = Vec::with_capacity(cookies.len());
+        let mut seeded: Vec<CookieEntry> =
+            Vec::with_capacity(cookies.len().min(MAX_CDP_COOKIE_BATCH));
+        let mut touched_domains = std::collections::HashSet::new();
         {
             let mut jar = self.jar_write();
-            for cookie in cookies {
+            for mut cookie in cookies.into_iter().take(MAX_CDP_COOKIE_BATCH) {
                 let norm_domain = cookie
                     .domain
                     .trim()
                     .trim_start_matches('.')
                     .to_ascii_lowercase();
+                if cookie.path.is_empty() {
+                    cookie.path = "/".to_string();
+                }
                 if norm_domain.is_empty()
                     || crate::site::is_known_public_suffix(&norm_domain)
                     || (cookie.name.is_empty() && cookie.value.is_empty())
+                    || nameless_prefix_forbidden(&cookie.name, &cookie.value)
                     || cookie.name.len().saturating_add(cookie.value.len()) > MAX_COOKIE_PAIR_BYTES
                     || cookie.path.len() > MAX_COOKIE_PATH_BYTES
+                    || !cookie.path.starts_with('/')
                     || has_cookie_ctl(&cookie.name)
                     || has_cookie_ctl(&cookie.value)
                     || has_cookie_ctl(&cookie.path)
                     || has_cookie_ctl(&norm_domain)
+                    || has_cookie_ctl(&cookie.same_site)
                     || cookie.name.contains(';')
                     || cookie.name.contains('=')
+                    || cookie.name.bytes().any(|b| b.is_ascii_whitespace())
                     || cookie.value.contains(';')
                     || cookie.path.contains(';')
                     || norm_domain.contains(';')
+                    || cookie.same_site.contains(';')
                 {
                     continue;
                 }
+                let lower_name = cookie.name.to_ascii_lowercase();
                 let host_only = cookie
                     .host_only
-                    .unwrap_or_else(|| cookie.name.starts_with("__Host-"));
-                let same_site = if cookie.same_site.is_empty() {
+                    .unwrap_or_else(|| lower_name.starts_with("__host-"));
+                if lower_name.starts_with("__secure-") && !cookie.secure {
+                    continue;
+                }
+                if lower_name.starts_with("__host-")
+                    && (!cookie.secure || cookie.path != "/" || !host_only)
+                {
+                    continue;
+                }
+                let same_site = if cookie.same_site.trim().is_empty() {
                     DEFAULT_SAME_SITE.to_string()
                 } else {
-                    cookie.same_site
+                    normalize_same_site(&cookie.same_site)
                 };
+                if same_site == "None" && !cookie.secure {
+                    continue;
+                }
                 let (expires, expires_f64) = match cookie.expires_f64 {
                     Some(ef) if ef.is_finite() && ef > 0.0 => {
                         let clamped = ef.min(max_exp_f64);
@@ -891,13 +970,18 @@ impl CookieJar {
                 jar.entry(norm_domain.clone())
                     .or_default()
                     .insert((cookie.name.clone(), cookie.path.clone()), entry.clone());
-                evict_jar_to_caps(&mut jar, &norm_domain);
+                touched_domains.insert(norm_domain);
                 seeded.push(entry);
             }
+            for dom in &touched_domains {
+                evict_jar_to_caps(&mut jar, dom);
+            }
         }
+        let accepted = seeded.len();
         for entry in seeded {
             self.record_trace("import", "", &entry, false);
         }
+        accepted
     }
 
     pub fn get_js_visible_cookies(&self, url: &Url) -> String {
@@ -955,6 +1039,7 @@ impl CookieJar {
             None => return,
         };
         if (name.is_empty() && value.is_empty())
+            || nameless_prefix_forbidden(&name, &value)
             || name.len().saturating_add(value.len()) > MAX_COOKIE_PAIR_BYTES
             || has_cookie_ctl(&name)
             || has_cookie_ctl(&value)
@@ -1044,7 +1129,14 @@ impl CookieJar {
 
         // Same prefix rules on the document.cookie write path (#67) —
         // otherwise page JS could just mint a __Host- cookie itself.
-        if !cookie_prefix_ok(&name, secure, trustworthy, host_only, path_attr.as_deref()) {
+        if !cookie_prefix_ok(
+            &name,
+            secure,
+            trustworthy,
+            host_only,
+            domain_attr.is_some(),
+            path_attr.as_deref(),
+        ) {
             return;
         }
 
@@ -1071,12 +1163,7 @@ impl CookieJar {
                 }
                 if !trustworthy
                     && has_conflicting_secure_cookie(
-                        &cookies,
-                        &request_host,
-                        &domain,
-                        &name,
-                        &path,
-                        now,
+                        &cookies, &domain, host_only, &name, &path, now,
                     )
                 {
                     return;
@@ -1127,14 +1214,7 @@ impl CookieJar {
         {
             let mut cookies = self.jar_write();
             if !trustworthy
-                && has_conflicting_secure_cookie(
-                    &cookies,
-                    &request_host,
-                    &domain,
-                    &name,
-                    &path,
-                    now,
-                )
+                && has_conflicting_secure_cookie(&cookies, &domain, host_only, &name, &path, now)
             {
                 return;
             }
@@ -1165,11 +1245,9 @@ impl CookieJar {
                 domain_cookies.retain(|_k, e| !(e.name == name && matches_path(&e.path)));
             }
         } else {
-            let domains_to_try = [
-                domain.to_string(),
-                format!(".{}", domain.trim_start_matches('.')),
-                domain.trim_start_matches('.').to_string(),
-            ];
+            let norm = domain.trim().to_ascii_lowercase();
+            let stripped = norm.trim_start_matches('.');
+            let domains_to_try = [norm.clone(), format!(".{stripped}"), stripped.to_string()];
             for d in &domains_to_try {
                 if let Some(domain_cookies) = cookies.get_mut(d.as_str()) {
                     domain_cookies.retain(|_k, e| !(e.name == name && matches_path(&e.path)));

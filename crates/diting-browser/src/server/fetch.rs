@@ -3,7 +3,7 @@
 //! [`super::fetch_documents`] (PDF/DOCX bytes → text), [`super::fetch_facts`]
 //! (media / layout / resources facts), [`super::route_fallback`] (route seams).
 
-use super::browser::{build_browser, inject_cookies, run_on_local_runtime};
+use super::browser::{inject_cookies, run_on_local_runtime};
 use super::challenge::{maybe_bypass_byte_waf, maybe_bypass_challenge, ride_out_challenges};
 use super::fetch_documents::{binary_document_text, embedded_documents_text};
 use super::fetch_facts::{
@@ -109,7 +109,8 @@ pub(crate) fn fetch_url_text_with_cookies(
     let cookies = cookies.to_vec(); // Clone so the closure owns the data.
     run_on_local_runtime(move |_rt| {
         Box::pin(async move {
-            let browser = build_browser(use_proxy, &url, None)?;
+            let browser =
+                super::browser::build_browser_with_jar(use_proxy, &url, None, cookies.is_empty())?;
             if !cookies.is_empty() {
                 inject_cookies(&browser, &cookies, &url);
             }
@@ -247,7 +248,12 @@ async fn navigate_with_recovery(
     prefetched: Option<diting::diting_net::Response>,
 ) -> Result<(Page, Browser, bool)> {
     let mut direct_leg = navigation_uses_direct(&req.url, req.use_proxy, proxy_configured);
-    let mut browser = build_browser(req.use_proxy, &req.url, req.tls_fingerprint.as_deref())?;
+    let mut browser = super::browser::build_browser_with_jar(
+        req.use_proxy,
+        &req.url,
+        req.tls_fingerprint.as_deref(),
+        req.cookies.is_empty(),
+    )?;
     inject_cookies(&browser, &req.cookies, &req.url);
     let mut page = browser.new_page().await?;
     if let Some(resp) = prefetched {
@@ -891,7 +897,12 @@ pub fn do_click(req: ClickRequest) -> Result<ClickResponse> {
     run_on_local_runtime(move |_rt| {
         Box::pin(async move {
             crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
-            let browser = build_browser(req.use_proxy, &req.url, req.tls_fingerprint.as_deref())?;
+            let browser = super::browser::build_browser_with_jar(
+                req.use_proxy,
+                &req.url,
+                req.tls_fingerprint.as_deref(),
+                req.cookies.is_empty(),
+            )?;
             inject_cookies(&browser, &req.cookies, &req.url);
             let mut page = browser.new_page().await?;
             page.goto(&req.url).await?;
@@ -939,7 +950,12 @@ pub fn do_eval(req: EvalRequest) -> Result<EvalResponse> {
     run_on_local_runtime(move |_rt| {
         Box::pin(async move {
             crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
-            let browser = build_browser(req.use_proxy, &req.url, req.tls_fingerprint.as_deref())?;
+            let browser = super::browser::build_browser_with_jar(
+                req.use_proxy,
+                &req.url,
+                req.tls_fingerprint.as_deref(),
+                req.cookies.is_empty(),
+            )?;
             inject_cookies(&browser, &req.cookies, &req.url);
             let mut page = browser.new_page().await?;
             page.goto(&req.url).await?;

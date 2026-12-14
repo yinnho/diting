@@ -17,6 +17,20 @@ use super::super::state::{
 };
 use super::SessionManager;
 
+const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DORMANT_SESSIONS: usize = 256;
+
+fn storage_matches_cookie_origin(cookies: &Value, storage: &Value) -> bool {
+    let cookie_origin = cookies["url"].as_str().and_then(crate::account::url_origin);
+    let storage_origin = storage["url"].as_str().and_then(crate::account::url_origin);
+    cookie_origin == storage_origin
+}
+
+fn snapshot_age_valid(saved_at: i64) -> bool {
+    let age = (crate::now_secs() as i64).saturating_sub(saved_at);
+    (-300..=SNAPSHOT_MAX_AGE_SECS).contains(&age)
+}
+
 impl SessionManager {
     /// Read the full login state back from the live session and hand it to
     /// the snapshot store. Best-effort: any read failure just skips the
@@ -97,12 +111,21 @@ impl SessionManager {
                     .collect()
             })
             .unwrap_or_default();
+        let (local_storage, session_storage) = if storage_matches_cookie_origin(&cookies, &storage)
+        {
+            (
+                storage["local_storage"].clone(),
+                storage["session_storage"].clone(),
+            )
+        } else {
+            (serde_json::json!({}), serde_json::json!({}))
+        };
         Some(serde_json::json!({
             "version": 1,
             "url": cookies["url"].as_str().unwrap_or("about:blank"),
             "cookies": cookie_list,
-            "local_storage": storage["local_storage"],
-            "session_storage": storage["session_storage"],
+            "local_storage": local_storage,
+            "session_storage": session_storage,
             "viewport": viewport.flatten().map(|(w, h, mobile)| serde_json::json!(
                 {"width": w as u32, "height": h as u32, "mobile": mobile}
             )).unwrap_or(Value::Null),
@@ -122,8 +145,7 @@ impl SessionManager {
         let Some((text, saved_at)) = self.snapshots.load(session_id) else {
             return false;
         };
-        let age = (crate::now_secs() as i64) - saved_at;
-        if age > SNAPSHOT_MAX_AGE_SECS {
+        if text.len() > MAX_SNAPSHOT_BYTES || !snapshot_age_valid(saved_at) {
             self.snapshots.delete(session_id);
             return false;
         }
@@ -295,6 +317,9 @@ impl SessionManager {
                 let mut restored = 0usize;
                 let mut skipped_keepalive = 0usize;
                 for id in ids {
+                    if self.dormant.len() >= MAX_DORMANT_SESSIONS {
+                        break;
+                    }
                     if mode == EagerRestoreMode::SkipKeepalive {
                         let is_keepalive = self
                             .snapshots
@@ -334,8 +359,7 @@ impl SessionManager {
         let Some((text, saved_at)) = self.snapshots.load(session_id) else {
             return false;
         };
-        let age = (crate::now_secs() as i64) - saved_at;
-        if age > SNAPSHOT_MAX_AGE_SECS {
+        if text.len() > MAX_SNAPSHOT_BYTES || !snapshot_age_valid(saved_at) {
             self.snapshots.delete(session_id);
             return false;
         }
@@ -465,8 +489,14 @@ impl SessionManager {
                     .collect()
             })
             .unwrap_or_default();
-        let ls = storage["local_storage"].clone();
-        let ss = storage["session_storage"].clone();
+        let (ls, ss) = if storage_matches_cookie_origin(&cookies, &storage) {
+            (
+                storage["local_storage"].clone(),
+                storage["session_storage"].clone(),
+            )
+        } else {
+            (serde_json::json!({}), serde_json::json!({}))
+        };
         let injected = if ls.as_object().is_none_or(|m| m.is_empty())
             && ss.as_object().is_none_or(|m| m.is_empty())
         {
@@ -633,12 +663,20 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
                 .collect()
         })
         .unwrap_or_default();
+    let (local_storage, session_storage) = if storage_matches_cookie_origin(&cookies, &storage) {
+        (
+            storage["local_storage"].clone(),
+            storage["session_storage"].clone(),
+        )
+    } else {
+        (serde_json::json!({}), serde_json::json!({}))
+    };
     let mut state = serde_json::json!({
         "version": 1,
         "url": cookies["url"].as_str().unwrap_or("about:blank"),
         "cookies": cookie_list,
-        "local_storage": storage["local_storage"],
-        "session_storage": storage["session_storage"],
+        "local_storage": local_storage,
+        "session_storage": session_storage,
         "viewport": viewport.flatten().map(|(w, h, mobile)| serde_json::json!(
             {"width": w as u32, "height": h as u32, "mobile": mobile}
         )).unwrap_or(Value::Null),
@@ -650,10 +688,24 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
         "keepalive": keepalive,
         "ttl_secs": ttl,
     });
+    if state.to_string().len() > MAX_SNAPSHOT_BYTES {
+        tracing::warn!(
+            session = session_id,
+            "skipping oversized login-state snapshot (> {MAX_SNAPSHOT_BYTES} bytes)"
+        );
+        return;
+    }
 
     match account {
         Some((owner, name)) => {
-            if let Err(e) = crate::store::mutate_account(&owner, &name, |rec| {
+            let still_live = {
+                let mgr = super::SESSIONS.lock().await;
+                mgr.sessions.contains_key(session_id)
+            };
+            if !still_live {
+                return;
+            }
+            if let Err(e) = crate::store::mutate_account_if_exists(&owner, &name, |rec| {
                 if rec.get("verify").is_some_and(|v| v.is_object()) {
                     state["verify"] = rec["verify"].clone();
                 }
@@ -668,6 +720,9 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
         None if persistent => {
             state["persistent"] = serde_json::json!(true);
             let serialized = state.to_string();
+            if serialized.len() > MAX_SNAPSHOT_BYTES {
+                return;
+            }
             let mgr = super::SESSIONS.lock().await;
             // The RPCs ran unlocked: if the session was closed meanwhile its
             // snapshot was deleted on purpose — don't resurrect it.

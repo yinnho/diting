@@ -11,18 +11,6 @@ use url::Url;
 use super::super::super::commands::CdpCookieOp;
 use super::SessionActor;
 
-fn domain_matches(host: &str, cookie_domain: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    let cd = cookie_domain.trim_start_matches('.').to_ascii_lowercase();
-    if cd.is_empty() {
-        return false;
-    }
-    if host == cd {
-        return true;
-    }
-    host.ends_with(&format!(".{cd}"))
-}
-
 fn path_matches(req_path: &str, cookie_path: &str) -> bool {
     if cookie_path.is_empty() || cookie_path == "/" {
         return true;
@@ -37,31 +25,25 @@ fn path_matches(req_path: &str, cookie_path: &str) -> bool {
     false
 }
 
-fn is_trustworthy_cookie_url(url: &Url) -> bool {
-    if url.scheme() == "https" {
-        return true;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    h == "localhost" || h.ends_with(".localhost") || h == "127.0.0.1" || h == "[::1]" || h == "::1"
-}
-
 fn cookie_matches_url(cookie: &CookieInfo, url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    if !domain_matches(host, &cookie.domain) {
+    let cd = cookie.domain.trim_start_matches('.');
+    if cookie.host_only == Some(true) {
+        if !host.eq_ignore_ascii_case(cd) {
+            return false;
+        }
+    } else if !diting::diting_net::cookies::domain_matches_host(host, &cookie.domain) {
         return false;
     }
-    if cookie.secure && !is_trustworthy_cookie_url(url) {
+    if cookie.secure && !diting::diting_net::cookies::is_trustworthy_cookie_url(url) {
         return false;
     }
     path_matches(url.path(), &cookie.path)
 }
 
-fn to_cdp_cookie(c: &CookieInfo) -> Value {
+pub(crate) fn to_cdp_cookie(c: &CookieInfo) -> Value {
     let (expires, session) = match c.expires_f64 {
         Some(ts) if ts.is_finite() && ts > 0.0 => (ts, false),
         _ => match c.expires {
@@ -99,12 +81,19 @@ fn apply_cookies(
     jar: &diting::diting_net::CookieJar,
     cookies: Vec<CookieInfo>,
     fallback_url: &str,
-) {
+) -> usize {
     let now = now_f64();
     let max_exp = now + diting::diting_net::cookies::MAX_COOKIE_LIFETIME_SECS as f64;
     let parsed_fallback = Url::parse(fallback_url).ok();
-    let mut to_set = Vec::with_capacity(cookies.len());
-    for mut c in cookies {
+    let cap = cookies
+        .len()
+        .min(diting::diting_net::cookies::MAX_CDP_COOKIE_BATCH);
+    let mut to_set = Vec::with_capacity(cap);
+    let mut deleted = 0usize;
+    for mut c in cookies
+        .into_iter()
+        .take(diting::diting_net::cookies::MAX_CDP_COOKIE_BATCH)
+    {
         if c.domain.is_empty() {
             if let Some(host) = parsed_fallback.as_ref().and_then(|u| u.host_str()) {
                 c.domain = host.to_ascii_lowercase();
@@ -121,7 +110,11 @@ fn apply_cookies(
             .or_else(|| c.expires.map(|e| e as f64));
         if let Some(exp) = effective_exp {
             if exp > 0.0 && exp <= now {
-                jar.delete_cookies_filtered(&c.name, &c.domain, Some(&c.path));
+                // Never wildcard-delete across all origins when domain is missing.
+                if !c.domain.is_empty() {
+                    jar.delete_cookies_filtered(&c.name, &c.domain, Some(&c.path));
+                    deleted += 1;
+                }
                 continue;
             }
             if exp > max_exp {
@@ -131,9 +124,12 @@ fn apply_cookies(
         }
         to_set.push(c);
     }
-    if !to_set.is_empty() {
-        jar.set_cookies_from_cdp(to_set);
-    }
+    let set_count = if !to_set.is_empty() {
+        jar.set_cookies_from_cdp_checked(to_set)
+    } else {
+        0
+    };
+    set_count + deleted
 }
 
 impl SessionActor {
@@ -150,17 +146,12 @@ impl SessionActor {
                 let filtered: Vec<Value> = if all {
                     cookies.iter().map(to_cdp_cookie).collect()
                 } else {
-                    let explicit_urls = urls.is_some();
                     let filter_urls: Vec<Url> = match urls {
                         Some(list) => list.iter().filter_map(|u| Url::parse(u).ok()).collect(),
                         None => Url::parse(&current_url).into_iter().collect(),
                     };
                     if filter_urls.is_empty() {
-                        if explicit_urls {
-                            Vec::new()
-                        } else {
-                            cookies.iter().map(to_cdp_cookie).collect()
-                        }
+                        Vec::new()
                     } else {
                         cookies
                             .iter()
@@ -172,11 +163,11 @@ impl SessionActor {
                 Ok(json!({ "cookies": filtered }))
             }
             CdpCookieOp::SetOne(cookie) => {
-                apply_cookies(jar, vec![cookie], &current_url);
-                Ok(json!({ "success": true }))
+                let ok = apply_cookies(jar, vec![cookie], &current_url) > 0;
+                Ok(json!({ "success": ok }))
             }
             CdpCookieOp::SetMany(cookies) => {
-                apply_cookies(jar, cookies, &current_url);
+                let _ = apply_cookies(jar, cookies, &current_url);
                 Ok(json!({}))
             }
             CdpCookieOp::Delete {
@@ -186,15 +177,21 @@ impl SessionActor {
                 path,
             } => {
                 let resolved_domain = domain
-                    .filter(|d| !d.is_empty())
+                    .filter(|d| !d.trim().is_empty())
                     .or_else(|| {
                         url.as_deref()
                             .and_then(|u| Url::parse(u).ok())
                             .and_then(|u| u.host_str().map(str::to_string))
                     })
-                    .unwrap_or_default();
-                let resolved_path = path.filter(|p| !p.is_empty());
-                jar.delete_cookies_filtered(&name, &resolved_domain, resolved_path.as_deref());
+                    .or_else(|| {
+                        Url::parse(&current_url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string))
+                    });
+                if let Some(dom) = resolved_domain.filter(|d| !d.is_empty()) {
+                    let resolved_path = path.filter(|p| !p.is_empty());
+                    jar.delete_cookies_filtered(&name, &dom, resolved_path.as_deref());
+                }
                 Ok(json!({}))
             }
             CdpCookieOp::Clear => {
@@ -209,6 +206,7 @@ impl SessionActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diting::diting_net::cookies::is_trustworthy_cookie_url;
 
     #[test]
     fn trustworthy_cookie_url_covers_ipv6_and_subdomain_localhost() {
@@ -224,5 +222,73 @@ mod tests {
         assert!(!is_trustworthy_cookie_url(
             &Url::parse("http://example.com/").unwrap()
         ));
+        assert!(!is_trustworthy_cookie_url(
+            &Url::parse("ftp://localhost/").unwrap()
+        ));
+    }
+
+    #[test]
+    fn round62_cdp_cookies_enforces_host_only_ip_and_no_wildcard_delete() {
+        let host_only_cookie = CookieInfo {
+            name: "__Host-sid".into(),
+            value: "secret".into(),
+            domain: "example.com".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            same_site: "Lax".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: Some(true),
+        };
+        assert!(cookie_matches_url(
+            &host_only_cookie,
+            &Url::parse("https://example.com/").unwrap()
+        ));
+        assert!(
+            !cookie_matches_url(
+                &host_only_cookie,
+                &Url::parse("https://sub.example.com/").unwrap()
+            ),
+            "host-only cookie must not match subdomain"
+        );
+
+        let ip_cookie = CookieInfo {
+            name: "ip".into(),
+            value: "1".into(),
+            domain: "168.1.100".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: Some(false),
+        };
+        assert!(!cookie_matches_url(
+            &ip_cookie,
+            &Url::parse("http://10.168.1.100/").unwrap()
+        ));
+
+        let jar = diting::diting_net::CookieJar::new();
+        assert_eq!(
+            apply_cookies(&jar, vec![host_only_cookie.clone()], "about:blank"),
+            1
+        );
+        // Expired cookie with empty domain on about:blank must NOT wildcard-delete example.com.
+        let expired_blank = CookieInfo {
+            name: "__Host-sid".into(),
+            value: String::new(),
+            domain: String::new(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: String::new(),
+            expires: Some(1),
+            expires_f64: Some(1.0),
+            host_only: None,
+        };
+        assert_eq!(apply_cookies(&jar, vec![expired_blank], "about:blank"), 0);
+        assert_eq!(jar.get_all_cookies().len(), 1);
     }
 }

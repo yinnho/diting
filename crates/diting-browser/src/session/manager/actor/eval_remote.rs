@@ -26,6 +26,22 @@ pub(super) struct PendingAwait {
     reply: RemoteReply,
 }
 
+/// Pure-Rust validator matching `JsRuntime::call_argument_code` (`eval_code.rs`):
+/// accepts only CDP `UnserializableValue` literals (`NaN`, `Infinity`, `-Infinity`,
+/// `-0`, or signed decimal BigInt `^-?[0-9]{1,1024}n$`) without ever executing JS.
+fn is_valid_unserializable_value(text: &str) -> bool {
+    if matches!(text, "NaN" | "Infinity" | "-Infinity" | "-0") {
+        return true;
+    }
+    if let Some(body) = text.strip_suffix('n') {
+        let digits = body.strip_prefix('-').unwrap_or(body);
+        return !digits.is_empty()
+            && digits.len() <= 1024
+            && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 const ATTACH_AWAIT_FN: &str = "function(id) {\
     var m = globalThis.__diting_pa || (globalThis.__diting_pa = Object.create(null));\
     var s = { d: false, ok: false, v: undefined };\
@@ -70,6 +86,18 @@ impl SessionActor {
             let settled = finalize_outcome(js, outcome, return_by_value);
             return Some((settled, reply));
         };
+        const MAX_PENDING_AWAITS: usize = 64;
+        if self.pending_awaits.len() >= MAX_PENDING_AWAITS {
+            if let Some(js) = self.page.inner.js.as_mut() {
+                js.release_object(&promise_oid);
+            }
+            return Some((
+                Err(format!(
+                    "too many concurrent pending async evaluations (cap {MAX_PENDING_AWAITS})"
+                )),
+                reply,
+            ));
+        }
         let await_id = self.next_await_id;
         self.next_await_id += 1;
         let realm_id = {
@@ -115,18 +143,9 @@ impl SessionActor {
             &mut self.console_subs,
         );
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
-        const MAX_PENDING_AWAITS: usize = 64;
-        if self.pending_awaits.len() >= MAX_PENDING_AWAITS {
-            return Some((
-                Err(format!(
-                    "too many concurrent pending async evaluations (cap {MAX_PENDING_AWAITS})"
-                )),
-                reply,
-            ));
-        }
         let now0 = Instant::now();
         let deadline = now0
-            .checked_add(Duration::from_millis(timeout_ms.min(86_400_000)))
+            .checked_add(Duration::from_millis(timeout_ms.min(300_000)))
             .unwrap_or(now0);
         self.pending_awaits.push(PendingAwait {
             id: await_id,
@@ -276,7 +295,7 @@ impl SessionActor {
             let _ = reply.send(Err(err));
             return;
         }
-        let timeout = timeout_ms.unwrap_or(30_000);
+        let timeout = timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
         let raw = {
             let Some(js) = self.page.inner.js.as_mut() else {
                 let _ = reply.send(Err("page has no JS runtime".to_string()));
@@ -341,7 +360,7 @@ impl SessionActor {
             let _ = reply.send(Err("page has no JS runtime".to_string()));
             return;
         }
-        let timeout = timeout_ms.unwrap_or(30_000);
+        let timeout = timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
         let raw = {
             let Some(js) = self.page.inner.js.as_mut() else {
                 let _ = reply.send(Err("page has no JS runtime".to_string()));
@@ -366,21 +385,7 @@ impl SessionActor {
                         if let Some(text) =
                             argument.get("unserializableValue").and_then(Value::as_str)
                         {
-                            let outcome = js
-                                .evaluate_remote_outcome(
-                                    text,
-                                    false,
-                                    false,
-                                    timeout,
-                                    None,
-                                    EvalInput::Script,
-                                )
-                                .await;
-                            let bad = match outcome {
-                                Err(_) => true,
-                                Ok(outcome) => outcome.exception.is_some(),
-                            };
-                            if bad {
+                            if !is_valid_unserializable_value(text) {
                                 dead = Some(BAD_CALL_ARGUMENT.to_string());
                                 break;
                             }
@@ -588,4 +593,41 @@ fn settle_by_value(js: &mut JsRuntime, outcome: &mut EvalOutcome) -> Result<(), 
         unserializable_value: None,
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round62_unserializable_value_validator_rejects_arbitrary_js() {
+        for ok in [
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "-0",
+            "0n",
+            "42n",
+            "-99999999999999999999n",
+        ] {
+            assert!(is_valid_unserializable_value(ok), "expected valid: {ok}");
+        }
+        let oversized_bigint = format!("{}n", "9".repeat(1025));
+        for bad in [
+            "",
+            "bogus",
+            "1 + 1",
+            "globalThis.pwned = 1",
+            "while(1){}",
+            "+1n",
+            "1.5n",
+            "0x10n",
+            &oversized_bigint,
+        ] {
+            assert!(
+                !is_valid_unserializable_value(bad),
+                "expected invalid: {bad}"
+            );
+        }
+    }
 }

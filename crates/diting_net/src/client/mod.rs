@@ -816,17 +816,20 @@ impl HttpClient {
                 HeaderName::from_static("sec-fetch-mode"),
                 HeaderValue::from_static(fetch_mode),
             );
-            // Per-hop against the ORIGINAL initiator (the whole chain keeps
-            // the request's initiator): same-origin / same-site (registrable
-            // domain, so sibling subdomains are same-site) / cross-site /
-            // none (no referring document).
+            // Per-hop against the ORIGINAL initiator AND any intermediate
+            // redirect hops: if any hop in the chain crossed sites, degrade
+            // `sec-fetch-site` and SameSite context to cross-site.
+            let redirect_crossed_site = redirects
+                .iter()
+                .any(|u| !crate::site::is_same_site(u, &current_url));
+            let sfs = if redirect_crossed_site {
+                "cross-site"
+            } else {
+                crate::site::sec_fetch_site(initiator.as_ref(), &current_url)
+            };
             headers.insert(
                 HeaderName::from_static("sec-fetch-site"),
-                HeaderValue::from_str(crate::site::sec_fetch_site(
-                    initiator.as_ref(),
-                    &current_url,
-                ))
-                .unwrap(),
+                HeaderValue::from_str(sfs).unwrap(),
             );
             if is_navigation {
                 headers.insert(
@@ -873,10 +876,11 @@ impl HttpClient {
             // (no initiator = address-bar navigation, never cross-site);
             // navigations may ride Lax cookies cross-site with a safe
             // method, subresources never do.
-            let cross_site = initiator
-                .as_ref()
-                .map(|i| !crate::site::is_same_site(i, &current_url))
-                .unwrap_or(false);
+            let cross_site = redirect_crossed_site
+                || initiator
+                    .as_ref()
+                    .map(|i| !crate::site::is_same_site(i, &current_url))
+                    .unwrap_or(false);
             let cookie_ctx = if is_navigation {
                 crate::cookies::SendContext::navigation(
                     cross_site,
@@ -919,29 +923,8 @@ impl HttpClient {
                 cookie_header.split("; ").filter(|s| !s.is_empty()).count(),
                 cookie_header.len(),
             );
-            if !cookie_header.is_empty() {
-                match HeaderValue::from_str(&cookie_header) {
-                    Ok(val) => {
-                        headers.insert(diting_wire::header::COOKIE, val);
-                    }
-                    Err(_) => {
-                        let filtered: String = cookie_header
-                            .split("; ")
-                            .filter(|pair| HeaderValue::from_str(pair).is_ok())
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        if !filtered.is_empty() {
-                            if let Ok(val) = HeaderValue::from_str(&filtered) {
-                                headers.insert(diting_wire::header::COOKIE, val);
-                            }
-                        }
-                        tracing::debug!(
-                            "Cookie header invalid chars, filtered {} -> {} bytes",
-                            cookie_header.len(),
-                            filtered.len(),
-                        );
-                    }
-                }
+            if let Some(val) = crate::cookies::cookie_header_value(&cookie_header) {
+                headers.insert(diting_wire::header::COOKIE, val);
             }
 
             for (k, v) in self.extra_headers.read().await.iter() {

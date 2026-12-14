@@ -439,7 +439,9 @@ pub(super) async fn handle(
             let mut specs = Vec::with_capacity(paths.len());
             for raw_path in paths {
                 let path = std::path::Path::new(raw_path);
-                let file = std::fs::File::open(path)
+                let canon = super::drag_extra::check_host_file_read_allowed(path, false)
+                    .map_err(Failure::from)?;
+                let file = std::fs::File::open(&canon)
                     .map_err(|e| Failure::from(format!("Failed to read file {raw_path}: {e}")))?;
                 let meta = file
                     .metadata()

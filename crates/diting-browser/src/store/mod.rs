@@ -210,7 +210,41 @@ fn now() -> i64 {
 impl Store {
     fn open(path: &std::path::Path) -> Result<Store, String> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+            if !dir.as_os_str().is_empty() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+                    if !dir.exists() {
+                        std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o700)
+                            .create(dir)
+                            .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+                    }
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+                #[cfg(not(unix))]
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing symlink store path: {}", path.display()));
+                }
+            } else {
+                // Pre-create with 0600 + O_NOFOLLOW so plaintext session cookies/tokens
+                // are never created world-readable before chmod runs.
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path);
+            }
         }
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
         let _: String = conn
@@ -598,6 +632,22 @@ impl Store {
     /// lock holds rolls back whatever a concurrent writer (the per-command
     /// cookie write-back, a persona draw, a verify teach) persisted in
     /// between. Must not call back into the store (non-reentrant lock).
+    fn mutate_account_if_exists<T>(
+        &self,
+        owner: &str,
+        name: &str,
+        f: impl FnOnce(&mut serde_json::Value) -> T,
+    ) -> Result<Option<T>, String> {
+        let Some((text, _)) = self.load_account(owner, name)? else {
+            return Ok(None);
+        };
+        let mut record = serde_json::from_str::<serde_json::Value>(&text)
+            .unwrap_or_else(|_| serde_json::json!({"version": 1}));
+        let out = f(&mut record);
+        self.save_account(owner, name, &record.to_string())?;
+        Ok(Some(out))
+    }
+
     fn mutate_account<T>(
         &self,
         owner: &str,
@@ -812,6 +862,16 @@ pub fn mutate_account<T>(
     f: impl FnOnce(&mut serde_json::Value) -> T,
 ) -> Result<T, String> {
     with_store(|st| st.mutate_account(&norm_owner(owner), name, f))
+}
+
+/// Like [`mutate_account`], but never resurrects an account row that was
+/// deleted while background session write-back RPCs were in flight.
+pub fn mutate_account_if_exists<T>(
+    owner: &str,
+    name: &str,
+    f: impl FnOnce(&mut serde_json::Value) -> T,
+) -> Result<Option<T>, String> {
+    with_store(|st| st.mutate_account_if_exists(&norm_owner(owner), name, f))
 }
 
 pub fn list_accounts(owner: &str) -> Vec<crate::account::AccountSummary> {

@@ -169,6 +169,7 @@ struct WsConnectJob {
     requested_protocols: Vec<String>,
     cookie_jar: Option<Arc<diting_net::cookies::CookieJar>>,
     translated_url: Option<url::Url>,
+    cross_site: bool,
 }
 
 enum WsStream {
@@ -605,11 +606,13 @@ impl WsConnectJob {
             let (ws, resp) = tokio_tungstenite::client_async(self.request.clone(), stream)
                 .await
                 .map_err(|e| format!("WebSocket handshake failed: {e}"))?;
-            // Persist Set-Cookie headers from the 101 opening handshake.
+            // Persist Set-Cookie headers from the 101 opening handshake under
+            // the same subresource SameSite context as the outbound upgrade.
             if let (Some(jar), Some(turl)) = (&self.cookie_jar, &self.translated_url) {
+                let send_ctx = diting_net::cookies::SendContext::subresource(self.cross_site);
                 for val in resp.headers().get_all("set-cookie") {
                     if let Ok(s) = val.to_str() {
-                        jar.set_cookie(s, turl);
+                        jar.set_cookie_in_context(s, turl, &send_ctx, "http");
                     }
                 }
             }
@@ -903,10 +906,11 @@ pub(crate) async fn op_ws_open_body(
         (
             gs.http_client.clone(),
             gs.cookie_jar.clone(),
-            translated_cookie_header(&parsed, &doc_url, &gs.cookie_jar),
+            translated_cookie_header_and_site(&parsed, &doc_url, &gs.cookie_jar),
             origin_of(&doc_url),
         )
     };
+    let (cookie_header, ws_cross_site) = cookie_header;
     // The client's UA/header state lives in tokio RwLocks; await them outside
     // any JsState borrow. The language follows the route like the HTTP legs:
     // a handshake through the proxy tunnel or to a variant-table domain
@@ -966,8 +970,10 @@ pub(crate) async fn op_ws_open_body(
     if !accept_language.is_empty() {
         builder = builder.header("Accept-Language", accept_language);
     }
-    if !cookie_header.is_empty() {
-        builder = builder.header("Cookie", cookie_header.clone());
+    if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_header) {
+        if let Ok(s) = cookie_val.to_str() {
+            builder = builder.header("Cookie", s);
+        }
     }
     if !protocols.is_empty() {
         builder = builder.header("Sec-WebSocket-Protocol", protocols.join(", "));
@@ -1008,6 +1014,7 @@ pub(crate) async fn op_ws_open_body(
         requested_protocols: protocols,
         cookie_jar,
         translated_url: translate_ws_url(&parsed),
+        cross_site: ws_cross_site,
     };
 
     let id = {
@@ -1043,14 +1050,22 @@ pub(crate) async fn op_ws_open_body(
     serde_json::Value::Object(obj).to_string()
 }
 
+#[cfg(test)]
 fn translated_cookie_header(
     ws_url: &url::Url,
     document_url: &str,
     jar: &Option<Arc<diting_net::cookies::CookieJar>>,
 ) -> String {
-    let Some(jar) = jar else { return String::new() };
+    translated_cookie_header_and_site(ws_url, document_url, jar).0
+}
+
+fn translated_cookie_header_and_site(
+    ws_url: &url::Url,
+    document_url: &str,
+    jar: &Option<Arc<diting_net::cookies::CookieJar>>,
+) -> (String, bool) {
     let Some(secure_form) = translate_ws_url(ws_url) else {
-        return String::new();
+        return (String::new(), true);
     };
     // Enforce RFC 6265bis SameSite subresource gating on WebSocket upgrades so
     // cross-site / opaque-origin documents cannot leak SameSite=Strict or
@@ -1070,8 +1085,14 @@ fn translated_cookie_header(
             _ => true,
         }
     };
+    let Some(jar) = jar else {
+        return (String::new(), cross_site);
+    };
     let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
-    jar.get_cookie_header_for(&secure_form, &send_ctx)
+    (
+        jar.get_cookie_header_for(&secure_form, &send_ctx),
+        cross_site,
+    )
 }
 
 fn origin_of(document_url: &str) -> String {

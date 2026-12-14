@@ -716,32 +716,44 @@ async fn open_popup_target(
     opener_origin: String,
     session_snapshot: Vec<(String, String)>,
 ) {
-    let Some((owner, context, base_ctx, context_jar, context_cache, context_proxy)) = ({
-        let mut guard = hub.lock().await;
-        let info = guard
-            .pages
-            .get(&opener_target_id)
-            .map(|p| (p.owner, p.context.clone()));
-        info.and_then(|(owner, ctx)| {
-            let live_for_owner = guard.pages.values().filter(|p| p.owner == owner).count();
-            if live_for_owner >= MAX_PAGES_PER_OWNER {
-                return None;
-            }
-            let b = guard.next_page_ctx_base + 1;
-            guard.next_page_ctx_base += 1000;
-            let jar = guard.context_jars.get(&ctx).cloned();
-            let cache = guard
-                .context_caches
-                .entry(ctx.clone())
-                .or_insert_with(|| std::sync::Arc::new(diting::diting_net::HttpCache::new()))
-                .clone();
-            let proxy = guard.context_proxies.get(&ctx).cloned();
-            Some((owner, ctx, b, jar, cache, proxy))
+    let Some((_slot_guard, owner, context, base_ctx, context_jar, context_cache, context_proxy)) =
+        ({
+            let mut guard = hub.lock().await;
+            let info = guard
+                .pages
+                .get(&opener_target_id)
+                .map(|p| (p.owner, p.context.clone()));
+            info.and_then(|(owner, ctx)| {
+                let live_for_owner = guard.pages.values().filter(|p| p.owner == owner).count();
+                if live_for_owner >= MAX_PAGES_PER_OWNER {
+                    return None;
+                }
+                let slot_guard = guard.reserve_page_slot(super::target::MAX_CDP_PAGES)?;
+                let b = guard.next_page_ctx_base + 1;
+                guard.next_page_ctx_base += 1000;
+                let jar = guard
+                    .context_jars
+                    .entry(ctx.clone())
+                    .or_insert_with(|| std::sync::Arc::new(diting::diting_net::CookieJar::new()))
+                    .clone();
+                let cache = guard
+                    .context_caches
+                    .entry(ctx.clone())
+                    .or_insert_with(|| std::sync::Arc::new(diting::diting_net::HttpCache::new()))
+                    .clone();
+                let proxy = guard.context_proxies.get(&ctx).cloned();
+                Some((slot_guard, owner, ctx, b, Some(jar), cache, proxy))
+            })
         })
-    }) else {
+    else {
         return;
     };
 
+    let storage_partition = if context == super::CONTEXT_ID {
+        format!("cdp:{owner}:{context}")
+    } else {
+        format!("cdp:ctx:{context}")
+    };
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
@@ -749,7 +761,7 @@ async fn open_popup_target(
             Some("about:blank"),
             context_jar,
             Some(context_cache),
-            Some(format!("cdp:{owner}:{context}")),
+            Some(storage_partition),
             context_proxy,
         )
     };
@@ -883,6 +895,13 @@ async fn open_popup_target(
     let mut prev_active_engine: Option<String> = None;
     {
         let mut guard = hub.lock().await;
+        if (page.context != super::CONTEXT_ID && !guard.contexts.contains(&page.context))
+            || !guard.pages.contains_key(&opener_target_id)
+        {
+            drop(guard);
+            crate::session::close_session_and_wait(&engine).await;
+            return;
+        }
         let (_, auto_attach, waiting) = guard.flags(owner);
         defer_for_debugger = want_nav && auto_attach && waiting;
         if defer_for_debugger {

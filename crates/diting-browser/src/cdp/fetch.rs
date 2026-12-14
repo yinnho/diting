@@ -270,9 +270,10 @@ async fn stream_io(
         }
         return Ok(Out::from_frames(vec![ok(id, session, json!({}))]));
     }
+    const MAX_IO_READ_BYTES: usize = 4 * 1024 * 1024;
     let offset = optional_integer(params, "offset")?.map(|v| v.max(0) as usize);
     let size = optional_integer(params, "size")?
-        .map(|v| v.max(1) as usize)
+        .map(|v| (v.max(1) as usize).min(MAX_IO_READ_BYTES))
         .unwrap_or(65536);
     let mut map = streams.lock().await;
     let Some((bytes, cursor)) = map.get_mut(handle) else {
@@ -496,10 +497,14 @@ pub(super) async fn resolve(
                 }
             }
             if want_intercept_response && !request.request_id.is_empty() {
-                intercept_responses
+                const MAX_INTERCEPT_RESPONSES: usize = 2048;
+                let mut set = intercept_responses
                     .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(request.request_id.clone());
+                    .unwrap_or_else(|e| e.into_inner());
+                if set.len() >= MAX_INTERCEPT_RESPONSES {
+                    set.clear();
+                }
+                set.insert(request.request_id.clone());
             }
             let has_response_pattern = patterns_arc
                 .read()
@@ -648,7 +653,7 @@ fn drain(
                     "request": {
                         "url": request.url,
                         "method": request.method,
-                        "headers": request.headers,
+                        "headers": super::network_events::browser_visible_request_headers(&request.headers),
                     },
                     "frameId": target,
                     "resourceType": auth_rt,
@@ -679,7 +684,19 @@ fn drain(
                         );
                     }
                 }
-                pending.lock().await.insert(request_id, request);
+                {
+                    const MAX_PENDING_FETCH: usize = 1024;
+                    let mut pmap = pending.lock().await;
+                    if pmap.len() >= MAX_PENDING_FETCH {
+                        let _ = request.resolver.send(InterceptResolution::Auth {
+                            cancel: false,
+                            username: None,
+                            password: None,
+                        });
+                        continue;
+                    }
+                    pmap.insert(request_id, request);
+                }
                 for (outbox, frame) in out.spill {
                     let _ = outbox.send(frame);
                 }
@@ -1192,7 +1209,20 @@ fn drain(
                     }
                 }
             }
-            pending.lock().await.insert(request_id.clone(), request);
+            {
+                const MAX_PENDING_FETCH: usize = 1024;
+                let mut pmap = pending.lock().await;
+                if pmap.len() >= MAX_PENDING_FETCH {
+                    let _ = request.resolver.send(InterceptResolution::Continue {
+                        url: None,
+                        method: None,
+                        headers: None,
+                        body: None,
+                    });
+                    continue;
+                }
+                pmap.insert(request_id.clone(), request);
+            }
             for (outbox, frame) in out.spill {
                 let _ = outbox.send(frame);
             }
@@ -1293,6 +1323,7 @@ fn header_entries(params: &Value) -> Result<Option<HashMap<String, String>>, Fai
             .get("value")
             .and_then(Value::as_str)
             .ok_or_else(super::params::invalid_params)?;
+        super::emulation::check_header(name, val)?;
         map.insert(name.to_string(), val.to_string());
     }
     Ok(Some(map))
@@ -1395,8 +1426,15 @@ fn post_data(params: &Value) -> Result<Option<Vec<u8>>, Failure> {
     let Some(text) = value.as_str() else {
         return Err(super::params::invalid_params());
     };
-    base64::engine::general_purpose::STANDARD
+    const MAX_FETCH_POST_DATA_BYTES: usize = 16 * 1024 * 1024;
+    if text.len() > (MAX_FETCH_POST_DATA_BYTES / 3 + 2) * 4 {
+        return Err(super::params::invalid_params());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
         .decode(text)
-        .map(Some)
-        .map_err(|_| super::params::invalid_params())
+        .map_err(|_| super::params::invalid_params())?;
+    if decoded.len() > MAX_FETCH_POST_DATA_BYTES {
+        return Err(super::params::invalid_params());
+    }
+    Ok(Some(decoded))
 }

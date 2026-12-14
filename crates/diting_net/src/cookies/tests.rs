@@ -1354,3 +1354,112 @@ fn round60_leave_secure_cookies_alone_host_only_persist_and_path_caps() {
         jar.get_all_cookies().len()
     );
 }
+
+#[test]
+fn round62_secure_cookie_parent_domain_tossing_prefix_and_cdp_hardening() {
+    let jar = CookieJar::new();
+    let https_app = Url::parse("https://app.victim.example/").unwrap();
+    let http_static = Url::parse("http://static.victim.example/").unwrap();
+
+    // 1. Plain-HTTP parent-domain cookie tossing must not shadow HTTPS host-only Secure cookie.
+    jar.set_cookie("sid=real_secret; Path=/; Secure; HttpOnly", &https_app);
+    jar.set_cookie(
+        "sid=attacker_fixed; Domain=victim.example; Path=/admin",
+        &http_static,
+    );
+    let hdr = jar.get_cookie_header(&Url::parse("https://app.victim.example/admin").unwrap());
+    assert_eq!(
+        hdr, "sid=real_secret",
+        "plain-HTTP parent-domain tossing shadowed HTTPS Secure cookie: {hdr}"
+    );
+
+    // 2. Explicit Domain=localhost on __Host- rejected; trailing-dot localhost. stays host_only.
+    let http_localhost = Url::parse("http://localhost/").unwrap();
+    jar.set_cookie(
+        "__Host-tok=1; Secure; Path=/; Domain=localhost",
+        &http_localhost,
+    );
+    assert!(
+        !jar.get_all_cookies().iter().any(|c| c.name == "__Host-tok"),
+        "__Host- with explicit Domain=localhost must be rejected"
+    );
+    let http_localhost_dot = Url::parse("http://localhost./").unwrap();
+    jar.set_cookie("td=1; Domain=localhost.; Path=/", &http_localhost_dot);
+    let td = jar
+        .get_all_cookies()
+        .into_iter()
+        .find(|c| c.name == "td")
+        .expect("localhost. cookie stored");
+    assert_eq!(
+        td.host_only,
+        Some(true),
+        "trailing-dot single-label host must stay host_only"
+    );
+
+    // 3. Nameless prefix cookie (=__Host-x=1) rejected.
+    jar.set_cookie("=__Host-x=1; Path=/", &http_static);
+    assert!(
+        !jar.get_all_cookies().iter().any(|c| c.name.is_empty()),
+        "nameless __Host- cookie must be rejected"
+    );
+
+    // 4. set_cookies_from_cdp_checked rejects SameSite injection, SameSite=None without Secure,
+    // and __Host- without Secure/path='/', and delete_cookies_filtered is case-insensitive.
+    let accepted = jar.set_cookies_from_cdp_checked(vec![
+        CookieInfo {
+            name: "bad_ss".into(),
+            value: "1".into(),
+            domain: "example.com".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax; Domain=victim.com\r\nX: 1".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: Some(true),
+        },
+        CookieInfo {
+            name: "bad_none".into(),
+            value: "1".into(),
+            domain: "example.com".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: "None".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: Some(true),
+        },
+        CookieInfo {
+            name: "__Host-bad".into(),
+            value: "1".into(),
+            domain: "example.com".into(),
+            path: "/sub".into(),
+            secure: true,
+            http_only: false,
+            same_site: "Lax".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: Some(true),
+        },
+        CookieInfo {
+            name: "ok".into(),
+            value: "v".into(),
+            domain: "example.com".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            same_site: "Strict".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: Some(true),
+        },
+    ]);
+    assert_eq!(accepted, 1);
+    jar.delete_cookies_filtered("ok", "EXAMPLE.COM", Some("/"));
+    assert!(!jar.get_all_cookies().iter().any(|c| c.name == "ok"));
+
+    // 5. cookie_header_value drops non-ASCII pair while preserving valid ASCII cookies.
+    let sanitized = cookie_header_value("bad=你好; sid=ascii_ok").expect("ASCII cookie kept");
+    assert_eq!(sanitized.to_str().unwrap(), "sid=ascii_ok");
+}

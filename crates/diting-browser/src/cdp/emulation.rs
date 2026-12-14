@@ -673,7 +673,7 @@ fn header_value(value: &Value) -> Result<String, Failure> {
 /// A header Chrome will carry: the name an ASCII token (RFC 9110) — any
 /// other ASCII byte is a bad name, a byte past ASCII is a parameter it
 /// will not read — and the value free of CR, LF and NUL.
-fn check_header(name: &str, value: &str) -> Result<(), Failure> {
+pub(super) fn check_header(name: &str, value: &str) -> Result<(), Failure> {
     if !name.is_ascii() {
         return Err(invalid("Invalid parameters"));
     }
@@ -684,7 +684,7 @@ fn check_header(name: &str, value: &str) -> Result<(), Failure> {
     {
         return Err(invalid("Invalid header name"));
     }
-    if value.contains(['\r', '\n', '\0']) {
+    if value.len() > 64 * 1024 || value.contains(['\r', '\n', '\0']) {
         return Err(invalid("Invalid header value"));
     }
     Ok(())

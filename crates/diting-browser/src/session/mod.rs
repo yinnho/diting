@@ -33,6 +33,7 @@ pub(crate) use interact::{
 };
 pub(crate) use manager::{
     close_session_and_wait, pause_eval, send_command, send_command_readonly, send_screenshot,
+    to_cdp_cookie,
 };
 pub use manager::{SessionManager, SESSIONS};
 pub use record::replay_bash;

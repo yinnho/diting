@@ -127,7 +127,25 @@ pub fn check(
     Ok(())
 }
 
-/// Axum middleware wrapping [`check`].
+/// Validate `Sec-Fetch-Site` so cross-site browser requests that omit `Origin`
+/// (e.g. `GET /json/new`, `GET /json/close/:id` via `<img>`/`<iframe>`/top-level
+/// nav) cannot bypass `host_guard`. Non-browser clients (curl/Playwright/tests)
+/// omit `Sec-Fetch-Site` and remain unaffected.
+pub fn check_sec_fetch_site(
+    loopback_bind: bool,
+    sec_fetch_site: Option<&str>,
+) -> Result<(), &'static str> {
+    let Some(raw) = sec_fetch_site else {
+        return Ok(());
+    };
+    let sfs = raw.trim().to_ascii_lowercase();
+    if sfs == "cross-site" || (loopback_bind && sfs == "same-site") {
+        return Err("cross-site Sec-Fetch-Site refused (cross-site request guard)");
+    }
+    Ok(())
+}
+
+/// Axum middleware wrapping [`check`] and [`check_sec_fetch_site`].
 pub async fn guard(loopback_bind: bool, req: Request, next: Next) -> Response {
     let host_headers: Vec<&header::HeaderValue> =
         req.headers().get_all(header::HOST).iter().collect();
@@ -181,7 +199,38 @@ pub async fn guard(loopback_bind: bool, req: Request, next: Next) -> Response {
     } else {
         None
     };
-    match check(loopback_bind, host.as_deref(), origin.as_deref()) {
+    let sfs_headers: Vec<&header::HeaderValue> = req
+        .headers()
+        .get_all(header::HeaderName::from_static("sec-fetch-site"))
+        .iter()
+        .collect();
+    let sec_fetch_site = if sfs_headers.len() > 1 {
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "forbidden: multiple Sec-Fetch-Site headers refused (cross-site request guard); set DITING_TOKEN, or {ALLOW_ANY_HOST_ENV}=1 to disable"
+            ),
+        )
+            .into_response();
+    } else if let Some(val) = sfs_headers.first() {
+        match val.to_str() {
+            Ok(s) => Some(s.to_owned()),
+            Err(_) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "forbidden: malformed Sec-Fetch-Site header refused (cross-site request guard); set DITING_TOKEN, or {ALLOW_ANY_HOST_ENV}=1 to disable"
+                    ),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+    match check(loopback_bind, host.as_deref(), origin.as_deref())
+        .and_then(|()| check_sec_fetch_site(loopback_bind, sec_fetch_site.as_deref()))
+    {
         Ok(()) => next.run(req).await,
         Err(why) => (
             StatusCode::FORBIDDEN,
@@ -340,6 +389,32 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(bad_origin).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn round62_sec_fetch_site_blocks_cross_site_loopback_csrf() {
+        use axum::{body::Body, routing::get, Router};
+        use tower::ServiceExt;
+
+        assert!(check_sec_fetch_site(true, Some("cross-site")).is_err());
+        assert!(check_sec_fetch_site(true, Some("same-site")).is_err());
+        assert!(check_sec_fetch_site(true, Some("same-origin")).is_ok());
+        assert!(check_sec_fetch_site(true, Some("none")).is_ok());
+        assert!(check_sec_fetch_site(true, None).is_ok());
+
+        let app = Router::new()
+            .route("/json/new", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(|req, next| {
+                guard(true, req, next)
+            }));
+        let csrf_get = axum::http::Request::builder()
+            .uri("/json/new")
+            .header(header::HOST, "127.0.0.1:8089")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(csrf_get).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }

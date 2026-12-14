@@ -128,18 +128,27 @@ pub(super) async fn browser_storage_cookies(
     params: &Value,
 ) -> Result<Out, Failure> {
     let ctx = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
-    let engines: Vec<String> = {
+    let (engines, ctx_jar) = {
         let guard = hub.lock().await;
-        guard
+        let engines: Vec<String> = guard
             .pages
             .values()
             .filter(|p| p.context == ctx)
             .map(|p| p.engine_session.clone())
-            .collect()
+            .collect();
+        let jar = guard.context_jars.get(ctx).cloned();
+        (engines, jar)
     };
     let result = match method {
         "Storage.getCookies" => {
-            if let Some(engine) = engines.first() {
+            if let Some(jar) = ctx_jar {
+                let list: Vec<Value> = jar
+                    .get_all_cookies()
+                    .iter()
+                    .map(crate::session::to_cdp_cookie)
+                    .collect();
+                json!({ "cookies": list })
+            } else if let Some(engine) = engines.first() {
                 send_command(engine, |reply| SessionCommand::CdpCookies {
                     op: CdpCookieOp::Get {
                         urls: None,
@@ -155,24 +164,32 @@ pub(super) async fn browser_storage_cookies(
         }
         "Storage.setCookies" => {
             let cookies = parse_cookie_list(params)?;
-            for engine in &engines {
-                send_command(engine, |reply| SessionCommand::CdpCookies {
-                    op: CdpCookieOp::SetMany(cookies.clone()),
-                    reply,
-                })
-                .await
-                .map_err(|e| engine_failure(session_msg(e)))?;
+            if let Some(jar) = ctx_jar {
+                jar.set_cookies_from_cdp(cookies);
+            } else {
+                for engine in &engines {
+                    send_command(engine, |reply| SessionCommand::CdpCookies {
+                        op: CdpCookieOp::SetMany(cookies.clone()),
+                        reply,
+                    })
+                    .await
+                    .map_err(|e| engine_failure(session_msg(e)))?;
+                }
             }
             json!({})
         }
         "Storage.clearCookies" => {
-            for engine in &engines {
-                send_command(engine, |reply| SessionCommand::CdpCookies {
-                    op: CdpCookieOp::Clear,
-                    reply,
-                })
-                .await
-                .map_err(|e| engine_failure(session_msg(e)))?;
+            if let Some(jar) = ctx_jar {
+                jar.clear();
+            } else {
+                for engine in &engines {
+                    send_command(engine, |reply| SessionCommand::CdpCookies {
+                        op: CdpCookieOp::Clear,
+                        reply,
+                    })
+                    .await
+                    .map_err(|e| engine_failure(session_msg(e)))?;
+                }
             }
             json!({})
         }
@@ -215,10 +232,26 @@ pub(super) async fn handle(
         }
         return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
     }
-    if matches!(
-        method,
-        "Network.clearBrowserCache" | "Runtime.discardConsoleEntries"
-    ) {
+    if method == "Network.clearBrowserCache" {
+        let (engine, ctx_cache) = {
+            let guard = hub.lock().await;
+            let page = page_of(&guard, session)?;
+            (
+                page.engine_session.clone(),
+                guard.context_caches.get(&page.context).cloned(),
+            )
+        };
+        if let Some(cache) = ctx_cache {
+            cache.clear();
+        }
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::ClearCache,
+            reply,
+        })
+        .await;
+        return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
+    }
+    if method == "Runtime.discardConsoleEntries" {
         return Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]));
     }
     if method == "Runtime.releaseObjectGroup" {

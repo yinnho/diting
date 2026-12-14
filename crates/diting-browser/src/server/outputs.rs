@@ -5,7 +5,7 @@
 
 #![cfg(feature = "screenshot")]
 
-use super::browser::{build_browser, inject_cookies, run_on_local_runtime};
+use super::browser::{inject_cookies, run_on_local_runtime};
 use crate::{ScreenshotRequest, ScreenshotResponse};
 use anyhow::Result;
 
@@ -45,7 +45,12 @@ pub fn do_screenshot(req: ScreenshotRequest) -> Result<ScreenshotResponse> {
             if !html_mode {
                 crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
             }
-            let browser = build_browser(req.use_proxy, &target, req.tls_fingerprint.as_deref())?;
+            let browser = super::browser::build_browser_with_jar(
+                req.use_proxy,
+                &target,
+                req.tls_fingerprint.as_deref(),
+                html_mode || req.cookies.is_empty(),
+            )?;
             if !html_mode {
                 inject_cookies(&browser, &req.cookies, &req.url);
             }
@@ -192,7 +197,12 @@ pub fn do_video(req: crate::VideoRequest) -> Result<crate::VideoResponse> {
             if !html_mode {
                 crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
             }
-            let browser = build_browser(req.use_proxy, &target, req.tls_fingerprint.as_deref())?;
+            let browser = super::browser::build_browser_with_jar(
+                req.use_proxy,
+                &target,
+                req.tls_fingerprint.as_deref(),
+                html_mode || req.cookies.is_empty(),
+            )?;
             if !html_mode {
                 inject_cookies(&browser, &req.cookies, &req.url);
             }
@@ -280,7 +290,12 @@ pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
                     crate::authoring::pages::MAX_PAGE_PIXELS
                 );
             }
-            let browser = build_browser(req.use_proxy, &req.url, req.tls_fingerprint.as_deref())?;
+            let browser = super::browser::build_browser_with_jar(
+                req.use_proxy,
+                &req.url,
+                req.tls_fingerprint.as_deref(),
+                req.cookies.is_empty(),
+            )?;
             inject_cookies(&browser, &req.cookies, &req.url);
             let mut page = browser.new_page().await?;
             page.inner

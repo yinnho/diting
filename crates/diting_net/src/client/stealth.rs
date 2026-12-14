@@ -154,12 +154,14 @@ impl HttpClient {
             && current_url.password().is_none();
         let mut revalidate_cached: Option<Response> = None;
         if is_cacheable_get {
-            let cors_origin = super::metadata::cross_origin_cors(
+            let (cors_origin, omit_cookies) = match super::metadata::cross_origin_cors(
                 resource_type,
                 referrer.and_then(|s| Url::parse(s).ok()).as_ref(),
                 &current_url,
-            )
-            .map(|(origin, _)| origin);
+            ) {
+                Some((origin, omit)) => (Some(origin), omit),
+                None => (None, false),
+            };
             let lookup_hdrs = self
                 .stealth_cache_lookup_headers(
                     &current_url,
@@ -168,7 +170,7 @@ impl HttpClient {
                     cors_origin,
                     referrer,
                     None,
-                    true,
+                    !omit_cookies,
                 )
                 .await;
             match self.cache_lookup(current_url.as_str(), Some(&lookup_hdrs), resource_type) {
@@ -207,7 +209,7 @@ impl HttpClient {
             .await;
         drop(in_flight);
         let mut resp = resp?;
-        if resp.status == 304 {
+        if resp.status == 304 && resp.redirected_from.is_empty() {
             if let Some(cached) = revalidate_cached.take() {
                 let wire_req = resp.request_headers.clone();
                 resp = self.cache_fulfill_not_modified(
@@ -380,7 +382,7 @@ impl HttpClient {
             )
             .await;
         if let Ok(resp) = &mut res {
-            if resp.status == 304 {
+            if resp.status == 304 && resp.redirected_from.is_empty() {
                 if let Some(cached) = revalidate_cached.take() {
                     let wire_req = resp.request_headers.clone();
                     *resp = self.cache_fulfill_not_modified(

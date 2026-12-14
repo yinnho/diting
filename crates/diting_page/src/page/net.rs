@@ -268,6 +268,10 @@ impl Page {
         self.http_client.set_cache_disabled(disabled);
     }
 
+    pub fn clear_cache(&self) {
+        self.http_client.clear_cache();
+    }
+
     pub fn set_ignore_cert_errors(&self, ignore: bool) {
         self.http_client.set_ignore_cert_errors(ignore);
     }
@@ -297,6 +301,11 @@ impl Page {
         {
             return Err(format!(
                 "blocked cross-scheme or unsupported resource URL: {raw_url}"
+            ));
+        }
+        if self.url_blocked(raw_url) {
+            return Err(format!(
+                "resource blocked by Network.setBlockedURLs: {raw_url}"
             ));
         }
         let resp = self

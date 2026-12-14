@@ -54,14 +54,23 @@ impl SessionActor {
                 accept_language,
                 platform,
             } => {
-                page.inner
-                    .set_user_agent_override(
-                        &user_agent,
-                        accept_language.as_deref(),
-                        platform.as_deref(),
-                    )
-                    .await;
-                Ok(())
+                const MAX_UA_FIELD_BYTES: usize = 4096;
+                let bad = |s: &str| s.len() > MAX_UA_FIELD_BYTES || s.contains(['\r', '\n', '\0']);
+                if bad(&user_agent)
+                    || accept_language.as_deref().is_some_and(bad)
+                    || platform.as_deref().is_some_and(bad)
+                {
+                    Err("Invalid user agent override header value".to_string())
+                } else {
+                    page.inner
+                        .set_user_agent_override(
+                            &user_agent,
+                            accept_language.as_deref(),
+                            platform.as_deref(),
+                        )
+                        .await;
+                    Ok(())
+                }
             }
             EmulateOp::DeviceMetrics {
                 width,
@@ -71,10 +80,20 @@ impl SessionActor {
                 panel,
                 orientation,
             } => {
-                page.inner
-                    .set_viewport_override(width, height, mobile, Some(ratio));
-                page.inner.set_screen_override(panel, orientation);
-                Ok(())
+                if !width.is_finite()
+                    || !height.is_finite()
+                    || !ratio.is_finite()
+                    || width < 0.0
+                    || height < 0.0
+                    || ratio < 0.0
+                {
+                    Err("Invalid device metrics".to_string())
+                } else {
+                    page.inner
+                        .set_viewport_override(width, height, mobile, Some(ratio));
+                    page.inner.set_screen_override(panel, orientation);
+                    Ok(())
+                }
             }
             EmulateOp::ClearDeviceMetrics => {
                 page.inner.clear_viewport_override();

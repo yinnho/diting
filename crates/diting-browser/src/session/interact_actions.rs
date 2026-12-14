@@ -231,6 +231,8 @@ pub(crate) async fn drag_xy(
     eval_interaction(page, INPUT_HELPERS).map_err(|e| format!("helpers: {e}"))?;
     eval_interaction(page, &mouse_down_js(from_x, from_y, 0, 1, 1, 0))
         .map_err(|e| format!("mouse_down: {e}"))?;
+    let started = std::time::Instant::now();
+    let max_wall = std::time::Duration::from_millis(MAX_TOTAL_DRAG_MS);
     let mut slept_ms: u64 = 0;
     if humanize {
         let plan = humanized_drag_plan(
@@ -243,6 +245,9 @@ pub(crate) async fn drag_xy(
             &mut XorShift64::from_entropy(),
         );
         for pt in &plan.points {
+            if started.elapsed() >= max_wall {
+                return Err("drag exceeded 30s wall-clock budget".to_string());
+            }
             let sleep_for = pt.delay_ms.min(MAX_TOTAL_DRAG_MS.saturating_sub(slept_ms));
             if sleep_for > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(sleep_for)).await;
@@ -254,12 +259,15 @@ pub(crate) async fn drag_xy(
         let settle_for = plan
             .settle_ms
             .min(MAX_TOTAL_DRAG_MS.saturating_sub(slept_ms));
-        if settle_for > 0 {
+        if settle_for > 0 && started.elapsed() < max_wall {
             tokio::time::sleep(std::time::Duration::from_millis(settle_for)).await;
         }
     } else {
         let n = steps as f64;
         for i in 1..=steps {
+            if started.elapsed() >= max_wall {
+                return Err("drag exceeded 30s wall-clock budget".to_string());
+            }
             let sleep_for = delay_ms.min(MAX_TOTAL_DRAG_MS.saturating_sub(slept_ms));
             if sleep_for > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(sleep_for)).await;
@@ -441,7 +449,7 @@ pub(crate) async fn click_by_index(
     }
     let url = page.url();
     let text_after = page
-        .evaluate("document.body.innerText")
+        .evaluate_with_timeout("document.body.innerText", std::time::Duration::from_secs(5))
         .as_str()
         .map(|s| s.chars().take(2000).collect::<String>());
     Ok(SessionClickResponse {
@@ -466,6 +474,18 @@ pub(crate) fn input_by_index(
     text: &str,
     full_events: bool,
 ) -> Result<Value, String> {
+    const MAX_INPUT_TEXT_BYTES: usize = 1024 * 1024;
+    const MAX_FULL_EVENTS_CHARS: usize = 16_384;
+    if text.len() > MAX_INPUT_TEXT_BYTES {
+        return Err(format!(
+            "input text exceeds maximum {MAX_INPUT_TEXT_BYTES} bytes"
+        ));
+    }
+    if full_events && text.chars().count() > MAX_FULL_EVENTS_CHARS {
+        return Err(format!(
+            "full_events input text exceeds maximum {MAX_FULL_EVENTS_CHARS} chars"
+        ));
+    }
     let nid = *element_map
         .get(&index)
         .ok_or_else(|| format!("invalid index: {}", index))?;
@@ -509,6 +529,21 @@ pub(crate) fn set_files_by_selector(
     selector: Option<&str>,
     files: &[Value],
 ) -> Result<Value, String> {
+    const MAX_FILES_COUNT: usize = 64;
+    const MAX_FILES_B64_BYTES: usize = 64 * 1024 * 1024;
+    if files.len() > MAX_FILES_COUNT {
+        return Err(format!("too many files (max {MAX_FILES_COUNT})"));
+    }
+    let total_b64: usize = files
+        .iter()
+        .filter_map(|f| f.get("content_base64").and_then(Value::as_str))
+        .map(str::len)
+        .sum();
+    if total_b64 > MAX_FILES_B64_BYTES {
+        return Err(format!(
+            "files payload exceeds {MAX_FILES_B64_BYTES} base64 bytes"
+        ));
+    }
     let selector = match selector {
         Some(s) if !s.trim().is_empty() => s,
         _ => "",
@@ -592,6 +627,10 @@ pub(super) async fn wait(
     let deadline = started + std::time::Duration::from_millis(timeout_ms);
     let mut last_error: Option<String> = None;
     loop {
+        let eval_budget = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(crate::page::INTERACTION_EVAL_TIMEOUT)
+            .max(std::time::Duration::from_millis(50));
         let detail = if let Some(sel) = selector {
             let sel_lit = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
             let js = format!(
@@ -600,7 +639,7 @@ pub(super) async fn wait(
                  return {{tag: el.tagName, \
                  text: (el.textContent || '').trim().slice(0, 200)}}; }})()"
             );
-            let v = page.evaluate_with_timeout(&js, crate::page::INTERACTION_EVAL_TIMEOUT);
+            let v = page.evaluate_with_timeout(&js, eval_budget);
             if v.is_null() {
                 None
             } else {
@@ -608,8 +647,10 @@ pub(super) async fn wait(
             }
         } else {
             let pred = predicate.unwrap_or("false");
+            let pred_lit = serde_json::to_string(&format!("({pred}\n)"))
+                .unwrap_or_else(|_| "\"(false)\"".to_string());
             let js = format!(
-                "(function(){{ try {{ var v = ({pred}); \
+                "(function(){{ try {{ var v = (0, eval)({pred_lit}); \
                  if (!v) return {{truthy: false}}; \
                  return {{truthy: true, value: \
                  (typeof v === 'object' && v !== null \
@@ -617,7 +658,7 @@ pub(super) async fn wait(
                  }} catch (e) {{ return {{truthy: false, \
                  error: String(e).slice(0, 200)}}; }} }})()"
             );
-            let v = page.evaluate_with_timeout(&js, crate::page::INTERACTION_EVAL_TIMEOUT);
+            let v = page.evaluate_with_timeout(&js, eval_budget);
             if v.get("truthy").and_then(|t| t.as_bool()) == Some(true) {
                 v.get("value").cloned()
             } else {
