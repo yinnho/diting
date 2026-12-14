@@ -190,7 +190,10 @@ const AX_JS: &str = r"(function(dom, frameId) {
 
     function computeAncestorState(el) {
         var chain = [];
-        for (var p = flatParent(el); p && p.nodeType !== 9; p = flatParent(p)) {
+        var seen = new Set();
+        for (var p = flatParent(el); p && p.nodeType !== 9 && chain.length < 512; p = flatParent(p)) {
+            if (seen.has(p)) break;
+            seen.add(p);
             if (p.nodeType === 1) chain.push(p);
         }
         var vis = 'visible';
@@ -316,7 +319,19 @@ const AX_JS: &str = r"(function(dom, frameId) {
         return 'generic';
     }
 
+    var MAX_AX_NODES = 16384;
+    var MAX_AX_DEPTH = 256;
+    var MAX_ID_REFS = 64;
+    var MAX_TEXT_DEPTH = 128;
+    var MAX_TEXT_NODES = 4096;
+    var MAX_TEXT_LEN = 65536;
+
+    function newTextBudget() {
+        return { nodes: 0 };
+    }
+
     function appendPiece(acc, text, padBefore, padAfter) {
+        if (acc.text.length >= MAX_TEXT_LEN) return;
         if (!text) {
             if (padBefore && acc.text && !/[ \t\n\r\f]$/.test(acc.text)) acc.needSpace = true;
             return;
@@ -324,32 +339,45 @@ const AX_JS: &str = r"(function(dom, frameId) {
         if ((padBefore || acc.needSpace) && acc.text && !/[ \t\n\r\f]$/.test(acc.text) && !/^[ \t\n\r\f]/.test(text)) {
             acc.text += ' ';
         }
-        acc.text += text;
+        var rem = MAX_TEXT_LEN - acc.text.length;
+        acc.text += (text.length > rem) ? text.slice(0, rem) : text;
         acc.needSpace = !!padAfter;
     }
 
-    function resolveByIds(el, attr, outerRoot, consumedText) {
+    function resolveByIds(el, attr, outerRoot, consumedText, budget) {
         var ids = el.getAttribute && el.getAttribute(attr);
         if (!ids) return '';
+        var b = budget || newTextBudget();
         var root = (typeof el.getRootNode === 'function' ? el.getRootNode() : document) || document;
         var list = normAscii(ids).split(' ');
+        var limit = Math.min(list.length, MAX_ID_REFS);
         var parts = [];
-        for (var i = 0; i < list.length; i++) {
+        var totalLen = 0;
+        for (var i = 0; i < limit; i++) {
+            if (b.nodes >= MAX_TEXT_NODES || totalLen >= MAX_TEXT_LEN) break;
             if (!list[i]) continue;
             var target = (root.getElementById ? root.getElementById(list[i]) : null) || document.getElementById(list[i]);
             if (target) {
-                var t = normAscii(textAlt(target, true, true, new Set(), 'visible', outerRoot, consumedText));
-                if (t) parts.push(t);
+                var t = normAscii(textAlt(target, true, true, new Set(), 'visible', outerRoot, consumedText, 0, b));
+                if (t) {
+                    parts.push(t);
+                    totalLen += t.length + 1;
+                }
             }
         }
         return parts.join(' ');
     }
 
-    function textFromDescendants(el, inLabelledBy, includeHidden, visited, inheritedVis, outerRoot, consumedText, unrendered) {
+    function textFromDescendants(el, inLabelledBy, includeHidden, visited, inheritedVis, outerRoot, consumedText, unrendered, depth, budget) {
+        var d = depth || 0;
+        var b = budget || newTextBudget();
+        if (d >= MAX_TEXT_DEPTH || b.nodes >= MAX_TEXT_NODES) return '';
         var kids = flatChildren(el);
         var acc = { text: '', needSpace: false };
         var isUnrendered = !!(unrendered || (includeHidden && el.nodeType === 1 && isDisplayNoneSelf(el, getStyle(el))));
         for (var i = 0; i < kids.length; i++) {
+            if (b.nodes >= MAX_TEXT_NODES || acc.text.length >= MAX_TEXT_LEN) break;
+            b.nodes++;
             var c = kids[i];
             if (c.nodeType === 3) {
                 if (!inLabelledBy && consumedText && consumedText.has(c)) continue;
@@ -366,7 +394,7 @@ const AX_JS: &str = r"(function(dom, frameId) {
             if (c.tagName === 'SLOT') {
                 var scs = getStyle(c);
                 var svis = effectiveVisibility(c, scs, inheritedVis);
-                var st = textFromDescendants(c, inLabelledBy, includeHidden, visited, svis, outerRoot, consumedText, isUnrendered);
+                var st = textFromDescendants(c, inLabelledBy, includeHidden, visited, svis, outerRoot, consumedText, isUnrendered, d + 1, b);
                 if (st) appendPiece(acc, st, false, false);
                 continue;
             }
@@ -383,14 +411,14 @@ const AX_JS: &str = r"(function(dom, frameId) {
 
             if (cvis === 'hidden') {
                 if (!cvHidden) {
-                    var subVis = textFromDescendants(c, inLabelledBy, false, visited, 'hidden', outerRoot, consumedText, isUnrendered);
+                    var subVis = textFromDescendants(c, inLabelledBy, false, visited, 'hidden', outerRoot, consumedText, isUnrendered, d + 1, b);
                     if (subVis) appendPiece(acc, subVis, true, true);
                 }
                 continue;
             }
 
             // Descendant element is visible (or includeHidden is true)
-            var piece = textAltChild(c, inLabelledBy, includeHidden, visited, cvis, cvHidden, outerRoot, consumedText, isUnrendered);
+            var piece = textAltChild(c, inLabelledBy, includeHidden, visited, cvis, cvHidden, outerRoot, consumedText, isUnrendered, d + 1, b);
             if (piece.text) {
                 var pad = piece.fromAttr || blk;
                 appendPiece(acc, piece.text, pad, pad);
@@ -401,9 +429,12 @@ const AX_JS: &str = r"(function(dom, frameId) {
         return acc.text;
     }
 
-    function textAltChild(el, inLabelledBy, includeHidden, visited, vis, cvHidden, outerRoot, consumedText, unrendered) {
+    function textAltChild(el, inLabelledBy, includeHidden, visited, vis, cvHidden, outerRoot, consumedText, unrendered, depth, budget) {
+        var d = depth || 0;
+        var b = budget || newTextBudget();
+        if (d >= MAX_TEXT_DEPTH || b.nodes >= MAX_TEXT_NODES) return { text: '', fromAttr: false };
         if (!inLabelledBy && el.hasAttribute && el.hasAttribute('aria-labelledby')) {
-            var lb = resolveByIds(el, 'aria-labelledby', outerRoot, consumedText);
+            var lb = resolveByIds(el, 'aria-labelledby', outerRoot, consumedText, b);
             if (lb) return { text: lb, fromAttr: true };
         }
         var al = el.getAttribute && el.getAttribute('aria-label');
@@ -426,7 +457,7 @@ const AX_JS: &str = r"(function(dom, frameId) {
         }
         if (!cvHidden) {
             if (visited) visited.add(el);
-            var sub = textFromDescendants(el, inLabelledBy, includeHidden, visited, vis, outerRoot, consumedText, unrendered);
+            var sub = textFromDescendants(el, inLabelledBy, includeHidden, visited, vis, outerRoot, consumedText, unrendered, d + 1, b);
             if (visited) visited.delete(el);
             if (sub) return { text: sub, fromAttr: false };
         }
@@ -439,12 +470,14 @@ const AX_JS: &str = r"(function(dom, frameId) {
         return { text: '', fromAttr: false };
     }
 
-    function textAlt(node, inLabelledBy, includeHidden, visited, inheritedVis, outerRoot, consumedText) {
-        if (!node) return '';
+    function textAlt(node, inLabelledBy, includeHidden, visited, inheritedVis, outerRoot, consumedText, depth, budget) {
+        var d = depth || 0;
+        var b = budget || newTextBudget();
+        if (!node || d >= MAX_TEXT_DEPTH || b.nodes >= MAX_TEXT_NODES) return '';
         if (node.nodeType === 3) return node.nodeValue || '';
         if (node.nodeType !== 1) return '';
         if (!inLabelledBy && node.hasAttribute('aria-labelledby')) {
-            var lb = resolveByIds(node, 'aria-labelledby', outerRoot, consumedText);
+            var lb = resolveByIds(node, 'aria-labelledby', outerRoot, consumedText, b);
             if (lb) return lb;
         }
         var al = node.getAttribute('aria-label');
@@ -453,7 +486,7 @@ const AX_JS: &str = r"(function(dom, frameId) {
         if (node.tagName === 'INPUT') {
             return normAscii(node.value || node.getAttribute('value') || '');
         }
-        var sub = textFromDescendants(node, inLabelledBy, includeHidden, visited, inheritedVis, outerRoot, consumedText);
+        var sub = textFromDescendants(node, inLabelledBy, includeHidden, visited, inheritedVis, outerRoot, consumedText, false, d + 1, b);
         if (normAscii(sub)) return sub;
         var ttl = node.getAttribute('title');
         if (ttl != null && normAscii(ttl)) return normAscii(ttl);
@@ -622,12 +655,17 @@ const AX_JS: &str = r"(function(dom, frameId) {
         return null;
     }
 
-    function makeAXNode(node, parentId, depthLimit, curDepth, list, inAriaHidden, inheritedVis, inInert, inNotRendered) {
-        if (!node) return null;
+    function makeAXNode(node, parentId, depthLimit, curDepth, list, inAriaHidden, inheritedVis, inInert, inNotRendered, seen) {
+        if (!node || curDepth > MAX_AX_DEPTH || list.length >= MAX_AX_NODES) return null;
+        if (typeof node === 'object') {
+            if (seen.has(node)) return null;
+            seen.add(node);
+        }
         if (node.nodeType === 11) {
             var srKids = flatChildren(node);
             for (var s = 0; s < srKids.length; s++) {
-                makeAXNode(srKids[s], parentId, depthLimit, curDepth, list, inAriaHidden, inheritedVis, inInert, inNotRendered);
+                if (list.length >= MAX_AX_NODES) break;
+                makeAXNode(srKids[s], parentId, depthLimit, curDepth, list, inAriaHidden, inheritedVis, inInert, inNotRendered, seen);
             }
             return null;
         }
@@ -645,12 +683,13 @@ const AX_JS: &str = r"(function(dom, frameId) {
                 frameId: frameId
             };
             list.push(rootObj);
-            if (depthLimit === null || depthLimit < 0 || curDepth < depthLimit) {
+            if (curDepth < MAX_AX_DEPTH && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
                 var children = flatChildren(node);
                 for (var i = 0; i < children.length; i++) {
+                    if (list.length >= MAX_AX_NODES) break;
                     var c = children[i];
                     if (c.nodeType === 1 && !SKIP_TAGS[c.tagName]) {
-                        var cid = makeAXNode(c, nid, depthLimit, curDepth + 1, list, false, 'visible', false, false);
+                        var cid = makeAXNode(c, nid, depthLimit, curDepth + 1, list, false, 'visible', false, false, seen);
                         if (cid) rootObj.childIds.push(cid);
                     }
                 }
@@ -691,11 +730,12 @@ const AX_JS: &str = r"(function(dom, frameId) {
         var cvHidden = isContentVisHidden(node, cs);
 
         if (node.tagName === 'SLOT') {
-            if (!notRendered && !inert && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
+            if (!notRendered && !inert && curDepth < MAX_AX_DEPTH && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
                 var slotKids = flatChildren(node);
                 var ids = [];
                 for (var sk = 0; sk < slotKids.length; sk++) {
-                    var scid = makeAXNode(slotKids[sk], parentId, depthLimit, curDepth, list, ariaHidden, vis, inert, notRendered);
+                    if (list.length >= MAX_AX_NODES) break;
+                    var scid = makeAXNode(slotKids[sk], parentId, depthLimit, curDepth + 1, list, ariaHidden, vis, inert, notRendered, seen);
                     if (scid) {
                         if (Array.isArray(scid)) { for (var j = 0; j < scid.length; j++) ids.push(scid[j]); }
                         else ids.push(scid);
@@ -731,8 +771,8 @@ const AX_JS: &str = r"(function(dom, frameId) {
             }];
             list.push(ax);
             var walkKids = !notRendered && !inert && !cvHidden;
-            if (walkKids && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
-                collectChildren(node, nid, depthLimit, curDepth, list, ax.childIds, ariaHidden, vis, inert, notRendered);
+            if (walkKids && curDepth < MAX_AX_DEPTH && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
+                collectChildren(node, nid, depthLimit, curDepth, list, ax.childIds, ariaHidden, vis, inert, notRendered, seen);
             }
             return nid;
         }
@@ -755,16 +795,18 @@ const AX_JS: &str = r"(function(dom, frameId) {
         ax.properties = computeProperties(node, role);
         list.push(ax);
 
-        if (!cvHidden && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
-            collectChildren(node, nid, depthLimit, curDepth, list, ax.childIds, false, vis, false, false);
+        if (!cvHidden && curDepth < MAX_AX_DEPTH && (depthLimit === null || depthLimit < 0 || curDepth < depthLimit)) {
+            collectChildren(node, nid, depthLimit, curDepth, list, ax.childIds, false, vis, false, false, seen);
         }
         return nid;
     }
 
-    function collectChildren(el, parentId, depthLimit, curDepth, list, outIds, inAriaHidden, vis, inInert, inNotRendered) {
+    function collectChildren(el, parentId, depthLimit, curDepth, list, outIds, inAriaHidden, vis, inInert, inNotRendered, seen) {
+        if (curDepth >= MAX_AX_DEPTH || list.length >= MAX_AX_NODES) return;
         var ch = flatChildren(el);
         for (var i = 0; i < ch.length; i++) {
-            var cid = makeAXNode(ch[i], parentId, depthLimit, curDepth + 1, list, inAriaHidden, vis, inInert, inNotRendered);
+            if (list.length >= MAX_AX_NODES) break;
+            var cid = makeAXNode(ch[i], parentId, depthLimit, curDepth + 1, list, inAriaHidden, vis, inInert, inNotRendered, seen);
             if (cid) {
                 if (Array.isArray(cid)) {
                     for (var j = 0; j < cid.length; j++) outIds.push(cid[j]);
@@ -779,14 +821,14 @@ const AX_JS: &str = r"(function(dom, frameId) {
         fullTree: function(root, depth) {
             var list = [];
             var anc = (root && root.nodeType === 1) ? computeAncestorState(root) : { vis: 'visible', ariaHidden: false, inert: false, notRendered: false };
-            makeAXNode(root, null, depth, 0, list, anc.ariaHidden, anc.vis, anc.inert, anc.notRendered);
+            makeAXNode(root, null, depth, 0, list, anc.ariaHidden, anc.vis, anc.inert, anc.notRendered, new Set());
             return list;
         },
         query: function(root, wantName, wantRole) {
             var list = [];
             var anc = (root && root.nodeType === 1) ? computeAncestorState(root)
                     : (root && root.nodeType === 11 && root.host ? computeAncestorState(root.host) : { vis: 'visible', ariaHidden: false, inert: false, notRendered: false });
-            makeAXNode(root, null, -1, 0, list, anc.ariaHidden, anc.vis, anc.inert, anc.notRendered);
+            makeAXNode(root, null, -1, 0, list, anc.ariaHidden, anc.vis, anc.inert, anc.notRendered, new Set());
             var normWantRole = wantRole ? String(wantRole).toLowerCase() : null;
             if (normWantRole === 'img') normWantRole = 'image';
             return list.filter(function(n) {

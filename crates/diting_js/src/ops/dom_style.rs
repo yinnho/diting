@@ -192,7 +192,25 @@ fn hit_point_clipped_by_ancestors(
 /// JS-side full-DOM `querySelectorAll('*')` + N×`getBoundingClientRect()` loop
 /// that caused multi-second stalls on heavy SPAs running grid white-screen probes.
 #[cfg(feature = "screenshot")]
+fn fmt_f32_array(vals: &[f32]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(vals.len() * 8 + 2);
+    s.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "{}", if v.is_finite() { v } else { 0.0 });
+    }
+    s.push(']');
+    s
+}
+
+#[cfg(feature = "screenshot")]
 pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -> Option<Vec<i32>> {
+    if !x.is_finite() || !y.is_finite() {
+        return Some(Vec::new());
+    }
     let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
     let (sx, sy) = gs.scroll_offset;
@@ -254,7 +272,7 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
                     let ty = f + sh[1];
                     let lx = (d * (gx - tx) - c * (gy - ty)) / det;
                     let ly = (a * (gy - ty) - b * (gx - tx)) / det;
-                    if lx < lx0 || lx >= lx0 + lw || ly < ly0 || ly >= ly0 + lh {
+                    if !(lx >= lx0 && lx < lx0 + lw && ly >= ly0 && ly < ly0 + lh) {
                         continue;
                     }
                 }
@@ -346,14 +364,25 @@ pub(crate) fn dom_cmd_sheets(
         // epoch cannot express (same reasoning as the attribute-write
         // commands at the top of this dispatcher).
         "ext_sheet_put" => {
+            const MAX_EXT_SHEETS: usize = 2048;
+            const MAX_EXT_SHEET_BYTES: usize = 8 * 1024 * 1024;
+            const MAX_EXT_SHEETS_TOTAL_BYTES: usize = 64 * 1024 * 1024;
             if arg2.is_empty()
                 && (arg1.starts_with("\u{0}adopted_shadow:")
                     || arg1.starts_with("\u{0}style:")
                     || arg1.starts_with("\u{0}link:"))
             {
                 gs.ext_sheets.borrow_mut().remove(&arg1);
-            } else {
-                gs.ext_sheets.borrow_mut().insert(arg1, arg2);
+            } else if arg2.len() <= MAX_EXT_SHEET_BYTES {
+                let mut map = gs.ext_sheets.borrow_mut();
+                let existing_len = map.get(&arg1).map_or(0, String::len);
+                let total_bytes: usize = map.values().map(String::len).sum();
+                let new_total = total_bytes.saturating_sub(existing_len) + arg2.len();
+                let within_count =
+                    existing_len > 0 || map.contains_key(&arg1) || map.len() < MAX_EXT_SHEETS;
+                if within_count && new_total <= MAX_EXT_SHEETS_TOTAL_BYTES {
+                    map.insert(arg1, arg2);
+                }
             }
             #[cfg(feature = "screenshot")]
             {
@@ -436,7 +465,7 @@ pub(crate) fn dom_cmd_geometry(
                 // Plain elements read a zero entry — bytes unchanged.
                 Some([x, y, w, h]) => {
                     let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
-                    format!("[{},{},{},{}]", x + sh[0], y + sh[1], w, h)
+                    fmt_f32_array(&[x + sh[0], y + sh[1], w, h])
                 }
                 None => {
                     // A valid layout run for this epoch says the element has
@@ -526,19 +555,7 @@ pub(crate) fn dom_cmd_geometry(
                 // the visual geometry.
                 Some(([x, y, w, h], [a, b, c, d, e, f])) => {
                     let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
-                    format!(
-                        "[{},{},{},{},{},{},{},{},{},{}]",
-                        x + sh[0],
-                        y + sh[1],
-                        w,
-                        h,
-                        a,
-                        b,
-                        c,
-                        d,
-                        e + sh[0],
-                        f + sh[1]
-                    )
+                    fmt_f32_array(&[x + sh[0], y + sh[1], w, h, a, b, c, d, e + sh[0], f + sh[1]])
                 }
                 None => "null".into(),
             }
@@ -573,7 +590,7 @@ pub(crate) fn dom_cmd_geometry(
             let (vw, vh) = parse_iframe_viewport(&arg2);
             let run = iframe_layout_run(gs, dom, root, vw, vh);
             match run.0.get(&nid) {
-                Some(&[x, y, w, h]) => format!("[{},{},{},{}]", x, y, w, h),
+                Some(&[x, y, w, h]) => fmt_f32_array(&[x, y, w, h]),
                 // A fresh run without the nid = boxless element in the iframe
                 // doc (display:none, …) — the same all-zero DOMRect contract
                 // the main-document `layout_rect` serves.
@@ -603,10 +620,7 @@ pub(crate) fn dom_cmd_geometry(
             let run = iframe_layout_run(gs, dom, root, vw, vh);
             match run.4.get(&nid) {
                 Some(&([x, y, w, h], [a, b, c, d, e, f])) => {
-                    format!(
-                        "[{},{},{},{},{},{},{},{},{},{}]",
-                        x, y, w, h, a, b, c, d, e, f
-                    )
+                    fmt_f32_array(&[x, y, w, h, a, b, c, d, e, f])
                 }
                 None => "null".into(),
             }
@@ -644,13 +658,23 @@ pub(crate) fn dom_cmd_geometry(
                     let cw = (bw - bl - br - pl - pr).max(0.0);
                     let ch = (bh - bt - bb - pt - pb).max(0.0);
                     let [a, b, c, d, ex, ey] = mat;
-                    format!(
-                        "[{bx},{by},{cw},{ch},{a},{b},{c},{d},{ex},{ey},{},{},{},{},{fixed}]",
+                    fmt_f32_array(&[
+                        bx,
+                        by,
+                        cw,
+                        ch,
+                        a,
+                        b,
+                        c,
+                        d,
+                        ex,
+                        ey,
                         sh[0],
                         sh[1],
                         bl + pl,
-                        bt + pt
-                    )
+                        bt + pt,
+                        fixed,
+                    ])
                 };
             if in_main {
                 let epoch = dom.layout_epoch();
@@ -1011,7 +1035,7 @@ pub(crate) fn dom_cmd_scroll_style(
                 max_w = max_w.max(ink_w);
                 max_h = max_h.max(ink_h);
             }
-            format!("[{},{}]", max_w, max_h)
+            fmt_f32_array(&[max_w, max_h])
         }
         // What the viewport (the `html` root of this document) reserves for
         // classic scrollbars/gutters, as `[vbar, hbar, left, right, top,

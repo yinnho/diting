@@ -46,6 +46,25 @@ pub(super) async fn handle_page(
             let lat = optional_number(params, "latitude")?;
             let lon = optional_number(params, "longitude")?;
             let acc = optional_number(params, "accuracy")?.unwrap_or(1.0);
+            if let Some(v) = lat {
+                if !v.is_finite() || !(-90.0..=90.0).contains(&v) {
+                    return Err(Failure::Invalid(
+                        "latitude must be between -90 and 90".to_string(),
+                    ));
+                }
+            }
+            if let Some(v) = lon {
+                if !v.is_finite() || !(-180.0..=180.0).contains(&v) {
+                    return Err(Failure::Invalid(
+                        "longitude must be between -180 and 180".to_string(),
+                    ));
+                }
+            }
+            if !acc.is_finite() || acc < 0.0 {
+                return Err(Failure::Invalid(
+                    "accuracy must be non-negative and finite".to_string(),
+                ));
+            }
             let (engine, old_script) = {
                 let mut guard = hub.lock().await;
                 let page = page_of_mut(&mut guard, session)?;
@@ -198,9 +217,9 @@ pub(super) async fn handle_page(
         }
         "Emulation.setHardwareConcurrencyOverride" => {
             let hc = super::params::integer(params, "hardwareConcurrency")?;
-            if hc < 1 {
+            if !(1..=1024).contains(&hc) {
                 return Err(Failure::Invalid(
-                    "Hardware concurrency must be >= 1".to_string(),
+                    "Hardware concurrency must be between 1 and 1024".to_string(),
                 ));
             }
             let engine = {
@@ -231,10 +250,15 @@ pub(super) async fn handle_page(
         }
         "Input.cancelDragging" => Ok(ack(id, session)),
         "Input.synthesizeScrollGesture" => {
-            let _x = number(params, "x")?;
-            let _y = number(params, "y")?;
+            let x = number(params, "x")?;
+            let y = number(params, "y")?;
             let dx = optional_number(params, "xDistance")?.unwrap_or(0.0);
             let dy = optional_number(params, "yDistance")?.unwrap_or(0.0);
+            if !x.is_finite() || !y.is_finite() || !dx.is_finite() || !dy.is_finite() {
+                return Err(Failure::Invalid(
+                    "Scroll gesture coordinates must be finite".to_string(),
+                ));
+            }
             let (engine, ignore) = {
                 let guard = hub.lock().await;
                 let page = page_of(&guard, session)?;
@@ -266,6 +290,11 @@ pub(super) async fn handle_page(
         "Input.synthesizeTapGesture" => {
             let x = number(params, "x")?;
             let y = number(params, "y")?;
+            if !x.is_finite() || !y.is_finite() {
+                return Err(Failure::Invalid(
+                    "Tap gesture coordinates must be finite".to_string(),
+                ));
+            }
             let (engine, ignore) = {
                 let guard = hub.lock().await;
                 let page = page_of(&guard, session)?;
@@ -306,10 +335,7 @@ pub(super) async fn handle_page(
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default();
-            let boundary = "----MultipartBoundary--diting----";
-            let mhtml = format!(
-                "From: <Saved by Blink>\r\nSnapshot-Content-Location: {page_url}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n\ttype=\"text/html\";\r\n\tboundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: binary\r\nContent-Location: {page_url}\r\n\r\n{html}\r\n--{boundary}--\r\n"
-            );
+            let mhtml = format_mhtml_snapshot(&page_url, &html);
             Ok(Out::from_frames(vec![ok(id, on, json!({ "data": mhtml }))]))
         }
         "Page.stopLoading" => {
@@ -388,7 +414,7 @@ pub(super) async fn handle_page(
           var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
           var dom = globalThis.__diting_cdp_dom || ({node_js})(1);
           var bid = (dom && dom.id) ? dom.id(this) : 0;
-          window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
+          if (window.__diting_fc_queue.length < 64) window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
           return;
         }}
         return orig.apply(this, arguments);
@@ -408,7 +434,7 @@ pub(super) async fn handle_page(
             var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
             var dom = globalThis.__diting_cdp_dom || ({node_js})(1);
             var bid = (dom && dom.id) ? dom.id(this) : 0;
-            window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
+            if (window.__diting_fc_queue.length < 64) window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
             return;
           }}
           if (origShow) return origShow.apply(this, arguments);
@@ -484,12 +510,13 @@ pub(super) async fn drain_file_chooser_events(hub: &SharedHub, session: &str, ou
     if items.is_empty() {
         return;
     }
+    const MAX_FC_EVENTS_PER_DRAIN: usize = 64;
     let guard = hub.lock().await;
-    for item in items {
-        let mode = item
-            .get("mode")
-            .and_then(Value::as_str)
-            .unwrap_or("selectSingle");
+    for item in items.into_iter().take(MAX_FC_EVENTS_PER_DRAIN) {
+        let mode = match item.get("mode").and_then(Value::as_str) {
+            Some("selectMultiple") => "selectMultiple",
+            _ => "selectSingle",
+        };
         let backend_node_id = item
             .get("backendNodeId")
             .and_then(Value::as_i64)
@@ -535,17 +562,35 @@ pub(super) async fn handle_browser_permissions(
             )]))
         }
         "Browser.grantPermissions" => {
+            const MAX_PERMISSIONS: usize = 128;
             let perms = params
                 .get("permissions")
                 .and_then(Value::as_array)
                 .ok_or_else(|| Failure::Invalid("permissions must be an array".to_string()))?;
-            let names: Vec<String> = perms
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
+            if perms.len() > MAX_PERMISSIONS {
+                return Err(Failure::Invalid(
+                    "Too many permissions (max 128)".to_string(),
+                ));
+            }
+            let mut names = Vec::with_capacity(perms.len());
+            for v in perms {
+                if let Some(s) = v.as_str() {
+                    if !valid_permission_name(s) {
+                        return Err(Failure::Invalid(format!("Invalid permission name: {s}")));
+                    }
+                    names.push(s.to_string());
+                }
+            }
             let (engines, map_json) = {
                 let mut guard = hub.lock().await;
                 for name in names {
+                    if !guard.permissions.contains_key(&name)
+                        && guard.permissions.len() >= MAX_PERMISSIONS
+                    {
+                        return Err(Failure::Invalid(
+                            "Too many permission overrides (max 128)".to_string(),
+                        ));
+                    }
                     guard.permissions.insert(name, "granted".to_string());
                 }
                 let map_json =
@@ -561,12 +606,18 @@ pub(super) async fn handle_browser_permissions(
             Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
         }
         "Browser.setPermission" => {
+            const MAX_PERMISSIONS: usize = 128;
             let perm_name = params
                 .get("permission")
                 .and_then(|p| p.get("name"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| Failure::Invalid("permission.name is required".to_string()))?
                 .to_string();
+            if !valid_permission_name(&perm_name) {
+                return Err(Failure::Invalid(format!(
+                    "Invalid permission name: {perm_name}"
+                )));
+            }
             let setting = string(params, "setting")?.to_string();
             if !matches!(setting.as_str(), "granted" | "denied" | "prompt") {
                 return Err(Failure::Invalid(format!(
@@ -575,6 +626,13 @@ pub(super) async fn handle_browser_permissions(
             }
             let (engines, map_json) = {
                 let mut guard = hub.lock().await;
+                if !guard.permissions.contains_key(&perm_name)
+                    && guard.permissions.len() >= MAX_PERMISSIONS
+                {
+                    return Err(Failure::Invalid(
+                        "Too many permission overrides (max 128)".to_string(),
+                    ));
+                }
                 guard.permissions.insert(perm_name, setting);
                 let map_json =
                     serde_json::to_string(&guard.permissions).unwrap_or_else(|_| "{}".into());
@@ -607,10 +665,35 @@ pub(super) async fn handle_browser_permissions(
     }
 }
 
+fn valid_permission_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !matches!(name, "__proto__" | "constructor" | "prototype")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn format_mhtml_snapshot(page_url: &str, html: &str) -> String {
+    let safe_url: String = page_url
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    let mut boundary = "----MultipartBoundary--diting----".to_string();
+    let mut suffix = 0u64;
+    while html.contains(&boundary) || safe_url.contains(&boundary) {
+        suffix += 1;
+        boundary = format!("----MultipartBoundary--diting-{suffix}----");
+    }
+    format!(
+        "From: <Saved by Blink>\r\nSnapshot-Content-Location: {safe_url}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related;\r\n\ttype=\"text/html\";\r\n\tboundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: binary\r\nContent-Location: {safe_url}\r\n\r\n{html}\r\n--{boundary}--\r\n"
+    )
+}
+
 async fn sync_permissions_to_pages(engines: &[String], map_json: &str) {
     let js = format!(
         r#"(function(){{
-  window.__diting_permissions = {map_json};
+  window.__diting_permissions = Object.assign(Object.create(null), {map_json});
   if (navigator.permissions && !navigator.permissions.__diting_patched) {{
     navigator.permissions.__diting_patched = true;
     var origQuery = navigator.permissions.query ? navigator.permissions.query.bind(navigator.permissions) : null;
@@ -674,7 +757,10 @@ pub(super) async fn handle_ua_override(
         }
     }
 
-    // Validate parameters first via emulation::emulate_run on effective params.
+    // Validate caller's params BEFORE mutating slot.ua_override so an invalid
+    // call cannot poison the session's stored override state.
+    super::emulation::validate_ua_override(params)?;
+
     let ua_is_empty = params
         .get("userAgent")
         .and_then(Value::as_str)
@@ -688,7 +774,6 @@ pub(super) async fn handle_ua_override(
             .and_then(Value::as_str)
             .is_none_or(str::is_empty);
 
-    // Run validation on caller's params first if invalid, then pick attachment-order winner.
     let effective = {
         let mut guard = hub.lock().await;
         if let Some(slot) = guard.sessions.get_mut(session) {
@@ -701,13 +786,7 @@ pub(super) async fn handle_ua_override(
         guard.effective_ua_override(frame_id)
     };
 
-    // Validate caller's params even if another session wins by attachment order.
-    let _ = super::emulation::emulate_run(engine, method, params).await?;
-    let res = if effective != *params {
-        super::emulation::emulate_run(engine, method, &effective).await?
-    } else {
-        json!({})
-    };
+    let res = super::emulation::emulate_run(engine, method, &effective).await?;
 
     let (native_intl, explicit_locale, explicit_tz) = {
         let guard = hub.lock().await;
@@ -936,4 +1015,41 @@ async fn eval_silent(engine: &str, expression: &str) -> Result<Value, String> {
     })
     .await
     .map_err(session_msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round52_mhtml_snapshot_strips_crlf_and_avoids_boundary_collision() {
+        let evil_url = "https://example.com/\r\nX-Injected: yes\n\0";
+        let evil_html = "<html><body>----MultipartBoundary--diting----</body></html>";
+        let mhtml = format_mhtml_snapshot(evil_url, evil_html);
+        assert!(
+            !mhtml.contains("\nX-Injected:") && !mhtml.contains('\0'),
+            "CRLF/NUL header injection in MHTML location must be neutralized: {mhtml}"
+        );
+        assert!(
+            mhtml.contains("Snapshot-Content-Location: https://example.com/X-Injected: yes\r\nMIME-Version: 1.0\r\n"),
+            "location header must stay on a single sanitized header line: {mhtml}"
+        );
+        assert!(
+            mhtml.contains("boundary=\"----MultipartBoundary--diting-1----\""),
+            "colliding default boundary must rotate to a unique boundary: {mhtml}"
+        );
+        assert!(mhtml.contains(evil_html));
+    }
+
+    #[test]
+    fn round52_valid_permission_name_blocks_proto_pollution_and_oversized() {
+        assert!(valid_permission_name("geolocation"));
+        assert!(valid_permission_name("clipboard-read"));
+        assert!(!valid_permission_name(""));
+        assert!(!valid_permission_name("__proto__"));
+        assert!(!valid_permission_name("constructor"));
+        assert!(!valid_permission_name("prototype"));
+        assert!(!valid_permission_name("bad\nname"));
+        assert!(!valid_permission_name(&"a".repeat(129)));
+    }
 }

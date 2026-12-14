@@ -154,6 +154,7 @@ fn css_prop(
 }
 
 const MAX_INNER_TEXT_DEPTH: usize = 256;
+const MAX_INNER_TEXT_NODES: usize = 200_000;
 
 fn collect(
     dom: &DomTree,
@@ -162,10 +163,12 @@ fn collect(
     out: &mut Vec<Piece>,
     st: &mut ItState,
     depth: usize,
+    visited: &mut usize,
 ) {
-    if depth >= MAX_INNER_TEXT_DEPTH {
+    if depth >= MAX_INNER_TEXT_DEPTH || *visited >= MAX_INNER_TEXT_NODES {
         return;
     }
+    *visited += 1;
     let Some((is_text, text, tag, style_attr, hidden_attr)) =
         dom.with_node(nid, |node| match &node.data {
             NodeData::Text { contents } => {
@@ -310,7 +313,10 @@ fn collect(
         dom.children(nid)
     };
     for child in kids {
-        collect(dom, styles, child, out, st, depth + 1);
+        if *visited >= MAX_INNER_TEXT_NODES {
+            break;
+        }
+        collect(dom, styles, child, out, st, depth + 1, visited);
     }
     if blockish {
         push_sep(out, sep);
@@ -428,8 +434,12 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
     } else {
         dom.children(nid)
     };
+    let mut visited = 0usize;
     for child in root_kids {
-        collect(dom, styles, child, &mut out, &mut st, 0);
+        if visited >= MAX_INNER_TEXT_NODES {
+            break;
+        }
+        collect(dom, styles, child, &mut out, &mut st, 0, &mut visited);
     }
     if out.is_empty() {
         return Some(String::new());

@@ -1413,6 +1413,7 @@ pub(super) fn dom_cmd_mut_state(state: &OpState, cmd: &str, arg1: String, arg2: 
                     .trim()
                     .parse::<f32>()
                     .ok()
+                    .filter(|n| n.is_finite())
                     .map(|n| diting_css::TransitionValue::Opacity(n.clamp(0.0, 1.0))),
                 "color" | "background-color" => diting_css::parse_color(s).map(|c| {
                     diting_css::TransitionValue::Color([

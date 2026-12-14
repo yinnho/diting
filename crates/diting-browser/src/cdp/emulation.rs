@@ -130,7 +130,11 @@ fn page_op(method: &str, params: &Value) -> Result<PageOp, Failure> {
     match method {
         "Page.addScriptToEvaluateOnNewDocument" => {
             const METHOD: &str = "Page.addScriptToEvaluateOnNewDocument";
+            const MAX_INIT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
             let source = string(params, "source")?;
+            if source.len() > MAX_INIT_SCRIPT_BYTES {
+                return Err(invalid("Init script source exceeds 16 MiB limit"));
+            }
             kinds(
                 params,
                 &[
@@ -159,8 +163,12 @@ fn page_op(method: &str, params: &Value) -> Result<PageOp, Failure> {
             // Left out, the list is emptied — nothing blocked.
             // Chromium's `Network.setBlockedURLs` does not block WebSocket
             // handshakes (`ws:` / `wss:`).
-            let urls = texts(params, "urls")?
-                .unwrap_or_default()
+            const MAX_BLOCKED_URLS: usize = 1024;
+            let raw_urls = texts(params, "urls")?.unwrap_or_default();
+            if raw_urls.len() > MAX_BLOCKED_URLS {
+                return Err(invalid("Too many blocked URL patterns (max 1024)"));
+            }
+            let urls = raw_urls
                 .into_iter()
                 .filter(|u| {
                     let low = u.trim_start().to_ascii_lowercase();
@@ -299,6 +307,9 @@ fn emulated_media_op(params: &Value) -> Result<EmulateOp, Failure> {
 /// Each feature is a `name` and a `value`, both strings; an empty name is
 /// taken and matches nothing.
 fn name_values(list: &[Value]) -> Result<Vec<(String, String)>, Failure> {
+    if list.len() > 256 {
+        return Err(invalid("Too many media features (max 256)"));
+    }
     list.iter()
         .map(|item| {
             Ok((
@@ -481,6 +492,10 @@ fn legacy_key(name: &str) -> Option<&'static str> {
 /// replaces, so left out or empty is back on what the UA says. An empty
 /// `userAgent` is the page's own UA again and an `acceptLanguage` left out
 /// or empty its own language, as in Chrome.
+pub(super) fn validate_ua_override(params: &Value) -> Result<(), Failure> {
+    user_agent_op(params).map(|_| ())
+}
+
 fn user_agent_op(params: &Value) -> Result<EmulateOp, Failure> {
     let ua = string(params, "userAgent")?;
     let language = optional_string(params, "acceptLanguage")?;
@@ -575,11 +590,14 @@ fn device_metrics_op(params: &Value) -> Result<EmulateOp, Failure> {
     if !emulated && (position.0.unwrap_or(0) != 0 || position.1.unwrap_or(0) != 0) {
         return Err(invalid("View position should be on the screen"));
     }
-    if ratio < 0.0 {
+    if !ratio.is_finite() || ratio < 0.0 {
         return Err(invalid("deviceScaleFactor must be non-negative"));
     }
+    if ratio > 16.0 {
+        return Err(invalid("deviceScaleFactor must not exceed 16"));
+    }
     if let Some(scale) = scale {
-        if scale <= 0.0 || scale > 10.0 {
+        if !(scale > 0.0 && scale <= 10.0) {
             return Err(invalid("scale must be positive, not greater than 10"));
         }
     }
@@ -630,7 +648,11 @@ fn device_metrics_op(params: &Value) -> Result<EmulateOp, Failure> {
 
 /// A header value is a string, whatever its name — and is read first.
 pub(super) fn parse_extra_headers(params: &Value) -> Result<HashMap<String, String>, Failure> {
+    const MAX_EXTRA_HEADERS: usize = 256;
     let sent = optional(params, "headers", Value::as_object)?.ok_or_else(invalid_params)?;
+    if sent.len() > MAX_EXTRA_HEADERS {
+        return Err(invalid("Too many extra HTTP headers (max 256)"));
+    }
     let headers: HashMap<String, String> = sent
         .iter()
         .map(|(name, value)| Ok((name.clone(), header_value(value)?)))
@@ -656,7 +678,10 @@ fn check_header(name: &str, value: &str) -> Result<(), Failure> {
         return Err(invalid("Invalid parameters"));
     }
     let token = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte);
-    if name.is_empty() || !name.bytes().all(token) {
+    if name.is_empty()
+        || !name.bytes().all(token)
+        || (name.len() >= 9 && name[..9].eq_ignore_ascii_case("__diting_"))
+    {
         return Err(invalid("Invalid header name"));
     }
     if value.contains(['\r', '\n', '\0']) {
@@ -669,6 +694,9 @@ fn check_header(name: &str, value: &str) -> Result<(), Failure> {
 /// number: a whole one without a fraction (`"clientWidth":390`), the rest
 /// with it.
 fn measure(value: f64) -> Value {
+    if !value.is_finite() {
+        return json!(0);
+    }
     match value {
         whole if whole.fract() == 0.0 && whole.abs() < 9_007_199_254_740_992.0 => {
             json!(whole as i64)
@@ -1085,5 +1113,40 @@ mod tests {
             assert_eq!(locale_tag(sent).as_deref(), Some(tag), "{sent:?}");
         }
         assert_eq!(locale_tag(""), None);
+    }
+
+    #[test]
+    fn round52_emulation_caps_and_internal_header_rejection() {
+        // Huge deviceScaleFactor must be rejected.
+        let huge_dpr = json!({
+            "width": 800,
+            "height": 600,
+            "deviceScaleFactor": 1e308,
+            "mobile": false
+        });
+        assert!(device_metrics_op(&huge_dpr).is_err());
+
+        // Internal __diting_* headers must be refused in Network.setExtraHTTPHeaders.
+        let spoof_hdr = json!({
+            "headers": { "__DITING_worker_origin": "https://victim.example" }
+        });
+        assert!(parse_extra_headers(&spoof_hdr).is_err());
+
+        // >256 extra headers must be refused.
+        let mut many = serde_json::Map::new();
+        for i in 0..257 {
+            many.insert(format!("X-H-{i}"), json!("v"));
+        }
+        assert!(parse_extra_headers(&json!({ "headers": many })).is_err());
+
+        // >1024 blocked URL patterns must be refused.
+        let urls: Vec<Value> = (0..1025)
+            .map(|i| json!(format!("*://b{i}.test/*")))
+            .collect();
+        assert!(page_op("Network.setBlockedURLs", &json!({ "urls": urls })).is_err());
+
+        // Non-finite layout metrics must serialize as finite 0, never JSON null.
+        assert_eq!(measure(f64::NAN), json!(0));
+        assert_eq!(measure(f64::INFINITY), json!(0));
     }
 }

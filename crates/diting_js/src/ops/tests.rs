@@ -1071,3 +1071,51 @@ fn round51_fetch_origin_blocks_spoofing_and_console_queue_is_capped() {
     assert_eq!(gs.pending_console_calls.len(), 2048);
     assert_eq!(gs.pending_console_calls.last().unwrap().1, "m2499");
 }
+
+#[test]
+fn round52_ext_sheet_put_caps_and_hit_test_rejects_nan() {
+    use super::dom_style::dom_cmd_sheets;
+    use super::state::JsState;
+
+    let dom = diting_dom::parse_html(
+        "<html><body><div style='width:100px;height:100px'>x</div></body></html>",
+    );
+    let gs = JsState::default();
+
+    // Single oversized sheet (>8 MiB) must be ignored rather than stored.
+    let huge = "a".repeat(8 * 1024 * 1024 + 1);
+    let _ = dom_cmd_sheets(&gs, &dom, "ext_sheet_put", "huge.css".into(), huge);
+    assert!(!gs.ext_sheets.borrow().contains_key("huge.css"));
+
+    // Sheet entry count must cap at 2048.
+    for i in 0..2100 {
+        let _ = dom_cmd_sheets(
+            &gs,
+            &dom,
+            "ext_sheet_put",
+            format!("s{i}.css"),
+            "a{}".into(),
+        );
+    }
+    assert_eq!(gs.ext_sheets.borrow().len(), 2048);
+
+    // Updating an existing entry still succeeds at the cap.
+    let _ = dom_cmd_sheets(&gs, &dom, "ext_sheet_put", "s0.css".into(), "b{}".into());
+    assert_eq!(
+        gs.ext_sheets.borrow().get("s0.css").map(String::as_str),
+        Some("b{}")
+    );
+
+    #[cfg(feature = "screenshot")]
+    {
+        use super::dom_style::hit_test_point_impl;
+        assert_eq!(
+            hit_test_point_impl(&gs, &dom, f32::NAN, 10.0),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            hit_test_point_impl(&gs, &dom, 10.0, f32::INFINITY),
+            Some(Vec::new())
+        );
+    }
+}

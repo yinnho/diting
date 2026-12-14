@@ -1299,6 +1299,11 @@ pub(super) async fn handle(
         }
         "DOMSnapshot.captureSnapshot" => {
             let style_props = texts(params, "computedStyles")?.unwrap_or_default();
+            if style_props.len() > 256 {
+                return Err(Failure::Invalid(
+                    "Too many computedStyles properties (max 256)".to_string(),
+                ));
+            }
             let include_rects = optional_boolean(params, "includeDOMRects")?.unwrap_or(false);
             kinds(
                 params,
@@ -1326,7 +1331,15 @@ pub(super) async fn handle(
                     }}\
                     var parentIndex = [], nodeType = [], nodeName = [], nodeValue = [], backendNodeId = [], attributes = [];\
                     var layoutNodeIndex = [], layoutStyles = [], layoutBounds = [], layoutText = [], offsetRects = [], scrollRects = [], clientRects = [];\
-                    function walk(node, parentIdx) {{\
+                    var seenNodes = new Set();\
+                    var MAX_SNAPSHOT_NODES = 16384;\
+                    var MAX_SNAPSHOT_DEPTH = 256;\
+                    function walk(node, parentIdx, depth) {{\
+                        if (!node || depth > MAX_SNAPSHOT_DEPTH || nodeType.length >= MAX_SNAPSHOT_NODES) return;\
+                        if (typeof node === 'object') {{\
+                            if (seenNodes.has(node)) return;\
+                            seenNodes.add(node);\
+                        }}\
                         var idx = nodeType.length;\
                         parentIndex.push(parentIdx);\
                         nodeType.push(node.nodeType);\
@@ -1368,11 +1381,14 @@ pub(super) async fn handle(
                                 clientRects.push([0, 0, pr.width, pr.height]);\
                             }}\
                         }}\
-                        if (node.childNodes) {{\
-                            for (var c = 0; c < node.childNodes.length; c++) walk(node.childNodes[c], idx);\
+                        if (node.childNodes && depth < MAX_SNAPSHOT_DEPTH) {{\
+                            for (var c = 0; c < node.childNodes.length; c++) {{\
+                                if (nodeType.length >= MAX_SNAPSHOT_NODES) break;\
+                                walk(node.childNodes[c], idx, depth + 1);\
+                            }}\
                         }}\
                     }}\
-                    walk(document, -1);\
+                    walk(document, -1, 0);\
                     var layout = {{\
                         nodeIndex: layoutNodeIndex,\
                         styles: layoutStyles,\
