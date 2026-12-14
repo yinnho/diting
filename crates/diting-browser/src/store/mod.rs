@@ -186,18 +186,15 @@ fn is_cjk(c: char) -> bool {
 /// One token per CJK character (spaces inserted) so the unicode61 tokenizer
 /// can match Chinese substrings as FTS phrases.
 fn split_cjk(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len() * 2);
-    for (i, &c) in chars.iter().enumerate() {
+    let mut out = String::with_capacity(text.len().saturating_add(text.len() / 2));
+    let mut prev_cjk = false;
+    for (i, c) in text.chars().enumerate() {
         let cjk = is_cjk(c);
-        if cjk {
-            if i > 0 {
-                out.push(' ');
-            }
-        } else if i > 0 && is_cjk(chars[i - 1]) {
+        if i > 0 && (cjk || prev_cjk) {
             out.push(' ');
         }
         out.push(c);
+        prev_cjk = cjk;
     }
     out
 }
@@ -419,12 +416,12 @@ impl Store {
     /// hit can prefix its snippet with so an agent knows where on the page
     /// the match landed. `None` when the page isn't cached or no heading
     /// precedes the match.
-    fn section_for_hit(&self, url: &str, terms: &[&str]) -> Option<String> {
+    fn section_for_hit(&self, owner: &str, url: &str, terms: &[&str]) -> Option<String> {
         let content: String = self
             .conn
             .query_row(
-                "SELECT content FROM pages WHERE norm_url = ?1 AND expires_at > ?2",
-                params![normalize_url(url), now()],
+                "SELECT content FROM pages WHERE owner = ?1 AND norm_url = ?2 AND expires_at > ?3",
+                params![owner, normalize_url(url), now()],
                 |r| r.get(0),
             )
             .ok()?;
@@ -533,7 +530,7 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM session_snapshots WHERE updated_at < ?1",
-                params![now() - max_age_secs],
+                params![now().saturating_sub(max_age_secs)],
             )
             .map_err(|e| e.to_string())
     }
@@ -748,7 +745,7 @@ pub fn record_search(owner: &str, query: &str, categories: &str, resp: &crate::S
 /// Section locator for search hits (see the store method). `None` when the
 /// store is off or the page isn't cached.
 pub fn section_for_hit(url: &str, terms: &[&str]) -> Option<String> {
-    with_store(|st| Ok(st.section_for_hit(url, terms)))
+    with_store(|st| Ok(st.section_for_hit(&norm_owner(REST_OWNER), url, terms)))
         .ok()
         .flatten()
 }

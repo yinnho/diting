@@ -287,3 +287,32 @@ fn db_path_honors_ephemeral_and_isolation_dirs() {
         "ephemeral must outrank an explicit store path"
     );
 }
+
+#[test]
+fn round49_section_for_hit_is_owner_scoped() {
+    let st = test_store();
+    st.record_fetch(
+        "session-secret",
+        "https://docs.example.test/page",
+        "Private",
+        "## Secret Heading\n\ncontains confidential_token here",
+        "fast",
+        false,
+    );
+    assert_eq!(
+        st.section_for_hit(
+            "session-secret",
+            "https://docs.example.test/page",
+            &["confidential_token"]
+        )
+        .as_deref(),
+        Some("Secret Heading")
+    );
+    assert!(st
+        .section_for_hit(
+            REST_OWNER,
+            "https://docs.example.test/page",
+            &["confidential_token"]
+        )
+        .is_none());
+}

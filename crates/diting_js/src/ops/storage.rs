@@ -27,6 +27,10 @@ pub(super) fn op_fetch_record_failure(
         .as_secs_f64();
     let shared = state.borrow::<SharedState>().clone();
     let mut gs = shared.borrow_mut();
+    const MAX_JS_NETWORK_EVENTS: usize = 4096;
+    if gs.js_network_events.len() >= MAX_JS_NETWORK_EVENTS {
+        gs.js_network_events.remove(0);
+    }
     let seq = gs.js_network_events.len() + 1;
     gs.js_network_events.push(super::JsNetworkEvent {
         request_id: format!("local-fail-{seq}-{}", (now * 1000.0) as u64),
@@ -161,6 +165,100 @@ fn idb_storage_file(origin: &str) -> Option<std::path::PathBuf> {
     origin_bucket_file("indexedDB", origin)
 }
 
+/// Hard Rust-side byte cap per origin bucket (above Web Storage's 5 MiB JS
+/// quota to leave headroom for IndexedDB metadata while blocking multi-GB
+/// RAM/disk OOM bombs through direct `_OPS.op_storage_write` calls).
+const MAX_ORIGIN_STORAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STORAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Schemeful site (`scheme://registrable-domain`) for an HTTP(S) (or
+/// `blob:http(s)://...`) URL or origin string.
+fn schemeful_site(origin: &str) -> Option<String> {
+    let u = url::Url::parse(origin).ok()?;
+    let u = if u.scheme() == "blob" {
+        url::Url::parse(&u.origin().ascii_serialization()).ok()?
+    } else {
+        u
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = u.host_str()?;
+    let reg = diting_net::registrable_domain(host);
+    if reg.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{reg}", u.scheme()))
+}
+
+/// Fallback top-site shape matching `storage_partition_d1p::schemeful_site_for_origin`
+/// for partitioned third-party iframe keys (`^0{top_site}`) when `top_site` was
+/// computed by `diting_runtime`'s compact 2-label PSL list.
+fn compact_runtime_site(doc_url: &str) -> Option<String> {
+    let u = url::Url::parse(doc_url).ok()?;
+    let u = if u.scheme() == "blob" {
+        url::Url::parse(&u.origin().ascii_serialization()).ok()?
+    } else {
+        u
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let scheme = u.scheme();
+    let host_lc = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if u.host()
+        .is_some_and(|h| matches!(h, url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+        || !host_lc.contains('.')
+    {
+        return Some(format!("{scheme}://{host_lc}"));
+    }
+    let labels: Vec<&str> = host_lc.split('.').collect();
+    let n = labels.len();
+    let tail2 = format!("{}.{}", labels[n - 2], labels[n - 1]);
+    Some(format!("{scheme}://{tail2}"))
+}
+
+/// Authoritative same-site / partition-scoped gate for `_OPS.op_storage_*` and
+/// `_OPS.op_idb_*` so untrusted page JS on `https://evil.example/` cannot read
+/// or overwrite another origin's persistent `localStorage` / `IndexedDB` by
+/// passing a spoofed `origin` string.
+fn storage_key_allowed_for_doc(doc_url: &str, requested: &str) -> bool {
+    if requested.is_empty()
+        || requested == "null"
+        || requested.bytes().any(|b| b <= 0x1F || b == 0x7F)
+    {
+        return false;
+    }
+    let Some(doc_site) = schemeful_site(doc_url) else {
+        return false;
+    };
+    if let Some((frame_origin, part_top_site)) = requested.split_once("^0") {
+        // Third-party partitioned iframe key (`{frame_origin}^0{top_site}`).
+        return !frame_origin.contains('^')
+            && !part_top_site.contains('^')
+            && schemeful_site(frame_origin).is_some()
+            && (part_top_site == doc_site
+                || compact_runtime_site(doc_url).as_deref() == Some(part_top_site));
+    }
+    if let Some(frame_origin) = requested.strip_suffix("^31") {
+        // A-B-A cross-site ancestor key (`{frame_origin}^31`).
+        return !frame_origin.contains('^')
+            && schemeful_site(frame_origin).as_deref() == Some(doc_site.as_str());
+    }
+    if requested.contains('^') {
+        return false;
+    }
+    schemeful_site(requested).as_deref() == Some(doc_site.as_str())
+}
+
+fn read_bounded_storage_file(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_STORAGE_FILE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 pub(super) fn storage_load_locked(origin: &str) {
     let mut loaded = LOCAL_STORAGE_LOADED
         .lock()
@@ -171,7 +269,7 @@ pub(super) fn storage_load_locked(origin: &str) {
     let Some(path) = storage_file(origin) else {
         return;
     };
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Some(raw) = read_bounded_storage_file(&path) else {
         return;
     };
     let Ok(mut entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
@@ -210,7 +308,7 @@ fn idb_load_locked(origin: &str) {
     let Some(path) = idb_storage_file(origin) else {
         return;
     };
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Some(raw) = read_bounded_storage_file(&path) else {
         return;
     };
     let Ok(entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
@@ -226,11 +324,14 @@ fn idb_load_locked(origin: &str) {
 #[diting_op]
 #[string]
 pub(super) fn op_storage_read(state: &OpState, #[string] origin: &str) -> String {
-    let partition = state
-        .borrow::<SharedState>()
-        .borrow()
-        .storage_partition
-        .clone();
+    let (doc_url, partition) = {
+        let shared = state.borrow::<SharedState>();
+        let gs = shared.borrow();
+        (gs.document.url(), gs.storage_partition.clone())
+    };
+    if !storage_key_allowed_for_doc(&doc_url, origin) {
+        return "{}".to_string();
+    }
     let key = match partition {
         Some(part) => format!("{part}::{origin}"),
         None => {
@@ -243,6 +344,12 @@ pub(super) fn op_storage_read(state: &OpState, #[string] origin: &str) -> String
     serde_json::to_string(&entries.unwrap_or(&HashMap::new())).unwrap_or_else(|_| "{}".to_string())
 }
 
+fn bucket_bytes(entries: &HashMap<String, String>) -> usize {
+    entries.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len()).saturating_add(v.len())
+    })
+}
+
 fn apply_storage_write(entries: &mut HashMap<String, String>, write: &serde_json::Value) -> bool {
     if let Some(op) = write.get("__diting_op").and_then(|v| v.as_str()) {
         match op {
@@ -253,6 +360,17 @@ fn apply_storage_write(entries: &mut HashMap<String, String>, write: &serde_json
                 let Some(value) = write.get("value").and_then(|v| v.as_str()) else {
                     return false;
                 };
+                let prev_bytes = entries
+                    .get(key)
+                    .map(|old| key.len().saturating_add(old.len()))
+                    .unwrap_or(0);
+                let new_bytes = key.len().saturating_add(value.len());
+                let projected = bucket_bytes(entries)
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(new_bytes);
+                if projected > MAX_ORIGIN_STORAGE_BYTES {
+                    return false;
+                }
                 entries.insert(key.to_string(), value.to_string());
             }
             "remove" => {
@@ -271,6 +389,9 @@ fn apply_storage_write(entries: &mut HashMap<String, String>, write: &serde_json
     // the mutation arm above.
     match serde_json::from_value::<HashMap<String, String>>(write.clone()) {
         Ok(snapshot) => {
+            if bucket_bytes(&snapshot) > MAX_ORIGIN_STORAGE_BYTES {
+                return false;
+            }
             *entries = snapshot;
             true
         }
@@ -289,14 +410,17 @@ fn apply_storage_write_locked(
 
 #[diting_op]
 pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string] json: &str) {
+    let (doc_url, partition) = {
+        let shared = state.borrow::<SharedState>();
+        let gs = shared.borrow();
+        (gs.document.url(), gs.storage_partition.clone())
+    };
+    if !storage_key_allowed_for_doc(&doc_url, origin) {
+        return;
+    }
     let Ok(write) = serde_json::from_str::<serde_json::Value>(json) else {
         return;
     };
-    let partition = state
-        .borrow::<SharedState>()
-        .borrow()
-        .storage_partition
-        .clone();
     let partitioned = partition.is_some();
     let key = match partition {
         Some(part) => format!("{part}::{origin}"),
@@ -330,11 +454,14 @@ pub(super) fn op_storage_write(state: &OpState, #[string] origin: &str, #[string
 #[diting_op]
 #[string]
 pub(super) fn op_idb_read(state: &OpState, #[string] origin: &str) -> String {
-    let partition = state
-        .borrow::<SharedState>()
-        .borrow()
-        .storage_partition
-        .clone();
+    let (doc_url, partition) = {
+        let shared = state.borrow::<SharedState>();
+        let gs = shared.borrow();
+        (gs.document.url(), gs.storage_partition.clone())
+    };
+    if !storage_key_allowed_for_doc(&doc_url, origin) {
+        return "{}".to_string();
+    }
     let key = match partition {
         Some(part) => format!("{part}::{origin}"),
         None => {
@@ -349,14 +476,17 @@ pub(super) fn op_idb_read(state: &OpState, #[string] origin: &str) -> String {
 
 #[diting_op]
 pub(super) fn op_idb_write(state: &OpState, #[string] origin: &str, #[string] json: &str) {
+    let (doc_url, partition) = {
+        let shared = state.borrow::<SharedState>();
+        let gs = shared.borrow();
+        (gs.document.url(), gs.storage_partition.clone())
+    };
+    if !storage_key_allowed_for_doc(&doc_url, origin) {
+        return;
+    }
     let Ok(write) = serde_json::from_str::<serde_json::Value>(json) else {
         return;
     };
-    let partition = state
-        .borrow::<SharedState>()
-        .borrow()
-        .storage_partition
-        .clone();
     let partitioned = partition.is_some();
     let key = match partition {
         Some(part) => format!("{part}::{origin}"),
@@ -651,5 +781,63 @@ mod tests {
             entries,
             HashMap::from([("fresh".to_string(), "value".to_string())])
         );
+    }
+
+    #[test]
+    fn round49_storage_key_blocks_cross_site_spoofing_and_enforces_quota() {
+        use super::{storage_key_allowed_for_doc, MAX_ORIGIN_STORAGE_BYTES};
+
+        // Same-site & partitioned-under-self keys are allowed.
+        assert!(storage_key_allowed_for_doc(
+            "https://app.example.com/page",
+            "https://app.example.com"
+        ));
+        assert!(storage_key_allowed_for_doc(
+            "https://app.example.com/page",
+            "https://sub.example.com"
+        ));
+        assert!(storage_key_allowed_for_doc(
+            "https://app.example.com/page",
+            "https://third.party^0https://example.com"
+        ));
+        assert!(storage_key_allowed_for_doc(
+            "https://app.example.com/page",
+            "https://app.example.com^31"
+        ));
+        assert!(storage_key_allowed_for_doc(
+            "blob:https://app.example.com/550e8400-e29b-41d4-a716-446655440000",
+            "https://app.example.com"
+        ));
+
+        // Cross-site unpartitioned, wrong-partition, scheme-mismatch, and opaque docs are blocked.
+        assert!(!storage_key_allowed_for_doc(
+            "https://evil.example/page",
+            "https://bank.example"
+        ));
+        assert!(!storage_key_allowed_for_doc(
+            "http://example.com/page",
+            "https://example.com"
+        ));
+        assert!(!storage_key_allowed_for_doc(
+            "https://evil.example/page",
+            "https://bank.example^0https://other.example"
+        ));
+        assert!(!storage_key_allowed_for_doc(
+            "data:text/html,hi",
+            "https://bank.example"
+        ));
+        assert!(!storage_key_allowed_for_doc(
+            "about:blank",
+            "https://bank.example"
+        ));
+
+        // Quota rejects writes exceeding MAX_ORIGIN_STORAGE_BYTES.
+        let mut entries = HashMap::new();
+        let huge = "a".repeat(MAX_ORIGIN_STORAGE_BYTES + 1);
+        assert!(!apply_storage_write(
+            &mut entries,
+            &json!({"__diting_op": "set", "key": "k", "value": huge})
+        ));
+        assert!(entries.is_empty());
     }
 }

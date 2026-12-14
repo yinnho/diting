@@ -92,13 +92,18 @@ pub fn render(template: &str, data: &serde_json::Value) -> Result<String, OpenEr
 /// 填模板并写成当前要显示的页。这个文件就是屏幕所有权：在 = 浏览器
 /// 持屏，删掉 = 让位回开机画面（panel 盯着它）。
 pub fn open(template: &str, data: &serde_json::Value) -> Result<usize, OpenError> {
+    use std::io::Write as _;
     let html = render(template, data)?;
-    if let Some(parent) = Path::new(SHOW_PATH).parent() {
-        std::fs::create_dir_all(parent).map_err(|e| OpenError::WriteShow(e.to_string()))?;
-    }
-    let tmp = format!("{SHOW_PATH}.tmp");
-    std::fs::write(&tmp, &html).map_err(|e| OpenError::WriteShow(e.to_string()))?;
-    std::fs::rename(&tmp, SHOW_PATH).map_err(|e| OpenError::WriteShow(e.to_string()))?;
+    let parent = Path::new(SHOW_PATH)
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| OpenError::WriteShow(e.to_string()))?;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| OpenError::WriteShow(e.to_string()))?;
+    tmp.write_all(html.as_bytes())
+        .map_err(|e| OpenError::WriteShow(e.to_string()))?;
+    tmp.persist(SHOW_PATH)
+        .map_err(|e| OpenError::WriteShow(e.error.to_string()))?;
     Ok(html.len())
 }
 
@@ -138,7 +143,32 @@ fn load_at(root: &Path, id: &str) -> Result<String, OpenError> {
         Err(_) => Vec::new(),
     };
     if let Some((_, file)) = disk.iter().find(|(k, _)| k == id) {
-        return std::fs::read_to_string(root.join(file)).map_err(|e| OpenError::NoFile {
+        let rel = Path::new(file);
+        if file.is_empty()
+            || file.contains('\0')
+            || file.contains(':')
+            || !rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(OpenError::NoFile {
+                id: id.to_string(),
+                why: format!("{file}: invalid template path"),
+            });
+        }
+        let target = root.join(rel);
+        const MAX_TEMPLATE_BYTES: u64 = 4 * 1024 * 1024;
+        let meta = std::fs::metadata(&target).map_err(|e| OpenError::NoFile {
+            id: id.to_string(),
+            why: format!("{file}: {e}"),
+        })?;
+        if !meta.is_file() || meta.len() > MAX_TEMPLATE_BYTES {
+            return Err(OpenError::NoFile {
+                id: id.to_string(),
+                why: format!("{file}: not a bounded regular file"),
+            });
+        }
+        return std::fs::read_to_string(&target).map_err(|e| OpenError::NoFile {
             id: id.to_string(),
             why: format!("{file}: {e}"),
         });
@@ -195,6 +225,8 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 #[cfg(test)]
@@ -343,5 +375,25 @@ mod tests {
     fn render_at(root: &Path, id: &str, data: &serde_json::Value) -> Result<String, OpenError> {
         let html = load_at(root, id)?;
         Ok(fill(&html, data))
+    }
+
+    #[test]
+    fn round49_tmpl_escapes_quotes_and_blocks_traversal() {
+        let filled = fill(
+            r#"<script>var b64 = "{{svg_b64}}";</script>"#,
+            &serde_json::json!({"svg_b64": "\"; alert('x'); //"}),
+        );
+        assert!(!filled.contains("alert('x')"));
+        assert!(filled.contains("&quot;"));
+        assert!(filled.contains("&#39;"));
+
+        let evil = fixture(
+            r#"{"templates":[{"id":"esc","file":"../../etc/passwd"}]}"#,
+            &[],
+        );
+        assert!(matches!(
+            load_at(&evil, "esc"),
+            Err(OpenError::NoFile { id, .. }) if id == "esc"
+        ));
     }
 }

@@ -34,17 +34,27 @@ use diting::diting_css::{parse_color, parse_linear_gradient, Color};
 
 /// Per-image body cap, matching the other pump fetch paths.
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Bound unique media fetches and aggregate embedded media bytes per deck so
+/// a slide deck with thousands of external `<img>` tags cannot hang export or
+/// exhaust memory.
+const MAX_MEDIA_ITEMS: usize = 64;
+const MAX_TOTAL_MEDIA_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ELEMENTS_PER_SLIDE: usize = 2_000;
 
 // ---------------------------------------------------------------------------
 // Walker — the JS side. Runs once, returns one record per selector match.
 // ---------------------------------------------------------------------------
 
 /// The selector rides in as a JSON-encoded string literal — it is page
-/// input, never trusted JS source.
-const WALKER_JS: &str = r#"function(sel) {
+/// input, never trusted JS source. `maxPages` short-circuits before walking
+/// DOM/computed styles when the selector matches more slides than allowed.
+const WALKER_JS: &str = r#"function(sel, maxPages, maxEls) {
   const roots = Array.from(document.querySelectorAll(sel));
+  if (roots.length > maxPages) {
+    return { overflow: roots.length };
+  }
   const skipTags = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','LINK','META','HEAD','TITLE']);
-  return roots.map(root => {
+  const slides = roots.map(root => {
     const rr = root.getBoundingClientRect();
     const rs = getComputedStyle(root);
     const slide = {
@@ -54,6 +64,7 @@ const WALKER_JS: &str = r#"function(sel) {
     };
     const walk = (el) => {
       for (const c of el.children) {
+        if (slide.elements.length >= maxEls) return;
         if (skipTags.has(c.tagName)) continue;
         if (c.tagName.toLowerCase() === 'svg') continue;
         const st = getComputedStyle(c);
@@ -91,6 +102,7 @@ const WALKER_JS: &str = r#"function(sel) {
     walk(root);
     return slide;
   });
+  return { slides };
 }"#;
 
 #[derive(Debug, Deserialize)]
@@ -152,6 +164,14 @@ struct WalkedElement {
 // Collect: live page → package bytes.
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Deserialize)]
+struct WalkResult {
+    #[serde(default)]
+    overflow: Option<usize>,
+    #[serde(default)]
+    slides: Vec<WalkedSlide>,
+}
+
 /// Walk every `selector` match on the live page and package it as an
 /// editable PPTX. One slide per match, element-level DrawingML inside.
 /// `selector` must match at least one element; more than `max_pages`
@@ -163,11 +183,20 @@ pub async fn pptx_native_deck(
     max_pages: usize,
 ) -> Result<(Vec<u8>, usize), PageError> {
     let lit = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
-    let val = page.evaluate(&format!("({WALKER_JS})({lit})"));
-    let slides: Vec<WalkedSlide> =
+    let val = page.evaluate(&format!(
+        "({WALKER_JS})({lit}, {max_pages}, {MAX_ELEMENTS_PER_SLIDE})"
+    ));
+    let walked: WalkResult =
         serde_json::from_value(val).map_err(|_| PageError::NoSelectorMatches {
             selector: selector.to_string(),
         })?;
+    if let Some(asked) = walked.overflow {
+        return Err(PageError::PageCapExceeded {
+            asked,
+            cap: max_pages,
+        });
+    }
+    let slides = walked.slides;
     if slides.is_empty() {
         return Err(PageError::NoSelectorMatches {
             selector: selector.to_string(),
@@ -195,18 +224,45 @@ struct Media {
     index: HashMap<String, String>,
 }
 
+fn is_on_slide(e: &WalkedElement, s: &WalkedSlide) -> bool {
+    e.x.is_finite()
+        && e.y.is_finite()
+        && e.w.is_finite()
+        && e.h.is_finite()
+        && s.w.is_finite()
+        && s.h.is_finite()
+        && e.w > 0.0
+        && e.h > 0.0
+        && e.x + e.w > 0.0
+        && e.y + e.h > 0.0
+        && e.x < s.w
+        && e.y < s.h
+}
+
 async fn resolve_media(page: &Page, slides: &[WalkedSlide]) -> Media {
     // Unique srcs in first-use order (DOM order keeps the package
-    // deterministic). Relative srcs resolve against the document URL.
+    // deterministic). Relative srcs resolve against the document URL, and
+    // raw aliases map to the same media part so `map_slide` resolves both
+    // absolute and relative `<img src>` attributes.
     let base = page.url_string();
     let mut urls: Vec<String> = Vec::new();
-    let mut seen: HashMap<String, ()> = HashMap::new();
+    let mut raw_aliases: HashMap<String, Vec<String>> = HashMap::new();
     for s in slides {
         for e in &s.elements {
+            if !is_on_slide(e, s) {
+                continue;
+            }
             if let Some(src) = &e.img {
                 let abs = absolutize(src, &base);
-                if seen.insert(abs.clone(), ()).is_none() {
-                    urls.push(abs);
+                if !raw_aliases.contains_key(&abs) {
+                    if urls.len() >= MAX_MEDIA_ITEMS {
+                        continue;
+                    }
+                    urls.push(abs.clone());
+                }
+                let aliases = raw_aliases.entry(abs).or_default();
+                if !aliases.iter().any(|a| a == src) {
+                    aliases.push(src.clone());
                 }
             }
         }
@@ -214,11 +270,21 @@ async fn resolve_media(page: &Page, slides: &[WalkedSlide]) -> Media {
 
     let mut parts = Vec::new();
     let mut index = HashMap::new();
+    let mut total_bytes = 0usize;
     for (i, u) in urls.iter().enumerate() {
         if let Some(bytes) = fetch_image(page, u).await {
+            if total_bytes.saturating_add(bytes.len()) > MAX_TOTAL_MEDIA_BYTES {
+                continue;
+            }
             if let Some(ext) = sniff_ext(&bytes) {
                 let path = format!("ppt/media/image{}.{ext}", i + 1);
+                total_bytes = total_bytes.saturating_add(bytes.len());
                 index.insert(u.clone(), path.clone());
+                if let Some(aliases) = raw_aliases.get(u) {
+                    for raw in aliases {
+                        index.insert(raw.clone(), path.clone());
+                    }
+                }
                 parts.push((path, bytes));
             }
         }
@@ -432,7 +498,7 @@ fn geom_xml(border_radius: Option<&str>, w: f32, h: f32) -> String {
         .and_then(|tok| tok.strip_suffix("px"))
         .and_then(|n| n.parse::<f32>().ok())
         .unwrap_or(0.0);
-    if r > 0.0 && w > 0.0 && h > 0.0 {
+    if r.is_finite() && w.is_finite() && h.is_finite() && r > 0.0 && w > 0.0 && h > 0.0 {
         let adj = (r / w.min(h) * 100000.0).round().clamp(0.0, 50000.0) as u32;
         format!(
             r#"<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val {adj}"/></a:avLst></a:prstGeom>"#
@@ -590,15 +656,19 @@ fn text_shape(id: u64, e: &WalkedElement, fill: Option<&Fill>) -> String {
 
     let bold_attr = if bold { r#" b="1""# } else { "" };
 
-    let paras: String = paragraphs
-        .iter()
-        .map(|line| {
-            format!(
-                r#"<a:p><a:pPr algn="{algn}">{ln_spc}</a:pPr><a:r><a:rPr lang="en-US" sz="{sz}" dirty="0"{bold_attr}>{color_xml}{typeface}</a:rPr><a:t>{}</a:t></a:r></a:p>"#,
-                xml_escape(line),
-            )
-        })
-        .collect();
+    let paras: String = if paragraphs.is_empty() {
+        r#"<a:p><a:endParaRPr lang="en-US"/></a:p>"#.to_string()
+    } else {
+        paragraphs
+            .iter()
+            .map(|line| {
+                format!(
+                    r#"<a:p><a:pPr algn="{algn}">{ln_spc}</a:pPr><a:r><a:rPr lang="en-US" sz="{sz}" dirty="0"{bold_attr}>{color_xml}{typeface}</a:rPr><a:t>{}</a:t></a:r></a:p>"#,
+                    xml_escape(line),
+                )
+            })
+            .collect()
+    };
 
     let fill_xml_str = fill
         .map(|f| fill_xml(f, opacity))
@@ -684,9 +754,9 @@ fn map_slide(s: &WalkedSlide, media: &Media) -> (String, String) {
     }
 
     for e in &s.elements {
-        // Off-slide boxes never show; skip instead of exporting invisible
-        // shapes (elements can hang past the root via negative margins).
-        if e.x + e.w <= 0.0 || e.y + e.h <= 0.0 || e.x >= s.w || e.y >= s.h {
+        // Off-slide or non-finite boxes never show; skip instead of exporting
+        // invisible shapes (elements can hang past the root via negative margins).
+        if !is_on_slide(e, s) {
             continue;
         }
         if let Some(src) = &e.img {
@@ -701,7 +771,7 @@ fn map_slide(s: &WalkedSlide, media: &Media) -> (String, String) {
             }
             continue;
         }
-        let has_text = e.text.as_deref().is_some_and(|t| !t.is_empty());
+        let has_text = e.text.as_deref().is_some_and(|t| !t.trim().is_empty());
         let fill = element_fill(e.bg.as_deref(), e.bg_image.as_deref());
         if !has_text && fill.is_none() {
             continue; // no-op container: nothing visual of its own
@@ -739,12 +809,12 @@ fn map_slide(s: &WalkedSlide, media: &Media) -> (String, String) {
 fn pack(slides: &[WalkedSlide], media: &Media) -> Vec<u8> {
     let deck_w = slides
         .iter()
-        .map(|s| s.w as f32)
+        .map(|s| if s.w.is_finite() { s.w as f32 } else { 0.0 })
         .fold(0.0_f32, f32::max)
         .max(1.0);
     let deck_h = slides
         .iter()
-        .map(|s| s.h as f32)
+        .map(|s| if s.h.is_finite() { s.h as f32 } else { 0.0 })
         .fold(0.0_f32, f32::max)
         .max(1.0);
     let out: Vec<(String, String)> = slides.iter().map(|s| map_slide(s, media)).collect();
@@ -1294,5 +1364,54 @@ html,body{margin:0;padding:0}
             pptx_native_deck(&mut page, ".slide", 0).await,
             Err(PageError::PageCapExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn round49_pptx_handles_whitespace_text_nonfinite_coords_and_relative_index() {
+        // Whitespace-only text must not emit an empty <p:txBody> lacking <a:p>,
+        // and non-finite coordinates must be dropped instead of corrupting XML.
+        let mut ws = el("DIV", 10.0, 10.0, 100.0, 40.0);
+        ws.text = Some("  \n \t ".to_string());
+        ws.bg = Some("rgb(10, 20, 30)".to_string());
+
+        let mut nan_box = el("DIV", f64::NAN, 0.0, 100.0, 50.0);
+        nan_box.text = Some("should skip".to_string());
+
+        let mut rel_img = el("IMG", 20.0, 20.0, 60.0, 60.0);
+        rel_img.img = Some("/assets/logo.png".to_string());
+
+        let s = slide(400.0, 300.0, vec![ws, nan_box, rel_img]);
+        let media = Media {
+            parts: vec![(
+                "ppt/media/image1.png".to_string(),
+                vec![0x89, b'P', b'N', b'G'],
+            )],
+            index: HashMap::from([
+                (
+                    "https://example.test/assets/logo.png".to_string(),
+                    "ppt/media/image1.png".to_string(),
+                ),
+                (
+                    "/assets/logo.png".to_string(),
+                    "ppt/media/image1.png".to_string(),
+                ),
+            ]),
+        };
+        let pptx = pack(&[s], &media);
+        let entries = entries_of(&pptx);
+        let slide_xml = entries
+            .iter()
+            .find(|(n, _)| n == "ppt/slides/slide1.xml")
+            .map(|(_, d)| String::from_utf8_lossy(d).to_string())
+            .expect("slide1");
+        let rels_xml = entries
+            .iter()
+            .find(|(n, _)| n == "ppt/slides/_rels/slide1.xml.rels")
+            .map(|(_, d)| String::from_utf8_lossy(d).to_string())
+            .expect("slide1 rels");
+        assert!(!slide_xml.contains("should skip"));
+        assert!(!slide_xml.contains("<p:txBody>"));
+        assert!(slide_xml.contains("<p:pic>"));
+        assert!(rels_xml.contains(r#"Target="../media/image1.png""#));
     }
 }

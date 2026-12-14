@@ -107,7 +107,11 @@ pub fn is_known_public_suffix(host: &str) -> bool {
         .trim_start_matches('.')
         .trim_end_matches('.')
         .to_lowercase();
-    if h.is_empty() || h.parse::<std::net::IpAddr>().is_ok() {
+    let unbracketed = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&h);
+    if h.is_empty() || unbracketed.parse::<std::net::IpAddr>().is_ok() {
         return false;
     }
     let labels: Vec<&str> = h.split('.').collect();
@@ -123,7 +127,11 @@ pub fn is_known_public_suffix(host: &str) -> bool {
 /// are their own opaque site: equal only to themselves.
 pub fn registrable_domain(host: &str) -> String {
     let h = host.trim_end_matches('.').to_lowercase();
-    if h.parse::<std::net::IpAddr>().is_ok() {
+    let unbracketed = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&h);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
         return h;
     }
     let labels: Vec<&str> = h.split('.').collect();
@@ -290,5 +298,15 @@ mod tests {
         assert_eq!(registrable_domain(&deep), "a.co.uk");
         assert!(!is_known_public_suffix(&deep));
         assert_eq!(suffix_match(&[]), (0, false));
+    }
+
+    #[test]
+    fn bracketed_ipv6_literals_stay_opaque_sites() {
+        assert_eq!(registrable_domain("[::1]"), "[::1]");
+        assert_eq!(
+            registrable_domain("[::ffff:127.0.0.1]"),
+            "[::ffff:127.0.0.1]"
+        );
+        assert!(!is_known_public_suffix("[::ffff:127.0.0.1]"));
     }
 }
