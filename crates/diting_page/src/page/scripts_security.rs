@@ -164,13 +164,20 @@ pub(super) fn subresource_passes_corp_and_sri(
                 && matches!(resp.url.scheme(), "http" | "https") =>
         {
             du.origin() != resp.url.origin()
+                || resp
+                    .redirected_from
+                    .iter()
+                    .any(|u| matches!(u.scheme(), "http" | "https") && u.origin() != du.origin())
         }
+        // Opaque-origin documents (`data:`, `about:blank`, `file:`, etc.)
+        // fetching an HTTP(S) subresource are always cross-origin with origin "null".
+        Some(_) | None if matches!(resp.url.scheme(), "http" | "https") => true,
         _ => false,
     };
     let doc_origin = doc_url
         .filter(|u| matches!(u.scheme(), "http" | "https"))
         .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default();
+        .unwrap_or_else(|| "null".to_string());
 
     if is_cross_origin {
         if let Some(co) = crossorigin {
@@ -546,5 +553,91 @@ impl Page {
                 js.set_current_script(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod round43_tests {
+    use super::*;
+
+    fn mk_resp(
+        url: &str,
+        headers: &[(&str, &str)],
+        redirected_from: &[&str],
+    ) -> diting_net::Response {
+        diting_net::Response {
+            url: Url::parse(url).unwrap(),
+            status: 200,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: b"console.log(1);".to_vec(),
+            redirected_from: redirected_from
+                .iter()
+                .map(|u| Url::parse(u).unwrap())
+                .collect(),
+            redirect_hops: Vec::new(),
+            request_headers: HashMap::new(),
+            from_cache: false,
+            via_proxy: false,
+        }
+    }
+
+    #[test]
+    fn round43_opaque_origin_and_cross_origin_redirect_enforce_corp_and_cors() {
+        let data_doc = Url::parse("data:text/html,hi").unwrap();
+        let same_origin_doc = Url::parse("https://a.example/page").unwrap();
+
+        // 1. Opaque `data:` document must NOT bypass CORP: same-origin or same-site.
+        let corp_resp = mk_resp(
+            "https://victim.example/s.js",
+            &[("cross-origin-resource-policy", "same-origin")],
+            &[],
+        );
+        assert!(subresource_passes_corp_and_sri(&corp_resp, Some(&data_doc), None, None).is_err());
+
+        // 2. Opaque `data:` document with `crossorigin` requires ACAO (`*` or `null`).
+        let no_acao = mk_resp("https://victim.example/s.js", &[], &[]);
+        assert!(subresource_passes_corp_and_sri(
+            &no_acao,
+            Some(&data_doc),
+            Some("anonymous"),
+            None
+        )
+        .is_err());
+        let star_acao = mk_resp(
+            "https://victim.example/s.js",
+            &[("access-control-allow-origin", "*")],
+            &[],
+        );
+        assert!(subresource_passes_corp_and_sri(
+            &star_acao,
+            Some(&data_doc),
+            Some("anonymous"),
+            None
+        )
+        .is_ok());
+
+        // 3. Same-origin final URL that redirected through a cross-origin hop must still
+        //    enforce CORS (`crossorigin` attribute present).
+        let bounced = mk_resp(
+            "https://a.example/final.js",
+            &[],
+            &["https://a.example/start", "https://b.example/hop"],
+        );
+        assert!(subresource_passes_corp_and_sri(
+            &bounced,
+            Some(&same_origin_doc),
+            Some("anonymous"),
+            None
+        )
+        .is_err());
+
+        // 4. Case-insensitive `DATA:` URI decoding.
+        assert_eq!(
+            super::super::load::decode_data_uri("DATA:text/css;base64,Ym9keXt9").as_deref(),
+            Some(b"body{}".as_slice())
+        );
     }
 }

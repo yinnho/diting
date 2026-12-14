@@ -456,6 +456,7 @@ pub(crate) async fn pdf_handler(
     req.width = req.width.clamp(1, 16384);
     req.height = req.height.clamp(1, 16384);
     req.max_pages = req.max_pages.clamp(1, 1000);
+    req.jpeg_quality = req.jpeg_quality.clamp(1, 100);
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;

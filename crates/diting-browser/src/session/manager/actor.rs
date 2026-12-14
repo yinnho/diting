@@ -1180,9 +1180,10 @@ impl SessionActor {
         reply: oneshot::Sender<Result<bool, String>>,
     ) {
         let Self { page, recorder, .. } = self;
+        let delta = i64::from(amount).saturating_mul(100).min(1_000_000_000);
         let dy = match direction {
-            ScrollDirection::Up => -(amount as i32) * 100,
-            ScrollDirection::Down => (amount as i32) * 100,
+            ScrollDirection::Up => -delta,
+            ScrollDirection::Down => delta,
         };
         let js = format!("window.scrollBy(0, {})", dy);
         page.evaluate_with_timeout(&js, crate::page::INTERACTION_EVAL_TIMEOUT);
@@ -1227,8 +1228,10 @@ impl SessionActor {
                 _ => (1920.0, 1000.0),
             }
         };
-        let w = width.map(|v| v as f32).unwrap_or(current.0);
-        let h = height.map(|v| v as f32).unwrap_or(current.1);
+        let w = width.map(|v| v.clamp(1, 16384) as f32).unwrap_or(current.0);
+        let h = height
+            .map(|v| v.clamp(1, 16384) as f32)
+            .unwrap_or(current.1);
         page.set_viewport_override(w, h, mobile, None);
         let val = serde_json::json!({
             "width": w as u32,

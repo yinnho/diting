@@ -108,7 +108,14 @@ pub(super) fn subresource_allowed(page_url: Option<&Url>, resource: &str) -> boo
 }
 
 pub(super) fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
-    let rest = uri.strip_prefix("data:")?;
+    if !uri
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+    {
+        return None;
+    }
+    let rest = &uri[5..];
     let comma = rest.find(',')?;
     let meta = &rest[..comma];
     let payload = &rest[comma + 1..];
@@ -500,7 +507,15 @@ pub(super) fn expand_css_imports<'a>(
                                 guard.push((resolved_str.clone(), resp.clone()));
                             }
                         }
-                        if should_accept_stylesheet_response(&resp, doc_url, is_quirks) {
+                        if super::scripts_security::subresource_passes_corp_and_sri(
+                            &resp,
+                            Some(doc_url),
+                            None,
+                            None,
+                        )
+                        .is_ok()
+                            && should_accept_stylesheet_response(&resp, doc_url, is_quirks)
+                        {
                             let (decoded, enc) = diting_net::decode_css_stylesheet(
                                 &resp.body,
                                 resp.content_type(),

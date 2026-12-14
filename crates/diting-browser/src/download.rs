@@ -221,6 +221,7 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
             let rr = builder.send().await?;
             let rs = rr.status();
             if rs == diting::diting_net::wire::StatusCode::PARTIAL_CONTENT {
+                drop(resp);
                 return stream_to_file(
                     rr,
                     &part_path,
@@ -419,24 +420,39 @@ fn download_dir() -> Result<PathBuf> {
 }
 
 /// Caller-requested subdir under the download root (#232): must be relative
-/// and free of `..` segments (checked on both separators, mirroring
-/// sanitize_filename's split), so a download can never escape the root.
+/// and free of `..` segments, Windows drive prefixes (`C:`), and hidden
+/// segments, so a download can never escape the root on any platform.
 fn resolve_download_subdir(sub: &str) -> Result<PathBuf> {
     if sub.contains('\0') {
         return Err(anyhow!("dir contains NUL byte"));
     }
-    if sub.starts_with('/') || sub.starts_with('\\') {
-        return Err(anyhow!("dir must be relative, got '{sub}'"));
-    }
-    if sub
-        .split(['/', '\\'])
-        .any(|seg| !seg.is_empty() && seg.starts_with('.'))
-    {
+    if sub.starts_with('/') || sub.starts_with('\\') || sub.contains(':') {
         return Err(anyhow!(
-            "dir must not contain hidden or '..' segments: '{sub}'"
+            "dir must be relative without drive prefix, got '{sub}'"
         ));
     }
-    Ok(PathBuf::from(sub))
+    let mut cleaned = PathBuf::new();
+    for seg in sub.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.starts_with('.') {
+            return Err(anyhow!(
+                "dir must not contain hidden or '..' segments: '{sub}'"
+            ));
+        }
+        cleaned.push(seg);
+    }
+    if cleaned.as_os_str().is_empty()
+        || !cleaned
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(anyhow!(
+            "dir must be a non-empty relative path, got '{sub}'"
+        ));
+    }
+    Ok(cleaned)
 }
 
 fn unique_dest_path(path: &Path) -> PathBuf {
@@ -519,40 +535,67 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
+/// Split a Content-Disposition header on unquoted semicolons so `;` inside
+/// quoted filenames stays intact and parameter names match whole tokens
+/// (preventing `xfilename=` from hijacking `filename=`).
+fn split_cd_params(header: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, b) in header.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b';' if !in_quotes => {
+                parts.push(header[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(header[start..].trim());
+    parts
+}
+
 /// Extract filename from Content-Disposition, preferring RFC 5987
 /// `filename*=UTF-8''...` over plain `filename="..."`.
 fn parse_content_disposition(header: &str) -> Option<String> {
-    let lower = header.to_ascii_lowercase();
-    if let Some(pos) = lower.find("filename*=") {
-        let raw = header[pos + "filename*=".len()..].trim();
-        let rest = raw
-            .split(';')
-            .next()
-            .unwrap_or(raw)
-            .trim()
-            .trim_matches('"');
-        // charset'lang'percent-encoded-value
-        if let Some((_charset, remainder)) = rest.split_once('\'') {
-            if let Some((_lang, encoded)) = remainder.split_once('\'') {
-                let cleaned = percent_decode(encoded).trim().to_string();
-                if !cleaned.is_empty() {
-                    return Some(cleaned);
+    let mut star_val: Option<String> = None;
+    let mut plain_val: Option<String> = None;
+    for part in split_cd_params(header).into_iter().skip(1) {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("filename*") && star_val.is_none() {
+            let rest = val.trim_matches('"');
+            // charset'lang'percent-encoded-value
+            if let Some((_charset, remainder)) = rest.split_once('\'') {
+                if let Some((_lang, encoded)) = remainder.split_once('\'') {
+                    let cleaned = percent_decode(encoded).trim().to_string();
+                    if !cleaned.is_empty() {
+                        star_val = Some(cleaned);
+                    }
                 }
+            }
+        } else if key.eq_ignore_ascii_case("filename") && plain_val.is_none() {
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(val);
+            let cleaned = percent_decode(unquoted).trim().to_string();
+            if !cleaned.is_empty() {
+                plain_val = Some(cleaned);
             }
         }
     }
-    if let Some(pos) = lower.find("filename=") {
-        let rest = header[pos + "filename=".len()..].trim();
-        let value = rest
-            .strip_prefix('"')
-            .and_then(|v| v.split_once('"').map(|(inner, _)| inner))
-            .unwrap_or_else(|| rest.split(';').next().unwrap_or(rest).trim());
-        let cleaned = percent_decode(value).trim().to_string();
-        if !cleaned.is_empty() {
-            return Some(cleaned);
-        }
-    }
-    None
+    star_val.or(plain_val)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -617,6 +660,8 @@ mod tests {
         assert!(resolve_download_subdir("/abs").is_err());
         assert!(resolve_download_subdir("\\\\srv\\share").is_err());
         assert!(resolve_download_subdir("a\0b").is_err());
+        assert!(resolve_download_subdir("C:\\Windows\\System32").is_err());
+        assert!(resolve_download_subdir("C:relative").is_err());
     }
 
     /// The "." default (and any relative DITING_DOWNLOAD_DIR) used to leak a
@@ -664,6 +709,12 @@ mod tests {
             Some("文档.pdf")
         );
         assert_eq!(parse_content_disposition("inline"), None);
+        // Unknown parameter ending in `filename=` must not hijack the real `filename=` token.
+        assert_eq!(
+            parse_content_disposition("attachment; xfilename=\"evil.exe\"; filename=\"a;b.pdf\"")
+                .as_deref(),
+            Some("a;b.pdf")
+        );
     }
 
     #[test]
