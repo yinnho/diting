@@ -3000,3 +3000,120 @@ fn round40_blend_transparent_backdrop_deep_nesting_extreme_border_and_sliding_bl
         }
     }
 }
+
+#[test]
+fn round41_extreme_form_controls_and_huge_font_size_combining_glyph_never_panic_or_oom() {
+    let fonts = crate::diting_fonts::font_book();
+    let mut c = Canvas::new_filled(16, 16, [255, 255, 255, 255]);
+
+    // 1. Extreme i64::MAX coordinates/sizes & NaN slider fraction on form widgets/controls.
+    let items = vec![
+        PaintItem::Replaced {
+            rect: Rect {
+                x: 1e30,
+                y: 1e30,
+                width: 1e30,
+                height: 1e30,
+            },
+            alt: None,
+            fill_placeholder: false,
+            widget: Some(super::super::FormWidget::Range { fraction: f32::NAN }),
+            form: None,
+            alpha: 1.0,
+            caret: None,
+            form_rtl: false,
+        },
+        PaintItem::Replaced {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1e30,
+                height: 1e30,
+            },
+            alt: None,
+            fill_placeholder: false,
+            widget: Some(super::super::FormWidget::Checkbox { checked: true }),
+            form: None,
+            alpha: 1.0,
+            caret: None,
+            form_rtl: false,
+        },
+        PaintItem::Replaced {
+            rect: Rect {
+                x: 1e30,
+                y: 0.0,
+                width: 1e30,
+                height: 1e30,
+            },
+            alt: None,
+            fill_placeholder: false,
+            widget: Some(super::super::FormWidget::Radio { checked: true }),
+            form: None,
+            alpha: 1.0,
+            caret: None,
+            form_rtl: false,
+        },
+        PaintItem::Replaced {
+            rect: Rect {
+                x: 1e30,
+                y: 0.0,
+                width: 1e30,
+                height: 24.0,
+            },
+            alt: Some(("abc".into(), 16.0, false, 19.0, [0, 0, 0, 255])),
+            fill_placeholder: true,
+            widget: None,
+            form: Some(super::super::FormRun::Select),
+            alpha: 1.0,
+            caret: None,
+            form_rtl: false,
+        },
+        PaintItem::Replaced {
+            rect: Rect {
+                x: 1e30,
+                y: 0.0,
+                width: 1e30,
+                height: 24.0,
+            },
+            alt: Some(("abc".into(), 16.0, false, 19.0, [0, 0, 0, 255])),
+            fill_placeholder: true,
+            widget: None,
+            form: Some(super::super::FormRun::Input),
+            alpha: 1.0,
+            caret: Some((1, [0, 0, 0, 255])),
+            form_rtl: true,
+        },
+    ];
+    execute(&items, &fonts, &mut c);
+
+    // 2. Zero-advance combining glyph at huge font-size previously passed glyph_tile_dims
+    //    and asked swash to allocate a 500k×500k outline buffer (OOM); NaN font_size bypassed <= 0.
+    let huge = fonts.rasterize(
+        "\u{0301}",
+        500_000.0,
+        false,
+        [0, 0, 0, 255],
+        500_000.0,
+        false,
+        None,
+    );
+    assert_eq!((huge.width, huge.height), (0, 0));
+    let nan_fs = fonts.rasterize("A", f32::NAN, false, [0, 0, 0, 255], 16.0, false, None);
+    assert_eq!((nan_fs.width, nan_fs.height), (0, 0));
+    let huge_wrap = fonts.rasterize_wrapped(
+        "\u{0301}",
+        500_000.0,
+        false,
+        [0, 0, 0, 255],
+        200.0,
+        500_000.0,
+        false,
+        0.0,
+        None,
+        WhiteSpace::Normal,
+        false,
+        None,
+        None,
+    );
+    assert_eq!((huge_wrap.width, huge_wrap.height), (0, 0));
+}

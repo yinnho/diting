@@ -94,6 +94,19 @@ impl FontBook {
         mono: bool,
         han: Option<han::HanSlot>,
     ) -> TextRaster {
+        if !font_size.is_finite()
+            || font_size <= 0.0
+            || font_size > MAX_RASTER_FONT_SIZE
+            || !line_height.is_finite()
+        {
+            return TextRaster {
+                width: 0,
+                height: 0,
+                baseline: 0.0,
+                top: 0.0,
+                data: Vec::new(),
+            };
+        }
         let m = self.metrics(font_size, bold).unwrap_or(ScaledMetrics {
             ascent: font_size,
             descent: font_size * 0.2,
@@ -262,7 +275,12 @@ impl FontBook {
             top: 0.0,
             data: Vec::new(),
         };
-        if text.trim().is_empty() {
+        if text.trim().is_empty()
+            || !font_size.is_finite()
+            || font_size <= 0.0
+            || font_size > MAX_RASTER_FONT_SIZE
+            || !line_height.is_finite()
+        {
             return empty();
         }
         let owned;
@@ -410,7 +428,7 @@ impl FontBook {
         x0: f32,
         baseline: f32,
     ) {
-        if font_size <= 0.0 {
+        if !font_size.is_finite() || font_size <= 0.0 || font_size > MAX_RASTER_FONT_SIZE {
             return;
         }
         let mono_sources = [Source::Outline];
@@ -641,6 +659,11 @@ impl RasterCache {
 }
 
 const MAX_GLYPH_TILE_PX: usize = 1 << 26;
+/// Upper bound on font size (px) rasterized via `diting_swash` outline scaler.
+/// Without this cap, a zero-advance combining glyph at `font-size: 500000px`
+/// fits `MAX_GLYPH_TILE_PX` (narrow width × tall height) yet asks swash to
+/// rasterize a 500k×500k pixel outline buffer, aborting on OOM.
+const MAX_RASTER_FONT_SIZE: f32 = 4096.0;
 
 fn glyph_tile_dims(advance: f32, span: f32) -> Option<(usize, usize)> {
     if !advance.is_finite() || !span.is_finite() {

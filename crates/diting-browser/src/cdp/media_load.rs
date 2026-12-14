@@ -334,17 +334,18 @@ async fn run_media_load(
     )
     .await;
 
-    // 2. Real network fetch with exact `Sec-Fetch-Dest`.
+    // 2. Real network fetch with exact `Sec-Fetch-Dest`. Only http/https are
+    //    allowed (never cross-scheme `file://`), and SSRF validation obeys the
+    //    workspace private-network policy rather than unconditionally bypassing it.
     let parsed = match url::Url::parse(&cur_url) {
-        Ok(u) => u,
-        Err(_) => {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => {
             emit_failed(&hub, &target_id, &network_id, net_type, "InvalidURL").await;
             finish_js(&engine, &req_id, false, "").await;
             return;
         }
     };
-    let mut client = HttpClient::new();
-    client.allow_private_network = true;
+    let client = HttpClient::new();
     let mut extra = HashMap::new();
     if !headers_replaced {
         for (k, v) in &page_extra_headers {
@@ -826,14 +827,13 @@ async fn run_parser_media_item(
     .await;
 
     let parsed = match url::Url::parse(&cur_url) {
-        Ok(u) => u,
-        Err(_) => {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => {
             emit_failed(&hub, &target_id, &network_id, &net_type, "InvalidURL").await;
             return;
         }
     };
-    let mut client = HttpClient::new();
-    client.allow_private_network = true;
+    let client = HttpClient::new();
     let mut extra = HashMap::new();
     if !headers_replaced {
         for (k, v) in &page_extra_headers {
@@ -1013,18 +1013,21 @@ pub(super) fn spawn_body_stylesheet_resume(
 ) {
     tokio::spawn(async move {
         let css_text = if let Ok(parsed) = url::Url::parse(&stylesheet_url) {
-            let mut client = HttpClient::new();
-            client.allow_private_network = true;
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                client.fetch_with_callbacks(&parsed, None, ResourceType::Stylesheet, None),
-            )
-            .await
-            {
-                Ok(Ok(resp)) if (200..300).contains(&resp.status) => {
-                    Some(String::from_utf8_lossy(&resp.body).into_owned())
+            if matches!(parsed.scheme(), "http" | "https") {
+                let client = HttpClient::new();
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    client.fetch_with_callbacks(&parsed, None, ResourceType::Stylesheet, None),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) if (200..300).contains(&resp.status) => {
+                        Some(String::from_utf8_lossy(&resp.body).into_owned())
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
             }
         } else {
             None

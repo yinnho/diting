@@ -420,6 +420,34 @@ pub(super) fn hook_js() -> String {
     format!("{POPUP_HOOK_JS}\n{}", include_str!("media_hook.js"))
 }
 
+/// Maximum number of live CDP page targets one client owner may spawn via
+/// script-initiated `window.open` popups (prevents popup fork-bomb OOM).
+const MAX_PAGES_PER_OWNER: usize = 64;
+const MAX_SESSION_SNAPSHOT_ENTRIES: usize = 512;
+const MAX_SESSION_SNAPSHOT_FIELD_BYTES: usize = 64 * 1024;
+const MAX_BROADCAST_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Enforce scheme SOP for script-initiated CDP navigations (`window.open`,
+/// `_self`, `popup.location.href`): non-`file:` pages may never escalate into
+/// `file:`, and unsupported schemes (`javascript:`, `ftp:`, etc.) cannot drive
+/// `NavigateCdp`.
+pub(super) fn js_nav_allowed(source_url: &str, target_url: &str) -> bool {
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "http" | "https" | "about" | "data" | "blob" => true,
+        "file" => url::Url::parse(source_url.trim())
+            .ok()
+            .is_some_and(|src| src.scheme() == "file"),
+        _ => false,
+    }
+}
+
 /// Handle internal `__diting_*` popup/self-nav/self-close signals emitted by
 /// `POPUP_HOOK_JS`. Returns `true` when consumed so they never leak to CDP clients.
 pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params: &Value) -> bool {
@@ -454,6 +482,14 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 .and_then(Value::as_str)
                 .unwrap_or("about:blank")
                 .to_string();
+            let source_url = hub
+                .pages
+                .get(target_id)
+                .map(|p| p.url.clone())
+                .unwrap_or_default();
+            if !js_nav_allowed(&source_url, &url) {
+                return true;
+            }
             tokio::spawn(async move {
                 // Let the originating Runtime.evaluate / Runtime.callFunctionOn
                 // reply flush onto the WebSocket before realm teardown begins.
@@ -473,6 +509,14 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 .and_then(Value::as_str)
                 .unwrap_or("about:blank")
                 .to_string();
+            let source_url = hub
+                .pages
+                .get(target_id)
+                .map(|p| p.url.clone())
+                .unwrap_or_default();
+            if !js_nav_allowed(&source_url, &url) {
+                return true;
+            }
             let noopener = params
                 .get("noopener")
                 .and_then(Value::as_bool)
@@ -481,20 +525,29 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 .get("background")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let opener_origin = params
-                .get("openerOrigin")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            // Derive opener origin authoritatively from Rust page state rather
+            // than trusting JS-supplied `params["openerOrigin"]`.
+            let opener_origin = super::security_origin(&source_url);
+            let opener_origin = if opener_origin == "://" {
+                String::new()
+            } else {
+                opener_origin
+            };
             let session_snapshot: Vec<(String, String)> = params
                 .get("sessionSnapshot")
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
+                        .take(MAX_SESSION_SNAPSHOT_ENTRIES)
                         .filter_map(|item| {
                             let pair = item.as_array()?;
                             let k = pair.first()?.as_str()?;
                             let v = pair.get(1)?.as_str()?;
+                            if k.len() > MAX_SESSION_SNAPSHOT_FIELD_BYTES
+                                || v.len() > MAX_SESSION_SNAPSHOT_FIELD_BYTES
+                            {
+                                return None;
+                            }
                             Some((k.to_string(), v.to_string()))
                         })
                         .collect()
@@ -541,6 +594,14 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 .and_then(Value::as_str)
                 .unwrap_or("about:blank")
                 .to_string();
+            let source_url = hub
+                .pages
+                .get(target_id)
+                .map(|p| p.url.clone())
+                .unwrap_or_default();
+            if !js_nav_allowed(&source_url, &url) {
+                return true;
+            }
             tokio::spawn(async move {
                 navigate_popup_target(shared, tid, popup_id, url).await;
             });
@@ -581,11 +642,6 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             true
         }
         "__diting_bc_post" => {
-            let origin = params
-                .get("origin")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
@@ -596,11 +652,20 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 .and_then(Value::as_str)
                 .unwrap_or("null")
                 .to_string();
-            if let Some((owner, context)) = hub
+            if payload.len() > MAX_BROADCAST_PAYLOAD_BYTES {
+                return true;
+            }
+            // Derive BroadcastChannel sender origin authoritatively from Rust's
+            // tracked page URL rather than trusting JS-supplied `params["origin"]`.
+            if let Some((owner, context, sender_url)) = hub
                 .pages
                 .get(target_id)
-                .map(|p| (p.owner, p.context.clone()))
+                .map(|p| (p.owner, p.context.clone(), p.url.clone()))
             {
+                let origin = super::security_origin(&sender_url);
+                if origin == "://" {
+                    return true;
+                }
                 let peers: Vec<String> = hub
                     .pages
                     .values()
@@ -608,7 +673,6 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                         p.target_id != target_id
                             && p.owner == owner
                             && p.context == context
-                            && !origin.is_empty()
                             && super::security_origin(&p.url) == origin
                     })
                     .map(|p| p.engine_session.clone())
@@ -658,7 +722,11 @@ async fn open_popup_target(
             .pages
             .get(&opener_target_id)
             .map(|p| (p.owner, p.context.clone()));
-        info.map(|(owner, ctx)| {
+        info.and_then(|(owner, ctx)| {
+            let live_for_owner = guard.pages.values().filter(|p| p.owner == owner).count();
+            if live_for_owner >= MAX_PAGES_PER_OWNER {
+                return None;
+            }
             let b = guard.next_page_ctx_base + 1;
             guard.next_page_ctx_base += 1000;
             let jar = guard.context_jars.get(&ctx).cloned();
@@ -667,7 +735,7 @@ async fn open_popup_target(
                 .entry(ctx.clone())
                 .or_insert_with(|| std::sync::Arc::new(diting::diting_net::HttpCache::new()))
                 .clone();
-            (owner, ctx, b, jar, cache)
+            Some((owner, ctx, b, jar, cache))
         })
     }) else {
         return;
@@ -916,5 +984,31 @@ async fn navigate_popup_target(
 async fn close_popup_target(hub: SharedHub, opener_target_id: String, popup_id: String) {
     if let Some(child_tid) = wait_popup_target(&hub, &opener_target_id, &popup_id).await {
         let _ = super::target::close_http_target(hub, &child_tid).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::js_nav_allowed;
+
+    #[test]
+    fn round41_js_nav_allowed_blocks_cross_scheme_file_and_javascript() {
+        assert!(!js_nav_allowed(
+            "https://evil.example/p",
+            "file:///etc/passwd"
+        ));
+        assert!(!js_nav_allowed(
+            "http://127.0.0.1:8080/",
+            "file:///etc/passwd"
+        ));
+        assert!(!js_nav_allowed("about:blank", "file:///etc/passwd"));
+        assert!(!js_nav_allowed(
+            "https://evil.example/",
+            "javascript:alert(1)"
+        ));
+        assert!(js_nav_allowed("file:///tmp/a.html", "file:///tmp/b.html"));
+        assert!(js_nav_allowed("https://a.example/", "https://b.example/"));
+        assert!(js_nav_allowed("https://a.example/", "about:blank"));
+        assert!(js_nav_allowed("https://a.example/", ""));
     }
 }

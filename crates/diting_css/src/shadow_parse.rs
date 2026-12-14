@@ -210,10 +210,10 @@ pub fn parse_backdrop_blur(value: &str, fonts: &FontCtx) -> Option<f32> {
 /// % is rejected (it would need the shadow receiver's box).
 fn resolve_shadow_len(val: &str, fonts: &FontCtx) -> Option<f32> {
     if let Some(Length::Px(px)) = eval_math_call(val, fonts) {
-        return Some(px);
+        return px.is_finite().then_some(px);
     }
     match parse_css_length(val.trim()).map(|l| resolve_len(l, fonts)) {
-        Some(Length::Px(px)) => Some(px),
+        Some(Length::Px(px)) if px.is_finite() => Some(px),
         _ => None,
     }
 }
@@ -244,4 +244,19 @@ fn split_top_level_units(value: &str) -> Vec<&str> {
         units.push(&value[s..]);
     }
     units
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round41_shadow_and_backdrop_blur_reject_non_finite_lengths() {
+        let fonts = FontCtx::default();
+        assert!(parse_box_shadow("0 0 1e39px red", None, &fonts).is_none());
+        assert!(parse_text_shadow("0 0 1e39px red", None, &fonts).is_none());
+        assert!(parse_backdrop_blur("blur(1e39px)", &fonts).is_none());
+        assert!(parse_box_shadow("2px 4px 6px red", None, &fonts).is_some());
+        assert_eq!(parse_backdrop_blur("blur(8px)", &fonts), Some(8.0));
+    }
 }

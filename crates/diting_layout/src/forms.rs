@@ -40,16 +40,22 @@ pub(super) fn paint_form_widget(
         let track = alpha_color([203, 203, 203, 255], alpha);
         let border = alpha_color([118, 118, 118, 255], alpha);
         let ink = alpha_color([26, 26, 26, 255], alpha);
+        let frac = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let thumb_r = 7i64;
-        let cy = y + h / 2;
-        let tx = x + thumb_r;
-        let tw = (w - 2 * thumb_r).max(1);
-        let thumb_cx = tx + ((tw as f32 * fraction.clamp(0.0, 1.0)).round() as i64);
-        out.fill_rounded_rect(tx, cy - 2, tw, 4, 2.0, track);
-        out.fill_rounded_rect(tx, cy - 2, (thumb_cx - tx).max(0), 4, 2.0, border);
+        let cy = y.saturating_add(h / 2);
+        let tx = x.saturating_add(thumb_r);
+        let tw = w.saturating_sub(2 * thumb_r).max(1);
+        let thumb_off = ((tw as f64 * frac as f64).round() as i64).clamp(0, tw);
+        let thumb_cx = tx.saturating_add(thumb_off);
+        out.fill_rounded_rect(tx, cy.saturating_sub(2), tw, 4, 2.0, track);
+        out.fill_rounded_rect(tx, cy.saturating_sub(2), thumb_off, 4, 2.0, border);
         out.fill_rounded_rect(
-            thumb_cx - thumb_r,
-            cy - thumb_r,
+            thumb_cx.saturating_sub(thumb_r),
+            cy.saturating_sub(thumb_r),
             thumb_r * 2,
             thumb_r * 2,
             thumb_r as f32,
@@ -64,25 +70,43 @@ pub(super) fn paint_form_widget(
     // radio's w/2 is the full circle; the inset re-fill keeps a 1px ring.
     let radius = if radio { w.min(h) as f32 / 2.0 } else { 2.0 };
     out.fill_rounded_rect(x, y, w, h, radius, border);
-    out.fill_rounded_rect(x + 1, y + 1, w - 2, h - 2, (radius - 1.0).max(0.0), fill);
+    out.fill_rounded_rect(
+        x.saturating_add(1),
+        y.saturating_add(1),
+        w.saturating_sub(2),
+        h.saturating_sub(2),
+        (radius - 1.0).max(0.0),
+        fill,
+    );
     if !checked {
         return;
     }
     if radio {
-        let d = (w.min(h) - 6).max(2);
-        out.fill_rounded_rect(x + (w - d) / 2, y + (h - d) / 2, d, d, d as f32 / 2.0, ink);
+        let d = w.min(h).saturating_sub(6).max(2);
+        out.fill_rounded_rect(
+            x.saturating_add(w.saturating_sub(d) / 2),
+            y.saturating_add(h.saturating_sub(d) / 2),
+            d,
+            d,
+            d as f32 / 2.0,
+            ink,
+        );
     } else {
         // The bundled symbol set carries ✓ (the font-fallback batch's
         // coverage tail), and the raster cache (#399) makes the repeat free.
         // Centering goes by the tile's ink bbox, not its full line box —
         // the cramped CJK metrics leave the glyph off-center inside the box.
-        let fs = (h as f32 * 0.82).max(6.0);
+        let fs = (h as f32 * 0.82).clamp(6.0, 512.0);
         let r = fonts.rasterize("✓", fs, false, ink, fs * 1.45, false, None);
         if let Some((bx0, by0, bx1, by1)) = r.ink_bbox() {
             let iw = (bx1 - bx0 + 1) as i64;
             let ih = (by1 - by0 + 1) as i64;
-            let tx = x + (w - iw) / 2 - bx0 as i64;
-            let ty = y + (h - ih) / 2 - by0 as i64;
+            let tx = x
+                .saturating_add(w.saturating_sub(iw) / 2)
+                .saturating_sub(bx0 as i64);
+            let ty = y
+                .saturating_add(h.saturating_sub(ih) / 2)
+                .saturating_sub(by0 as i64);
             out.blit_text(&r, tx, ty);
         }
     }
@@ -92,11 +116,17 @@ pub(super) fn paint_form_widget(
 /// solid ▼ centered in the 16px zone at the box's right, in the border
 /// gray — hard-edged rows like every other primitive here.
 fn paint_select_arrow(out: &mut Canvas, x: i64, y: i64, w: i64, h: i64, alpha: f32) {
-    let cx = x + w - 9;
-    let cy = y + h / 2;
+    let cx = x.saturating_add(w).saturating_sub(9);
+    let cy = y.saturating_add(h / 2);
     let color = alpha_color([118, 118, 118, 255], alpha);
     for (row, width) in [7i64, 5, 3, 1].into_iter().enumerate() {
-        out.fill_rect(cx - width / 2, cy - 2 + row as i64, width, 1, color);
+        out.fill_rect(
+            cx.saturating_sub(width / 2),
+            cy.saturating_sub(2).saturating_add(row as i64),
+            width,
+            1,
+            color,
+        );
     }
 }
 
@@ -138,7 +168,14 @@ pub(super) fn paint_form_control(
             alpha,
         );
         out.fill_rounded_rect(x, y, w, h, 2.0, border);
-        out.fill_rounded_rect(x + 1, y + 1, w - 2, h - 2, 1.0, field);
+        out.fill_rounded_rect(
+            x.saturating_add(1),
+            y.saturating_add(1),
+            w.saturating_sub(2),
+            h.saturating_sub(2),
+            1.0,
+            field,
+        );
     }
     if form == FormRun::Select {
         paint_select_arrow(out, x, y, w, h, alpha);
@@ -151,12 +188,15 @@ pub(super) fn paint_form_control(
         Some((t, fs, b, lh, c)) => (t.as_str(), *fs, *b, *lh, *c),
         None => ("", 16.0, false, 19.0, [0, 0, 0, 255]),
     };
+    if !font_size.is_finite() || font_size <= 0.0 || !line_height.is_finite() {
+        return;
+    }
     // Ink stays inside the field: wrap at the box minus the padding, and
     // the select additionally reserves its arrow zone.
     let wrap_at = match form {
-        FormRun::Select => (w - 20).max(0),
+        FormRun::Select => w.saturating_sub(20).max(0),
         FormRun::Button => w,
-        _ => (w - 4).max(0),
+        _ => w.saturating_sub(4).max(0),
     };
     // The line-box top the tile hangs from: centered for the single-line
     // controls ((h − lh)/2, symmetric overflow when the box runs shorter
@@ -210,7 +250,12 @@ pub(super) fn paint_form_control(
             None,               // no lang slot: control labels use the plain cascade
             None, // control labels carry no text-align-last (their own anchoring above)
         );
-        out.push_clip(x + 1, y + 1, x + w - 1, y + h - 1);
+        out.push_clip(
+            x.saturating_add(1),
+            y.saturating_add(1),
+            x.saturating_add(w).saturating_sub(1),
+            y.saturating_add(h).saturating_sub(1),
+        );
         out.blit_text(&r, tx.round() as i64, (ty + r.top).round() as i64);
         out.pop_clip();
     }
@@ -296,7 +341,12 @@ pub(super) fn paint_form_control(
             let bar_x = bar_x.max(lo).min(hi) as i64;
             let bar_y = (ty + line as f32 * line_height).round() as i64;
             let bar_h = line_height.ceil().max(1.0) as i64;
-            out.push_clip(x + 1, y + 1, x + w - 1, y + h - 1);
+            out.push_clip(
+                x.saturating_add(1),
+                y.saturating_add(1),
+                x.saturating_add(w).saturating_sub(1),
+                y.saturating_add(h).saturating_sub(1),
+            );
             out.fill_rect(bar_x, bar_y, 1, bar_h, alpha_color(ink, alpha));
             out.pop_clip();
         }
@@ -328,7 +378,7 @@ fn paint_rtl_value(
     if text.trim().is_empty() {
         return;
     }
-    let wrap_at = (w - 4).max(1) as f32;
+    let wrap_at = w.saturating_sub(4).max(1) as f32;
     let tokens = tokens_of(
         text,
         font_size,
@@ -342,7 +392,12 @@ fn paint_rtl_value(
     );
     let lines = greedy_wrap(&tokens, Some(wrap_at), WhiteSpace::Normal);
     let rx = x as f32 + w as f32 - 2.0;
-    out.push_clip(x + 1, y + 1, x + w - 1, y + h - 1);
+    out.push_clip(
+        x.saturating_add(1),
+        y.saturating_add(1),
+        x.saturating_add(w).saturating_sub(1),
+        y.saturating_add(h).saturating_sub(1),
+    );
     for (li, l) in lines.iter().enumerate() {
         let mut line_text = String::new();
         let mut line_w = 0.0f32;
