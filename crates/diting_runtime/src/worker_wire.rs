@@ -278,25 +278,6 @@ fn make_ab_from_bytes<'s>(
     ab
 }
 
-fn copy_u8_prop(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    key: &str,
-) -> Vec<u8> {
-    let Some(val) = get_prop(scope, obj, key) else {
-        return Vec::new();
-    };
-    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
-        let mut out = vec![0u8; view.byte_length()];
-        view.copy_contents(&mut out);
-        return out;
-    }
-    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
-        return copy_ab_bytes(ab);
-    }
-    Vec::new()
-}
-
 struct ParsedTransfers<'s> {
     abs: Vec<Local<'s, v8::ArrayBuffer>>,
     ports: Vec<Local<'s, v8::Object>>,
@@ -475,6 +456,46 @@ impl WireEncoder {
         }
         self.total_bytes = next;
         Some(())
+    }
+
+    fn read_charged_wtf16(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        s: Local<'_, v8::String>,
+    ) -> Option<Arc<[u16]>> {
+        self.charge_bytes(scope, s.length().saturating_mul(2))?;
+        Some(read_wtf16(scope, s))
+    }
+
+    fn read_charged_str(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        s: Local<'_, v8::String>,
+    ) -> Option<String> {
+        self.charge_bytes(scope, s.length().saturating_mul(2))?;
+        Some(s.to_rust_string_lossy(scope))
+    }
+
+    fn copy_u8_prop_bounded(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        obj: Local<'_, v8::Object>,
+        key: &str,
+    ) -> Option<Arc<[u8]>> {
+        let Some(val) = get_prop(scope, obj, key) else {
+            return Some(Arc::from([]));
+        };
+        if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
+            self.charge_bytes(scope, view.byte_length())?;
+            let mut out = vec![0u8; view.byte_length()];
+            view.copy_contents(&mut out);
+            return Some(out.into());
+        }
+        if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
+            self.charge_bytes(scope, ab.byte_length())?;
+            return Some(copy_ab_bytes(ab).into());
+        }
+        Some(Arc::from([]))
     }
 
     fn alloc_placeholder(
@@ -682,16 +703,19 @@ impl WireEncoder {
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             .is_some_and(|fc| val.instance_of(scope, fc.into()).unwrap_or(false))
         {
-            let bytes: Arc<[u8]> = copy_u8_prop(scope, obj, "_bytes").into();
-            self.charge_bytes(scope, bytes.len())?;
-            let mime = get_prop(scope, obj, "type")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let name = get_prop(scope, obj, "name")
+            let bytes = self.copy_u8_prop_bounded(scope, obj, "_bytes")?;
+            let mime = match get_prop(scope, obj, "type")
                 .and_then(|v| Local::<v8::String>::try_from(v).ok())
-                .map(|s| read_wtf16(scope, s))
-                .unwrap_or_else(|| Arc::from([]));
+            {
+                Some(s) => self.read_charged_str(scope, s)?,
+                None => String::new(),
+            };
+            let name = match get_prop(scope, obj, "name")
+                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+            {
+                Some(s) => self.read_charged_wtf16(scope, s)?,
+                None => Arc::from([]),
+            };
             let last_modified = get_prop(scope, obj, "lastModified")
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(0.0);
@@ -714,12 +738,13 @@ impl WireEncoder {
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             .is_some_and(|bc| val.instance_of(scope, bc.into()).unwrap_or(false))
         {
-            let bytes: Arc<[u8]> = copy_u8_prop(scope, obj, "_bytes").into();
-            self.charge_bytes(scope, bytes.len())?;
-            let mime = get_prop(scope, obj, "type")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let bytes = self.copy_u8_prop_bounded(scope, obj, "_bytes")?;
+            let mime = match get_prop(scope, obj, "type")
+                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+            {
+                Some(s) => self.read_charged_str(scope, s)?,
+                None => String::new(),
+            };
             let id = self.alloc_placeholder(scope, WireNode::Blob { bytes, mime })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
@@ -736,15 +761,18 @@ impl WireEncoder {
 
         // RegExp
         if val.is_reg_exp() {
-            let source = get_prop(scope, obj, "source")
+            let source = match get_prop(scope, obj, "source")
                 .and_then(|v| Local::<v8::String>::try_from(v).ok())
-                .map(|s| read_wtf16(scope, s))
-                .unwrap_or_else(|| Arc::from([]));
-            self.charge_bytes(scope, source.len().saturating_mul(2))?;
-            let flags = get_prop(scope, obj, "flags")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            {
+                Some(s) => self.read_charged_wtf16(scope, s)?,
+                None => Arc::from([]),
+            };
+            let flags = match get_prop(scope, obj, "flags")
+                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+            {
+                Some(s) => self.read_charged_str(scope, s)?,
+                None => String::new(),
+            };
             let id = self.alloc_placeholder(scope, WireNode::RegExp { source, flags })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
@@ -762,8 +790,7 @@ impl WireEncoder {
             let height = get_prop(scope, obj, "height")
                 .and_then(|v| v.uint32_value(scope))
                 .unwrap_or(1);
-            let data: Arc<[u8]> = copy_u8_prop(scope, obj, "data").into();
-            self.charge_bytes(scope, data.len())?;
+            let data = self.copy_u8_prop_bounded(scope, obj, "data")?;
             let id = self.alloc_placeholder(
                 scope,
                 WireNode::ImageData {
@@ -782,15 +809,16 @@ impl WireEncoder {
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .is_some_and(|dc| val.instance_of(scope, dc).unwrap_or(false))
         {
-            let name = get_prop(scope, obj, "name")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "Error".to_string());
-            let message = get_prop(scope, obj, "message")
-                .and_then(|v| v.to_string(scope))
-                .map(|s| read_wtf16(scope, s))
-                .unwrap_or_else(|| Arc::from([]));
-            self.charge_bytes(scope, message.len().saturating_mul(2))?;
+            let name = match get_prop(scope, obj, "name")
+                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+            {
+                Some(s) => self.read_charged_str(scope, s)?,
+                None => "Error".to_string(),
+            };
+            let message = match get_prop(scope, obj, "message").and_then(|v| v.to_string(scope)) {
+                Some(s) => self.read_charged_wtf16(scope, s)?,
+                None => Arc::from([]),
+            };
             let id = self.alloc_placeholder(scope, WireNode::DomException { name, message })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
@@ -885,26 +913,28 @@ impl WireEncoder {
             return Some(WireVal::Node(id));
         }
         if val.is_string_object() {
-            let s = call_method(scope, obj, "valueOf", &[])
-                .and_then(|v| v.to_string(scope))
-                .map(|s| read_wtf16(scope, s))
-                .unwrap_or_else(|| Arc::from([]));
-            self.charge_bytes(scope, s.len().saturating_mul(2))?;
+            let s = match call_method(scope, obj, "valueOf", &[]).and_then(|v| v.to_string(scope)) {
+                Some(sv) => self.read_charged_wtf16(scope, sv)?,
+                None => Arc::from([]),
+            };
             let id = self.alloc_placeholder(scope, WireNode::BoxedString(s))?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
             return Some(WireVal::Node(id));
         }
         if val.is_big_int_object() {
-            let (sign_bit, words) = call_method(scope, obj, "valueOf", &[])
+            let (sign_bit, words) = match call_method(scope, obj, "valueOf", &[])
                 .and_then(|v| Local::<v8::BigInt>::try_from(v).ok())
-                .map(|bi| {
-                    let mut w = vec![0u64; bi.word_count()];
+            {
+                Some(bi) => {
+                    let wc = bi.word_count();
+                    self.charge_bytes(scope, wc.saturating_mul(8))?;
+                    let mut w = vec![0u64; wc];
                     let (sb, _) = bi.to_words_array(&mut w);
                     (sb, w)
-                })
-                .unwrap_or((false, Vec::new()));
-            self.charge_bytes(scope, words.len().saturating_mul(8))?;
+                }
+                None => (false, Vec::new()),
+            };
             let id = self.alloc_placeholder(scope, WireNode::BoxedBigInt { sign_bit, words })?;
             let id_v = v8::Integer::new_from_unsigned(scope, id as u32);
             let _ = seen.set(scope, val, id_v.into());
@@ -921,7 +951,9 @@ impl WireEncoder {
                 .filter(|v| !v.is_undefined())
                 .and_then(|v| {
                     v8::tc_scope!(let tc, scope);
-                    v.to_string(tc).map(|s| s.to_rust_string_lossy(tc))
+                    v.to_string(tc)
+                        .filter(|s| s.length() <= 32)
+                        .map(|s| s.to_rust_string_lossy(tc))
                 })
                 .unwrap_or_else(|| "Error".to_string());
             let ctor = match nm_str.as_str() {
@@ -950,21 +982,23 @@ impl WireEncoder {
                 let s = msg_opt
                     .unwrap_or_else(|| v8_str(scope, "").into())
                     .to_string(scope)?;
-                (true, read_wtf16(scope, s))
+                (true, self.read_charged_wtf16(scope, s)?)
             } else if let Some(mv) = msg_opt {
                 let s = mv.to_string(scope)?;
                 if s.length() == 0 {
                     (false, Arc::from([]))
                 } else {
-                    (true, read_wtf16(scope, s))
+                    (true, self.read_charged_wtf16(scope, s)?)
                 }
             } else {
                 (false, Arc::from([]))
             };
-            let stack = get_prop(scope, obj, "stack")
-                .filter(|v| v.is_string())
+            let stack = match get_prop(scope, obj, "stack")
                 .and_then(|v| Local::<v8::String>::try_from(v).ok())
-                .map(|s| read_wtf16(scope, s));
+            {
+                Some(s) => Some(self.read_charged_wtf16(scope, s)?),
+                None => None,
+            };
             let ck = v8_str(scope, "cause");
             let cause = if obj.has_own_property(scope, ck.into()).unwrap_or(false) {
                 let cv = obj.get(scope, ck.into())?;
@@ -1014,7 +1048,7 @@ impl WireEncoder {
                     let ek = if kv.is_uint32() {
                         WireVal::Number(kv.uint32_value(scope).unwrap_or(0) as f64)
                     } else if let Some(ks) = kv.to_string(scope) {
-                        WireVal::Str(read_wtf16(scope, ks))
+                        WireVal::Str(self.read_charged_wtf16(scope, ks)?)
                     } else {
                         continue;
                     };
@@ -1051,9 +1085,10 @@ impl WireEncoder {
                 let Some(ks) = kv.to_string(scope) else {
                     continue;
                 };
+                let key_units = self.read_charged_wtf16(scope, ks)?;
                 let pv = obj.get(scope, kv)?;
                 let cpv = self.encode_val(scope, global, pv, seen)?;
-                props.push((read_wtf16(scope, ks), cpv));
+                props.push((key_units, cpv));
             }
         }
         self.nodes[id] = WireNode::Object { props };

@@ -257,6 +257,7 @@ impl JsRuntime {
             import_map.clone(),
             origin_ctx.blobs.clone(),
         ));
+        module_loader.set_csp_ref(state.borrow().csp.clone());
 
         let _tokio_context = enter_tokio_context();
 

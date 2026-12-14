@@ -44,7 +44,8 @@ use crate::runtime::{
 };
 use crate::worker_fetch::{build_sync_import_fetcher, resolve_top_level_worker_script};
 
-const MAX_LIVE_WORKERS_PER_PAGE: usize = 256;
+const MAX_LIVE_WORKERS_PER_PAGE: usize = 64;
+const MAX_GLOBAL_LIVE_WORKERS: usize = 128;
 const MAX_WORKER_NESTING_DEPTH: u32 = 8;
 const WORKER_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKER_CONSOLE_CALLS: usize = 2048;
@@ -53,7 +54,50 @@ const MAX_WORKER_RESPONSE_BODIES: usize = 128;
 const MAX_WORKER_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HARVESTED_PROFILES: usize = 128;
 
+static GLOBAL_LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static WORKER_NET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct GlobalWorkerSlotGuard;
+
+impl GlobalWorkerSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        GLOBAL_LIVE_WORKERS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < MAX_GLOBAL_LIVE_WORKERS).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for GlobalWorkerSlotGuard {
+    fn drop(&mut self) {
+        GLOBAL_LIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn send_bootstrap_error(
+    ctrl: &ThreadedWorkerControl,
+    evt_tx: &mpsc::SyncSender<WorkerOutboundEvent>,
+) -> bool {
+    let ev = WorkerOutboundEvent::BootstrapError;
+    let ev_bytes = ev.approx_bytes();
+    if !diting_runtime::worker_bridge::try_reserve_bytes(
+        &ctrl.outbound_bytes,
+        ev_bytes,
+        diting_runtime::worker_bridge::MAX_CHANNEL_BYTES,
+    ) {
+        return false;
+    }
+    ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
+    if evt_tx.try_send(ev).is_ok() {
+        true
+    } else {
+        ctrl.dec_pending_out_event();
+        diting_runtime::worker_bridge::release_bytes(&ctrl.outbound_bytes, ev_bytes);
+        false
+    }
+}
 static WORKER_CPU_PROFILER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PROFILED_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static HARVESTED_WORKER_PROFILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -644,36 +688,14 @@ impl WorkerHost for JsWorkerSupervisorHandle {
             ));
         }
 
-        {
-            let mut g = self
-                .workers
-                .lock()
-                .map_err(|_| "Worker supervisor poisoned".to_string())?;
-            let dead: Vec<String> = g
-                .iter()
-                .filter(|(_, e)| e.join.as_ref().is_some_and(|j| j.is_finished()))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in dead {
-                if let Some(mut e) = g.remove(&k) {
-                    if let Some(j) = e.join.take() {
-                        let _ = j.join();
-                    }
-                }
-            }
-            if g.len() >= MAX_LIVE_WORKERS_PER_PAGE {
-                return Err(format!(
-                    "Maximum live dedicated workers per page ({MAX_LIVE_WORKERS_PER_PAGE}) exceeded"
-                ));
-            }
-        }
-
         let wid = spec.wid.clone();
         let terminated = Arc::new(AtomicBool::new(false));
         let closing = Arc::new(AtomicBool::new(false));
         let worker_busy = Arc::new(AtomicBool::new(true));
         let pending_cmds = Arc::new(AtomicUsize::new(0));
         let pending_out_events = Arc::new(AtomicUsize::new(0));
+        let inbound_bytes = Arc::new(AtomicUsize::new(0));
+        let outbound_bytes = Arc::new(AtomicUsize::new(0));
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerInboundCmd>(
             diting_runtime::worker_bridge::MAX_CHANNEL_MESSAGES,
         );
@@ -709,6 +731,8 @@ impl WorkerHost for JsWorkerSupervisorHandle {
             worker_busy: worker_busy.clone(),
             pending_cmds: pending_cmds.clone(),
             pending_out_events: pending_out_events.clone(),
+            inbound_bytes,
+            outbound_bytes,
             cmd_tx,
             evt_rx: Mutex::new(evt_rx),
             parent_staging: Mutex::new(VecDeque::new()),
@@ -716,13 +740,54 @@ impl WorkerHost for JsWorkerSupervisorHandle {
             terminate_fn,
         });
 
+        let global_slot = {
+            let mut g = self
+                .workers
+                .lock()
+                .map_err(|_| "Worker supervisor poisoned".to_string())?;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err("Runtime is shutting down".to_string());
+            }
+            let dead: Vec<String> = g
+                .iter()
+                .filter(|(_, e)| e.join.as_ref().is_some_and(|j| j.is_finished()))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in dead {
+                if let Some(mut e) = g.remove(&k) {
+                    if let Some(j) = e.join.take() {
+                        let _ = j.join();
+                    }
+                }
+            }
+            if g.len() >= MAX_LIVE_WORKERS_PER_PAGE {
+                return Err(format!(
+                    "Maximum live dedicated workers per page ({MAX_LIVE_WORKERS_PER_PAGE}) exceeded"
+                ));
+            }
+            let slot = GlobalWorkerSlotGuard::try_acquire().ok_or_else(|| {
+                format!(
+                    "Maximum global live dedicated workers ({MAX_GLOBAL_LIVE_WORKERS}) exceeded"
+                )
+            })?;
+            g.insert(
+                wid.clone(),
+                ManagedWorkerEntry {
+                    ctrl: ctrl.clone(),
+                    join: None,
+                },
+            );
+            slot
+        };
+
         let sup_handle = Arc::new(self.clone());
         let thread_ctrl = ctrl.clone();
         let thread_name = format!("diting-worker-{wid}");
-        let join = std::thread::Builder::new()
+        let join = match std::thread::Builder::new()
             .name(thread_name)
             .stack_size(WORKER_THREAD_STACK_BYTES)
             .spawn(move || {
+                let _global_slot = global_slot;
                 run_dedicated_worker_thread(
                     sup_handle,
                     spec,
@@ -733,17 +798,28 @@ impl WorkerHost for JsWorkerSupervisorHandle {
                     isolate_slot,
                     stale_term,
                 );
-            })
-            .map_err(|e| format!("Failed to spawn dedicated worker OS thread: {e}"))?;
+            }) {
+            Ok(j) => j,
+            Err(e) => {
+                if let Ok(mut g) = self.workers.lock() {
+                    g.remove(&wid);
+                }
+                return Err(format!("Failed to spawn dedicated worker OS thread: {e}"));
+            }
+        };
 
+        let mut registered = false;
         if let Ok(mut g) = self.workers.lock() {
-            g.insert(
-                wid,
-                ManagedWorkerEntry {
-                    ctrl: ctrl.clone(),
-                    join: Some(join),
-                },
-            );
+            if !self.shutting_down.load(Ordering::SeqCst) {
+                if let Some(entry) = g.get_mut(&wid) {
+                    entry.join = Some(join);
+                    registered = true;
+                }
+            }
+        }
+        if !registered {
+            ctrl.terminate_now();
+            return Err("Runtime is shutting down".to_string());
         }
         Ok(ctrl)
     }
@@ -810,13 +886,7 @@ fn run_dedicated_worker_thread(
         .enable_all()
         .build()
     else {
-        ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
-        if evt_tx
-            .try_send(WorkerOutboundEvent::BootstrapError)
-            .is_err()
-        {
-            ctrl.dec_pending_out_event();
-        }
+        send_bootstrap_error(&ctrl, &evt_tx);
         ctrl.worker_busy.store(false, Ordering::SeqCst);
         sup.parent_notify.notify_one();
         return;
@@ -829,25 +899,34 @@ fn run_dedicated_worker_thread(
     let local_set = tokio::task::LocalSet::new();
     local_set.block_on(&rt, async move {
         let env = sup.snapshot_env();
-        let top_script = match resolve_top_level_worker_script(
-            &sup,
-            &env,
-            &spec,
-            worker_seq_base,
-            &local_net_seq,
-        )
-        .await
-        {
+        let top_script_opt = tokio::select! {
+            res = resolve_top_level_worker_script(
+                &sup,
+                &env,
+                &spec,
+                worker_seq_base,
+                &local_net_seq,
+            ) => Some(res),
+            _ = async {
+                loop {
+                    if ctrl.terminated.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    worker_notify.notified().await;
+                }
+            } => None,
+        };
+        let Some(top_script_res) = top_script_opt else {
+            ctrl.worker_busy.store(false, Ordering::SeqCst);
+            sup.parent_notify.notify_one();
+            return;
+        };
+        let top_script = match top_script_res {
             Ok(s) => s,
             Err(_) => {
-                if !ctrl.terminated.load(Ordering::SeqCst) {
-                    ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
-                    if evt_tx.try_send(WorkerOutboundEvent::BootstrapError).is_ok() {
-                        if let Some(ref w) = spec.parent_waker {
-                            w();
-                        }
-                    } else {
-                        ctrl.dec_pending_out_event();
+                if !ctrl.terminated.load(Ordering::SeqCst) && send_bootstrap_error(&ctrl, &evt_tx) {
+                    if let Some(ref w) = spec.parent_waker {
+                        w();
                     }
                 }
                 ctrl.worker_busy.store(false, Ordering::SeqCst);
@@ -886,10 +965,7 @@ fn run_dedicated_worker_thread(
             match Vm::from_snapshot(snapshot_bytes()) {
                 Ok(v) => v,
                 Err(_) => {
-                    ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
-                    if evt_tx.try_send(WorkerOutboundEvent::BootstrapError).is_err() {
-                        ctrl.dec_pending_out_event();
-                    }
+                    send_bootstrap_error(&ctrl, &evt_tx);
                     ctrl.worker_busy.store(false, Ordering::SeqCst);
                     sup.parent_notify.notify_one();
                     return;
@@ -943,6 +1019,8 @@ fn run_dedicated_worker_thread(
             spec.partition_key.clone()
         };
         module_loader.set_blob_partition_key(worker_blob_part);
+        module_loader.set_blocked_urls(env.blocked_urls.clone());
+        module_loader.set_csp_ref(state_rc.borrow().csp.clone());
         if let Some(ref hc) = state_rc.borrow().http_client {
             module_loader.set_http_client(hc.clone());
         }
@@ -1055,6 +1133,7 @@ fn run_dedicated_worker_thread(
                     closing: ctrl.closing.clone(),
                     terminated: ctrl.terminated.clone(),
                     pending_out_events: ctrl.pending_out_events.clone(),
+                    outbound_bytes: ctrl.outbound_bytes.clone(),
                     outbound_tx: evt_tx.clone(),
                     parent_waker: Some(parent_waker.clone()),
                     sync_import_fetcher: sync_fetcher,
@@ -1163,13 +1242,8 @@ fn run_dedicated_worker_thread(
                 dec_active_profiled_workers();
             }
             let _ = profiler_running;
-            if !ctrl.terminated.load(Ordering::SeqCst) {
-                ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
-                if evt_tx.try_send(WorkerOutboundEvent::BootstrapError).is_ok() {
-                    parent_waker();
-                } else {
-                    ctrl.dec_pending_out_event();
-                }
+            if !ctrl.terminated.load(Ordering::SeqCst) && send_bootstrap_error(&ctrl, &evt_tx) {
+                parent_waker();
             }
             sup.notify_isolate_hook(&spec.wid, None);
             ctrl.worker_busy.store(false, Ordering::SeqCst);
@@ -1194,8 +1268,13 @@ fn run_dedicated_worker_thread(
                 let mut did_inbound = false;
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     if !matches!(cmd, WorkerInboundCmd::Terminate) {
+                        let cmd_bytes = cmd.approx_bytes();
                         ctrl.worker_busy.store(true, Ordering::SeqCst);
                         ctrl.pending_cmds.fetch_sub(1, Ordering::SeqCst);
+                        diting_runtime::worker_bridge::release_bytes(
+                            &ctrl.inbound_bytes,
+                            cmd_bytes,
+                        );
                     }
                     match cmd {
                         WorkerInboundCmd::Terminate => {

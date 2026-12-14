@@ -436,7 +436,9 @@ unsafe extern "C" fn cb_deliver_threaded_worker_event(info: *const FunctionCallb
     let Some(ev) = next_ev else {
         return;
     };
+    let ev_bytes = ev.approx_bytes();
     ctrl.dec_pending_out_event();
+    crate::worker_bridge::release_bytes(&ctrl.outbound_bytes, ev_bytes);
     let global = scope.get_current_context().global(scope);
     match ev {
         WorkerOutboundEvent::Message(payload) => {
@@ -519,6 +521,10 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
                         staging.push_back(ev);
                         moved += 1;
                     } else {
+                        crate::worker_bridge::release_bytes(
+                            &ctrl.outbound_bytes,
+                            ev.approx_bytes(),
+                        );
                         ctrl.dec_pending_out_event();
                     }
                 }
@@ -537,10 +543,13 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
             })
         else {
             if let Ok(mut staging) = ctrl.parent_staging.lock() {
-                staging.clear();
-            }
-            for _ in 0..moved {
-                ctrl.dec_pending_out_event();
+                for dropped in staging.drain(..) {
+                    crate::worker_bridge::release_bytes(
+                        &ctrl.outbound_bytes,
+                        dropped.approx_bytes(),
+                    );
+                    ctrl.dec_pending_out_event();
+                }
             }
             continue;
         };

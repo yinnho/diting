@@ -23,6 +23,8 @@ use super::{ModuleError, ModuleId, ModuleLoaderError, ModuleSpecifier, Requested
 
 type ModuleLoadFuture = Pin<Box<dyn Future<Output = Result<ModuleSourceItem, ModuleLoaderError>>>>;
 
+const MAX_LOAD_GRAPH_MODULES: usize = 2048;
+
 /// What a load future yields: the requested URL, post-redirect actual URL,
 /// requested module type, and synthesized/raw module source code.
 pub(crate) struct ModuleSourceItem {
@@ -147,7 +149,8 @@ impl RecursiveLoad {
             self.root_module_id = Some(module_id);
             self.state = LoadState::LoadingImports;
         }
-        self.recurse_imports(module_id);
+        self.recurse_imports(module_id)
+            .map_err(ModuleError::Loader)?;
         if self.pending.is_empty() && self.ready.is_empty() {
             self.state = LoadState::Done;
         }
@@ -156,7 +159,7 @@ impl RecursiveLoad {
 
     /// Upstream's `register_and_recurse_inner`: BFS over the module's
     /// (and, synchronously, its already-registered dependents') requests.
-    fn recurse_imports(&mut self, root_id: ModuleId) {
+    fn recurse_imports(&mut self, root_id: ModuleId) -> Result<(), ModuleLoaderError> {
         let mut queue = VecDeque::new();
         queue.push_back(root_id);
         while let Some(module_id) = queue.pop_front() {
@@ -165,9 +168,15 @@ impl RecursiveLoad {
                 self.map.get_requests(module_id).unwrap_or_default();
             for request in requests {
                 let key = (request.resolved.clone(), request.module_type);
-                if !self.visited.insert(key) {
+                if self.visited.contains(&key) {
                     continue;
                 }
+                if self.visited.len() >= MAX_LOAD_GRAPH_MODULES {
+                    return Err(ModuleLoaderError::generic(format!(
+                        "Module dependency graph exceeded limit of {MAX_LOAD_GRAPH_MODULES} modules"
+                    )));
+                }
+                self.visited.insert(key);
                 match self
                     .map
                     .get_id_typed(request.resolved.as_str(), request.module_type)
@@ -199,6 +208,7 @@ impl RecursiveLoad {
                 }
             }
         }
+        Ok(())
     }
 
     /// One stream step, hand-rolled: yields the next fetched source, the
@@ -233,7 +243,10 @@ impl RecursiveLoad {
                 if let Some(id) = self.map.get_id_typed(spec.as_str(), module_type) {
                     self.root_module_id = Some(id);
                     self.state = LoadState::LoadingImports;
-                    self.recurse_imports(id);
+                    if let Err(e) = self.recurse_imports(id) {
+                        self.state = LoadState::Done;
+                        return Poll::Ready(Some(Err(e)));
+                    }
                     if self.pending.is_empty() {
                         self.state = LoadState::Done;
                     }

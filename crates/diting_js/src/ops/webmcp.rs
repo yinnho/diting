@@ -9,10 +9,16 @@ use super::SharedState;
 
 #[diting_op]
 pub(super) fn op_set_tool_active(state: &OpState, nid: i32, submit: bool, on: bool) {
-    let nid = NodeId::new(nid.max(0) as u32);
+    if nid < 0 {
+        return;
+    }
+    let nid = NodeId::new(nid as u32);
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     if let Some(dom) = &gs.dom {
+        if on && !dom.has_node(nid) {
+            return;
+        }
         #[cfg(feature = "screenshot")]
         if dom.is_connected(nid) {
             gs.drop_layout();

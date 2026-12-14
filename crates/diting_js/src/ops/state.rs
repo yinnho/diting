@@ -170,7 +170,7 @@ pub struct JsState {
     /// document the constructor's `__diting_init` can read.
     pub document: Rc<crate::Document>,
     pub blocked_urls: Vec<String>,
-    pub csp: std::cell::RefCell<crate::security::CspPolicyList>,
+    pub csp: std::rc::Rc<std::cell::RefCell<crate::security::CspPolicyList>>,
     pub csp_report_only_headers: std::cell::RefCell<(String, String, String)>,
     pub bypass_service_worker: std::cell::Cell<bool>,
     pub cache_disabled: std::cell::Cell<bool>,
@@ -747,7 +747,9 @@ impl JsState {
             dom: None,
             document: crate::Document::new(),
             blocked_urls: Vec::new(),
-            csp: std::cell::RefCell::new(crate::security::CspPolicyList::default()),
+            csp: std::rc::Rc::new(std::cell::RefCell::new(
+                crate::security::CspPolicyList::default(),
+            )),
             csp_report_only_headers: std::cell::RefCell::new(Default::default()),
             bypass_service_worker: std::cell::Cell::new(false),
             cache_disabled: std::cell::Cell::new(false),

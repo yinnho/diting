@@ -33,6 +33,8 @@ pub struct PreloadedModuleHandle {
 
 const MAX_CACHED_MODULES: usize = 2048;
 const MAX_CACHED_MODULE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INFLIGHT_MODULES: usize = 64;
+const MAX_INFLIGHT_WAITERS_PER_URL: usize = 256;
 
 #[derive(Default)]
 struct ModuleCache {
@@ -135,6 +137,10 @@ pub struct DitingModuleLoader {
     pub(crate) http_client: RefCell<Option<std::sync::Arc<diting_net::HttpClient>>>,
     /// Per-document module source cache + in-flight singleflight dedup table.
     cache: Rc<RefCell<ModuleCache>>,
+    /// CDP Network.setBlockedURLs patterns enforced on module fetches and redirect hops.
+    blocked_urls: RefCell<Vec<String>>,
+    /// Document CSP policy list shared with `JsState::csp` for dynamic & transitive module checks.
+    csp: RefCell<Rc<RefCell<crate::security::CspPolicyList>>>,
 }
 
 impl DitingModuleLoader {
@@ -163,7 +169,19 @@ impl DitingModuleLoader {
             blob_store,
             http_client: RefCell::new(None),
             cache: Rc::new(RefCell::new(ModuleCache::default())),
+            blocked_urls: RefCell::new(Vec::new()),
+            csp: RefCell::new(Rc::new(RefCell::new(
+                crate::security::CspPolicyList::default(),
+            ))),
         }
+    }
+
+    pub(crate) fn set_blocked_urls(&self, patterns: Vec<String>) {
+        *self.blocked_urls.borrow_mut() = patterns;
+    }
+
+    pub(crate) fn set_csp_ref(&self, csp: Rc<RefCell<crate::security::CspPolicyList>>) {
+        *self.csp.borrow_mut() = csp;
     }
 
     pub(crate) fn set_base_url(&self, url: &str) {
@@ -632,6 +650,24 @@ impl ModuleLoader for DitingModuleLoader {
         module_type: RequestedModuleType,
     ) -> ModuleLoadResponse {
         let url = module_specifier.to_string();
+        let blocked_urls = self.blocked_urls.borrow().clone();
+        if is_module_url_blocked(&url, &blocked_urls) {
+            return ModuleLoadResponse::Sync(Err(io_err(format!(
+                "Failed to fetch module {}: blocked by URL blocklist",
+                url
+            ))));
+        }
+        let eff_base = self.effective_base_url();
+        let csp_snapshot = self.csp.borrow().borrow().clone();
+        if !csp_snapshot.is_empty() {
+            let doc_url = ModuleSpecifier::parse(&eff_base).ok();
+            if !csp_snapshot.allows_dynamic_script(doc_url.as_ref(), module_specifier, None) {
+                return ModuleLoadResponse::Sync(Err(io_err(format!(
+                    "Failed to fetch module {}: violates Content Security Policy",
+                    url
+                ))));
+            }
+        }
         match module_specifier.scheme() {
             "data" => {
                 return ModuleLoadResponse::Sync(data_module_source(
@@ -641,7 +677,6 @@ impl ModuleLoader for DitingModuleLoader {
                 ));
             }
             "blob" => {
-                let eff_base = self.effective_base_url();
                 let part_key = self.blob_partition_key.borrow().clone();
                 return ModuleLoadResponse::Sync(blob_module_source(
                     module_specifier,
@@ -701,10 +736,21 @@ impl ModuleLoader for DitingModuleLoader {
         let waiter_rx = {
             let mut cache = self.cache.borrow_mut();
             if let Some(waiters) = cache.inflight.get_mut(&url) {
+                if waiters.len() >= MAX_INFLIGHT_WAITERS_PER_URL {
+                    return ModuleLoadResponse::Sync(Err(io_err(format!(
+                        "Too many concurrent module waiters for {}",
+                        url
+                    ))));
+                }
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 waiters.push(tx);
                 Some(rx)
             } else {
+                if cache.inflight.len() >= MAX_INFLIGHT_MODULES {
+                    return ModuleLoadResponse::Sync(Err(io_err(
+                        "Too many concurrent in-flight module fetches".to_string(),
+                    )));
+                }
                 cache.inflight.insert(url.clone(), Vec::new());
                 None
             }
@@ -725,7 +771,7 @@ impl ModuleLoader for DitingModuleLoader {
         // plain Option<String> rather than borrowing &self across an `await`.
         let proxy_url = self.proxy_url.clone();
         let http_client = self.http_client.borrow().clone();
-        let referrer = self.effective_base_url();
+        let referrer = eff_base;
         let guard = InflightGuard {
             cache: self.cache.clone(),
             url: url.clone(),
@@ -750,6 +796,8 @@ impl ModuleLoader for DitingModuleLoader {
                         proxy_url.as_deref(),
                         http_client,
                         module_type,
+                        &blocked_urls,
+                        &csp_snapshot,
                     )
                     .await
                 }
@@ -763,6 +811,16 @@ impl ModuleLoader for DitingModuleLoader {
     }
 }
 
+fn is_module_url_blocked(url: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    patterns.iter().any(|pat| {
+        !pat.is_empty()
+            && (pat == "*" || url.contains(pat.as_str()) || crate::ops::glob_match(pat, url))
+    })
+}
+
 fn check_dynamic_module_security(
     headers: &HashMap<String, String>,
     initiator_origin: &str,
@@ -773,11 +831,7 @@ fn check_dynamic_module_security(
         return Ok(());
     }
     crate::security::check_corp_headers(headers, initiator_origin, final_url)?;
-    if matches!(
-        module_type,
-        RequestedModuleType::Json | RequestedModuleType::Css
-    ) && matches!(final_url.scheme(), "http" | "https")
-    {
+    if matches!(final_url.scheme(), "http" | "https") {
         let resp_origin = final_url.origin().ascii_serialization();
         let cross_origin = initiator_origin == "null" || initiator_origin != resp_origin;
         if cross_origin {
@@ -795,15 +849,13 @@ fn check_dynamic_module_security(
                 acao,
                 acac,
             ) {
+                let kind = match module_type {
+                    RequestedModuleType::JavaScript => "JavaScript",
+                    RequestedModuleType::Json => "JSON",
+                    RequestedModuleType::Css => "CSS",
+                };
                 return Err(format!(
-                    "Blocked cross-origin {} module {} by CORS (missing/mismatched Access-Control-Allow-Origin for '{}')",
-                    if matches!(module_type, RequestedModuleType::Json) {
-                        "JSON"
-                    } else {
-                        "CSS"
-                    },
-                    final_url,
-                    initiator_origin
+                    "Blocked cross-origin {kind} module {final_url} by CORS (missing/mismatched Access-Control-Allow-Origin for '{initiator_origin}')"
                 ));
             }
         }
@@ -817,6 +869,8 @@ async fn fetch_module_code(
     proxy_url: Option<&str>,
     http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
     module_type: RequestedModuleType,
+    blocked_urls: &[String],
+    csp: &crate::security::CspPolicyList,
 ) -> Result<CachedModuleEntry, String> {
     // Same page-reachable policy as fetch()/XHR (obscura #849):
     // dynamic import() must not reach file:// or private/internal
@@ -826,12 +880,28 @@ async fn fetch_module_code(
     if let Err(reason) = crate::ops::validate_fetch_url(&specifier) {
         return Err(format!("Failed to fetch module {}: {}", url, reason));
     }
+    if is_module_url_blocked(specifier.as_str(), blocked_urls)
+        || is_module_url_blocked(url, blocked_urls)
+    {
+        return Err(format!(
+            "Failed to fetch module {}: blocked by URL blocklist",
+            url
+        ));
+    }
+    let doc_url = ModuleSpecifier::parse(referrer).ok();
+    if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &specifier, None) {
+        return Err(format!(
+            "Failed to fetch module {}: violates Content Security Policy",
+            url
+        ));
+    }
     let initiator_origin = if referrer.is_empty() {
         String::new()
     } else {
-        ModuleSpecifier::parse(referrer)
+        doc_url
+            .as_ref()
             .map(|u| u.origin().ascii_serialization())
-            .unwrap_or_else(|_| "null".to_string())
+            .unwrap_or_else(|| "null".to_string())
     };
 
     if let Some(hc) = http_client {
@@ -847,6 +917,59 @@ async fn fetch_module_code(
         if !(200..300).contains(&resp.status) {
             return Err(format!("Module {} returned HTTP {}", url, resp.status));
         }
+        let mut eff_origin = initiator_origin.clone();
+        let mut prev_origin = specifier.origin().ascii_serialization();
+        for hop_u in &resp.redirected_from {
+            if is_module_url_blocked(hop_u.as_str(), blocked_urls) {
+                return Err(format!(
+                    "Failed to fetch module {}: redirect blocked by URL blocklist",
+                    hop_u
+                ));
+            }
+            if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), hop_u, None) {
+                return Err(format!(
+                    "Failed to fetch module {}: redirect violates Content Security Policy",
+                    hop_u
+                ));
+            }
+            let hop_orig = hop_u.origin().ascii_serialization();
+            if !eff_origin.is_empty() && hop_orig != prev_origin && eff_origin != prev_origin {
+                eff_origin = "null".to_string();
+            }
+            prev_origin = hop_orig;
+        }
+        for hop in &resp.redirect_hops {
+            if is_module_url_blocked(&hop.url, blocked_urls) {
+                return Err(format!(
+                    "Failed to fetch module {}: redirect blocked by URL blocklist",
+                    hop.url
+                ));
+            }
+            if let Ok(hu) = ModuleSpecifier::parse(&hop.url) {
+                if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &hu, None) {
+                    return Err(format!(
+                        "Failed to fetch module {}: redirect violates Content Security Policy",
+                        hop.url
+                    ));
+                }
+            }
+        }
+        if is_module_url_blocked(resp.url.as_str(), blocked_urls) {
+            return Err(format!(
+                "Failed to fetch module {}: redirect blocked by URL blocklist",
+                resp.url
+            ));
+        }
+        if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &resp.url, None) {
+            return Err(format!(
+                "Failed to fetch module {}: redirect violates Content Security Policy",
+                resp.url
+            ));
+        }
+        let final_orig = resp.url.origin().ascii_serialization();
+        if !eff_origin.is_empty() && final_orig != prev_origin && eff_origin != prev_origin {
+            eff_origin = "null".to_string();
+        }
         let mut hdr_map = HashMap::with_capacity(resp.headers.len());
         for (k, v) in &resp.headers {
             let lk = k.to_ascii_lowercase();
@@ -858,7 +981,7 @@ async fn fetch_module_code(
                 })
                 .or_insert_with(|| v.clone());
         }
-        check_dynamic_module_security(&hdr_map, &initiator_origin, &resp.url, module_type)?;
+        check_dynamic_module_security(&hdr_map, &eff_origin, &resp.url, module_type)?;
         if resp.body.len() > crate::ops::fetch_body_byte_limit() {
             return Err(format!(
                 "Module {} response body exceeded limit of {} bytes",
@@ -885,16 +1008,17 @@ async fn fetch_module_code(
     );
 
     let mut cur_url = specifier;
+    let mut effective_origin = initiator_origin;
     let mut hop = 0usize;
     let (mut resp, final_spec) = loop {
         let mut req = client
             .get(cur_url.as_str())
             .header("Accept", "application/javascript, text/javascript, */*");
-        if !initiator_origin.is_empty()
-            && (initiator_origin == "null"
-                || initiator_origin != cur_url.origin().ascii_serialization())
+        let cur_origin = cur_url.origin().ascii_serialization();
+        if !effective_origin.is_empty()
+            && (effective_origin == "null" || effective_origin != cur_origin)
         {
-            req = req.header("Origin", &initiator_origin);
+            req = req.header("Origin", &effective_origin);
         }
         let r = req
             .send()
@@ -907,6 +1031,20 @@ async fn fetch_module_code(
                 .get(diting_net::wire::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             {
+                let mut hop_hdrs = HashMap::new();
+                for (k, v) in r.headers().iter() {
+                    if let Ok(vs) = v.to_str() {
+                        let lk = k.as_str().to_ascii_lowercase();
+                        hop_hdrs
+                            .entry(lk)
+                            .and_modify(|existing: &mut String| {
+                                existing.push_str(", ");
+                                existing.push_str(vs);
+                            })
+                            .or_insert_with(|| vs.to_string());
+                    }
+                }
+                check_dynamic_module_security(&hop_hdrs, &effective_origin, &cur_url, module_type)?;
                 hop += 1;
                 if hop > crate::ops::FETCH_REDIRECT_LIMIT {
                     return Err(format!("Module {} exceeded redirect limit", url));
@@ -916,6 +1054,25 @@ async fn fetch_module_code(
                     .map_err(|e| format!("Invalid module redirect Location: {}", e))?;
                 if let Err(reason) = crate::ops::validate_fetch_url(&next_u) {
                     return Err(format!("Failed to fetch module {}: {}", next_u, reason));
+                }
+                if is_module_url_blocked(next_u.as_str(), blocked_urls) {
+                    return Err(format!(
+                        "Failed to fetch module {}: redirect blocked by URL blocklist",
+                        next_u
+                    ));
+                }
+                if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &next_u, None) {
+                    return Err(format!(
+                        "Failed to fetch module {}: redirect violates Content Security Policy",
+                        next_u
+                    ));
+                }
+                let next_origin = next_u.origin().ascii_serialization();
+                if !effective_origin.is_empty()
+                    && next_origin != cur_origin
+                    && effective_origin != cur_origin
+                {
+                    effective_origin = "null".to_string();
                 }
                 cur_url = next_u;
                 continue;
@@ -941,7 +1098,7 @@ async fn fetch_module_code(
                 .or_insert_with(|| vs.to_string());
         }
     }
-    check_dynamic_module_security(&hdr_map, &initiator_origin, &final_spec, module_type)?;
+    check_dynamic_module_security(&hdr_map, &effective_origin, &final_spec, module_type)?;
 
     let final_url = final_spec.to_string();
     let content_type = resp
@@ -1200,5 +1357,62 @@ mod tests {
             );
         }
         assert_eq!(cache.ready.len(), MAX_CACHED_MODULES);
+    }
+
+    #[test]
+    fn round65_module_loader_enforces_blocklist_csp_and_js_module_cors() {
+        // 1. Cross-origin JavaScript modules now require CORS ACAO per WHATWG HTML §8.1.6.4.
+        let target = ModuleSpecifier::parse("https://victim.example/mod.js").unwrap();
+        let empty = HashMap::new();
+        assert!(check_dynamic_module_security(
+            &empty,
+            "https://evil.example",
+            &target,
+            RequestedModuleType::JavaScript
+        )
+        .is_err());
+        let mut allow_star = HashMap::new();
+        allow_star.insert("access-control-allow-origin".to_string(), "*".to_string());
+        assert!(check_dynamic_module_security(
+            &allow_star,
+            "https://evil.example",
+            &target,
+            RequestedModuleType::JavaScript
+        )
+        .is_ok());
+        // Same-origin JS module needs no ACAO.
+        assert!(check_dynamic_module_security(
+            &empty,
+            "https://victim.example",
+            &target,
+            RequestedModuleType::JavaScript
+        )
+        .is_ok());
+
+        // 2. DitingModuleLoader enforces blocked_urls and document CSP synchronously.
+        let loader = DitingModuleLoader::new("https://app.example/");
+        loader.set_blocked_urls(vec!["*tracker*".to_string()]);
+        let blocked_spec = ModuleSpecifier::parse("https://app.example/tracker.js").unwrap();
+        match loader.load_with_type(&blocked_spec, None, RequestedModuleType::JavaScript) {
+            ModuleLoadResponse::Sync(Err(e)) => {
+                assert!(e.message().contains("blocklist"), "got: {}", e.message())
+            }
+            _ => panic!("blocked URL must be rejected synchronously by module loader"),
+        }
+
+        let mut csp = crate::security::CspPolicyList::default();
+        csp.add_header_value("script-src 'self'");
+        loader.set_csp_ref(Rc::new(RefCell::new(csp)));
+        let evil_spec = ModuleSpecifier::parse("https://evil.example/a.js").unwrap();
+        match loader.load_with_type(&evil_spec, None, RequestedModuleType::JavaScript) {
+            ModuleLoadResponse::Sync(Err(e)) => {
+                assert!(
+                    e.message().contains("Content Security Policy"),
+                    "got: {}",
+                    e.message()
+                )
+            }
+            _ => panic!("CSP-disallowed cross-origin module must be rejected synchronously"),
+        }
     }
 }

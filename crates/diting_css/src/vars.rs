@@ -111,12 +111,17 @@ fn split_top_comma(s: &str) -> Option<(&str, &str)> {
 
 enum RState {
     Visiting,
-    Done(Option<String>),
+    TooDeepAt(usize),
+    Done {
+        value: Option<String>,
+        chain_depth: usize,
+    },
 }
 
 /// Maximum acyclic custom-property dependency chain depth resolved on the
 /// native stack (prevents stack overflow on thousands of chained `--v{i}: var(--v{i-1})`).
 const MAX_CUSTOM_CHAIN_DEPTH: usize = 128;
+const MAX_CUSTOM_RESOLVE_STEPS: usize = 65_536;
 
 #[allow(clippy::too_many_arguments)]
 fn substitute_vars_resolving(
@@ -128,9 +133,15 @@ fn substitute_vars_resolving(
     memo: &mut std::collections::HashMap<String, RState>,
     depth: usize,
     custom_depth: usize,
+    steps_left: &mut usize,
+    depth_truncated: &mut bool,
+    max_sub_chain: &mut usize,
 ) -> Option<String> {
     const MAX_DEPTH: usize = 8;
     if depth > MAX_DEPTH || custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
+        if custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
+            *depth_truncated = true;
+        }
         return None;
     }
     if find_var_ci(value).is_none() {
@@ -167,7 +178,7 @@ fn substitute_vars_resolving(
             Some((n, f)) => (n.trim(), Some(f)),
             None => (inner.trim(), None),
         };
-        let replacement = match resolve_one_custom(
+        let (dep_val, dep_chain, dep_trunc) = resolve_one_custom(
             name,
             raw_custom,
             base_custom,
@@ -175,7 +186,20 @@ fn substitute_vars_resolving(
             parent,
             memo,
             custom_depth + 1,
-        ) {
+            steps_left,
+        );
+        let eff_dep_chain = dep_chain.saturating_add(1);
+        let usable_dep = if dep_trunc || eff_dep_chain > MAX_CUSTOM_CHAIN_DEPTH {
+            if dep_trunc {
+                *depth_truncated = true;
+            }
+            *max_sub_chain = (*max_sub_chain).max(MAX_CUSTOM_CHAIN_DEPTH + 1);
+            None
+        } else {
+            *max_sub_chain = (*max_sub_chain).max(eff_dep_chain);
+            dep_val
+        };
+        let replacement = match usable_dep {
             Some(resolved) => resolved,
             None => {
                 let f = fallback?;
@@ -188,6 +212,9 @@ fn substitute_vars_resolving(
                     memo,
                     depth + 1,
                     custom_depth,
+                    steps_left,
+                    depth_truncated,
+                    max_sub_chain,
                 )?
             }
         };
@@ -201,6 +228,7 @@ fn substitute_vars_resolving(
     (out.len() <= MAX_SUBSTITUTED_LEN).then_some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_one_custom(
     name: &str,
     raw_custom: &std::collections::HashMap<String, String>,
@@ -209,21 +237,33 @@ fn resolve_one_custom(
     parent: Option<&super::ComputedStyle>,
     memo: &mut std::collections::HashMap<String, RState>,
     custom_depth: usize,
-) -> Option<String> {
+    steps_left: &mut usize,
+) -> (Option<String>, usize, bool) {
     if custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
-        return None;
+        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true);
     }
     if let Some(st) = memo.get(name) {
-        return match st {
-            RState::Visiting => None,
-            RState::Done(v) => v
-                .clone()
-                .or_else(|| super::props::lookup(&std::collections::HashMap::new(), name)),
-        };
+        match st {
+            RState::Visiting => return (None, 0, false),
+            RState::TooDeepAt(prev_depth) if custom_depth >= *prev_depth => {
+                return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true);
+            }
+            RState::TooDeepAt(_) => {}
+            RState::Done { value, chain_depth } => {
+                let out = value
+                    .clone()
+                    .or_else(|| super::props::lookup(&std::collections::HashMap::new(), name));
+                return (out, *chain_depth, false);
+            }
+        }
     }
     let Some(raw) = raw_custom.get(name) else {
-        return super::props::lookup(base_custom, name);
+        return (super::props::lookup(base_custom, name), 0, false);
     };
+    if *steps_left == 0 {
+        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, false);
+    }
+    *steps_left -= 1;
     memo.insert(name.to_string(), RState::Visiting);
     let v = raw.trim();
     let kw = v.to_ascii_lowercase();
@@ -234,6 +274,8 @@ fn resolve_one_custom(
             parent.and_then(|p| p.custom.get(name)).cloned()
         }
     };
+    let mut depth_truncated = false;
+    let mut chain_depth = 0usize;
     let stored = if kw == "initial" {
         None
     } else if kw == "inherit" {
@@ -252,6 +294,9 @@ fn resolve_one_custom(
             memo,
             0,
             custom_depth,
+            steps_left,
+            &mut depth_truncated,
+            &mut chain_depth,
         ) {
             None => unset_val(),
             Some(sub) => match super::props::compute_registered(name, &sub, fonts) {
@@ -261,8 +306,22 @@ fn resolve_one_custom(
             },
         }
     };
-    memo.insert(name.to_string(), RState::Done(stored.clone()));
-    stored.or_else(|| super::props::lookup(&std::collections::HashMap::new(), name))
+    if depth_truncated && custom_depth > 0 {
+        memo.insert(name.to_string(), RState::TooDeepAt(custom_depth));
+        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true);
+    }
+    memo.insert(
+        name.to_string(),
+        RState::Done {
+            value: stored.clone(),
+            chain_depth,
+        },
+    );
+    (
+        stored.or_else(|| super::props::lookup(&std::collections::HashMap::new(), name)),
+        chain_depth,
+        false,
+    )
 }
 
 /// Resolve all winning custom-property declarations on an element (handling
@@ -279,12 +338,22 @@ pub(crate) fn resolve_custom_properties(
     }
     let base_custom = (*style.custom).clone();
     let mut memo = std::collections::HashMap::with_capacity(raw_custom.len());
+    let mut steps_left = MAX_CUSTOM_RESOLVE_STEPS;
     for name in raw_custom.keys() {
-        let _ = resolve_one_custom(name, raw_custom, &base_custom, fonts, parent, &mut memo, 0);
+        let _ = resolve_one_custom(
+            name,
+            raw_custom,
+            &base_custom,
+            fonts,
+            parent,
+            &mut memo,
+            0,
+            &mut steps_left,
+        );
     }
     let target = std::sync::Arc::make_mut(&mut style.custom);
     for name in raw_custom.keys() {
-        if let Some(RState::Done(val)) = memo.get(name) {
+        if let Some(RState::Done { value: val, .. }) = memo.get(name) {
             match val {
                 Some(v) => {
                     target.insert(name.clone(), v.clone());

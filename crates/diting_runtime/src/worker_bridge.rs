@@ -368,7 +368,7 @@ impl SharedOpfsStore {
 // 3. Cross-Isolate BroadcastChannel Pub/Sub Bus
 // ============================================================================
 
-fn try_reserve_bytes(counter: &AtomicUsize, add: usize, cap: usize) -> bool {
+pub fn try_reserve_bytes(counter: &AtomicUsize, add: usize, cap: usize) -> bool {
     let mut cur = counter.load(Ordering::Relaxed);
     loop {
         let Some(next) = cur.checked_add(add) else {
@@ -384,7 +384,7 @@ fn try_reserve_bytes(counter: &AtomicUsize, add: usize, cap: usize) -> bool {
     }
 }
 
-fn release_bytes(counter: &AtomicUsize, sub: usize) {
+pub fn release_bytes(counter: &AtomicUsize, sub: usize) {
     let mut cur = counter.load(Ordering::Relaxed);
     loop {
         let next = cur.saturating_sub(sub);
@@ -901,6 +901,29 @@ pub enum WorkerInboundCmd {
     Terminate,
 }
 
+impl WorkerInboundCmd {
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            WorkerInboundCmd::PostMessage(p) => p.approx_bytes(),
+            WorkerInboundCmd::CdpEval {
+                expr, args_json, ..
+            } => expr.len().saturating_add(args_json.len()).max(64),
+            WorkerInboundCmd::UpdateEnv {
+                navigator_lang,
+                timezone,
+                locale,
+            } => navigator_lang
+                .as_ref()
+                .map_or(0, String::len)
+                .saturating_add(timezone.as_ref().map_or(0, String::len))
+                .saturating_add(locale.as_ref().map_or(0, String::len))
+                .max(64),
+            WorkerInboundCmd::SetCpuProfiler { .. } => 64,
+            WorkerInboundCmd::Terminate => 0,
+        }
+    }
+}
+
 pub enum WorkerOutboundEvent {
     Message(WirePayload),
     RuntimeError {
@@ -912,6 +935,18 @@ pub enum WorkerOutboundEvent {
     BootstrapError,
 }
 
+impl WorkerOutboundEvent {
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            WorkerOutboundEvent::Message(p) => p.approx_bytes(),
+            WorkerOutboundEvent::RuntimeError {
+                message, filename, ..
+            } => message.len().saturating_add(filename.len()).max(64),
+            WorkerOutboundEvent::BootstrapError => 64,
+        }
+    }
+}
+
 pub struct ThreadedWorkerControl {
     pub wid: String,
     pub terminated: Arc<AtomicBool>,
@@ -919,6 +954,8 @@ pub struct ThreadedWorkerControl {
     pub worker_busy: Arc<AtomicBool>,
     pub pending_cmds: Arc<AtomicUsize>,
     pub pending_out_events: Arc<AtomicUsize>,
+    pub inbound_bytes: Arc<AtomicUsize>,
+    pub outbound_bytes: Arc<AtomicUsize>,
     pub cmd_tx: mpsc::SyncSender<WorkerInboundCmd>,
     pub evt_rx: Mutex<mpsc::Receiver<WorkerOutboundEvent>>,
     pub parent_staging: Mutex<VecDeque<WorkerOutboundEvent>>,
@@ -954,7 +991,15 @@ impl ThreadedWorkerControl {
             return false;
         }
         let tracks_pending = !matches!(cmd, WorkerInboundCmd::Terminate);
+        let cmd_bytes = if tracks_pending {
+            cmd.approx_bytes()
+        } else {
+            0
+        };
         if tracks_pending {
+            if !try_reserve_bytes(&self.inbound_bytes, cmd_bytes, MAX_CHANNEL_BYTES) {
+                return false;
+            }
             self.pending_cmds.fetch_add(1, Ordering::SeqCst);
         }
         let ok = self.cmd_tx.try_send(cmd).is_ok();
@@ -962,6 +1007,7 @@ impl ThreadedWorkerControl {
             (self.worker_waker)();
         } else if tracks_pending {
             self.pending_cmds.fetch_sub(1, Ordering::SeqCst);
+            release_bytes(&self.inbound_bytes, cmd_bytes);
         }
         ok
     }
@@ -981,6 +1027,8 @@ impl ThreadedWorkerControl {
         self.worker_busy.store(false, Ordering::SeqCst);
         self.pending_cmds.store(0, Ordering::SeqCst);
         self.pending_out_events.store(0, Ordering::SeqCst);
+        self.inbound_bytes.store(0, Ordering::SeqCst);
+        self.outbound_bytes.store(0, Ordering::SeqCst);
     }
 }
 
@@ -1276,5 +1324,45 @@ mod tests {
         // After draining, fresh messages flow again.
         bus.publish(sender.realm_id, "origin|ch", "https://a.test", &chunk);
         assert_eq!(recv.drain_packets().len(), 1);
+    }
+
+    #[test]
+    fn round65_threaded_worker_control_enforces_channel_byte_budget() {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel(MAX_CHANNEL_MESSAGES);
+        let (_evt_tx, evt_rx) = mpsc::sync_channel(MAX_CHANNEL_MESSAGES);
+        let ctrl = ThreadedWorkerControl {
+            wid: "w-r65".to_string(),
+            terminated: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            worker_busy: Arc::new(AtomicBool::new(false)),
+            pending_cmds: Arc::new(AtomicUsize::new(0)),
+            pending_out_events: Arc::new(AtomicUsize::new(0)),
+            inbound_bytes: Arc::new(AtomicUsize::new(0)),
+            outbound_bytes: Arc::new(AtomicUsize::new(0)),
+            cmd_tx,
+            evt_rx: Mutex::new(evt_rx),
+            parent_staging: Mutex::new(VecDeque::new()),
+            worker_waker: Arc::new(|| {}),
+            terminate_fn: Arc::new(|| {}),
+        };
+        let mut accepted = 0usize;
+        for _ in 0..16 {
+            let payload = make_payload_bytes(16 * 1024 * 1024); // 16 MiB
+            if ctrl.send_cmd(WorkerInboundCmd::PostMessage(payload)) {
+                accepted += 1;
+            }
+        }
+        assert!((1..=MAX_CHANNEL_BYTES / (16 * 1024 * 1024)).contains(&accepted));
+        assert!(ctrl.inbound_bytes.load(Ordering::Relaxed) <= MAX_CHANNEL_BYTES);
+
+        // Draining releases inbound_bytes so fresh commands fit again.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            release_bytes(&ctrl.inbound_bytes, cmd.approx_bytes());
+        }
+        assert_eq!(ctrl.inbound_bytes.load(Ordering::Relaxed), 0);
+        assert!(ctrl.send_cmd(WorkerInboundCmd::PostMessage(make_payload_bytes(1024))));
+        ctrl.terminate_now();
+        assert_eq!(ctrl.inbound_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(ctrl.outbound_bytes.load(Ordering::Relaxed), 0);
     }
 }

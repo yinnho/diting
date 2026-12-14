@@ -26,8 +26,8 @@ use super::worker_net_d1m::{
 use super::worker_scope_d1m::{ensure_worker_ifaces, WORKER_MAIN_ONLY};
 use super::worker_threaded_d1r::{priv_key, snapshot_local_blob_fallback};
 use crate::worker_bridge::{
-    blob_registry_get_for_context, with_realm_bridge, RealmWaker, WorkerNavigatorInit,
-    WorkerOutboundEvent,
+    blob_registry_get_for_context, release_bytes, try_reserve_bytes, with_realm_bridge, RealmWaker,
+    WorkerNavigatorInit, WorkerOutboundEvent, MAX_CHANNEL_BYTES,
 };
 use crate::worker_wire::{deserialize_wire_value, serialize_wire_value, WirePayload};
 
@@ -55,6 +55,7 @@ pub struct WorkerGlobalInit {
     pub closing: Arc<AtomicBool>,
     pub terminated: Arc<AtomicBool>,
     pub pending_out_events: Arc<AtomicUsize>,
+    pub outbound_bytes: Arc<AtomicUsize>,
     pub outbound_tx: mpsc::SyncSender<WorkerOutboundEvent>,
     pub parent_waker: Option<RealmWaker>,
     pub sync_import_fetcher: SyncImportFetcher,
@@ -80,6 +81,7 @@ pub struct WorkerSelfBridge {
     pub closing: Arc<AtomicBool>,
     pub terminated: Arc<AtomicBool>,
     pub pending_out_events: Arc<AtomicUsize>,
+    pub outbound_bytes: Arc<AtomicUsize>,
     pub outbound_tx: mpsc::SyncSender<WorkerOutboundEvent>,
     pub parent_waker: Option<RealmWaker>,
     pub sync_import_fetcher: SyncImportFetcher,
@@ -90,12 +92,17 @@ impl WorkerSelfBridge {
         if self.terminated.load(Ordering::SeqCst) {
             return;
         }
+        let ev_bytes = ev.approx_bytes();
+        if !try_reserve_bytes(&self.outbound_bytes, ev_bytes, MAX_CHANNEL_BYTES) {
+            return;
+        }
         self.pending_out_events.fetch_add(1, Ordering::SeqCst);
         if self.outbound_tx.try_send(ev).is_ok() {
             if let Some(ref w) = self.parent_waker {
                 w();
             }
         } else {
+            release_bytes(&self.outbound_bytes, ev_bytes);
             let mut cur = self.pending_out_events.load(Ordering::SeqCst);
             while cur > 0 {
                 match self.pending_out_events.compare_exchange_weak(
@@ -827,6 +834,7 @@ pub fn dress_dedicated_worker_global_scope(
                 closing: init.closing.clone(),
                 terminated: init.terminated.clone(),
                 pending_out_events: init.pending_out_events.clone(),
+                outbound_bytes: init.outbound_bytes.clone(),
                 outbound_tx: init.outbound_tx.clone(),
                 parent_waker: init.parent_waker.clone(),
                 sync_import_fetcher: init.sync_import_fetcher.clone(),

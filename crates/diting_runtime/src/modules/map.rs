@@ -29,6 +29,9 @@ use std::task::Waker;
 use super::load::RecursiveLoad;
 use super::{ModuleId, ModuleLoadId, ModuleLoader, ModuleLoaderError, RequestedModuleType};
 
+pub(crate) const MAX_REGISTERED_MODULES: usize = 4096;
+pub(crate) const MAX_DYNAMIC_IMPORTS_INFLIGHT: usize = 256;
+
 /// Parse V8 import attributes FixedArray (`has_positions = true` for static
 /// imports where V8 emits `[key, value, offset, ...]`, `false` for dynamic
 /// `import()` where V8 emits `[key, value, ...]`).
@@ -228,10 +231,10 @@ impl ModuleMap {
         module_type: RequestedModuleType,
         id: ModuleId,
     ) {
-        self.data
-            .borrow_mut()
-            .by_name
-            .insert((alias.to_string(), module_type), id);
+        let mut data = self.data.borrow_mut();
+        if data.by_name.len() < MAX_REGISTERED_MODULES.saturating_mul(2) {
+            data.by_name.insert((alias.to_string(), module_type), id);
+        }
     }
 
     pub(crate) fn get_handle(&self, id: ModuleId) -> Option<v8::Global<v8::Module>> {
@@ -277,6 +280,11 @@ impl ModuleMap {
                 self.data.borrow_mut().main_module_id = Some(id);
             }
             return Ok(id);
+        }
+        if self.data.borrow().handles.len() >= MAX_REGISTERED_MODULES {
+            return Err(super::ModuleError::Loader(ModuleLoaderError::generic(
+                format!("Maximum registered modules ({MAX_REGISTERED_MODULES}) exceeded"),
+            )));
         }
 
         let name_str = v8::String::new(scope, name).expect("module name fits");

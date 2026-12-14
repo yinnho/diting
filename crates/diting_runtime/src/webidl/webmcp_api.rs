@@ -8,8 +8,7 @@
 //! trustworthiness) are `crate::webmcp`.
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
-use super::convert::illegal_constructor;
-use super::dom_shims_d1c::install_hidden_val;
+use super::convert::{illegal_constructor, throw_type_error};
 use super::domcore_node_d2::{nid_val, ops_obj};
 use super::finalize::{get_proto, obj_helpers};
 use super::finalize_window::{
@@ -20,12 +19,67 @@ use super::value_families::{build_sub_iface, define_method_on, seal_iface};
 use super::webmcp_form_js::WEBMCP_FORMS_JS;
 use super::webmcp_js::WEBMCP_HELPERS_JS;
 use crate::webmcp::{normalize_secure_origin, validate_tool_name};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{
+    FunctionCallbackArguments, FunctionCallbackInfo, IntegrityLevel, Local, Name,
+    PropertyAttribute, ReturnValue,
+};
 
-pub(crate) fn webmcp_external_refs() -> [RawCb; 7] {
+const MAX_WEBMCP_EMIT_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) fn stamp_document_brand(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) {
+    let k = v8::String::new_from_one_byte(
+        scope,
+        b"diting:document_brand",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    let pk = v8::Private::for_api(scope, Some(k));
+    let bt = v8::Boolean::new(scope, true);
+    let _ = doc.set_private(scope, pk, bt.into());
+}
+
+fn is_branded_document(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
+    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
+        return false;
+    };
+    let k = v8::String::new_from_one_byte(
+        scope,
+        b"diting:document_brand",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    let pk = v8::Private::for_api(scope, Some(k));
+    if obj
+        .get_private(scope, pk)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return true;
+    }
+    let global = scope.get_current_context().global(scope);
+    get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(val))
+}
+
+fn install_frozen_hidden(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+    val: Local<'_, v8::Value>,
+) {
+    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
+        let _ = obj.set_integrity_level(scope, IntegrityLevel::Frozen);
+    }
+    let k = v8_str(scope, name);
+    let attrs = PropertyAttribute::DONT_ENUM
+        | PropertyAttribute::READ_ONLY
+        | PropertyAttribute::DONT_DELETE;
+    let _ = global.define_own_property(scope, k.into(), val, attrs);
+}
+
+pub(crate) fn webmcp_external_refs() -> [RawCb; 8] {
     [
         cb_mc_ctor,
         cb_mc_call,
+        cb_doc_mc_get,
         cb_name_ok,
         cb_norm_origin,
         cb_trust,
@@ -57,6 +111,29 @@ unsafe extern "C" fn cb_mc_call(info: *const FunctionCallbackInfo) {
     };
     let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     if let Some(out) = f.call(scope, args.this().into(), &argv) {
+        rv.set(out);
+    }
+}
+
+unsafe extern "C" fn cb_doc_mc_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    if !is_branded_document(scope, this.into()) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let Some(f) = read_patch_slot(scope, args.data())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(|a| a.get_index(scope, 0))
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    if let Some(out) = f.call(scope, this.into(), &[]) {
         rv.set(out);
     }
 }
@@ -100,10 +177,11 @@ unsafe extern "C" fn cb_emit(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let body = format!(
-        "\0__diting_cdp_ev__:{}",
-        args.get(0).to_rust_string_lossy(scope)
-    );
+    let payload = args.get(0).to_rust_string_lossy(scope);
+    if payload.len() > MAX_WEBMCP_EMIT_BYTES {
+        return;
+    }
+    let body = format!("\0__diting_cdp_ev__:{payload}");
     let global = scope.get_current_context().global(scope);
     let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -213,9 +291,9 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     ) else {
         return;
     };
-    // DevTools face of the registry, parked where only the bridge looks.
+    // DevTools face of the registry, frozen and non-writable/non-configurable so page JS cannot hijack it.
     if let Some(cdp) = api.get(scope, v8::String::new(scope, "cdp").unwrap().into()) {
-        install_hidden_val(scope, global, "__diting_webmcp", cdp);
+        install_frozen_hidden(scope, global, "__diting_webmcp", cdp);
     }
     let ck = v8::String::new(scope, "ctor").unwrap();
     api.set(scope, ck.into(), ctor_obj.into());
@@ -255,7 +333,7 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     // `SubmitEvent` is (re)defined later in the install order; its two members
     // are attached by `install_webmcp_submit_event` once it exists.
     if let Some(se) = get_obj(scope, api, "submitEvent") {
-        install_hidden_val(scope, global, "__diting_webmcp_submit", se.into());
+        install_frozen_hidden(scope, global, "__diting_webmcp_submit", se.into());
     }
 
     // `Document.prototype.modelContext`.
@@ -265,7 +343,7 @@ pub fn install_webmcp(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let dk = v8::String::new(scope, "docGetter").unwrap();
     if let Some(f) = api.get(scope, dk.into()) {
         let slot = helper_slot(scope, global, f);
-        let getter = make_native_fn(scope, cb_mc_call, "get modelContext", 0, Some(slot));
+        let getter = make_native_fn(scope, cb_doc_mc_get, "get modelContext", 0, Some(slot));
         let key: Local<Name> = v8::String::new(scope, "modelContext").unwrap().into();
         define_accessor(scope, &h, doc_proto, key, getter, None, true, true);
     }

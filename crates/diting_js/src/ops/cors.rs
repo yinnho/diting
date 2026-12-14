@@ -302,7 +302,7 @@ pub(crate) async fn cors_preflight(
             Ok(u) => {
                 let doc_init =
                     (!deps.document_url.is_empty()).then_some(deps.document_url.as_str());
-                hc.scripted_stealth_hop_with_initiator(
+                hc.scripted_stealth_single_hop_with_initiator(
                     &diting_net::wire::Method::OPTIONS,
                     &u,
                     doc_init,

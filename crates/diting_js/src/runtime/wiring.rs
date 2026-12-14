@@ -158,6 +158,7 @@ impl JsRuntime {
     pub fn set_blocked_urls(&self, patterns: Vec<String>) {
         self.worker_supervisor
             .update_env(|e| e.blocked_urls = patterns.clone());
+        self.module_loader.set_blocked_urls(patterns.clone());
         self.state.borrow_mut().blocked_urls = patterns;
     }
 

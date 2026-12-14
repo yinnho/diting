@@ -26,8 +26,11 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
 (function (core) {
   'use strict';
   const { g, P, MapC, SetC, WM, forDoc, fire, active, dex, trust, nameOk, setActive, emit,
-    describeTool, peers, visible, topOf } = core;
+    describeTool, peers, visible, topOf, MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES } = core;
   const stringify = g.JSON.stringify;
+  const ArrIncludes = g.Array.prototype.includes;
+  const StrSplit = g.String.prototype.split;
+  const MAX_FORM_CONTROLS = 256;
   const unknown = (m) => dex(`Failed to execute 'executeTool' on 'ModelContext': ${m}`, 'UnknownError');
   const norm = (s) => String(s).replace(/\s+/g, ' ').trim();
   const agent = new WM();
@@ -41,7 +44,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
       if (fe) {
         let sb = fe.getAttribute('sandbox');
         if (sb === null && fe.sandbox !== undefined && String(fe.sandbox) !== '') sb = String(fe.sandbox);
-        if (sb !== null && !sb.split(/\s+/).includes('allow-scripts')) return false;
+        if (sb !== null && !ArrIncludes.call(StrSplit.call(sb, /\s+/), 'allow-scripts')) return false;
       }
       return true;
     } catch (e) { return false; }
@@ -129,7 +132,9 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
   const collect = (form) => {
     const order = [];
     const by = new MapC();
+    let seenControls = 0;
     for (const c of controlsOf(form)) {
+      if (++seenControls > MAX_FORM_CONTROLS) break;
       const name = c.getAttribute('name');
       if (!name) continue;
       if (c.hasAttribute('disabled')) continue;
@@ -233,6 +238,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
     let list;
     try { list = st.doc.querySelectorAll('form[toolname]'); } catch (e) { return out; }
     for (const f of list) {
+      if (out.length >= MAX_TOOLS_PER_DOC) break;
       const name = f.getAttribute('toolname');
       const description = f.getAttribute('tooldescription');
       if (name === null || description === null || !nameOk(name) || seen.has(name)) continue;
@@ -242,6 +248,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
       const title = (f.getAttribute('tooltitle') || '').toWellFormed();
       const plan = planOf(f);
       const schema = stringify(plan.schema);
+      if (name.length + description.length + title.length + (schema ? schema.length : 0) > MAX_TOOL_META_BYTES) continue;
       // Attributes the schema ignores for some kinds (a radio's description)
       // still count as a change of the tool.
       const deps = stringify(plan.entries.map((e) => [e.name, e.kind, e.ctls.map(describeOf)]));
@@ -279,6 +286,7 @@ pub(super) const WEBMCP_FORMS_JS: &str = r##"
     for (const w of want) {
       if (st.declared.has(w.form)) continue;
       if (st.tools.has(w.name)) continue;
+      if (st.tools.size >= MAX_TOOLS_PER_DOC) break;
       const rec = { state: st, name: w.name, description: w.description, title: w.title, annotations: undefined,
         schema: w.schema, exposed: [], signal: undefined, form: w.form, sig: w.sig, execute: null };
       rec.execute = (args, opts) => execute(st, rec, args, opts);

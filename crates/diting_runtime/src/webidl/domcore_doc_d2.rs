@@ -56,6 +56,7 @@ pub(super) unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackIn
         && mint.is_some_and(|m| args.get(0).strict_equals(m))
         && args.get(1).is_number();
     if is_minted {
+        super::webmcp_api::stamp_document_brand(scope, this);
         def_own_hidden(scope, this, "_nid", args.get(1));
         hide_own_underscore_props(scope, this);
         return;
@@ -97,6 +98,7 @@ pub(super) unsafe extern "C" fn cb_document_ctor(info: *const FunctionCallbackIn
             &[this.into(), lk.into(), ldesc],
         );
     }
+    super::webmcp_api::stamp_document_brand(scope, this);
     hide_own_underscore_props(scope, this);
 }
 

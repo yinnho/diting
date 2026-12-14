@@ -170,15 +170,27 @@ pub(crate) fn bridge_ports_for_cross_thread_transfer<'s>(
         // second end of a simultaneous `[port1, port2]` transfer).
         if let Some(existing_ep) = detach_endpoint_from_port(scope, global, port) {
             if let Ok(mut iq) = existing_ep.initial_queue.lock() {
+                let mut iq_bytes: usize = iq
+                    .iter()
+                    .fold(0usize, |acc, p| acc.saturating_add(p.approx_bytes()));
                 for m in queued {
-                    if iq.len() < crate::worker_bridge::MAX_INITIAL_PORT_QUEUE {
+                    let mb = m.approx_bytes();
+                    if iq.len() < crate::worker_bridge::MAX_INITIAL_PORT_QUEUE
+                        && iq_bytes.saturating_add(mb) <= crate::worker_bridge::MAX_CHANNEL_BYTES
+                    {
+                        iq_bytes = iq_bytes.saturating_add(mb);
                         iq.push(m);
                     }
                 }
                 for pkt in existing_ep.drain_packets() {
                     match pkt {
                         CrossThreadPortPacket::Message(m) => {
-                            if iq.len() < crate::worker_bridge::MAX_INITIAL_PORT_QUEUE {
+                            let mb = m.approx_bytes();
+                            if iq.len() < crate::worker_bridge::MAX_INITIAL_PORT_QUEUE
+                                && iq_bytes.saturating_add(mb)
+                                    <= crate::worker_bridge::MAX_CHANNEL_BYTES
+                            {
+                                iq_bytes = iq_bytes.saturating_add(mb);
                                 iq.push(m);
                             }
                         }
@@ -198,11 +210,16 @@ pub(crate) fn bridge_ports_for_cross_thread_transfer<'s>(
         let (local_peer_ep, transferred_ep) = CrossThreadPortEndpoint::new_entangled_pair();
         if !queued.is_empty() {
             if let Ok(mut iq) = transferred_ep.initial_queue.lock() {
+                let mut iq_bytes = 0usize;
                 for m in queued
                     .into_iter()
                     .take(crate::worker_bridge::MAX_INITIAL_PORT_QUEUE)
                 {
-                    iq.push(m);
+                    let mb = m.approx_bytes();
+                    if iq_bytes.saturating_add(mb) <= crate::worker_bridge::MAX_CHANNEL_BYTES {
+                        iq_bytes = iq_bytes.saturating_add(mb);
+                        iq.push(m);
+                    }
                 }
             }
         }

@@ -1437,6 +1437,7 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     {
         doc_node.set_prototype(scope, proto);
     }
+    super::webmcp_api::stamp_document_brand(scope, doc_node);
 
     let nv = v8::null(scope);
     let dt_val: Local<v8::Value> = parsed_dt.unwrap_or_else(|| nv.into());

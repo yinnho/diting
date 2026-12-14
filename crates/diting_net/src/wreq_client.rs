@@ -645,6 +645,39 @@ impl StealthHttpClient {
         .await
     }
 
+    /// Like [`Self::fetch_with_body_and_initiator`], executing strictly one
+    /// HTTP hop without following 3xx redirects so scripted Fetch/XHR and CORS
+    /// preflight can enforce mode, credentials, `Origin: null`, header
+    /// stripping, and ACAO checks before sending the next hop.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_single_hop_with_body_and_initiator(
+        &self,
+        url: &Url,
+        referrer: Option<&str>,
+        initiator_url: Option<&str>,
+        method: &str,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        request_headers: Option<&HashMap<String, String>>,
+        include_cookies: bool,
+    ) -> Result<Response, NetError> {
+        let method = diting_wire::Method::from_bytes(method.as_bytes())
+            .map_err(|e| NetError::Network(format!("invalid method {method:?}: {e}")))?;
+        self.fetch_inner_with_redirects(
+            url,
+            referrer,
+            initiator_url,
+            method,
+            body,
+            content_type,
+            request_headers,
+            include_cookies,
+            ResourceType::Fetch,
+            false,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fetch_inner(
         &self,
@@ -657,6 +690,35 @@ impl StealthHttpClient {
         request_headers: Option<&HashMap<String, String>>,
         include_cookies: bool,
         resource_type: ResourceType,
+    ) -> Result<Response, NetError> {
+        self.fetch_inner_with_redirects(
+            url,
+            referrer,
+            initiator_override,
+            method,
+            body,
+            content_type,
+            request_headers,
+            include_cookies,
+            resource_type,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_inner_with_redirects(
+        &self,
+        url: &Url,
+        referrer: Option<&str>,
+        initiator_override: Option<&str>,
+        method: diting_wire::Method,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        request_headers: Option<&HashMap<String, String>>,
+        include_cookies: bool,
+        resource_type: ResourceType,
+        follow_redirects: bool,
     ) -> Result<Response, NetError> {
         // The stealth path must enforce the same SSRF rules as the plain
         // path — without this, StealthHttpClient could reach loopback/private
@@ -1140,7 +1202,23 @@ impl StealthHttpClient {
 
             let mut response_headers = crate::collect_response_headers(resp.headers());
 
-            if let Some(redirect) = crate::pipeline::resolve_redirect(
+            if !follow_redirects {
+                if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                    && resp.headers().contains_key(diting_wire::header::LOCATION)
+                {
+                    return Ok(Response {
+                        url: current_url,
+                        status: status.as_u16(),
+                        headers: response_headers,
+                        body: Vec::new(),
+                        redirected_from: redirects,
+                        redirect_hops,
+                        request_headers: wire_headers,
+                        from_cache: false,
+                        via_proxy: actual_via_proxy,
+                    });
+                }
+            } else if let Some(redirect) = crate::pipeline::resolve_redirect(
                 status,
                 resp.headers(),
                 &current_url,

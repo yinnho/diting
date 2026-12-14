@@ -325,6 +325,58 @@ impl HttpClient {
         request_headers: Option<&HashMap<String, String>>,
         include_cookies: bool,
     ) -> Option<Result<Response, NetError>> {
+        self.scripted_stealth_hop_inner(
+            method,
+            url,
+            initiator_url,
+            body,
+            content_type,
+            request_headers,
+            include_cookies,
+            true,
+        )
+        .await
+    }
+
+    /// Single-hop variant of [`Self::scripted_stealth_hop_with_initiator`] that
+    /// never follows 3xx redirects internally so Fetch/XHR and CORS preflight
+    /// can inspect every redirect response before sending the next hop.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scripted_stealth_single_hop_with_initiator(
+        &self,
+        method: &Method,
+        url: &Url,
+        initiator_url: Option<&str>,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        request_headers: Option<&HashMap<String, String>>,
+        include_cookies: bool,
+    ) -> Option<Result<Response, NetError>> {
+        self.scripted_stealth_hop_inner(
+            method,
+            url,
+            initiator_url,
+            body,
+            content_type,
+            request_headers,
+            include_cookies,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scripted_stealth_hop_inner(
+        &self,
+        method: &Method,
+        url: &Url,
+        initiator_url: Option<&str>,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        request_headers: Option<&HashMap<String, String>>,
+        include_cookies: bool,
+        follow_redirects: bool,
+    ) -> Option<Result<Response, NetError>> {
         if !self.rides_stealth {
             return None;
         }
@@ -369,18 +421,33 @@ impl HttpClient {
         }
         let eff_req_headers = conditional_headers.as_ref().or(request_headers);
         let stealth = self.synced_stealth_transport().await;
-        let mut res = stealth
-            .fetch_with_body_and_initiator(
-                url,
-                None,
-                initiator_url,
-                method.as_str(),
-                body,
-                content_type,
-                eff_req_headers,
-                include_cookies,
-            )
-            .await;
+        let mut res = if follow_redirects {
+            stealth
+                .fetch_with_body_and_initiator(
+                    url,
+                    None,
+                    initiator_url,
+                    method.as_str(),
+                    body,
+                    content_type,
+                    eff_req_headers,
+                    include_cookies,
+                )
+                .await
+        } else {
+            stealth
+                .fetch_single_hop_with_body_and_initiator(
+                    url,
+                    None,
+                    initiator_url,
+                    method.as_str(),
+                    body,
+                    content_type,
+                    eff_req_headers,
+                    include_cookies,
+                )
+                .await
+        };
         if let Ok(resp) = &mut res {
             if resp.status == 304 && resp.redirected_from.is_empty() {
                 if let Some(cached) = revalidate_cached.take() {
@@ -394,7 +461,9 @@ impl HttpClient {
                         ResourceType::Fetch,
                     );
                 }
-            } else if is_cacheable_get {
+            } else if is_cacheable_get
+                && (follow_redirects || !matches!(resp.status, 301 | 302 | 303 | 307 | 308))
+            {
                 self.cache_store(
                     url.as_str(),
                     Some(&resp.request_headers),

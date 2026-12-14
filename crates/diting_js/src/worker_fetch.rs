@@ -2,9 +2,31 @@
 //! synchronous `importScripts` helper (`v0.15.0`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+const MAX_SYNC_IMPORT_THREADS: usize = 16;
+static ACTIVE_SYNC_IMPORT_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct SyncImportThreadGuard;
+
+impl SyncImportThreadGuard {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_SYNC_IMPORT_THREADS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < MAX_SYNC_IMPORT_THREADS).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for SyncImportThreadGuard {
+    fn drop(&mut self) {
+        ACTIVE_SYNC_IMPORT_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use diting_net::ResourceType;
@@ -172,8 +194,10 @@ pub(crate) async fn fetch_worker_http_script(
 ) -> Result<ResolvedTopScript, String> {
     let parsed = url::Url::parse(req_url).map_err(|e| format!("Invalid worker URL: {e}"))?;
     validate_fetch_url(&parsed)?;
-    ensure_same_origin(same_origin_caller, req_url)?;
-    if is_url_blocked(req_url, &env.blocked_urls) {
+    ensure_same_origin(same_origin_caller, parsed.as_str())?;
+    if is_url_blocked(parsed.as_str(), &env.blocked_urls)
+        || is_url_blocked(req_url, &env.blocked_urls)
+    {
         return Err("Blocked by URL blocklist".to_string());
     }
 
@@ -297,7 +321,12 @@ pub(crate) async fn fetch_worker_http_script(
     let target_url = url::Url::parse(&effective_req_url)
         .map_err(|e| format!("Invalid redirected worker URL: {e}"))?;
     validate_fetch_url(&target_url)?;
-    ensure_same_origin(same_origin_caller, &effective_req_url)?;
+    ensure_same_origin(same_origin_caller, target_url.as_str())?;
+    if is_url_blocked(target_url.as_str(), &env.blocked_urls)
+        || is_url_blocked(&effective_req_url, &env.blocked_urls)
+    {
+        return Err("Blocked by URL blocklist".to_string());
+    }
     let limit = fetch_body_byte_limit();
 
     let (status, raw_final_url, hdr_map, body_bytes) = if let Some(ref hc) = env.http_client {
@@ -333,11 +362,20 @@ pub(crate) async fn fetch_worker_http_script(
             })?;
         for prev_u in &resp.redirected_from {
             ensure_same_origin(same_origin_caller, prev_u.as_str())?;
+            if is_url_blocked(prev_u.as_str(), &env.blocked_urls) {
+                return Err("Blocked by URL blocklist".to_string());
+            }
         }
         for hop in &resp.redirect_hops {
             ensure_same_origin(same_origin_caller, &hop.url)?;
+            if is_url_blocked(&hop.url, &env.blocked_urls) {
+                return Err("Blocked by URL blocklist".to_string());
+            }
         }
         ensure_same_origin(same_origin_caller, resp.url.as_str())?;
+        if is_url_blocked(resp.url.as_str(), &env.blocked_urls) {
+            return Err("Blocked by URL blocklist".to_string());
+        }
         let mut hmap = HashMap::with_capacity(resp.headers.len());
         for (k, v) in &resp.headers {
             let lk = k.to_ascii_lowercase();
@@ -498,6 +536,9 @@ pub(crate) async fn resolve_top_level_worker_script(
             .clone()
             .or_else(|| sup.origin_ctx().blobs.get(&spec.script_url))
             .ok_or_else(|| "Blob URL not found or revoked".to_string())?;
+        if entry.bytes.len() > fetch_body_byte_limit() {
+            return Err("Worker blob script exceeded fetch body limit".to_string());
+        }
         if !entry.mime.trim().is_empty()
             && spec.is_module
             && !is_javascript_mime_essence(&entry.mime)
@@ -525,8 +566,25 @@ pub(crate) async fn resolve_top_level_worker_script(
         if spec.is_module && (raw_mime.is_empty() || !is_javascript_mime_essence(raw_mime)) {
             return Err(format!("Invalid data: module worker MIME: {raw_mime}"));
         }
+        let limit = fetch_body_byte_limit();
+        let is_b64 = meta
+            .split(';')
+            .skip(1)
+            .any(|p| p.trim().eq_ignore_ascii_case("base64"));
+        let raw_payload_len = spec.script_url.len().saturating_sub(comma + 1);
+        let max_raw = if is_b64 {
+            limit.saturating_mul(2).saturating_add(1024)
+        } else {
+            limit.saturating_mul(3).saturating_add(1024)
+        };
+        if raw_payload_len > max_raw {
+            return Err("Worker data: script exceeded fetch body limit".to_string());
+        }
         let code = decode_data_text_url_rust(&spec.script_url)
             .map_err(|e| format!("Invalid data: worker payload: {e}"))?;
+        if code.len() > limit {
+            return Err("Worker data: script exceeded fetch body limit".to_string());
+        }
         return Ok(ResolvedTopScript {
             code,
             effective_url: spec.script_url.clone(),
@@ -571,6 +629,9 @@ pub(crate) fn build_sync_import_fetcher(
         if terminated.load(Ordering::SeqCst) || stale_term.load(Ordering::SeqCst) {
             return Err("Worker terminated".to_string());
         }
+        let Some(thread_guard) = SyncImportThreadGuard::try_acquire() else {
+            return Err("Too many concurrent importScripts requests".to_string());
+        };
         let env = sup.snapshot_env();
         let url_owned = url.to_string();
         let origin_owned = worker_origin.to_string();
@@ -578,44 +639,54 @@ pub(crate) fn build_sync_import_fetcher(
         let sup_cl = sup.clone();
         let seq_cl = seq_counter.clone();
         let (tx, rx) = mpsc::channel();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         std::thread::Builder::new()
             .name(format!("diting-wimp-{wid_owned}"))
             .spawn(move || {
+                let _guard = thread_guard;
                 let res = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(|e| e.to_string())
                     .and_then(|rt| {
                         rt.block_on(async move {
-                            fetch_worker_http_script(
-                                &sup_cl,
-                                &env,
-                                &wid_owned,
-                                &url_owned,
-                                &origin_owned,
-                                false,
-                                None,
-                                (!origin_owned.is_empty()).then_some(origin_owned.as_str()),
-                                worker_seq_base,
-                                &seq_cl,
-                            )
-                            .await
-                            .map(|r| (r.code, r.effective_url))
+                            tokio::select! {
+                                r = fetch_worker_http_script(
+                                    &sup_cl,
+                                    &env,
+                                    &wid_owned,
+                                    &url_owned,
+                                    &origin_owned,
+                                    false,
+                                    None,
+                                    (!origin_owned.is_empty()).then_some(origin_owned.as_str()),
+                                    worker_seq_base,
+                                    &seq_cl,
+                                ) => r.map(|r| (r.code, r.effective_url)),
+                                _ = cancel_rx => Err("importScripts cancelled".to_string()),
+                            }
                         })
                     });
                 let _ = tx.send(res);
             })
             .map_err(|e| e.to_string())?;
 
+        let mut cancel_tx = Some(cancel_tx);
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             if terminated.load(Ordering::SeqCst) || stale_term.load(Ordering::SeqCst) {
+                if let Some(c) = cancel_tx.take() {
+                    let _ = c.send(());
+                }
                 return Err("Worker terminated".to_string());
             }
             match rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(res) => return res,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if Instant::now() >= deadline {
+                        if let Some(c) = cancel_tx.take() {
+                            let _ = c.send(());
+                        }
                         return Err("importScripts network timeout".to_string());
                     }
                 }
@@ -629,7 +700,13 @@ pub(crate) fn build_sync_import_fetcher(
 
 #[cfg(test)]
 mod tests {
-    use super::is_url_blocked;
+    use super::{is_url_blocked, resolve_top_level_worker_script};
+    use crate::worker_thread::{JsWorkerSupervisor, ParentEnvSnapshot};
+    use diting_runtime::worker_bridge::{
+        SharedOriginContext, WorkerNavigatorInit, WorkerSpawnSpec,
+    };
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
 
     #[test]
     fn round54_is_url_blocked_handles_repeated_suffix_glob() {
@@ -641,5 +718,46 @@ mod tests {
             "https://cdn.example/foo_bar",
             &["*foo".to_string()]
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn round65_data_worker_script_rejects_oversized_payload_before_decode() {
+        let sup = JsWorkerSupervisor::new_shared(
+            SharedOriginContext::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+        );
+        let env = ParentEnvSnapshot::default();
+        // Exceeds default 64 MiB * 2 + 1024? Use a small custom limit check or test
+        // blob size cap directly without allocating 130 MiB in unit tests.
+        let big_blob = diting_runtime::worker_bridge::SharedBlobEntry {
+            bytes: Arc::from(vec![b'a'; 64 * 1024 * 1024 + 16]),
+            mime: "text/javascript".to_string(),
+            origin: "https://a.test".to_string(),
+            partition_key: String::new(),
+        };
+        let spec = WorkerSpawnSpec {
+            wid: "w-r65-blob".to_string(),
+            script_url: "blob:https://a.test/oversized".to_string(),
+            name: String::new(),
+            is_module: false,
+            credentials: "same-origin".to_string(),
+            caller_origin: "https://a.test".to_string(),
+            parent_href: "https://a.test/".to_string(),
+            partition_key: String::new(),
+            parent_time_origin: 0.0,
+            parent_is_secure_context: true,
+            csp_blocked: false,
+            navigator: WorkerNavigatorInit::default(),
+            snapshotted_blob: Some(big_blob),
+            nesting_depth: 0,
+            parent_waker: None,
+        };
+        let seq = AtomicU64::new(1);
+        let err = resolve_top_level_worker_script(&sup, &env, &spec, 0, &seq)
+            .await
+            .err()
+            .expect("oversized blob worker script must be rejected");
+        assert!(err.contains("exceeded fetch body limit"), "got: {err}");
     }
 }

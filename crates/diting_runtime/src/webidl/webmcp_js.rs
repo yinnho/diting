@@ -22,8 +22,21 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   'use strict';
   const stringify = g.JSON.stringify, parse = g.JSON.parse;
   const P = g.Promise, WM = g.WeakMap, SetC = g.Set, MapC = g.Map;
+  const URLC = g.URL, TypeErr = g.TypeError, RangeErr = g.RangeError, ErrC = g.Error;
+  const ArrayFrom = g.Array.from, ArrIncludes = g.Array.prototype.includes;
+  const ArrSlice = g.Array.prototype.slice, ArrPush = g.Array.prototype.push;
+  const StrSplit = g.String.prototype.split, StrTrim = g.String.prototype.trim, StrReplace = g.String.prototype.replace;
+  const ObjFreeze = g.Object.freeze, SymIter = g.Symbol.iterator;
+  const AbortCtrl = g.AbortController, AbortSig = g.AbortSignal;
+  const ET = g.EventTarget, etDispatch = g.EventTarget.prototype.dispatchEvent;
+  const setTimeoutFn = g.setTimeout;
   const construct = g.Reflect.construct;
-  const later = (fn) => g.setTimeout(fn, 0);
+  const MAX_TOOLS_PER_DOC = 256;
+  const MAX_TOOL_META_BYTES = 64 * 1024;
+  const MAX_EXPOSED_ORIGINS = 64;
+  const MAX_CONCURRENT_INVOCATIONS = 64;
+  const MAX_IO_BYTES = 1024 * 1024;
+  const later = (fn) => setTimeoutFn(fn, 0);
   const realmOf = (st) => {
     try {
       if (st && st.win && typeof st.win.DOMException === 'function') return st.win;
@@ -51,11 +64,10 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     try { emitNative(stringify({ method, params })); } catch (e) { /* telemetry only */ }
   };
 
-  const etProto = () => g.EventTarget.prototype;
   const fire = (st, ctorName, type, init) => {
     const ev = init === undefined ? new g[ctorName](type) : new g[ctorName](type, init);
     trust(ev);
-    etProto().dispatchEvent.call(st.mc, ev);
+    etDispatch.call(st.mc, ev);
   };
 
   const frameElOf = (doc) => {
@@ -74,7 +86,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     } catch (e) { /* fall through to the document URL */ }
     try {
       const u = String(doc.URL);
-      if (/^https?:/i.test(u)) return new g.URL(u).origin;
+      if (/^https?:/i.test(u)) return new URLC(u).origin;
     } catch (e) { /* fall through to the window origin */ }
     try {
       const fe = frameElOf(doc);
@@ -92,17 +104,18 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       if (!policyOk(parent)) return false;
       const me = originOf(doc);
       const allow = fe.getAttribute('allow') || '';
-      for (const part of allow.split(';')) {
-        const t = part.trim().split(/\s+/);
+      const parts = StrSplit.call(allow, ';');
+      for (const part of parts) {
+        const t = StrSplit.call(StrTrim.call(part), /\s+/);
         if (t[0] !== 'tools') continue;
         if (t.length === 1) return true;
-        for (const tok of t.slice(1)) {
-          if (tok === '*' || tok === "'src'" || (tok === "'self'" && originOf(parent) === me) || tok.replace(/\/$/, '') === me) return true;
+        for (const tok of ArrSlice.call(t, 1)) {
+          if (tok === '*' || tok === "'src'" || (tok === "'self'" && originOf(parent) === me) || StrReplace.call(tok, /\/$/, '') === me) return true;
         }
         return false;
       }
       return originOf(parent) === me;
-    } catch (e) { return true; }
+    } catch (e) { return false; }
   };
   const checkPolicy = (st, what) => {
     if (!policyOk(st.doc)) throw dex(`${what}: the 'tools' permissions policy is disabled in this frame.`, 'NotAllowedError', st);
@@ -136,7 +149,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       const w = doc.defaultView;
       if (!w || w.closed) return false;
       return true;
-    } catch (e) { return true; }
+    } catch (e) { return false; }
   };
   const sameTree = (a, b) => { const t = topOf(a); return t !== null && t === topOf(b); };
   const recordWindow = (st) => {
@@ -182,7 +195,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   const forDoc = (doc) => {
     let mc = docs.get(doc);
     if (!mc) {
-      mc = construct(g.EventTarget, [], api.ctor);
+      mc = construct(ET, [], api.ctor);
       const fe = frameElOf(doc);
       const st = {
         mc,
@@ -213,7 +226,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     const to = originOf(owner.doc);
     if (to === originOf(caller.doc)) return true;
     if (from !== true && !(from && from.has(to))) return false;
-    return rec.exposed.includes(originOf(caller.doc));
+    return ArrIncludes.call(rec.exposed, originOf(caller.doc));
   };
   const peers = (st) => {
     const out = [];
@@ -268,15 +281,17 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     return v;
   };
   const strSeq = (v, what) => {
-    if (!isObj(v) || typeof v[Symbol.iterator] !== 'function') throw new TypeError(`${what} is not iterable.`);
-    return Array.from(v, dom);
+    if (!isObj(v) || typeof v[SymIter] !== 'function') throw new TypeErr(`${what} is not iterable.`);
+    const out = ArrayFrom(v, dom);
+    if (out.length > MAX_EXPOSED_ORIGINS) throw new RangeErr(`${what} exceeds maximum length (${MAX_EXPOSED_ORIGINS}).`);
+    return out;
   };
   const toSignal = (opts, what) => {
     if (opts === undefined || opts === null) return undefined;
-    if (!isObj(opts)) throw new TypeError(`${what}: options is not an object.`);
+    if (!isObj(opts)) throw new TypeErr(`${what}: options is not an object.`);
     const s = opts.signal;
     if (s === undefined) return undefined;
-    if (!(s instanceof g.AbortSignal)) throw new TypeError(`${what}: signal is not an AbortSignal.`);
+    if (!(s instanceof AbortSig)) throw new TypeErr(`${what}: signal is not an AbortSignal.`);
     return s;
   };
 
@@ -299,12 +314,16 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       };
       if (typeof rec.execute !== 'function') throw new TypeError(`${what}: execute is not a function.`);
       if (tool.inputSchema !== undefined) {
-        if (!isObj(tool.inputSchema)) throw new TypeError(`${what}: inputSchema is not an object.`);
+        if (!isObj(tool.inputSchema)) throw new TypeErr(`${what}: inputSchema is not an object.`);
         rec.schema = stringify(tool.inputSchema);
-        if (rec.schema === undefined) throw new TypeError(`${what}: inputSchema is not serializable.`);
+        if (rec.schema === undefined) throw new TypeErr(`${what}: inputSchema is not serializable.`);
+      }
+      const metaBytes = rec.name.length + rec.description.length + rec.title.length + (rec.schema ? rec.schema.length : 0);
+      if (metaBytes > MAX_TOOL_META_BYTES) {
+        throw new RangeErr(`${what}: tool metadata and schema exceed ${MAX_TOOL_META_BYTES} bytes.`);
       }
       if (options !== undefined && options !== null && !isObj(options)) {
-        throw new TypeError(`${what}: parameter 2 is not of type 'RegisterToolOptions'.`);
+        throw new TypeErr(`${what}: parameter 2 is not of type 'RegisterToolOptions'.`);
       }
       const signal = toSignal(options, what);
       const exposedTo = options && options.exposedTo !== undefined ? strSeq(options.exposedTo, 'exposedTo') : [];
@@ -312,7 +331,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       for (const o of exposedTo) {
         const n = normOrigin(o);
         if (n === null) throw dex(`${what}: '${o}' is not a valid potentially trustworthy origin.`, 'SecurityError', st);
-        rec.exposed.push(n);
+        ArrPush.call(rec.exposed, n);
       }
       rec.signal = signal;
       return new P((resolve, reject) => {
@@ -327,6 +346,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
             if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError', st);
             if (!nameOk(rec.name)) throw dex(`${what}: invalid tool name '${rec.name}'.`, 'InvalidStateError', st);
             if (st.tools.has(rec.name)) throw dex(`${what}: a tool named '${rec.name}' is already registered.`, 'InvalidStateError', st);
+            if (st.tools.size >= MAX_TOOLS_PER_DOC) throw dex(`${what}: maximum registered tools per document (${MAX_TOOLS_PER_DOC}) exceeded.`, 'QuotaExceededError', st);
           } catch (e) { reject(e); return; }
           st.tools.set(rec.name, rec);
           if (signal) {
@@ -390,9 +410,10 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
   };
 
   const toJsonResult = (v) => {
-    if (typeof v === 'string') return v;
-    const s = stringify(v);
-    return s === undefined ? null : s;
+    const s = typeof v === 'string' ? v : stringify(v);
+    if (s === undefined) return null;
+    if (s.length > MAX_IO_BYTES) throw new RangeErr('Tool output exceeds maximum size.');
+    return s;
   };
 
   api.executeTool = function (tool, input, options) {
@@ -408,20 +429,24 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       // Opaque origins serialize to "null" and lose their identity, so a tool
       // whose origin is not a parseable tuple origin can never be targeted.
       let tupleOrigin = false;
-      try { tupleOrigin = new g.URL(origin).origin !== 'null'; } catch (e) { /* not a URL */ }
+      try { tupleOrigin = new URLC(origin).origin !== 'null'; } catch (e) { /* not a URL */ }
       if (!tupleOrigin) throw dex(`${what}: the tool origin is opaque and cannot be executed.`, 'NotSupportedError', st);
-      if (!isObj(win)) throw new TypeError(`${what}: window is not a Window.`);
+      if (!isObj(win)) throw new TypeErr(`${what}: window is not a Window.`);
       let argText = '{}';
       if (input !== undefined) {
-        if (!isObj(input)) throw new TypeError(`${what}: parameter 2 is not an object.`);
+        if (!isObj(input)) throw new TypeErr(`${what}: parameter 2 is not an object.`);
         argText = stringify(input);
-        if (argText === undefined) throw new TypeError(`${what}: input is not JSON serializable.`);
+        if (argText === undefined) throw new TypeErr(`${what}: input is not JSON serializable.`);
+        if (argText.length > MAX_IO_BYTES) throw new RangeErr(`${what}: input exceeds maximum size.`);
       }
       const args = parse(argText);
-      if (!isObj(args)) throw new TypeError(`${what}: input is not a JSON object.`);
+      if (!isObj(args)) throw new TypeErr(`${what}: input is not a JSON object.`);
       const signal = toSignal(options, what);
       if (signal && signal.aborted) return P.reject(signal.reason);
       if (!active(st.doc)) throw dex(`${what}: the document is not fully active.`, 'InvalidStateError', st);
+      if (cdp.inv.size >= MAX_CONCURRENT_INVOCATIONS) {
+        throw dex(`${what}: maximum concurrent tool invocations (${MAX_CONCURRENT_INVOCATIONS}) exceeded.`, 'QuotaExceededError', st);
+      }
       const unknown = (m) => dex(`${what}: ${m}`, 'UnknownError', st);
       const tst = stateForWindow(win);
       if (tst) {
@@ -434,7 +459,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       const rec = tst.tools.get(name);
       if (!rec || originOf(tst.doc) !== origin || !visible(rec, st, true)) throw unknown('no such tool.');
 
-      const ctrl = new g.AbortController();
+      const ctrl = new AbortCtrl();
       const invocationId = `inv-${++cdp.seq}`;
       const frameId = frameIdOf(tst.doc);
       return new P((resolve, reject) => {
@@ -512,7 +537,7 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
     if (forms) for (const o of Array.from(live)) if (active(o.doc)) forms.discover(o);
   };
 
-  api.cdp = {
+  api.cdp = ObjFreeze({
     tools() {
       seedTopDoc();
       const out = [];
@@ -549,10 +574,10 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
         const win = o.doc.defaultView || g;
         const p = api.executeTool.call(o.mc, { name: rec.name, description: rec.description, origin: originOf(o.doc), window: win }, input);
         p.then(undefined, () => {});
-        if (cdp.last === null) throw new Error('The tool could not be invoked');
+        if (cdp.last === null) throw new ErrC('The tool could not be invoked');
         return cdp.last;
       }
-      throw new Error('No tool named ' + toolName + ' in that frame');
+      throw new ErrC('No tool named ' + toolName + ' in that frame');
     },
     cancel(invocationId) {
       const c = cdp.inv.get(invocationId);
@@ -568,17 +593,17 @@ pub(super) const WEBMCP_HELPERS_JS: &str = r##"
       if (isDetach) st.detached = true;
       live.delete(st);
       st.tools.clear();
-      for (const inv of Array.from(st.outgoing)) {
+      for (const inv of ArrayFrom(st.outgoing)) {
         try { inv.onCallerUnload(); } catch (e) {}
       }
-      for (const inv of Array.from(st.incoming)) {
+      for (const inv of ArrayFrom(st.incoming)) {
         try { inv.onTargetUnload(); } catch (e) {}
       }
     },
-  };
+  });
 
   forms = formsFactory({ g, P, MapC, SetC, WM, forDoc, fire, active, dex, trust, nameOk, setActive, emit,
-    describeTool, peers, visible, topOf });
+    describeTool, peers, visible, topOf, MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES });
   api.submitEvent = forms.submitEvent;
 
   api.docGetter = function () {

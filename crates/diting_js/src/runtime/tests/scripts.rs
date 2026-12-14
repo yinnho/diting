@@ -1199,3 +1199,53 @@ fn range_create_contextual_fragment_runs_scripts_and_honors_context() {
         })
     );
 }
+
+#[test]
+fn round65_webmcp_brand_check_frozen_bridge_and_caps() {
+    let mut rt = setup_runtime("<html><body><form id='f'></form></body></html>");
+    rt.set_url("https://app.example/page");
+    let v = rt
+        .evaluate(
+            r#"(function() {
+                const getter = Object.getOwnPropertyDescriptor(Document.prototype, 'modelContext').get;
+                let plainSpoofThrew = false;
+                try {
+                    getter.call({ URL: 'https://victim.example/', defaultView: window });
+                } catch (e) {
+                    plainSpoofThrew = e instanceof TypeError;
+                }
+                let protoSpoofThrew = false;
+                try {
+                    const fake = Object.create(Document.prototype);
+                    getter.call(fake);
+                } catch (e) {
+                    protoSpoofThrew = e instanceof TypeError;
+                }
+                const realMc = document.modelContext;
+                const desc = Object.getOwnPropertyDescriptor(globalThis, '__diting_webmcp');
+                const bridgeFrozen = Object.isFrozen(globalThis.__diting_webmcp);
+                const bridgeLocked = !!desc && desc.writable === false && desc.configurable === false;
+                // Non-existent NodeId rejected by op_set_tool_active without panicking.
+                _OPS.op_set_tool_active(-1, false, true);
+                _OPS.op_set_tool_active(9999999, false, true);
+                return {
+                    plainSpoofThrew,
+                    protoSpoofThrew,
+                    realOk: realMc instanceof ModelContext,
+                    bridgeFrozen,
+                    bridgeLocked,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "plainSpoofThrew": true,
+            "protoSpoofThrew": true,
+            "realOk": true,
+            "bridgeFrozen": true,
+            "bridgeLocked": true,
+        })
+    );
+}

@@ -489,6 +489,7 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
+    super::webmcp_api::stamp_document_brand(scope, this);
     let html = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1);
     let iframe_el = args.get(2);

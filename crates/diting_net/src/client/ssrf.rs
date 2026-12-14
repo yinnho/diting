@@ -365,9 +365,10 @@ pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool
     verdict
 }
 
-/// Downgrade `HopPlan::Hedge` to `FailoverOnly` when local DNS has not yet
-/// cleared the target host (preventing the 1200ms hedge timer from firing the
-/// unguarded auto-proxy before direct `SsrfGuardResolver` completes).
+/// Downgrade unvetted auto-proxy plans when local DNS has not yet cleared the
+/// target host so a slow-DNS or proxy-only-DNS attacker cannot bypass
+/// `SsrfGuardResolver` via the auto-proxy leg. Explicit `ProxyMode::All` keeps
+/// `Single { via_proxy: true }` as requested by the operator.
 pub fn apply_auto_proxy_vet_to_plan(
     plan: crate::hedge::HopPlan,
     vet: AutoProxyVet,
@@ -375,12 +376,17 @@ pub fn apply_auto_proxy_vet_to_plan(
     match vet {
         AutoProxyVet::Blocked(msg) => Err(crate::NetError::Network(msg)),
         AutoProxyVet::DeferredDns => Ok(match plan {
-            crate::hedge::HopPlan::Hedge {
-                primary_via_proxy: false,
-                ..
+            crate::hedge::HopPlan::Hedge { .. }
+            | crate::hedge::HopPlan::FailoverOnly {
+                primary_via_proxy: true,
             } => crate::hedge::HopPlan::FailoverOnly {
                 primary_via_proxy: false,
             },
+            crate::hedge::HopPlan::Single { via_proxy: true }
+                if diting_env::routing::proxy_mode() != diting_env::routing::ProxyMode::All =>
+            {
+                crate::hedge::HopPlan::Single { via_proxy: false }
+            }
             other => other,
         }),
         AutoProxyVet::Allowed => Ok(plan),
@@ -534,6 +540,53 @@ mod fake_ip_tests {
 
         if let Some(v) = prev {
             std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", v);
+        }
+    }
+
+    #[test]
+    fn round65_auto_proxy_deferred_dns_downgrades_proxy_primary_and_single() {
+        let _guard = crate::PRIVATE_NET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_mode = std::env::var("DITING_PROXY_MODE").ok();
+        std::env::remove_var("DITING_PROXY_MODE");
+
+        assert_eq!(
+            apply_auto_proxy_vet_to_plan(
+                crate::hedge::HopPlan::FailoverOnly {
+                    primary_via_proxy: true
+                },
+                AutoProxyVet::DeferredDns,
+            )
+            .unwrap(),
+            crate::hedge::HopPlan::FailoverOnly {
+                primary_via_proxy: false
+            }
+        );
+        assert_eq!(
+            apply_auto_proxy_vet_to_plan(
+                crate::hedge::HopPlan::Hedge {
+                    primary_via_proxy: true,
+                    hedge_delay: Duration::from_millis(500),
+                },
+                AutoProxyVet::DeferredDns,
+            )
+            .unwrap(),
+            crate::hedge::HopPlan::FailoverOnly {
+                primary_via_proxy: false
+            }
+        );
+        assert_eq!(
+            apply_auto_proxy_vet_to_plan(
+                crate::hedge::HopPlan::Single { via_proxy: true },
+                AutoProxyVet::DeferredDns,
+            )
+            .unwrap(),
+            crate::hedge::HopPlan::Single { via_proxy: false }
+        );
+
+        if let Some(v) = prev_mode {
+            std::env::set_var("DITING_PROXY_MODE", v);
         }
     }
 }

@@ -225,17 +225,44 @@ impl DomTree {
         }
     }
 
+    /// Returns `true` iff `id` currently refers to a live node in this tree.
+    pub fn has_node(&self, id: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        inner
+            .nodes
+            .get(id.index())
+            .and_then(|n| n.as_ref())
+            .is_some()
+    }
+
     /// WebMCP declarative execution state behind `:tool-form-active` /
     /// `:tool-submit-active`.
     pub fn set_tool_active(&self, id: NodeId, submit: bool, on: bool) {
+        const MAX_TOOL_ACTIVE_NODES: usize = 512;
         let changed = {
             let mut inner = self.inner.borrow_mut();
+            if on
+                && inner
+                    .nodes
+                    .get(id.index())
+                    .and_then(|n| n.as_ref())
+                    .is_none()
+            {
+                return;
+            }
             let set = if submit {
                 &mut inner.tool_submits
             } else {
                 &mut inner.tool_forms
             };
-            let changed = if on { set.insert(id) } else { set.remove(&id) };
+            let changed = if on {
+                if set.len() >= MAX_TOOL_ACTIVE_NODES && !set.contains(&id) {
+                    return;
+                }
+                set.insert(id)
+            } else {
+                set.remove(&id)
+            };
             if changed {
                 inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
                 inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);

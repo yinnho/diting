@@ -137,6 +137,13 @@ pub fn import_module_dynamically<'s, 'i>(
         }
     }
 
+    if map.dynamic_import_map.borrow().len() >= super::map::MAX_DYNAMIC_IMPORTS_INFLIGHT {
+        if let Some(msg) = safe_module_v8_str(scope, "Too many concurrent dynamic imports") {
+            let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
+        }
+        return Some(promise);
+    }
+
     let load = RecursiveLoad::new_dynamic(
         map.clone(),
         &specifier_str,

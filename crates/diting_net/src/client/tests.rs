@@ -1756,3 +1756,62 @@ async fn round56_net_decompression_bomb_ssrf_cors_and_proxy_redaction() {
         Some("X-Normal")
     );
 }
+
+#[tokio::test]
+async fn round65_scripted_stealth_single_hop_does_not_follow_redirects() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let req = String::from_utf8_lossy(&buf);
+            let resp = if req.starts_with("OPTIONS /start") || req.starts_with("GET /start") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut hc = HttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+    hc.rides_stealth = true;
+    let url = Url::parse(&format!("http://{addr}/start")).unwrap();
+    let resp = hc
+        .scripted_stealth_single_hop_with_initiator(
+            &Method::OPTIONS,
+            &url,
+            Some("https://origin.example/"),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("stealth flag active")
+        .expect("single hop must succeed");
+    assert_eq!(resp.status, 302);
+    assert_eq!(
+        resp.header("location"),
+        Some(format!("http://{addr}/target").as_str())
+    );
+    assert!(resp.redirect_hops.is_empty());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "single-hop stealth must not dial redirect target on the wire"
+    );
+    srv.abort();
+}

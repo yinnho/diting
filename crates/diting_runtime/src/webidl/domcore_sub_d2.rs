@@ -312,6 +312,7 @@ unsafe extern "C" fn cb_htmldoc_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let this = args.this();
+    super::webmcp_api::stamp_document_brand(scope, this);
     def_own_hidden(scope, this, "_nid", args.get(1));
     hide_own_underscore_props(scope, this);
 }

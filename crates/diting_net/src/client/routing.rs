@@ -155,6 +155,17 @@ impl HttpClient {
         if !diting_env::env_knobs::should_auto_proxy(url.as_str()) {
             return None;
         }
+        if !self.allow_private_network && !crate::env_allows_private_network() {
+            match crate::client::ssrf::pre_vet_auto_proxy_host(url, false).await {
+                crate::client::ssrf::AutoProxyVet::Allowed => {}
+                crate::client::ssrf::AutoProxyVet::Blocked(_) => return None,
+                crate::client::ssrf::AutoProxyVet::DeferredDns => {
+                    if diting_env::routing::proxy_mode() != diting_env::routing::ProxyMode::All {
+                        return None;
+                    }
+                }
+            }
+        }
         self.get_auto_proxy_client_raw().await
     }
 
