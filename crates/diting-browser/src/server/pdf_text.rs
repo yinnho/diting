@@ -77,6 +77,7 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
     // underlying font objects are file-unique — decode by object number so
     // every page shares the work.
     let mut fonts: HashMap<u32, FontMap> = HashMap::new();
+    let mut cmaps: HashMap<u32, (usize, std::sync::Arc<HashMap<u32, String>>)> = HashMap::new();
     let mut out = String::new();
     let debug = std::env::var("DITING_PDF_DEBUG").is_ok();
     if debug {
@@ -95,7 +96,7 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
         }
         // Resolve ToUnicode tables on first use per font object.
         for font_obj in page.fonts.values() {
-            font_map_for(*font_obj, &objects, &mut fonts);
+            font_map_for(*font_obj, &objects, &mut fonts, &mut cmaps);
             if debug {
                 if let Some(m) = fonts.get(font_obj) {
                     let d = objects.get(font_obj).and_then(|o| o.dict.as_ref());
@@ -369,6 +370,8 @@ fn inflate_best_effort(raw: &[u8], budget: usize) -> Option<Vec<u8>> {
 /// Expand `/Type /ObjStm` streams into the object table. Objects inside an
 /// object stream may not themselves be streams (spec), so dicts land whole.
 fn expand_object_streams(objects: &mut HashMap<u32, PdfObj>) {
+    const MAX_OBJSTM_EXPANDED_OBJECTS: usize = 65_536;
+    const MAX_OBJSTM_PARSED_BYTES: usize = 32 * 1024 * 1024;
     let streams: Vec<(u32, Vec<u8>, usize, usize)> = objects
         .iter()
         .filter(|(_, o)| {
@@ -384,15 +387,30 @@ fn expand_object_streams(objects: &mut HashMap<u32, PdfObj>) {
                 return None;
             }
             let s = o.stream.as_ref()?;
-            let n = (n_f as usize).min(s.len());
+            let n = (n_f as usize).min(s.len()).min(MAX_OBJSTM_EXPANDED_OBJECTS);
             let first = first_f as usize;
             Some((*num, s.clone(), n, first))
         })
         .collect();
+    let mut total_expanded = 0usize;
+    let mut total_parsed_bytes = 0usize;
     for (_num, body, count, first) in streams {
-        let mut lex = Lexer { b: &body, pos: 0 };
-        let mut placements = Vec::with_capacity(count.min(4_096));
+        if total_expanded >= MAX_OBJSTM_EXPANDED_OBJECTS
+            || total_parsed_bytes >= MAX_OBJSTM_PARSED_BYTES
+            || first >= body.len()
+        {
+            break;
+        }
+        let mut lex = Lexer {
+            b: &body[..first],
+            pos: 0,
+        };
+        let mut placements: Vec<(u32, usize)> = Vec::with_capacity(count.min(4_096));
+        let mut prev_off: Option<usize> = None;
         for _ in 0..count {
+            if total_expanded + placements.len() >= MAX_OBJSTM_EXPANDED_OBJECTS {
+                break;
+            }
             let Some(Value::Num(onum)) = lex.parse_value() else {
                 break;
             };
@@ -402,14 +420,41 @@ fn expand_object_streams(objects: &mut HashMap<u32, PdfObj>) {
             if !onum.is_finite() || onum < 0.0 || !off.is_finite() || off < 0.0 {
                 break;
             }
-            placements.push((onum as u32, off as usize));
-        }
-        for (onum, off) in placements {
-            let Some(pos) = first.checked_add(off).filter(|&p| p < body.len()) else {
+            let off_u = off as usize;
+            // Enforce strictly increasing offsets (PDF 1.7 §7.5.7) so duplicate
+            // or overlapping `off` entries cannot re-parse the same megabyte
+            // dict hundreds of thousands of times (quadratic OOM/CPU bomb).
+            if prev_off.is_some_and(|prev| off_u <= prev) {
                 continue;
+            }
+            if first.checked_add(off_u).is_none_or(|p| p >= body.len()) {
+                continue;
+            }
+            prev_off = Some(off_u);
+            placements.push((onum as u32, off_u));
+        }
+        for idx in 0..placements.len() {
+            if total_expanded >= MAX_OBJSTM_EXPANDED_OBJECTS
+                || total_parsed_bytes >= MAX_OBJSTM_PARSED_BYTES
+            {
+                break;
+            }
+            let (onum, off) = placements[idx];
+            let pos = first + off;
+            let end = placements
+                .get(idx + 1)
+                .map(|(_, next_off)| (first + *next_off).min(body.len()))
+                .unwrap_or(body.len());
+            if pos >= end {
+                continue;
+            }
+            let mut sub = Lexer {
+                b: &body[..end],
+                pos,
             };
-            let mut sub = Lexer { b: &body, pos };
             if let Some(v) = sub.parse_value() {
+                total_parsed_bytes = total_parsed_bytes.saturating_add(sub.pos.saturating_sub(pos));
+                total_expanded += 1;
                 let dict = match v {
                     Value::Dict(d) => Some(d),
                     _ => None,
@@ -718,10 +763,13 @@ pub(super) fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 
 // ------------------------------------------------------------------ pages
 
+const MAX_PDF_TOTAL_FONT_ENTRIES: usize = 65_536;
+const MAX_PAGE_CONTENT_STREAMS: usize = 256;
+
 struct PageInfo {
     contents: Vec<Vec<u8>>,
-    /// resource name → font object number
-    fonts: HashMap<String, u32>,
+    /// resource name → font object number (shared across DAG-revisited pages)
+    fonts: std::sync::Arc<HashMap<String, u32>>,
 }
 
 #[derive(Default)]
@@ -729,6 +777,8 @@ struct PageWalkBudget {
     visiting: HashSet<u32>,
     visits: usize,
     content_bytes: usize,
+    total_font_entries: usize,
+    font_maps: HashMap<u32, std::sync::Arc<HashMap<String, u32>>>,
 }
 
 impl PageWalkBudget {
@@ -739,10 +789,10 @@ impl PageWalkBudget {
     }
 }
 
-fn collect_pages(
+fn collect_pages<'a>(
     node: u32,
-    objects: &HashMap<u32, PdfObj>,
-    inherited: Option<&PdfDict>,
+    objects: &'a HashMap<u32, PdfObj>,
+    inherited: Option<&'a PdfDict>,
     out: &mut Vec<PageInfo>,
     walk: &mut PageWalkBudget,
     depth: usize,
@@ -759,14 +809,17 @@ fn collect_pages(
         walk.visiting.remove(&node);
         return;
     };
-    let resources = dict
+    let resources: Option<&'a PdfDict> = dict
         .get("Resources")
-        .and_then(|v| resolve_dict_obj(v, objects))
-        .or_else(|| inherited.cloned());
+        .and_then(|v| resolve_dict_ref(v, objects))
+        .or(inherited);
     match dict.name("Type") {
         Some("Page") => {
             let mut contents = Vec::new();
             let mut push_stream = |s: &Vec<u8>| {
+                if s.is_empty() || contents.len() >= MAX_PAGE_CONTENT_STREAMS {
+                    return;
+                }
                 if walk.content_bytes.saturating_add(s.len()) <= MAX_PDF_TOTAL_CONTENT_BYTES {
                     walk.content_bytes += s.len();
                     contents.push(s.clone());
@@ -779,7 +832,7 @@ fn collect_pages(
                     }
                 }
                 Some(Value::Array(items)) => {
-                    for it in items {
+                    for it in items.iter().take(MAX_PAGE_CONTENT_STREAMS) {
                         if let Value::Ref(n, _) = it {
                             if let Some(s) = objects.get(n).and_then(|o| o.stream.as_ref()) {
                                 push_stream(s);
@@ -789,20 +842,50 @@ fn collect_pages(
                 }
                 _ => {}
             }
-            let mut fonts = HashMap::new();
-            if let Some(res) = &resources {
-                let font_dict = match res.get("Font") {
-                    Some(v) => resolve_dict_obj(v, objects),
-                    None => None,
-                };
-                if let Some(fd) = font_dict {
-                    for (name, v) in &fd.entries {
-                        if let Value::Ref(n, _) = v {
-                            fonts.insert(name.clone(), *n);
+            let fonts = if let Some(res) = resources {
+                match res.get("Font") {
+                    Some(Value::Ref(font_dict_id, _)) => {
+                        if let Some(cached) = walk.font_maps.get(font_dict_id) {
+                            std::sync::Arc::clone(cached)
+                        } else {
+                            let mut map = HashMap::new();
+                            if let Some(fd) =
+                                objects.get(font_dict_id).and_then(|o| o.dict.as_ref())
+                            {
+                                for (name, v) in &fd.entries {
+                                    if walk.total_font_entries >= MAX_PDF_TOTAL_FONT_ENTRIES {
+                                        break;
+                                    }
+                                    if let Value::Ref(n, _) = v {
+                                        map.insert(name.clone(), *n);
+                                        walk.total_font_entries += 1;
+                                    }
+                                }
+                            }
+                            let arc = std::sync::Arc::new(map);
+                            walk.font_maps
+                                .insert(*font_dict_id, std::sync::Arc::clone(&arc));
+                            arc
                         }
                     }
+                    Some(Value::Dict(fd)) => {
+                        let mut map = HashMap::new();
+                        for (name, v) in &fd.entries {
+                            if walk.total_font_entries >= MAX_PDF_TOTAL_FONT_ENTRIES {
+                                break;
+                            }
+                            if let Value::Ref(n, _) = v {
+                                map.insert(name.clone(), *n);
+                                walk.total_font_entries += 1;
+                            }
+                        }
+                        std::sync::Arc::new(map)
+                    }
+                    _ => std::sync::Arc::new(HashMap::new()),
                 }
-            }
+            } else {
+                std::sync::Arc::new(HashMap::new())
+            };
             out.push(PageInfo { contents, fonts });
         }
         Some("Pages") => {
@@ -812,7 +895,7 @@ fn collect_pages(
                         break;
                     }
                     if let Value::Ref(n, _) = kid {
-                        collect_pages(*n, objects, resources.as_ref(), out, walk, depth + 1);
+                        collect_pages(*n, objects, resources, out, walk, depth + 1);
                     }
                 }
             }
@@ -820,6 +903,14 @@ fn collect_pages(
         _ => {}
     }
     walk.visiting.remove(&node);
+}
+
+fn resolve_dict_ref<'a>(v: &'a Value, objects: &'a HashMap<u32, PdfObj>) -> Option<&'a PdfDict> {
+    match v {
+        Value::Dict(d) => Some(d),
+        Value::Ref(n, _) => objects.get(n).and_then(|o| o.dict.as_ref()),
+        _ => None,
+    }
 }
 
 /// Resolve a dict value, following one indirect-reference hop — `/Resources
@@ -1098,5 +1189,36 @@ mod tests {
             4 0 obj << /Length 22 >> stream\nBT /F1 12 Tf (A) Tj ET\nendstream endobj\n\
             5 0 obj << /Type /Font /Encoding << /Differences [ 4294967295 /a /b ] >> /FirstChar 4294967295 /Widths [ 500 500 ] >> endobj\n";
         assert_eq!(pdf_to_text(u32_max_font).as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn round60_pdf_objstm_duplicate_offsets_and_cmap_bombs_bounded() {
+        // 1. Duplicate/overlapping offsets in /ObjStm must not re-parse the same dict N times.
+        let mut pairs = String::new();
+        for onum in 10..210u32 {
+            pairs.push_str(&format!("{onum} 0 "));
+        }
+        let first = pairs.len();
+        let mut body = pairs.into_bytes();
+        body.extend_from_slice(b"<< /Type /Page /Test 1 >>");
+        let mut objects = HashMap::new();
+        let mut d = PdfDict::default();
+        d.entries
+            .insert("Type".into(), Value::Name("ObjStm".into()));
+        d.entries.insert("N".into(), Value::Num(200.0));
+        d.entries.insert("First".into(), Value::Num(first as f64));
+        objects.insert(
+            1,
+            PdfObj {
+                dict: Some(d),
+                stream: Some(body),
+                value: None,
+            },
+        );
+        expand_object_streams(&mut objects);
+        // Only the first entry at offset 0 (obj 10) is expanded; duplicate offset-0 entries skipped.
+        assert!(objects.contains_key(&10));
+        assert!(!objects.contains_key(&11));
+        assert!(!objects.contains_key(&209));
     }
 }

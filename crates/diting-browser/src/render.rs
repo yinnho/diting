@@ -1070,15 +1070,8 @@ async fn http_fetch_inner(
 /// Extract the outer HTML of the first element matching `selector` using
 /// `scraper`. Returns the full document if parsing/selecting fails.
 fn extract_selector_html(html: &str, selector: &str) -> String {
-    use crate::htmlq::{Html, Selector};
-    let doc = Html::parse_document(html);
-    let Ok(sel) = Selector::parse(selector) else {
-        return String::new();
-    };
-    doc.select(&sel)
-        .map(|elem| elem.html())
-        .collect::<Vec<_>>()
-        .join("\n")
+    const MAX_SELECTOR_HTML_BYTES: usize = 16 * 1024 * 1024;
+    crate::htmlq::extract_selector_html_bounded(html, selector, MAX_SELECTOR_HTML_BYTES)
 }
 
 /// Decide whether Tier 1 (HTTP) should be attempted at all for this request.

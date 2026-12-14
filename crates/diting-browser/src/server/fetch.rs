@@ -486,7 +486,31 @@ pub fn do_fetch_with_prefetch(
                         || content_type.contains("wordprocessingml")
                         || content_type == "application/octet-stream")
                 {
-                    if let Some(text) = binary_document_text(&req.url, req.use_proxy).await {
+                    let total_budget_ms = req.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000);
+                    let remaining = std::time::Duration::from_millis(
+                        total_budget_ms.saturating_sub(started.elapsed().as_millis() as u64),
+                    )
+                    .max(std::time::Duration::from_millis(500));
+                    if let Some(raw_text) =
+                        binary_document_text(&req.url, req.use_proxy, remaining, false).await
+                    {
+                        let (sanitized, sanitize_report) = if req.sanitize {
+                            let (clean, report) = crate::sanitize::sanitize_text(&raw_text, &[]);
+                            let report = if report.is_clean() {
+                                None
+                            } else {
+                                Some(report)
+                            };
+                            (clean, report)
+                        } else {
+                            (raw_text, None)
+                        };
+                        let (text, truncated) =
+                            if req.max_chars > 0 && sanitized.chars().count() > req.max_chars {
+                                (sanitized.chars().take(req.max_chars).collect(), true)
+                            } else {
+                                (sanitized, false)
+                            };
                         tracing::info!(
                             url = %req.url,
                             chars = text.len(),
@@ -498,14 +522,14 @@ pub fn do_fetch_with_prefetch(
                             content: text,
                             status: page.inner.document_status(),
                             document_language: None,
-                            truncated: false,
+                            truncated,
                             captcha_event: None,
                             js_extract_result: None,
                             tier: Some("browser"),
                             redirected_from: page.inner.navigation_record().redirect_chain,
                             content_hash: None,
                             changed_since_prev: None,
-                            sanitize_report: None,
+                            sanitize_report,
                             xhr: Vec::new(),
                             media: Vec::new(),
                             layout: None,
@@ -739,14 +763,34 @@ pub fn do_fetch_with_prefetch(
             // BEFORE max_chars truncation so the appended body rides the
             // same knob as the page's own text. Recall-only upside: the
             // scorer gates on keyword recall, not precision.
-            let content = if matches!(req.format, OutputFormat::Text | OutputFormat::Markdown) {
-                match embedded_documents_text(&req, &mut page, started).await {
-                    Some(extra) => format!("{content}\n\n{extra}"),
-                    None => content,
-                }
-            } else {
-                content
-            };
+            let (content, sanitize_report) =
+                if matches!(req.format, OutputFormat::Text | OutputFormat::Markdown) {
+                    match embedded_documents_text(&req, &mut page, started).await {
+                        Some(extra) => {
+                            let (extra_clean, extra_report) = if req.sanitize {
+                                let (clean, rep) = crate::sanitize::sanitize_text(&extra, &[]);
+                                (clean, (!rep.is_clean()).then_some(rep))
+                            } else {
+                                (extra, None)
+                            };
+                            let merged_report = match (sanitize_report, extra_report) {
+                                (Some(mut a), Some(b)) => {
+                                    a.zero_width_removed += b.zero_width_removed;
+                                    a.hidden_spans_removed += b.hidden_spans_removed;
+                                    for (k, v) in b.patterns_hit {
+                                        *a.patterns_hit.entry(k).or_insert(0) += v;
+                                    }
+                                    Some(a)
+                                }
+                                (a, b) => a.or(b),
+                            };
+                            (format!("{content}\n\n{extra_clean}"), merged_report)
+                        }
+                        None => (content, sanitize_report),
+                    }
+                } else {
+                    (content, sanitize_report)
+                };
 
             // Truncate to max_chars (0 = unlimited). Keeps huge pages from
             // blowing up a downstream LLM context window.

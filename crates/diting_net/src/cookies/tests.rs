@@ -15,6 +15,7 @@ fn export_set_cookie_line_keeps_domain_and_flags() {
         same_site: "None".into(),
         expires: Some(0),
         expires_f64: None,
+        host_only: None,
     }
     .to_set_cookie_line();
     assert_eq!(
@@ -219,6 +220,7 @@ fn test_cdp_cookie_with_leading_dot_domain_matches_requests() {
         same_site: String::new(),
         expires: None,
         expires_f64: None,
+        host_only: None,
     }]);
 
     let apex_url = Url::parse("https://example.com/").unwrap();
@@ -309,6 +311,7 @@ fn test_set_cookies_from_cdp_preserves_same_site_and_expires() {
         same_site: "Strict".to_string(),
         expires: Some(future_expiry),
         expires_f64: None,
+        host_only: None,
     }]);
 
     let cookies = jar.get_all_cookies();
@@ -330,6 +333,7 @@ fn test_set_cookies_from_cdp_session_when_expires_none() {
         same_site: String::new(),
         expires: None,
         expires_f64: None,
+        host_only: None,
     }]);
     let cookies = jar.get_all_cookies();
     assert_eq!(cookies[0].expires, None);
@@ -349,6 +353,7 @@ fn test_delete_cookies_filtered_path_mismatch_preserves_cookie() {
         same_site: String::new(),
         expires: None,
         expires_f64: None,
+        host_only: None,
     }]);
     jar.delete_cookies_filtered("sid", "example.com", Some("/other"));
     assert_eq!(jar.get_all_cookies().len(), 1);
@@ -370,6 +375,7 @@ fn test_delete_cookies_filtered_no_path_deletes_regardless() {
         same_site: String::new(),
         expires: None,
         expires_f64: None,
+        host_only: None,
     }]);
     jar.delete_cookies_filtered("sid", "example.com", None);
     assert!(jar.get_all_cookies().is_empty());
@@ -392,6 +398,7 @@ fn test_set_cookies_from_cdp_expired_does_not_persist() {
         same_site: String::new(),
         expires: Some(now - 1),
         expires_f64: None,
+        host_only: None,
     }]);
     let url = Url::parse("https://example.com/").unwrap();
     assert!(jar.get_cookie_header(&url).is_empty());
@@ -568,6 +575,7 @@ fn test_domain_matches_subdomain_without_leading_dot() {
         same_site: String::new(),
         expires: None,
         expires_f64: None,
+        host_only: None,
     }]);
     let url = Url::parse("https://www.xiaohongshu.com/explore").unwrap();
     let header = jar.get_cookie_header(&url);
@@ -922,6 +930,7 @@ fn cookie_trace_tags_import_seeding_and_stays_empty_on_new_jar() {
         same_site: String::new(),
         expires: None,
         expires_f64: None,
+        host_only: None,
     }]);
     let trace = jar.cookie_trace();
     assert_eq!(trace.len(), 1);
@@ -1198,6 +1207,7 @@ fn round46_cdp_cookies_reject_ctl_enforce_caps_and_localhost_trustworthy() {
             same_site: "Lax".to_string(),
             expires: None,
             expires_f64: None,
+            host_only: None,
         },
         CookieInfo {
             name: "ok".to_string(),
@@ -1209,6 +1219,7 @@ fn round46_cdp_cookies_reject_ctl_enforce_caps_and_localhost_trustworthy() {
             same_site: "Lax".to_string(),
             expires: None,
             expires_f64: None,
+            host_only: None,
         },
     ]);
     assert!(jar.get_all_cookies().is_empty());
@@ -1224,8 +1235,122 @@ fn round46_cdp_cookies_reject_ctl_enforce_caps_and_localhost_trustworthy() {
             same_site: "Lax".to_string(),
             expires: None,
             expires_f64: None,
+            host_only: None,
         })
         .collect();
     jar.set_cookies_from_cdp(flood);
     assert!(jar.get_all_cookies().len() <= MAX_COOKIES_PER_DOMAIN);
+}
+
+#[test]
+fn round60_leave_secure_cookies_alone_host_only_persist_and_path_caps() {
+    let jar = CookieJar::new();
+    let https_apex = Url::parse("https://victim.example/").unwrap();
+    let http_apex = Url::parse("http://victim.example/").unwrap();
+    let http_sub = Url::parse("http://sub.victim.example/").unwrap();
+    let https_sub = Url::parse("https://sub.victim.example/").unwrap();
+
+    // 1. Leave Secure Cookies Alone (RFC 6265bis §5.7): plain-HTTP overwrite,
+    // expiry-delete, and document.cookie must not clobber HTTPS Secure cookies.
+    jar.set_cookie("sid=good; Path=/; Secure; HttpOnly", &https_apex);
+    jar.set_cookie("sid=evil; Path=/", &http_apex);
+    jar.set_cookie("sid=; Path=/; Max-Age=0", &http_apex);
+    jar.set_cookie("sid=subevil; Domain=victim.example; Path=/", &http_sub);
+    jar.set_cookie_from_js("sid=jsevil; Path=/", &http_apex);
+    assert_eq!(jar.get_cookie_header(&https_apex), "sid=good");
+
+    // 2. Host-only cookies (including __Host-) preserve host_only across save/load.
+    jar.set_cookie("__Host-tok=secret; Path=/; Secure; HttpOnly", &https_apex);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("cookies.json");
+    jar.save_to_file(&store).unwrap();
+    let loaded = CookieJar::new();
+    loaded.load_from_file(&store).unwrap();
+    assert!(loaded
+        .get_cookie_header(&https_apex)
+        .contains("__Host-tok=secret"));
+    assert!(
+        !loaded.get_cookie_header(&https_sub).contains("__Host-tok"),
+        "host-only cookie leaked to subdomain after save/load"
+    );
+
+    // 3. CDP import rejects PSL supercookies (including IDN Punycode) and `;`/`=` injection.
+    loaded.set_cookies_from_cdp(vec![
+        CookieInfo {
+            name: "super".into(),
+            value: "1".into(),
+            domain: "com".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: None,
+        },
+        CookieInfo {
+            name: "idn_super".into(),
+            value: "1".into(),
+            domain: "xn--55qx5d.cn".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: None,
+        },
+        CookieInfo {
+            name: "inj".into(),
+            value: "v; admin=1".into(),
+            domain: "victim.example".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: None,
+        },
+        CookieInfo {
+            name: "a=b".into(),
+            value: "1".into(),
+            domain: "victim.example".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: None,
+        },
+    ]);
+    assert!(!loaded
+        .get_all_cookies()
+        .iter()
+        .any(|c| matches!(c.name.as_str(), "super" | "idn_super" | "inj" | "a=b")));
+
+    // 4. Oversized Path is rejected on both HTTP and JS paths.
+    let huge_path = format!("/{}", "p".repeat(MAX_COOKIE_PATH_BYTES + 16));
+    jar.set_cookie(&format!("bigp=1; Path={huge_path}"), &https_apex);
+    jar.set_cookie_from_js(&format!("bigp2=1; Path={huge_path}"), &https_apex);
+    assert!(!jar
+        .get_all_cookies()
+        .iter()
+        .any(|c| c.name == "bigp" || c.name == "bigp2"));
+
+    // 5. Plain-HTTP non-Secure flood across subdomains cannot evict HTTPS Secure cookie.
+    for i in 0..(MAX_COOKIES_PER_DOMAIN + 40) {
+        let u = Url::parse(&format!("http://s{}.victim.example/", i % 10)).unwrap();
+        jar.set_cookie(&format!("junk{i}=1; Path=/"), &u);
+    }
+    assert!(
+        jar.get_cookie_header(&https_apex).contains("sid=good"),
+        "non-Secure flood evicted Secure cookie"
+    );
+    assert!(
+        jar.get_all_cookies().len() <= MAX_COOKIES_PER_DOMAIN,
+        "per-site cap exceeded across subdomains: {}",
+        jar.get_all_cookies().len()
+    );
 }

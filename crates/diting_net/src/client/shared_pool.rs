@@ -87,7 +87,7 @@ fn build(flavor: Flavor, chrome: bool) -> Client {
     builder = super::tuned_builder(builder);
     builder = match flavor {
         Flavor::Proxied(ref proxy) => {
-            if let Ok(p) = diting_wire::Proxy::all(proxy.as_str()) {
+            if let Ok(p) = super::routing::validated_proxy(proxy.as_str()) {
                 builder.proxy(p)
             } else {
                 tracing::warn!(

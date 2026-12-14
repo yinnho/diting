@@ -344,13 +344,17 @@ where
 /// Redact userinfo (`user:pass@`) from a proxy URL before placing it in logs or
 /// error strings, preserving scheme, host, and port for diagnostics.
 pub(crate) fn redact_proxy_url(raw: &str) -> String {
-    if let Ok(mut parsed) = Url::parse(raw) {
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            let _ = parsed.set_username("***");
-            let _ = parsed.set_password(None);
-            return parsed.to_string();
+    // Only trust `Url::parse` when `://` is present; otherwise `user:pass@host:port`
+    // parses as scheme `user:` with opaque path `pass@host:port` and empty username/password.
+    if raw.contains("://") {
+        if let Ok(mut parsed) = Url::parse(raw) {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("***");
+                let _ = parsed.set_password(None);
+                return parsed.to_string();
+            }
+            return raw.to_string();
         }
-        return raw.to_string();
     }
     if let Some(scheme_end) = raw.find("://") {
         let after_scheme = &raw[scheme_end + 3..];
@@ -363,26 +367,63 @@ pub(crate) fn redact_proxy_url(raw: &str) -> String {
                 &after_scheme[at_pos + 1..]
             );
         }
+    } else {
+        // Schemeless proxy strings (`user:pass@proxy.corp:8080`) also carry
+        // credentials before the first `@` in the authority segment.
+        let authority_end = raw.find('/').unwrap_or(raw.len());
+        let authority = &raw[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!("***@{}", &raw[at_pos + 1..]);
+        }
     }
     raw.to_string()
 }
 
-fn scrub_proxy_secret(mut text: String, raw_proxy: Option<&str>) -> String {
-    let Some(proxy) = raw_proxy else {
-        return text;
-    };
+fn scrub_one_proxy(mut text: String, proxy: &str) -> String {
     let redacted = redact_proxy_url(proxy);
     if redacted != proxy {
         if text.contains(proxy) {
             text = text.replace(proxy, &redacted);
         }
-        if let Ok(parsed) = Url::parse(proxy) {
-            if let Some(pw) = parsed.password().filter(|p| !p.is_empty()) {
-                if text.contains(pw) {
-                    text = text.replace(pw, "***");
+        if proxy.contains("://") {
+            if let Ok(parsed) = Url::parse(proxy) {
+                if let Some(pw) = parsed.password().filter(|p| !p.is_empty()) {
+                    if text.contains(pw) {
+                        text = text.replace(pw, "***");
+                    }
+                }
+                let user = parsed.username();
+                if !user.is_empty() && text.contains(user) {
+                    text = text.replace(user, "***");
+                }
+            }
+        } else {
+            let authority_end = proxy.find('/').unwrap_or(proxy.len());
+            if let Some(at_pos) = proxy[..authority_end].rfind('@') {
+                let creds = &proxy[..at_pos];
+                if !creds.is_empty() && text.contains(creds) {
+                    text = text.replace(creds, "***");
+                }
+                if let Some((u, p)) = creds.split_once(':') {
+                    if !p.is_empty() && text.contains(p) {
+                        text = text.replace(p, "***");
+                    }
+                    if !u.is_empty() && text.contains(u) {
+                        text = text.replace(u, "***");
+                    }
                 }
             }
         }
+    }
+    text
+}
+
+fn scrub_proxy_secret(mut text: String, raw_proxy: Option<&str>) -> String {
+    if let Some(proxy) = raw_proxy {
+        text = scrub_one_proxy(text, proxy);
+    }
+    if let Some(env_proxy) = diting_env::env_knobs::proxy_from_env() {
+        text = scrub_one_proxy(text, &env_proxy);
     }
     text
 }
@@ -510,4 +551,34 @@ pub(crate) fn resolve_redirect(
         next_url,
         downgrade_to_get,
     }))
+}
+
+#[cfg(test)]
+mod round60_tests {
+    use super::*;
+    use crate::client::routing::validated_proxy;
+
+    #[test]
+    fn round60_validated_proxy_rejects_unsupported_schemes_and_redacts_schemeless_creds() {
+        assert!(validated_proxy("socks://127.0.0.1:1080").is_err());
+        assert!(validated_proxy("ftp://127.0.0.1:21").is_err());
+        assert!(validated_proxy("http://user@").is_err());
+        assert!(validated_proxy("alice:secret@proxy.corp:8080").is_err());
+
+        assert!(validated_proxy("http://127.0.0.1:8080").is_ok());
+        assert!(validated_proxy("https://proxy.example:8443").is_ok());
+        assert!(validated_proxy("socks4://127.0.0.1:1080").is_ok());
+        assert!(validated_proxy("socks5://127.0.0.1:1080").is_ok());
+        assert!(validated_proxy("socks5h://127.0.0.1:1080").is_ok());
+
+        assert_eq!(
+            redact_proxy_url("alice:SUPERSECRET@proxy.corp:8080"),
+            "***@proxy.corp:8080"
+        );
+        let scrubbed = scrub_proxy_secret(
+            "connect failed for TOKEN_USER on proxy:8080".to_string(),
+            Some("http://TOKEN_USER@proxy:8080"),
+        );
+        assert!(!scrubbed.contains("TOKEN_USER"), "{scrubbed}");
+    }
 }

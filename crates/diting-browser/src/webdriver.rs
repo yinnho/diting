@@ -1174,6 +1174,7 @@ async fn add_cookie(
             .to_string(),
         expires,
         expires_f64: expires.map(|e| e as f64),
+        host_only: None,
     };
     let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
         op: crate::session::CdpCookieOp::SetOne(info),

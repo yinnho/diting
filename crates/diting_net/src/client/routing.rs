@@ -9,6 +9,31 @@ use url::Url;
 
 use super::{shared_pool, tuned_builder, HttpClient, SsrfGuardResolver};
 
+/// Parse and validate a proxy URL before handing it to `diting_wire::Proxy`.
+/// Rejects unsupported schemes (`socks://`, `ftp://`, etc.) and empty hosts
+/// that `diting_wire::Proxy::all` would silently ignore (dropping
+/// `SsrfGuardResolver` and connecting directly via `GaiResolver`), and upgrades
+/// `socks4://` → `socks4a://` and `socks5://` → `socks5h://` so target DNS is
+/// never resolved locally via unguarded `GaiResolver`.
+pub(crate) fn validated_proxy(raw: &str) -> Result<diting_wire::Proxy, String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| "malformed proxy URL".to_string())?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "proxy URL missing host".to_string())?;
+    let _ = host;
+    let normalized = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "http" | "https" | "socks4a" | "socks5h" => trimmed.to_string(),
+        "socks4" => format!("socks4a://{}", &trimmed["socks4://".len()..]),
+        "socks5" => format!("socks5h://{}", &trimmed["socks5://".len()..]),
+        other => {
+            return Err(format!("unsupported proxy scheme '{other}'"));
+        }
+    };
+    diting_wire::Proxy::all(normalized.as_str()).map_err(|_| "invalid proxy URI".to_string())
+}
+
 pub(super) fn attach_proxy_or_ssrf_guard(
     mut builder: diting_wire::ClientBuilder,
     proxy_url: Option<&str>,
@@ -16,7 +41,7 @@ pub(super) fn attach_proxy_or_ssrf_guard(
 ) -> diting_wire::ClientBuilder {
     let mut has_proxy = false;
     if let Some(proxy) = proxy_url {
-        match diting_wire::Proxy::all(proxy) {
+        match validated_proxy(proxy) {
             Ok(p) => {
                 builder = builder.proxy(p);
                 has_proxy = true;
@@ -145,7 +170,7 @@ impl HttpClient {
                         return Some(shared);
                     }
                 }
-                let Ok(p) = diting_wire::Proxy::all(&proxy) else {
+                let Ok(p) = validated_proxy(&proxy) else {
                     tracing::warn!(
                         "auto-proxy URL '{}' is invalid; ignoring",
                         crate::pipeline::redact_proxy_url(&proxy)

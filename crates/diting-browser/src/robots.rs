@@ -82,7 +82,7 @@ enum Policy {
 }
 
 struct Cached {
-    policy: Policy,
+    policy: std::sync::Arc<Policy>,
     fetched: Instant,
     /// LRU clock, assigned on insert and refreshed on hit — eviction picks
     /// the min. Kept per-entry so the scan stays over a bounded map instead
@@ -99,7 +99,12 @@ struct CacheState {
 }
 
 impl CacheState {
+    #[cfg(test)]
     fn insert(&mut self, key: String, policy: Policy) {
+        self.insert_arc(key, std::sync::Arc::new(policy));
+    }
+
+    fn insert_arc(&mut self, key: String, policy: std::sync::Arc<Policy>) {
         self.next_used += 1;
         let used = self.next_used;
         self.map.insert(
@@ -187,12 +192,12 @@ pub async fn assert_allowed(url: &str) -> Result<(), String> {
             let mut cache = CACHE.lock().await;
             match cache.map.get(&key) {
                 Some(hit) => {
-                    let ttl = match &hit.policy {
+                    let ttl = match hit.policy.as_ref() {
                         Policy::DenyAll(_) => NEGATIVE_TTL,
                         _ => positive_ttl(),
                     };
                     if hit.fetched.elapsed() < ttl {
-                        let policy = hit.policy.clone();
+                        let policy = std::sync::Arc::clone(&hit.policy);
                         cache.touch(&key);
                         Some(policy)
                     } else {
@@ -206,15 +211,15 @@ pub async fn assert_allowed(url: &str) -> Result<(), String> {
         match cached {
             Some(p) => p,
             None => {
-                let fetched = fetch_policy(&key).await;
+                let fetched = std::sync::Arc::new(fetch_policy(&key).await);
                 let mut cache = CACHE.lock().await;
-                cache.insert(key.clone(), fetched.clone());
+                cache.insert_arc(key.clone(), std::sync::Arc::clone(&fetched));
                 fetched
             }
         }
     };
 
-    match policy {
+    match policy.as_ref() {
         Policy::AllowAll => Ok(()),
         Policy::DenyAll(reason) => Err(format!(
             "robots.txt on {key} is unreachable ({reason}); this instance checks robots.txt (DITING_HONOR_ROBOTS=1) and assumes denial rather than permission while it fails. \
@@ -226,7 +231,7 @@ pub async fn assert_allowed(url: &str) -> Result<(), String> {
                 Some(q) => format!("{target}?{q}"),
                 None => target.to_string(),
             };
-            match best_match(&rules, &target) {
+            match best_match(rules, &target) {
                 Some(rule) if !rule.allow => Err(format!(
                     "robots.txt disallows {target} on {key} (matched `Disallow: {}`). This instance checks robots.txt (DITING_HONOR_ROBOTS=1); remove it to skip the check.",
                     rule.pattern
@@ -392,7 +397,14 @@ fn policy_from_robots_response(status: u16, body: &[u8]) -> Policy {
         404 | 410 => Policy::AllowAll,
         200..=299 => match std::str::from_utf8(body) {
             Ok(text) => parse_rules(text),
-            // Bizarre, but not a refusal — parse nothing, allow everything.
+            // Truncation at `MAX_ROBOTS_BYTES` can split a multi-byte UTF-8
+            // codepoint at the very tail (`error_len().is_none()`): still
+            // parse the valid prefix so Disallow rules are never bypassed.
+            Err(e) if e.error_len().is_none() => {
+                let valid = std::str::from_utf8(&body[..e.valid_up_to()]).unwrap_or("");
+                parse_rules(valid)
+            }
+            // Genuine non-UTF-8 binary payload — parse nothing, allow everything.
             Err(_) => Policy::AllowAll,
         },
         // Other 4xx (403, 401, …): the server declines to serve robots.txt
@@ -488,7 +500,15 @@ fn parse_rules(body: &str) -> Policy {
         named
     };
 
-    let rules: Vec<Rule> = selected.into_iter().flat_map(|g| g.rules.clone()).collect();
+    const MAX_ROBOTS_RULES: usize = 4_096;
+    let mut rules: Vec<Rule> = Vec::new();
+    for g in selected {
+        let room = MAX_ROBOTS_RULES.saturating_sub(rules.len());
+        if room == 0 {
+            break;
+        }
+        rules.extend(g.rules.iter().take(room).cloned());
+    }
     if rules.is_empty() {
         Policy::AllowAll
     } else {
@@ -504,39 +524,42 @@ fn best_match<'r>(rules: &'r [Rule], target: &str) -> Option<&'r Rule> {
         .max_by_key(|r| (r.pattern.len(), r.allow))
 }
 
-/// Glob match where `*` spans anything and `$` anchors the end; compared by
-/// DP over chars so pathological patterns stay linear-ish (no regex dep).
+/// Exact zero-allocation linear-time glob match where `*` spans anything and
+/// trailing `$` anchors the end (RFC 9309 §2.2.2).
 fn rule_matches(pattern: &str, target: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = target.chars().collect();
-    // Trailing `$` only anchors when it is the final char.
-    let anchored = p.last() == Some(&'$');
-    let p = if anchored { &p[..p.len() - 1] } else { &p[..] };
-
-    // dp[j]: the pattern consumed so far matches target[..j].
-    let mut dp = vec![false; t.len() + 1];
-    dp[0] = true;
-    for &c in p.iter() {
-        let mut next = vec![false; t.len() + 1];
-        if c == '*' {
-            // `*` consumes zero or more chars: once a column is reachable,
-            // every column to its right is too.
-            let mut acc = false;
-            for j in 0..=t.len() {
-                acc = acc || dp[j];
-                next[j] = acc;
-            }
+    let (pat, anchored) = match pattern.strip_suffix('$') {
+        Some(p) => (p, true),
+        None => (pattern, false),
+    };
+    let mut segs = pat.split('*');
+    let first = segs.next().unwrap_or("");
+    let Some(second) = segs.next() else {
+        // No `*` wildcard in pattern.
+        return if anchored {
+            target == first
         } else {
-            for j in 1..=t.len() {
-                next[j] = dp[j - 1] && t[j - 1] == c;
-            }
+            target.starts_with(first)
+        };
+    };
+    let Some(mut rest) = target.strip_prefix(first) else {
+        return false;
+    };
+    let mut prev = second;
+    for next in segs {
+        if !prev.is_empty() {
+            let Some(pos) = rest.find(prev) else {
+                return false;
+            };
+            rest = &rest[pos + prev.len()..];
         }
-        dp = next;
+        prev = next;
     }
-    if anchored {
-        dp[t.len()]
+    if prev.is_empty() {
+        true
+    } else if anchored {
+        rest.ends_with(prev)
     } else {
-        dp.iter().any(|&x| x)
+        rest.contains(prev)
     }
 }
 
@@ -867,7 +890,7 @@ mod tests {
         );
         assert_eq!(s.map.len(), 1, "same key re-inserts, never duplicates");
         assert!(matches!(
-            s.map["https://a.example"].policy,
+            *s.map["https://a.example"].policy,
             Policy::DenyAll(_)
         ));
     }
@@ -913,5 +936,47 @@ mod tests {
         assert!(is_private_host("sub.localhost"));
         assert!(is_private_host("sub.localhost."));
         unsafe { std::env::remove_var("DITING_HONOR_ROBOTS") };
+    }
+
+    #[test]
+    fn round60_robots_linear_glob_rule_cap_and_utf8_truncation() {
+        // 1. Exact RFC 9309 glob matching including wildcards, anchors, and huge targets.
+        assert!(rule_matches("/*.pdf$", "/dir/doc.pdf"));
+        assert!(!rule_matches("/*.pdf$", "/dir/doc.pdf?x=1"));
+        assert!(rule_matches("/a**b*c$", "/axxxbbyyyc"));
+        assert!(!rule_matches("/a*b*c$", "/axxxbbyyy"));
+        assert!(rule_matches("/*", "/anything"));
+        assert!(rule_matches("/*$", "/anything"));
+        let long_target = format!("/prefix/{}tail", "x".repeat(50_000));
+        let long_pat = format!("/prefix/*{}*", "x".repeat(200));
+        let start = std::time::Instant::now();
+        assert!(rule_matches(&long_pat, &long_target));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "rule_matches took {:?}",
+            start.elapsed()
+        );
+
+        // 2. Mid-codepoint UTF-8 truncation at tail must preserve Disallow rules.
+        let mut raw = b"User-agent: *\nDisallow: /secret\n# ".to_vec();
+        // Append only the first 2 bytes of a 3-byte UTF-8 sequence ('中' = E4 B8 AD).
+        raw.extend_from_slice(&[0xE4, 0xB8]);
+        match policy_from_robots_response(200, &raw) {
+            Policy::Rules(rules) => {
+                assert_eq!(rules.len(), 1);
+                assert!(!rules[0].allow && rules[0].pattern == "/secret");
+            }
+            other => panic!("expected Policy::Rules, got {other:?}"),
+        }
+
+        // 3. Rule count is capped cleanly.
+        let mut many = String::from("User-agent: *\n");
+        for i in 0..6_000 {
+            many.push_str(&format!("Disallow: /p{i}\n"));
+        }
+        match parse_rules(&many) {
+            Policy::Rules(rules) => assert_eq!(rules.len(), 4_096),
+            other => panic!("expected capped Policy::Rules, got {other:?}"),
+        }
     }
 }

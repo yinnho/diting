@@ -91,9 +91,10 @@ async fn forward_to_plugin(
             .into_response()
     };
 
-    let port = match mgr.ensure_running(slot).await {
-        Ok(p) => p,
-        Err(err) => return bad_gateway(&slot.spec.manifest.id, err),
+    let port = match tokio::time::timeout_at(deadline, mgr.ensure_running(slot)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(err)) => return bad_gateway(&slot.spec.manifest.id, err),
+        Err(_) => return timeout_resp(),
     };
 
     let stream =
@@ -160,19 +161,28 @@ async fn forward_to_plugin(
         parts.headers.remove(HeaderName::from_static(hop));
     }
     // Never forward the host's master DITING_TOKEN bearer/query secret to an
-    // out-of-process plugin.
+    // out-of-process plugin — inspect EVERY Authorization header (not just the
+    // first) so multi-header requests cannot smuggle the host token.
     let expected_host_tok = crate::auth::token_from_env().ok().flatten();
     if let Some(ref secret) = expected_host_tok {
-        let auth_matches_host = parts
+        let kept_auth: Vec<HeaderValue> = parts
             .headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split_once(' '))
-            .is_some_and(|(scheme, tok)| {
-                scheme.eq_ignore_ascii_case("bearer") && crate::auth::token_eq(tok.trim(), secret)
-            });
-        if auth_matches_host {
-            parts.headers.remove(axum::http::header::AUTHORIZATION);
+            .get_all(axum::http::header::AUTHORIZATION)
+            .iter()
+            .filter(|v| {
+                !v.to_str()
+                    .ok()
+                    .and_then(|s| s.split_once(' '))
+                    .is_some_and(|(scheme, tok)| {
+                        scheme.eq_ignore_ascii_case("bearer")
+                            && crate::auth::token_eq(tok.trim(), secret)
+                    })
+            })
+            .cloned()
+            .collect();
+        parts.headers.remove(axum::http::header::AUTHORIZATION);
+        for hv in kept_auth {
+            parts.headers.append(axum::http::header::AUTHORIZATION, hv);
         }
     }
     if let Ok(hv) = HeaderValue::from_str(&format!("127.0.0.1:{port}")) {
@@ -205,7 +215,33 @@ async fn forward_to_plugin(
     let out_req = hyper::Request::from_parts(parts, body);
     match tokio::time::timeout_at(deadline, sender.send_request(out_req)).await {
         Ok(Ok(resp)) => {
-            let (resp_parts, resp_body) = resp.into_parts();
+            let (mut resp_parts, resp_body) = resp.into_parts();
+            // Strip RFC 9110 §7.6.1 hop-by-hop headers (plus Connection-nominated
+            // headers) on the plugin's response before forwarding to the client.
+            let resp_nominated: Vec<HeaderName> = resp_parts
+                .headers
+                .get_all(HeaderName::from_static("connection"))
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(','))
+                .filter_map(|tok| HeaderName::from_bytes(tok.trim().as_bytes()).ok())
+                .collect();
+            for nominated in resp_nominated {
+                resp_parts.headers.remove(&nominated);
+            }
+            for hop in [
+                "connection",
+                "keep-alive",
+                "proxy-connection",
+                "proxy-authenticate",
+                "proxy-authorization",
+                "te",
+                "trailers",
+                "transfer-encoding",
+                "upgrade",
+            ] {
+                resp_parts.headers.remove(HeaderName::from_static(hop));
+            }
             Response::from_parts(resp_parts, Body::new(resp_body))
         }
         Ok(Err(err)) => bad_gateway(&slot.spec.manifest.id, format!("upstream error: {err}")),
@@ -285,8 +321,21 @@ pub async fn plugin_docs_handler(
             .into_response();
     };
     const MAX_PLUGIN_DOCS_BYTES: u64 = 2 * 1024 * 1024;
+    if !super::manifest::path_stays_within_dir(&slot.spec.dir, path) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "plugin_docs_outside_dir", "plugin": id })),
+        )
+            .into_response();
+    }
     use tokio::io::AsyncReadExt as _;
-    let file = match tokio::fs::File::open(path).await {
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match open_opts.open(path).await {
         Ok(f) => f,
         Err(err) => {
             return (

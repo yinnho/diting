@@ -268,13 +268,20 @@ impl HttpCache {
         not_modified_headers: &HashMap<String, String>,
         wire_request_headers: HashMap<String, String>,
     ) -> Response {
+        // Inspect the incoming 304 for `Set-Cookie` BEFORE `merge_not_modified_headers`
+        // strips it, so 304 responses mutating session state always evict the entry.
+        let nm_sets_cookie = get_header_ci(not_modified_headers, "set-cookie").is_some();
         cached.headers = merge_not_modified_headers(&cached.headers, not_modified_headers);
         if !wire_request_headers.is_empty() {
             cached.request_headers = wire_request_headers;
         }
         let policy = parse_response_cache_policy(&cached.headers);
         let vary_ok = parse_vary_header_names(&cached.headers).is_some();
-        if !policy.store || !vary_ok || get_header_ci(&cached.headers, "set-cookie").is_some() {
+        if !policy.store
+            || !vary_ok
+            || nm_sets_cookie
+            || get_header_ci(&cached.headers, "set-cookie").is_some()
+        {
             self.evict_matching_variant(url, req_headers);
         } else {
             self.maybe_store_with_req(url, req_headers, &cached);
@@ -362,8 +369,17 @@ impl HttpClient {
             wire_request_headers,
         );
         if resource_type != ResourceType::Document {
-            self.memory_cache
-                .maybe_store_with_req(url, req_headers, &merged);
+            let policy = parse_response_cache_policy(&merged.headers);
+            let vary_ok = parse_vary_header_names(&merged.headers).is_some();
+            if !policy.store
+                || !vary_ok
+                || get_header_ci(not_modified_headers, "set-cookie").is_some()
+            {
+                self.memory_cache.evict_matching_variant(url, req_headers);
+            } else {
+                self.memory_cache
+                    .maybe_store_with_req(url, req_headers, &merged);
+            }
         }
         merged
     }
@@ -485,8 +501,11 @@ fn parse_response_cache_policy(headers: &HashMap<String, String>) -> ParsedCache
                 date_secs = Some(ts);
             }
         } else if name.eq_ignore_ascii_case("age") {
-            if let Ok(secs) = value.trim().parse::<u64>() {
-                age_secs = secs;
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                // RFC 9111 §1.2.2: overflowing delta-seconds MUST saturate to
+                // the maximum representable value rather than falling back to 0.
+                age_secs = trimmed.parse::<u64>().unwrap_or(u64::MAX);
             }
         }
     }
@@ -991,6 +1010,51 @@ mod tests {
         );
         assert!(matches!(
             cache.lookup(u_origin, Some(&req_b)),
+            CacheLookup::Miss
+        ));
+    }
+
+    #[test]
+    fn round60_304_set_cookie_evicts_both_caches_and_age_overflow_saturates() {
+        // 1. Overflowing Age header must saturate to u64::MAX (never fall back to 0).
+        let mut hdrs = HashMap::new();
+        hdrs.insert("cache-control".to_string(), "max-age=3600".to_string());
+        hdrs.insert(
+            "age".to_string(),
+            "999999999999999999999999999999999".to_string(),
+        );
+        let pol = parse_response_cache_policy(&hdrs);
+        assert_eq!(pol.age_secs, u64::MAX);
+
+        // 2. 304 carrying Set-Cookie must evict BOTH http_cache and memory_cache.
+        let client = HttpClient::new();
+        let u = "https://cdn.example.com/asset.js";
+        let resp = make_resp(
+            u,
+            &[("cache-control", "no-cache"), ("etag", "\"v1\"")],
+            b"console.log(1)",
+        );
+        client.cache_store(u, None, &resp, ResourceType::Script);
+        let cached = match client.http_cache.lookup(u, None) {
+            CacheLookup::Revalidate { cached, .. } => cached,
+            _ => panic!("expected Revalidate"),
+        };
+        let mut nm_sc = HashMap::new();
+        nm_sc.insert("set-cookie".to_string(), "sid=rotated; Path=/".to_string());
+        let _ = client.cache_fulfill_not_modified(
+            u,
+            None,
+            cached,
+            &nm_sc,
+            HashMap::new(),
+            ResourceType::Script,
+        );
+        assert!(matches!(
+            client.http_cache.lookup(u, None),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            client.memory_cache.lookup(u, None),
             CacheLookup::Miss
         ));
     }

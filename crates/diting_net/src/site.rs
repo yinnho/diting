@@ -26,6 +26,27 @@ struct SuffixList {
     max_rule_labels: usize,
 }
 
+/// Convert any non-ASCII labels in a PSL rule to ASCII Punycode so rules like
+/// `公司.cn` match `url::Url::host_str()` outputs (`xn--55qx5d.cn`), while
+/// preserving `*` wildcards.
+fn punycode_psl_rule(lc_rule: &str) -> Option<String> {
+    if lc_rule.is_ascii() {
+        return None;
+    }
+    let mut labels = Vec::new();
+    for label in lc_rule.split('.') {
+        if label == "*" || label.is_ascii() {
+            labels.push(label.to_string());
+        } else if let Ok(url::Host::Domain(ascii)) = url::Host::parse(label) {
+            labels.push(ascii);
+        } else {
+            return None;
+        }
+    }
+    let ascii_rule = labels.join(".");
+    (ascii_rule != lc_rule).then_some(ascii_rule)
+}
+
 fn suffix_list() -> &'static SuffixList {
     static LIST: OnceLock<SuffixList> = OnceLock::new();
     LIST.get_or_init(|| {
@@ -42,7 +63,12 @@ fn suffix_list() -> &'static SuffixList {
                     None => (rule, false),
                 };
                 let lc = rule.to_lowercase();
-                max_rule_labels = max_rule_labels.max(lc.split('.').count());
+                let label_count = lc.split('.').count();
+                max_rule_labels = max_rule_labels.max(label_count);
+                if let Some(ascii_rule) = punycode_psl_rule(&lc) {
+                    max_rule_labels = max_rule_labels.max(ascii_rule.split('.').count());
+                    rules.insert(ascii_rule, exception);
+                }
                 rules.insert(lc, exception);
             }
         }
@@ -308,5 +334,27 @@ mod tests {
             "[::ffff:127.0.0.1]"
         );
         assert!(!is_known_public_suffix("[::ffff:127.0.0.1]"));
+    }
+
+    #[test]
+    fn round60_idn_punycode_psl_blocks_supercookies_and_same_site_bypass() {
+        // Multi-label IDN public suffixes (`公司.cn` -> `xn--55qx5d.cn`,
+        // `公司.hk` -> `xn--55qx5d.hk`) must match Punycode hosts emitted by `Url::host_str()`.
+        assert!(is_known_public_suffix("xn--55qx5d.cn"));
+        assert!(is_known_public_suffix("公司.cn"));
+        assert!(is_known_public_suffix("xn--55qx5d.hk"));
+        assert_eq!(
+            registrable_domain("alice.xn--55qx5d.cn"),
+            "alice.xn--55qx5d.cn"
+        );
+        assert_eq!(
+            registrable_domain("sub.alice.xn--55qx5d.cn"),
+            "alice.xn--55qx5d.cn"
+        );
+        assert_eq!(registrable_domain("bob.xn--55qx5d.cn"), "bob.xn--55qx5d.cn");
+        assert!(!is_same_site(
+            &u("https://alice.xn--55qx5d.cn/"),
+            &u("https://bob.xn--55qx5d.cn/"),
+        ));
     }
 }

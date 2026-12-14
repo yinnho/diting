@@ -94,6 +94,7 @@ fn parse_cookie_param(raw: &Value) -> Result<CookieInfo, Failure> {
     let same_site = optional_string(raw, "sameSite")?.unwrap_or("").to_string();
     let raw_expires = optional_number(raw, "expires")?.filter(|e| e.is_finite() && *e >= 0.0);
     let expires = raw_expires.map(|e| e.floor() as i64);
+    let host_only = optional_boolean(raw, "hostOnly")?;
     Ok(CookieInfo {
         name,
         value,
@@ -104,6 +105,7 @@ fn parse_cookie_param(raw: &Value) -> Result<CookieInfo, Failure> {
         same_site,
         expires,
         expires_f64: raw_expires,
+        host_only,
     })
 }
 

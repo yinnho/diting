@@ -194,7 +194,11 @@ async fn dispatch_additive_plugin_searches(
                         let Some(url) = row.get("url").and_then(|v| v.as_str()) else {
                             continue;
                         };
-                        if url.trim().is_empty() {
+                        let url_trimmed = url.trim();
+                        if url_trimmed.is_empty()
+                            || !url::Url::parse(url_trimmed)
+                                .is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+                        {
                             continue;
                         }
                         let title = row
@@ -404,6 +408,15 @@ pub(crate) async fn do_search_with_registry_and_plugins(
             if item.image_url.is_some() {
                 continue;
             }
+            // Scheme gate: only HTTP(S) results may be fetched by `fetch_top`
+            // (blocks `file://` disclosure when `--allow-file-access` is set
+            // and `data:` script execution).
+            if !url::Url::parse(item.url.trim())
+                .is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+            {
+                item.fetch_error = Some("unsupported url scheme for fetch_top".to_string());
+                continue;
+            }
             // robots.txt gates the body-grab too: /search must not become a
             // side door around the /fetch policy check. A denied item keeps
             // its result entry; only the content fetch is skipped, with the
@@ -421,7 +434,11 @@ pub(crate) async fn do_search_with_registry_and_plugins(
             let cookies = item.cookies.clone();
             let use_proxy = req.use_proxy;
             let wait = req.wait_secs;
-            let max_chars = req.max_chars_per;
+            let max_chars = if req.max_chars_per == 0 {
+                200_000
+            } else {
+                req.max_chars_per.min(200_000)
+            };
             if !cookies.is_empty() {
                 tracing::debug!(
                     "do_search: item {} url={} has {} cookies",
@@ -451,6 +468,13 @@ pub(crate) async fn do_search_with_registry_and_plugins(
                     // redirected onto a robots-disallowed page keeps its
                     // entry but loses the body — same posture as the
                     // pre-fetch item gate above.
+                    if !url::Url::parse(final_url.trim())
+                        .is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+                    {
+                        items[i].fetch_error =
+                            Some("redirected to unsupported url scheme".to_string());
+                        continue;
+                    }
                     if let Err(reason) = crate::robots::assert_allowed(&final_url).await {
                         items[i].fetch_error = Some(reason);
                         continue;
@@ -506,27 +530,37 @@ pub(crate) async fn do_search_with_registry_and_plugins(
     Ok(resp)
 }
 
-/// Cache key: the request fields that change the response. Mirrors the
-/// /fetch cache's shape.
+/// Cache key: SHA-256 of the request fields that change the response, keeping
+/// cache map keys fixed-size (64 hex chars) even for huge queries.
 fn search_cache_key(req: &SearchRequest) -> String {
-    format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
-        req.q,
-        req.categories,
-        req.language,
-        req.max_results,
-        req.fetch_top,
-        req.max_chars_per,
-        req.wait_secs,
-        req.use_proxy,
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    for field in [
+        req.q.as_str(),
+        req.categories.as_str(),
+        req.language.as_str(),
         req.time_range.as_deref().unwrap_or(""),
-        req.engines,
-    )
+    ] {
+        h.update((field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+    }
+    h.update((req.max_results as u64).to_le_bytes());
+    h.update((req.fetch_top as u64).to_le_bytes());
+    h.update((req.max_chars_per as u64).to_le_bytes());
+    h.update(req.wait_secs.to_le_bytes());
+    h.update([u8::from(req.use_proxy)]);
+    h.update((req.engines.len() as u64).to_le_bytes());
+    for eng in &req.engines {
+        h.update((eng.len() as u64).to_le_bytes());
+        h.update(eng.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Max cached searches before eviction. Search responses (with fetch_top
 /// bodies) are large, so this stays well under the /fetch cache's 256.
 const SEARCH_CACHE_CAPACITY: usize = 64;
+const MAX_CACHED_SEARCH_BYTES: usize = 2 * 1024 * 1024;
 
 static SEARCH_CACHE: std::sync::LazyLock<super::TtlCache<SearchResponse>> =
     std::sync::LazyLock::new(|| super::TtlCache::new(SEARCH_CACHE_CAPACITY));
@@ -536,5 +570,70 @@ fn search_cache_get(key: &str) -> Option<SearchResponse> {
 }
 
 fn search_cache_put(key: &str, resp: &SearchResponse) {
+    let approx_bytes: usize = resp.query.len()
+        + resp
+            .results
+            .iter()
+            .map(|r| {
+                r.title.len()
+                    + r.url.len()
+                    + r.snippet.len()
+                    + r.content.as_ref().map_or(0, String::len)
+            })
+            .sum::<usize>();
+    if approx_bytes > MAX_CACHED_SEARCH_BYTES {
+        return;
+    }
     SEARCH_CACHE.put(key, resp, crate::cache_ttl_secs());
+}
+
+#[cfg(test)]
+mod round60_tests {
+    use super::*;
+
+    #[test]
+    fn round60_search_cache_key_is_fixed_sha256_and_skips_oversized() {
+        let req = SearchRequest {
+            q: "a".repeat(256 * 1024),
+            categories: "general".to_string(),
+            language: "auto".to_string(),
+            max_results: 10,
+            fetch_top: 0,
+            max_chars_per: 4000,
+            wait_secs: 0,
+            use_proxy: false,
+            time_range: None,
+            engines: vec![],
+        };
+        let key = search_cache_key(&req);
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let huge_resp = SearchResponse {
+            query: "huge".to_string(),
+            number_of_results: 1,
+            results: vec![crate::SearchResultItem {
+                title: "t".to_string(),
+                url: "https://example.com".to_string(),
+                snippet: "s".to_string(),
+                engines: vec![],
+                score: 1.0,
+                content: Some("x".repeat(MAX_CACHED_SEARCH_BYTES + 1024)),
+                content_truncated: false,
+                fetch_error: None,
+                cookies: vec![],
+                js_extract_result: None,
+                image_url: None,
+                source_url: None,
+                width: None,
+                height: None,
+            }],
+            captcha_events: vec![],
+            engine_errors: Default::default(),
+            fallback_engines: None,
+        };
+        let unique_key = format!("round60_huge_{}", key);
+        search_cache_put(&unique_key, &huge_resp);
+        assert!(search_cache_get(&unique_key).is_none());
+    }
 }

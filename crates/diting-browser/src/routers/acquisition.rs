@@ -637,7 +637,7 @@ pub(crate) async fn search_handler(
     req.max_results = req.max_results.clamp(1, 100);
     req.fetch_top = req.fetch_top.min(20);
     req.wait_secs = req.wait_secs.min(30);
-    req.max_chars_per = req.max_chars_per.min(200_000);
+    req.max_chars_per = req.max_chars_per.clamp(1, 200_000);
     let categories = req.categories.clone();
     let resp = do_search(req).await.map_err(|e| match e {
         SearchError::Other(msg) => AppError::Internal(msg),

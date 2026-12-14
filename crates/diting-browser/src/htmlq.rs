@@ -362,6 +362,74 @@ impl HtmlTreeSink {
     }
 }
 
+/// Maximum element nesting depth allowed in `htmlq::HtmlTreeSink`. Prevents
+/// process-killing stack overflow inside recursive `:has()` / selector matching
+/// and HTML serialization on adversarially nested `<div>` chains.
+const MAX_HTMLQ_DEPTH: usize = 512;
+const MAX_SELECTOR_BYTES: usize = 4096;
+const MAX_SELECTOR_COMPONENTS: usize = 64;
+const MAX_SELECTOR_LIST_LEN: usize = 256;
+
+/// Walk up from `id` until its depth is strictly below `MAX_HTMLQ_DEPTH`,
+/// returning the effective parent node ID.
+fn clamped_parent_id(tree: &Tree<Node>, id: NodeId) -> NodeId {
+    let mut chain = Vec::new();
+    let mut cur = tree.get(id);
+    while let Some(node) = cur {
+        chain.push(node.id());
+        cur = node.parent();
+    }
+    // `chain` is [id, parent, ..., root]; depth is chain.len() - 1.
+    if chain.len() > MAX_HTMLQ_DEPTH {
+        // Pick the ancestor at depth MAX_HTMLQ_DEPTH - 1 from root.
+        let keep_idx = chain.len() - MAX_HTMLQ_DEPTH;
+        chain[keep_idx]
+    } else {
+        id
+    }
+}
+
+/// Extract outer HTML of elements matching `selector` with ancestor/descendant
+/// deduplication and a hard cumulative byte budget (`max_bytes`), preventing
+/// $O(N^2)$ serialization OOM on `*` / `div` over deeply nested documents.
+pub fn extract_selector_html_bounded(html: &str, selector: &str, max_bytes: usize) -> String {
+    let doc = Html::parse_document(html);
+    let Ok(sel) = Selector::parse(selector) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut matched_ids: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    for elem in doc.select(&sel) {
+        // Skip elements already covered by an ancestor match so nested matches
+        // never trigger quadratic O(N^2) re-serialization.
+        if elem.ancestors().any(|a| matched_ids.contains(&a.id())) {
+            continue;
+        }
+        matched_ids.insert(elem.id());
+        let chunk = elem.html();
+        let sep_len = usize::from(!out.is_empty());
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining <= sep_len {
+            break;
+        }
+        if sep_len > 0 {
+            out.push('\n');
+        }
+        let budget = remaining - sep_len;
+        if chunk.len() <= budget {
+            out.push_str(&chunk);
+        } else {
+            let mut cut = budget;
+            while cut > 0 && !chunk.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&chunk[..cut]);
+            break;
+        }
+    }
+    out
+}
+
 impl TreeSink for HtmlTreeSink {
     type Output = Html;
     type Handle = NodeId;
@@ -444,7 +512,8 @@ impl TreeSink for HtmlTreeSink {
 
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
         let mut this = self.0.borrow_mut();
-        let mut parent = this.tree.get_mut(*parent).unwrap();
+        let effective_parent = clamped_parent_id(&this.tree, *parent);
+        let mut parent = this.tree.get_mut(effective_parent).unwrap();
 
         match child {
             NodeOrText::AppendNode(id) => {
@@ -505,12 +574,14 @@ impl TreeSink for HtmlTreeSink {
     }
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
-        self.0
-            .borrow_mut()
-            .tree
-            .get_mut(*new_parent)
-            .unwrap()
-            .reparent_from_id_append(*node);
+        let mut this = self.0.borrow_mut();
+        let effective_parent = clamped_parent_id(&this.tree, *new_parent);
+        if effective_parent != *node {
+            this.tree
+                .get_mut(effective_parent)
+                .unwrap()
+                .reparent_from_id_append(*node);
+        }
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
@@ -729,13 +800,34 @@ pub struct Selector {
 }
 
 impl Selector {
-    /// Parses a CSS selector group.
+    /// Parses a CSS selector group, enforcing byte, list, and component/combinator
+    /// ceilings so adversarial selector chains cannot overflow the matcher stack.
     pub fn parse(selectors: &str) -> Result<Self, String> {
+        if selectors.len() > MAX_SELECTOR_BYTES {
+            return Err(format!(
+                "selector exceeds max length ({} > {MAX_SELECTOR_BYTES})",
+                selectors.len()
+            ));
+        }
         let mut parser = diting_cssparser::Parser::new(selectors);
 
-        SelectorList::parse(&QParser, &mut parser, ParseRelative::No)
-            .map(|selectors| Self { selectors })
-            .map_err(|e| format!("{e:?}"))
+        let list = SelectorList::parse(&QParser, &mut parser, ParseRelative::No)
+            .map_err(|e| format!("{e:?}"))?;
+        if list.slice().len() > MAX_SELECTOR_LIST_LEN {
+            return Err(format!(
+                "selector list exceeds max entries ({} > {MAX_SELECTOR_LIST_LEN})",
+                list.slice().len()
+            ));
+        }
+        for sel in list.slice() {
+            if sel.len() > MAX_SELECTOR_COMPONENTS {
+                return Err(format!(
+                    "selector exceeds max components ({} > {MAX_SELECTOR_COMPONENTS})",
+                    sel.len()
+                ));
+            }
+        }
+        Ok(Self { selectors: list })
     }
 
     fn matches_with_scope_and_cache(
@@ -1162,5 +1254,33 @@ mod tests {
             .map(|el| el.text().collect::<String>().trim().to_string())
             .collect();
         assert_eq!(hits, vec!["s"]);
+    }
+
+    #[test]
+    fn round60_deep_dom_has_selector_and_bounded_extract_no_overflow() {
+        // 1. Deeply nested HTML + :has() must stay bounded in depth (no stack overflow).
+        let deep = format!(
+            "{}<p>ok</p>{}",
+            "<div>".repeat(4_000),
+            "</div>".repeat(4_000)
+        );
+        let doc = Html::parse_document(&deep);
+        let sel = Selector::parse("div:has(p)").unwrap();
+        let count = doc.select(&sel).count();
+        assert!(count > 0 && count <= MAX_HTMLQ_DEPTH + 10, "count={count}");
+
+        // 2. Oversized selector / excessive flat combinators are rejected cleanly.
+        let huge_sel = format!("div{}", " > div".repeat(100));
+        assert!(Selector::parse(&huge_sel).is_err());
+        let long_sel = format!("div.{}", "a".repeat(MAX_SELECTOR_BYTES + 10));
+        assert!(Selector::parse(&long_sel).is_err());
+
+        // 3. extract_selector_html_bounded deduplicates nested matches and respects max_bytes.
+        let nested = format!("{}leaf{}", "<div>".repeat(200), "</div>".repeat(200));
+        let extracted = extract_selector_html_bounded(&nested, "div", 1_000_000);
+        // Deduplication emits only the outermost matched <div> once (linear size, not O(N^2)).
+        assert_eq!(extracted.matches("leaf").count(), 1);
+        let capped = extract_selector_html_bounded(&nested, "div", 64);
+        assert!(capped.len() <= 64);
     }
 }

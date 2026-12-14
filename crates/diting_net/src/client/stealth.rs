@@ -149,7 +149,9 @@ impl HttpClient {
         let eff_body: Option<&[u8]> = body_override.as_deref().or(body);
         let is_cacheable_get = method == Method::GET
             && eff_body.is_none()
-            && callbacks.and_then(|c| c.intercept_tx()).is_none();
+            && callbacks.and_then(|c| c.intercept_tx()).is_none()
+            && current_url.username().is_empty()
+            && current_url.password().is_none();
         let mut revalidate_cached: Option<Response> = None;
         if is_cacheable_get {
             let cors_origin = super::metadata::cross_origin_cors(
@@ -164,6 +166,9 @@ impl HttpClient {
                     header_override.as_ref(),
                     resource_type,
                     cors_origin,
+                    referrer,
+                    None,
+                    true,
                 )
                 .await;
             match self.cache_lookup(current_url.as_str(), Some(&lookup_hdrs), resource_type) {
@@ -327,12 +332,23 @@ impl HttpClient {
             // gate error surfaces keep their shape.
             return None;
         }
-        let is_cacheable_get = *method == Method::GET && body.is_none();
+        let is_cacheable_get = *method == Method::GET
+            && body.is_none()
+            && url.username().is_empty()
+            && url.password().is_none();
         let mut conditional_headers: Option<HashMap<String, String>> = None;
         let mut revalidate_cached: Option<Response> = None;
         if is_cacheable_get {
             let lookup_hdrs = self
-                .stealth_cache_lookup_headers(url, request_headers, ResourceType::Fetch, None)
+                .stealth_cache_lookup_headers(
+                    url,
+                    request_headers,
+                    ResourceType::Fetch,
+                    None,
+                    None,
+                    initiator_url,
+                    include_cookies,
+                )
                 .await;
             match self.cache_lookup(url.as_str(), Some(&lookup_hdrs), ResourceType::Fetch) {
                 super::cache::CacheLookup::Fresh(cached) => return Some(Ok(cached)),
@@ -367,10 +383,9 @@ impl HttpClient {
             if resp.status == 304 {
                 if let Some(cached) = revalidate_cached.take() {
                     let wire_req = resp.request_headers.clone();
-                    let lookup_req = eff_req_headers.unwrap_or(&resp.request_headers);
                     *resp = self.cache_fulfill_not_modified(
                         url.as_str(),
-                        Some(lookup_req),
+                        Some(&resp.request_headers),
                         cached,
                         &resp.headers,
                         wire_req,
@@ -391,14 +406,19 @@ impl HttpClient {
 
     /// Assemble the outbound headers that `wreq_client::fetch_inner` will send
     /// for a cacheable GET so `Vary:` checks (`Accept-Encoding`, `Accept`,
-    /// `Accept-Language`, `User-Agent`, `Origin`, `extra_headers`) match the
-    /// wire snapshot recorded at store time.
+    /// `Accept-Language`, `User-Agent`, `Origin`, `Cookie`, `Referer`,
+    /// `Sec-Fetch-*`, `extra_headers`) match the wire snapshot recorded at
+    /// store time.
+    #[allow(clippy::too_many_arguments)]
     async fn stealth_cache_lookup_headers(
         &self,
         url: &Url,
         base: Option<&HashMap<String, String>>,
         resource_type: ResourceType,
         cors_origin: Option<String>,
+        referrer: Option<&str>,
+        initiator_url: Option<&str>,
+        include_cookies: bool,
     ) -> HashMap<String, String> {
         let mut hdrs = base.cloned().unwrap_or_default();
         let has_ci = |map: &HashMap<String, String>, name: &str| {
@@ -410,6 +430,41 @@ impl HttpClient {
             }
         }
         let is_nav = super::metadata::is_navigation(resource_type);
+        let meta = super::metadata::metadata_for(resource_type);
+        let eff_init = initiator_url.or(referrer);
+        let parsed_init = eff_init.and_then(|s| Url::parse(s).ok());
+        if let Some(ref_val) = referrer.filter(|r| !r.is_empty()) {
+            if !has_ci(&hdrs, "referer") {
+                hdrs.insert("referer".to_string(), ref_val.to_string());
+            }
+        }
+        if !has_ci(&hdrs, "sec-fetch-dest") {
+            hdrs.insert("sec-fetch-dest".to_string(), meta.dest.to_string());
+        }
+        if !has_ci(&hdrs, "sec-fetch-mode") {
+            hdrs.insert("sec-fetch-mode".to_string(), meta.mode.to_string());
+        }
+        if !has_ci(&hdrs, "sec-fetch-site") {
+            hdrs.insert(
+                "sec-fetch-site".to_string(),
+                crate::site::sec_fetch_site(parsed_init.as_ref(), url).to_string(),
+            );
+        }
+        if include_cookies && !has_ci(&hdrs, "cookie") {
+            let cross_site = parsed_init
+                .as_ref()
+                .map(|i| !crate::site::is_same_site(i, url))
+                .unwrap_or(false);
+            let ctx = if is_nav {
+                crate::cookies::SendContext::navigation(cross_site, true)
+            } else {
+                crate::cookies::SendContext::subresource(cross_site)
+            };
+            let cookie_val = self.cookie_jar.get_cookie_header_for(url, &ctx);
+            if !cookie_val.is_empty() {
+                hdrs.insert("cookie".to_string(), cookie_val);
+            }
+        }
         for (k, v) in self.extra_headers.read().await.iter() {
             let Some(wire_k) = super::metadata::extra_header_wire_name(k, is_nav) else {
                 continue;
@@ -436,12 +491,7 @@ impl HttpClient {
             hdrs.insert("accept-language".to_string(), lang);
         }
         if !has_ci(&hdrs, "accept") {
-            hdrs.insert(
-                "accept".to_string(),
-                super::metadata::metadata_for(resource_type)
-                    .default_accept
-                    .to_string(),
-            );
+            hdrs.insert("accept".to_string(), meta.default_accept.to_string());
         }
         if !has_ci(&hdrs, "accept-encoding") {
             hdrs.insert(

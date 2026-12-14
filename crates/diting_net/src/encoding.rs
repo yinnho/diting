@@ -477,7 +477,13 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let mut attrs: Vec<(String, String)> = Vec::new();
+        let want_meta = !is_end_tag && tag_name == "meta";
+        let mut seen_http_equiv = false;
+        let mut seen_content = false;
+        let mut seen_charset = false;
+        let mut got_pragma = false;
+        let mut need_pragma: Option<bool> = None;
+        let mut charset: Option<&'static Encoding> = None;
         let mut closed_gt = false;
         while i < max_len {
             while i < max_len
@@ -502,11 +508,11 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
             {
                 i += 1;
             }
-            let attr_name = String::from_utf8_lossy(&bytes[an_start..i]).to_ascii_lowercase();
+            let an_end = i;
             while i < max_len && matches!(bytes[i], b'\t' | b'\n' | b'\x0C' | b'\r' | b' ') {
                 i += 1;
             }
-            let mut attr_val = String::new();
+            let mut val_slice: &[u8] = &[];
             if i < max_len && bytes[i] == b'=' {
                 i += 1;
                 while i < max_len && matches!(bytes[i], b'\t' | b'\n' | b'\x0C' | b'\r' | b' ') {
@@ -519,7 +525,7 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
                     while i < max_len && bytes[i] != q {
                         i += 1;
                     }
-                    attr_val = String::from_utf8_lossy(&bytes[vs..i]).into_owned();
+                    val_slice = &bytes[vs..i];
                     if i < max_len && bytes[i] == q {
                         i += 1;
                     }
@@ -530,44 +536,43 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
                     {
                         i += 1;
                     }
-                    attr_val = String::from_utf8_lossy(&bytes[vs..i]).into_owned();
+                    val_slice = &bytes[vs..i];
                 }
             }
-            if !attr_name.is_empty() && !attrs.iter().any(|(k, _)| k == &attr_name) {
-                attrs.push((attr_name, attr_val));
-            }
-        }
-        if !closed_gt {
-            break;
-        }
-
-        if !is_end_tag && tag_name == "meta" {
-            let mut got_pragma = false;
-            let mut need_pragma: Option<bool> = None;
-            let mut charset: Option<&'static Encoding> = None;
-            for (k, v) in &attrs {
-                match k.as_str() {
-                    "http-equiv" if v.eq_ignore_ascii_case("content-type") => {
+            if want_meta {
+                let raw_name = &bytes[an_start..an_end];
+                if !seen_http_equiv && raw_name.eq_ignore_ascii_case(b"http-equiv") {
+                    seen_http_equiv = true;
+                    if val_slice.eq_ignore_ascii_case(b"content-type") {
                         got_pragma = true;
                     }
-                    "content" if charset.is_none() => {
-                        if let Some(enc) = charset_from_content_type(v)
+                } else if !seen_content && raw_name.eq_ignore_ascii_case(b"content") {
+                    seen_content = true;
+                    if charset.is_none() {
+                        let v = String::from_utf8_lossy(val_slice);
+                        if let Some(enc) = charset_from_content_type(&v)
                             .and_then(|lbl| Encoding::for_label(lbl.as_bytes()))
                         {
                             charset = Some(enc);
                             need_pragma = Some(true);
                         }
                     }
-                    "charset" => {
-                        let trimmed = v.trim();
-                        if !trimmed.is_empty() {
-                            charset = Encoding::for_label(trimmed.as_bytes());
-                            need_pragma = Some(false);
-                        }
+                } else if !seen_charset && raw_name.eq_ignore_ascii_case(b"charset") {
+                    seen_charset = true;
+                    let v = String::from_utf8_lossy(val_slice);
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        charset = Encoding::for_label(trimmed.as_bytes());
+                        need_pragma = Some(false);
                     }
-                    _ => {}
                 }
             }
+        }
+        if !closed_gt {
+            break;
+        }
+
+        if want_meta {
             if let Some(need) = need_pragma {
                 if !need || got_pragma {
                     if let Some(enc) = charset {
@@ -864,5 +869,27 @@ mod tests {
         let (decoded_css, css_enc) = decode_css_stylesheet(&gbk_css, None, Some("windows-1252"));
         assert_eq!(css_enc, "GBK");
         assert!(decoded_css.contains("中文"));
+    }
+
+    #[test]
+    fn round60_sniff_meta_charset_is_linear_on_many_attributes() {
+        let mut html = String::from("<!DOCTYPE html><html><head><link ");
+        for i in 0..4_000 {
+            html.push_str(&format!("a{i} "));
+        }
+        html.push_str("><meta ");
+        for i in 0..3_000 {
+            html.push_str(&format!("b{i}=1 "));
+        }
+        html.push_str("charset=\"gbk\"></head></html>");
+        assert!(html.len() < 65_536);
+        let start = std::time::Instant::now();
+        let (enc, src) = detect_encoding(html.as_bytes(), None);
+        assert_eq!((enc.name(), src), ("GBK", "meta-charset"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "meta charset sniff took {:?}",
+            start.elapsed()
+        );
     }
 }

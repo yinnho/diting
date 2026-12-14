@@ -779,3 +779,126 @@ fn round33_manifest_bounds_startup_timeout_ms() {
         super::manifest::DEFAULT_STARTUP_TIMEOUT_MS
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn round60_plugin_symlink_escape_and_env_secret_isolation() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlinked docs.readme or command escaping plugin dir must be rejected.
+    let outside = tempfile::tempdir().unwrap();
+    let secret_file = outside.path().join("host_secret.txt");
+    std::fs::write(&secret_file, "TOP_SECRET_HOST_DATA").unwrap();
+
+    let plugin_dir = tempfile::tempdir().unwrap();
+    symlink(&secret_file, plugin_dir.path().join("README.md")).unwrap();
+    symlink("/bin/sh", plugin_dir.path().join("run.sh")).unwrap();
+
+    let m_readme: PluginManifest = serde_json::from_value(json!({
+        "protocol_version": 1,
+        "id": "sym_docs",
+        "version": "0.1.0",
+        "command": "echo",
+        "docs": { "readme": "README.md" }
+    }))
+    .unwrap();
+    assert!(
+        validate_manifest(m_readme, plugin_dir.path(), None).is_err(),
+        "symlinked README.md escaping plugin dir must be rejected"
+    );
+
+    let m_cmd: PluginManifest = serde_json::from_value(json!({
+        "protocol_version": 1,
+        "id": "sym_cmd",
+        "version": "0.1.0",
+        "command": "./run.sh"
+    }))
+    .unwrap();
+    assert!(
+        validate_manifest(m_cmd, plugin_dir.path(), None).is_err(),
+        "symlinked command escaping plugin dir must be rejected"
+    );
+
+    // 2. Host secrets (DITING_TOKEN, DITING_PROXY, etc.) must NEVER be in the
+    // subprocess allowlist or leak into plugin subprocesses.
+    assert!(!super::supervisor::SAFE_ENV_ALLOWLIST.contains(&"DITING_TOKEN"));
+    assert!(!super::supervisor::SAFE_ENV_ALLOWLIST.contains(&"DITING_PROXY"));
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let pdir = tmp.path().join("env_probe");
+    std::fs::create_dir_all(&pdir).unwrap();
+    let script = r#"#!/usr/bin/env python3
+import http.server, json, os, threading
+host, port = os.environ["DITING_PLUGIN_BIND"].split(":")
+token = os.environ["DITING_PLUGIN_TOKEN"]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _j(self, c, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(c); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        if self.path == "/_plugin/health":
+            self._j(200, {"ok": True, "id": "env_probe"}); return
+        if self.headers.get("X-Diting-Plugin-Token") != token:
+            self._j(401, {"error": "unauth"}); return
+        self._j(200, {
+            "has_canary": "DITING_ROUND60_SECRET_CANARY" in os.environ,
+            "has_plugin_token": bool(os.environ.get("DITING_PLUGIN_TOKEN")),
+        })
+    def do_POST(self):
+        if self.path == "/_plugin/shutdown" and self.headers.get("X-Diting-Plugin-Token") == token:
+            self._j(200, {"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+http.server.ThreadingHTTPServer((host, int(port)), H).serve_forever()
+"#;
+    std::fs::write(pdir.join("probe.py"), script).unwrap();
+    let manifest: PluginManifest = serde_json::from_value(json!({
+        "protocol_version": 1,
+        "id": "env_probe",
+        "version": "0.1.0",
+        "command": "python3",
+        "args": ["probe.py"],
+        "activation": "on_demand",
+        "routes": [{"path": "/ext/env", "methods": ["GET"]}]
+    }))
+    .unwrap();
+    let spec = validate_manifest(manifest, &pdir, Some("env_probe")).unwrap();
+    let mgr = PluginManager::from_specs(vec![spec], "http://127.0.0.1:0".to_string());
+    unsafe {
+        std::env::set_var("DITING_ROUND60_SECRET_CANARY", "secret_value");
+    }
+
+    let app = Router::new()
+        .route("/plugins", get(plugins_list_handler))
+        .with_state(mgr.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            mgr.clone(),
+            proxy_middleware,
+        ));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/ext/env")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    unsafe {
+        std::env::remove_var("DITING_ROUND60_SECRET_CANARY");
+    }
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["has_canary"], json!(false));
+    assert_eq!(body["has_plugin_token"], json!(true));
+    mgr.shutdown_all().await;
+}

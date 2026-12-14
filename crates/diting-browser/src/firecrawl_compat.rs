@@ -125,6 +125,16 @@ pub struct ScrapeMetadata {
 /// Maximum number of actions accepted in a single `/v1/scrape` request so an
 /// unbounded action list without `timeout` cannot hold a V8 thread indefinitely.
 const MAX_SCRAPE_ACTIONS: usize = 128;
+/// Default and hard maximum total wall-clock budget for `/v1/scrape` requests.
+const DEFAULT_SCRAPE_TIMEOUT_MS: u64 = 60_000;
+const MAX_SCRAPE_TIMEOUT_MS: u64 = 180_000;
+/// Cumulative cap across all `ScrapeAction::Wait` actions in one request so
+/// 128 × 60s waits cannot hold a `V8_PAGE_GATE` slot for hours.
+const MAX_TOTAL_WAIT_MS: u64 = 60_000;
+/// Per-evaluation V8 watchdog cap on the Firecrawl session path so a hostile
+/// page's infinite synchronous JS loop cannot permanently leak a `v8-page`
+/// thread or `V8_PAGE_GATE` permit.
+const SCRAPE_EVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Validate that a scrape target or action-triggered navigation URL uses an
 /// explicit `http:` or `https:` scheme — blocks `file://`, `data:`, `javascript:`,
@@ -212,14 +222,30 @@ impl std::fmt::Display for ScrapeTimeout {
 impl std::error::Error for ScrapeTimeout {}
 
 /// Start the clock for `req.timeout`. Taken here, before either path does
-/// any work, so the cap covers the whole scrape.
+/// any work, so the cap covers the whole scrape. Always bounded by
+/// `MAX_SCRAPE_TIMEOUT_MS` (defaulting to `DEFAULT_SCRAPE_TIMEOUT_MS` when
+/// omitted or zero) so a single scrape can never hold `V8_PAGE_GATE` forever.
 fn scrape_deadline(req: &ScrapeRequest) -> ScrapeDeadline {
-    req.timeout.filter(|ms| *ms > 0).map(|ms| {
-        (
-            tokio::time::Instant::now() + std::time::Duration::from_millis(u64::from(ms)),
-            u64::from(ms),
-        )
-    })
+    let ms = req
+        .timeout
+        .filter(|ms| *ms > 0)
+        .map(u64::from)
+        .unwrap_or(DEFAULT_SCRAPE_TIMEOUT_MS)
+        .min(MAX_SCRAPE_TIMEOUT_MS);
+    Some((
+        tokio::time::Instant::now() + std::time::Duration::from_millis(ms),
+        ms,
+    ))
+}
+
+fn eval_budget(deadline: ScrapeDeadline) -> std::time::Duration {
+    match deadline {
+        Some((at, _)) => at
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(SCRAPE_EVAL_TIMEOUT)
+            .max(std::time::Duration::from_millis(100)),
+        None => SCRAPE_EVAL_TIMEOUT,
+    }
 }
 
 /// Run `fut` under the request deadline. An expired future is dropped where
@@ -430,6 +456,12 @@ async fn scrape_with_session(
                     .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
             }
             page.goto(&url).await?;
+            let landed = page.url();
+            if !landed.is_empty() {
+                if let Err(e) = crate::robots::assert_allowed_walk(&landed, &[]).await {
+                    return Err(anyhow::anyhow!("robots disallowed: {e}"));
+                }
+            }
 
             // Auto-bypass Cloudflare Turnstile challenges, matching do_fetch —
             // otherwise the "Just a moment..." stub would be scraped as content.
@@ -438,6 +470,7 @@ async fn scrape_with_session(
             // Let JS settle after navigation before running actions.
             page.settle(wait_for_ms.max(2000)).await;
 
+            let mut total_wait_ms: u64 = 0;
             for action in &actions {
                 match action {
                     ScrapeAction::Click { selector } => {
@@ -447,18 +480,22 @@ async fn scrape_with_session(
                         // anchors, also goto the href so the chain continues on the
                         // target when the site relies on native navigation. JS
                         // navigations the click handler starts are drained next.
-                        let nav = page.evaluate(&format!(
+                        let nav = page.evaluate_with_timeout(&format!(
                             "(() => {{ const el = document.querySelector({sel}); if (!el) return ''; el.click(); if (el.tagName === 'A' && el.href) {{ const attr = el.getAttribute('href') || ''; if (el.href.startsWith('javascript:') || attr.startsWith('#')) return ''; return el.href; }} return ''; }})()",
                             sel = js_str(selector),
-                        ));
+                        ), eval_budget(deadline));
                         let mut navigated = false;
                         if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s)) {
-                            // A dead/timeout target must not abort the scrape —
-                            // log and continue with the current page state.
-                            if let Err(e) = page.goto(url).await {
-                                tracing::warn!("firecrawl click goto failed: {}", e);
-                            } else {
-                                navigated = true;
+                            if crate::rate::check_domain(url).is_ok()
+                                && crate::robots::assert_allowed(url).await.is_ok()
+                            {
+                                // A dead/timeout target must not abort the scrape —
+                                // log and continue with the current page state.
+                                if let Err(e) = page.goto(url).await {
+                                    tracing::warn!("firecrawl click goto failed: {}", e);
+                                } else {
+                                    navigated = true;
+                                }
                             }
                         }
                         // Drain any JS-initiated navigation from the click handler
@@ -470,23 +507,34 @@ async fn scrape_with_session(
                             navigated = true;
                         }
                         if navigated {
+                            let landed = page.url();
+                            if !landed.is_empty() {
+                                if let Err(e) = crate::robots::assert_allowed_walk(&landed, &[]).await {
+                                    return Err(anyhow::anyhow!("robots disallowed: {e}"));
+                                }
+                            }
                             // Let the target page's async render land before the
                             // next action runs (SPA routes render after load).
                             page.settle(1200).await;
                         }
                     }
                     ScrapeAction::Wait { milliseconds } => {
-                        // Caller-supplied (u32 ≈ 49 days): cap one wait at 60 s.
-                        let ms = u64::from(*milliseconds).min(60_000);
-                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                        // Caller-supplied (u32 ≈ 49 days): cap both single wait
+                        // and cumulative wait across all actions at 60 s.
+                        let remaining_wait = MAX_TOTAL_WAIT_MS.saturating_sub(total_wait_ms);
+                        let ms = u64::from(*milliseconds).min(remaining_wait);
+                        if ms > 0 {
+                            total_wait_ms = total_wait_ms.saturating_add(ms);
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                        }
                     }
                     ScrapeAction::WriteText { text, selector } => {
                         if let Some(sel) = selector {
-                            page.evaluate(&format!(
+                            page.evaluate_with_timeout(&format!(
                                 "(() => {{ const el = document.querySelector({sel}); if (!el) return false; el.focus(); const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')?.set || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value')?.set; if (setter) setter.call(el, {text}); else el.value = {text}; el.dispatchEvent(new Event('input',{{bubbles:true}})); el.dispatchEvent(new Event('change',{{bubbles:true}})); return true; }})()",
                                 sel = js_str(sel),
                                 text = js_str(text),
-                            ));
+                            ), eval_budget(deadline));
                         }
                     }
                     ScrapeAction::PressKey { key } => {
@@ -501,21 +549,25 @@ async fn scrape_with_session(
                         // controls, checkbox/radio only when checked, <select
                         // multiple> appends every selected option's value.
                         let submit = if key.eq_ignore_ascii_case("enter") { "true" } else { "false" };
-                        let nav = page.evaluate(&format!(
+                        let nav = page.evaluate_with_timeout(&format!(
                             "(() => {{ const el = document.activeElement; if (!el) return ''; const opts = {{ key: {key}, code: {code}, keyCode: {key_code}, which: {key_code}, bubbles: true }}; el.dispatchEvent(new KeyboardEvent('keydown', opts)); el.dispatchEvent(new KeyboardEvent('keypress', opts)); el.dispatchEvent(new KeyboardEvent('keyup', opts)); if ({submit}) {{ const form = el.form; if (form && !(form.method && form.method.toLowerCase() === 'post')) {{ try {{ const u = new URL(form.action || window.location.href, window.location.href); for (const c of form.elements) {{ if (!c.name || c.disabled) continue; const t = c.type; if (t === 'submit' || t === 'button' || t === 'image' || t === 'file' || t === 'reset') continue; if (t === 'checkbox' || t === 'radio') {{ if (c.checked) u.searchParams.append(c.name, c.value || 'on'); continue; }} if (t === 'select-multiple') {{ for (const o of c.selectedOptions) u.searchParams.append(c.name, o.value); continue; }} u.searchParams.append(c.name, c.value !== undefined ? c.value : ''); }} return u.toString(); }} catch (e) {{ return ''; }} }} }} return ''; }})()",
                             key = js_str(key),
                             code = js_str(&code),
                             key_code = key_code,
                             submit = submit,
-                        ));
+                        ), eval_budget(deadline));
                         let mut navigated = false;
                         if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s)) {
-                            // A dead/timeout target must not abort the scrape —
-                            // log and continue with the current page state.
-                            if let Err(e) = page.goto(url).await {
-                                tracing::warn!("firecrawl pressKey goto failed: {}", e);
-                            } else {
-                                navigated = true;
+                            if crate::rate::check_domain(url).is_ok()
+                                && crate::robots::assert_allowed(url).await.is_ok()
+                            {
+                                // A dead/timeout target must not abort the scrape —
+                                // log and continue with the current page state.
+                                if let Err(e) = page.goto(url).await {
+                                    tracing::warn!("firecrawl pressKey goto failed: {}", e);
+                                } else {
+                                    navigated = true;
+                                }
                             }
                         }
                         // Drain a navigation the site's own key handler started
@@ -526,6 +578,12 @@ async fn scrape_with_session(
                             navigated = true;
                         }
                         if navigated {
+                            let landed = page.url();
+                            if !landed.is_empty() {
+                                if let Err(e) = crate::robots::assert_allowed_walk(&landed, &[]).await {
+                                    return Err(anyhow::anyhow!("robots disallowed: {e}"));
+                                }
+                            }
                             page.settle(1200).await;
                         }
                     }
@@ -542,24 +600,37 @@ async fn scrape_with_session(
             page.settle(1500).await;
 
             let final_url = page.url();
+            if !final_url.is_empty() {
+                if let Err(e) = crate::robots::assert_allowed_walk(&final_url, &[]).await {
+                    return Err(anyhow::anyhow!("robots disallowed: {e}"));
+                }
+            }
             let title = page
-                .evaluate(
+                .evaluate_with_timeout(
                     "(document.title||'').trim()\
                      || ((document.querySelector('meta[property=\"og:title\"],meta[name=\"twitter:title\"]')||{}).content||'').trim()\
                      || ((document.querySelector('h1,#activity-name,.article-title')||{}).textContent||'').trim()\
                      || ''",
+                    eval_budget(deadline),
                 )
                 .as_str()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let full_html = page.content();
+            let full_html = page
+                .evaluate_with_timeout(
+                    "document.documentElement ? document.documentElement.outerHTML : ''",
+                    eval_budget(deadline),
+                )
+                .as_str()
+                .unwrap_or("")
+                .to_string();
 
             let html = match &selector {
                 Some(sel) => page
-                    .evaluate(&format!(
-                        "(() => {{ const el = document.querySelector({sel}); return el ? el.outerHTML : document.documentElement.outerHTML; }})()",
+                    .evaluate_with_timeout(&format!(
+                        "(() => {{ const el = document.querySelector({sel}); return el ? el.outerHTML : (document.documentElement ? document.documentElement.outerHTML : ''); }})()",
                         sel = js_str(sel),
-                    ))
+                    ), eval_budget(deadline))
                     .as_str()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| full_html.clone()),
@@ -860,16 +931,22 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_zero_timeout_is_no_cap() {
+    fn missing_or_zero_timeout_uses_bounded_default() {
         let req: ScrapeRequest = serde_json::from_value(serde_json::json!({
             "url": "http://example.com/",
             "timeout": 0,
         }))
         .unwrap();
-        assert!(scrape_deadline(&req).is_none());
+        assert_eq!(
+            scrape_deadline(&req).map(|(_, ms)| ms),
+            Some(DEFAULT_SCRAPE_TIMEOUT_MS)
+        );
         let req: ScrapeRequest =
             serde_json::from_value(serde_json::json!({ "url": "http://example.com/" })).unwrap();
-        assert!(scrape_deadline(&req).is_none());
+        assert_eq!(
+            scrape_deadline(&req).map(|(_, ms)| ms),
+            Some(DEFAULT_SCRAPE_TIMEOUT_MS)
+        );
     }
 
     /// Fields this face has no counterpart for keep parsing — a Firecrawl
@@ -910,6 +987,36 @@ mod tests {
         assert_eq!(
             extract_description(html_rev).as_deref(),
             Some("Leading Content")
+        );
+    }
+
+    #[test]
+    fn round60_scrape_deadline_is_always_bounded() {
+        let base_req = |timeout: Option<u32>| ScrapeRequest {
+            url: "https://example.com/".to_string(),
+            formats: vec!["markdown".to_string()],
+            wait_for: None,
+            timeout,
+            actions: vec![],
+            selector: None,
+            tls_fingerprint: None,
+            screenshot_full_page: true,
+        };
+        assert_eq!(
+            scrape_deadline(&base_req(None)).map(|(_, ms)| ms),
+            Some(DEFAULT_SCRAPE_TIMEOUT_MS)
+        );
+        assert_eq!(
+            scrape_deadline(&base_req(Some(0))).map(|(_, ms)| ms),
+            Some(DEFAULT_SCRAPE_TIMEOUT_MS)
+        );
+        assert_eq!(
+            scrape_deadline(&base_req(Some(u32::MAX))).map(|(_, ms)| ms),
+            Some(MAX_SCRAPE_TIMEOUT_MS)
+        );
+        assert_eq!(
+            scrape_deadline(&base_req(Some(5_000))).map(|(_, ms)| ms),
+            Some(5_000)
         );
     }
 }

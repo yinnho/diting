@@ -21,9 +21,15 @@ pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
     let mut body: Option<String> = None;
     let mut footnotes: Option<String> = None;
     let mut endnotes: Option<String> = None;
+    let mut body_attempts = 0usize;
+    let mut footnotes_attempts = 0usize;
+    let mut endnotes_attempts = 0usize;
+    let mut total_work_bytes: u64 = 0;
+    const MAX_DOCX_TOTAL_WORK_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_SLOT_ATTEMPTS: usize = 8;
     let mut pos = 0;
     while let Some(at) = find(bytes, pos, b"PK\x03\x04") {
-        if at + 30 > bytes.len() {
+        if total_work_bytes >= MAX_DOCX_TOTAL_WORK_BYTES || at + 30 > bytes.len() {
             break;
         }
         let h = &bytes[at..];
@@ -37,34 +43,52 @@ pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
         }
         let name = &bytes[at + 30..name_end];
         let data_start = name_end.saturating_add(extralen);
-        pos = data_start.max(at + 4);
-        let slot = if name.ends_with(b"word/document.xml") || name.ends_with(b"word/document2.xml")
-        {
-            &mut body
-        } else if name.ends_with(b"word/footnotes.xml") {
-            &mut footnotes
-        } else if name.ends_with(b"word/endnotes.xml") {
-            &mut endnotes
+        let raw = &bytes[data_start.min(bytes.len())..];
+        // Advance past the compressed payload when `csize` fits in the remaining
+        // buffer so back-to-back overlapping headers cannot force O(N^2) re-scans.
+        pos = if csize > 0 && csize <= raw.len() {
+            data_start.saturating_add(csize).max(at + 4)
         } else {
-            continue;
+            data_start.max(at + 4)
         };
-        if slot.is_some() {
+        let (slot, attempts) =
+            if name.ends_with(b"word/document.xml") || name.ends_with(b"word/document2.xml") {
+                (&mut body, &mut body_attempts)
+            } else if name.ends_with(b"word/footnotes.xml") {
+                (&mut footnotes, &mut footnotes_attempts)
+            } else if name.ends_with(b"word/endnotes.xml") {
+                (&mut endnotes, &mut endnotes_attempts)
+            } else {
+                continue;
+            };
+        if slot.is_some() || *attempts >= MAX_SLOT_ATTEMPTS {
             continue;
         }
-        let raw = &bytes[data_start.min(bytes.len())..];
-        let max_stored = MAX_DOCX_INFLATE_BYTES as usize;
+        *attempts += 1;
+        let remaining_budget = MAX_DOCX_TOTAL_WORK_BYTES.saturating_sub(total_work_bytes);
+        let entry_cap = MAX_DOCX_INFLATE_BYTES.min(remaining_budget);
+        if entry_cap == 0 {
+            break;
+        }
+        let max_stored = entry_cap as usize;
         let xml: Vec<u8> = if csize > 0 && csize <= raw.len() {
             match method {
                 0 => {
                     if csize > max_stored {
+                        total_work_bytes = total_work_bytes.saturating_add(entry_cap);
                         continue;
                     }
+                    total_work_bytes = total_work_bytes.saturating_add(csize as u64);
                     raw[..csize].to_vec()
                 }
-                _ => match raw_inflate(&raw[..csize]) {
-                    Some(v) => v,
-                    None => continue,
-                },
+                _ => {
+                    let (res, used) = raw_inflate_budgeted(&raw[..csize], entry_cap);
+                    total_work_bytes = total_work_bytes.saturating_add(used);
+                    match res {
+                        Some(v) => v,
+                        None => continue,
+                    }
+                }
             }
         } else {
             // Sizes zeroed (streamed zip): try to the next entry marker.
@@ -74,14 +98,20 @@ pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
             match method {
                 0 => {
                     if end > max_stored {
+                        total_work_bytes = total_work_bytes.saturating_add(entry_cap);
                         continue;
                     }
+                    total_work_bytes = total_work_bytes.saturating_add(end as u64);
                     raw[..end].to_vec()
                 }
-                _ => match raw_inflate(&raw[..end]) {
-                    Some(v) => v,
-                    None => continue,
-                },
+                _ => {
+                    let (res, used) = raw_inflate_budgeted(&raw[..end], entry_cap);
+                    total_work_bytes = total_work_bytes.saturating_add(used);
+                    match res {
+                        Some(v) => v,
+                        None => continue,
+                    }
+                }
             }
         };
         let text = docx_xml_text(&xml);
@@ -101,17 +131,24 @@ pub fn docx_to_text(bytes: &[u8]) -> Option<String> {
 /// cannot OOM the server during `/fetch` text extraction.
 const MAX_DOCX_INFLATE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Raw DEFLATE (zip's method 8 — no zlib wrapper).
-fn raw_inflate(raw: &[u8]) -> Option<Vec<u8>> {
+/// Raw DEFLATE (zip's method 8 — no zlib wrapper), returning both the inflated
+/// buffer (when within `cap`) and the bytes actually decompressed so callers
+/// can charge failed zip-bomb attempts against the cumulative file budget.
+fn raw_inflate_budgeted(raw: &[u8], cap: u64) -> (Option<Vec<u8>>, u64) {
     let mut out = Vec::new();
-    let n = flate2::read::DeflateDecoder::new(raw)
-        .take(MAX_DOCX_INFLATE_BYTES + 1)
+    match flate2::read::DeflateDecoder::new(raw)
+        .take(cap.saturating_add(1))
         .read_to_end(&mut out)
-        .ok()?;
-    if out.is_empty() || (n as u64) > MAX_DOCX_INFLATE_BYTES {
-        None
-    } else {
-        Some(out)
+    {
+        Ok(n) => {
+            let used = n as u64;
+            if out.is_empty() || used > cap {
+                (None, used)
+            } else {
+                (Some(out), used)
+            }
+        }
+        Err(_) => (None, out.len() as u64),
     }
 }
 
@@ -164,6 +201,8 @@ fn docx_xml_text(xml: &[u8]) -> String {
 }
 
 fn xml_unescape(s: &str) -> String {
+    // Longest valid XML entity here is `&#x10FFFF;` (8 bytes between `&` and `;`).
+    const MAX_ENTITY_BYTES: usize = 16;
     if !s.contains('&') {
         return s.to_string();
     }
@@ -172,9 +211,16 @@ fn xml_unescape(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        let Some(semi) = after.find(';') else {
-            out.push_str(&rest[amp..]);
-            return out;
+        let mut scan_end = after.len().min(MAX_ENTITY_BYTES);
+        while scan_end > 0 && !after.is_char_boundary(scan_end) {
+            scan_end -= 1;
+        }
+        let window = &after[..scan_end];
+        let semi = window.find(';').filter(|&pos| !window[..pos].contains('&'));
+        let Some(semi) = semi else {
+            out.push('&');
+            rest = after;
+            continue;
         };
         let ent = &after[..semi];
         let decoded: Option<char> = match ent {
@@ -229,6 +275,43 @@ mod tests {
         assert_eq!(
             xml_unescape("it&#39;s &#x2014; &amp;lt;ok&gt; &unknown;"),
             "it's \u{2014} &lt;ok> &unknown;"
+        );
+    }
+
+    #[test]
+    fn round60_docx_xml_unescape_linear_and_overlapping_zip_bounded() {
+        // 1. Repeated `&` followed by a distant `;` must run in linear time.
+        let evil = format!("{};", "&".repeat(100_000));
+        let start = std::time::Instant::now();
+        let out = xml_unescape(&evil);
+        assert_eq!(out.len(), evil.len());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "xml_unescape took {:?}",
+            start.elapsed()
+        );
+
+        // 2. Overlapping stored PK\x03\x04 headers pointing at empty XML must stop fast.
+        let mut fake_zip = Vec::new();
+        let name = b"word/document.xml";
+        for _ in 0..500 {
+            fake_zip.extend_from_slice(b"PK\x03\x04");
+            fake_zip.extend_from_slice(&[20, 0, 0, 0]);
+            fake_zip.extend_from_slice(&0u16.to_le_bytes()); // stored
+            fake_zip.extend_from_slice(&[0; 8]);
+            fake_zip.extend_from_slice(&(64 * 1024u32).to_le_bytes()); // csize overlapping tail
+            fake_zip.extend_from_slice(&(64 * 1024u32).to_le_bytes());
+            fake_zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            fake_zip.extend_from_slice(&0u16.to_le_bytes());
+            fake_zip.extend_from_slice(name);
+        }
+        fake_zip.extend_from_slice(&vec![b' '; 64 * 1024]);
+        let start2 = std::time::Instant::now();
+        assert!(docx_to_text(&fake_zip).is_none());
+        assert!(
+            start2.elapsed() < std::time::Duration::from_secs(1),
+            "docx_to_text took {:?}",
+            start2.elapsed()
         );
     }
 }

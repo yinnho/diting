@@ -15,7 +15,7 @@ mod doc_intercept;
 pub(crate) mod metadata;
 mod observer;
 pub mod policy;
-mod routing;
+pub(crate) mod routing;
 mod shared_pool;
 mod ssrf;
 mod stealth;
@@ -709,7 +709,8 @@ impl HttpClient {
 
         let mut method = initial_method;
         let mut body = initial_body;
-        let is_plain_get = method == Method::GET && body.is_none();
+        let has_url_userinfo = !url.username().is_empty() || url.password().is_some();
+        let is_plain_get = method == Method::GET && body.is_none() && !has_url_userinfo;
         let can_use_cache = is_plain_get && callbacks.and_then(|c| c.intercept_tx()).is_none();
         if let Some(resp) =
             crate::pipeline::maybe_block_tracker(self.block_trackers, url, resource_type)
@@ -1269,7 +1270,16 @@ impl HttpClient {
                 from_cache: false,
                 via_proxy: actual_via_proxy,
             };
-            if is_plain_get {
+            let final_has_userinfo =
+                !response.url.username().is_empty() || response.url.password().is_some();
+            if can_use_cache
+                && method == Method::GET
+                && body.is_none()
+                && body_override.is_none()
+                && response.redirected_from.is_empty()
+                && response.url == *url
+                && !final_has_userinfo
+            {
                 self.cache_store(
                     url.as_str(),
                     Some(&response.request_headers),

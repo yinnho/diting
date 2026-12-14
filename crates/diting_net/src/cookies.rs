@@ -17,8 +17,13 @@ pub const MAX_COOKIE_LIFETIME_SECS: u64 = 400 * 86_400;
 /// cookie-jar OOM bombs while keeping headroom above Chromium's 4096 B limit
 /// for real-world SSO tokens).
 const MAX_COOKIE_PAIR_BYTES: usize = 16 * 1024;
-/// Per-domain and jar-wide cookie count ceilings (RFC 6265 §6.1 / Chromium
-/// eviction posture: expired first, then oldest `creation_seq`).
+/// Practical byte cap on cookie `Path` and trace `request_url` to stop
+/// multi-MB path/URL allocations from bypassing `MAX_COOKIE_PAIR_BYTES`.
+const MAX_COOKIE_PATH_BYTES: usize = 4096;
+const MAX_TRACE_URL_BYTES: usize = 2048;
+/// Per-registrable-site and jar-wide cookie count ceilings (RFC 6265 §6.1 /
+/// RFC 6265bis §5.7: expired first, then non-Secure before Secure, then oldest
+/// `creation_seq`).
 const MAX_COOKIES_PER_DOMAIN: usize = 256;
 const MAX_TOTAL_COOKIES: usize = 4096;
 
@@ -27,18 +32,48 @@ fn evict_jar_to_caps(cookies: &mut HashMap<String, DomainCookies>, target_domain
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    if let Some(dc) = cookies.get_mut(target_domain) {
-        if dc.len() > MAX_COOKIES_PER_DOMAIN {
-            dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
-            while dc.len() > MAX_COOKIES_PER_DOMAIN {
-                let Some(oldest) = dc
-                    .iter()
-                    .min_by_key(|(_, e)| e.creation_seq)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                dc.remove(&oldest);
+    let target_site = crate::site::registrable_domain(target_domain);
+    let site_count: usize = cookies
+        .iter()
+        .filter(|(dom, _)| crate::site::registrable_domain(dom) == target_site)
+        .map(|(_, dc)| dc.len())
+        .sum();
+    if site_count > MAX_COOKIES_PER_DOMAIN {
+        cookies.retain(|dom, dc| {
+            if crate::site::registrable_domain(dom) == target_site {
+                dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
+            }
+            !dc.is_empty()
+        });
+        let mut site_after: usize = cookies
+            .iter()
+            .filter(|(dom, _)| crate::site::registrable_domain(dom) == target_site)
+            .map(|(_, dc)| dc.len())
+            .sum();
+        while site_after > MAX_COOKIES_PER_DOMAIN {
+            // RFC 6265bis §5.7: evict non-Secure cookies before Secure cookies
+            // so plain-HTTP floods cannot evict HTTPS session cookies.
+            let victim = cookies
+                .iter()
+                .filter(|(dom, _)| crate::site::registrable_domain(dom) == target_site)
+                .flat_map(|(dom, dc)| {
+                    dc.iter()
+                        .map(move |(k, e)| (dom, k, (e.secure, e.creation_seq)))
+                })
+                .min_by_key(|(_, _, prio)| *prio)
+                .map(|(dom, k, _)| (dom.clone(), k.clone()));
+            let Some((dom, key)) = victim else {
+                break;
+            };
+            if let Some(dc) = cookies.get_mut(&dom) {
+                if dc.remove(&key).is_some() {
+                    site_after = site_after.saturating_sub(1);
+                }
+                if dc.is_empty() {
+                    cookies.remove(&dom);
+                }
+            } else {
+                break;
             }
         }
     }
@@ -52,8 +87,11 @@ fn evict_jar_to_caps(cookies: &mut HashMap<String, DomainCookies>, target_domain
         while total_after > MAX_TOTAL_COOKIES {
             let victim = cookies
                 .iter()
-                .flat_map(|(dom, dc)| dc.iter().map(move |(k, e)| (dom, k, e.creation_seq)))
-                .min_by_key(|(_, _, seq)| *seq)
+                .flat_map(|(dom, dc)| {
+                    dc.iter()
+                        .map(move |(k, e)| (dom, k, (e.secure, e.creation_seq)))
+                })
+                .min_by_key(|(_, _, prio)| *prio)
                 .map(|(dom, k, _)| (dom.clone(), k.clone()));
             let Some((dom, key)) = victim else {
                 break;
@@ -70,6 +108,46 @@ fn evict_jar_to_caps(cookies: &mut HashMap<String, DomainCookies>, target_domain
             }
         }
     }
+}
+
+/// RFC 6265bis §5.7 ("Leave Secure Cookies Alone"): an untrustworthy (plain
+/// HTTP) origin must not overwrite or delete an existing unexpired `Secure`
+/// cookie with the same name whose domain and path match the incoming write.
+fn has_conflicting_secure_cookie(
+    cookies: &HashMap<String, DomainCookies>,
+    request_host: &str,
+    target_domain: &str,
+    name: &str,
+    path: &str,
+    now: u64,
+) -> bool {
+    if cookies
+        .get(target_domain)
+        .and_then(|dc| dc.get(&(name.to_string(), path.to_string())))
+        .is_some_and(|e| e.secure && e.expires.is_none_or(|exp| exp > now))
+    {
+        return true;
+    }
+    for (dom, dc) in cookies.iter() {
+        if !domain_matches(request_host, dom) && !domain_matches(target_domain, dom) {
+            continue;
+        }
+        for entry in dc.values() {
+            if !entry.secure || entry.name != name {
+                continue;
+            }
+            if entry.expires.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            if entry.host_only && !request_host.eq_ignore_ascii_case(dom) {
+                continue;
+            }
+            if path_matches(path, &entry.path) || path_matches(&entry.path, path) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Cookies scoped to one domain, keyed by the (name, path) pair — RFC 6265
@@ -216,10 +294,19 @@ impl CookieJar {
         if trace.len() == COOKIE_TRACE_CAP {
             trace.pop_front();
         }
+        let bounded_url = if request_url.len() > MAX_TRACE_URL_BYTES {
+            let mut cut = MAX_TRACE_URL_BYTES;
+            while cut > 0 && !request_url.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            request_url[..cut].to_string()
+        } else {
+            request_url.to_string()
+        };
         trace.push_back(CookieTraceEntry {
             ts_ms,
             source,
-            request_url: request_url.to_string(),
+            request_url: bounded_url,
             name: entry.name.clone(),
             domain: entry.domain.clone(),
             path: entry.path.clone(),
@@ -340,7 +427,10 @@ impl CookieJar {
                 }
             }
         }
-        if has_cookie_ctl(&path) {
+        if has_cookie_ctl(&path) || path.len() > MAX_COOKIE_PATH_BYTES {
+            return;
+        }
+        if has_cookie_ctl(&path) || path.len() > MAX_COOKIE_PATH_BYTES {
             return;
         }
         // RFC 6265 §5.3 step 3: Max-Age takes strict precedence over Expires
@@ -379,32 +469,39 @@ impl CookieJar {
         // the gate sits before the prefix check and the delete branch.
         // Loopback HTTP IS trustworthy, so local dev servers keep working
         // (obscura#1107).
-        if secure && !is_trustworthy_origin(url) {
+        let trustworthy = is_trustworthy_origin(url);
+        if secure && !trustworthy {
             return;
         }
 
         // Reject before storage AND before the expiry-delete branch below —
         // a prefix-violating cookie is ignored entirely, so it must not even
         // serve as a deletion of a previously-valid same-name cookie.
-        if !cookie_prefix_ok(
-            &name,
-            secure,
-            is_trustworthy_origin(url),
-            host_only,
-            path_attr.as_deref(),
-        ) {
+        if !cookie_prefix_ok(&name, secure, trustworthy, host_only, path_attr.as_deref()) {
             return;
         }
 
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         if let Some(exp) = expires {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
             if exp <= now {
                 // An expired Set-Cookie is a deletion of the matching
                 // (name, path) entry, not a no-op.
                 let mut cookies = self.jar_write();
+                if !trustworthy
+                    && has_conflicting_secure_cookie(
+                        &cookies,
+                        &request_host,
+                        &domain,
+                        &name,
+                        &path,
+                        now,
+                    )
+                {
+                    return;
+                }
                 if let Some(domain_cookies) = cookies.get_mut(&domain) {
                     domain_cookies.remove(&(name.clone(), path.clone()));
                     if domain_cookies.is_empty() {
@@ -450,6 +547,18 @@ impl CookieJar {
 
         {
             let mut cookies = self.jar_write();
+            if !trustworthy
+                && has_conflicting_secure_cookie(
+                    &cookies,
+                    &request_host,
+                    &domain,
+                    &name,
+                    &path,
+                    now,
+                )
+            {
+                return;
+            }
             let dc = cookies.entry(domain.clone()).or_default();
             let key = (name.clone(), path.clone());
             // RFC 6265 §5.3 step 11.3: updating an existing cookie preserves
@@ -594,6 +703,7 @@ impl CookieJar {
                     same_site: entry.same_site.clone(),
                     expires: entry.expires.map(|e| e as i64),
                     expires_f64: entry.expires_f64,
+                    host_only: Some(entry.host_only),
                 });
             }
         }
@@ -644,6 +754,7 @@ impl CookieJar {
                         same_site: entry.same_site.clone(),
                         expires: entry.expires.map(|e| e as i64),
                         expires_f64: entry.expires_f64,
+                        host_only: Some(entry.host_only),
                     },
                     blocked,
                 ));
@@ -707,16 +818,31 @@ impl CookieJar {
         {
             let mut jar = self.jar_write();
             for cookie in cookies {
-                if cookie.domain.is_empty()
+                let norm_domain = cookie
+                    .domain
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                if norm_domain.is_empty()
+                    || crate::site::is_known_public_suffix(&norm_domain)
                     || (cookie.name.is_empty() && cookie.value.is_empty())
                     || cookie.name.len().saturating_add(cookie.value.len()) > MAX_COOKIE_PAIR_BYTES
+                    || cookie.path.len() > MAX_COOKIE_PATH_BYTES
                     || has_cookie_ctl(&cookie.name)
                     || has_cookie_ctl(&cookie.value)
                     || has_cookie_ctl(&cookie.path)
-                    || has_cookie_ctl(&cookie.domain)
+                    || has_cookie_ctl(&norm_domain)
+                    || cookie.name.contains(';')
+                    || cookie.name.contains('=')
+                    || cookie.value.contains(';')
+                    || cookie.path.contains(';')
+                    || norm_domain.contains(';')
                 {
                     continue;
                 }
+                let host_only = cookie
+                    .host_only
+                    .unwrap_or_else(|| cookie.name.starts_with("__Host-"));
                 let same_site = if cookie.same_site.is_empty() {
                     DEFAULT_SAME_SITE.to_string()
                 } else {
@@ -740,11 +866,11 @@ impl CookieJar {
                     },
                 };
                 let prev_seq = jar
-                    .get(&cookie.domain)
+                    .get(&norm_domain)
                     .and_then(|dc| dc.get(&(cookie.name.clone(), cookie.path.clone())))
                     .map(|e| e.creation_seq)
                     .filter(|&seq| seq != 0);
-                if let Some(domain_cookies) = jar.get_mut(&cookie.domain) {
+                if let Some(domain_cookies) = jar.get_mut(&norm_domain) {
                     domain_cookies.retain(|_key, entry| {
                         entry.name != cookie.name || entry.path != cookie.path
                     });
@@ -753,8 +879,8 @@ impl CookieJar {
                     name: cookie.name.clone(),
                     value: cookie.value,
                     path: cookie.path.clone(),
-                    domain: cookie.domain.clone(),
-                    host_only: false,
+                    domain: norm_domain.clone(),
+                    host_only,
                     secure: cookie.secure,
                     http_only: cookie.http_only,
                     expires,
@@ -762,10 +888,10 @@ impl CookieJar {
                     same_site,
                     creation_seq: prev_seq.unwrap_or_else(|| self.alloc_creation_seq()),
                 };
-                jar.entry(cookie.domain.clone())
+                jar.entry(norm_domain.clone())
                     .or_default()
                     .insert((cookie.name.clone(), cookie.path.clone()), entry.clone());
-                evict_jar_to_caps(&mut jar, &cookie.domain);
+                evict_jar_to_caps(&mut jar, &norm_domain);
                 seeded.push(entry);
             }
         }
@@ -887,7 +1013,7 @@ impl CookieJar {
                 }
             }
         }
-        if has_cookie_ctl(&path) {
+        if has_cookie_ctl(&path) || path.len() > MAX_COOKIE_PATH_BYTES {
             return;
         }
         let now_cap = std::time::SystemTime::now()
@@ -911,19 +1037,14 @@ impl CookieJar {
         // Same write-side trust gate as the HTTP path: document.cookie
         // cannot store a Secure cookie from a plain-HTTP public page
         // (loopback excepted, obscura#1107).
-        if secure && !is_trustworthy_origin(url) {
+        let trustworthy = is_trustworthy_origin(url);
+        if secure && !trustworthy {
             return;
         }
 
         // Same prefix rules on the document.cookie write path (#67) —
         // otherwise page JS could just mint a __Host- cookie itself.
-        if !cookie_prefix_ok(
-            &name,
-            secure,
-            is_trustworthy_origin(url),
-            host_only,
-            path_attr.as_deref(),
-        ) {
+        if !cookie_prefix_ok(&name, secure, trustworthy, host_only, path_attr.as_deref()) {
             return;
         }
 
@@ -934,17 +1055,29 @@ impl CookieJar {
         // below, which would otherwise let page JS evict a server-set
         // HttpOnly session cookie. Like every document.cookie failure, the
         // write is a silent no-op, never an exception.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         if let Some(exp) = expires {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
             if exp <= now {
                 let mut cookies = self.jar_write();
                 if cookies
                     .get(&domain)
                     .and_then(|dc| dc.get(&(name.clone(), path.clone())))
                     .is_some_and(|e| e.http_only)
+                {
+                    return;
+                }
+                if !trustworthy
+                    && has_conflicting_secure_cookie(
+                        &cookies,
+                        &request_host,
+                        &domain,
+                        &name,
+                        &path,
+                        now,
+                    )
                 {
                     return;
                 }
@@ -993,6 +1126,18 @@ impl CookieJar {
 
         {
             let mut cookies = self.jar_write();
+            if !trustworthy
+                && has_conflicting_secure_cookie(
+                    &cookies,
+                    &request_host,
+                    &domain,
+                    &name,
+                    &path,
+                    now,
+                )
+            {
+                return;
+            }
             let key = (name.clone(), path.clone());
             let existing_seq = match cookies.get(&domain).and_then(|dc| dc.get(&key)) {
                 Some(existing) if existing.http_only => return,
@@ -1066,6 +1211,7 @@ impl CookieJar {
                     same_site: entry.same_site.clone(),
                     expires: entry.expires.map(|e| e as i64),
                     expires_f64: entry.expires_f64,
+                    host_only: Some(entry.host_only),
                 });
             }
         }
@@ -1143,6 +1289,8 @@ pub struct CookieInfo {
     pub expires: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_f64: Option<f64>,
+    #[serde(default, rename = "hostOnly", skip_serializing_if = "Option::is_none")]
+    pub host_only: Option<bool>,
 }
 
 impl CookieInfo {

@@ -13,7 +13,15 @@ use std::sync::Arc;
 /// `http_fetch`'s proxy decision instead of the browser's because the bytes
 /// are the same origin the navigation just reached; no rate re-check (the
 /// navigation already counted this request).
-pub(super) async fn binary_document_text(url: &str, use_proxy: bool) -> Option<String> {
+pub(super) async fn binary_document_text(
+    url: &str,
+    use_proxy: bool,
+    timeout: std::time::Duration,
+    check_robots: bool,
+) -> Option<String> {
+    if timeout.is_zero() {
+        return None;
+    }
     let parsed = url::Url::parse(url).ok()?;
     let proxy = if use_proxy {
         crate::config::proxy_from_env()
@@ -24,7 +32,23 @@ pub(super) async fn binary_document_text(url: &str, use_proxy: bool) -> Option<S
     let mut client =
         diting::diting_net::HttpClient::with_full_options(jar, proxy.as_deref(), false);
     client.emulate_chrome = true;
-    let resp = client.fetch(&parsed).await.ok()?;
+    let resp = tokio::time::timeout(timeout, client.fetch(&parsed))
+        .await
+        .ok()?
+        .ok()?;
+    if check_robots {
+        let hops: Vec<String> = resp
+            .redirected_from
+            .iter()
+            .map(|u| u.as_str().to_string())
+            .collect();
+        if crate::robots::assert_allowed_walk(resp.url.as_str(), &hops)
+            .await
+            .is_err()
+        {
+            return None;
+        }
+    }
     if resp.status != 200 {
         return None;
     }
@@ -103,14 +127,16 @@ pub(super) async fn embedded_documents_text(
     if started.elapsed().as_millis() as u64 >= EMBED_DOC_DEADLINE_MS {
         return None;
     }
-    let urls: Vec<String> =
-        serde_json::from_str(page.evaluate(EMBEDDED_DOC_PROBE_JS).as_str()?).ok()?;
+    let probe_val =
+        page.evaluate_with_timeout(EMBEDDED_DOC_PROBE_JS, std::time::Duration::from_secs(5));
+    let urls: Vec<String> = serde_json::from_str(probe_val.as_str()?).ok()?;
     let mut parts: Vec<String> = Vec::new();
     let mut attempts = 0usize;
     for url in urls {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         if parts.len() >= EMBED_DOC_MAX
             || attempts >= EMBED_DOC_MAX_ATTEMPTS
-            || started.elapsed().as_millis() as u64 > EMBED_DOC_DEADLINE_MS
+            || elapsed_ms >= EMBED_DOC_DEADLINE_MS
         {
             break;
         }
@@ -134,8 +160,18 @@ pub(super) async fn embedded_documents_text(
         {
             continue;
         }
+        // DOM-controlled embedded URLs may point cross-origin; enforce both
+        // per-domain rate limits and robots.txt before fetching.
+        if crate::rate::check_domain(&url).is_err()
+            || crate::robots::assert_allowed(&url).await.is_err()
+        {
+            continue;
+        }
         attempts += 1;
-        if let Some(text) = binary_document_text(&url, req.use_proxy).await {
+        let remaining = std::time::Duration::from_millis(
+            EMBED_DOC_DEADLINE_MS.saturating_sub(started.elapsed().as_millis() as u64),
+        );
+        if let Some(text) = binary_document_text(&url, req.use_proxy, remaining, true).await {
             tracing::info!(
                 url = %url,
                 chars = text.len(),

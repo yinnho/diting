@@ -12,7 +12,7 @@ use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -26,6 +26,25 @@ use super::manifest::{
 pub const HDR_PLUGIN_TOKEN: &str = "x-diting-plugin-token";
 pub const HDR_HOST_TOKEN: &str = "x-diting-host-token";
 pub const HDR_BYPASS_PLUGIN: &str = "x-diting-bypass-plugin";
+
+pub(super) const SAFE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "USER",
+    "LOGNAME",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "RUST_LOG",
+    "NO_COLOR",
+];
 
 const MAX_RESTARTS_WINDOW_SECS: u64 = 60;
 const MAX_RESTARTS_IN_WINDOW: usize = 3;
@@ -286,7 +305,52 @@ impl PluginManager {
 
         let _ = std::fs::create_dir_all(&slot.data_dir);
 
+        // Re-verify local binary containment and digest at spawn time to close
+        // TOCTOU symlink/binary-swap windows on OnDemand/restart launches.
+        if slot.spec.command_is_local {
+            if !super::manifest::path_stays_within_dir(&slot.spec.dir, &slot.spec.resolved_command)
+            {
+                let msg = format!(
+                    "plugin '{}': command '{}' escaped plugin directory before spawn",
+                    slot.spec.manifest.id,
+                    slot.spec.resolved_command.display()
+                );
+                *slot.last_error.lock().await = Some(msg.clone());
+                return Err(msg);
+            }
+            if let Some(ref expected_hex) = slot.spec.binary_sha256_full {
+                match super::manifest::sha256_regular_hex(&slot.spec.resolved_command) {
+                    Ok(actual) if actual == *expected_hex => {}
+                    Ok(_) => {
+                        let msg = format!(
+                            "plugin '{}': binary digest changed since discovery",
+                            slot.spec.manifest.id
+                        );
+                        *slot.last_error.lock().await = Some(msg.clone());
+                        return Err(msg);
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "plugin '{}': failed to verify binary before spawn: {e}",
+                            slot.spec.manifest.id
+                        );
+                        *slot.last_error.lock().await = Some(msg.clone());
+                        return Err(msg);
+                    }
+                }
+            }
+        }
+
+        // Clear the host environment before spawning so master secrets
+        // (`DITING_TOKEN`, `DITING_PROXY` credentials, cloud keys, etc.) never
+        // leak into out-of-process plugins. Re-pass only a minimal safe allowlist.
         let mut cmd = Command::new(&slot.spec.resolved_command);
+        cmd.env_clear();
+        for key in SAFE_ENV_ALLOWLIST {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
         cmd.args(&slot.spec.manifest.args)
             .current_dir(&slot.spec.dir)
             .env("DITING_PROTOCOL_VERSION", PROTOCOL_VERSION.to_string())
@@ -317,10 +381,7 @@ impl PluginManager {
         if let Some(stderr) = child.stderr.take() {
             let pid = slot.spec.manifest.id.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::info!(target: "diting_plugin", "[plugin:{pid}] {line}");
-                }
+                drain_bounded_stderr(pid, stderr).await;
             });
         }
 
@@ -343,7 +404,15 @@ impl PluginManager {
                 *slot.last_error.lock().await = Some(msg.clone());
                 return Err(msg);
             }
-            if probe_health(port, &slot.plugin_token, &slot.spec.manifest.id).await {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero()
+                && tokio::time::timeout(
+                    remaining,
+                    probe_health(port, &slot.plugin_token, &slot.spec.manifest.id),
+                )
+                .await
+                .unwrap_or(false)
+            {
                 *slot.last_error.lock().await = None;
                 *st = SlotState::Running {
                     port,
@@ -413,12 +482,61 @@ impl PluginManager {
     }
 }
 
+/// Drain plugin stderr in bounded chunks so a plugin flooding non-newline
+/// bytes cannot grow a host line buffer without bound (OOM DoS).
+async fn drain_bounded_stderr(pid: String, stderr: tokio::process::ChildStderr) {
+    const MAX_LINE_BYTES: usize = 8 * 1024;
+    let mut reader = BufReader::new(stderr);
+    let mut chunk = [0u8; 4096];
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => {
+                if !line_buf.is_empty() {
+                    let s = String::from_utf8_lossy(&line_buf);
+                    let suffix = if truncated { "…[truncated]" } else { "" };
+                    tracing::info!(target: "diting_plugin", "[plugin:{pid}] {s}{suffix}");
+                }
+                break;
+            }
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' {
+                        let s = String::from_utf8_lossy(&line_buf);
+                        let trimmed = s.trim_end_matches('\r');
+                        let suffix = if truncated { "…[truncated]" } else { "" };
+                        tracing::info!(target: "diting_plugin", "[plugin:{pid}] {trimmed}{suffix}");
+                        line_buf.clear();
+                        truncated = false;
+                    } else if line_buf.len() < MAX_LINE_BYTES {
+                        line_buf.push(b);
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 async fn probe_health(port: u16, token: &str, expected_id: &str) -> bool {
-    let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await else {
+    let Ok(Ok(stream)) = tokio::time::timeout(
+        Duration::from_millis(500),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    else {
         return false;
     };
     let io = TokioIo::new(stream);
-    let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(io).await else {
+    let Ok(Ok((mut sender, conn))) = tokio::time::timeout(
+        Duration::from_millis(500),
+        hyper::client::conn::http1::handshake(io),
+    )
+    .await
+    else {
         return false;
     };
     tokio::spawn(async move {
@@ -456,18 +574,28 @@ async fn probe_health(port: u16, token: &str, expected_id: &str) -> bool {
     if v.get("ok").and_then(Value::as_bool) != Some(true) {
         return false;
     }
-    if let Some(reported_id) = v.get("id").and_then(Value::as_str) {
-        if reported_id != expected_id {
-            return false;
-        }
+    // Require explicit matching plugin id so a port-squatting listener omitting
+    // `id` cannot pass health verification.
+    if v.get("id").and_then(Value::as_str) != Some(expected_id) {
+        return false;
     }
     true
 }
 
 async fn stop_child(port: u16, token: &str, mut child: Child) -> Option<std::process::ExitStatus> {
-    if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+    if let Ok(Ok(stream)) = tokio::time::timeout(
+        Duration::from_millis(500),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    {
         let io = TokioIo::new(stream);
-        if let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(io).await {
+        if let Ok(Ok((mut sender, conn))) = tokio::time::timeout(
+            Duration::from_millis(500),
+            hyper::client::conn::http1::handshake(io),
+        )
+        .await
+        {
             tokio::spawn(async move {
                 let _ = conn.await;
             });

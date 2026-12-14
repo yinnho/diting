@@ -368,9 +368,13 @@ impl Page {
         self.inner.set_timer_background(level)
     }
 
-    /// Scroll the page by a relative offset.
+    /// Scroll the page by a relative offset, bounded by the V8 watchdog so a
+    /// runaway `scroll` listener cannot pin the page thread forever.
     pub fn scroll_by(&mut self, dx: i32, dy: i32) {
-        self.evaluate(&format!("window.scrollBy({}, {})", dx, dy));
+        self.evaluate_with_timeout(
+            &format!("window.scrollBy({}, {})", dx, dy),
+            Duration::from_secs(10),
+        );
     }
 }
 

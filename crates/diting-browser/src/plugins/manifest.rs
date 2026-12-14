@@ -13,6 +13,8 @@ pub const MAX_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 5000;
 pub const MAX_STARTUP_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_BINARY_HASH_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,7 +103,9 @@ pub struct LoadedPluginSpec {
     pub manifest: PluginManifest,
     pub dir: PathBuf,
     pub resolved_command: PathBuf,
+    pub command_is_local: bool,
     pub binary_sha256: Option<String>,
+    pub binary_sha256_full: Option<String>,
     pub readme_path: Option<PathBuf>,
 }
 
@@ -227,6 +231,69 @@ fn has_parent_traversal(rel: &str) -> bool {
     })
 }
 
+/// Verify that `candidate` (once symlinks are resolved) stays inside `dir`.
+/// When `candidate` does not exist yet on disk (unit tests validating synthetic
+/// manifests), falls back to lexical containment checked by `has_parent_traversal`.
+pub(crate) fn path_stays_within_dir(dir: &Path, candidate: &Path) -> bool {
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return true;
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+        if meta.file_type().is_symlink() {
+            return std::fs::canonicalize(candidate)
+                .map(|c| c.starts_with(&canon_dir))
+                .unwrap_or(false);
+        }
+    }
+    match std::fs::canonicalize(candidate) {
+        Ok(canon_target) => canon_target.starts_with(&canon_dir),
+        Err(_) => true,
+    }
+}
+
+/// Open a regular file without following a final symlink component (on Unix)
+/// and read at most `max_bytes`, rejecting FIFOs/devices/oversized files.
+pub(crate) fn bounded_read_regular(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds max size ({} > {max_bytes})",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("{} exceeded max size {max_bytes}", path.display()));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn sha256_regular_hex(path: &Path) -> Result<String, String> {
+    let bytes = bounded_read_regular(path, MAX_BINARY_HASH_BYTES)?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn route_matches_path(route: &PluginRoute, req_path: &str) -> bool {
     match route.match_kind {
         RouteMatch::Exact => req_path == route.path,
@@ -316,26 +383,46 @@ pub fn validate_manifest(
     if manifest.command.trim().is_empty() {
         return Err(format!("plugin '{}': empty command", manifest.id));
     }
-    let cmd_path = if manifest.command.contains('/') || manifest.command.contains('\\') {
-        if has_parent_traversal(&manifest.command) {
-            return Err(format!(
-                "plugin '{}': command '{}' must not escape plugin directory",
-                manifest.id, manifest.command
-            ));
-        }
-        dir.join(&manifest.command)
-    } else {
-        let local = dir.join(&manifest.command);
-        if local.is_file() {
-            local
+    let (cmd_path, command_is_local) =
+        if manifest.command.contains('/') || manifest.command.contains('\\') {
+            if has_parent_traversal(&manifest.command) {
+                return Err(format!(
+                    "plugin '{}': command '{}' must not escape plugin directory",
+                    manifest.id, manifest.command
+                ));
+            }
+            let joined = dir.join(&manifest.command);
+            if !path_stays_within_dir(dir, &joined) {
+                return Err(format!(
+                    "plugin '{}': command '{}' resolves outside plugin directory",
+                    manifest.id, manifest.command
+                ));
+            }
+            (joined, true)
         } else {
-            PathBuf::from(&manifest.command)
-        }
+            let local = dir.join(&manifest.command);
+            if std::fs::symlink_metadata(&local).is_ok() {
+                if !path_stays_within_dir(dir, &local) {
+                    return Err(format!(
+                        "plugin '{}': command '{}' resolves outside plugin directory",
+                        manifest.id, manifest.command
+                    ));
+                }
+                if local.is_file() {
+                    (local, true)
+                } else {
+                    (PathBuf::from(&manifest.command), false)
+                }
+            } else {
+                (PathBuf::from(&manifest.command), false)
+            }
+        };
+    let binary_sha256_full = if command_is_local {
+        sha256_regular_hex(&cmd_path).ok()
+    } else {
+        None
     };
-    let binary_sha256 = std::fs::read(&cmd_path).ok().map(|bytes| {
-        let digest = Sha256::digest(&bytes);
-        digest[..6].iter().map(|b| format!("{b:02x}")).collect()
-    });
+    let binary_sha256 = binary_sha256_full.as_ref().map(|h| h[..12].to_string());
 
     if manifest.startup_timeout_ms == 0 {
         manifest.startup_timeout_ms = DEFAULT_STARTUP_TIMEOUT_MS;
@@ -434,7 +521,14 @@ pub fn validate_manifest(
                     manifest.id, rel
                 ));
             }
-            Some(dir.join(rel))
+            let joined = dir.join(rel);
+            if !path_stays_within_dir(dir, &joined) {
+                return Err(format!(
+                    "plugin '{}': docs.readme '{}' resolves outside plugin directory",
+                    manifest.id, rel
+                ));
+            }
+            Some(joined)
         }
         _ => None,
     };
@@ -443,7 +537,9 @@ pub fn validate_manifest(
         manifest,
         dir: dir.to_path_buf(),
         resolved_command: cmd_path,
+        command_is_local,
         binary_sha256,
+        binary_sha256_full,
         readme_path,
     })
 }
@@ -523,8 +619,9 @@ pub fn discover_plugins(
                 continue;
             }
         }
-        let raw = std::fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+        let raw_bytes = bounded_read_regular(&manifest_path, MAX_MANIFEST_BYTES)?;
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|e| format!("read {}: invalid UTF-8 ({e})", manifest_path.display()))?;
         let manifest: PluginManifest = serde_json::from_str(&raw)
             .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
         let spec = validate_manifest(manifest, &dir, Some(&dir_name))?;

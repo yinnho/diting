@@ -313,7 +313,7 @@ impl StealthHttpClient {
 
         let mut has_proxy = false;
         if let Some(proxy) = proxy_url {
-            match diting_wire::Proxy::all(proxy) {
+            match crate::client::routing::validated_proxy(proxy) {
                 Ok(p) => {
                     builder = builder.proxy(p);
                     has_proxy = true;
@@ -868,24 +868,21 @@ impl StealthHttpClient {
             }
 
             // SameSite context per hop against the initiator document
-            // (initiator_override or referrer); only navigation resource types
-            // without an initiator use top-level navigation SameSite semantics.
+            // (initiator_override or referrer); top-level navigations always
+            // use navigation SameSite semantics even when a Referer is present.
             let (cookie_ctx, cookie_header) = {
                 let initiator = effective_initiator.and_then(|s| url::Url::parse(s).ok());
                 let cross_site = initiator
                     .as_ref()
                     .map(|i| !crate::site::is_same_site(i, &current_url))
                     .unwrap_or(false);
-                let ctx = match initiator {
-                    Some(_) => crate::cookies::SendContext::subresource(cross_site),
-                    None if crate::client::metadata::is_navigation(resource_type) => {
-                        crate::cookies::SendContext::navigation(
-                            cross_site,
-                            method == diting_wire::Method::GET
-                                || method == diting_wire::Method::HEAD,
-                        )
-                    }
-                    None => crate::cookies::SendContext::subresource(false),
+                let ctx = if crate::client::metadata::is_navigation(resource_type) {
+                    crate::cookies::SendContext::navigation(
+                        cross_site,
+                        method == diting_wire::Method::GET || method == diting_wire::Method::HEAD,
+                    )
+                } else {
+                    crate::cookies::SendContext::subresource(cross_site)
                 };
                 let header = self.cookie_jar.get_cookie_header_for(&current_url, &ctx);
                 (ctx, header)

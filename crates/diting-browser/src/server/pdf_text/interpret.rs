@@ -3,15 +3,22 @@
 //! `pdf_text.rs`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::{find, resolve_dict_obj, Lexer, PdfObj, Value, MAX_PDF_TEXT_BYTES};
 
 const MAX_CMAP_ENTRIES: usize = 65_536;
+const MAX_CMAP_DST_CODE_UNITS: usize = 16;
+const MAX_FONT_DIFFS: usize = 4_096;
+const MAX_FONT_WIDTHS: usize = 4_096;
+const MAX_CACHED_FONTS: usize = 1_024;
 const MAX_PDF_OPERANDS: usize = 4_096;
 
 pub(super) struct FontMap {
     pub(super) code_len: usize,
-    pub(super) map: HashMap<u32, String>,
+    pub(super) map: Arc<HashMap<u32, String>>,
+    /// Per-font `/Encoding /Differences` overrides layered on top of shared `map`.
+    pub(super) diffs: HashMap<u32, String>,
     /// `/Widths` per-code advances in em units (glyph-space thousandths /
     /// 1000) — when present they replace the class estimate, whose error
     /// over a word can swallow a real word gap ("languages.The").
@@ -26,17 +33,34 @@ pub(super) struct FontMap {
 
 impl FontMap {
     fn decode(&self, bytes: &[u8]) -> String {
+        self.decode_bounded(bytes, MAX_PDF_TEXT_BYTES)
+    }
+
+    fn decode_bounded(&self, bytes: &[u8], max_bytes: usize) -> String {
+        if max_bytes == 0 {
+            return String::new();
+        }
         let mut out = String::new();
         let mut i = 0;
-        while i < bytes.len() {
+        while i < bytes.len() && out.len() < max_bytes {
             let take = self.code_len.min(bytes.len() - i).max(1);
             let mut code: u32 = 0;
             for k in 0..take {
                 code = (code << 8) | bytes[i + k] as u32;
             }
             if take == self.code_len {
-                if let Some(s) = self.map.get(&code) {
-                    out.push_str(s);
+                if let Some(s) = self.map.get(&code).or_else(|| self.diffs.get(&code)) {
+                    let room = max_bytes.saturating_sub(out.len());
+                    if s.len() <= room {
+                        out.push_str(s);
+                    } else {
+                        let mut cut = room;
+                        while cut > 0 && !s.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        out.push_str(&s[..cut]);
+                        break;
+                    }
                     i += take;
                     continue;
                 }
@@ -44,13 +68,19 @@ impl FontMap {
             if self.mac_roman {
                 let s = mac_roman(bytes[i]);
                 if !s.is_empty() {
-                    out.push_str(s);
+                    if out.len() + s.len() <= max_bytes {
+                        out.push_str(s);
+                    }
                     i += 1;
                     continue;
                 }
             }
             // Unknown code (or short tail): cp1252 per byte.
-            out.push(cp1252(bytes[i]));
+            let ch = cp1252(bytes[i]);
+            if out.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            out.push(ch);
             i += 1;
         }
         out
@@ -149,11 +179,17 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
             }
         }
     }
-    for section in ["bfchar", "bfrange"] {
+    // Monotonic entry budget independent of `map.len()` so duplicate keys in
+    // repeated `bfrange` lines cannot run billions of overwrites.
+    let mut processed = 0usize;
+    'sections: for section in ["bfchar", "bfrange"] {
         let open = format!("begin{section}");
         let close = format!("end{section}");
         let mut from = 0usize;
         while let Some(rel) = text[from..].find(&open) {
+            if processed >= MAX_CMAP_ENTRIES {
+                break 'sections;
+            }
             let start = from + rel + open.len();
             let end = match text[start..].find(&close) {
                 Some(r) => start + r,
@@ -163,9 +199,10 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
             if section == "bfchar" {
                 let mut it = hex_strings(seg);
                 while let (Some(src), Some(dst)) = (it.next(), it.next()) {
-                    if map.len() >= MAX_CMAP_ENTRIES {
-                        break;
+                    if processed >= MAX_CMAP_ENTRIES {
+                        break 'sections;
                     }
+                    processed += 1;
                     if let Some(code) = hex_to_u32(&src) {
                         map.insert(code, utf16_hex_to_string(&dst));
                     }
@@ -175,8 +212,8 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
                 while let (Some(CMapTok::Hex(lo)), Some(CMapTok::Hex(hi)), Some(third)) =
                     (it.next(), it.next(), it.next())
                 {
-                    if map.len() >= MAX_CMAP_ENTRIES {
-                        break;
+                    if processed >= MAX_CMAP_ENTRIES {
+                        break 'sections;
                     }
                     let Some(lo) = hex_to_u32(&lo) else { continue };
                     let Some(hi) = hex_to_u32(&hi) else {
@@ -185,9 +222,10 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
                     match third {
                         CMapTok::Array(items) => {
                             for (k, item) in items.iter().enumerate() {
-                                if map.len() >= MAX_CMAP_ENTRIES {
-                                    break;
+                                if processed >= MAX_CMAP_ENTRIES {
+                                    break 'sections;
                                 }
+                                processed += 1;
                                 if let Some(c) = lo.checked_add(k as u32) {
                                     if c > hi {
                                         break;
@@ -199,9 +237,10 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
                         CMapTok::Hex(dst) => {
                             if let Some(base) = hex_to_u32(&dst) {
                                 for c in lo..=hi.min(lo.saturating_add(65535)) {
-                                    if map.len() >= MAX_CMAP_ENTRIES {
-                                        break;
+                                    if processed >= MAX_CMAP_ENTRIES {
+                                        break 'sections;
                                     }
+                                    processed += 1;
                                     if let Some(cp) = base.checked_add(c - lo) {
                                         map.insert(c, char_from_u32(cp));
                                     }
@@ -216,7 +255,8 @@ fn parse_cmap(stream: &[u8]) -> FontMap {
     }
     FontMap {
         code_len,
-        map,
+        map: Arc::new(map),
+        diffs: HashMap::new(),
         widths: HashMap::new(),
         default_width: 0.5,
         mac_roman: false,
@@ -286,9 +326,15 @@ fn hex_to_u32(s: &str) -> Option<u32> {
     u32::from_str_radix(s.trim(), 16).ok()
 }
 
-/// UTF-16BE hex → String, joining surrogate pairs.
+/// UTF-16BE hex → String, joining surrogate pairs. Bounded to
+/// `MAX_CMAP_DST_CODE_UNITS` code units per entry so a crafted ToUnicode CMap
+/// cannot map 1 byte to a multi-MB string and cause TB-scale `Tj` amplification.
 fn utf16_hex_to_string(hex: &str) -> String {
-    let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let clean: String = hex
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(MAX_CMAP_DST_CODE_UNITS * 4)
+        .collect();
     let units: Vec<u16> = (0..clean.len() / 4)
         .filter_map(|i| u16::from_str_radix(&clean[i * 4..i * 4 + 4], 16).ok())
         .collect();
@@ -464,7 +510,8 @@ pub(super) fn interpret_content(
     let mut font: Option<u32> = None;
     let plain = FontMap {
         code_len: 1,
-        map: HashMap::new(),
+        map: Arc::new(HashMap::new()),
+        diffs: HashMap::new(),
         widths: HashMap::new(),
         default_width: 0.5,
         mac_roman: false,
@@ -559,9 +606,17 @@ pub(super) fn interpret_content(
                     cur.repositioned = true;
                 }
                 if let Some(Value::Str(bytes)) = operands.last() {
-                    match font.and_then(|f| fonts.get(&f)) {
-                        Some(fm) => cur.show(&fm.decode(bytes), Some(fm.em_width(bytes)), 0.0, out),
-                        None => cur.show(&plain.decode(bytes), None, 0.0, out),
+                    let budget = MAX_PDF_TEXT_BYTES.saturating_sub(out.len());
+                    if budget > 0 {
+                        match font.and_then(|f| fonts.get(&f)) {
+                            Some(fm) => cur.show(
+                                &fm.decode_bounded(bytes, budget),
+                                Some(fm.em_width(bytes)),
+                                0.0,
+                                out,
+                            ),
+                            None => cur.show(&plain.decode_bounded(bytes, budget), None, 0.0, out),
+                        }
                     }
                 }
             }
@@ -570,12 +625,16 @@ pub(super) fn interpret_content(
                     let fm = font.and_then(|f| fonts.get(&f));
                     let mut move_em = 0.0f64;
                     for it in items {
+                        if out.len() >= MAX_PDF_TEXT_BYTES {
+                            break;
+                        }
                         match it {
                             Value::Num(n) => move_em += -n / 1000.0,
                             Value::Str(bytes) => {
+                                let budget = MAX_PDF_TEXT_BYTES.saturating_sub(out.len());
                                 let text = match fm {
-                                    Some(f) => f.decode(bytes),
-                                    None => plain.decode(bytes),
+                                    Some(f) => f.decode_bounded(bytes, budget),
+                                    None => plain.decode_bounded(bytes, budget),
                                 };
                                 if !text.is_empty() {
                                     let w = fm.map(|f| f.em_width(bytes));
@@ -640,43 +699,59 @@ fn glyph_unicode(name: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+pub(super) type CmapCache = HashMap<u32, (usize, Arc<HashMap<u32, String>>)>;
+
 pub(super) fn font_map_for(
     font_obj: u32,
     objects: &HashMap<u32, PdfObj>,
     cache: &mut HashMap<u32, FontMap>,
+    cmap_cache: &mut CmapCache,
 ) {
-    if cache.contains_key(&font_obj) {
+    if cache.contains_key(&font_obj) || cache.len() >= MAX_CACHED_FONTS {
         return;
     }
-    let empty = || FontMap {
-        code_len: 1,
-        map: HashMap::new(),
-        widths: HashMap::new(),
-        default_width: 0.5,
-        mac_roman: false,
-    };
     let dict = objects.get(&font_obj).and_then(|o| o.dict.as_ref());
     let mac = matches!(
         dict.and_then(|d| d.name("Encoding")),
         Some("MacRomanEncoding")
     );
-    let mut map = dict
-        .and_then(|d| d.ref_of("ToUnicode"))
-        .and_then(|(n, _)| objects.get(&n))
-        .and_then(|o| o.stream.clone())
-        .map(|s| parse_cmap(&s))
-        .unwrap_or_else(empty);
+    let (code_len, cmap_arc) = match dict.and_then(|d| d.ref_of("ToUnicode")) {
+        Some((tounicode_id, _)) => {
+            if let Some((cl, existing)) = cmap_cache.get(&tounicode_id) {
+                (*cl, Arc::clone(existing))
+            } else if let Some(stream) =
+                objects.get(&tounicode_id).and_then(|o| o.stream.as_deref())
+            {
+                let parsed = parse_cmap(stream);
+                cmap_cache.insert(tounicode_id, (parsed.code_len, Arc::clone(&parsed.map)));
+                (parsed.code_len, parsed.map)
+            } else {
+                (1, Arc::new(HashMap::new()))
+            }
+        }
+        None => (1, Arc::new(HashMap::new())),
+    };
+    let mut map = FontMap {
+        code_len,
+        map: cmap_arc,
+        diffs: HashMap::new(),
+        widths: HashMap::new(),
+        default_width: 0.5,
+        mac_roman: mac,
+    };
     if let Some(d) = dict {
         if let Some(enc) = d.get("Encoding").and_then(|v| resolve_dict_obj(v, objects)) {
             if let Some(Value::Array(items)) = enc.get("Differences") {
                 let mut code: Option<u32> = None;
-                for it in items {
+                for it in items.iter().take(MAX_FONT_DIFFS) {
                     match it {
                         Value::Num(n) if n.is_finite() && *n >= 0.0 => code = Some(*n as u32),
                         Value::Name(g) => {
                             if let Some(c) = code {
-                                if let Some(txt) = glyph_unicode(g) {
-                                    map.map.entry(c).or_insert(txt);
+                                if !map.map.contains_key(&c) {
+                                    if let Some(txt) = glyph_unicode(g) {
+                                        map.diffs.entry(c).or_insert(txt);
+                                    }
                                 }
                                 code = c.checked_add(1);
                             }
@@ -688,15 +763,21 @@ pub(super) fn font_map_for(
         }
     }
     if let Some(d) = dict {
-        let widths_val = d.get("Widths").and_then(|v| match v {
-            Value::Array(_) => Some(v.clone()),
-            Value::Ref(n, _) => objects.get(n).and_then(|o| o.value.clone()),
+        let widths_slice: Option<&[Value]> = d.get("Widths").and_then(|v| match v {
+            Value::Array(arr) => Some(arr.as_slice()),
+            Value::Ref(n, _) => objects
+                .get(n)
+                .and_then(|o| o.value.as_ref())
+                .and_then(|val| match val {
+                    Value::Array(arr) => Some(arr.as_slice()),
+                    _ => None,
+                }),
             _ => None,
         });
-        if let (Some(first), Some(Value::Array(items))) = (d.num("FirstChar"), widths_val) {
+        if let (Some(first), Some(items)) = (d.num("FirstChar"), widths_slice) {
             if first.is_finite() && first >= 0.0 {
                 let first_u = first as u32;
-                for (i, it) in items.iter().enumerate() {
+                for (i, it) in items.iter().take(MAX_FONT_WIDTHS).enumerate() {
                     if let (Value::Num(w), Ok(idx)) = (it, u32::try_from(i)) {
                         if let Some(code) = first_u.checked_add(idx) {
                             map.widths.insert(code, w / 1000.0);
@@ -706,7 +787,6 @@ pub(super) fn font_map_for(
             }
         }
     }
-    map.mac_roman = mac;
     cache.insert(font_obj, map);
 }
 
@@ -732,5 +812,31 @@ endbfrange
         assert_eq!(fm.map.get(&3).map(String::as_str), Some("C"));
         assert_eq!(fm.map.get(&4).map(String::as_str), Some("D"));
         assert_eq!(fm.map.get(&5).map(String::as_str), Some("E"));
+    }
+
+    #[test]
+    fn round60_cmap_duplicate_bfrange_and_huge_dst_are_bounded() {
+        // 1. Repeated overlapping bfrange lines must hit the monotonic entry cap immediately.
+        let mut cmap =
+            String::from("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\nbeginbfrange\n");
+        for _ in 0..500 {
+            cmap.push_str("<0000> <FFFE> <0041>\n");
+        }
+        cmap.push_str("endbfrange\n");
+        let start = std::time::Instant::now();
+        let fm = parse_cmap(cmap.as_bytes());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "parse_cmap took {:?}",
+            start.elapsed()
+        );
+        assert!(fm.map.len() <= MAX_CMAP_ENTRIES);
+
+        // 2. Oversized bfchar destination hex is capped and decode_bounded enforces max_bytes.
+        let huge_dst = "0041".repeat(10_000);
+        let decoded = utf16_hex_to_string(&huge_dst);
+        assert_eq!(decoded.len(), MAX_CMAP_DST_CODE_UNITS);
+        let bounded = fm.decode_bounded(&[0, 0, 0, 1, 0, 2, 0, 3, 0, 4], 3);
+        assert!(bounded.len() <= 3);
     }
 }
