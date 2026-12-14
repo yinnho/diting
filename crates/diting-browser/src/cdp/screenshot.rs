@@ -451,6 +451,10 @@ async fn collect_visible_iframes(
         .collect()
 }
 
+/// Cap composited iframes per screenshot capture so an iframe-flood page
+/// cannot trigger unbounded HTML/CSS parses and raster allocations.
+const MAX_COMPOSITED_IFRAMES: usize = 32;
+
 async fn render_and_blit_iframes(
     engine_session: &str,
     base: &mut DecodedImage,
@@ -459,13 +463,41 @@ async fn render_and_blit_iframes(
     scale: f64,
 ) {
     let fonts = diting::diting_fonts::font_book();
-    let mut rgba = base.rgba.as_ref().clone();
     let bw = base.width as usize;
     let bh = base.height as usize;
-    for ifr in iframes {
+    let Some(base_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if base.rgba.len() < base_bytes || !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let mut rgba = base.rgba.as_ref().clone();
+    for ifr in iframes.iter().take(MAX_COMPOSITED_IFRAMES) {
+        if !ifr.x.is_finite()
+            || !ifr.y.is_finite()
+            || !ifr.cw.is_finite()
+            || !ifr.ch.is_finite()
+            || !ifr.scale_x.is_finite()
+            || ifr.cw <= 0.0
+            || ifr.ch <= 0.0
+        {
+            continue;
+        }
         let cw = (ifr.cw as f32).clamp(1.0, 4096.0);
         let ch = (ifr.ch as f32).clamp(1.0, 4096.0);
         let eff_scale = ((scale * ifr.scale_x) as f32).clamp(0.1, 4.0);
+        let dst_x0 = (ifr.x * scale).round();
+        let dst_y0 = (ifr.y * scale).round();
+        let approx_w = (cw * eff_scale).ceil() as f64;
+        let approx_h = (ch * eff_scale).ceil() as f64;
+        // Skip completely off-canvas iframes before invoking SubdocRaster or parsing HTML.
+        if dst_x0 >= bw as f64
+            || dst_y0 >= bh as f64
+            || dst_x0 + approx_w <= 0.0
+            || dst_y0 + approx_h <= 0.0
+        {
+            continue;
+        }
         let live_subdoc = if !whole_document {
             if let Some(root_nid) = ifr.root_nid {
                 send_command(engine_session, |reply| SessionCommand::SubdocRaster {
@@ -516,39 +548,72 @@ async fn render_and_blit_iframes(
             }
             (canvas.width, canvas.height, canvas.data)
         };
-        let dst_x0 = (ifr.x * scale).round() as isize;
-        let dst_y0 = (ifr.y * scale).round() as isize;
-        for sy in 0..sub_h {
-            let dy = dst_y0 + sy as isize;
-            if dy < 0 || (dy as usize) >= bh {
+        blit_rgba_clipped(
+            &mut rgba,
+            bw,
+            bh,
+            &sub_data,
+            sub_w,
+            sub_h,
+            dst_x0 as i64,
+            dst_y0 as i64,
+        );
+    }
+    *base = DecodedImage::new(base.width, base.height, rgba);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_rgba_clipped(
+    dst: &mut [u8],
+    bw: usize,
+    bh: usize,
+    src: &[u8],
+    sub_w: usize,
+    sub_h: usize,
+    dst_x0: i64,
+    dst_y0: i64,
+) {
+    let Some(src_bytes) = sub_w.checked_mul(sub_h).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    let Some(dst_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if src.len() < src_bytes || dst.len() < dst_bytes || sub_w == 0 || sub_h == 0 {
+        return;
+    }
+    let y_start = dst_y0.saturating_neg().max(0) as u64;
+    let y_end = (bh as i64).saturating_sub(dst_y0).max(0) as u64;
+    let sy_start = y_start.min(sub_h as u64) as usize;
+    let sy_end = y_end.min(sub_h as u64) as usize;
+    let x_start = dst_x0.saturating_neg().max(0) as u64;
+    let x_end = (bw as i64).saturating_sub(dst_x0).max(0) as u64;
+    let sx_start = x_start.min(sub_w as u64) as usize;
+    let sx_end = x_end.min(sub_w as u64) as usize;
+    if sy_start >= sy_end || sx_start >= sx_end {
+        return;
+    }
+    for sy in sy_start..sy_end {
+        let dy = (dst_y0 + sy as i64) as usize;
+        for sx in sx_start..sx_end {
+            let dx = (dst_x0 + sx as i64) as usize;
+            let si = (sy * sub_w + sx) * 4;
+            let sa = src[si + 3] as u16;
+            if sa == 0 {
                 continue;
             }
-            for sx in 0..sub_w {
-                let dx = dst_x0 + sx as isize;
-                if dx < 0 || (dx as usize) >= bw {
-                    continue;
-                }
-                let si = (sy * sub_w + sx) * 4;
-                let sa = sub_data[si + 3] as u16;
-                if sa == 0 {
-                    continue;
-                }
-                let di = (dy as usize * bw + dx as usize) * 4;
-                if sa == 255 {
-                    rgba[di..di + 4].copy_from_slice(&sub_data[si..si + 4]);
-                } else {
-                    let inv = 255 - sa;
-                    rgba[di] = ((sub_data[si] as u16 * sa + rgba[di] as u16 * inv) / 255) as u8;
-                    rgba[di + 1] =
-                        ((sub_data[si + 1] as u16 * sa + rgba[di + 1] as u16 * inv) / 255) as u8;
-                    rgba[di + 2] =
-                        ((sub_data[si + 2] as u16 * sa + rgba[di + 2] as u16 * inv) / 255) as u8;
-                    rgba[di + 3] = 255;
-                }
+            let di = (dy * bw + dx) * 4;
+            if sa == 255 {
+                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            } else {
+                let inv = 255 - sa;
+                dst[di] = ((src[si] as u16 * sa + dst[di] as u16 * inv) / 255) as u8;
+                dst[di + 1] = ((src[si + 1] as u16 * sa + dst[di + 1] as u16 * inv) / 255) as u8;
+                dst[di + 2] = ((src[si + 2] as u16 * sa + dst[di + 2] as u16 * inv) / 255) as u8;
+                dst[di + 3] = 255;
             }
         }
     }
-    *base = DecodedImage::new(base.width, base.height, rgba);
 }
 
 async fn composite_iframes_base64(
@@ -1006,5 +1071,21 @@ mod tests {
             assert_eq!((taken.width, taken.height), (rect.width, rect.height));
             assert!(taken.rgba.chunks(4).all(|pixel| pixel == WHITE), "{rect:?}");
         }
+    }
+
+    #[test]
+    fn round50_blit_rgba_clipped_handles_extreme_offsets_and_short_buffers() {
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        let src = vec![255u8; 2 * 2 * 4];
+        // Extreme i64 offsets must not overflow or panic.
+        blit_rgba_clipped(&mut dst, 4, 4, &src, 2, 2, i64::MAX, i64::MAX);
+        blit_rgba_clipped(&mut dst, 4, 4, &src, 2, 2, i64::MIN, i64::MIN);
+        assert!(dst.iter().all(|&b| b == 0));
+        // Partial overlap at (-1, -1) copies only pixel (1,1) of src into (0,0) of dst.
+        blit_rgba_clipped(&mut dst, 4, 4, &src, 2, 2, -1, -1);
+        assert_eq!(&dst[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&dst[4..8], &[0, 0, 0, 0]);
+        // Short src buffer is ignored instead of panicking.
+        blit_rgba_clipped(&mut dst, 4, 4, &[1, 2, 3], 2, 2, 0, 0);
     }
 }

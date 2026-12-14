@@ -4,6 +4,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use diting_ops::diting_op;
 
+const MAX_IMAGE_INFO_B64_BYTES: usize = 64 * 1024 * 1024;
+
 /// `op_image_info(body_base64)` — the dimensions op backing the Image
 /// shim's `naturalWidth/naturalHeight`. Returns `{"width":w,"height":h}`;
 /// unparsable input yields 0×0 and the JS side keeps its old fallback, so
@@ -12,6 +14,9 @@ use diting_ops::diting_op;
 #[diting_op]
 #[string]
 pub(crate) fn op_image_info(#[string] body_base64: String) -> String {
+    if body_base64.len() > MAX_IMAGE_INFO_B64_BYTES {
+        return r#"{"width":0,"height":0}"#.to_string();
+    }
     let bytes = BASE64.decode(body_base64.as_bytes()).unwrap_or_default();
     let (w, h) = image_header_dimensions(&bytes).unwrap_or((0, 0));
     serde_json::json!({ "width": w, "height": h }).to_string()
@@ -26,8 +31,11 @@ pub(crate) fn op_image_info(#[string] body_base64: String) -> String {
 /// work in every feature combination. Header parsing is dependency-free.
 /// Truncated/garbage input is `None`, never a panic.
 pub(super) fn image_header_dimensions(b: &[u8]) -> Option<(u32, u32)> {
-    // PNG: 8-byte signature, then chunk length + "IHDR", then BE u32 w/h.
-    if b.len() >= 24 && b[..8] == [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'] {
+    // PNG: 8-byte signature, then chunk length(4) + "IHDR"(4), then BE u32 w/h.
+    if b.len() >= 24
+        && b[..8] == [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n']
+        && &b[12..16] == b"IHDR"
+    {
         let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
         let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
         return Some((w, h));
@@ -128,5 +136,15 @@ mod tests {
             0x20,
         ];
         assert_eq!(image_header_dimensions(&after_sos), None);
+    }
+
+    #[test]
+    fn png_requires_ihdr_chunk_type() {
+        let mut bad_png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+        bad_png.extend_from_slice(&13u32.to_be_bytes());
+        bad_png.extend_from_slice(b"FAKE");
+        bad_png.extend_from_slice(&100u32.to_be_bytes());
+        bad_png.extend_from_slice(&200u32.to_be_bytes());
+        assert_eq!(image_header_dimensions(&bad_png), None);
     }
 }

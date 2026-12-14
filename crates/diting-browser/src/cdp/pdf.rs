@@ -76,7 +76,7 @@ pub(super) async fn print_to_pdf(
             var pageH = {printable_h_px};\
             var count = Math.max(1, Math.ceil(h / pageH));\
             var text = (document.body && document.body.innerText) || (document.body && document.body.textContent) || '';\
-            return {{ count: count, text: String(text) }};\
+            return {{ count: count, text: String(text).slice(0, 1024) }};\
         }})()"
     );
     let (outcome, _, _, _) = send_command(&engine, |reply| SessionCommand::EvalRemote {
@@ -123,13 +123,19 @@ pub(super) async fn print_to_pdf(
     }
 }
 
+const MAX_PAGE_RANGE_SEGMENTS: usize = 1024;
+
 fn parse_page_ranges(spec: &str, total_pages: usize) -> Result<Vec<usize>, Failure> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Ok((1..=total_pages).collect());
     }
     let mut pages = Vec::new();
-    for part in trimmed.split(',') {
+    let mut seen = std::collections::HashSet::new();
+    for (idx, part) in trimmed.split(',').enumerate() {
+        if idx >= MAX_PAGE_RANGE_SEGMENTS {
+            return Err(invalid("Invalid page range"));
+        }
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -160,7 +166,7 @@ fn parse_page_ranges(spec: &str, total_pages: usize) -> Result<Vec<usize>, Failu
                 ));
             }
             for p in start..=end.min(total_pages) {
-                if !pages.contains(&p) {
+                if seen.insert(p) {
                     pages.push(p);
                 }
             }
@@ -174,7 +180,7 @@ fn parse_page_ranges(spec: &str, total_pages: usize) -> Result<Vec<usize>, Failu
                     "Page range exceeds page count".to_string(),
                 ));
             }
-            if !pages.contains(&p) {
+            if seen.insert(p) {
                 pages.push(p);
             }
         }
@@ -188,7 +194,7 @@ fn parse_page_ranges(spec: &str, total_pages: usize) -> Result<Vec<usize>, Failu
 }
 
 fn pdf_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(800));
     for ch in text.chars().take(400) {
         if !ch.is_ascii() || ch.is_ascii_control() {
             out.push(' ');
@@ -286,4 +292,16 @@ fn build_pdf(w_pt: f64, h_pt: f64, selected_pages: &[usize], text: &str) -> Vec<
             .as_bytes(),
     );
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round50_page_ranges_dedups_and_rejects_excessive_segments() {
+        assert_eq!(parse_page_ranges("1-3,2-4", 5).unwrap(), vec![1, 2, 3, 4]);
+        let bomb = "1,".repeat(MAX_PAGE_RANGE_SEGMENTS + 1);
+        assert!(parse_page_ranges(&bomb, 5).is_err());
+    }
 }

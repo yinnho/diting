@@ -10,9 +10,14 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 /// width/height/duration) backing the blob-source metadata face. Same
 /// contract: `{"ok":false}` on unparsable input and the JS side keeps
 /// the stub face, so nothing changes for sources we can't read.
+const MAX_VIDEO_INFO_B64_BYTES: usize = 128 * 1024 * 1024;
+
 #[diting_op]
 #[string]
 pub(crate) fn op_video_info(#[string] body_base64: String) -> String {
+    if body_base64.len() > MAX_VIDEO_INFO_B64_BYTES {
+        return r#"{"ok":false}"#.to_string();
+    }
     let bytes = BASE64.decode(body_base64.as_bytes()).unwrap_or_default();
     match video_header_meta(&bytes) {
         Some(m) => {

@@ -164,7 +164,26 @@ fn overlay_candidates() -> Vec<std::path::PathBuf> {
 }
 
 fn load_overlay_rules() -> Vec<UrlRule> {
+    const MAX_OVERLAY_BYTES: u64 = 2 * 1024 * 1024;
     for path in overlay_candidates() {
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::warn!(
+                    "verdict_rules: failed to stat {}: {e} — falling through",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if !meta.is_file() || meta.len() > MAX_OVERLAY_BYTES {
+            tracing::warn!(
+                "verdict_rules: refusing {} (not a bounded regular file) — falling through",
+                path.display()
+            );
+            continue;
+        }
         match std::fs::read_to_string(&path) {
             Ok(raw) => {
                 let rules = parse_overlay_json(&raw);
@@ -246,7 +265,7 @@ pub fn verdict_for(input: &VerdictInput, rules: &[UrlRule]) -> (Verdict, Vec<Str
     }
     let lower = input.url.to_ascii_lowercase();
     for rule in rules {
-        if lower.contains(&rule.needle) {
+        if lower.contains(&rule.needle.to_ascii_lowercase()) {
             signals.push(format!("url_rule:{}", rule.needle));
             return (rule.verdict, signals);
         }
@@ -484,9 +503,9 @@ mod tests {
     /// module.
     #[test]
     fn custom_rules_extend_classification() {
-        let rules = [UrlRule::new("old.reddit.com/login", Verdict::Login)];
+        let rules = [UrlRule::new("Old.Reddit.com/Login", Verdict::Login)];
         let (v, signals) = verdict_for(&input("https://old.reddit.com/login?dest=x"), &rules);
         assert_eq!(v, Verdict::Login);
-        assert_eq!(signals, ["url_rule:old.reddit.com/login"]);
+        assert_eq!(signals, ["url_rule:Old.Reddit.com/Login"]);
     }
 }

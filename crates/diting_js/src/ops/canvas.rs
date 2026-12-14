@@ -197,17 +197,36 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
+/// Cap canvas export/snapshot geometry so a hostile page cannot trigger multi-GB
+/// RGBA / PNG / JPEG / text raster allocations on the single-threaded isolate.
+const MAX_CANVAS_DIM: u32 = 16_384;
+const MAX_CANVAS_PIXELS: usize = 64 * 1024 * 1024;
+#[cfg(feature = "screenshot")]
+const MAX_CANVAS_STORE_COUNT: usize = 128;
+#[cfg(feature = "screenshot")]
+const MAX_CANVAS_STORE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+#[cfg(feature = "screenshot")]
+const MAX_CANVAS_TEXT_CHARS: usize = 1_024;
+
 /// Encode a `width × height` RGBA8 buffer as a real PNG (filter-0 scanlines,
 /// RGBA, 8-bit, non-interlaced). Decodable by any decoder — verified
 /// round-trip in tests via the dev-dependency `png` crate.
 pub(crate) fn canvas_png_encode(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let Some(expect) = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+        return Err(format!("invalid canvas dimensions: {width}x{height}"));
+    }
+    let Some(pixels) = (width as usize).checked_mul(height as usize) else {
         return Err(format!("canvas dimensions overflow: {width}x{height}"));
     };
-    if width == 0 || height == 0 || rgba.len() != expect {
+    if pixels > MAX_CANVAS_PIXELS {
+        return Err(format!(
+            "canvas pixel count exceeds limit: {width}x{height}"
+        ));
+    }
+    let Some(expect) = pixels.checked_mul(4) else {
+        return Err(format!("canvas dimensions overflow: {width}x{height}"));
+    };
+    if rgba.len() != expect {
         return Err(format!(
             "canvas buffer is {len} bytes, expected {expect} for {width}x{height}",
             len = rgba.len()
@@ -516,8 +535,9 @@ fn encode_block(
         coef[k] = (freq[n] / qtab[n] as f64).round() as i32;
     }
     // DC — category Huffman code, then the diff's magnitude bits
-    // (negative values encoded as value − 1, F.1.2.1).
-    let diff = coef[0] - *prev_dc;
+    // (negative values encoded as value − 1, F.1.2.1). Baseline 8-bit DC
+    // categories cover 0..=11 (-2047..=2047).
+    let diff = (coef[0] - *prev_dc).clamp(-2047, 2047);
     *prev_dc = coef[0];
     let s = mag_bits(diff);
     bits.put(dc.codes[s as usize], dc.lens[s as usize] as u32);
@@ -526,13 +546,14 @@ fn encode_block(
         bits.put(v as u32, s);
     }
     // AC — run-length of zeros folded into the symbol; ZRL for runs > 15,
-    // EOB when the tail is all zero.
+    // EOB when the tail is all zero. Baseline 8-bit AC categories cover 1..=10
+    // (-1023..=1023).
     let mut run = 0usize;
     // (needless_range_loop: the zigzag POSITION is the semantics — the
     // run length counts positions, so an index loop it is.)
     #[allow(clippy::needless_range_loop)]
     for k in 1..64 {
-        let c = coef[k];
+        let c = coef[k].clamp(-1023, 1023);
         if c == 0 {
             run += 1;
             continue;
@@ -561,13 +582,18 @@ pub(crate) fn canvas_jpeg_encode(
     rgba: &[u8],
     quality: f64,
 ) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
         return Err(format!("invalid jpeg dimensions: {width}x{height}"));
     }
-    let Some(expect) = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
+    let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+        return Err(format!("canvas dimensions overflow: {width}x{height}"));
+    };
+    if pixels > MAX_CANVAS_PIXELS {
+        return Err(format!(
+            "canvas pixel count exceeds limit: {width}x{height}"
+        ));
+    }
+    let Some(expect) = pixels.checked_mul(4) else {
         return Err(format!("canvas dimensions overflow: {width}x{height}"));
     };
     if rgba.len() != expect {
@@ -687,26 +713,46 @@ pub(crate) fn op_canvas_store(
     #[buffer] rgba: &[u8],
 ) -> bool {
     use diting_layout::DecodedImage;
-    let Some(expected) = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+        return false;
+    }
+    let Some(pixels) = (width as usize).checked_mul(height as usize) else {
         return false;
     };
-    if width == 0 || height == 0 || rgba.len() != expected {
+    if pixels > MAX_CANVAS_PIXELS {
+        return false;
+    }
+    let Some(expected) = pixels.checked_mul(4) else {
+        return false;
+    };
+    if rgba.len() != expected || expected > MAX_CANVAS_STORE_TOTAL_BYTES {
         return false;
     }
     let gs = state.borrow::<SharedState>().clone();
     let g = gs.borrow_mut();
     let id = NodeId::new(nid);
-    if let Some(prev) = g.canvas_images.borrow().get(&id) {
+    let mut map = g.canvas_images.borrow_mut();
+    if let Some(prev) = map.get(&id) {
         if prev.width == width && prev.height == height && prev.rgba.as_slice() == rgba {
             return false;
         }
     }
-    g.canvas_images
-        .borrow_mut()
-        .insert(id, DecodedImage::new(width, height, rgba.to_vec()));
+    if !map.contains_key(&id) && map.len() >= MAX_CANVAS_STORE_COUNT {
+        return false;
+    }
+    let prev_bytes = map.get(&id).map(|img| img.rgba.len()).unwrap_or(0);
+    let total_bytes: usize = map
+        .values()
+        .fold(0usize, |acc, img| acc.saturating_add(img.rgba.len()));
+    if total_bytes
+        .saturating_sub(prev_bytes)
+        .saturating_add(expected)
+        > MAX_CANVAS_STORE_TOTAL_BYTES
+    {
+        return false;
+    }
+    map.insert(id, DecodedImage::new(width, height, rgba.to_vec()));
+    drop(map);
     g.drop_paint_only();
     true
 }
@@ -774,8 +820,12 @@ pub(crate) fn canvas_text_tile(
         };
     }
     let px = size.clamp(1.0, 512.0) as f32;
+    let capped_text = match text.char_indices().nth(MAX_CANVAS_TEXT_CHARS) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    };
     let book = diting_layout::diting_fonts::font_book();
-    let raster = book.rasterize(text, px, bold, rgba, px * 1.2, mono, None);
+    let raster = book.rasterize(capped_text, px, bold, rgba, px * 1.2, mono, None);
     CanvasTextTile {
         width: raster.width,
         height: raster.height,
@@ -1000,5 +1050,22 @@ mod tests {
         assert!(ink > 0, "glyph raster carries coverage");
         let empty = canvas_text_tile("", 14.0, false, false, [0, 0, 0, 255]);
         assert_eq!((empty.width, empty.height), (0, 0));
+    }
+
+    #[test]
+    fn round50_canvas_rejects_oversized_dims_and_jpeg_handles_max_contrast() {
+        assert!(canvas_png_encode(MAX_CANVAS_DIM + 1, 1, &[]).is_err());
+        assert!(canvas_jpeg_encode(MAX_CANVAS_DIM + 1, 1, &[], 0.92).is_err());
+        // Maximum contrast 8x8 block at quality=1.0 must produce valid JPEG bytes.
+        let mut rgba = vec![0u8; 16 * 8 * 4];
+        for y in 0..8 {
+            for x in 0..16 {
+                let i = (y * 16 + x) * 4;
+                let v = if x < 8 { 0 } else { 255 };
+                rgba[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let jpg = canvas_jpeg_encode(16, 8, &rgba, 1.0).unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8]) && jpg.ends_with(&[0xFF, 0xD9]));
     }
 }

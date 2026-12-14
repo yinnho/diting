@@ -50,13 +50,40 @@ pub(crate) struct WebFontRegistry {
     per_doc: HashMap<u32, Vec<SyncedFace>>,
 }
 
+#[cfg(feature = "screenshot")]
+const MAX_FONT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(feature = "screenshot")]
+const MAX_DECODED_FONTS: usize = 256;
+#[cfg(feature = "screenshot")]
+const MAX_DECODED_FONT_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(feature = "screenshot")]
+const MAX_DATA_URL_CACHE: usize = 128;
+#[cfg(feature = "screenshot")]
+const MAX_SYNCED_FACES_PER_DOC: usize = 512;
+#[cfg(feature = "screenshot")]
+const MAX_FONT_DOCS: usize = 128;
+
 impl WebFontRegistry {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
     #[cfg(feature = "screenshot")]
+    fn decoded_total_bytes(&self) -> usize {
+        self.decoded
+            .values()
+            .filter_map(|v| v.as_ref())
+            .fold(0usize, |acc, b| acc.saturating_add(b.len()))
+    }
+
+    #[cfg(feature = "screenshot")]
     pub(crate) fn validate_and_store(&mut self, id: u64, payload: &str) -> bool {
+        if payload.len() > MAX_FONT_PAYLOAD_BYTES {
+            return false;
+        }
+        if !self.decoded.contains_key(&id) && self.decoded.len() >= MAX_DECODED_FONTS {
+            return false;
+        }
         let decoded = if let Some(local_name) = payload.strip_prefix("local:") {
             resolve_local_font(local_name)
         } else if payload.starts_with("data:") {
@@ -72,7 +99,22 @@ impl WebFontRegistry {
                 .and_then(|bytes| decode_font_bytes(&bytes))
         };
         if let Some(dec) = decoded {
-            self.decoded.insert(id, dec.sfnt_bytes());
+            let sfnt = dec.sfnt_bytes();
+            let add_bytes = sfnt.as_ref().map(|b| b.len()).unwrap_or(0);
+            let prev_bytes = self
+                .decoded
+                .get(&id)
+                .and_then(|v| v.as_ref())
+                .map(|b| b.len())
+                .unwrap_or(0);
+            let projected = self
+                .decoded_total_bytes()
+                .saturating_sub(prev_bytes)
+                .saturating_add(add_bytes);
+            if projected > MAX_DECODED_FONT_BYTES {
+                return false;
+            }
+            self.decoded.insert(id, sfnt);
             true
         } else {
             false
@@ -86,12 +128,15 @@ impl WebFontRegistry {
 
     #[cfg(feature = "screenshot")]
     pub(crate) fn sync_doc_faces(&mut self, doc_nid: u32, json: &str) {
+        if !self.per_doc.contains_key(&doc_nid) && self.per_doc.len() >= MAX_FONT_DOCS {
+            return;
+        }
         let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(json)
         else {
             return;
         };
-        let mut faces = Vec::with_capacity(arr.len());
-        for item in arr {
+        let mut faces = Vec::with_capacity(arr.len().min(MAX_SYNCED_FACES_PER_DOC));
+        for item in arr.into_iter().take(MAX_SYNCED_FACES_PER_DOC) {
             let Some(obj) = item.as_object() else {
                 continue;
             };
@@ -476,6 +521,9 @@ pub(crate) fn active_faces_for_layout(
             let mut found_data: Option<Option<Arc<Vec<u8>>>> = None;
             for (kind, val) in resolved {
                 if kind == "url" && val.starts_with("data:") {
+                    if val.len() > MAX_FONT_PAYLOAD_BYTES {
+                        continue;
+                    }
                     if let Some(cached) = reg.data_url_cache.get(&val) {
                         if cached.is_some() {
                             found_data = Some(cached.clone());
@@ -483,10 +531,14 @@ pub(crate) fn active_faces_for_layout(
                         }
                     } else if let Some(dec) = decode_data_url_font(&val) {
                         let b = dec.sfnt_bytes();
-                        reg.data_url_cache.insert(val, b.clone());
+                        if reg.data_url_cache.len() < MAX_DATA_URL_CACHE
+                            && val.len() <= 2 * 1024 * 1024
+                        {
+                            reg.data_url_cache.insert(val, b.clone());
+                        }
                         found_data = Some(b);
                         break;
-                    } else {
+                    } else if reg.data_url_cache.len() < MAX_DATA_URL_CACHE && val.len() <= 4096 {
                         reg.data_url_cache.insert(val, None);
                     }
                 }
