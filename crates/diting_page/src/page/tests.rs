@@ -7134,3 +7134,176 @@ async fn round53_sw_isolation_and_eventsource_cors_enforcement() {
     assert!(list_b_str.contains("victim-secret-sw"));
     assert!(!list_b_str.contains("PWNED"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn spa_hydration_skeleton_aria_busy_swap_settles_and_static_exits_fast() {
+    // 1. Static page with zero pending fetches/timers settles immediately
+    //    (even if static markup carries a stale aria-busy="true").
+    let mut static_page = test_page();
+    static_page
+        .navigate("data:text/html,<!doctype html><html><body><main aria-busy='true'><p>Static Content</p></main></body></html>")
+        .await
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    static_page.wait_dom_stable(0, 5_000).await;
+    let static_elapsed = t0.elapsed();
+    assert!(
+        static_elapsed < std::time::Duration::from_millis(250),
+        "static page with zero pending work must settle immediately, took {static_elapsed:?}"
+    );
+
+    // 2. SPA with aria-busy="true" skeleton swapped out after async microtask/timer chain
+    //    must settle to the hydrated final content (never stopping on "Loading...").
+    let mut spa = test_page();
+    spa.navigate("about:blank").await.unwrap();
+    spa.evaluate(concat!(
+        "document.body.innerHTML = '<main id=\"app\" aria-busy=\"true\">",
+        "<div class=\"skeleton\">Loading dashboard analytics cards and recent metrics...</div>",
+        "</main>';",
+        "setTimeout(() => {",
+        "  Promise.resolve().then(() => {",
+        "    setTimeout(() => {",
+        "      const app = document.getElementById('app');",
+        "      app.removeAttribute('aria-busy');",
+        "      app.innerHTML = '<h1>Quarterly Report</h1><p>Net Revenue: $4.2M</p>';",
+        "    }, 180);",
+        "  });",
+        "}, 120);"
+    ));
+    spa.wait_dom_stable(0, 6_000).await;
+    let md = spa.export_rendered_markdown(None);
+    assert!(
+        md.contains("Quarterly Report") && md.contains("$4.2M"),
+        "expected hydrated SPA content after skeleton swap, got:\n{md}"
+    );
+    assert!(
+        !md.contains("Loading dashboard"),
+        "skeleton placeholder must be replaced before settle finishes:\n{md}"
+    );
+
+    // 3. Same skeleton-swap contract under settle_content_stable (wait_until: "done").
+    let mut spa2 = test_page();
+    spa2.navigate("about:blank").await.unwrap();
+    spa2.evaluate(concat!(
+        "document.body.innerHTML = '<section id=\"feed\" aria-busy=\"true\">Loading feed...</section>';",
+        "setTimeout(() => {",
+        "  const f = document.getElementById('feed');",
+        "  f.setAttribute('aria-busy', 'false');",
+        "  f.innerHTML = '<article><h2>Live Feed Ready</h2></article>';",
+        "}, 150);"
+    ));
+    spa2.settle_content_stable(0, 5_000).await;
+    let md2 = spa2.export_rendered_markdown(None);
+    assert!(
+        md2.contains("Live Feed Ready") && !md2.contains("Loading feed"),
+        "settle_content_stable must wait out aria-busy skeleton swap, got:\n{md2}"
+    );
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn markdown_shadow_dom_slot_same_origin_iframe_live_forms_and_inert_filtering() {
+    let html = concat!(
+        "<!doctype html><html><head><style>",
+        ".disp-none { display: none; }",
+        ".vis-hide { visibility: hidden; }",
+        ".vis-show { visibility: visible; }",
+        "</style></head><body>",
+        "<main>",
+        "<x-card><span slot='heading'>Slotted Title</span></x-card>",
+        "<iframe srcdoc='<!doctype html><html><body><p>Iframe Article Body</p><a href=\"/docs\">Frame Docs</a></body></html>'></iframe>",
+        "<form>",
+        "<input id='user' type='text' value='stale-user'>",
+        "<input id='pw' type='password' value='s3cr3t-init'>",
+        "<input id='agree' type='checkbox'>",
+        "<textarea id='bio'>stale-bio</textarea>",
+        "<select id='tier'><option value='free'>Free Tier</option><option value='pro'>Pro Tier</option></select>",
+        "</form>",
+        "<div inert><p>Inert Trap Text</p></div>",
+        "<dialog><p>Closed Dialog Trap</p></dialog>",
+        "<div role='dialog' aria-hidden='true'><p>Hidden Modal Trap</p></div>",
+        "<div class='disp-none'><p>Display None Trap</p></div>",
+        "<div class='vis-hide'>Hidden Parent Text <span class='vis-show'>Visible Descendant Text</span></div>",
+        "</main>",
+        "<script>",
+        "const card = document.querySelector('x-card');",
+        "const sr = card.attachShadow({ mode: 'open' });",
+        "sr.innerHTML = '<h2><slot name=\"heading\"></slot></h2><p>Shadow Inner Copy</p>';",
+        "document.getElementById('user').value = 'alice-live';",
+        "document.getElementById('pw').value = 'top-secret-password';",
+        "document.getElementById('agree').checked = true;",
+        "document.getElementById('bio').value = 'live bio notes';",
+        "document.getElementById('tier').selectedIndex = 1;",
+        "</script>",
+        "</body></html>"
+    );
+
+    let mut page = test_page();
+    page.navigate(&format!("data:text/html,{html}"))
+        .await
+        .unwrap();
+    let md = page.export_rendered_markdown(None);
+
+    // Shadow DOM + <slot> + same-origin <iframe> content appear cleanly.
+    assert!(
+        md.contains("Slotted Title"),
+        "slotted content missing: {md}"
+    );
+    assert!(
+        md.contains("Shadow Inner Copy"),
+        "shadow DOM copy missing: {md}"
+    );
+    assert!(
+        md.contains("Iframe Article Body") && md.contains("Frame Docs"),
+        "same-origin iframe content missing: {md}"
+    );
+
+    // Live JS-mutated form controls appear, and password is redacted.
+    assert!(
+        md.contains("alice-live") && !md.contains("stale-user"),
+        "live input.value must win over stale attribute: {md}"
+    );
+    assert!(
+        !md.contains("top-secret-password") && !md.contains("s3cr3t-init"),
+        "password input value must never leak into Markdown: {md}"
+    );
+    assert!(
+        md.contains("☑"),
+        "live checkbox.checked must render ☑: {md}"
+    );
+    assert!(
+        md.contains("live bio notes") && !md.contains("stale-bio"),
+        "live textarea.value must win: {md}"
+    );
+    assert!(
+        md.contains("☑ Pro Tier") && !md.contains("☑ Free Tier"),
+        "live select.selectedIndex must mark selected option label: {md}"
+    );
+
+    // Visibility & inert filtering: hidden/inert/closed-dialog traps suppressed;
+    // visibility:visible child inside visibility:hidden parent preserved.
+    assert!(
+        !md.contains("Inert Trap Text"),
+        "inert subtree leaked: {md}"
+    );
+    assert!(
+        !md.contains("Closed Dialog Trap"),
+        "closed <dialog> leaked: {md}"
+    );
+    assert!(
+        !md.contains("Hidden Modal Trap"),
+        "aria-hidden dialog leaked: {md}"
+    );
+    assert!(
+        !md.contains("Display None Trap"),
+        "display:none text leaked: {md}"
+    );
+    assert!(
+        !md.contains("Hidden Parent Text"),
+        "visibility:hidden parent text leaked: {md}"
+    );
+    assert!(
+        md.contains("Visible Descendant Text"),
+        "visibility:visible descendant must be preserved: {md}"
+    );
+}

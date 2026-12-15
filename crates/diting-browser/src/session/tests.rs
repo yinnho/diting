@@ -5683,3 +5683,301 @@ async fn click_settles_short_timers_without_stalling_on_far_patrol_intervals() {
     );
     assert!(mgr.close_and_wait(&sid).await);
 }
+
+#[tokio::test]
+async fn snapshot_shadow_dom_slot_same_origin_iframe_and_ref_interaction() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[
+        (
+            "GET /main",
+            r#"<!doctype html><html><body>
+              <x-panel id="card"><button id="slotted-btn" slot="cta">Slotted Action</button></x-panel>
+              <iframe id="embed" src="/child" style="width:400px;height:200px;border:0"></iframe>
+              <script>
+                const card = document.getElementById('card');
+                const sr = card.attachShadow({ mode: 'open' });
+                sr.innerHTML = '<div><button id="shadow-btn">Shadow Save</button><slot name="cta"></slot></div>';
+                sr.getElementById('shadow-btn').addEventListener('click', () => { window.__shadowHit = true; });
+                document.getElementById('slotted-btn').addEventListener('click', () => { window.__slottedHit = true; });
+              </script>
+            </body></html>"#,
+        ),
+        (
+            "GET /child",
+            r#"<!doctype html><html><body>
+              <input id="frame-inp" type="text" placeholder="Frame Field">
+              <button id="frame-btn" onclick="window.__frameClicked = document.getElementById('frame-inp').value">Frame Submit</button>
+            </body></html>"#,
+        ),
+    ]);
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some(&format!("http://127.0.0.1:{port}/main")),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    let snap = mgr
+        .send(&sid, |reply| SessionCommand::Snapshot { reply })
+        .await
+        .unwrap();
+    let els = snap["elements"].as_array().expect("elements array");
+
+    let shadow_btn = els
+        .iter()
+        .find(|e| e["name"] == "Shadow Save")
+        .unwrap_or_else(|| panic!("Shadow Save missing from snapshot: {snap}"));
+    assert!(
+        shadow_btn["shadowPath"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "shadow button must report shadowPath: {shadow_btn}"
+    );
+    let slotted_btn = els
+        .iter()
+        .find(|e| e["name"] == "Slotted Action")
+        .unwrap_or_else(|| panic!("Slotted Action missing from snapshot: {snap}"));
+    let frame_inp = els
+        .iter()
+        .find(|e| e["placeholder"] == "Frame Field")
+        .unwrap_or_else(|| panic!("same-origin iframe input missing from snapshot: {snap}"));
+    assert!(
+        frame_inp["framePath"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "iframe input must report framePath: {frame_inp}"
+    );
+    let frame_btn = els
+        .iter()
+        .find(|e| e["name"] == "Frame Submit")
+        .unwrap_or_else(|| panic!("same-origin iframe button missing from snapshot: {snap}"));
+
+    // Click shadow DOM button, slotted button, and fill+click inside same-origin iframe!
+    let c_shadow = mgr
+        .send(&sid, |reply| SessionCommand::Click {
+            index: shadow_btn["index"].as_u64().unwrap() as usize,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(c_shadow.clicked, "shadow click failed: {c_shadow:?}");
+
+    let c_slotted = mgr
+        .send(&sid, |reply| SessionCommand::Click {
+            index: slotted_btn["index"].as_u64().unwrap() as usize,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(c_slotted.clicked, "slotted click failed: {c_slotted:?}");
+
+    let f_inp = mgr
+        .send(&sid, |reply| SessionCommand::Input {
+            index: frame_inp["index"].as_u64().unwrap() as usize,
+            text: "inside-iframe".to_string(),
+            full_events: false,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f_inp["filled"],
+        serde_json::json!(true),
+        "iframe input failed: {f_inp}"
+    );
+
+    let c_frame = mgr
+        .send(&sid, |reply| SessionCommand::Click {
+            index: frame_btn["index"].as_u64().unwrap() as usize,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(c_frame.clicked, "iframe button click failed: {c_frame:?}");
+
+    let check = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "(() => { const ifr = document.getElementById('embed'); const w = ifr.contentWindow || ifr._iframeWin; return JSON.stringify({ s: !!window.__shadowHit, sl: !!window.__slottedHit, fr: (w && w.__frameClicked) || '' }); })()".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_str(check.as_str().unwrap()).unwrap();
+    assert_eq!(parsed["s"], serde_json::json!(true));
+    assert_eq!(parsed["sl"], serde_json::json!(true));
+    assert_eq!(parsed["fr"], serde_json::json!("inside-iframe"));
+
+    assert!(mgr.close_and_wait(&sid).await);
+}
+
+#[tokio::test]
+async fn snapshot_live_forms_password_redaction_visibility_filtering_and_stale_refs() {
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(None, false, vec![], None, None, None, false, false, None);
+
+    mgr.send(&sid, |reply| SessionCommand::SetContent {
+        html: r#"<!doctype html><html><head><style>
+            .vis-hide { visibility: hidden; }
+            .vis-show { visibility: visible; }
+        </style></head><body>
+            <label for="u">Username</label>
+            <input id="u" type="text" value="stale-val">
+            <label for="p">Password</label>
+            <input id="p" type="password" value="init-secret">
+            <input id="cb" type="checkbox">
+            <textarea id="ta">old-note</textarea>
+            <select id="plan">
+                <option value="basic">Basic Plan</option>
+                <option value="scale">Scale Plan</option>
+            </select>
+            <div inert><button id="inert-btn">Inert Button</button></div>
+            <div aria-hidden="true"><button id="aria-btn">Aria Hidden Button</button></div>
+            <div hidden><button id="hidden-btn">Hidden Attr Button</button></div>
+            <dialog><button id="dlg-btn">Closed Dialog Button</button></dialog>
+            <div class="vis-hide">
+                <button id="vh-btn">Visibility Hidden Button</button>
+                <button id="vv-btn" class="vis-show">Visibility Visible Button</button>
+            </div>
+            <button id="keep-btn">Keep Target</button>
+            <button id="drop-btn">Drop Target</button>
+            <script>
+                document.getElementById('u').value = 'live-user';
+                document.getElementById('p').value = 'super-secret-pw';
+                document.getElementById('cb').checked = true;
+                document.getElementById('ta').value = 'updated-notes';
+                document.getElementById('plan').selectedIndex = 1;
+                document.getElementById('keep-btn').addEventListener('click', () => { window.__keptClicked = true; });
+            </script>
+        </body></html>"#
+            .to_string(),
+        reply,
+    })
+    .await
+    .unwrap();
+
+    let snap = mgr
+        .send(&sid, |reply| SessionCommand::Snapshot { reply })
+        .await
+        .unwrap();
+    let snap_str = snap.to_string();
+    let els = snap["elements"].as_array().expect("elements");
+
+    // Password plaintext must NEVER appear anywhere in snapshot JSON or text.
+    assert!(
+        !snap_str.contains("super-secret-pw") && !snap_str.contains("init-secret"),
+        "password leaked into snapshot: {snap_str}"
+    );
+    let pw = els
+        .iter()
+        .find(|e| e["id"] == "p")
+        .expect("password input present");
+    assert_eq!(pw["value"], serde_json::json!("[redacted]"));
+    assert_eq!(pw["name"], serde_json::json!("Password"));
+
+    // Live JS values/states reflected accurately.
+    let u = els.iter().find(|e| e["id"] == "u").expect("user input");
+    assert_eq!(u["name"], serde_json::json!("Username"));
+    assert_eq!(u["value"], serde_json::json!("live-user"));
+
+    let cb = els.iter().find(|e| e["id"] == "cb").expect("checkbox");
+    assert_eq!(cb["checked"], serde_json::json!(true));
+
+    let ta = els.iter().find(|e| e["id"] == "ta").expect("textarea");
+    assert_eq!(ta["value"], serde_json::json!("updated-notes"));
+
+    let sel = els.iter().find(|e| e["id"] == "plan").expect("select");
+    assert_eq!(sel["value"], serde_json::json!("scale"));
+    assert_eq!(sel["selected"], serde_json::json!("scale"));
+    assert_eq!(sel["selectedText"], serde_json::json!("Scale Plan"));
+
+    // Visibility & inert filtering: traps omitted, visibility:visible child preserved.
+    let ids: Vec<&str> = els.iter().filter_map(|e| e["id"].as_str()).collect();
+    assert!(!ids.contains(&"inert-btn"), "inert button leaked: {ids:?}");
+    assert!(
+        !ids.contains(&"aria-btn"),
+        "aria-hidden button leaked: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"hidden-btn"),
+        "hidden button leaked: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"dlg-btn"),
+        "closed dialog button leaked: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"vh-btn"),
+        "visibility:hidden button leaked: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"vv-btn"),
+        "visibility:visible descendant must be preserved: {ids:?}"
+    );
+
+    // Minor DOM mutation (inserting a sibling before keep-btn) still clicks the exact right element.
+    let keep_idx = els.iter().find(|e| e["id"] == "keep-btn").unwrap()["index"]
+        .as_u64()
+        .unwrap() as usize;
+    let drop_idx = els.iter().find(|e| e["id"] == "drop-btn").unwrap()["index"]
+        .as_u64()
+        .unwrap() as usize;
+
+    mgr.send(&sid, |reply| SessionCommand::Eval {
+        script: "const b = document.createElement('button'); b.textContent = 'Inserted'; document.body.insertBefore(b, document.getElementById('keep-btn')); document.getElementById('drop-btn').remove(); true".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    let kept = mgr
+        .send(&sid, |reply| SessionCommand::Click {
+            index: keep_idx,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(
+        kept.clicked,
+        "keep-btn must remain clickable after sibling insertion: {kept:?}"
+    );
+    assert_eq!(
+        mgr.send(&sid, |reply| SessionCommand::Eval {
+            script: "Boolean(window.__keptClicked)".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap(),
+        serde_json::json!(true)
+    );
+
+    // Removed element produces clear stale-ref refusal instead of clicking wrong element.
+    let dropped = mgr
+        .send(&sid, |reply| SessionCommand::Click {
+            index: drop_idx,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(!dropped.clicked);
+    assert_eq!(dropped.reason.as_deref(), Some("detached"));
+    assert!(
+        dropped
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains(&format!("e{drop_idx}")) && d.contains("Drop Target")),
+        "stale ref detail must identify ref and element, got {:?}",
+        dropped.detail
+    );
+
+    assert!(mgr.close_and_wait(&sid).await);
+}

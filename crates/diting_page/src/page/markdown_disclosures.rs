@@ -98,6 +98,7 @@ pub(super) fn eligible_css_disclosure<D: Dom<NodeId = NodeId>>(
         if dom
             .attribute(cur, "style")
             .is_some_and(has_inline_display_none)
+            || dom.attribute(cur, "inert").is_some()
             || dom
                 .attribute(cur, "hidden")
                 .is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))
@@ -145,6 +146,7 @@ pub(super) fn eligible_nav_css_disclosure<D: Dom<NodeId = NodeId>>(
         if dom
             .attribute(cur, "style")
             .is_some_and(has_inline_display_none)
+            || dom.attribute(cur, "inert").is_some()
             || dom
                 .attribute(cur, "hidden")
                 .is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))

@@ -322,7 +322,14 @@ impl Page {
                 .map(|js| js.probe_settle_timers())
                 .unwrap_or_default();
 
-            if pending_idle_work == 0 && probe.completely_quiet && probe.ready_state_stage == 2 {
+            let activity_changed =
+                max_inflight == 0 && observed_activity_epoch.is_some_and(|e| e != activity_epoch);
+            if pending_idle_work == 0
+                && !activity_changed
+                && probe.completely_quiet
+                && !probe.has_any_timer
+                && probe.ready_state_stage == 2
+            {
                 return;
             }
 
@@ -373,12 +380,57 @@ impl Page {
             .iter()
             .filter(|f| now_ms.saturating_sub(f.dispatched_at_ms) < active_fetch_max_age_ms)
             .count();
+        let active_http = if elapsed_ms < active_fetch_max_age_ms {
+            self.http_client.active_requests() as usize
+        } else {
+            0
+        };
         let pending_lifecycle = self.js.as_mut().is_some_and(|js| {
             js.has_pending_module_load()
+                || js.has_pending_dynamic_imports()
                 || js.has_pending_dynamic_scripts()
                 || (elapsed_ms < active_fetch_max_age_ms && js.has_pending_iframe_loads())
         });
-        active_fetches + usize::from(pending_lifecycle)
+        active_fetches.max(active_http) + usize::from(pending_lifecycle)
+    }
+
+    /// True when the live DOM currently has a visible, non-inert element marked
+    /// `aria-busy="true"` (WAI-ARIA hydration / skeleton-loading state).
+    pub(super) fn has_active_aria_busy(&self) -> bool {
+        self.with_dom(|dom| {
+            let Ok(nodes) = dom.query_selector_all("[aria-busy=\"true\"]") else {
+                return false;
+            };
+            for nid in nodes {
+                let hidden_self = dom
+                    .with_node(nid, |n| {
+                        n.get_attribute("hidden").is_some()
+                            || n.get_attribute("inert").is_some()
+                            || n.get_attribute("style")
+                                .and_then(diting_dom::export::inline_display_is_none)
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(true);
+                if hidden_self {
+                    continue;
+                }
+                let hidden_anc = dom.ancestors(nid).into_iter().any(|anc| {
+                    dom.with_node(anc, |n| {
+                        n.get_attribute("hidden").is_some()
+                            || n.get_attribute("inert").is_some()
+                            || n.get_attribute("style")
+                                .and_then(diting_dom::export::inline_display_is_none)
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+                });
+                if !hidden_anc {
+                    return true;
+                }
+            }
+            false
+        })
+        .unwrap_or(false)
     }
 
     fn is_settle_busy(&mut self, active_fetch_max_age_ms: u64, elapsed_ms: u64) -> bool {
@@ -445,6 +497,7 @@ impl Page {
         let mut saw_long_timeout_for_obs = init_probe
             .ms_to_next_timeout
             .is_some_and(|ms| ms > base_window_ms);
+        const ARIA_BUSY_MAX_WAIT_MS: u64 = 3_000;
         let mut last = self.stability_sample(mode).await;
         let mut quiet_since: Option<tokio::time::Instant> = None;
 
@@ -464,16 +517,25 @@ impl Page {
                 continue;
             }
 
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             let probe = self
                 .js
                 .as_mut()
                 .map(|js| js.probe_settle_timers())
                 .unwrap_or_default();
-            let busy = self.is_settle_busy(fetch_age, started.elapsed().as_millis() as u64);
+            let busy = self.is_settle_busy(fetch_age, elapsed_ms);
+            let runtime_can_mutate = busy
+                || !probe.completely_quiet
+                || probe.has_any_timer
+                || probe.ready_state_stage < 2;
+            let aria_busy = elapsed_ms < ARIA_BUSY_MAX_WAIT_MS
+                && runtime_can_mutate
+                && self.has_active_aria_busy();
 
             match mode {
                 StabilityMode::TextLen => {
                     if !busy
+                        && !aria_busy
                         && self
                             .js
                             .as_mut()
@@ -489,6 +551,7 @@ impl Page {
                     if !saw_runtime_work
                         && quiet_since.is_none()
                         && !busy
+                        && !aria_busy
                         && probe.completely_quiet
                         && !probe.has_any_timer
                         && probe.ready_state_stage == 2
@@ -499,14 +562,14 @@ impl Page {
             }
 
             let target_window_opt = match mode {
-                StabilityMode::TextLen => Some(if saw_runtime_work {
+                StabilityMode::TextLen => Some(if saw_runtime_work || aria_busy {
                     runtime_window_ms
                 } else {
                     base_window_ms
                 }),
                 StabilityMode::DomEpoch => dom_stable_window_ms(
                     probe.ready_state_stage,
-                    saw_runtime_work,
+                    saw_runtime_work || aria_busy,
                     saw_long_timeout_for_obs
                         || probe
                             .ms_to_next_timeout
@@ -517,7 +580,7 @@ impl Page {
                 (Some(win_ms), Some(since)) => {
                     let elapsed = now.saturating_duration_since(since);
                     let win = tokio::time::Duration::from_millis(win_ms);
-                    if !busy && elapsed >= win {
+                    if !busy && !aria_busy && elapsed >= win {
                         return;
                     }
                     win.saturating_sub(elapsed).as_millis() as u64
@@ -555,18 +618,26 @@ impl Page {
                 continue;
             }
 
-            let busy = self.is_settle_busy(fetch_age, started.elapsed().as_millis() as u64);
+            let post_elapsed_ms = started.elapsed().as_millis() as u64;
+            let busy = self.is_settle_busy(fetch_age, post_elapsed_ms);
             let post_probe = self
                 .js
                 .as_mut()
                 .map(|js| js.probe_settle_timers())
                 .unwrap_or_default();
+            let post_can_mutate = busy
+                || !post_probe.completely_quiet
+                || post_probe.has_any_timer
+                || post_probe.ready_state_stage < 2;
+            let post_aria_busy = post_elapsed_ms < ARIA_BUSY_MAX_WAIT_MS
+                && post_can_mutate
+                && self.has_active_aria_busy();
             let has_long_timeout = post_probe
                 .ms_to_next_timeout
                 .is_some_and(|ms| ms > base_window_ms);
             let sample = self.stability_sample(mode).await;
             let now = tokio::time::Instant::now();
-            if sample != last || busy {
+            if sample != last || busy || post_aria_busy {
                 saw_runtime_work = true;
                 saw_long_timeout_for_obs = has_long_timeout;
                 last = sample;
@@ -597,14 +668,19 @@ impl Page {
                 return;
             }
             let idle_complete = match mode {
-                StabilityMode::TextLen => idle,
+                StabilityMode::TextLen => {
+                    idle && !post_aria_busy
+                        && post_probe.completely_quiet
+                        && !post_probe.has_any_timer
+                }
                 // In DomEpoch (`domstable`), only finish early before
                 // `target_window` closes when the realm is 100% drained (zero
                 // timers in the wheel, zero macrotasks, zero fetches, and
                 // `readyState === "complete"`). If any timer remains armed,
                 // observe the full Moli stability window (`350ms` / `1_200ms`).
                 StabilityMode::DomEpoch => {
-                    idle && post_probe.completely_quiet
+                    idle && !post_aria_busy
+                        && post_probe.completely_quiet
                         && !post_probe.has_any_timer
                         && post_probe.ready_state_stage == 2
                 }

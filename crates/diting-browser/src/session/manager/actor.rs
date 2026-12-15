@@ -27,7 +27,8 @@ use super::super::commands::{
     ScrollDirection, SessionClickResponse, SessionCommand, SessionEvent, SessionNavResponse,
 };
 use super::super::interact::{
-    click_by_index, click_xy, drag_xy, extract_indexed_state, input_by_index, set_files_by_selector,
+    click_by_index, click_xy, drag_xy, extract_indexed_state, input_by_index,
+    set_files_by_selector, ElementRefMeta,
 };
 use super::super::record::{inject_storage_js, RecordedAction};
 use super::super::snapshot::extract_snapshot;
@@ -267,7 +268,7 @@ pub(super) fn session_thread(
                 try_inject_storage(&mut page, &mut pending_storage);
 
                 // Element index → _nid mapping (rebuilt on each /state call).
-                let element_map: HashMap<usize, u64> = HashMap::new();
+                let element_map: HashMap<usize, ElementRefMeta> = HashMap::new();
 
                 // Command loop. Between commands the JS event loop keeps
                 // running (200ms slices) instead of freezing on a blocking
@@ -647,7 +648,7 @@ struct SessionActor {
     /// Origin-gated storage blob waiting for its landing (#141).
     pending_storage: Option<Value>,
     /// Element index → _nid mapping (rebuilt on each /state call).
-    element_map: HashMap<usize, u64>,
+    element_map: HashMap<usize, ElementRefMeta>,
     /// Commands parked while a navigation owned the page (#193).
     pending_replay: std::collections::VecDeque<SessionCommand>,
     /// CDP `Page.addScriptToEvaluateOnNewDocument` registrations:

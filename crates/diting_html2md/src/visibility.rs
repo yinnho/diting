@@ -1,17 +1,29 @@
 use crate::{Dom, NodeKind};
 
 /// True when `node` is a WAI-ARIA modal dialog explicitly marked hidden from
-/// the accessibility tree (`role="dialog"|"alertdialog"` with
-/// `aria-hidden="true"`), the ARIA equivalent of a closed HTML5 `<dialog>`.
+/// the accessibility tree (`role="dialog"|"alertdialog"` or `aria-modal="true"`
+/// with `aria-hidden="true"`), a closed HTML5 `<dialog>`, or an `inert` subtree.
 pub(crate) fn is_hidden_aria_dialog<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
-    if !matches!(dom.node_kind(node), NodeKind::Element(_)) {
+    let NodeKind::Element(tag) = dom.node_kind(node) else {
         return false;
+    };
+    if dom.attribute(node, "inert").is_some() {
+        return true;
+    }
+    if tag.eq_ignore_ascii_case("dialog") && dom.attribute(node, "open").is_none() {
+        return true;
     }
     let aria_hidden = dom
         .attribute(node, "aria-hidden")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
     if !aria_hidden {
         return false;
+    }
+    if dom
+        .attribute(node, "aria-modal")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
     }
     dom.attribute(node, "role").is_some_and(|role| {
         role.split_ascii_whitespace().any(|tok| {

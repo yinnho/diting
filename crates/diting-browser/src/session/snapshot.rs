@@ -5,7 +5,7 @@
 //! [`super::interact::collect_interactive_raw`].
 use serde_json::{json, Value};
 
-use super::interact::collect_interactive_raw;
+use super::interact::{collect_interactive_raw, ElementRefMeta};
 use crate::page::Page;
 use std::collections::HashMap;
 
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 /// subsequent click/input by `ref` or `index` hit the same nodes.
 pub(crate) fn extract_snapshot(
     page: &mut Page,
-    element_map: &mut HashMap<usize, u64>,
+    element_map: &mut HashMap<usize, ElementRefMeta>,
 ) -> Result<Value, String> {
     let parsed = collect_interactive_raw(page, element_map)?;
     Ok(format_snapshot_json(&parsed))
@@ -48,6 +48,14 @@ pub(crate) fn format_snapshot_text(snap: &Value) -> String {
             {
                 line.push_str(" disabled");
             }
+            if let Some(chk) = el.get("checked").and_then(|v| v.as_bool()) {
+                line.push_str(if chk { " checked" } else { " unchecked" });
+            }
+            if let Some(sel) = el.get("selectedText").and_then(|v| v.as_str()) {
+                if !sel.is_empty() {
+                    line.push_str(&format!(" selected=\"{}\"", escape_name(sel)));
+                }
+            }
             if let Some(v) = el.get("value").and_then(|v| v.as_str()) {
                 if !v.is_empty() {
                     line.push_str(&format!(" value=\"{}\"", escape_name(v)));
@@ -56,6 +64,18 @@ pub(crate) fn format_snapshot_text(snap: &Value) -> String {
             if let Some(ph) = el.get("placeholder").and_then(|v| v.as_str()) {
                 if !ph.is_empty() {
                     line.push_str(&format!(" placeholder=\"{}\"", escape_name(ph)));
+                }
+            }
+            if let Some(fp) = el.get("framePath").and_then(|v| v.as_array()) {
+                if !fp.is_empty() {
+                    let joined: Vec<&str> = fp.iter().filter_map(Value::as_str).collect();
+                    line.push_str(&format!(" frame=\"{}\"", escape_name(&joined.join(">"))));
+                }
+            }
+            if let Some(sp) = el.get("shadowPath").and_then(|v| v.as_array()) {
+                if !sp.is_empty() {
+                    let joined: Vec<&str> = sp.iter().filter_map(Value::as_str).collect();
+                    line.push_str(&format!(" shadow=\"{}\"", escape_name(&joined.join(">"))));
                 }
             }
             out.push_str(&line);
@@ -104,9 +124,27 @@ fn format_snapshot_json(parsed: &Value) -> Value {
             {
                 obj["disabled"] = json!(true);
             }
+            if let Some(chk) = el.get("checked").and_then(|v| v.as_bool()) {
+                obj["checked"] = json!(chk);
+            }
             if let Some(v) = el.get("value") {
                 if !v.as_str().unwrap_or("").is_empty() {
                     obj["value"] = v.clone();
+                }
+            }
+            if let Some(sel_text) = el.get("selectedText").and_then(|v| v.as_str()) {
+                if !sel_text.is_empty() {
+                    obj["selectedText"] = json!(sel_text);
+                }
+            }
+            if let Some(sp) = el.get("shadowPath").and_then(|v| v.as_array()) {
+                if !sp.is_empty() {
+                    obj["shadowPath"] = json!(sp);
+                }
+            }
+            if let Some(fp) = el.get("framePath").and_then(|v| v.as_array()) {
+                if !fp.is_empty() {
+                    obj["framePath"] = json!(fp);
                 }
             }
             if let Some(attrs) = attrs {
@@ -119,7 +157,7 @@ fn format_snapshot_json(parsed: &Value) -> Value {
                         }
                     }
                 }
-                if attrs.contains_key("checked") {
+                if obj.get("checked").is_none() && attrs.contains_key("checked") {
                     obj["checked"] = json!(true);
                 }
                 if let Some(sel) = attrs.get("selected").and_then(|v| v.as_str()) {

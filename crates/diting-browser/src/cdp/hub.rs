@@ -419,6 +419,8 @@ pub(super) struct Hub {
     pub(super) workers: HashMap<String, super::workers::WorkerSlot>,
     /// Concurrent in-flight page target creations (closes TOCTOU bypass of `MAX_CDP_PAGES`).
     pub(super) in_flight_page_creates: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Per-window bounds and target-to-window mapping (`Browser.*WindowBounds`).
+    pub(super) windows: super::window::WindowStore,
 }
 
 /// Cancellation-safe RAII reservation for `Hub::in_flight_page_creates`.
@@ -440,7 +442,7 @@ pub(super) struct ClientSlot {
     pub(super) auto_attach_shared_worker_wait: bool,
     pub(super) wait_debugger: bool,
     pub(super) discover: bool,
-    pub(super) download: Option<download::DownloadConfig>,
+    pub(super) downloads: HashMap<Option<String>, download::DownloadConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -797,7 +799,7 @@ impl Hub {
                 auto_attach_shared_worker_wait: false,
                 wait_debugger: false,
                 discover: false,
-                download: None,
+                downloads: HashMap::new(),
             },
         );
         let home = page.map(|target| {
@@ -866,14 +868,6 @@ impl Hub {
             .filter(|page| page.owner == client)
             .map(|page| page.target_id.clone())
             .collect()
-    }
-
-    /// `(discover, auto_attach, wait_debugger)` of a socket.
-    pub(super) fn flags(&self, client: u64) -> (bool, bool, bool) {
-        self.clients
-            .get(&client)
-            .map(|slot| (slot.discover, slot.auto_attach, slot.wait_debugger))
-            .unwrap_or((false, false, false))
     }
 
     /// Every `(client, session_level)` subscribed to `Target.setDiscoverTargets`.
@@ -1379,6 +1373,7 @@ impl Hub {
             let Some(page) = self.pages.remove(target) else {
                 continue;
             };
+            self.windows.unbind_target(target);
             if let Ok(mut pk) = page.pause_kind.lock() {
                 *pk = None;
             }

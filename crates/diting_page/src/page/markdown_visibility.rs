@@ -48,11 +48,12 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
         let mut order = Vec::new();
         let mut visited = HashSet::new();
         let mut stack = Vec::new();
+        const MAX_MD_TREE_DEPTH: usize = 256;
         for &r in roots.iter().rev() {
-            stack.push(r);
+            stack.push((r, 0usize));
         }
-        while let Some(id) = stack.pop() {
-            if !visited.insert(id) {
+        while let Some((id, depth)) = stack.pop() {
+            if depth > MAX_MD_TREE_DEPTH || !visited.insert(id) {
                 continue;
             }
             if matches!(dom.node_kind(id), NodeKind::Element(_)) || styles.contains_key(&id) {
@@ -63,7 +64,7 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                 parent_map.entry(kid).or_insert(id);
             }
             for kid in kids.into_iter().rev() {
-                stack.push(kid);
+                stack.push((kid, depth + 1));
             }
         }
 
@@ -385,8 +386,18 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                             node,
                         )
                     }));
+            let is_inert = dom.attribute(node, "inert").is_some();
+            let is_closed_dialog = matches!(dom.node_kind(node), NodeKind::Element("dialog"))
+                && dom.attribute(node, "open").is_none();
+            let unstyled_hidden = !has_style
+                && dom
+                    .attribute(node, "hidden")
+                    .is_some_and(|v| !v.trim().eq_ignore_ascii_case("until-found"));
             if collapsed_table_part
+                || is_inert
+                || is_closed_dialog
                 || ((values.display_none
+                    || unstyled_hidden
                     || aria_and_visually_hidden
                     || (is_frame_host && visibility_mode == VisibilityMode::Hidden))
                     && !in_source

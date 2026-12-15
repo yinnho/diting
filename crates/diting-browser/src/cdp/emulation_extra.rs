@@ -30,6 +30,7 @@ pub(super) fn is_handled(method: &str) -> bool {
             | "Page.captureSnapshot"
             | "Page.getAppManifest"
             | "Page.setInterceptFileChooserDialog"
+            | "Page.setDownloadBehavior"
     )
 }
 
@@ -378,6 +379,9 @@ pub(super) async fn handle_page(
         }
         "Page.getAppManifest" => {
             super::manifest::handle_get_app_manifest(hub, id, session, params).await
+        }
+        "Page.setDownloadBehavior" => {
+            super::download::set_page_download_behavior(hub, id, session, params).await
         }
         "Page.setInterceptFileChooserDialog" => {
             let enabled = boolean(params, "enabled")?;
@@ -897,7 +901,11 @@ pub(super) async fn handle_device_metrics(
         Some(prev) => {
             super::emulation::emulate_run(engine, "Emulation.setDeviceMetricsOverride", &prev).await
         }
-        None => super::emulation::emulate_run(engine, method, params).await,
+        None => {
+            let res = super::emulation::emulate_run(engine, method, params).await?;
+            let _ = super::window::restore_window_viewport_if_custom(hub, frame_id, engine).await;
+            Ok(res)
+        }
     }
 }
 

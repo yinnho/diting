@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use super::commands::SessionClickResponse;
-use super::interact::INPUT_HELPERS;
+use super::interact::{ElementRefMeta, INPUT_HELPERS};
 use crate::page::Page;
 
 pub(crate) fn mouse_button_code(button: &str) -> u8 {
@@ -395,10 +395,45 @@ pub(super) fn humanized_drag_plan(
 
 const CLICK_RECHECK_SCRIPT: &str = r#"(function() {
     var el = globalThis._wrap && globalThis._wrap(NID);
-    if (!el || !el.tagName) return JSON.stringify({clicked: false, reason: 'gone'});
-    if (!el.isConnected) return JSON.stringify({clicked: false, reason: 'detached'});
-    if (el.matches(':disabled') || el.closest('[aria-disabled="true"],[inert]'))
+    var refLabel = REF_LABEL;
+    var expectedTag = EXPECTED_TAG;
+    if (!el || !el.tagName) return JSON.stringify({clicked: false, reason: 'gone', detail: 'stale ref ' + refLabel + ' is no longer in the DOM — re-run /snapshot'});
+    if (!el.isConnected) return JSON.stringify({clicked: false, reason: 'detached', detail: 'stale ref ' + refLabel + ' was detached from the DOM — re-run /snapshot'});
+    var actualTag = String(el.tagName).toLowerCase();
+    if (expectedTag && actualTag !== expectedTag) {
+        return JSON.stringify({clicked: false, reason: 'stale_ref', detail: 'stale ref ' + refLabel + ' expected <' + expectedTag + '> but resolved to <' + actualTag + '> — re-run /snapshot'});
+    }
+    function composedDisabledOrInert(node) {
+        if (node.disabled || (node.matches && node.matches(':disabled'))) return true;
+        var cur = node;
+        for (var d = 0; cur && d < 64; d++) {
+            if (cur.nodeType === 1) {
+                if (cur.hasAttribute && (cur.hasAttribute('inert') || cur.getAttribute('aria-disabled') === 'true')) return true;
+            }
+            if (cur.parentElement) {
+                cur = cur.parentElement;
+            } else if (cur.getRootNode) {
+                var rn = cur.getRootNode();
+                if (rn && rn.host) { cur = rn.host; }
+                else if (rn && rn._iframeEl) { cur = rn._iframeEl; }
+                else if (cur._ownerDoc && cur._ownerDoc._iframeEl) { cur = cur._ownerDoc._iframeEl; }
+                else { break; }
+            } else {
+                break;
+            }
+        }
+        return false;
+    }
+    if (composedDisabledOrInert(el))
         return JSON.stringify({clicked: false, reason: 'disabled'});
+    var frameScope = (globalThis.__diting_frameScopeOf && globalThis.__diting_frameScopeOf(el)) || null;
+    var ownerDoc = (frameScope && frameScope[0]) || el.ownerDocument || document;
+    var gcs = (frameScope && frameScope[1] && frameScope[1].getComputedStyle)
+        || (ownerDoc && ownerDoc.defaultView && ownerDoc.defaultView.getComputedStyle)
+        || window.getComputedStyle;
+    var cs = gcs ? gcs(el) : null;
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse'))
+        return JSON.stringify({clicked: false, reason: 'not_visible'});
     if (typeof el.checkVisibility === 'function' &&
         !el.checkVisibility({checkVisibilityCSS: true}))
         return JSON.stringify({clicked: false, reason: 'not_visible'});
@@ -406,8 +441,24 @@ const CLICK_RECHECK_SCRIPT: &str = r#"(function() {
     var r = el.getBoundingClientRect();
     if (r.width <= 0 && r.height <= 0)
         return JSON.stringify({clicked: false, reason: 'not_visible'});
-    var hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-    if (!hit || (hit !== el && !el.contains(hit) && !hit.contains(el))) {
+    var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    var hit = (ownerDoc && ownerDoc.elementFromPoint) ? ownerDoc.elementFromPoint(cx, cy) : null;
+    for (var sd = 0; hit && hit !== el && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && sd < 16; sd++) {
+        var innerHit = hit.shadowRoot.elementFromPoint(cx, cy);
+        if (!innerHit || innerHit === hit) break;
+        hit = innerHit;
+    }
+    function composedContains(anc, node) {
+        if (!anc || !node) return false;
+        if (anc === node || (anc.contains && anc.contains(node))) return true;
+        var cur = node;
+        for (var d = 0; cur && d < 64; d++) {
+            if (cur === anc) return true;
+            cur = cur.parentNode || (cur.host ? cur.host : null);
+        }
+        return false;
+    }
+    if (!hit || (!composedContains(el, hit) && !composedContains(hit, el))) {
         function desc(e) {
             if (!e || !e.tagName) return 'unknown';
             var s = '<' + String(e.tagName).toLowerCase();
@@ -419,21 +470,52 @@ const CLICK_RECHECK_SCRIPT: &str = r#"(function() {
         return JSON.stringify({clicked: false, reason: 'covered_by',
             covered_by: hit ? desc(hit) : 'nothing (center point outside the viewport)'});
     }
-    if (globalThis.__diting_focusTextEntry) globalThis.__diting_focusTextEntry(el);
-    el.click();
+    var runClick = function() {
+        if (globalThis.__diting_focusTextEntry) globalThis.__diting_focusTextEntry(el);
+        el.click();
+    };
+    if (globalThis.__diting_inFrameScope && frameScope) {
+        globalThis.__diting_inFrameScope(frameScope, runClick);
+    } else {
+        runClick();
+    }
     return JSON.stringify({clicked: true});
 })()"#;
 
+fn ref_label(index: usize, meta: &ElementRefMeta) -> String {
+    let mut s = if meta.name.is_empty() {
+        format!("e{index} ({})", meta.role)
+    } else {
+        format!("e{index} ({} {:?})", meta.role, meta.name)
+    };
+    if !meta.frame_path.is_empty() {
+        s.push_str(&format!(" in frame {}", meta.frame_path.join(">")));
+    }
+    if !meta.shadow_path.is_empty() {
+        s.push_str(&format!(" in shadow {}", meta.shadow_path.join(">")));
+    }
+    s
+}
+
 pub(crate) async fn click_by_index(
     page: &mut Page,
-    element_map: &HashMap<usize, u64>,
+    element_map: &HashMap<usize, ElementRefMeta>,
     index: usize,
 ) -> Result<SessionClickResponse, String> {
-    let nid = *element_map
-        .get(&index)
-        .ok_or_else(|| format!("invalid index: {}", index))?;
+    let meta = element_map.get(&index).ok_or_else(|| {
+        format!(
+            "invalid index: {} (stale or unknown ref e{} — run /snapshot or /state first)",
+            index, index
+        )
+    })?;
     page.evaluate_with_timeout(INPUT_HELPERS, crate::page::INTERACTION_EVAL_TIMEOUT);
-    let js = CLICK_RECHECK_SCRIPT.replacen("NID", &nid.to_string(), 1);
+    let label_lit =
+        serde_json::to_string(&ref_label(index, meta)).unwrap_or_else(|_| "\"\"".into());
+    let tag_lit = serde_json::to_string(&meta.tag).unwrap_or_else(|_| "\"\"".into());
+    let js = CLICK_RECHECK_SCRIPT
+        .replacen("NID", &meta.nid.to_string(), 1)
+        .replacen("REF_LABEL", &label_lit, 1)
+        .replacen("EXPECTED_TAG", &tag_lit, 1);
     let result = page.evaluate_with_timeout(&js, crate::page::INTERACTION_EVAL_TIMEOUT);
     let verdict = result
         .as_str()
@@ -459,6 +541,10 @@ pub(crate) async fn click_by_index(
             .get("reason")
             .and_then(Value::as_str)
             .map(str::to_string),
+        detail: verdict
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         covered_by: verdict
             .get("covered_by")
             .and_then(Value::as_str)
@@ -469,7 +555,7 @@ pub(crate) async fn click_by_index(
 
 pub(crate) fn input_by_index(
     page: &mut Page,
-    element_map: &HashMap<usize, u64>,
+    element_map: &HashMap<usize, ElementRefMeta>,
     index: usize,
     text: &str,
     full_events: bool,
@@ -486,21 +572,32 @@ pub(crate) fn input_by_index(
             "full_events input text exceeds maximum {MAX_FULL_EVENTS_CHARS} chars"
         ));
     }
-    let nid = *element_map
-        .get(&index)
-        .ok_or_else(|| format!("invalid index: {}", index))?;
+    let meta = element_map.get(&index).ok_or_else(|| {
+        format!(
+            "invalid index: {} (stale or unknown ref e{} — run /snapshot or /state first)",
+            index, index
+        )
+    })?;
+    let nid = meta.nid;
+    let expected_tag_lit = serde_json::to_string(&meta.tag).unwrap_or_else(|_| "\"\"".into());
+    let ref_label_lit =
+        serde_json::to_string(&ref_label(index, meta)).unwrap_or_else(|_| "\"\"".into());
     page.evaluate_with_timeout(INPUT_HELPERS, crate::page::INTERACTION_EVAL_TIMEOUT);
     let text_lit = serde_json::to_string(text).expect("str serialization is infallible");
+    let stale_check = format!(
+        r#"if (!el || !el.tagName) return JSON.stringify({{filled:false,reason:'no-element',detail:'stale ref ' + {ref_label_lit} + ' is no longer in the DOM — re-run /snapshot'}}); if (!el.isConnected) return JSON.stringify({{filled:false,reason:'detached',detail:'stale ref ' + {ref_label_lit} + ' was detached — re-run /snapshot'}}); if ({expected_tag_lit} && String(el.tagName).toLowerCase() !== {expected_tag_lit}) return JSON.stringify({{filled:false,reason:'stale_ref',detail:'stale ref ' + {ref_label_lit} + ' expected <' + {expected_tag_lit} + '> — re-run /snapshot'}}); var _ic = el; for (var _d = 0; _ic && _d < 64; _d++) {{ if (_ic.nodeType === 1 && _ic.hasAttribute && _ic.hasAttribute('inert')) return '{{"filled":false,"reason":"disabled"}}'; _ic = _ic.parentElement || (_ic.getRootNode && (_ic.getRootNode().host || _ic.getRootNode()._iframeEl)) || null; }}"#
+    );
     let select_branch = format!(
-        r#"if (el.tagName === 'SELECT') {{ if (!el.isConnected) return '{{"filled":false,"reason":"detached"}}'; if (el.disabled) return '{{"filled":false,"reason":"disabled"}}'; var want = String({text}); var wantTrim = want.trim(); var wantLow = wantTrim.toLowerCase(); var opts = Array.from(el.options || []); var hit = opts.find(function(o) {{ return !o.disabled && o.value === want; }}) || opts.find(function(o) {{ return !o.disabled && (o.text || '').trim() === wantTrim; }}) || opts.find(function(o) {{ return !o.disabled && (o.value.toLowerCase() === wantLow || (o.text || '').trim().toLowerCase() === wantLow); }}); if (!hit) return '{{"filled":false,"reason":"option-not-found"}}'; el.focus(); hit.selected = true; el.value = hit.value; el.dispatchEvent(new Event('input', {{bubbles: true}})); el.dispatchEvent(new Event('change', {{bubbles: true}})); return JSON.stringify({{filled: true, tag: 'select', id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }}"#,
+        r#"if (el.tagName === 'SELECT') {{ if (el.disabled) return '{{"filled":false,"reason":"disabled"}}'; var want = String({text}); var wantTrim = want.trim(); var wantLow = wantTrim.toLowerCase(); var opts = Array.from(el.options || []); var hit = opts.find(function(o) {{ return !o.disabled && o.value === want; }}) || opts.find(function(o) {{ return !o.disabled && (o.text || '').trim() === wantTrim; }}) || opts.find(function(o) {{ return !o.disabled && (o.value.toLowerCase() === wantLow || (o.text || '').trim().toLowerCase() === wantLow); }}); if (!hit) return '{{"filled":false,"reason":"option-not-found"}}'; el.focus(); hit.selected = true; el.value = hit.value; el.dispatchEvent(new Event('input', {{bubbles: true}})); el.dispatchEvent(new Event('change', {{bubbles: true}})); return JSON.stringify({{filled: true, tag: 'select', id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }}"#,
         text = text_lit,
     );
-    let guard = "if (!el.isConnected) return '{\"filled\":false,\"reason\":\"detached\"}'; if (el.disabled) return '{\"filled\":false,\"reason\":\"disabled\"}'; if (el.readOnly || el.closest('[aria-readonly=\"true\"]')) return '{\"filled\":false,\"reason\":\"readonly\"}';";
+    let guard = "if (el.disabled) return '{\"filled\":false,\"reason\":\"disabled\"}'; if (el.readOnly || (el.closest && el.closest('[aria-readonly=\"true\"]'))) return '{\"filled\":false,\"reason\":\"readonly\"}';";
     let set_value = "if (el._valueTracker) el._valueTracker.setValue(''); var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; var p = Object.getOwnPropertyDescriptor(proto, 'value');";
     let js_body: String = if full_events {
         format!(
-            r#"(function() {{ var el = globalThis._wrap && globalThis._wrap({nid}); if (!el) return '{{"filled":false,"reason":"no-element"}}'; {select_branch} if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return '{{"filled":false,"reason":"wrong-tag"}}'; {guard} el.focus(); {set_value} var text = {text}; var cur = ''; for (var i = 0; i < text.length; i++) {{ var ch = text[i]; if (ch === '\r') continue; var enter = ch === '\n'; var key = enter ? 'Enter' : ch; var kc = enter ? 13 : ch.charCodeAt(0); var kev = function(t) {{ return new KeyboardEvent(t, {{key: key, keyCode: kc, which: kc, bubbles: true, cancelable: true}}); }}; var kd = el.dispatchEvent(kev('keydown')); if (!enter || el.tagName === 'TEXTAREA') {{ if (p && p.set) p.set.call(el, cur + ch); else el.value = cur + ch; cur = cur + ch; el.dispatchEvent(new Event('input', {{bubbles: true}})); }} var kp = el.dispatchEvent(kev('keypress')); if (enter && el.tagName !== 'TEXTAREA' && kd && kp && globalThis.__diting_enterDefault) globalThis.__diting_enterDefault(el); el.dispatchEvent(kev('keyup')); }} el.dispatchEvent(new Event('change', {{bubbles: true}})); el.blur(); return JSON.stringify({{filled: true, tag: el.tagName.toLowerCase(), id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }})()"#,
+            r#"(function() {{ var el = globalThis._wrap && globalThis._wrap({nid}); {stale_check} var run = function() {{ {select_branch} if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return '{{"filled":false,"reason":"wrong-tag"}}'; {guard} el.focus(); {set_value} var text = {text}; var cur = ''; for (var i = 0; i < text.length; i++) {{ var ch = text[i]; if (ch === '\r') continue; var enter = ch === '\n'; var key = enter ? 'Enter' : ch; var kc = enter ? 13 : ch.charCodeAt(0); var kev = function(t) {{ return new KeyboardEvent(t, {{key: key, keyCode: kc, which: kc, bubbles: true, cancelable: true}}); }}; var kd = el.dispatchEvent(kev('keydown')); if (!enter || el.tagName === 'TEXTAREA') {{ if (p && p.set) p.set.call(el, cur + ch); else el.value = cur + ch; cur = cur + ch; el.dispatchEvent(new Event('input', {{bubbles: true}})); }} var kp = el.dispatchEvent(kev('keypress')); if (enter && el.tagName !== 'TEXTAREA' && kd && kp && globalThis.__diting_enterDefault) globalThis.__diting_enterDefault(el); el.dispatchEvent(kev('keyup')); }} el.dispatchEvent(new Event('change', {{bubbles: true}})); el.blur(); return JSON.stringify({{filled: true, tag: el.tagName.toLowerCase(), id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }}; return (globalThis.__diting_inFrameScope && globalThis.__diting_frameScopeOf) ? globalThis.__diting_inFrameScope(globalThis.__diting_frameScopeOf(el), run) : run(); }})()"#,
             nid = nid,
+            stale_check = stale_check,
             select_branch = select_branch,
             guard = guard,
             set_value = set_value,
@@ -508,8 +605,9 @@ pub(crate) fn input_by_index(
         )
     } else {
         format!(
-            r#"(function() {{ var el = globalThis._wrap && globalThis._wrap({nid}); if (!el) return '{{"filled":false,"reason":"no-element"}}'; {select_branch} if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return '{{"filled":false,"reason":"wrong-tag"}}'; {guard} el.focus(); {set_value} if (p && p.set) p.set.call(el, {text}); else el.value = {text}; el.dispatchEvent(new Event('input', {{bubbles: true}})); el.dispatchEvent(new Event('change', {{bubbles: true}})); return JSON.stringify({{filled: true, tag: el.tagName.toLowerCase(), id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }})()"#,
+            r#"(function() {{ var el = globalThis._wrap && globalThis._wrap({nid}); {stale_check} var run = function() {{ {select_branch} if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return '{{"filled":false,"reason":"wrong-tag"}}'; {guard} el.focus(); {set_value} if (p && p.set) p.set.call(el, {text}); else el.value = {text}; el.dispatchEvent(new Event('input', {{bubbles: true}})); el.dispatchEvent(new Event('change', {{bubbles: true}})); return JSON.stringify({{filled: true, tag: el.tagName.toLowerCase(), id: el.id || '', name: el.getAttribute('name') || '', value: el.value}}); }}; return (globalThis.__diting_inFrameScope && globalThis.__diting_frameScopeOf) ? globalThis.__diting_inFrameScope(globalThis.__diting_frameScopeOf(el), run) : run(); }})()"#,
             nid = nid,
+            stale_check = stale_check,
             select_branch = select_branch,
             guard = guard,
             set_value = set_value,

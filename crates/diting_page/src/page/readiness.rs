@@ -597,15 +597,22 @@ impl Page {
             .as_mut()
             .map(|js| js.probe_runtime_readiness(SOON_WORK_MS, DELAYED_SHELL_GRACE_MS))
             .unwrap_or_default();
+        let pending_dynamic_imports = self
+            .js
+            .as_ref()
+            .is_some_and(|js| js.has_pending_dynamic_imports());
         let now_ms = diting_net::client::epoch_ms();
         let active_scripted_fetch = self
             .scripted_in_flight()
             .iter()
             .any(|f| now_ms.saturating_sub(f.dispatched_at_ms) < IN_FLIGHT_NET_MAX_AGE_MS);
+        let pending_module = rt_signals.pending_module || pending_dynamic_imports;
         let in_flight_network =
-            active_scripted_fetch || rt_signals.pending_module || rt_signals.pending_iframe_loads;
+            active_scripted_fetch || pending_module || rt_signals.pending_iframe_loads;
         let quiet_effective =
             rt_signals.quiet_within_window || (interval_steady && rt_signals.intervals_only);
+        let soon_work = pending_module || in_flight_network || !quiet_effective;
+        let aria_busy = (soon_work || rt_signals.delayed_oneshot) && self.has_active_aria_busy();
         ReadinessSignals {
             text_bytes: text.len(),
             text_short: rendered_text_is_short(text),
@@ -613,10 +620,10 @@ impl Page {
                 .document_status()
                 .is_some_and(uses_non_success_replacement_wait),
             router_outlet_empty,
-            main_outlet_empty,
-            pending_module: rt_signals.pending_module,
+            main_outlet_empty: main_outlet_empty || aria_busy,
+            pending_module,
             in_flight_network,
-            soon_work: rt_signals.pending_module || in_flight_network || !quiet_effective,
+            soon_work,
             delayed_oneshot: rt_signals.delayed_oneshot,
             output_grew: false,
         }

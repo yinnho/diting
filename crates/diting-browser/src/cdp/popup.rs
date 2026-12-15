@@ -899,6 +899,7 @@ async fn open_popup_target(
     let mut out = Out::default();
     let defer_for_debugger;
     let mut prev_active_engine: Option<String> = None;
+    let win_sync: Option<(i64, i64)>;
     {
         let mut guard = hub.lock().await;
         if (page.context != super::CONTEXT_ID && !guard.contexts.contains(&page.context))
@@ -908,11 +909,23 @@ async fn open_popup_target(
             crate::session::close_session_and_wait(&engine).await;
             return;
         }
-        let (_, auto_attach, waiting) = guard.flags(owner);
-        defer_for_debugger = want_nav && auto_attach && waiting;
+        let auto_clients: Vec<(u64, bool, bool)> = guard
+            .clients
+            .iter()
+            .filter(|(_, slot)| slot.auto_attach)
+            .map(|(cid, slot)| (*cid, slot.auto_attach_tabs, slot.wait_debugger))
+            .collect();
+        defer_for_debugger = want_nav && auto_clients.iter().any(|(_, _, w)| *w);
         if defer_for_debugger {
             page.pending_popup_url = Some(url.clone());
         }
+        let (_, win_bounds, sync_win_vp) = guard.windows.bind_target(
+            &child_target_id,
+            &page.context,
+            false,
+            super::window::WindowInit::default(),
+        );
+        win_sync = sync_win_vp.then_some((win_bounds.width, win_bounds.height));
         let info = info_of(&guard, &page);
         guard.pages.insert(child_target_id.clone(), page);
         if !background {
@@ -957,13 +970,28 @@ async fn open_popup_target(
                 json!({ "targetInfo": info }),
             );
         }
-        if auto_attach {
-            let _ =
-                guard.attach_page_from(&child_target_id, 0, owner, None, true, waiting, &mut out);
+        for (ac, wants_tabs, waiting) in auto_clients {
+            if wants_tabs {
+                let _ = super::inspector_extra::attach_tab(
+                    &mut guard,
+                    &child_target_id,
+                    ac,
+                    None,
+                    true,
+                    waiting,
+                    &mut out,
+                );
+            } else {
+                let _ =
+                    guard.attach_page_from(&child_target_id, 0, ac, None, true, waiting, &mut out);
+            }
         }
     }
     for (outbox, frame) in out.spill {
         let _ = outbox.send(frame);
+    }
+    if let Some((w, h)) = win_sync {
+        super::window::sync_engine_viewport(&engine, w, h).await;
     }
     if background {
         super::inspector_extra::set_page_visibility(&engine, false).await;

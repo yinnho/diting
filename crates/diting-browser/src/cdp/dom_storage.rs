@@ -188,7 +188,7 @@ mod tests {
                 auto_attach_shared_worker_wait: false,
                 wait_debugger: false,
                 discover: false,
-                download: None,
+                downloads: std::collections::HashMap::new(),
             },
         );
         hub.pages.insert(

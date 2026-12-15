@@ -35,6 +35,8 @@ mod wave6_p0_debugger;
 mod wave6_p1;
 #[cfg(test)]
 mod webmcp;
+#[cfg(test)]
+mod window_and_lifecycle;
 
 use std::time::Duration;
 

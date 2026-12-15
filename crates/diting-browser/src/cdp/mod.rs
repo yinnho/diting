@@ -72,6 +72,7 @@ mod target;
 mod text_input;
 mod trace;
 mod webmcp;
+mod window;
 mod workers;
 
 use std::sync::atomic::AtomicU64;

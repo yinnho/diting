@@ -15,8 +15,8 @@
 use serde_json::{json, Value};
 
 use super::params::{
-    boolean, integer, invalid, invalid_params, kinds, object, optional_boolean, optional_string,
-    string, valid_proxy_server, validate_target_filter, validate_target_url, Kind,
+    boolean, invalid, kinds, optional_boolean, optional_integer, optional_string, string,
+    valid_proxy_server, validate_target_filter, validate_target_url, Kind,
 };
 use super::{
     browser_id, cdp_user_agent, context_of, event, info_of, lifecycle, loader_of, local_of, new_id,
@@ -65,43 +65,11 @@ pub(super) async fn browser_method(
         "Browser.cancelDownload" => {
             super::download::cancel_download(hub, client, id, session, params).await
         }
-        "Browser.getWindowForTarget" => {
-            let _target = optional_string(params, "targetId")?;
-            Ok(Out::from_frames(vec![ok(
-                id,
-                session,
-                json!({
-                    "windowId": 1,
-                    "bounds": {
-                        "left": 0,
-                        "top": 0,
-                        "width": 1280,
-                        "height": 800,
-                        "windowState": "normal",
-                    }
-                }),
-            )]))
-        }
-        "Browser.getWindowBounds" => {
-            let _win = integer(params, "windowId")?;
-            Ok(Out::from_frames(vec![ok(
-                id,
-                session,
-                json!({
-                    "bounds": {
-                        "left": 0,
-                        "top": 0,
-                        "width": 1280,
-                        "height": 800,
-                        "windowState": "normal",
-                    }
-                }),
-            )]))
-        }
-        "Browser.setWindowBounds" => {
-            let _win = integer(params, "windowId")?;
-            let _bounds = object(params, "bounds")?.ok_or_else(invalid_params)?;
-            Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
+        "Browser.getWindowForTarget"
+        | "Browser.getWindowBounds"
+        | "Browser.setWindowBounds"
+        | "Browser.setContentsSize" => {
+            super::window::handle(hub, id, session, method, params).await
         }
         "Browser.getBrowserCommandLine"
         | "Browser.grantPermissions"
@@ -320,6 +288,7 @@ pub(super) async fn browser_method(
                 hub.context_caches.remove(context);
                 hub.context_proxies.remove(context);
                 hub.context_blobs.remove(context);
+                hub.windows.dispose_context(context);
                 // The context's pages go with it, each announced as closed.
                 let doomed: Vec<String> = hub
                     .pages
@@ -664,12 +633,28 @@ async fn create_target(
             ("width", Kind::Integer),
             ("height", Kind::Integer),
             ("left", Kind::Integer),
+            ("top", Kind::Integer),
+            ("windowState", Kind::Text),
             ("browserContextId", Kind::Text),
             ("newWindow", Kind::Bool),
             ("background", Kind::Bool),
             ("forTab", Kind::Bool),
         ],
     )?;
+    let init_window = super::window::WindowInit {
+        left: optional_integer(params, "left")?,
+        top: optional_integer(params, "top")?,
+        width: optional_integer(params, "width")?
+            .map(super::window::validate_window_dim)
+            .transpose()?,
+        height: optional_integer(params, "height")?
+            .map(super::window::validate_window_dim)
+            .transpose()?,
+        window_state: optional_string(params, "windowState")?
+            .map(super::window::parse_window_state)
+            .transpose()?,
+    };
+    let new_window = optional_boolean(params, "newWindow")?.unwrap_or(false);
     let context = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
     let background = optional_boolean(params, "background")?.unwrap_or(false);
     let for_tab = optional_boolean(params, "forTab")?.unwrap_or(false);
@@ -866,6 +851,9 @@ async fn create_target(
     }
     let target_id = page.target_id.clone();
     let new_engine = page.engine_session.clone();
+    let (_, win_bounds, sync_win_vp) =
+        hub.windows
+            .bind_target(&target_id, context, new_window, init_window);
     hub.pages.insert(target_id.clone(), page);
     let prev_active_engine = if !background && client != 0 {
         let prev = hub.active_target.replace(target_id.clone());
@@ -917,6 +905,9 @@ async fn create_target(
         }
     }
     drop(hub);
+    if sync_win_vp {
+        super::window::sync_engine_viewport(&new_engine, win_bounds.width, win_bounds.height).await;
+    }
     if background {
         set_page_visibility(&new_engine, false).await;
     } else if let Some(prev_eng) = prev_active_engine {

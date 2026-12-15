@@ -467,13 +467,22 @@ pub(super) async fn handle(
                         "Selected files exceed {MAX_FILE_INPUT_BYTES} byte limit"
                     )));
                 }
+                let last_modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64);
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("file")
                     .to_string();
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                specs.push(json!({ "name": name, "content_base64": b64 }));
+                specs.push(json!({
+                    "name": name,
+                    "content_base64": b64,
+                    "last_modified": last_modified,
+                }));
             }
             let specs_lit = serde_json::to_string(&specs).unwrap_or_else(|_| "[]".into());
             let body = format!(
@@ -484,9 +493,11 @@ pub(super) async fn handle(
                 var specs = {specs_lit};\
                 var extMime = {{\
                     jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', gif:'image/gif',\
-                    webp:'image/webp', bmp:'image/bmp', svg:'image/svg+xml', ico:'image/x-icon',\
-                    pdf:'application/pdf', json:'application/json', txt:'text/plain',\
-                    csv:'text/csv', html:'text/html', xml:'application/xml', zip:'application/zip'\
+                    webp:'image/webp', bmp:'image/bmp', svg:'image/svg+xml', ico:'image/x-icon', avif:'image/avif',\
+                    pdf:'application/pdf', json:'application/json', txt:'text/plain', md:'text/markdown',\
+                    csv:'text/csv', html:'text/html', xml:'application/xml', zip:'application/zip',\
+                    js:'text/javascript', css:'text/css', wasm:'application/wasm',\
+                    mp4:'video/mp4', webm:'video/webm', mp3:'audio/mpeg', wav:'audio/wav'\
                 }};\
                 var out = [];\
                 for (var i = 0; i < specs.length; i++) {{\
@@ -497,11 +508,14 @@ pub(super) async fn handle(
                     var name = String(s.name || 'file');\
                     var dot = name.lastIndexOf('.');\
                     var ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';\
-                    out.push(new File([bytes], name, {{ type: extMime[ext] || '' }}));\
+                    var opts = {{ type: extMime[ext] || '' }};\
+                    if (s.last_modified != null) opts.lastModified = Number(s.last_modified);\
+                    out.push(new File([bytes], name, opts));\
                 }}\
                 node.files = out;\
-                node.dispatchEvent(new Event('input', {{ bubbles: true }}));\
-                node.dispatchEvent(new Event('change', {{ bubbles: true }}));\
+                var mk = globalThis.__diting_markTrusted || function(e) {{ return e; }};\
+                node.dispatchEvent(mk(new Event('input', {{ bubbles: true }})));\
+                node.dispatchEvent(mk(new Event('change', {{ bubbles: true }})));\
                 return {{ __next: dom.reg.backendNext }};"
             );
             let mut enriched = params.clone();

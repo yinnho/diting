@@ -776,10 +776,14 @@ pub struct SessionClickResponse {
     pub url: String,
     pub clicked: bool,
     /// Why a click refused to fire (issue #46): one of `gone`/`detached`/
-    /// `disabled`/`not_visible`/`covered_by`. Absent on success — a click
-    /// that dispatched never lies about it.
+    /// `stale_ref`/`disabled`/`not_visible`/`covered_by`. Absent on success — a
+    /// click that dispatched never lies about it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Human-readable stale-ref or refusal explanation (e.g. which ref `eN`
+    /// was expected and why it could not be interacted with).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Present with `reason: "covered_by"`: the element that would eat the
     /// real click (`<div id=… class=…>`), so the agent can dismiss it or
     /// click it instead of guessing.

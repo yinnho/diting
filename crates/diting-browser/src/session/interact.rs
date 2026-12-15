@@ -74,75 +74,217 @@ pub(crate) fn merge_dom_candidates(media: &mut Vec<Value>, dom_json: &str) {
 // Indexed state extraction
 // ---------------------------------------------------------------------------
 
-/// JS script that queries all interactive elements, assigns sequential indexes,
-/// stores the `_nid` mapping in `window.__session_element_map`, and returns a
-/// JSON array of element descriptors.
+/// Stable metadata recorded per interactive element ref (`eN`) when `/state`
+/// or `/snapshot` runs, used to validate ref integrity and produce actionable
+/// stale-ref errors on subsequent clicks/inputs.
+#[derive(Clone, Debug)]
+pub(crate) struct ElementRefMeta {
+    pub nid: u64,
+    pub tag: String,
+    pub role: String,
+    pub name: String,
+    pub shadow_path: Vec<String>,
+    pub frame_path: Vec<String>,
+}
+
+/// JS script that walks the composed DOM (open Shadow DOM + `<slot>` +
+/// same-origin `<iframe>`), filters invisible/`inert`/`aria-hidden` elements,
+/// redacts password values, assigns sequential indexes, and returns JSON
+/// element descriptors plus `_nid` ref metadata.
 const STATE_SCRIPT: &str = r#"
 (function() {
-    // Shadow-aware collection (ego-lite's a11y-tree lesson): querySelectorAll
-    // never crosses shadow boundaries, so component-library sites (new e-com
-    // backends, web components) surfaced none of their in-shadow controls to
-    // ref=eN — only blind click_xy could reach them. Walk recursively: same
-    // selector per root, then descend into every open shadowRoot. Closed
-    // roots are unreachable from JS by design; the engine-side tree already
-    // serves those through coordinate paths.
-    var SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="link"], [onclick], [tabindex]';
+    var SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [role="textbox"], [onclick], [tabindex]';
     var MAX_STATE_ELEMENTS = 2000;
-    var MAX_SHADOW_DEPTH = 16;
-    function collectIn(root, out, seen, seenRoots, depth) {
-        if (!root || depth >= MAX_SHADOW_DEPTH || seenRoots.has(root) || out.length >= MAX_STATE_ELEMENTS) return;
-        seenRoots.add(root);
-        var found = root.querySelectorAll(SELECTOR);
-        for (var i = 0; i < found.length && out.length < MAX_STATE_ELEMENTS; i++) {
-            if (!seen.has(found[i])) { out.push(found[i]); seen.add(found[i]); }
-        }
-        // Hosts carrying a shadow root: also count the host itself (it can
-        // carry role/tabindex) and descend.
-        var all = root.querySelectorAll('*');
-        for (var j = 0; j < all.length && out.length < MAX_STATE_ELEMENTS; j++) {
-            var sr = all[j].shadowRoot;
-            if (sr) {
-                if (!seen.has(all[j]) && all[j].matches(SELECTOR)) { out.push(all[j]); seen.add(all[j]); }
-                collectIn(sr, out, seen, seenRoots, depth + 1);
-            }
-        }
-    }
-    var interactive = [];
-    (function() {
-        var seen = new Set();
-        var seenRoots = new Set();
-        collectIn(document, interactive, seen, seenRoots, 0);
-    })();
-    // Elements with a JS-bound click listener (jQuery .click(), addEventListener)
-    // are invisible to the selector above — a div-classed login button leaves the
-    // agent with no indexed way to click it. The engine's own event registry
-    // already knows every listener target, so union those nids in and restore
-    // document order.
+    var MAX_NEST_DEPTH = 16;
+
+    var clickNids = Object.create(null);
     try {
         var reg = (typeof _eventRegistry === 'undefined') ? null : _eventRegistry;
         if (reg) {
-            var seenNids = {};
-            for (var s = 0; s < interactive.length; s++) {
-                var n0 = interactive[s]._nid;
-                if (n0 !== undefined) seenNids[n0] = true;
+            for (var knid in reg) {
+                var rec = reg[knid];
+                if (rec && rec.click && rec.click.length) clickNids[knid] = true;
             }
-            for (var nid in reg) {
-                if (seenNids[nid]) continue;
-                var rec = reg[nid];
-                if (!rec || !rec.click || !rec.click.length) continue;
-                var bound = globalThis._wrap && globalThis._wrap(parseInt(nid, 10));
-                if (bound && bound.tagName) {
-                    interactive.push(bound);
-                    seenNids[nid] = true;
-                }
-            }
-            interactive.sort(function(a, b) {
-                if (!a.compareDocumentPosition || !b.compareDocumentPosition) return 0;
-                var p = a.compareDocumentPosition(b);
-                return (p & 4) ? -1 : ((p & 2) ? 1 : 0);
-            });
         }
     } catch (e) {}
+
+    function nodeDesc(el) {
+        var tag = String(el.tagName || '').toLowerCase();
+        if (el.id) return tag + '#' + el.id;
+        var nm = el.getAttribute && el.getAttribute('name');
+        if (nm) return tag + '[name="' + nm.substring(0, 32) + '"]';
+        return tag;
+    }
+
+    function getStyle(el) {
+        try {
+            var doc = el.ownerDocument || document;
+            var fn = (doc && doc.defaultView && doc.defaultView.getComputedStyle) || window.getComputedStyle;
+            return fn ? fn(el) : null;
+        } catch (e) { return null; }
+    }
+
+    function isSameOriginFrame(iframeEl, idoc) {
+        if (!idoc) return false;
+        if (iframeEl.hasAttribute && iframeEl.hasAttribute('srcdoc')) return true;
+        var rawSrc = (iframeEl.getAttribute && iframeEl.getAttribute('src') || '').trim();
+        if (!rawSrc || rawSrc === 'about:blank' || rawSrc === 'about:srcdoc') return true;
+        var childHref = '';
+        try { childHref = String(idoc._url || idoc.URL || ''); } catch (e) {}
+        if (!childHref || childHref === 'about:blank' || childHref === 'about:srcdoc') {
+            try { childHref = new URL(rawSrc, location.href).href; } catch (e) { return false; }
+        }
+        try {
+            var childOrigin = new URL(childHref, location.href).origin;
+            var topOrigin = location.origin;
+            if (childOrigin === topOrigin && topOrigin !== 'null') return true;
+            if (topOrigin === 'null' && (childHref === 'about:blank' || childHref === 'about:srcdoc')) return true;
+            return false;
+        } catch (e) { return false; }
+    }
+
+    function subtreeSuppressed(el, cs) {
+        var tag = String(el.tagName || '').toLowerCase();
+        if (tag === 'script' || tag === 'style' || tag === 'template' || tag === 'noscript' || tag === 'head') return true;
+        if (el.hasAttribute && el.hasAttribute('inert')) return true;
+        if (el.hasAttribute && el.hasAttribute('hidden')) {
+            var hv = (el.getAttribute('hidden') || '').trim().toLowerCase();
+            if (hv !== 'until-found') return true;
+        }
+        if (tag === 'dialog' && !(el.hasAttribute && el.hasAttribute('open'))) return true;
+        if (el.getAttribute) {
+            var ah = (el.getAttribute('aria-hidden') || '').trim().toLowerCase();
+            if (ah === 'true') return true;
+        }
+        if (cs && cs.display === 'none') return true;
+        return false;
+    }
+
+    function isInteractiveEl(el) {
+        var tag = String(el.tagName || '').toLowerCase();
+        if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
+        try {
+            if (el.matches && el.matches(SELECTOR)) return true;
+        } catch (e) {}
+        if (el._nid !== undefined && clickNids[String(el._nid)]) return true;
+        return false;
+    }
+
+    function isVisiblyInteractive(el, cs, box) {
+        if (cs) {
+            if (cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+            if (parseFloat(cs.opacity) === 0 && cs.pointerEvents === 'none') return false;
+        }
+        if (el.offsetWidth === 0 && el.offsetHeight === 0 && box.width <= 0 && box.height <= 0) return false;
+        // Skip visually-clipped 1x1 sr-only decorative traps (not focusable controls).
+        if (cs && box.width <= 1 && box.height <= 1) {
+            var clipped = cs.overflow === 'hidden'
+                || (cs.clipPath && cs.clipPath.indexOf('inset(50%') !== -1)
+                || (cs.clip && cs.clip.indexOf('0') !== -1);
+            var tag = String(el.tagName || '').toLowerCase();
+            if (clipped && (el.getAttribute('tabindex') === '-1' || tag === 'span' || tag === 'div')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    var collected = [];
+    var seenEls = new Set();
+    var seenRoots = new Set();
+
+    function walkChildren(parent, framePath, shadowPath, ox, oy, depth) {
+        if (!parent || collected.length >= MAX_STATE_ELEMENTS) return;
+        var kids = parent.children;
+        if (!kids) return;
+        for (var i = 0; i < kids.length && collected.length < MAX_STATE_ELEMENTS; i++) {
+            walkElement(kids[i], framePath, shadowPath, ox, oy, depth);
+        }
+    }
+
+    function walkRoot(root, framePath, shadowPath, ox, oy, depth) {
+        if (!root || depth > MAX_NEST_DEPTH || seenRoots.has(root) || collected.length >= MAX_STATE_ELEMENTS) return;
+        seenRoots.add(root);
+        if (root.nodeType === 9) {
+            var start = root.body || root.documentElement;
+            if (start) walkElement(start, framePath, shadowPath, ox, oy, depth);
+            return;
+        }
+        walkChildren(root, framePath, shadowPath, ox, oy, depth);
+    }
+
+    function walkElement(el, framePath, shadowPath, ox, oy, depth) {
+        if (!el || el.nodeType !== 1 || collected.length >= MAX_STATE_ELEMENTS) return;
+        var cs = getStyle(el);
+        if (subtreeSuppressed(el, cs)) return;
+
+        var tag = String(el.tagName || '').toLowerCase();
+        if (!seenEls.has(el) && isInteractiveEl(el)) {
+            var box = el.getBoundingClientRect ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+            if (isVisiblyInteractive(el, cs, box)) {
+                seenEls.add(el);
+                collected.push({
+                    el: el,
+                    box: { x: box.x + ox, y: box.y + oy, width: box.width, height: box.height },
+                    framePath: framePath,
+                    shadowPath: shadowPath
+                });
+            }
+        }
+
+        if (tag === 'iframe' || tag === 'frame') {
+            var idoc = null;
+            try { idoc = el.contentDocument || el._iframeDoc || null; } catch (e) {}
+            if (idoc && isSameOriginFrame(el, idoc) && depth < MAX_NEST_DEPTH) {
+                var ir = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0 };
+                var bl = cs ? (parseFloat(cs.borderLeftWidth) || 0) : 0;
+                var bt = cs ? (parseFloat(cs.borderTopWidth) || 0) : 0;
+                var pl = cs ? (parseFloat(cs.paddingLeft) || 0) : 0;
+                var pt = cs ? (parseFloat(cs.paddingTop) || 0) : 0;
+                walkRoot(
+                    idoc,
+                    framePath.concat([nodeDesc(el)]),
+                    shadowPath,
+                    ox + ir.left + bl + pl,
+                    oy + ir.top + bt + pt,
+                    depth + 1
+                );
+            }
+            return;
+        }
+
+        var sr = null;
+        try { sr = el.shadowRoot || null; } catch (e) {}
+        if (sr && depth < MAX_NEST_DEPTH) {
+            walkRoot(sr, framePath, shadowPath.concat([nodeDesc(el)]), ox, oy, depth + 1);
+            return;
+        }
+
+        if (tag === 'slot') {
+            var assigned = [];
+            try {
+                if (typeof el.assignedNodes === 'function') {
+                    assigned = el.assignedNodes({ flatten: true }) || [];
+                }
+            } catch (e) {}
+            var hasAssignedEl = false;
+            for (var s = 0; s < assigned.length && collected.length < MAX_STATE_ELEMENTS; s++) {
+                if (assigned[s] && assigned[s].nodeType === 1) {
+                    hasAssignedEl = true;
+                    walkElement(assigned[s], framePath, shadowPath, ox, oy, depth);
+                }
+            }
+            if (!hasAssignedEl) {
+                walkChildren(el, framePath, shadowPath, ox, oy, depth);
+            }
+            return;
+        }
+
+        walkChildren(el, framePath, shadowPath, ox, oy, depth);
+    }
+
+    walkRoot(document, [], [], 0, 0, 0);
+
     function computeRole(el) {
         var explicit = el.getAttribute('role');
         if (explicit) return explicit;
@@ -163,9 +305,47 @@ const STATE_SCRIPT: &str = r#"
         }
         return 'generic';
     }
+
+    function labelTextFor(el) {
+        try {
+            var root = (el.getRootNode && el.getRootNode()) || el.ownerDocument || document;
+            var labelledBy = el.getAttribute('aria-labelledby');
+            if (labelledBy && root && root.getElementById) {
+                var parts = labelledBy.trim().split(/\s+/);
+                var acc = [];
+                for (var i = 0; i < parts.length; i++) {
+                    var target = root.getElementById(parts[i]);
+                    if (target) {
+                        var t = (target.innerText || target.textContent || '').trim();
+                        if (t) acc.push(t);
+                    }
+                }
+                if (acc.length) return acc.join(' ').trim();
+            }
+            if (el.id && root && root.querySelector) {
+                var esc = el.id.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+                var lbl = root.querySelector('label[for="' + esc + '"]');
+                if (lbl) {
+                    var lt = (lbl.innerText || lbl.textContent || '').trim();
+                    if (lt) return lt;
+                }
+            }
+            if (el.closest) {
+                var wrap = el.closest('label');
+                if (wrap) {
+                    var wt = (wrap.innerText || wrap.textContent || '').trim();
+                    if (wt) return wt;
+                }
+            }
+        } catch (e) {}
+        return '';
+    }
+
     function computeName(el, text) {
         var al = el.getAttribute('aria-label');
         if (al) return al.trim().substring(0, 100);
+        var lbl = labelTextFor(el);
+        if (lbl) return lbl.substring(0, 100);
         var tag = el.tagName.toLowerCase();
         var ph = el.getAttribute('placeholder') || '';
         var title = el.getAttribute('title') || '';
@@ -180,49 +360,67 @@ const STATE_SCRIPT: &str = r#"
         if (tag === 'img') return (alt || title || '').trim().substring(0, 100);
         return (text || ph || title || '').trim().substring(0, 100);
     }
+
     var elements = [];
     var indexMap = {};
     var idx = 0;
-    for (var i = 0; i < interactive.length; i++) {
-        var el = interactive[i];
-        var style = el.offsetWidth === 0 && el.offsetHeight === 0;
-        if (style) continue;
-        var box = el.getBoundingClientRect();
+    for (var i = 0; i < collected.length && idx < MAX_STATE_ELEMENTS; i++) {
+        var item = collected[i];
+        var el = item.el;
+        var box = item.box;
         var text = (el.innerText || '').trim().substring(0, 100);
+        var tagLow = el.tagName.toLowerCase();
+        var elType = tagLow === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+        var isPassword = tagLow === 'input' && elType === 'password';
+        var role = computeRole(el);
+        var name = computeName(el, text);
         var info = {
             index: idx,
-            tag: el.tagName.toLowerCase(),
+            tag: tagLow,
             text: text,
-            role: computeRole(el),
-            name: computeName(el, text),
+            role: role,
+            name: name,
             x: Math.round(box.x), y: Math.round(box.y),
             w: Math.round(box.width), h: Math.round(box.height),
             attrs: {}
         };
+        if (item.shadowPath.length > 0) info.shadowPath = item.shadowPath;
+        if (item.framePath.length > 0) info.framePath = item.framePath;
         var attrNames = ['id', 'class', 'href', 'type', 'name', 'value',
                          'placeholder', 'aria-label', 'title', 'src', 'alt', 'role'];
         for (var j = 0; j < attrNames.length; j++) {
-            var v = el.getAttribute(attrNames[j]);
-            if (v !== null) info.attrs[attrNames[j]] = v.length > 512 ? v.substring(0, 512) : v;
+            var an = attrNames[j];
+            if (isPassword && an === 'value') continue;
+            var v = el.getAttribute(an);
+            if (v !== null) info.attrs[an] = v.length > 512 ? v.substring(0, 512) : v;
         }
-        // Control state the agent would otherwise need a follow-up eval for:
-        // checked (checkbox/radio), disabled, and the select's current option.
         try {
-            var elType = (el.getAttribute('type') || '').toLowerCase();
-            if (el.tagName === 'INPUT' && (elType === 'checkbox' || elType === 'radio') && el.checked) {
-                info.attrs.checked = 'checked';
+            if (tagLow === 'input' && (elType === 'checkbox' || elType === 'radio')) {
+                var isChecked = Boolean(el.checked);
+                info.checked = isChecked;
+                if (isChecked) info.attrs.checked = 'checked';
             }
-            if (el.disabled) {
+            var isDisabled = Boolean(el.disabled)
+                || (el.matches && el.matches(':disabled'))
+                || (el.getAttribute && el.getAttribute('aria-disabled') === 'true');
+            if (isDisabled) {
                 info.attrs.disabled = 'disabled';
                 info.disabled = true;
             }
-            if (el.tagName === 'SELECT' && el.selectedIndex >= 0 && el.options[el.selectedIndex]) {
+            if (tagLow === 'select' && el.selectedIndex >= 0 && el.options && el.options[el.selectedIndex]) {
                 var opt = el.options[el.selectedIndex];
                 var optVal = opt.getAttribute('value') !== null ? opt.getAttribute('value') : (opt.textContent || '');
+                var optText = (opt.label || opt.textContent || optVal || '').trim().substring(0, 80);
                 info.attrs.selected = optVal.trim().substring(0, 40);
+                if (optText) info.selectedText = optText;
             }
-            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
-                info.value = String(el.value || '').substring(0, 200);
+            if (tagLow === 'input' || tagLow === 'textarea' || tagLow === 'select') {
+                if (isPassword) {
+                    var rawPw = String(el.value || '');
+                    info.value = rawPw.length > 0 ? '[redacted]' : '';
+                } else {
+                    info.value = String(el.value || '').substring(0, 200);
+                }
             }
         } catch (e) {}
         if (el._nid !== undefined) {
@@ -230,7 +428,6 @@ const STATE_SCRIPT: &str = r#"
         }
         elements.push(info);
         idx++;
-        if (idx >= MAX_STATE_ELEMENTS) break;
     }
     return JSON.stringify({url: location.href, title: document.title,
                            viewport: {w: window.innerWidth, h: window.innerHeight},
@@ -244,7 +441,7 @@ const STATE_SCRIPT: &str = r#"
 /// return the parsed JSON. Shared by compact `/state` text and `/snapshot` JSON.
 pub(super) fn collect_interactive_raw(
     page: &mut Page,
-    element_map: &mut HashMap<usize, u64>,
+    element_map: &mut HashMap<usize, ElementRefMeta>,
 ) -> Result<Value, String> {
     let val = page.evaluate_with_timeout(STATE_SCRIPT, crate::page::INTERACTION_EVAL_TIMEOUT);
     let json_str = match val.as_str() {
@@ -256,6 +453,7 @@ pub(super) fn collect_interactive_raw(
         serde_json::from_str(&json_str).map_err(|e| format!("state parse error: {}", e))?;
 
     element_map.clear();
+    let mut nids: HashMap<usize, u64> = HashMap::new();
     if let Some(map_val) = parsed
         .as_object_mut()
         .and_then(|obj| obj.remove("index_map"))
@@ -263,9 +461,52 @@ pub(super) fn collect_interactive_raw(
         if let Some(map_obj) = map_val.as_object() {
             for (k, v) in map_obj {
                 if let (Ok(idx), Some(nid)) = (k.parse::<usize>(), v.as_u64()) {
-                    element_map.insert(idx, nid);
+                    nids.insert(idx, nid);
                 }
             }
+        }
+    }
+    if let Some(elements) = parsed.get("elements").and_then(Value::as_array) {
+        for el in elements {
+            let Some(idx) = el.get("index").and_then(Value::as_u64).map(|v| v as usize) else {
+                continue;
+            };
+            let Some(&nid) = nids.get(&idx) else {
+                continue;
+            };
+            let str_vec = |key: &str| -> Vec<String> {
+                el.get(key)
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            element_map.insert(
+                idx,
+                ElementRefMeta {
+                    nid,
+                    tag: el
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    role: el
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("generic")
+                        .to_string(),
+                    name: el
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    shadow_path: str_vec("shadowPath"),
+                    frame_path: str_vec("framePath"),
+                },
+            );
         }
     }
 
@@ -282,7 +523,7 @@ fn sanitize_state_attr(s: &str) -> String {
 
 pub(crate) fn extract_indexed_state(
     page: &mut Page,
-    element_map: &mut HashMap<usize, u64>,
+    element_map: &mut HashMap<usize, ElementRefMeta>,
 ) -> Result<String, String> {
     let parsed = collect_interactive_raw(page, element_map)?;
 
@@ -532,22 +773,43 @@ globalThis.__diting_frameScopeOf = globalThis.__diting_frameScopeOf || function(
   for (var n = el; n; n = n.parentNode) {
     if (n._isIframeDocRoot) {
       var doc = n._ownerDoc || null;
-      var win = doc && doc._iframeEl && doc._iframeEl._iframeWin;
+      var ifr = doc && doc._iframeEl;
+      var win = ifr && (ifr._iframeWin || ifr.contentWindow);
       return (doc && win) ? [doc, win] : null;
     }
+  }
+  var od = el && el.ownerDocument;
+  if (od && od !== document) {
+    var ifr2 = od._iframeEl;
+    var w = od.defaultView || (ifr2 && (ifr2._iframeWin || ifr2.contentWindow));
+    if (w) return [od, w];
   }
   return null;
 };
 globalThis.__diting_inFrameScope = globalThis.__diting_inFrameScope || function(scope, fn) {
   if (!scope) return fn(globalThis);
+  var sl = globalThis.__ditingWinSlot;
+  var savedSlot = sl ? [sl.document, sl.window, sl.self, sl.frames] : null;
   var saved = [globalThis.document, globalThis.window, globalThis.self, globalThis.frames];
   try {
+    if (sl) {
+      sl.document = scope[0];
+      sl.window = scope[1];
+      sl.self = scope[1];
+      sl.frames = scope[1];
+    }
     globalThis.document = scope[0];
     globalThis.window = scope[1];
     globalThis.self = scope[1];
     globalThis.frames = scope[1];
     return fn(scope[1]);
   } finally {
+    if (sl && savedSlot) {
+      sl.document = savedSlot[0];
+      sl.window = savedSlot[1];
+      sl.self = savedSlot[2];
+      sl.frames = savedSlot[3];
+    }
     globalThis.document = saved[0];
     globalThis.window = saved[1];
     globalThis.self = saved[2];

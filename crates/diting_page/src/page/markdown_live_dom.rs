@@ -209,13 +209,15 @@ impl<'a> LiveDom<'a> {
         out: &mut HashMap<(NodeId, &'static str), String>,
         limit: usize,
     ) {
+        const MAX_URL_WALK_DEPTH: usize = 256;
+        const MAX_IFRAME_NESTING: usize = 16;
         enum Step {
-            Visit(NodeId),
+            Visit(NodeId, usize, usize),
             PopBase,
         }
 
         let mut base_stack: Vec<Option<Url>> = vec![base.cloned()];
-        let mut stack = vec![Step::Visit(root)];
+        let mut stack = vec![Step::Visit(root, 0, 0)];
         let mut steps = 0usize;
 
         while let Some(step) = stack.pop() {
@@ -223,9 +225,13 @@ impl<'a> LiveDom<'a> {
                 Step::PopBase => {
                     base_stack.pop();
                 }
-                Step::Visit(id) => {
+                Step::Visit(id, depth, frame_depth) => {
                     steps += 1;
-                    if steps > limit || !visited_nodes.insert(id) {
+                    if steps > limit
+                        || depth > MAX_URL_WALK_DEPTH
+                        || frame_depth > MAX_IFRAME_NESTING
+                        || !visited_nodes.insert(id)
+                    {
                         continue;
                     }
                     let Some(node) = self.view.get(id) else {
@@ -250,7 +256,9 @@ impl<'a> LiveDom<'a> {
                         }
 
                         if let Some(embedded) = self.frame_map.get(&id) {
-                            if visited_docs.insert(embedded.doc_node) {
+                            if frame_depth < MAX_IFRAME_NESTING
+                                && visited_docs.insert(embedded.doc_node)
+                            {
                                 let child_base = Url::parse(&embedded.base_url)
                                     .ok()
                                     .or_else(|| {
@@ -259,7 +267,11 @@ impl<'a> LiveDom<'a> {
                                     .or_else(|| cur_base.cloned());
                                 base_stack.push(child_base);
                                 stack.push(Step::PopBase);
-                                stack.push(Step::Visit(embedded.doc_node));
+                                stack.push(Step::Visit(
+                                    embedded.doc_node,
+                                    depth + 1,
+                                    frame_depth + 1,
+                                ));
                             }
                             continue;
                         }
@@ -267,7 +279,7 @@ impl<'a> LiveDom<'a> {
 
                     let kids: Vec<NodeId> = self.children(id).take(limit).collect();
                     for cid in kids.into_iter().rev() {
-                        stack.push(Step::Visit(cid));
+                        stack.push(Step::Visit(cid, depth + 1, frame_depth));
                     }
                 }
             }

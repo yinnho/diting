@@ -20,8 +20,6 @@ pub(super) struct DownloadConfig {
     pub events_enabled: bool,
     /// Browser-level session that enabled download events (if any).
     pub session_id: Option<String>,
-    /// Optional `browserContextId` scoping this download configuration.
-    pub context_id: Option<String>,
 }
 
 /// An in-flight download that can be canceled by `Browser.cancelDownload`.
@@ -265,15 +263,64 @@ pub(super) async fn set_download_behavior(
         return Err(invalid("downloadPath not provided"));
     }
     if let Some(slot) = hub.clients.get_mut(&client) {
-        slot.download = Some(DownloadConfig {
-            behavior: behavior.to_string(),
-            download_path: validated_path.map(|p| p.to_string_lossy().into_owned()),
-            events_enabled,
-            session_id: session.map(str::to_string),
-            context_id: ctx.map(str::to_string),
-        });
+        let key = ctx.map(str::to_string);
+        slot.downloads.insert(
+            key,
+            DownloadConfig {
+                behavior: behavior.to_string(),
+                download_path: validated_path.map(|p| p.to_string_lossy().into_owned()),
+                events_enabled,
+                session_id: session.map(str::to_string),
+            },
+        );
     }
     Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
+}
+
+/// `Page.setDownloadBehavior`: page-scoped download behavior setter (legacy
+/// CDP alias for `Browser.setDownloadBehavior` on the target's browser context).
+pub(super) async fn set_page_download_behavior(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+    params: &Value,
+) -> Result<Out, Failure> {
+    let behavior = string(params, "behavior")?;
+    if !matches!(behavior, "deny" | "allow" | "allowAndName" | "default") {
+        return Err(invalid(&format!("Unknown download behavior: {behavior}")));
+    }
+    let path = optional_string(params, "downloadPath")?;
+    let validated_path = match path {
+        Some(p) if !p.trim().is_empty() => Some(validate_download_dir(p).map_err(|e| invalid(&e))?),
+        Some(p) if p.contains('\0') => {
+            return Err(invalid("downloadPath contains NUL byte"));
+        }
+        _ => None,
+    };
+    if matches!(behavior, "allow" | "allowAndName") && validated_path.is_none() {
+        return Err(invalid("downloadPath not provided"));
+    }
+    let mut guard = hub.lock().await;
+    let client = guard
+        .sessions
+        .get(session)
+        .map(|s| s.client)
+        .ok_or(Failure::UnknownSession)?;
+    let page_ctx = super::page_of(&guard, session)?.context.clone();
+    if let Some(slot) = guard.clients.get_mut(&client) {
+        let key = Some(page_ctx.clone());
+        let prev = slot.downloads.get(&key).cloned();
+        slot.downloads.insert(
+            key,
+            DownloadConfig {
+                behavior: behavior.to_string(),
+                download_path: validated_path.map(|p| p.to_string_lossy().into_owned()),
+                events_enabled: prev.as_ref().is_some_and(|p| p.events_enabled),
+                session_id: prev.and_then(|p| p.session_id),
+            },
+        );
+    }
+    Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]))
 }
 
 /// Handle a [`PageDownload`] captured by the session actor: announce
@@ -291,23 +338,25 @@ pub(super) fn on_download(
         return;
     };
     let page_ctx = page.context.as_str();
-    let cfg_matches_ctx =
-        |cfg: &DownloadConfig| cfg.context_id.as_deref().is_none_or(|cid| cid == page_ctx);
+    let lookup_cfg = |c: &super::hub::ClientSlot| -> Option<DownloadConfig> {
+        c.downloads
+            .get(&Some(page_ctx.to_string()))
+            .or_else(|| c.downloads.get(&None))
+            .cloned()
+    };
     let (cfg_client, cfg) = hub
         .clients
         .get(&page.owner)
-        .and_then(|c| c.download.as_ref())
-        .filter(|cfg| cfg_matches_ctx(cfg))
-        .map(|cfg| (page.owner, cfg.clone()))
+        .and_then(lookup_cfg)
+        .map(|cfg| (page.owner, cfg))
         .or_else(|| {
             hub.sessions.values().find_map(|s| {
                 matches!(&s.attached, super::Attached::Page(tid) if tid == target)
                     .then(|| {
                         hub.clients
                             .get(&s.client)
-                            .and_then(|c| c.download.as_ref())
-                            .filter(|cfg| cfg_matches_ctx(cfg))
-                            .map(|cfg| (s.client, cfg.clone()))
+                            .and_then(lookup_cfg)
+                            .map(|cfg| (s.client, cfg))
                     })
                     .flatten()
             })
@@ -453,12 +502,17 @@ pub(super) fn on_download(
                 None => true,
             };
             let state = if write_ok { "completed" } else { "canceled" };
-            let progress_params = json!({
+            let mut progress_params = json!({
                 "guid": guid,
                 "totalBytes": total_bytes,
                 "receivedBytes": if state == "completed" { total_bytes } else { 0 },
                 "state": state,
             });
+            if state == "completed" {
+                if let Some(path) = &dest_path {
+                    progress_params["filePath"] = json!(path.to_string_lossy());
+                }
+            }
             let mut finish_out = Out::default();
             {
                 let mut guard = hub_arc.lock().await;

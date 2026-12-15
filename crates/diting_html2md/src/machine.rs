@@ -34,6 +34,7 @@ enum Task<'a, Id, Children> {
     EndPicture,
     TableCell,
     EndTableCell,
+    EndSelect,
 }
 
 struct List {
@@ -58,6 +59,7 @@ struct Machine<'a, D: Dom + ?Sized, Children> {
     heading_depth: usize,
     aria_hidden_depth: usize,
     picture_sources: Vec<Option<&'a str>>,
+    select_live: Vec<Option<&'a str>>,
 }
 
 pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Options) -> String {
@@ -80,6 +82,7 @@ pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Optio
         heading_depth: 0,
         aria_hidden_depth: 0,
         picture_sources: Vec::new(),
+        select_live: Vec::new(),
     };
     machine.run();
     machine.take_writer().into_string()
@@ -224,6 +227,9 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 }
                 Task::EndPicture => {
                     self.picture_sources.pop();
+                }
+                Task::EndSelect => {
+                    self.select_live.pop();
                 }
                 Task::TableCell => self.table_cell(),
                 Task::EndTableCell => {
@@ -376,11 +382,16 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 return;
             }
             "select" => {
+                self.select_live.push(self.dom.control_value(node));
+                self.tasks.push(Task::EndSelect);
                 self.writer().text(" ");
                 self.tasks.push(Task::InlineSpace);
             }
             "optgroup" | "option" => {
                 self.writer().text(" ");
+                if tag == "option" && self.option_is_selected(node) {
+                    self.writer().text("☑ ");
+                }
                 if let Some(label) = self
                     .dom
                     .attribute(node, "label")
@@ -749,6 +760,31 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             self.writer().text(" ");
         }
         has_source
+    }
+
+    fn option_is_selected(&self, node: D::NodeId) -> bool {
+        if let Some(Some(live_label)) = self.select_live.last().copied() {
+            let live_trimmed = live_label.trim();
+            if live_trimmed.is_empty() {
+                return false;
+            }
+            if let Some(label) = self
+                .dom
+                .attribute(node, "label")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return label == live_trimmed;
+            }
+            let mut text = String::new();
+            for child in self.dom.children(node) {
+                if let NodeKind::Text(t) = self.dom.node_kind(child) {
+                    text.push_str(t);
+                }
+            }
+            return text.trim() == live_trimmed;
+        }
+        self.dom.attribute(node, "selected").is_some()
     }
 
     fn table_cell(&mut self) {
