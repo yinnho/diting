@@ -171,6 +171,19 @@ pub(super) fn js_to_string(
     val.to_string(scope).map(|s| s.to_rust_string_lossy(scope))
 }
 
+pub(super) fn js_to_v8_string<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::String>> {
+    val.to_string(scope)
+}
+
+pub(super) fn v8_str_utf16(scope: &mut v8::PinScope<'_, '_>, s: Local<'_, v8::String>) -> Vec<u16> {
+    let mut buf = vec![0u16; s.length()];
+    s.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+    buf
+}
+
 pub(super) fn idb_enum(
     scope: &mut v8::PinScope<'_, '_>,
     val: Local<'_, v8::Value>,
@@ -390,44 +403,93 @@ pub(super) fn idb_valid_key<'s>(
     k: Local<'s, v8::Value>,
     seen: &mut Vec<Local<'s, v8::Array>>,
 ) -> bool {
+    idb_valid_key_checked(scope, k, seen).unwrap_or(false)
+}
+
+pub(super) fn idb_valid_key_checked<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    k: Local<'s, v8::Value>,
+    seen: &mut Vec<Local<'s, v8::Array>>,
+) -> Result<bool, ()> {
     if k.is_number() {
-        return k.number_value(scope).is_some_and(|n| !n.is_nan());
+        return Ok(k.number_value(scope).is_some_and(|n| !n.is_nan()));
     }
     if k.is_string() {
-        return true;
+        return Ok(true);
     }
     if let Ok(dt) = Local::<v8::Date>::try_from(k) {
-        return !dt.value_of().is_nan();
+        return Ok(!dt.value_of().is_nan());
     }
-    if is_binary_key(k) {
-        return true;
+    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(k) {
+        return Ok(!ab.was_detached());
+    }
+    if let Ok(vw) = Local::<v8::ArrayBufferView>::try_from(k) {
+        return Ok(vw.buffer(scope).is_some_and(|ab| !ab.was_detached()));
     }
     if let Ok(arr) = Local::<v8::Array>::try_from(k) {
         if seen.len() >= MAX_IDB_KEY_DEPTH || seen.iter().any(|s| s.strict_equals(arr.into())) {
-            return false;
+            return Ok(false);
         }
         seen.push(arr);
         let len = arr.length();
         for i in 0..len {
             let iv = v8::Integer::new_from_unsigned(scope, i);
-            let has_idx = arr.has(scope, iv.into()).unwrap_or(false);
+            let (has_idx, has_err): (bool, Option<Local<v8::Value>>) = {
+                v8::tc_scope!(let tc, scope);
+                let r = arr.has(tc, iv.into()).unwrap_or(false);
+                if tc.has_caught() {
+                    let e = tc.exception();
+                    tc.reset();
+                    (false, e)
+                } else {
+                    (r, None)
+                }
+            };
+            if let Some(ex) = has_err {
+                seen.pop();
+                scope.throw_exception(ex);
+                return Err(());
+            }
             if !has_idx {
                 seen.pop();
-                return false;
+                return Ok(false);
             }
-            let Some(el) = arr.get_index(scope, i) else {
-                seen.pop();
-                return false;
+            let (el_opt, get_err): (Option<Local<'s, v8::Value>>, Option<Local<v8::Value>>) = {
+                v8::tc_scope!(let tc, scope);
+                let r = arr.get_index(tc, i);
+                if tc.has_caught() {
+                    let e = tc.exception();
+                    tc.reset();
+                    (None, e)
+                } else {
+                    (r, None)
+                }
             };
-            if !idb_valid_key(scope, el, seen) {
+            if let Some(ex) = get_err {
                 seen.pop();
-                return false;
+                scope.throw_exception(ex);
+                return Err(());
+            }
+            let Some(el) = el_opt else {
+                seen.pop();
+                return Ok(false);
+            };
+            match idb_valid_key_checked(scope, el, seen) {
+                Ok(true) => {}
+                Ok(false) => {
+                    seen.pop();
+                    return Ok(false);
+                }
+                Err(()) => {
+                    seen.pop();
+                    return Err(());
+                }
             }
         }
         seen.pop();
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 pub(super) fn idb_cmp(
@@ -632,7 +694,8 @@ fn idb_clone_key_rec<'s>(
                 for i in 0..len {
                     if let Some(el) = arr.get_index(scope, i) {
                         let cl = idb_clone_key_rec(scope, el, depth + 1);
-                        out.set_index(scope, i, cl);
+                        let ik = v8_str(scope, &i.to_string());
+                        let _ = out.create_data_property(scope, ik.into(), cl);
                     }
                 }
                 return out.into();
@@ -694,7 +757,7 @@ pub(super) fn idb_valid_path(
                 return false;
             }
             let s = el.to_rust_string_lossy(scope);
-            if s.is_empty() || !valid_single_path(scope, global, &s) {
+            if !valid_single_path(scope, global, &s) {
                 return false;
             }
         }
@@ -709,6 +772,15 @@ pub(super) fn idb_extract<'s>(
     kp: Local<'_, v8::Value>,
     value: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    idb_extract_rec(scope, global, kp, value, 0).ok().flatten()
+}
+
+pub(super) fn idb_extract_checked<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    kp: Local<'_, v8::Value>,
+    value: Local<'s, v8::Value>,
+) -> Result<Option<Local<'s, v8::Value>>, ()> {
     idb_extract_rec(scope, global, kp, value, 0)
 }
 
@@ -718,26 +790,31 @@ fn idb_extract_rec<'s>(
     kp: Local<'_, v8::Value>,
     value: Local<'s, v8::Value>,
     depth: usize,
-) -> Option<Local<'s, v8::Value>> {
+) -> Result<Option<Local<'s, v8::Value>>, ()> {
     if depth >= MAX_IDB_KEY_DEPTH {
-        return None;
+        return Ok(None);
     }
     if let Ok(arr) = Local::<v8::Array>::try_from(kp) {
         let len = arr.length();
         let out = v8::Array::new(scope, len as i32);
         for i in 0..len {
-            let sub = arr.get_index(scope, i)?;
-            let k = idb_extract_rec(scope, global, sub, value, depth + 1)?;
+            let Some(sub) = arr.get_index(scope, i) else {
+                return Ok(None);
+            };
+            let Some(k) = idb_extract_rec(scope, global, sub, value, depth + 1)? else {
+                return Ok(None);
+            };
             if k.is_undefined() {
-                return None;
+                return Ok(None);
             }
-            out.set_index(scope, i, k);
+            let ik = v8_str(scope, &i.to_string());
+            let _ = out.create_data_property(scope, ik.into(), k);
         }
-        return Some(out.into());
+        return Ok(Some(out.into()));
     }
     let kp_str = kp.to_rust_string_lossy(scope);
     if kp_str.is_empty() {
-        return Some(value);
+        return Ok(Some(value));
     }
     let op_has = get_prop(scope, global, "Object")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -749,7 +826,7 @@ fn idb_extract_rec<'s>(
     let mut cur = value;
     for part in kp_str.split('.') {
         if cur.is_null_or_undefined() {
-            return None;
+            return Ok(None);
         }
         if cur.is_string() && part == "length" {
             let slen = Local::<v8::String>::try_from(cur)
@@ -759,27 +836,55 @@ fn idb_extract_rec<'s>(
             continue;
         }
         if !cur.is_object() && !cur.is_function() {
-            return None;
+            return Ok(None);
         }
         let Ok(obj) = Local::<v8::Object>::try_from(cur) else {
-            return None;
+            return Ok(None);
         };
+        let is_special = matches!(part, "size" | "type")
+            && get_prop(scope, global, "Blob")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_some_and(|c| cur.instance_of(scope, c).unwrap_or(false))
+            || matches!(part, "name" | "lastModified")
+                && get_prop(scope, global, "File")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .is_some_and(|c| cur.instance_of(scope, c).unwrap_or(false));
         let pk = v8_str(scope, part);
-        let has_own = if let Some(hf) = op_has {
-            hf.call(scope, obj.into(), &[pk.into()])
-                .is_some_and(|v| v.boolean_value(scope))
-        } else {
-            obj.has_own_property(scope, pk.into()).unwrap_or(false)
-        };
-        if !has_own {
-            return None;
+        if !is_special {
+            let has_own = if let Some(hf) = op_has {
+                hf.call(scope, obj.into(), &[pk.into()])
+                    .is_some_and(|v| v.boolean_value(scope))
+            } else {
+                obj.has_own_property(scope, pk.into()).unwrap_or(false)
+            };
+            if !has_own {
+                return Ok(None);
+            }
         }
-        cur = obj.get(scope, pk.into())?;
+        let (got, err_opt): (Option<Local<'s, v8::Value>>, Option<Local<v8::Value>>) = {
+            v8::tc_scope!(let tc, scope);
+            let r = obj.get(tc, pk.into());
+            if tc.has_caught() {
+                let e = tc.exception();
+                tc.reset();
+                (None, e)
+            } else {
+                (r, None)
+            }
+        };
+        if let Some(ex) = err_opt {
+            scope.throw_exception(ex);
+            return Err(());
+        }
+        let Some(next) = got else {
+            return Ok(None);
+        };
+        cur = next;
     }
     if cur.is_undefined() {
-        None
+        Ok(None)
     } else {
-        Some(cur)
+        Ok(Some(cur))
     }
 }
 
@@ -848,12 +953,16 @@ pub(super) fn idb_inject(
     let parts: Vec<&str> = s.split('.').collect();
     for &part in &parts[..parts.len().saturating_sub(1)] {
         let pk = v8_str(scope, part);
-        let cur = o
-            .get(scope, pk.into())
-            .unwrap_or_else(|| v8::undefined(scope).into());
+        let has_own = o.has_own_property(scope, pk.into()).unwrap_or(false);
+        let cur = if has_own {
+            o.get(scope, pk.into())
+                .unwrap_or_else(|| v8::undefined(scope).into())
+        } else {
+            v8::undefined(scope).into()
+        };
         let next_v = if cur.is_undefined() {
             let sub = v8::Object::new(scope);
-            let _ = o.set(scope, pk.into(), sub.into());
+            let _ = o.create_data_property(scope, pk.into(), sub.into());
             sub.into()
         } else {
             cur
@@ -867,7 +976,8 @@ pub(super) fn idb_inject(
         o = no;
     }
     if let Some(&last) = parts.last() {
-        set_prop(scope, o, last, key);
+        let lk = v8_str(scope, last);
+        let _ = o.create_data_property(scope, lk.into(), key);
         return true;
     }
     false
@@ -881,11 +991,11 @@ pub(super) fn idb_inject(
 //   kind = 1: IDBDatabase (`d.rec.stores.keys()`)
 //   kind = 2: IDBObjectStore (`s.srec.indexes.keys()`)
 
-fn eval_strlist_view(
-    scope: &mut v8::PinScope<'_, '_>,
+fn eval_strlist_view<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     desc: Local<'_, v8::Array>,
-) -> Vec<String> {
+) -> Vec<Local<'s, v8::String>> {
     let kind = desc
         .get_index(scope, 0)
         .and_then(|v| v.int32_value(scope))
@@ -893,77 +1003,108 @@ fn eval_strlist_view(
     let Some(owner) = desc.get_index(scope, 1) else {
         return Vec::new();
     };
-    let mut names = Vec::new();
+    let mut names: Vec<Local<'s, v8::String>> = Vec::new();
+    let push_s = |sc: &mut v8::PinScope<'s, '_>,
+                  v: Local<'s, v8::Value>,
+                  out: &mut Vec<Local<'s, v8::String>>| {
+        if let Some(s) = v.to_string(sc) {
+            out.push(s);
+        }
+    };
     match kind {
         0 => {
             if let Some(t) = idb_wm(scope, global, WM_TX)
                 .and_then(|wm| wm_get(scope, wm, owner))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let is_vc = get_prop(scope, t, "mode")
-                    .is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange");
-                if is_vc {
-                    if let Some(stores) = get_prop(scope, t, "rec")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|r| get_prop(scope, r, "stores"))
-                        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-                    {
-                        let arr = stores.as_array(scope);
-                        let mut i = 0;
-                        while i < arr.length() {
-                            if let Some(k) = arr.get_index(scope, i) {
-                                names.push(k.to_rust_string_lossy(scope));
-                            }
-                            i += 2;
+                if let Some(fs) = get_prop(scope, t, "finalScope")
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    for i in 0..fs.length() {
+                        if let Some(k) = fs.get_index(scope, i) {
+                            push_s(scope, k, &mut names);
                         }
                     }
-                } else if let Some(sc) =
-                    get_prop(scope, t, "scope").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-                {
-                    let arr = sc.as_array(scope);
-                    for i in 0..arr.length() {
-                        if let Some(k) = arr.get_index(scope, i) {
-                            names.push(k.to_rust_string_lossy(scope));
+                } else {
+                    let is_vc = get_prop(scope, t, "mode")
+                        .is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange");
+                    if is_vc {
+                        if let Some(stores) = get_prop(scope, t, "rec")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|r| get_prop(scope, r, "stores"))
+                            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                        {
+                            let arr = stores.as_array(scope);
+                            let mut i = 0;
+                            while i < arr.length() {
+                                if let Some(k) = arr.get_index(scope, i) {
+                                    push_s(scope, k, &mut names);
+                                }
+                                i += 2;
+                            }
+                        }
+                    } else if let Some(sc) =
+                        get_prop(scope, t, "scope").and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                    {
+                        let arr = sc.as_array(scope);
+                        for i in 0..arr.length() {
+                            if let Some(k) = arr.get_index(scope, i) {
+                                push_s(scope, k, &mut names);
+                            }
                         }
                     }
                 }
             }
         }
         1 => {
-            if let Some(stores) = idb_wm(scope, global, WM_DB)
+            if let Some(d) = idb_wm(scope, global, WM_DB)
                 .and_then(|wm| wm_get(scope, wm, owner))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|d| get_prop(scope, d, "rec"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|r| get_prop(scope, r, "stores"))
-                .and_then(|v| Local::<v8::Map>::try_from(v).ok())
             {
-                let arr = stores.as_array(scope);
-                let mut i = 0;
-                while i < arr.length() {
-                    if let Some(k) = arr.get_index(scope, i) {
-                        names.push(k.to_rust_string_lossy(scope));
+                if let Some(fs) = get_prop(scope, d, "finalStores")
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    for i in 0..fs.length() {
+                        if let Some(k) = fs.get_index(scope, i) {
+                            push_s(scope, k, &mut names);
+                        }
                     }
-                    i += 2;
+                } else if let Some(stores) = get_prop(scope, d, "rec")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|r| get_prop(scope, r, "stores"))
+                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                {
+                    let arr = stores.as_array(scope);
+                    let mut i = 0;
+                    while i < arr.length() {
+                        if let Some(k) = arr.get_index(scope, i) {
+                            push_s(scope, k, &mut names);
+                        }
+                        i += 2;
+                    }
                 }
             }
         }
         2 => {
-            if let Some(ixs) = idb_wm(scope, global, WM_OS)
+            if let Some(s) = idb_wm(scope, global, WM_OS)
                 .and_then(|wm| wm_get(scope, wm, owner))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|s| get_prop(scope, s, "srec"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|sr| get_prop(scope, sr, "indexes"))
-                .and_then(|v| Local::<v8::Map>::try_from(v).ok())
             {
-                let arr = ixs.as_array(scope);
-                let mut i = 0;
-                while i < arr.length() {
-                    if let Some(k) = arr.get_index(scope, i) {
-                        names.push(k.to_rust_string_lossy(scope));
+                if !get_prop(scope, s, "deleted").is_some_and(|v| v.boolean_value(scope)) {
+                    if let Some(ixs) = get_prop(scope, s, "srec")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|sr| get_prop(scope, sr, "indexes"))
+                        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                    {
+                        let arr = ixs.as_array(scope);
+                        let mut i = 0;
+                        while i < arr.length() {
+                            if let Some(k) = arr.get_index(scope, i) {
+                                push_s(scope, k, &mut names);
+                            }
+                            i += 2;
+                        }
                     }
-                    i += 2;
                 }
             }
         }
@@ -971,7 +1112,7 @@ fn eval_strlist_view(
             if let Ok(arr) = Local::<v8::Array>::try_from(owner) {
                 for i in 0..arr.length() {
                     if let Some(v) = arr.get_index(scope, i) {
-                        names.push(v.to_rust_string_lossy(scope));
+                        push_s(scope, v, &mut names);
                     }
                 }
             }
@@ -979,9 +1120,12 @@ fn eval_strlist_view(
         }
         _ => {}
     }
-    // UTF-16 code-unit sort (`a < b ? -1 : a > b ? 1 : 0`)
-    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    names
+    let mut keyed: Vec<(Vec<u16>, Local<'s, v8::String>)> = names
+        .into_iter()
+        .map(|s| (v8_str_utf16(scope, s), s))
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, s)| s).collect()
 }
 
 fn parse_canonical_idx(s: &str) -> Option<usize> {
@@ -1015,7 +1159,7 @@ unsafe extern "C" fn cb_strlist_item(info: *const FunctionCallbackInfo) {
     let list = eval_strlist_view(scope, global, desc);
     let idx = idx_u as usize;
     if idx < list.len() {
-        rv.set(v8_str(scope, &list[idx]).into());
+        rv.set(list[idx].into());
     } else {
         rv.set_null();
     }
@@ -1034,12 +1178,12 @@ unsafe extern "C" fn cb_strlist_contains(info: *const FunctionCallbackInfo) {
         rv.set_bool(false);
         return;
     };
-    let Some(s) = js_to_string(scope, args.get(0)) else {
+    let Some(s) = js_to_v8_string(scope, args.get(0)) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let list = eval_strlist_view(scope, global, desc);
-    rv.set_bool(list.iter().any(|x| x == &s));
+    rv.set_bool(list.iter().any(|x| x.strict_equals(s.into())));
 }
 
 unsafe extern "C" fn cb_strlist_iter(info: *const FunctionCallbackInfo) {
@@ -1054,9 +1198,8 @@ unsafe extern "C" fn cb_strlist_iter(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let list = eval_strlist_view(scope, global, desc);
     let arr = v8::Array::new(scope, list.len() as i32);
-    for (i, s) in list.iter().enumerate() {
-        let sv = v8_str(scope, s);
-        arr.set_index(scope, i as u32, sv.into());
+    for (i, s) in list.into_iter().enumerate() {
+        arr.set_index(scope, i as u32, s.into());
     }
     let sym = v8::Symbol::get_iterator(scope);
     if let Some(it_fn) = arr
@@ -1112,7 +1255,7 @@ unsafe extern "C" fn cb_strlist_px_get(info: *const FunctionCallbackInfo) {
                 if let Some(idx) = parse_canonical_idx(&ks) {
                     let list = eval_strlist_view(scope, global, desc);
                     if idx < list.len() {
-                        rv.set(v8_str(scope, &list[idx]).into());
+                        rv.set(list[idx].into());
                     } else {
                         rv.set_undefined();
                     }
@@ -1201,10 +1344,9 @@ unsafe extern "C" fn cb_strlist_px_gopd(info: *const FunctionCallbackInfo) {
             let list = eval_strlist_view(scope, global, desc);
             if idx < list.len() {
                 let d = v8::Object::new(scope);
-                let vv = v8_str(scope, &list[idx]);
                 let fls = v8::Boolean::new(scope, false);
                 let tru = v8::Boolean::new(scope, true);
-                set_prop(scope, d, "value", vv.into());
+                set_prop(scope, d, "value", list[idx].into());
                 set_prop(scope, d, "writable", fls.into());
                 set_prop(scope, d, "enumerable", tru.into());
                 set_prop(scope, d, "configurable", tru.into());
@@ -1230,9 +1372,8 @@ pub(super) fn idb_str_list<'s>(
     desc.set_index(scope, 1, owner);
     let snap = eval_strlist_view(scope, global, desc);
     let snap_arr = v8::Array::new(scope, snap.len() as i32);
-    for (i, s) in snap.iter().enumerate() {
-        let sv = v8_str(scope, s);
-        snap_arr.set_index(scope, i as u32, sv.into());
+    for (i, s) in snap.into_iter().enumerate() {
+        snap_arr.set_index(scope, i as u32, s.into());
     }
     let kv3 = v8::Integer::new(scope, 3);
     desc.set_index(scope, 0, kv3.into());

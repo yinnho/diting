@@ -341,7 +341,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                 let usages = read_usages_arg(scope, args.get(4))?;
                 check_usage_strings(scope, "importKey", &usages)?;
                 match fmt.as_str() {
-                    "raw" => {
+                    "raw" | "raw-public" => {
                         let b = require_buf_arg(scope, kd, "importKey", 2)?;
                         check_key_usages(scope, global, &usages, spec.pub_allowed, true)?;
                         if b.len() != spec.key_len {
@@ -597,7 +597,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
                 match fmt.as_str() {
-                    "raw" | "spki" => {
+                    "raw" | "raw-public" | "spki" => {
                         if kt != "public" {
                             return Err(sc_dom_err(
                                 scope,
@@ -609,7 +609,7 @@ unsafe extern "C" fn cb_ed25519_dispatch(info: *const FunctionCallbackInfo) {
                         let pub_b = get_prop(scope, m, "pub")
                             .map(|v| read_bytes_from_val(scope, v))
                             .unwrap_or_default();
-                        if fmt == "raw" {
+                        if fmt != "spki" {
                             Ok(bytes_to_ab(scope, &pub_b).into())
                         } else {
                             let mut v = Vec::with_capacity(spec.spki_hdr.len() + pub_b.len());

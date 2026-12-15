@@ -13,6 +13,10 @@ use super::dom_wrap_sel_d1h::{mk_ctor, mk_fn};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
+pub(super) use super::xml_wellformed::extract_xml_doctype;
+use super::xml_wellformed::{
+    check_xml_well_formed_rust, parse_xml_doctype, xml_decode_entities, xml_well_formed_rust,
+};
 pub(crate) fn serializer_d1m_external_refs() -> [RawCb; 5] {
     [
         cb_check_xml_well_formed,
@@ -21,341 +25,6 @@ pub(crate) fn serializer_d1m_external_refs() -> [RawCb; 5] {
         cb_xml_serializer_ctor,
         cb_xml_serialize_to_string,
     ]
-}
-
-fn strip_xml_non_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let b = html.as_bytes();
-    let n = b.len();
-    let mut i = 0;
-    while i < n {
-        if html[i..].starts_with("<!--") {
-            if let Some(e) = html[i + 4..].find("-->") {
-                i += 4 + e + 3;
-                continue;
-            }
-        } else if html[i..].starts_with("<![CDATA[") {
-            if let Some(e) = html[i + 9..].find("]]>") {
-                i += 9 + e + 3;
-                continue;
-            }
-        } else if html[i..].starts_with("<?") {
-            if let Some(e) = html[i + 2..].find("?>") {
-                i += 2 + e + 2;
-                continue;
-            }
-        } else if i + 10 <= n
-            && b[i..i + 9].eq_ignore_ascii_case(b"<!doctype")
-            && b[i + 9].is_ascii_whitespace()
-        {
-            if let Some(e) = html[i + 10..].find('>') {
-                i += 10 + e + 1;
-                continue;
-            }
-        }
-        let ch = html[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn is_tag_start_char(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-fn is_tag_name_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':')
-}
-
-fn check_xml_well_formed_rust(html: &str) -> Result<(), String> {
-    let s = strip_xml_non_tags(html);
-    let b = s.as_bytes();
-    let n = b.len();
-    let mut stack: Vec<String> = Vec::new();
-    let mut root_found = false;
-    let mut i = 0;
-    while i < n {
-        if b[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        let is_closing = j < n && b[j] == b'/';
-        if is_closing {
-            j += 1;
-        }
-        if j >= n || !is_tag_start_char(b[j]) {
-            i += 1;
-            continue;
-        }
-        let name_start = j;
-        while j < n && is_tag_name_char(b[j]) {
-            j += 1;
-        }
-        let tag_name = &s[name_start..j];
-        // Match `(?:\s[^>]*?)?(\/)?>`
-        let end_gt = if j < n && b[j] == b'>' {
-            Some((j, false))
-        } else if j + 1 < n && b[j] == b'/' && b[j + 1] == b'>' {
-            Some((j + 1, true))
-        } else if j < n && b[j].is_ascii_whitespace() {
-            if let Some(rel) = s[j..].find('>') {
-                let gt = j + rel;
-                let self_close = gt > j && b[gt - 1] == b'/';
-                Some((gt, self_close))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let Some((gt, is_self_closing)) = end_gt else {
-            i += 1;
-            continue;
-        };
-        i = gt + 1;
-        if is_closing {
-            let Some(open) = stack.pop() else {
-                return Err(format!("error on line 1: extra closing tag </{tag_name}>"));
-            };
-            if open != tag_name {
-                return Err(format!(
-                    "error on line 1: opening and ending tag mismatch: {open} and {tag_name}"
-                ));
-            }
-            if stack.is_empty() {
-                root_found = true;
-            }
-        } else {
-            if stack.is_empty() && root_found {
-                return Err("error on line 1: extra content after root element".to_string());
-            }
-            if is_self_closing {
-                if stack.is_empty() {
-                    root_found = true;
-                }
-            } else {
-                stack.push(tag_name.to_string());
-            }
-        }
-    }
-    if let Some(top) = stack.last() {
-        return Err(format!("error on line 1: unclosed tag <{top}>"));
-    }
-    Ok(())
-}
-
-fn xml_text_entities_well_formed(text: &str) -> bool {
-    let b = text.as_bytes();
-    let n = b.len();
-    let mut i = 0;
-    while i < n {
-        if b[i] != b'&' {
-            i += 1;
-            continue;
-        }
-        let Some(rel) = text[i + 1..].find(';') else {
-            return false;
-        };
-        let body = &text[i + 1..i + 1 + rel];
-        if body.is_empty() {
-            return false;
-        }
-        if let Some(num) = body.strip_prefix('#') {
-            if let Some(hex) = num.strip_prefix('x') {
-                if hex.is_empty() || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-                    return false;
-                }
-            } else if num.is_empty() || !num.bytes().all(|c| c.is_ascii_digit()) {
-                return false;
-            }
-        } else {
-            let mut chars = body.chars();
-            let Some(first) = chars.next() else {
-                return false;
-            };
-            if !(first.is_alphabetic() || first == '_' || first == ':') {
-                return false;
-            }
-            if !chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')) {
-                return false;
-            }
-        }
-        i += 1 + rel + 1;
-    }
-    true
-}
-
-fn is_valid_xml_bang_decl(s: &str) -> bool {
-    for kw in [
-        "<!DOCTYPE",
-        "<!ELEMENT",
-        "<!ATTLIST",
-        "<!ENTITY",
-        "<!NOTATION",
-    ] {
-        if let Some(rest) = s.strip_prefix(kw) {
-            if rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn xml_well_formed_rust(s: &str) -> bool {
-    let b = s.as_bytes();
-    let n = b.len();
-    let mut stack: Vec<&str> = Vec::new();
-    let mut roots_closed = 0usize;
-    let mut i = 0;
-    while i < n {
-        let Some(rel) = s[i..].find('<') else {
-            if !xml_text_entities_well_formed(&s[i..]) {
-                return false;
-            }
-            break;
-        };
-        if !xml_text_entities_well_formed(&s[i..i + rel]) {
-            return false;
-        }
-        i += rel;
-        if s[i..].starts_with("<!--") {
-            let Some(e) = s[i + 4..].find("-->") else {
-                return false;
-            };
-            i += 4 + e + 3;
-            continue;
-        }
-        if s[i..].starts_with("<![CDATA[") {
-            let Some(e) = s[i + 9..].find("]]>") else {
-                return false;
-            };
-            i += 9 + e + 3;
-            continue;
-        }
-        if s[i..].starts_with("<?") {
-            let Some(e) = s[i + 2..].find("?>") else {
-                return false;
-            };
-            i += 2 + e + 2;
-            continue;
-        }
-        if s[i..].starts_with("<!") {
-            if !is_valid_xml_bang_decl(&s[i..]) {
-                return false;
-            }
-            let Some(e) = s[i + 2..].find('>') else {
-                return false;
-            };
-            i += 2 + e + 1;
-            continue;
-        }
-        let mut j = i + 1;
-        let mut quote: u8 = 0;
-        while j < n {
-            let c = b[j];
-            if quote != 0 {
-                if c == quote {
-                    quote = 0;
-                }
-            } else if c == b'"' || c == b'\'' {
-                quote = c;
-            } else if c == b'>' {
-                break;
-            }
-            j += 1;
-        }
-        if j >= n {
-            return false;
-        }
-        let inner = s[i + 1..j].trim();
-        i = j + 1;
-        if inner.is_empty() {
-            return false;
-        }
-        if let Some(rest) = inner.strip_prefix('/') {
-            let name = rest.split_whitespace().next().unwrap_or("");
-            if stack.last().copied() != Some(name) {
-                return false;
-            }
-            stack.pop();
-            if stack.is_empty() {
-                roots_closed += 1;
-            }
-        } else if inner.ends_with('/') {
-            if stack.is_empty() {
-                roots_closed += 1;
-            }
-        } else {
-            let name = inner.split_whitespace().next().unwrap_or("");
-            if name.is_empty() {
-                return false;
-            }
-            stack.push(name);
-        }
-    }
-    stack.is_empty() && roots_closed == 1
-}
-
-fn xml_decode_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let b = s.as_bytes();
-    let n = b.len();
-    let mut i = 0;
-    while i < n {
-        if b[i] == b'&' {
-            if let Some(rel) = s[i + 1..].find(';') {
-                let body = &s[i + 1..i + 1 + rel];
-                if let Some(num_s) = body.strip_prefix('#') {
-                    let parsed = if let Some(hex) =
-                        num_s.strip_prefix('x').or_else(|| num_s.strip_prefix('X'))
-                    {
-                        if !hex.is_empty() && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-                            Some(u32::from_str_radix(hex, 16))
-                        } else {
-                            None
-                        }
-                    } else if !num_s.is_empty() && num_s.bytes().all(|c| c.is_ascii_digit()) {
-                        Some(num_s.parse::<u32>())
-                    } else {
-                        None
-                    };
-                    if let Some(res) = parsed {
-                        let ch = res.ok().and_then(char::from_u32).unwrap_or('\u{FFFD}');
-                        out.push(ch);
-                        i += rel + 2;
-                        continue;
-                    }
-                } else if !body.is_empty()
-                    && body.as_bytes()[0].is_ascii_alphabetic()
-                    && body.bytes().all(|c| c.is_ascii_alphanumeric())
-                {
-                    let rep = match body {
-                        "amp" => Some("&"),
-                        "lt" => Some("<"),
-                        "gt" => Some(">"),
-                        "quot" => Some("\""),
-                        "apos" => Some("'"),
-                        _ => None,
-                    };
-                    if let Some(r) = rep {
-                        out.push_str(r);
-                        i += rel + 2;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 unsafe extern "C" fn cb_check_xml_well_formed(info: *const FunctionCallbackInfo) {
@@ -431,6 +100,7 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
     let mut root: Option<Local<v8::Object>> = None;
     let mut stack: Vec<Local<v8::Object>> = Vec::new();
     let mut scopes: Vec<NsScope> = Vec::new();
+    let mut entities: HashMap<String, String> = HashMap::new();
     let cache = get_prop(tc, global, "_cache").and_then(|v| Local::<v8::Map>::try_from(v).ok());
     let doc = get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok());
 
@@ -527,6 +197,15 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
             i += 2 + e + 2;
             continue;
         }
+        if s[i..].starts_with("<!DOCTYPE") {
+            let Some((end, _, _, _, ents)) = parse_xml_doctype(&s, i) else {
+                rv.set_null();
+                return;
+            };
+            entities.extend(ents);
+            i = end;
+            continue;
+        }
         if s[i..].starts_with("<!") {
             let Some(e) = s[i + 2..].find('>') else {
                 rv.set_null();
@@ -617,7 +296,7 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
                         j = e;
                     }
                 }
-                attrs.push((a_name.to_string(), xml_decode_entities(a_val)));
+                attrs.push((a_name.to_string(), xml_decode_entities(a_val, &entities)));
             }
             let mut ns_scope = scopes.last().cloned().unwrap_or(NsScope {
                 def: None,
@@ -651,6 +330,9 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
             };
             let lnv = v8_str(tc, lname);
             set_prop(tc, el, "_lname", lnv.into());
+            if lname == "script" {
+                let _ = call_method(tc, ops, "op_script_mark_started", &[nid]);
+            }
             if let Some(p) = pfx {
                 let pv = v8_str(tc, p);
                 set_prop(tc, el, "_pfx", pv.into());
@@ -702,7 +384,7 @@ unsafe extern "C" fn cb_xml_build_tree(info: *const FunctionCallbackInfo) {
             None => n,
         };
         if let Some(&parent) = stack.last() {
-            let txt = xml_decode_entities(&s[i..e]);
+            let txt = xml_decode_entities(&s[i..e], &entities);
             if !txt.is_empty() {
                 if let Some(d) = doc {
                     let tv = v8_str(tc, &txt);
@@ -1093,6 +775,82 @@ unsafe extern "C" fn cb_xml_serialize_to_string(info: *const FunctionCallbackInf
     };
     let s = serialize_node_to_string(scope, node, 0);
     rv.set(v8_str(scope, &s).into());
+}
+
+pub(super) fn build_dp_stylesheets<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    root: Option<Local<'_, v8::Object>>,
+) -> Local<'s, v8::Object> {
+    let sheets = v8::Array::new(scope, 0);
+    let mut count = 0u32;
+    let css_ctor = get_prop(scope, global, "CSSStyleSheet")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    if let (Some(r), Some(ctor)) = (root, css_ctor) {
+        let mut style_els: Vec<Local<v8::Object>> = Vec::new();
+        if get_prop(scope, r, "localName")
+            .is_some_and(|v| v.to_rust_string_lossy(scope).eq_ignore_ascii_case("style"))
+        {
+            style_els.push(r);
+        }
+        let sel = v8_str(scope, "style");
+        if let Some(list) = call_method(scope, r, "querySelectorAll", &[sel.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, list, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(el) = list
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    style_els.push(el);
+                }
+            }
+        }
+        for el in style_els {
+            v8::tc_scope!(let tc, scope);
+            let txt = get_prop(tc, el, "textContent")
+                .filter(|v| !v.is_null_or_undefined())
+                .unwrap_or_else(|| v8_str(tc, "").into());
+            if let Some(sheet) = ctor.new_instance(tc, &[]) {
+                let _ = call_method(tc, sheet, "replaceSync", &[txt]);
+                if !tc.has_caught() {
+                    sheets.set_index(tc, count, sheet.into());
+                    count += 1;
+                } else {
+                    tc.reset();
+                }
+            }
+        }
+    }
+    let ss = v8::Object::new(scope);
+    for i in 0..count {
+        if let Some(sh) = sheets.get_index(scope, i) {
+            ss.set_index(scope, i, sh);
+        }
+    }
+    let lv = v8::Integer::new_from_unsigned(scope, count);
+    set_prop(scope, ss, "length", lv.into());
+    let item = mk_fn(
+        scope,
+        super::domparser_d1k::cb_dp_ss_helper,
+        "item",
+        1,
+        sheets.into(),
+    );
+    set_prop(scope, ss, "item", item.into());
+    let sym = v8::Symbol::get_iterator(scope);
+    if let Some(arr_iter) = get_prop(scope, global, "Array")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|a| get_prop(scope, a, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|p| p.get(scope, sym.into()))
+    {
+        ss.set(scope, sym.into(), arr_iter);
+    }
+    ss
 }
 
 pub fn install_serializer(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

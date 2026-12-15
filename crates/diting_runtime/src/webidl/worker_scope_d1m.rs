@@ -175,7 +175,6 @@ const SURFACE_COPIES: &[&str] = &[
     "DataView",
     "WebAssembly",
     "Intl",
-    "crypto",
     "Crypto",
     "SubtleCrypto",
     "CryptoKey",
@@ -540,6 +539,21 @@ pub(super) fn ensure_worker_ifaces<'s>(
     let (wloc_c, wloc_p) = build_worker_iface_ctor(scope, "WorkerLocation", None, None)?;
     let (wnav_c, wnav_p) = build_worker_iface_ctor(scope, "WorkerNavigator", None, None)?;
     install_worker_nav_loc_protos(scope, wnav_p, wloc_p);
+    let d_crypto = v8::Integer::new(scope, 41);
+    if let Some(gf) = make_native_fn(
+        scope,
+        super::worker_classic_d1m::cb_worker_proto_get,
+        "get crypto",
+        0,
+        Some(d_crypto.into()),
+    ) {
+        let undef_v: Local<v8::Value> = v8::undefined(scope).into();
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef_v);
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let k = v8_str(scope, "crypto");
+        let _ = wgs_p.define_property(scope, k.into(), &desc);
+    }
 
     let bag = v8::Object::new(scope);
     set_prop(scope, bag, "WorkerGlobalScope", wgs_c.into());
@@ -598,6 +612,11 @@ pub(super) fn build_worker_surface<'s>(
                 set_prop(scope, surf, k, v);
             }
         }
+    }
+    if let Some(gc) =
+        get_prop(scope, global, "crypto").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        stamp_worker_priv_state(scope, surf, "diting#wgs_crypto", gc);
     }
 
     let win_to = get_prop(scope, global, "performance")

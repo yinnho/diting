@@ -229,7 +229,9 @@ unsafe extern "C" fn cb_lift_ro_get(info: *const FunctionCallbackInfo) {
     let Some(slot) =
         wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
-        rv.set_undefined();
+        let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+        let err = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(err);
         return;
     };
     if let Some(val) = slot.get(scope, key) {
@@ -257,13 +259,23 @@ unsafe extern "C" fn cb_demote_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    if let Some(slot) = call_lift_slot(scope, global, args.this().into()) {
-        if let Some(val) = slot.get(scope, args.data()) {
-            rv.set(val);
-            return;
-        }
+    let lk = v8::String::new(scope, "__diting_liftSlots").unwrap();
+    let slot = global
+        .get(scope, lk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|wm| wm_get(scope, wm, args.this().into()))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let Some(slot) = slot else {
+        let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+        let err = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(err);
+        return;
+    };
+    if let Some(val) = slot.get(scope, args.data()) {
+        rv.set(val);
+    } else {
+        rv.set_undefined();
     }
-    rv.set_undefined();
 }
 
 unsafe extern "C" fn cb_demote_set(info: *const FunctionCallbackInfo) {

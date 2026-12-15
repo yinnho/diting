@@ -30,6 +30,16 @@ use super::blob_form_d1e::{
     copy_array_buffer_bytes as copy_ab_bytes, copy_uint8_view_bytes as copy_view_bytes,
 };
 
+fn arr_def(
+    scope: &mut v8::PinScope<'_, '_>,
+    arr: Local<'_, v8::Array>,
+    idx: u32,
+    val: Local<'_, v8::Value>,
+) {
+    let k = v8_str(scope, &idx.to_string());
+    let _ = arr.create_data_property(scope, k.into(), val);
+}
+
 fn tuple2<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     tag: &str,
@@ -440,15 +450,15 @@ fn ser_rec<'s>(
                 let sk = ser_rec(scope, global, k, seen, heap, depth + 1);
                 let sv = ser_rec(scope, global, v, seen, heap, depth + 1);
                 let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, sk);
-                pair.set_index(scope, 1, sv);
-                pairs.set_index(scope, p_idx, pair.into());
+                arr_def(scope, pair, 0, sk);
+                arr_def(scope, pair, 1, sv);
+                arr_def(scope, pairs, p_idx, pair.into());
                 p_idx += 1;
             }
             i += 2;
         }
         let node = tuple2(scope, "mp", pairs.into());
-        heap.set_index(scope, slot_id, node.into());
+        arr_def(scope, heap, slot_id, node.into());
         return ref_node;
     }
 
@@ -459,11 +469,11 @@ fn ser_rec<'s>(
         for i in 0..flat.length() {
             if let Some(v) = flat.get_index(scope, i) {
                 let sv = ser_rec(scope, global, v, seen, heap, depth + 1);
-                items.set_index(scope, i, sv);
+                arr_def(scope, items, i, sv);
             }
         }
         let node = tuple2(scope, "st", items.into());
-        heap.set_index(scope, slot_id, node.into());
+        arr_def(scope, heap, slot_id, node.into());
         return ref_node;
     }
 
@@ -479,9 +489,9 @@ fn ser_rec<'s>(
                     if let Some(v) = obj.get(scope, k) {
                         let sv = ser_rec(scope, global, v, seen, heap, depth + 1);
                         let pair = v8::Array::new(scope, 2);
-                        pair.set_index(scope, 0, ks.into());
-                        pair.set_index(scope, 1, sv);
-                        props.set_index(scope, out_i, pair.into());
+                        arr_def(scope, pair, 0, ks.into());
+                        arr_def(scope, pair, 1, sv);
+                        arr_def(scope, props, out_i, pair.into());
                         out_i += 1;
                     }
                 }
@@ -490,10 +500,10 @@ fn ser_rec<'s>(
         let node = v8::Array::new(scope, 3);
         let tv = v8_str(scope, "ar");
         let lv = v8::Number::new(scope, len as f64);
-        node.set_index(scope, 0, tv.into());
-        node.set_index(scope, 1, lv.into());
-        node.set_index(scope, 2, props.into());
-        heap.set_index(scope, slot_id, node.into());
+        arr_def(scope, node, 0, tv.into());
+        arr_def(scope, node, 1, lv.into());
+        arr_def(scope, node, 2, props.into());
+        arr_def(scope, heap, slot_id, node.into());
         return ref_node;
     }
 
@@ -507,16 +517,16 @@ fn ser_rec<'s>(
                 if let Some(v) = obj.get(scope, k) {
                     let sv = ser_rec(scope, global, v, seen, heap, depth + 1);
                     let pair = v8::Array::new(scope, 2);
-                    pair.set_index(scope, 0, ks.into());
-                    pair.set_index(scope, 1, sv);
-                    props.set_index(scope, out_i, pair.into());
+                    arr_def(scope, pair, 0, ks.into());
+                    arr_def(scope, pair, 1, sv);
+                    arr_def(scope, props, out_i, pair.into());
                     out_i += 1;
                 }
             }
         }
     }
     let node = tuple2(scope, "ob", props.into());
-    heap.set_index(scope, slot_id, node.into());
+    arr_def(scope, heap, slot_id, node.into());
     ref_node
 }
 

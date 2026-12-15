@@ -451,10 +451,13 @@ unsafe extern "C" fn cb_uadata_high_entropy(info: *const FunctionCallbackInfo) {
     let ufv = v8::String::new(scope, &format!("{maj_str}.0.{build_str}")).unwrap();
     let empty = v8::String::empty(scope);
     let fv = v8::Boolean::new(scope, false);
+    let ff_desk = v8::String::new(scope, "Desktop").unwrap();
+    let ff_arr = v8::Array::new_with_elements(scope, &[ff_desk.into()]);
     for (k, v) in [
         ("architecture", arch),
         ("bitness", bitness),
         ("brands", brands),
+        ("formFactors", ff_arr.into()),
         ("fullVersionList", full_arr.into()),
         ("mobile", fv.into()),
         ("model", empty.into()),

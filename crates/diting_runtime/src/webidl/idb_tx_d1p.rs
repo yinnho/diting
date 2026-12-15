@@ -7,8 +7,8 @@ use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
 use super::idb_keys_d1p::{
     cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_err, idb_str_list, idb_wm,
-    inherit_iface, install_idb_handlers, js_to_string, mint_proto_obj, throw_idb_err, throw_idb_ex,
-    WM_IX, WM_OS, WM_PARENTS, WM_RQ, WM_TX,
+    inherit_iface, install_idb_handlers, js_to_v8_string, mint_proto_obj, throw_idb_err,
+    throw_idb_ex, WM_IX, WM_OS, WM_PARENTS, WM_RQ, WM_TX,
 };
 use super::idb_range_d1p::{enqueue_mt, idb_err_event, idb_fire, idb_new_event, mint_idb_et};
 use super::value_families::{build_iface, seal_iface};
@@ -169,10 +169,12 @@ unsafe extern "C" fn cb_idb_queue_mt(info: *const FunctionCallbackInfo) {
     }
 
     if let (Some(tx), Some(t)) = (tx_opt, t_opt) {
-        if let Some(live) =
-            get_prop(scope, t, "live").and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        {
-            let _ = live.delete(scope, req.into());
+        if get_prop(scope, rs, "done").is_some_and(|v| v.boolean_value(scope)) {
+            if let Some(live) =
+                get_prop(scope, t, "live").and_then(|v| Local::<v8::Set>::try_from(v).ok())
+            {
+                let _ = live.delete(scope, req.into());
+            }
         }
         idb_maybe_complete(scope, global, tx);
     }
@@ -381,6 +383,7 @@ unsafe extern "C" fn cb_idb_complete_mt(info: *const FunctionCallbackInfo) {
     }
     let tru = v8::Boolean::new(scope, true);
     set_prop(scope, t, "done", tru.into());
+    freeze_vc_tx_scope(scope, t);
     if get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "readwrite") {
         if let Some(rec) =
             get_prop(scope, t, "rec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -520,7 +523,36 @@ pub(super) fn idb_abort(
         let z = v8::Integer::new(scope, 0);
         set_prop(scope, undo.into(), "length", z.into());
     }
+    freeze_vc_tx_scope(scope, t);
     enqueue_mt(scope, cb_idb_abort_mt, tx.into());
+}
+
+fn freeze_vc_tx_scope(scope: &mut v8::PinScope<'_, '_>, t: Local<'_, v8::Object>) {
+    if !get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange")
+    {
+        return;
+    }
+    if get_prop(scope, t, "finalScope").is_some_and(|v| v.is_array()) {
+        return;
+    }
+    let out = v8::Array::new(scope, 0);
+    if let Some(stores) = get_prop(scope, t, "rec")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|r| get_prop(scope, r, "stores"))
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        let arr = stores.as_array(scope);
+        let mut i = 0u32;
+        let mut idx = 0u32;
+        while i < arr.length() {
+            if let Some(k) = arr.get_index(scope, i) {
+                out.set_index(scope, idx, k);
+                idx += 1;
+            }
+            i += 2;
+        }
+    }
+    set_prop(scope, t, "finalScope", out.into());
 }
 
 unsafe extern "C" fn cb_idb_snap_undo(info: *const FunctionCallbackInfo) {
@@ -531,6 +563,71 @@ unsafe extern "C" fn cb_idb_snap_undo(info: *const FunctionCallbackInfo) {
     let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
+    let global = scope.get_current_context().global(scope);
+    if let Some(tag) = ctx
+        .get_index(scope, 0)
+        .filter(|v| v.is_int32())
+        .and_then(|v| v.int32_value(scope))
+    {
+        match tag {
+            1 => {
+                // Undo store creation: [1, os_bag]
+                if let Some(os) = ctx
+                    .get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let tru = v8::Boolean::new(scope, true);
+                    set_prop(scope, os, "deleted", tru.into());
+                    mark_os_indexes_deleted(scope, global, os, true, false);
+                }
+            }
+            2 => {
+                // Undo store deletion: [2, os_bag]
+                if let Some(os) = ctx
+                    .get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if !get_prop(scope, os, "createdInTx").is_some_and(|v| v.boolean_value(scope)) {
+                        let fls = v8::Boolean::new(scope, false);
+                        set_prop(scope, os, "deleted", fls.into());
+                        mark_os_indexes_deleted(scope, global, os, false, true);
+                    }
+                }
+            }
+            3 => {
+                // Undo store rename: [3, os_bag, srec, old_name]
+                if let (Some(os), Some(srec), Some(old_n)) = (
+                    ctx.get_index(scope, 1)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    ctx.get_index(scope, 2)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    ctx.get_index(scope, 3),
+                ) {
+                    if !get_prop(scope, os, "createdInTx").is_some_and(|v| v.boolean_value(scope)) {
+                        set_prop(scope, srec, "name", old_n);
+                        set_prop(scope, os, "name", old_n);
+                    }
+                }
+            }
+            4 => {
+                // Undo index rename: [4, ix_bag, irec, old_name]
+                if let (Some(ix), Some(irec), Some(old_n)) = (
+                    ctx.get_index(scope, 1)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    ctx.get_index(scope, 2)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    ctx.get_index(scope, 3),
+                ) {
+                    if !get_prop(scope, ix, "createdInTx").is_some_and(|v| v.boolean_value(scope)) {
+                        set_prop(scope, irec, "name", old_n);
+                        set_prop(scope, ix, "name", old_n);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     let (Some(srec), Some(d), Some(sq)) = (
         ctx.get_index(scope, 0)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
@@ -541,6 +638,73 @@ unsafe extern "C" fn cb_idb_snap_undo(info: *const FunctionCallbackInfo) {
     };
     set_prop(scope, srec, "data", d);
     set_prop(scope, srec, "seq", sq);
+}
+
+pub(super) fn mark_os_indexes_deleted(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    os: Local<'_, v8::Object>,
+    deleted: bool,
+    skip_created_in_tx: bool,
+) {
+    let Some(ixs) = get_prop(scope, os, "ixs").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(ix_wm) = idb_wm(scope, global, WM_IX) else {
+        return;
+    };
+    let arr = ixs.as_array(scope);
+    let mut i = 1u32;
+    while i < arr.length() {
+        if let Some(ix_bag) = arr
+            .get_index(scope, i)
+            .and_then(|inst| wm_get(scope, ix_wm, inst))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if !skip_created_in_tx
+                || !get_prop(scope, ix_bag, "createdInTx").is_some_and(|v| v.boolean_value(scope))
+            {
+                let bv = v8::Boolean::new(scope, deleted);
+                set_prop(scope, ix_bag, "deleted", bv.into());
+            }
+        }
+        i += 2;
+    }
+}
+
+pub(super) fn push_meta_undo(
+    scope: &mut v8::PinScope<'_, '_>,
+    t: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+) {
+    if let (Some(undo), Some(uf)) = (
+        get_prop(scope, t, "undo").and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+        v8::Function::builder_raw(cb_idb_snap_undo)
+            .data(ctx.into())
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope),
+    ) {
+        undo.set_index(scope, undo.length(), uf.into());
+    }
+}
+
+fn clone_kp_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    kp: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    if let Ok(arr) = Local::<v8::Array>::try_from(kp) {
+        let len = arr.length();
+        let out = v8::Array::new(scope, len as i32);
+        for i in 0..len {
+            if let Some(el) = arr.get_index(scope, i) {
+                out.set_index(scope, i, el);
+            }
+        }
+        out.into()
+    } else {
+        kp
+    }
 }
 
 pub(super) fn idb_snap(
@@ -591,7 +755,7 @@ pub(super) fn idb_new_tx<'s>(
     global: Local<'_, v8::Object>,
     rec: Local<'_, v8::Object>,
     db: Local<'_, v8::Object>,
-    names: &[String],
+    names: &[Local<'_, v8::String>],
     mode: &str,
     durability: &str,
 ) -> Option<Local<'s, v8::Object>> {
@@ -599,8 +763,7 @@ pub(super) fn idb_new_tx<'s>(
     let wm = idb_wm(scope, global, WM_TX)?;
     let t = v8::Object::new(scope);
     let sc = v8::Set::new(scope);
-    for nm in names {
-        let nv = v8_str(scope, nm);
+    for &nv in names {
         let _ = sc.add(scope, nv.into());
     }
     let live = v8::Set::new(scope);
@@ -675,8 +838,16 @@ pub(super) fn idb_store_inst<'s>(
     let fls = v8::Boolean::new(scope, false);
     set_prop(scope, os, "tx", tx.into());
     set_prop(scope, os, "srec", srec.into());
+    if let Some(nm) = get_prop(scope, srec, "name") {
+        set_prop(scope, os, "name", nm);
+    }
+    if let Some(kp) = get_prop(scope, srec, "keyPath") {
+        let ckp = clone_kp_val(scope, kp);
+        set_prop(scope, os, "keyPath", ckp);
+    }
     set_prop(scope, os, "ixs", ixs.into());
     set_prop(scope, os, "deleted", fls.into());
+    set_prop(scope, os, "createdInTx", fls.into());
     wm_set(scope, wm, s.into(), os.into());
     let _ = stores.set(scope, srec.into(), s.into());
     Some(s)
@@ -705,7 +876,15 @@ pub(super) fn idb_index_inst<'s>(
     let fls = v8::Boolean::new(scope, false);
     set_prop(scope, ix, "store", store.into());
     set_prop(scope, ix, "irec", irec.into());
+    if let Some(nm) = get_prop(scope, irec, "name") {
+        set_prop(scope, ix, "name", nm);
+    }
+    if let Some(kp) = get_prop(scope, irec, "keyPath") {
+        let ckp = clone_kp_val(scope, kp);
+        set_prop(scope, ix, "keyPath", ckp);
+    }
     set_prop(scope, ix, "deleted", fls.into());
+    set_prop(scope, ix, "createdInTx", fls.into());
     wm_set(scope, wm, x.into(), ix.into());
     let _ = ixs.set(scope, irec.into(), x.into());
     Some(x)
@@ -962,10 +1141,9 @@ unsafe extern "C" fn cb_tx_object_store(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Some(n) = js_to_string(scope, args.get(0)) else {
+    let Some(nv) = js_to_v8_string(scope, args.get(0)) else {
         return;
     };
-    let nv = v8_str(scope, &n);
     let srec_opt = get_prop(scope, t, "rec")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|r| get_prop(scope, r, "stores"))

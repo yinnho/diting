@@ -12,7 +12,8 @@ use super::{JsState, SharedState};
 pub(crate) fn node_is_script(dom: &DomTree, node_id: NodeId) -> bool {
     dom.with_node(node_id, |node| {
         node.as_element()
-            .map(|name| name.local.as_str().eq_ignore_ascii_case("script"))
+            .and_then(|name| name.local.as_str().rsplit(':').next())
+            .map(|local| local.eq_ignore_ascii_case("script"))
             .unwrap_or(false)
     })
     .unwrap_or(false)

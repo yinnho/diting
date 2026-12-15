@@ -140,7 +140,6 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
         if alg_name == "HMAC" {
             check_usage_strings(scope, "generateKey", &usages)?;
             let hash = require_hash_param(scope, global, alg, "generateKey", "HmacKeyGenParams")?;
-            check_key_usages(scope, global, &usages, &["sign", "verify"], false)?;
             let bits_len = enforce_int_member(
                 scope,
                 alg,
@@ -150,6 +149,7 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
                 ULONG,
                 true,
             )?;
+            check_key_usages(scope, global, &usages, &["sign", "verify"], false)?;
             if bits_len == Some(0) {
                 return Err(sc_dom_err(
                     scope,
@@ -348,6 +348,7 @@ pub(super) unsafe extern "C" fn cb_sc_sign(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let res = (|| -> Result<ValOrProm, Local<v8::Value>> {
         let key = require_crypto_key(scope, global, args.get(1), "sign", 2)?;
+        check_buf_arg_type(scope, args.get(2), "sign", 3)?;
         let (alg_name, alg) = normalize_algo(scope, global, args.get(0))?;
         let data = require_buf_arg(scope, args.get(2), "sign", 3)?;
         let k_alg_o =
@@ -508,6 +509,8 @@ pub(super) unsafe extern "C" fn cb_sc_verify(info: *const FunctionCallbackInfo) 
     let global = scope.get_current_context().global(scope);
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         let key = require_crypto_key(scope, global, args.get(1), "verify", 2)?;
+        check_buf_arg_type(scope, args.get(2), "verify", 3)?;
+        check_buf_arg_type(scope, args.get(3), "verify", 4)?;
         let (alg_name, alg) = normalize_algo(scope, global, args.get(0))?;
         let sig = require_buf_arg(scope, args.get(2), "verify", 3)?;
         let data = require_buf_arg(scope, args.get(3), "verify", 4)?;

@@ -209,30 +209,44 @@ fn wrap_ctor(
 
     let gnames = own_prop_names(scope, h, global);
     for gn in gnames {
-        if gn != name && gn.starts_with("WebKit") {
-            let gk: Local<Name> = v8::String::new(scope, &gn).unwrap().into();
-            if let Some(v) = global.get(scope, gk.into()) {
-                if v.strict_equals(orig_obj.into()) {
-                    if let Some(ad) = get_own_desc(scope, h, global, gk) {
-                        let nd = v8::Object::new(scope);
-                        nd.set(scope, k_val.into(), w_obj.into());
-                        let wr = ad
-                            .get(scope, k_writ.into())
-                            .map(|x| x.boolean_value(scope))
-                            .unwrap_or(true);
-                        let en = ad
-                            .get(scope, k_enum.into())
-                            .map(|x| x.boolean_value(scope))
-                            .unwrap_or(false);
-                        nd.set(scope, k_writ.into(), if wr { v_true } else { v_false });
-                        nd.set(scope, k_enum.into(), if en { v_true } else { v_false });
-                        nd.set(scope, k_conf.into(), v_true);
-                        v8::tc_scope!(let tc, scope);
-                        let _ =
-                            h.def
-                                .call(tc, h.object.into(), &[global.into(), gk.into(), nd.into()]);
-                    }
-                }
+        if gn == name || gn.starts_with('_') {
+            continue;
+        }
+        let gk: Local<Name> = v8::String::new(scope, &gn).unwrap().into();
+        let Some(ad) = get_own_desc(scope, h, global, gk) else {
+            continue;
+        };
+        if !ad.has_own_property(scope, k_val.into()).unwrap_or(false) {
+            continue;
+        }
+        let Some(v) = ad.get(scope, k_val.into()) else {
+            continue;
+        };
+        if gn.starts_with("WebKit") && v.strict_equals(orig_obj.into()) {
+            let nd = v8::Object::new(scope);
+            nd.set(scope, k_val.into(), w_obj.into());
+            let wr = ad
+                .get(scope, k_writ.into())
+                .map(|x| x.boolean_value(scope))
+                .unwrap_or(true);
+            let en = ad
+                .get(scope, k_enum.into())
+                .map(|x| x.boolean_value(scope))
+                .unwrap_or(false);
+            nd.set(scope, k_writ.into(), if wr { v_true } else { v_false });
+            nd.set(scope, k_enum.into(), if en { v_true } else { v_false });
+            nd.set(scope, k_conf.into(), v_true);
+            v8::tc_scope!(let tc, scope);
+            let _ = h
+                .def
+                .call(tc, h.object.into(), &[global.into(), gk.into(), nd.into()]);
+        } else if let Ok(sub_obj) = Local::<v8::Object>::try_from(v) {
+            if sub_obj
+                .get_prototype(scope)
+                .is_some_and(|p| p.strict_equals(orig_obj.into()))
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = sub_obj.set_prototype(tc, w_obj.into());
             }
         }
     }

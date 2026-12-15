@@ -216,20 +216,51 @@ pub(super) unsafe extern "C" fn cb_img_fetch_ok(info: *const FunctionCallbackInf
     };
     let global = scope.get_current_context().global(scope);
     let mut ok = false;
+    let mut status_code = 0i32;
     let mut body_b64 = String::new();
     if let Some(raw_s) = args.get(0).to_string(scope) {
         v8::tc_scope!(let tc, scope);
         if let Some(parsed) =
             v8::json::parse(tc, raw_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let status = get_prop(tc, parsed, "status")
+            status_code = get_prop(tc, parsed, "status")
                 .and_then(|v| v.int32_value(tc))
                 .unwrap_or(0);
-            ok = (200..=299).contains(&status);
+            ok = (200..=299).contains(&status_code);
             body_b64 = get_prop(tc, parsed, "bodyBase64")
                 .and_then(|v| v.to_string(tc))
                 .map(|s| s.to_rust_string_lossy(tc))
                 .unwrap_or_default();
+        }
+    }
+    if let Some(full_url_v) = ctx.get_index(scope, 2).filter(|v| v.is_string()) {
+        if let Some(perf) = get_prop(scope, global, "performance")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let start_t = ctx
+                .get_index(scope, 4)
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let end_t = call_method(scope, perf, "now", &[])
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(start_t);
+            let rec = v8::Object::new(scope);
+            set_prop(scope, rec, "name", full_url_v);
+            let stv = v8::Number::new(scope, start_t);
+            set_prop(scope, rec, "startTime", stv.into());
+            let durv = v8::Number::new(scope, (end_t - start_t).max(0.0));
+            set_prop(scope, rec, "duration", durv.into());
+            let init_s = v8_str(scope, "img");
+            set_prop(scope, rec, "initiatorType", init_s.into());
+            let sz = ((body_b64.len() * 3) / 4) as f64;
+            let szv = v8::Number::new(scope, sz);
+            set_prop(scope, rec, "transferSize", szv.into());
+            set_prop(scope, rec, "encodedBodySize", szv.into());
+            set_prop(scope, rec, "decodedBodySize", szv.into());
+            let stsv = v8::Integer::new(scope, status_code);
+            set_prop(scope, rec, "responseStatus", stsv.into());
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, perf, "_recordResource", &[rec.into()]);
         }
     }
     if ok {
@@ -336,13 +367,19 @@ pub(super) unsafe extern "C" fn cb_img_st_load(info: *const FunctionCallbackInfo
             .unwrap_or_default()
     };
 
-    let ctx = v8::Array::new(scope, 4);
+    let ctx = v8::Array::new(scope, 5);
     ctx.set_index(scope, 0, img.into());
     ctx.set_index(scope, 1, st.into());
     let fuv = v8_str(scope, &full_url);
     let pov = v8_str(scope, &page_origin);
     ctx.set_index(scope, 2, fuv.into());
     ctx.set_index(scope, 3, pov.into());
+    let start_t = get_prop(scope, global, "performance")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    ctx.set_index(scope, 4, v8::Number::new(scope, start_t).into());
 
     let Some(res0) = v8::PromiseResolver::new(scope) else {
         return;

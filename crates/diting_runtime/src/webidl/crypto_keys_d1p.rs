@@ -331,7 +331,69 @@ pub(super) fn to_bytes_vec(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::
     if val.is_null_or_undefined() {
         return Vec::new();
     }
+    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(val) {
+        if ab.was_detached() {
+            return Vec::new();
+        }
+    } else if let Ok(vw) = Local::<v8::ArrayBufferView>::try_from(val) {
+        if is_shared_buf(scope, val) || vw.buffer(scope).is_some_and(|b| b.was_detached()) {
+            return Vec::new();
+        }
+    }
     read_bytes_from_val(scope, val)
+}
+
+pub(super) fn is_shared_buf(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
+    if v.is_shared_array_buffer() {
+        return true;
+    }
+    if v.is_array_buffer_view() {
+        if let Ok(obj) = Local::<v8::Object>::try_from(v) {
+            if get_prop(scope, obj, "buffer").is_some_and(|b| b.is_shared_array_buffer()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn enforce_opt_ulong<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val_opt: Option<Local<'_, v8::Value>>,
+    method: &str,
+) -> Result<Option<u32>, Local<'s, v8::Value>> {
+    let Some(lv) = val_opt.filter(|v| !v.is_null_or_undefined()) else {
+        return Ok(None);
+    };
+    let num = {
+        v8::tc_scope!(let tc, scope);
+        match lv.number_value(tc) {
+            Some(n) => Ok(n),
+            None => {
+                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                tc.reset();
+                Err(ex)
+            }
+        }
+    }?;
+    if !num.is_finite() {
+        return Err(sc_type_err(
+            scope,
+            &format!(
+                "Failed to execute '{method}' on 'SubtleCrypto': Value is outside the 'unsigned long' value range."
+            ),
+        ));
+    }
+    let t = num.trunc();
+    if t < 0.0 || t > ULONG as f64 {
+        return Err(sc_type_err(
+            scope,
+            &format!(
+                "Failed to execute '{method}' on 'SubtleCrypto': Value is outside the 'unsigned long' value range."
+            ),
+        ));
+    }
+    Ok(Some(t as u32))
 }
 
 // ============================================================================
@@ -925,7 +987,7 @@ pub(super) fn require_buffer_member<'s>(
             &format!("{pre}Missing required property"),
         ));
     };
-    if !v.is_array_buffer() && !v.is_array_buffer_view() {
+    if is_shared_buf(scope, v) || (!v.is_array_buffer() && !v.is_array_buffer_view()) {
         return Err(sc_type_err(scope, &format!("{pre}Not a BufferSource")));
     }
     Ok(to_bytes_vec(scope, v))
@@ -937,7 +999,7 @@ pub(super) fn check_buf_arg_type<'s>(
     method: &str,
     idx: usize,
 ) -> Result<(), Local<'s, v8::Value>> {
-    if !v.is_array_buffer() && !v.is_array_buffer_view() {
+    if is_shared_buf(scope, v) || (!v.is_array_buffer() && !v.is_array_buffer_view()) {
         return Err(sc_type_err(
             scope,
             &format!(
@@ -955,25 +1017,6 @@ pub(super) fn require_buf_arg<'s>(
     idx: usize,
 ) -> Result<Vec<u8>, Local<'s, v8::Value>> {
     check_buf_arg_type(scope, v, method, idx)?;
-    if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(v) {
-        if ab.was_detached() {
-            return Err(sc_type_err(
-                scope,
-                &format!(
-                    "Failed to execute '{method}' on 'SubtleCrypto': parameter {idx} contains a detached ArrayBuffer."
-                ),
-            ));
-        }
-    } else if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(v) {
-        if view.buffer(scope).is_some_and(|ab| ab.was_detached()) {
-            return Err(sc_type_err(
-                scope,
-                &format!(
-                    "Failed to execute '{method}' on 'SubtleCrypto': parameter {idx} contains a detached ArrayBuffer."
-                ),
-            ));
-        }
-    }
     Ok(to_bytes_vec(scope, v))
 }
 
@@ -1048,7 +1091,10 @@ pub(super) fn require_format<'s>(
     method: &str,
 ) -> Result<String, Local<'s, v8::Value>> {
     let fmt = val_to_str(scope, fmt_val)?;
-    if !matches!(fmt.as_str(), "raw" | "spki" | "pkcs8" | "jwk") {
+    if !matches!(
+        fmt.as_str(),
+        "raw" | "raw-secret" | "raw-public" | "spki" | "pkcs8" | "jwk"
+    ) {
         return Err(sc_type_err(
             scope,
             &format!(

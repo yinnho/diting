@@ -64,7 +64,10 @@ pub(crate) fn live_children_of<'s>(
 ) -> Vec<Local<'s, v8::Value>> {
     let nid = nid_val(scope, owner);
     let mut out = Vec::new();
-    if nid.is_number() {
+    let has_js_root = get_prop(scope, owner, "nodeType").and_then(|v| v.int32_value(scope))
+        == Some(9)
+        && get_prop(scope, owner, "_root").is_some_and(|v| !v.is_undefined());
+    if nid.is_number() && !has_js_root {
         if let Some(ids) = ops_obj(scope, global)
             .and_then(|ops| call_method(scope, ops, "op_child_nodes", &[nid]))
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -541,7 +544,10 @@ fn collect_descendant_elements_sel<'s>(
 ) -> Vec<Local<'s, v8::Object>> {
     let nid = nid_val(scope, root);
     let mut out = Vec::new();
-    if nid.is_number() {
+    let has_js_root = get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope))
+        == Some(9)
+        && get_prop(scope, root, "_root").is_some_and(|v| !v.is_undefined());
+    if nid.is_number() && !has_js_root {
         if let Some(ops) = ops_obj(scope, global) {
             let sel = v8_str(scope, selector);
             if let Some(raw_ids) =

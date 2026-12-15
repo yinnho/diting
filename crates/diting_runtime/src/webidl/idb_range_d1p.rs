@@ -8,7 +8,8 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::finalize_window::{alloc_patch_slot, make_native_fn, wm_get, wm_set, RawCb};
 use super::idb_keys_d1p::{
     cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_cmp, idb_st,
-    idb_valid_key, idb_wm, mint_proto_obj, throw_idb_ex, IDB_KEYERR, MAP_REGISTRY, WM_KR, WM_RC,
+    idb_valid_key_checked, idb_wm, mint_proto_obj, throw_idb_ex, IDB_KEYERR, MAP_REGISTRY, WM_KR,
+    WM_RC,
 };
 use super::value_families::{build_iface, seal_iface};
 
@@ -117,9 +118,13 @@ pub(super) fn idb_to_range<'s>(
         }
     }
     let mut seen = Vec::new();
-    if !idb_valid_key(scope, q, &mut seen) {
-        throw_idb_ex(scope, global, "DataError", meth, iface, IDB_KEYERR);
-        return Err(());
+    match idb_valid_key_checked(scope, q, &mut seen) {
+        Ok(true) => {}
+        Ok(false) => {
+            throw_idb_ex(scope, global, "DataError", meth, iface, IDB_KEYERR);
+            return Err(());
+        }
+        Err(()) => return Err(()),
     }
     let k = idb_clone_key(scope, q);
     Ok(idb_new_range(scope, global, k, k, false, false, true, true))
@@ -204,16 +209,20 @@ unsafe extern "C" fn cb_kr_includes(info: *const FunctionCallbackInfo) {
     }
     let key = args.get(0);
     let mut seen = Vec::new();
-    if !idb_valid_key(scope, key, &mut seen) {
-        throw_idb_ex(
-            scope,
-            global,
-            "DataError",
-            "includes",
-            "IDBKeyRange",
-            IDB_KEYERR,
-        );
-        return;
+    match idb_valid_key_checked(scope, key, &mut seen) {
+        Ok(true) => {}
+        Ok(false) => {
+            throw_idb_ex(
+                scope,
+                global,
+                "DataError",
+                "includes",
+                "IDBKeyRange",
+                IDB_KEYERR,
+            );
+            return;
+        }
+        Err(()) => return,
     }
     rv.set_bool(idb_in_range(scope, global, Some(args.this()), key));
 }
@@ -225,11 +234,14 @@ fn idb_rk<'s>(
     meth: &str,
 ) -> Option<Local<'s, v8::Value>> {
     let mut seen = Vec::new();
-    if !idb_valid_key(scope, k, &mut seen) {
-        throw_idb_ex(scope, global, "DataError", meth, "IDBKeyRange", IDB_KEYERR);
-        return None;
+    match idb_valid_key_checked(scope, k, &mut seen) {
+        Ok(true) => Some(idb_clone_key(scope, k)),
+        Ok(false) => {
+            throw_idb_ex(scope, global, "DataError", meth, "IDBKeyRange", IDB_KEYERR);
+            None
+        }
+        Err(()) => None,
     }
-    Some(idb_clone_key(scope, k))
 }
 
 unsafe extern "C" fn cb_kr_only(info: *const FunctionCallbackInfo) {
@@ -419,18 +431,29 @@ pub(super) fn idb_clone<'s>(
     meth: &str,
     iface: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let cloned = {
+    let (cloned, caught): (Option<Local<'s, v8::Value>>, Option<Local<'s, v8::Value>>) = {
         v8::tc_scope!(let tc, scope);
         let r = call_global(tc, global, "structuredClone", &[val]);
         if tc.has_caught() {
+            let ex = tc.exception();
             tc.reset();
-            None
+            (None, ex)
         } else {
-            r
+            (r, None)
         }
     };
     if let Some(c) = cloned {
         return Some(c);
+    }
+    if let Some(ex) = caught {
+        let is_data_clone = Local::<v8::Object>::try_from(ex)
+            .ok()
+            .and_then(|o| get_prop(scope, o, "name"))
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "DataCloneError");
+        if !is_data_clone {
+            scope.throw_exception(ex);
+            return None;
+        }
     }
     let mut seen = Vec::new();
     let bad = find_uncloneable(scope, global, val, &mut seen);
@@ -521,7 +544,8 @@ pub(super) fn idb_fire_in_tx(
             if let (Some(tx), Some(t)) = (tx_opt, t_opt) {
                 let still_open = !get_prop(scope, t, "aborted")
                     .is_some_and(|v| v.boolean_value(scope))
-                    && !get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope));
+                    && !get_prop(scope, t, "done").is_some_and(|v| v.boolean_value(scope))
+                    && !get_prop(scope, t, "committing").is_some_and(|v| v.boolean_value(scope));
                 if still_open {
                     let abort_err = super::idb_keys_d1p::idb_err(
                         scope,
@@ -579,14 +603,37 @@ pub(super) fn enqueue_mt(scope: &mut v8::PinScope<'_, '_>, cb: RawCb, data: Loca
 // Schema records & cross-connection protocol
 // ============================================================================
 
+pub(super) fn has_array_cycle<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    v: Local<'s, v8::Value>,
+    seen: &mut Vec<Local<'s, v8::Array>>,
+) -> bool {
+    let Ok(arr) = Local::<v8::Array>::try_from(v) else {
+        return false;
+    };
+    if seen.iter().any(|s| s.strict_equals(arr.into())) || seen.len() >= 64 {
+        return true;
+    }
+    seen.push(arr);
+    for i in 0..arr.length().min(1024) {
+        if let Some(el) = arr.get_index(scope, i) {
+            if has_array_cycle(scope, el, seen) {
+                seen.pop();
+                return true;
+            }
+        }
+    }
+    seen.pop();
+    false
+}
+
 pub(super) fn idb_new_store_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    name: &str,
+    nv: Local<'_, v8::String>,
     key_path: Local<'_, v8::Value>,
     auto_inc: bool,
 ) -> Local<'s, v8::Object> {
     let sr = v8::Object::new(scope);
-    let nv = v8_str(scope, name);
     let kp_v: Local<v8::Value> = if key_path.is_undefined() {
         v8::null(scope).into()
     } else {
@@ -829,16 +876,16 @@ pub(super) fn idb_record<'s>(
                             else {
                                 continue;
                             };
-                            let snm = s
+                            let snm_v = s
                                 .get_index(tc, 0)
-                                .map(|v| v.to_rust_string_lossy(tc))
-                                .unwrap_or_default();
+                                .and_then(|v| v.to_string(tc))
+                                .unwrap_or_else(|| v8_str(tc, ""));
                             let skp = s
                                 .get_index(tc, 1)
                                 .filter(|v| !v.is_null_or_undefined())
                                 .unwrap_or_else(|| v8::null(tc).into());
                             let sai = s.get_index(tc, 2).is_some_and(|v| v.boolean_value(tc));
-                            let sr = idb_new_store_rec(tc, &snm, skp, sai);
+                            let sr = idb_new_store_rec(tc, snm_v, skp, sai);
                             if let (Some(ixs), Some(ixa)) = (
                                 get_prop(tc, sr, "indexes")
                                     .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
@@ -919,8 +966,7 @@ pub(super) fn idb_record<'s>(
                                     let _ = data_map.set(tc, enc_k, row.into());
                                 }
                             }
-                            let sn_v = v8_str(tc, &snm);
-                            let _ = stores.set(tc, sn_v.into(), sr.into());
+                            let _ = stores.set(tc, snm_v.into(), sr.into());
                         }
                     }
                 }

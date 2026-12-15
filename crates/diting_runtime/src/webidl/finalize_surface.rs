@@ -445,6 +445,7 @@ pub fn apply_global_surface(
             .length(i32::from(row.len))
             .build(scope);
         tmpl.set_class_name(name_s);
+        tmpl.read_only_prototype();
         if let Some(c) = tmpl.get_function(scope) {
             c.set_name(name_s);
             data.set_index(scope, 3, c.into());
@@ -481,6 +482,7 @@ pub fn apply_global_surface(
             .length(len)
             .build(scope);
         tmpl.set_class_name(name_s);
+        tmpl.read_only_prototype();
         if let Some(c) = tmpl.get_function(scope) {
             c.set_name(name_s);
             data.set_index(scope, 4, c.into());
@@ -504,6 +506,7 @@ pub fn apply_global_surface(
             .build(scope);
         let name_s = v8::String::new(scope, row.name).unwrap();
         tmpl.set_class_name(name_s);
+        tmpl.read_only_prototype();
         if let Some(c) = tmpl.get_function(scope) {
             c.set_name(name_s);
             // Replace the placeholder box with the constructor itself in __diting_patch_slots.

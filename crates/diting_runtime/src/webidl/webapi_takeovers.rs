@@ -376,7 +376,14 @@ pub fn install_video_color_space(scope: &mut v8::PinScope<'_, '_>, global: Local
         return;
     };
     let pk = v8::String::new(scope, "prototype").unwrap();
-    ctor.set(scope, pk.into(), proto.into());
+    let _ = ctor.define_own_property(
+        scope,
+        pk.into(),
+        proto.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
     for k in ["primaries", "transfer", "matrix", "fullRange"] {
         let pair = v8::Array::new(scope, 2);
         let ks = v8::String::new(scope, k).unwrap();
@@ -561,7 +568,14 @@ pub fn install_idb_version_change_event(
         return;
     };
     let pk = v8::String::new(scope, "prototype").unwrap();
-    ctor.set(scope, pk.into(), proto.into());
+    let _ = ctor.define_own_property(
+        scope,
+        pk.into(),
+        proto.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
     let ck = v8::String::new(scope, "constructor").unwrap();
     let _ = proto.define_own_property(scope, ck.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
     let _ = ctor.set_prototype(scope, ev_ctor.into());

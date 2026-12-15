@@ -906,6 +906,8 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
             }
         }
     }
+    let iframe_dp = super::domparser_d1k::make_iframe_domparser(scope, this);
+    set_prop(scope, this, "DOMParser", iframe_dp.into());
 
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());

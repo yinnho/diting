@@ -441,6 +441,28 @@ unsafe extern "C" fn cb_dm_const_get(info: *const FunctionCallbackInfo) {
     match args.data().int32_value(scope).unwrap_or(0) {
         0 => rv.set(v8::Boolean::new(scope, false).into()),
         1 => rv.set(v8::Boolean::new(scope, true).into()),
+        3 => {
+            let dk = v8::String::new(scope, "documentElement").unwrap();
+            let de = args
+                .this()
+                .get(scope, dk.into())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if let Some(el) = de {
+                let lnk = v8::String::new(scope, "localName").unwrap();
+                let nsk = v8::String::new(scope, "namespaceURI").unwrap();
+                let is_svg = el
+                    .get(scope, lnk.into())
+                    .is_some_and(|v| v.to_rust_string_lossy(scope) == "svg")
+                    && el.get(scope, nsk.into()).is_some_and(|v| {
+                        v.to_rust_string_lossy(scope) == "http://www.w3.org/2000/svg"
+                    });
+                if is_svg {
+                    rv.set(el.into());
+                    return;
+                }
+            }
+            rv.set(v8::null(scope).into());
+        }
         _ => rv.set(v8::null(scope).into()),
     }
 }
@@ -811,12 +833,13 @@ pub fn install_docmisc_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     let v_false: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let v_true: Local<v8::Value> = v8::Integer::new(scope, 1).into();
     let v_null: Local<v8::Value> = v8::Integer::new(scope, 2).into();
+    let v_root_svg: Local<v8::Value> = v8::Integer::new(scope, 3).into();
     for (name, val, has_set) in [
         ("wasDiscarded", v_false, false),
         ("prerendering", v_false, false),
         ("fullscreenEnabled", v_true, true),
         ("fullscreen", v_false, true),
-        ("rootElement", v_null, false),
+        ("rootElement", v_root_svg, false),
         ("pointerLockElement", v_null, false),
         ("fullscreenElement", v_null, true),
     ] {

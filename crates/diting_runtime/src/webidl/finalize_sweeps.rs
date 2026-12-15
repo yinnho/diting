@@ -320,6 +320,21 @@ unsafe extern "C" fn cb_win_slot_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this_v: Local<v8::Value> = args.this().into();
+    if !this_v.is_null_or_undefined() && !this_v.strict_equals(global.into()) {
+        let win_ok = v8::String::new(scope, "Window")
+            .and_then(|wk| global.get(scope, wk.into()))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|wctor| args.this().instance_of(scope, wctor))
+            .unwrap_or(false);
+        if !win_ok {
+            let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+            let err = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(err);
+            return;
+        }
+    }
     let Some(data) =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     else {

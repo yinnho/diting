@@ -23,7 +23,129 @@ pub(super) const ST_RT_TOKEN: u32 = 6;
 pub(super) const ST_PERF_LAST: u32 = 7;
 pub(super) const ST_PERF_NOISE: u32 = 8;
 pub(super) const ST_PERF_INIT: u32 = 9;
-pub(super) const ST_LEN: i32 = 10;
+pub(super) const ST_SUPPORTED_TYPES: u32 = 10;
+pub(super) const ST_DROPPED_MAP: u32 = 11;
+pub(super) const ST_LEN: i32 = 12;
+
+pub(super) const RESERVED_TIMING_ATTRS: [&str; 21] = [
+    "navigationStart",
+    "unloadEventStart",
+    "unloadEventEnd",
+    "redirectStart",
+    "redirectEnd",
+    "fetchStart",
+    "domainLookupStart",
+    "domainLookupEnd",
+    "connectStart",
+    "connectEnd",
+    "secureConnectionStart",
+    "requestStart",
+    "responseStart",
+    "responseEnd",
+    "domLoading",
+    "domInteractive",
+    "domContentLoadedEventStart",
+    "domContentLoadedEventEnd",
+    "domComplete",
+    "loadEventStart",
+    "loadEventEnd",
+];
+
+pub(super) fn is_window_global(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    get_prop(scope, global, "Window").is_some_and(|v| v.is_function())
+        && get_prop(scope, global, "window").is_some_and(|w| w.strict_equals(global.into()))
+}
+
+pub(super) fn bump_dropped_count(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Array>,
+    etype: &str,
+    delta: u32,
+) {
+    if delta == 0 {
+        return;
+    }
+    let Some(map) = st
+        .get_index(scope, ST_DROPPED_MAP)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let cur = get_prop(scope, map, etype)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let next = v8::Integer::new_from_unsigned(scope, cur.saturating_add(delta));
+    set_prop(scope, map, etype, next.into());
+}
+
+pub(super) fn get_dropped_count(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Array>,
+    etype: &str,
+) -> u32 {
+    st.get_index(scope, ST_DROPPED_MAP)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|map| get_prop(scope, map, etype))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+}
+
+pub(super) fn parse_mark_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+    opts_val: Local<'_, v8::Value>,
+    default_start: f64,
+    ctx_msg: &str,
+) -> Option<(f64, Option<Local<'s, v8::Value>>)> {
+    if is_window_global(scope, global) && RESERVED_TIMING_ATTRS.contains(&name) {
+        super::convert::throw_dom_exception(
+            scope,
+            &format!("{ctx_msg}: '{name}' is part of the PerformanceTiming interface, and cannot be used as a mark name."),
+            "SyntaxError",
+        );
+        return None;
+    }
+    let mut start_t = default_start;
+    let mut detail: Option<Local<'s, v8::Value>> = None;
+    if !opts_val.is_null_or_undefined() {
+        if !opts_val.is_object() && !opts_val.is_function() {
+            throw_type_err(
+                scope,
+                &format!("{ctx_msg}: The provided value is not of type 'PerformanceMarkOptions'."),
+            );
+            return None;
+        }
+        let opts = Local::<v8::Object>::try_from(opts_val).ok()?;
+        let st_v = {
+            let k = v8_str(scope, "startTime");
+            opts.get(scope, k.into())?
+        };
+        if !st_v.is_undefined() {
+            let n = super::convert::double(scope, st_v, ctx_msg)?;
+            if n < 0.0 {
+                throw_type_err(
+                    scope,
+                    &format!("{ctx_msg}: PerformanceMark startTime cannot be negative."),
+                );
+                return None;
+            }
+            start_t = n;
+        }
+        let det_v = {
+            let k = v8_str(scope, "detail");
+            opts.get(scope, k.into())?
+        };
+        if !det_v.is_undefined() {
+            let cloned = super::clone_worker_d1h::structured_clone_value(scope, global, det_v)?;
+            detail = Some(cloned);
+        }
+    }
+    Some((start_t, detail))
+}
 
 pub(crate) const SUPPORTED_ENTRY_TYPES: [&str; 15] = [
     "element",
@@ -303,15 +425,14 @@ unsafe extern "C" fn cb_pe_ctor(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let Some(st) = read_st(scope, global, args.data()) else {
+    if !args.is_construct_call() {
+        throw_type_err(
+            scope,
+            "Failed to construct 'PerformanceEntry': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
         return;
-    };
-    let name = args.get(0);
-    let etype = args.get(1).to_rust_string_lossy(scope);
-    let start = args.get(2).number_value(scope).unwrap_or(0.0);
-    let dur = args.get(3).number_value(scope).unwrap_or(0.0);
-    store_entry_bag(scope, st, args.this(), name, &etype, start, dur, None, None);
+    }
+    throw_illegal_ctor(scope, &args, "PerformanceEntry");
 }
 
 unsafe extern "C" fn cb_pe_acc(info: *const FunctionCallbackInfo) {
@@ -324,13 +445,19 @@ unsafe extern "C" fn cb_pe_acc(info: *const FunctionCallbackInfo) {
     let Some((st, op)) = read_op_st(scope, global, args.data()) else {
         return;
     };
-    if op == 4 {
-        rv.set(v8::Integer::new(scope, 1).into());
-        return;
-    }
     let Some(bag) = entry_bag(scope, st, args.this().into()) else {
+        throw_type_err(scope, "Illegal invocation");
         return;
     };
+    if op == 4 {
+        let nid = if is_window_global(scope, global) {
+            1
+        } else {
+            0
+        };
+        rv.set(v8::Integer::new(scope, nid).into());
+        return;
+    }
     let key = match op {
         0 => "name",
         1 => "entryType",
@@ -379,6 +506,10 @@ unsafe extern "C" fn cb_pe_to_json(info: *const FunctionCallbackInfo) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
+    if entry_bag(scope, st, args.this().into()).is_none() {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    }
     rv.set(pe_to_json_obj(scope, st, args.this()).into());
 }
 
@@ -672,27 +803,40 @@ unsafe extern "C" fn cb_pmark_ctor(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    const PRE: &str = "Failed to construct 'PerformanceMark'";
+    if !args.is_construct_call() {
+        throw_type_err(
+            scope,
+            "Failed to construct 'PerformanceMark': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
+    if args.length() < 1 {
+        throw_type_err(
+            scope,
+            "Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
-    let name_s = args.get(0).to_rust_string_lossy(scope);
-    let nv = v8_str(scope, &name_s);
-    let opts = Local::<v8::Object>::try_from(args.get(1)).ok();
-    let start_t = opts
-        .and_then(|o| get_prop(scope, o, "startTime"))
-        .filter(|v| v.is_number())
+    let Some(name_s) = super::convert::dom_string(scope, args.get(0), PRE) else {
+        return;
+    };
+    let default_start = get_prop(scope, global, "performance")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite())
         .unwrap_or(0.0);
-    let detail = opts.and_then(|o| {
-        let dk = v8_str(scope, "detail");
-        if o.has(scope, dk.into()).unwrap_or(false) {
-            get_prop(scope, o, "detail")
-        } else {
-            None
-        }
-    });
+    let Some((start_t, detail)) =
+        parse_mark_options(scope, global, &name_s, args.get(1), default_start, PRE)
+    else {
+        return;
+    };
+    let nv = v8_str(scope, &name_s);
     store_entry_bag(
         scope,
         st,
@@ -936,6 +1080,10 @@ pub(super) fn install_perf_entries<'s>(
     let noise = v8::Number::new(scope, noise_n);
     st.set_index(scope, ST_PERF_NOISE, noise.into());
     st.set_index(scope, ST_PERF_INIT, f.into());
+    let undef_v: Local<v8::Value> = v8::undefined(scope).into();
+    st.set_index(scope, ST_SUPPORTED_TYPES, undef_v);
+    let dropped_map = v8::Object::new(scope);
+    st.set_index(scope, ST_DROPPED_MAP, dropped_map.into());
 
     let slot = alloc_patch_slot(scope, global, st.into());
 

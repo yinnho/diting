@@ -10,10 +10,11 @@ pub(super) use super::crypto_import_export_d1p::{
     cb_sc_digest, cb_sc_export_key, cb_sc_import_key,
 };
 use super::crypto_keys_d1p::{
-    bytes_to_ab, call_op_raw, enforce_int_member, err_msg_string, is_crypto_key, is_dom_exception,
-    key_material, key_raw_bytes, normalize_for, off_thread_promise, require_base_key,
-    require_buf_arg, require_buffer_member, require_hash_param, sc_dom_err, sc_resolve,
-    sc_type_err, to_bytes_vec, CIPHER_ALGS, OCTET, ULONG, WRAP_ALGS,
+    bytes_to_ab, call_op_raw, enforce_int_member, enforce_opt_ulong, err_msg_string, is_crypto_key,
+    is_dom_exception, is_shared_buf, key_material, key_raw_bytes, normalize_for,
+    off_thread_promise, require_base_key, require_buf_arg, require_buffer_member,
+    require_hash_param, sc_dom_err, sc_resolve, sc_type_err, to_bytes_vec, CIPHER_ALGS, OCTET,
+    ULONG, WRAP_ALGS,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::RawCb;
@@ -112,8 +113,9 @@ pub(super) fn kdf_derive_bits<'s>(
     length_opt: Option<Local<'_, v8::Value>>,
     usage: &str,
 ) -> Result<SyncOrAsync<'s>, Local<'s, v8::Value>> {
+    let len_u = enforce_opt_ulong(scope, length_opt, usage)?;
     require_base_key(scope, global, base_key, alg_name, usage)?;
-    let Some(lv) = length_opt.filter(|v| !v.is_null_or_undefined()) else {
+    let Some(length) = len_u else {
         return Err(sc_dom_err(
             scope,
             global,
@@ -121,17 +123,6 @@ pub(super) fn kdf_derive_bits<'s>(
             "OperationError",
         ));
     };
-    let length = {
-        v8::tc_scope!(let tc, scope);
-        match lv.uint32_value(tc) {
-            Some(u) => Ok(u),
-            None => {
-                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
-                Err(ex)
-            }
-        }
-    }?;
     let bytes = key_raw_bytes(scope, global, base_key.into())?;
     if alg_name == "HKDF" {
         if length % 8 != 0 {
@@ -227,30 +218,12 @@ fn truncate_derived_bits<'s>(
     global: Local<'_, v8::Object>,
     secret: &[u8],
     length_opt: Option<Local<'_, v8::Value>>,
+    method: &str,
 ) -> Result<Local<'s, v8::ArrayBuffer>, Local<'s, v8::Value>> {
-    let Some(lv) = length_opt.filter(|v| !v.is_null_or_undefined()) else {
+    let Some(bit_u) = enforce_opt_ulong(scope, length_opt, method)? else {
         return Ok(bytes_to_ab(scope, secret));
     };
-    let len_num = {
-        v8::tc_scope!(let tc, scope);
-        match lv.number_value(tc) {
-            Some(n) => Ok(n),
-            None => {
-                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-                tc.reset();
-                Err(ex)
-            }
-        }
-    }?;
-    if !len_num.is_finite() || len_num < 0.0 {
-        return Err(sc_dom_err(
-            scope,
-            global,
-            "Invalid deriveBits length",
-            "OperationError",
-        ));
-    }
-    let bit_len = len_num.trunc() as usize;
+    let bit_len = bit_u as usize;
     if bit_len == 0 {
         return Ok(bytes_to_ab(scope, &[]));
     }
@@ -325,7 +298,7 @@ pub(super) fn ecdh_derive_bits<'s>(
         &[crv_v.into(), scalar_v, sec1_v],
     )?;
     let secret = read_bytes_from_val(scope, sec_res);
-    truncate_derived_bits(scope, global, &secret, length_opt)
+    truncate_derived_bits(scope, global, &secret, length_opt, usage)
 }
 
 pub(super) fn x25519_derive_bits<'s>(
@@ -382,7 +355,7 @@ pub(super) fn x25519_derive_bits<'s>(
     };
     let sec_res = call_op_raw(scope, global, derive_op, &[seed_v, peer_v])?;
     let secret = read_bytes_from_val(scope, sec_res);
-    truncate_derived_bits(scope, global, &secret, length_opt)
+    truncate_derived_bits(scope, global, &secret, length_opt, usage)
 }
 
 fn require_cipher_buf<'s>(
@@ -405,6 +378,14 @@ fn require_cipher_buf<'s>(
             scope,
             &format!(
                 "Failed to execute '{cipher_op}' on 'SubtleCrypto': {dict_name}: {member}: Missing required property"
+            ),
+        ));
+    }
+    if is_shared_buf(scope, val) || (!val.is_array_buffer() && !val.is_array_buffer_view()) {
+        return Err(sc_type_err(
+            scope,
+            &format!(
+                "Failed to execute '{cipher_op}' on 'SubtleCrypto': {dict_name}: {member}: Not a BufferSource"
             ),
         ));
     }
@@ -453,10 +434,20 @@ pub(super) fn subtle_cipher<'s>(
     let (alg_name, alg) = normalize_for(scope, global, algorithm, cipher_op, supported)?;
 
     if alg_name == "RSA-OAEP" {
-        let label = get_prop(scope, alg, "label")
-            .filter(|v| !v.is_null_or_undefined())
-            .map(|v| to_bytes_vec(scope, v))
-            .unwrap_or_default();
+        let label = match get_prop(scope, alg, "label").filter(|v| !v.is_undefined()) {
+            Some(v) => {
+                if is_shared_buf(scope, v) || (!v.is_array_buffer() && !v.is_array_buffer_view()) {
+                    return Err(sc_type_err(
+                        scope,
+                        &format!(
+                            "Failed to execute '{cipher_op}' on 'SubtleCrypto': RsaOaepParams: label: Not a BufferSource"
+                        ),
+                    ));
+                }
+                to_bytes_vec(scope, v)
+            }
+            None => Vec::new(),
+        };
         let input = input_src.resolve(scope, cipher_op)?;
         require_base_key(scope, global, key, &alg_name, cipher_op)?;
         let m = rsa_material(scope, global, key.into())?;
@@ -550,10 +541,20 @@ pub(super) fn subtle_cipher<'s>(
 
     if alg_name == "AES-GCM" {
         let iv = require_cipher_buf(scope, alg, "iv", cipher_op, "AeadParams")?;
-        let aad = get_prop(scope, alg, "additionalData")
-            .filter(|v| !v.is_null_or_undefined())
-            .map(|v| to_bytes_vec(scope, v))
-            .unwrap_or_default();
+        let aad = match get_prop(scope, alg, "additionalData").filter(|v| !v.is_undefined()) {
+            Some(v) => {
+                if is_shared_buf(scope, v) || (!v.is_array_buffer() && !v.is_array_buffer_view()) {
+                    return Err(sc_type_err(
+                        scope,
+                        &format!(
+                            "Failed to execute '{cipher_op}' on 'SubtleCrypto': AeadParams: additionalData: Not a BufferSource"
+                        ),
+                    ));
+                }
+                to_bytes_vec(scope, v)
+            }
+            None => Vec::new(),
+        };
         let tag_length = enforce_int_member(
             scope,
             alg,

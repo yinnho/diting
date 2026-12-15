@@ -744,7 +744,17 @@ pub(crate) fn dom_cmd_mutate(
                 dom.detach(child);
             }
             invalidate_style_elem_cssom(gs, dom, target);
-            if !arg2.is_empty() {
+            let is_html_elem = !is_contextual
+                && dom
+                    .with_node(target, |node| match &node.data {
+                        NodeData::Element { name, .. } => {
+                            name.local.as_str().eq_ignore_ascii_case("html")
+                                && &*name.ns == "http://www.w3.org/1999/xhtml"
+                        }
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+            if !arg2.is_empty() || is_html_elem {
                 let fragment = if is_contextual {
                     let ctx_name = ctx_s.and_then(parse_nid).and_then(|cid| {
                         dom.with_node(cid, |node| match &node.data {
@@ -856,8 +866,13 @@ pub(crate) fn dom_cmd_mutate(
                     }
                 });
                 dom.import_children_from(target, &parsed, src_html);
+                mark_script_subtree_started(gs, target);
             }
-            serde_json::to_string(&doctype_info).unwrap_or("null".into())
+            serde_json::to_string(&serde_json::json!({
+                "dt": doctype_info,
+                "quirks": parsed.is_quirks(),
+            }))
+            .unwrap_or("null".into())
         }
         // document.write() feeds the document's input stream, so the calls
         // share one parser and one tokenizer state. Returns the nodes that

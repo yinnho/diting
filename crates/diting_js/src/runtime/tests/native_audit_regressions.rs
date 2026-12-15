@@ -964,7 +964,7 @@ async fn domparser_and_insert_adjacent_html_bypass_user_inner_html_setter() {
         serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
     assert_eq!(v["dpNoNewErr"], true, "{v}");
     assert_eq!(v["dpIllegalRecv"], true, "{v}");
-    assert_eq!(v["iaeDocParentErr"], "HierarchyRequestError", "{v}");
+    assert_eq!(v["iaeDocParentErr"], "NoModificationAllowedError", "{v}");
     assert_eq!(v["ihAfterSanitize"], 1, "{v}");
     assert_eq!(v["ihFinal"], 1, "{v}");
     assert_eq!(v["nativeProtoLeak"], 0, "{v}");

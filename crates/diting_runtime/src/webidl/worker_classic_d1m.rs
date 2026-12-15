@@ -534,6 +534,15 @@ pub(super) unsafe extern "C" fn cb_worker_proto_get(info: *const FunctionCallbac
         if let Some(v) = get_prop(scope, bag, prop) {
             rv.set(v);
         }
+        return;
+    }
+    if op == 41 {
+        let pk = priv_key(scope, "diting#wgs_crypto");
+        let Some(c) = this.get_private(scope, pk).filter(|v| !v.is_undefined()) else {
+            super::convert::illegal_invocation(scope);
+            return;
+        };
+        rv.set(c);
     }
 }
 

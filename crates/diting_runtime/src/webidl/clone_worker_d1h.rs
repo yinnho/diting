@@ -695,13 +695,8 @@ fn structured_clone_rec<'s>(
             }
             let val = obj.get(scope, kv)?;
             let cloned = structured_clone_rec(scope, global, val, seen, depth + 1)?;
-            let ks = kv.to_rust_string_lossy(scope);
-            if ks == "__proto__" {
-                let k_name = v8_str(scope, "__proto__");
-                let mut d = v8::PropertyDescriptor::new_from_value_writable(cloned, true);
-                d.set_enumerable(true);
-                d.set_configurable(true);
-                let _ = out.define_property(scope, k_name.into(), &d);
+            if let Some(kn) = kv.to_string(scope) {
+                let _ = out.create_data_property(scope, kn.into(), cloned);
             } else {
                 let _ = out.set(scope, kv, cloned);
             }

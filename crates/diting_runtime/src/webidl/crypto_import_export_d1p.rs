@@ -264,7 +264,7 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
                 ));
             };
             let (ktype, m) = match format.as_str() {
-                "raw" | "spki" => {
+                "raw" | "raw-public" | "spki" => {
                     let kb = require_buf_arg(scope, key_data, "importKey", 2)?;
                     check_key_usages(
                         scope,
@@ -397,7 +397,7 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
         }
 
         if is_kdf(&alg_name) {
-            if format != "raw" {
+            if format != "raw" && format != "raw-secret" {
                 return Err(sc_dom_err(
                     scope,
                     global,
@@ -447,7 +447,7 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
         }
 
         let (bytes, jwk_opt) = match format.as_str() {
-            "raw" => (require_buf_arg(scope, key_data, "importKey", 2)?, None),
+            "raw" | "raw-secret" => (require_buf_arg(scope, key_data, "importKey", 2)?, None),
             "jwk" => {
                 let Ok(jwk) = Local::<v8::Object>::try_from(key_data) else {
                     return Err(sc_dom_err(
@@ -692,7 +692,7 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
         if k_alg_name == "ECDSA" || k_alg_name == "ECDH" {
             let m = ec_material(scope, global, key.into())?;
             return match format.as_str() {
-                "raw" | "spki" => {
+                "raw" | "raw-public" | "spki" => {
                     if ktype != "public" {
                         return Err(sc_dom_err(
                             scope,
@@ -701,7 +701,7 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
                             "InvalidAccessError",
                         ));
                     }
-                    let fld = if format == "raw" { "sec1" } else { "spki" };
+                    let fld = if format == "spki" { "spki" } else { "sec1" };
                     let b = get_prop(scope, m, fld)
                         .map(|v| read_bytes_from_val(scope, v))
                         .unwrap_or_default();
@@ -826,7 +826,7 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
                     }
                     Ok(jwk.into())
                 }
-                "raw" => Err(sc_dom_err(
+                "raw" | "raw-public" | "raw-secret" => Err(sc_dom_err(
                     scope,
                     global,
                     "Unsupported export key format for algorithm",
@@ -842,7 +842,7 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
         }
 
         let bytes = read_bytes_from_val(scope, mat_val);
-        if format == "raw" {
+        if format == "raw" || format == "raw-secret" {
             return Ok(bytes_to_ab(scope, &bytes).into());
         }
         if format == "jwk" {

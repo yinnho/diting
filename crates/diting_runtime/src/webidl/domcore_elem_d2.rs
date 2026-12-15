@@ -511,7 +511,7 @@ unsafe extern "C" fn cb_el_inner_html_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let val = args.get(0);
-    let html_s = if val.is_null_or_undefined() {
+    let html_s = if val.is_null() {
         v8_str(scope, "")
     } else {
         let Some(s) = val.to_string(scope) else {

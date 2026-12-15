@@ -242,12 +242,42 @@ fn parse_css_integer(s: &str) -> Option<i64> {
 /// Crucially, `opacity: .55` MUST serialize as `"0.55"` (canonical `<number>`):
 /// legacy jQuery 1.x capability-tests `/^0.55$/.test(a.style.opacity)` and falls
 /// back to IE8 `style.removeAttribute("filter")` when leading zero is omitted.
+fn has_top_level_colon(s: &str) -> bool {
+    let mut quote: u8 = 0;
+    let mut paren: i32 = 0;
+    let mut esc = false;
+    for b in s.bytes() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if b == b'\\' {
+            esc = true;
+            continue;
+        }
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = b,
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b':' if paren == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<String> {
     if prop.starts_with("--") {
         return Some(raw.to_string());
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || has_top_level_colon(trimmed) {
         return None;
     }
     match prop {

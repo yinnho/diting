@@ -753,10 +753,8 @@ fn sup_buf_len(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> Opt
     }
 }
 
-fn sup_valid_hash(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) -> bool {
-    let Some(hv) = get_prop(scope, d, "hash").filter(|v| !v.is_null_or_undefined()) else {
-        return false;
-    };
+fn sup_hash_bits(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) -> Option<u64> {
+    let hv = get_prop(scope, d, "hash").filter(|v| !v.is_null_or_undefined())?;
     let raw = if hv.is_string() {
         hv.to_rust_string_lossy(scope)
     } else if hv.is_object() && !hv.is_function() {
@@ -768,12 +766,137 @@ fn sup_valid_hash(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) ->
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_default()
     } else {
-        return false;
+        return None;
     };
-    matches!(
-        raw.to_ascii_uppercase().as_str(),
-        "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512"
-    )
+    match raw.to_ascii_uppercase().as_str() {
+        "SHA-1" => Some(160),
+        "SHA-256" => Some(256),
+        "SHA-384" => Some(384),
+        "SHA-512" => Some(512),
+        _ => None,
+    }
+}
+
+fn sup_valid_hash(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) -> bool {
+    sup_hash_bits(scope, d).is_some()
+}
+
+fn sup_rsa_pub_exp_ok(
+    scope: &mut v8::PinScope<'_, '_>,
+    v: Local<'_, v8::Value>,
+    mod_bits: u64,
+) -> bool {
+    if !v.is_uint8_array() || mod_bits < 4 {
+        return false;
+    }
+    let raw = super::fetch_helpers_d1j::read_bytes_from_val(scope, v);
+    let first_nz = match raw.iter().position(|&b| b != 0) {
+        Some(i) => i,
+        None => return false,
+    };
+    let bytes = &raw[first_nz..];
+    // Must be odd and >= 3
+    if bytes.last().is_none_or(|&b| b & 1 == 0) {
+        return false;
+    }
+    if bytes.len() == 1 && bytes[0] < 3 {
+        return false;
+    }
+    // Must be strictly less than 2^mod_bits - 1
+    let lead_bits = 8 - bytes[0].leading_zeros() as u64;
+    let bit_len = lead_bits + ((bytes.len() - 1) as u64) * 8;
+    if bit_len > mod_bits {
+        return false;
+    }
+    if bit_len == mod_bits {
+        let top_mask = if lead_bits == 8 {
+            0xFFu8
+        } else {
+            (1u8 << lead_bits) - 1
+        };
+        let all_ones = bytes[0] == top_mask && bytes[1..].iter().all(|&b| b == 0xFF);
+        if all_ones {
+            return false;
+        }
+    }
+    true
+}
+
+fn sup_ecdh_pub_max_bits(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    d: Local<'_, v8::Object>,
+    alg_name: &str,
+) -> Option<u64> {
+    let pv = get_prop(scope, d, "public")?;
+    if !is_crypto_key(scope, global, pv) {
+        return None;
+    }
+    let po = Local::<v8::Object>::try_from(pv).ok()?;
+    let ktype = get_prop(scope, po, "type")?.to_rust_string_lossy(scope);
+    if ktype != "public" {
+        return None;
+    }
+    let ka =
+        get_prop(scope, po, "algorithm").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let kan = get_prop(scope, ka, "name")?.to_rust_string_lossy(scope);
+    if kan != alg_name {
+        return None;
+    }
+    match alg_name {
+        "X25519" => Some(256),
+        "X448" => Some(448),
+        "ECDH" => {
+            let crv = get_prop(scope, ka, "namedCurve")?.to_rust_string_lossy(scope);
+            match crv.as_str() {
+                "P-256" => Some(256),
+                "P-384" => Some(384),
+                "P-521" => Some(528),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn sup_derived_key_bits(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<Option<u64>> {
+    let (dname, dopt) = sup_parse_alg(scope, val)?;
+    if is_kdf(&dname) {
+        return Some(None);
+    }
+    let dd = dopt?;
+    if matches!(dname.as_str(), "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW") {
+        let n = sup_num(scope, dd, "length")?;
+        let t = n.trunc();
+        if t == 128.0 || t == 192.0 || t == 256.0 {
+            Some(Some(t as u64))
+        } else {
+            None
+        }
+    } else if dname == "HMAC" {
+        let hbits = sup_hash_bits(scope, dd)?;
+        let default_bits = if hbits >= 384 { 1024 } else { 512 };
+        let l_prop = get_prop(scope, dd, "length").filter(|v| !v.is_undefined());
+        match l_prop {
+            None => Some(Some(default_bits)),
+            Some(v) => {
+                if v.is_symbol() {
+                    return None;
+                }
+                let n = v.number_value(scope)?;
+                if n.is_finite() && n.trunc() > 0.0 && n.trunc() <= ULONG as f64 {
+                    Some(Some(n.trunc() as u64))
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    }
 }
 
 fn sup_valid_curve(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) -> bool {
@@ -819,36 +942,6 @@ fn sup_parse_alg<'a>(
     Some((name, dict_opt))
 }
 
-fn sup_valid_derived_key(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
-    let Some((dname, dopt)) = sup_parse_alg(scope, val) else {
-        return false;
-    };
-    if is_kdf(&dname) {
-        return true;
-    }
-    let Some(dd) = dopt else {
-        return false;
-    };
-    if matches!(dname.as_str(), "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW") {
-        sup_num(scope, dd, "length").is_some_and(|n| {
-            let t = n.trunc();
-            t == 128.0 || t == 192.0 || t == 256.0
-        })
-    } else if dname == "HMAC" {
-        sup_valid_hash(scope, dd)
-            && get_prop(scope, dd, "length")
-                .filter(|v| !v.is_undefined())
-                .is_none_or(|v| {
-                    !v.is_symbol()
-                        && v.number_value(scope).is_some_and(|n| {
-                            n.is_finite() && n.trunc() > 0.0 && n.trunc() <= ULONG as f64
-                        })
-                })
-    } else {
-        false
-    }
-}
-
 unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -882,6 +975,16 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
     };
     if let Some(ok_list) = supports_list(&op) {
         if ok_list.contains(&name.as_str()) {
+            if op == "wrapKey" && args.length() >= 3 && !args.get(2).is_undefined() {
+                let Some((wname, _)) = sup_parse_alg(scope, args.get(2)) else {
+                    rv.set_bool(false);
+                    return;
+                };
+                if !supports_list("exportKey").is_some_and(|l| l.contains(&wname.as_str())) {
+                    rv.set_bool(false);
+                    return;
+                }
+            }
             if (op == "encrypt" || op == "decrypt" || op == "wrapKey" || op == "unwrapKey")
                 && name == "RSA-OAEP"
             {
@@ -922,9 +1025,10 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
             "RSA-OAEP" | "RSA-PSS" | "RSASSA-PKCS1-v1_5" => {
                 sup_num(scope, d, "modulusLength").is_some_and(|n| {
                     let t = n.trunc();
-                    (0.0..=ULONG as f64).contains(&t)
-                }) && get_prop(scope, d, "publicExponent").is_some_and(|v| v.is_uint8_array())
-                    && sup_valid_hash(scope, d)
+                    (4.0..=ULONG as f64).contains(&t)
+                        && get_prop(scope, d, "publicExponent")
+                            .is_some_and(|v| sup_rsa_pub_exp_ok(scope, v, t as u64))
+                }) && sup_valid_hash(scope, d)
             }
             _ => false,
         },
@@ -980,7 +1084,7 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
                         .is_none_or(|v| {
                             !v.is_symbol()
                                 && v.number_value(scope).is_some_and(|n| {
-                                    n.is_finite() && (0.0..=ULONG as f64).contains(&n.trunc())
+                                    n.is_finite() && n.trunc() > 0.0 && n.trunc() <= ULONG as f64
                                 })
                         })
             }
@@ -995,23 +1099,26 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
                 None
             };
             match name.as_str() {
-                "ECDH" | "X25519" | "X448" => {
-                    let pub_ok = get_prop(scope, d, "public")
-                        .is_some_and(|v| is_crypto_key(scope, global, v));
-                    let len_ok = if args.length() < 3 || args.get(2).is_null_or_undefined() {
-                        true
-                    } else {
-                        len_num.is_some_and(|n| (0.0..=ULONG as f64).contains(&n.trunc()))
-                    };
-                    pub_ok && len_ok
-                }
+                "ECDH" | "X25519" | "X448" => sup_ecdh_pub_max_bits(scope, global, d, &name)
+                    .is_some_and(|max_b| {
+                        if args.length() < 3 || args.get(2).is_null_or_undefined() {
+                            true
+                        } else {
+                            len_num.is_some_and(|n| {
+                                let t = n.trunc();
+                                (0.0..=max_b as f64).contains(&t)
+                            })
+                        }
+                    }),
                 "HKDF" => {
                     has_len
-                        && len_num.is_some_and(|n| {
-                            let t = n.trunc();
-                            (0.0..=ULONG as f64).contains(&t) && (t as u64).is_multiple_of(8)
+                        && sup_hash_bits(scope, d).is_some_and(|hb| {
+                            len_num.is_some_and(|n| {
+                                let t = n.trunc();
+                                (0.0..=(255 * hb) as f64).contains(&t)
+                                    && (t as u64).is_multiple_of(8)
+                            })
                         })
-                        && sup_valid_hash(scope, d)
                         && get_prop(scope, d, "salt")
                             .is_some_and(|v| sup_buf_len(scope, v).is_some())
                         && get_prop(scope, d, "info")
@@ -1035,21 +1142,23 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
             }
         }
         "deriveKey" => {
-            if args.length() < 3 || !sup_valid_derived_key(scope, args.get(2)) {
+            if args.length() < 3 {
                 false
-            } else {
+            } else if let Some(req_bits) = sup_derived_key_bits(scope, args.get(2)) {
                 match name.as_str() {
-                    "ECDH" | "X25519" | "X448" => get_prop(scope, d, "public")
-                        .is_some_and(|v| is_crypto_key(scope, global, v)),
+                    "ECDH" | "X25519" | "X448" => sup_ecdh_pub_max_bits(scope, global, d, &name)
+                        .is_some_and(|max_b| req_bits.is_none_or(|rb| rb <= max_b)),
                     "HKDF" => {
-                        sup_valid_hash(scope, d)
-                            && get_prop(scope, d, "salt")
-                                .is_some_and(|v| sup_buf_len(scope, v).is_some())
+                        sup_hash_bits(scope, d).is_some_and(|hb| {
+                            req_bits.is_none_or(|rb| rb <= 255 * hb && rb.is_multiple_of(8))
+                        }) && get_prop(scope, d, "salt")
+                            .is_some_and(|v| sup_buf_len(scope, v).is_some())
                             && get_prop(scope, d, "info")
                                 .is_some_and(|v| sup_buf_len(scope, v).is_some())
                     }
                     "PBKDF2" => {
                         sup_valid_hash(scope, d)
+                            && req_bits.is_none_or(|rb| rb.is_multiple_of(8))
                             && get_prop(scope, d, "salt")
                                 .is_some_and(|v| sup_buf_len(scope, v).is_some())
                             && sup_num(scope, d, "iterations").is_some_and(|n| {
@@ -1059,6 +1168,8 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
                     }
                     _ => false,
                 }
+            } else {
+                false
             }
         }
         _ => false,

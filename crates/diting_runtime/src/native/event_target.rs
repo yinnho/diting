@@ -1057,10 +1057,18 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
         // callbacks (setTimeout sees undefined).
         let global = scope.get_current_context().global(scope);
         let ekey: v8::Local<v8::Value> = s(scope, "event").into();
-        let prev_event: v8::Local<v8::Value> = global
-            .get(scope, ekey)
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        global.set(scope, ekey, evo.into());
+        let wkey: v8::Local<v8::Value> = s(scope, "Window").into();
+        let has_win_event =
+            global.has(scope, ekey).unwrap_or(false) && global.has(scope, wkey).unwrap_or(false);
+        let prev_event: v8::Local<v8::Value> = if has_win_event {
+            let p = global
+                .get(scope, ekey)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            global.set(scope, ekey, evo.into());
+            p
+        } else {
+            v8::undefined(scope).into()
+        };
         // Origin observation: fires once per dispatch, right after the target is
         // stamped (mouse offsetX/Y resolution for Nodes).
         if let Some(h) = h {
@@ -1201,7 +1209,9 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
         // #335: pop the window.event stack — the last listener has run, so
         // nothing page-visible observes the event from here (async callbacks
         // queue with it already restored).
-        global.set(scope, ekey, prev_event);
+        if has_win_event {
+            global.set(scope, ekey, prev_event);
+        }
     } // !dead_unload
       // dispatch epilogue: the spec clears the path; composedPath() returns
       // [] from here on (pathDone), not a recomputed walk.

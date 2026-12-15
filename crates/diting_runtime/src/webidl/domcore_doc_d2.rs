@@ -378,6 +378,14 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 return;
             }
             if is_detached {
+                if let Some(cd) = get_prop(scope, this, "_creatorDoc")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if let Some(d) = get_prop(scope, cd, "domain").filter(|v| v.is_string()) {
+                        rv.set(d);
+                        return;
+                    }
+                }
                 rv.set(v8_str(scope, "").into());
                 return;
             }

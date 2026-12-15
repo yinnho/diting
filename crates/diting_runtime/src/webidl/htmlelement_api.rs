@@ -853,16 +853,44 @@ pub(super) unsafe extern "C" fn cb_ht_set(info: *const FunctionCallbackInfo) {
         }
         13 => {
             let pk = v8::String::new(scope, "parentNode").unwrap();
-            let has_parent = el
+            let Some(parent) = el
                 .get(scope, pk.into())
-                .map(|p| !p.is_null_or_undefined())
-                .unwrap_or(false);
-            if !has_parent {
-                return;
-            }
-            let Some(sv) = v.to_string(scope) else {
+                .and_then(|p| Local::<v8::Object>::try_from(p).ok())
+            else {
                 return;
             };
+            let ntk = v8::String::new(scope, "nodeType").unwrap();
+            let p_nt = parent
+                .get(scope, ntk.into())
+                .and_then(|n| n.int32_value(scope))
+                .unwrap_or(0);
+            if p_nt == 9 {
+                super::convert::throw_dom_exception(
+                    scope,
+                    "Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document', which is not an element node.",
+                    "NoModificationAllowedError",
+                );
+                return;
+            }
+            let sv = if v.is_null() {
+                v8::String::empty(scope)
+            } else {
+                let Some(s) = v.to_string(scope) else {
+                    return;
+                };
+                s
+            };
+            let is_html_parent = p_nt == 1 && {
+                let tk = v8::String::new(scope, "tagName").unwrap();
+                parent
+                    .get(scope, tk.into())
+                    .is_some_and(|t| t.to_rust_string_lossy(scope).eq_ignore_ascii_case("html"))
+            };
+            if is_html_parent {
+                let global = scope.get_current_context().global(scope);
+                super::domcore_elem_query_d2::replace_html_child_outer_html(scope, global, el, sv);
+                return;
+            }
             let pos = v8::String::new(scope, "beforebegin").unwrap();
             if call_m(scope, el, "insertAdjacentHTML", &[pos.into(), sv.into()]).is_some() {
                 let _ = call_m(scope, el, "remove", &[]);

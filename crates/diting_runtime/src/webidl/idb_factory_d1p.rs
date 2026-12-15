@@ -7,9 +7,9 @@ use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::idb_cursor_d1p::install_idb_cursors;
 use super::idb_db_index_d1p::install_idb_db_and_index;
 use super::idb_keys_d1p::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_cmp, idb_err, idb_st, idb_valid_key, idb_wm,
-    install_idb_state, js_to_string, mint_proto_obj, throw_idb_ex, throw_type_err, IDB_KEYERR,
-    MAP_REGISTRY, WM_DB, WM_FA, WM_RQ, WM_TX,
+    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_cmp, idb_err, idb_st, idb_valid_key_checked,
+    idb_wm, install_idb_state, js_to_string, mint_proto_obj, throw_idb_ex, throw_type_err,
+    IDB_KEYERR, MAP_REGISTRY, WM_DB, WM_FA, WM_RQ, WM_TX,
 };
 use super::idb_range_d1p::{
     enqueue_mt, idb_drain, idb_err_event, idb_fire, idb_live_conns, idb_new_event, idb_park,
@@ -154,10 +154,14 @@ unsafe extern "C" fn cb_fa_upgrade_ondone(info: *const FunctionCallbackInfo) {
     let nul = v8::null(scope);
     set_prop(scope, d, "vtx", nul.into());
     let how = args.get(0).to_rust_string_lossy(scope);
-    if how == "complete" {
+    let was_closed = get_prop(scope, d, "closed").is_some_and(|v| v.boolean_value(scope));
+    if how == "complete" && !was_closed {
         idb_persist_meta(scope, global, rec);
         factory_succeed(scope, global, rec, db, d, req, rs);
     } else {
+        if how == "complete" {
+            idb_persist_meta(scope, global, rec);
+        }
         let tru = v8::Boolean::new(scope, true);
         set_prop(scope, d, "closed", tru.into());
         let undef = v8::undefined(scope);
@@ -631,7 +635,16 @@ unsafe extern "C" fn cb_fa_databases(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    if !factory_gate(scope, global, args.this().into()) {
+    if idb_wm(scope, global, WM_FA)
+        .and_then(|wm| wm_get(scope, wm, args.this().into()))
+        .is_none_or(|v| v.is_undefined())
+    {
+        if let Some(res) = v8::PromiseResolver::new(scope) {
+            let msg = v8_str(scope, "Illegal invocation");
+            let err = v8::Exception::type_error(scope, msg);
+            let _ = res.reject(scope, err);
+            rv.set(res.get_promise(scope).into());
+        }
         return;
     }
     let out = v8::Array::new(scope, 0);
@@ -701,10 +714,22 @@ unsafe extern "C" fn cb_fa_cmp(info: *const FunctionCallbackInfo) {
     let a = args.get(0);
     let b = args.get(1);
     let mut s1 = Vec::new();
+    match idb_valid_key_checked(scope, a, &mut s1) {
+        Ok(true) => {}
+        Ok(false) => {
+            throw_idb_ex(scope, global, "DataError", "cmp", "IDBFactory", IDB_KEYERR);
+            return;
+        }
+        Err(()) => return,
+    }
     let mut s2 = Vec::new();
-    if !idb_valid_key(scope, a, &mut s1) || !idb_valid_key(scope, b, &mut s2) {
-        throw_idb_ex(scope, global, "DataError", "cmp", "IDBFactory", IDB_KEYERR);
-        return;
+    match idb_valid_key_checked(scope, b, &mut s2) {
+        Ok(true) => {}
+        Ok(false) => {
+            throw_idb_ex(scope, global, "DataError", "cmp", "IDBFactory", IDB_KEYERR);
+            return;
+        }
+        Err(()) => return,
     }
     let c = idb_cmp(scope, a, b);
     let cv = v8::Integer::new(scope, c);

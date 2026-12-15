@@ -103,11 +103,43 @@ pub fn install_cookie_gate(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 // 2. crypto_fallback.js
 // ---------------------------------------------------------------------------
 
+fn check_crypto_receiver(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this_v: Local<'_, v8::Value>,
+) -> bool {
+    let ck = v8::String::new(scope, "crypto").unwrap();
+    if global
+        .get(scope, ck.into())
+        .is_some_and(|c| c.strict_equals(this_v))
+    {
+        return true;
+    }
+    let msg = v8::String::new(scope, "Illegal invocation").unwrap();
+    let err = v8::Exception::type_error(scope, msg);
+    scope.throw_exception(err);
+    false
+}
+
 unsafe extern "C" fn cb_crypto_get_random_values(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    if !check_crypto_receiver(scope, global, args.this().into()) {
+        return;
+    }
+    if args.length() < 1 {
+        let msg = v8::String::new(
+            scope,
+            "Failed to execute 'getRandomValues' on 'Crypto': 1 argument required, but only 0 present.",
+        )
+        .unwrap();
+        let err = v8::Exception::type_error(scope, msg);
+        scope.throw_exception(err);
+        return;
+    }
     let arr_val = args.get(0);
     let is_int_typed = arr_val.is_array_buffer_view()
         && !arr_val.is_data_view()
@@ -181,8 +213,13 @@ unsafe extern "C" fn cb_crypto_get_random_values(info: *const FunctionCallbackIn
 
 unsafe extern "C" fn cb_crypto_random_uuid(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    if !check_crypto_receiver(scope, global, args.this().into()) {
+        return;
+    }
     let ok = v8::String::new(scope, "_OPS").unwrap();
     let rk = v8::String::new(scope, "op_random_bytes").unwrap();
     let Some(ops) = global

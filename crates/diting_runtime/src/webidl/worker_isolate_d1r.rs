@@ -512,6 +512,11 @@ unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInf
             return;
         }
         let low = resolved.to_ascii_lowercase();
+        let start_t = get_prop(scope, global, "performance")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|p| call_method(scope, p, "now", &[]))
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
         let loaded: Option<(String, String)> = match snap_blob {
             Some(opt_src) => opt_src.map(|s| (s, resolved.clone())),
             None if low.starts_with("data:") => {
@@ -533,6 +538,32 @@ unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInf
             return;
         };
         let low_final = final_url.to_ascii_lowercase();
+        if low_final.starts_with("http:") || low_final.starts_with("https:") {
+            if let Some(perf) = get_prop(scope, global, "performance")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let end_t = call_method(scope, perf, "now", &[])
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(start_t);
+                let rec = v8::Object::new(scope);
+                let nv = v8_str(scope, &final_url);
+                set_prop(scope, rec, "name", nv.into());
+                let stv = v8::Number::new(scope, start_t);
+                set_prop(scope, rec, "startTime", stv.into());
+                let durv = v8::Number::new(scope, (end_t - start_t).max(0.0));
+                set_prop(scope, rec, "duration", durv.into());
+                let init_s = v8_str(scope, "other");
+                set_prop(scope, rec, "initiatorType", init_s.into());
+                let sz = v8::Number::new(scope, code_src.len() as f64);
+                set_prop(scope, rec, "transferSize", sz.into());
+                set_prop(scope, rec, "encodedBodySize", sz.into());
+                set_prop(scope, rec, "decodedBodySize", sz.into());
+                let stsv = v8::Integer::new(scope, 200);
+                set_prop(scope, rec, "responseStatus", stsv.into());
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, perf, "_recordResource", &[rec.into()]);
+            }
+        }
         let muted_errors = (low_final.starts_with("http:") || low_final.starts_with("https:"))
             && (worker_origin == "null"
                 || (!worker_origin.is_empty()
@@ -795,6 +826,8 @@ pub fn dress_dedicated_worker_global_scope(
 ) {
     let global = scope.get_current_context().global(scope);
 
+    let saved_crypto =
+        get_prop(scope, global, "crypto").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let saved_nav_subs: Vec<(&str, Local<v8::Value>)> = get_prop(scope, global, "navigator")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .map(|gnav| {
@@ -926,6 +959,7 @@ pub fn dress_dedicated_worker_global_scope(
         "onmessage",
         "onmessageerror",
         "isSecureContext",
+        "crypto",
     ] {
         let kv = v8_str(scope, extra);
         let _ = global.delete(scope, kv.into());
@@ -1035,6 +1069,9 @@ pub fn dress_dedicated_worker_global_scope(
     }
 
     define_readonly_self(scope, global, global);
+    if let Some(c) = saved_crypto {
+        stamp_worker_priv_state(scope, global, "diting#wgs_crypto", c);
+    }
     let name_v = v8_str(scope, &init.name);
     set_prop(scope, global, "name", name_v.into());
     let orig_v = v8_str(scope, &resolved_origin);
@@ -1063,6 +1100,7 @@ pub fn dress_dedicated_worker_global_scope(
     set_prop(scope, wnav_state, "appName", s_ns.into());
     set_prop(scope, wnav_state, "product", s_gecko.into());
     let ua_v = v8_str(scope, &init.navigator.user_agent);
+    define_hidden_overwrite(scope, global, "__diting_ua", ua_v.into());
     let av_v = v8_str(scope, &init.navigator.app_version);
     let pl_v = v8_str(scope, &init.navigator.platform);
     let hc_v = v8::Integer::new_from_unsigned(scope, init.navigator.hardware_concurrency);
@@ -1087,7 +1125,21 @@ pub fn dress_dedicated_worker_global_scope(
     set_prop(scope, wnav_state, "webdriver", f_v.into());
     set_prop(scope, wnav_state, "onLine", ol_v.into());
     for (prop, val) in saved_nav_subs {
+        if prop == "userAgentData" && !init.parent_is_secure_context {
+            continue;
+        }
         set_prop(scope, wnav_state, prop, val);
+    }
+    if !init.parent_is_secure_context {
+        if let Some(wnav_p) = ifaces
+            .and_then(|b| get_prop(scope, b, "_wnavProto"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let uk = v8_str(scope, "userAgentData");
+            let _ = wnav_p.delete(scope, uk.into());
+        }
+        let nak = v8_str(scope, "NavigatorUAData");
+        let _ = global.delete(scope, nak.into());
     }
     stamp_worker_priv_state(scope, wnav, "diting#wnav", wnav_state);
     set_prop(scope, global, "navigator", wnav.into());
@@ -1104,6 +1156,16 @@ pub fn dress_dedicated_worker_global_scope(
     } else {
         bucket
     };
+    if let Some(perf_p) = get_prop(scope, global, "Performance")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        for k in ["timing", "navigation"] {
+            let ks = v8_str(scope, k);
+            let _ = perf_p.delete(scope, ks.into());
+        }
+    }
     if let Some(perf) = super::perf_api_d1n::create_iframe_performance(scope, global) {
         if let Some(ps) = call_global(scope, global, "__diting_liftSlot", &[perf.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())

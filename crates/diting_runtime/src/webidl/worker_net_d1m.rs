@@ -659,6 +659,9 @@ pub(crate) fn is_uncloneable_platform_obj(
         "AbortSignal",
         "Event",
         "EventTarget",
+        "PerformanceEntry",
+        "PerformanceObserver",
+        "PerformanceObserverEntryList",
     ] {
         if let Some(c) =
             get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())

@@ -802,7 +802,14 @@ fn test_domparser_xml_parsererror_on_malformed() {
         "#).unwrap();
     assert_eq!(
         result,
-        serde_json::json!(["E:root", "E:root", "E:root", "E:root", "OK:root", "OK:root",])
+        serde_json::json!([
+            "E:parsererror",
+            "E:parsererror",
+            "E:parsererror",
+            "E:parsererror",
+            "OK:root",
+            "OK:root",
+        ])
     );
 }
 

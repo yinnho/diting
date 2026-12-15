@@ -170,52 +170,6 @@ fn walk_find_id_depth<'s>(
     None
 }
 
-fn extract_xml_opening_root_tag(src: &str) -> Option<&str> {
-    let b = src.as_bytes();
-    let n = b.len();
-    let mut i = 0usize;
-    while i < n {
-        while i < n && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= n || b[i] != b'<' {
-            return None;
-        }
-        if src[i..].starts_with("<?") {
-            let e = src[i + 2..].find("?>")?;
-            i += 2 + e + 2;
-            continue;
-        }
-        if src[i..].starts_with("<!--") {
-            let e = src[i + 4..].find("-->")?;
-            i += 4 + e + 3;
-            continue;
-        }
-        if src[i..].starts_with("<!") {
-            let e = src[i + 2..].find('>')?;
-            i += 2 + e + 1;
-            continue;
-        }
-        let start = i + 1;
-        if start >= n {
-            return None;
-        }
-        let first = b[start];
-        if !(first.is_ascii_alphabetic() || first == b'_' || first >= 0x80) {
-            return None;
-        }
-        let mut j = start + 1;
-        while j < n && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' {
-            j += 1;
-        }
-        if !src[j..].contains('>') {
-            return None;
-        }
-        return Some(&src[start..j]);
-    }
-    None
-}
-
 fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_ws = false;
@@ -250,10 +204,20 @@ unsafe extern "C" fn cb_dp_ctor(info: *const FunctionCallbackInfo) {
         return;
     }
     let this = args.this();
+    let global = scope.get_current_context().global(scope);
     let pk_name = v8_str(scope, "diting::DOMParser");
     let pk = v8::Private::for_api(scope, Some(pk_name));
     let tv = v8::Boolean::new(scope, true);
     let _ = this.set_private(scope, pk, tv.into());
+    let creator_doc = Local::<v8::Object>::try_from(args.data())
+        .ok()
+        .and_then(|win| get_prop(scope, win, "document"))
+        .or_else(|| get_prop(scope, global, "document"));
+    if let Some(cd) = creator_doc {
+        let dpk_name = v8_str(scope, "diting::DOMParserDoc");
+        let dpk = v8::Private::for_api(scope, Some(dpk_name));
+        let _ = this.set_private(scope, dpk, cd);
+    }
     rv.set(this.into());
 }
 
@@ -280,12 +244,24 @@ unsafe extern "C" fn cb_dp_loc_set(info: *const FunctionCallbackInfo) {
 }
 
 // styleSheets helper: kind 0 = item() -> null, kind 1 = iterator() -> { next() { done: true } }, kind 2 = next()
-unsafe extern "C" fn cb_dp_ss_helper(info: *const FunctionCallbackInfo) {
+pub(super) unsafe extern "C" fn cb_dp_ss_helper(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if let Ok(arr) = Local::<v8::Array>::try_from(args.data()) {
+        if let Some(idx) = args.get(0).uint32_value(scope) {
+            if idx < arr.length() {
+                if let Some(v) = arr.get_index(scope, idx) {
+                    rv.set(v);
+                    return;
+                }
+            }
+        }
+        rv.set(v8::null(scope).into());
+        return;
+    }
     let kind = args.data().int32_value(scope).unwrap_or(0);
     match kind {
         0 => rv.set(v8::null(scope).into()),
@@ -425,27 +401,27 @@ unsafe extern "C" fn cb_dp_doc_getter(info: *const FunctionCallbackInfo) {
                 rv.set(col);
             }
         }
-        // 7: "about:blank"
-        7 => rv.set(v8_str(scope, "about:blank").into()),
-        // 8: "CSS1Compat"
-        8 => rv.set(v8_str(scope, "CSS1Compat").into()),
+        // 7: URL / documentURI / baseURI
+        7 => {
+            let u = get_prop(scope, args.this(), "_url")
+                .filter(|v| v.is_string())
+                .unwrap_or_else(|| v8_str(scope, "about:blank").into());
+            rv.set(u);
+        }
+        // 8: compatMode
+        8 => {
+            let cm = get_prop(scope, args.this(), "_compatMode")
+                .filter(|v| v.is_string())
+                .unwrap_or_else(|| v8_str(scope, "CSS1Compat").into());
+            rv.set(cm);
+        }
         // 9: "UTF-8"
         9 => rv.set(v8_str(scope, "UTF-8").into()),
         // 10: "complete"
         10 => rv.set(v8_str(scope, "complete").into()),
         // 11: styleSheets
         11 => {
-            let ss = v8::Object::new(scope);
-            let z = v8::Integer::new(scope, 0);
-            set_prop(scope, ss, "length", z.into());
-            let k0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-            let item = mk_fn(scope, cb_dp_ss_helper, "item", 0, k0);
-            set_prop(scope, ss, "item", item.into());
-            let k1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
-            let iter = mk_fn(scope, cb_dp_ss_helper, "", 0, k1);
-            let sym = v8::Symbol::get_iterator(scope);
-            ss.set(scope, sym.into(), iter.into());
-            rv.set(ss.into());
+            rv.set(super::serializer_d1m::build_dp_stylesheets(scope, global, root).into());
         }
         // 12: null (defaultView, ownerDocument, currentScript)
         12 => rv.set(v8::null(scope).into()),
@@ -1178,9 +1154,27 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     };
 
     let mut parsed_dt: Option<Local<v8::Value>> = None;
-    let mut is_pe = built.is_none() && is_xml;
+    let mut is_quirks = false;
+    let is_pe = false;
     if let Some(b) = built {
         root = b;
+        if let Some((dn, dp, ds)) = super::serializer_d1m::extract_xml_doctype(&html) {
+            if let Some(impl_obj) = get_prop(scope, global, "document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| get_prop(scope, d, "implementation"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let n0 = v8_str(scope, &dn);
+                let n1 = v8_str(scope, &dp);
+                let n2 = v8_str(scope, &ds);
+                parsed_dt = call_method(
+                    scope,
+                    impl_obj,
+                    "createDocumentType",
+                    &[n0.into(), n1.into(), n2.into()],
+                );
+            }
+        }
     } else if xml_err_bad || is_xml {
         let pe_ns = v8_str(
             scope,
@@ -1189,36 +1183,6 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         let pe_tag = v8_str(scope, "parsererror");
         let xmlns_k = v8_str(scope, "xmlns");
         let emp_ns = v8_str(scope, "");
-        let bt = v8::Boolean::new(scope, true);
-        let partial_root_tag = extract_xml_opening_root_tag(&html);
-        let target_parent_nid = if let Some(rtag) = partial_root_tag {
-            let rt_v = v8_str(scope, rtag);
-            let empty_ns = v8_str(scope, "");
-            if let Some(rnid) = call_method(
-                scope,
-                ops,
-                "op_create_element",
-                &[rt_v.into(), empty_ns.into()],
-            ) {
-                if let Ok(rel) = Local::<v8::Object>::try_from(super::domcore_node_d2::wrap_elem(
-                    scope, global, rnid,
-                )) {
-                    set_prop(scope, rel, "_ns", empty_ns.into());
-                    let lname = rtag.split_once(':').map(|(_, l)| l).unwrap_or(rtag);
-                    let lnv = v8_str(scope, lname);
-                    set_prop(scope, rel, "_lname", lnv.into());
-                    root = rel;
-                    is_pe = false;
-                    rnid
-                } else {
-                    root_nid_v
-                }
-            } else {
-                root_nid_v
-            }
-        } else {
-            root_nid_v
-        };
         if let Some(pe_nid_v) = call_method(
             scope,
             ops,
@@ -1239,12 +1203,13 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
                 .unwrap_or_else(|| "error while parsing XML".to_string());
             let ev = v8_str(scope, &err_txt);
             let _ = call_method(scope, ops, "op_set_text_content", &[pe_nid_v, ev.into()]);
-            let _ = call_global(
-                scope,
-                global,
-                "_scanAppend",
-                &[target_parent_nid, pe_nid_v, bt.into()],
-            );
+            if let Ok(pe_el) = Local::<v8::Object>::try_from(super::domcore_node_d2::wrap_elem(
+                scope, global, pe_nid_v,
+            )) {
+                set_prop(scope, pe_el, "_ns", pe_ns.into());
+                set_prop(scope, pe_el, "_lname", pe_tag.into());
+                root = pe_el;
+            }
         }
     } else {
         let allow_dsd = get_prop(scope, global, "__diting_parseHtmlUnsafe")
@@ -1257,9 +1222,9 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
                 "parse_detached_html"
             },
         );
-        let dt_v = {
+        let meta_v = {
             v8::tc_scope!(let tc, scope);
-            let dt_v = call_global(
+            let meta_v = call_global(
                 tc,
                 global,
                 "_domParse",
@@ -1268,7 +1233,13 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
             if !tc.can_continue() {
                 return;
             }
-            dt_v
+            meta_v
+        };
+        let dt_v = if let Some(mo) = meta_v.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+            is_quirks = get_prop(scope, mo, "quirks").is_some_and(|v| v.boolean_value(scope));
+            get_prop(scope, mo, "dt")
+        } else {
+            meta_v
         };
         if let Some(dt_arr) = dt_v.and_then(|v| Local::<v8::Array>::try_from(v).ok()) {
             if dt_arr.length() >= 3 {
@@ -1426,11 +1397,7 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         def_data(scope, name, mf.into(), true);
     }
 
-    let ctor_name = if is_xml {
-        "XMLDocument"
-    } else {
-        "HTMLDocument"
-    };
+    let ctor_name = if is_xml { "Document" } else { "HTMLDocument" };
     if let Some(proto) = get_prop(scope, global, ctor_name)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|c| get_prop(scope, c, "prototype"))
@@ -1438,6 +1405,29 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         doc_node.set_prototype(scope, proto);
     }
     super::webmcp_api::stamp_document_brand(scope, doc_node);
+
+    let dpk_name = v8_str(scope, "diting::DOMParserDoc");
+    let dpk = v8::Private::for_api(scope, Some(dpk_name));
+    let creator_url = args
+        .this()
+        .get_private(scope, dpk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+        .and_then(|d| get_prop(scope, d, "URL"))
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .unwrap_or_else(|| v8_str(scope, "about:blank").into());
+    def_data(scope, "_url", creator_url, true);
+    let cm_v = v8_str(
+        scope,
+        if !is_xml && is_quirks {
+            "BackCompat"
+        } else {
+            "CSS1Compat"
+        },
+    );
+    def_data(scope, "_compatMode", cm_v.into(), true);
 
     let nv = v8::null(scope);
     let dt_val: Local<v8::Value> = parsed_dt.unwrap_or_else(|| nv.into());
@@ -1475,6 +1465,20 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
     }
 
     rv.set(doc_node.into());
+}
+
+pub(super) fn make_iframe_domparser<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    win: Local<'s, v8::Object>,
+) -> Local<'s, v8::Function> {
+    let ctor = mk_ctor(scope, cb_dp_ctor, "DOMParser", 0, win.into());
+    if let Some(proto) = get_prop(scope, ctor.into(), "prototype")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let pfn = make_native_fn(scope, cb_dp_parse, "parseFromString", 2, None).unwrap();
+        set_prop(scope, proto, "parseFromString", pfn.into());
+    }
+    ctor
 }
 
 pub fn install_domparser(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

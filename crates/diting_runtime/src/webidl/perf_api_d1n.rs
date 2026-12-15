@@ -10,11 +10,12 @@ use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::perf_entries_d1n::{
-    install_perf_entries, mint_mark, mint_measure, mint_nav, mint_paint, mint_resource, mk_op,
-    read_op_st, read_st, ST_PERF_INIT, ST_PERF_LAST, ST_PERF_NOISE,
+    bump_dropped_count, install_perf_entries, mint_mark, mint_measure, mint_nav, mint_paint,
+    mint_resource, mk_op, parse_mark_options, read_op_st, read_st, ST_PERF_INIT, ST_PERF_LAST,
+    ST_PERF_NOISE,
 };
-use super::perf_observer_d1n::po_emit;
-use super::value_families::{build_iface, seal_iface};
+use super::perf_observer_d1n::{parse_measure_args, po_emit, sort_entries_by_start};
+use super::value_families::{build_iface, is_instance_of_global, seal_iface};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
 pub(crate) fn perf_api_external_refs() -> [RawCb; 9] {
@@ -32,12 +33,6 @@ pub(crate) fn perf_api_external_refs() -> [RawCb; 9] {
 }
 
 use super::convert::throw_type_error as throw_type_err;
-
-fn throw_syntax_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
-    let s = v8_str(scope, msg);
-    let e = v8::Exception::syntax_error(scope, s);
-    scope.throw_exception(e);
-}
 
 fn perf_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -111,6 +106,9 @@ fn nav_timing<'s>(
     this: Local<'_, v8::Object>,
     ps: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    if get_prop(scope, global, "Window").is_none_or(|v| v.is_undefined()) {
+        return None;
+    }
     if let Some(cached) =
         get_prop(scope, ps, "_navEntry").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -206,6 +204,9 @@ fn paint_timings<'s>(
     this: Local<'_, v8::Object>,
     ps: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Array> {
+    if get_prop(scope, global, "Window").is_none_or(|v| v.is_undefined()) {
+        return v8::Array::new(scope, 0);
+    }
     if let Some(cached) =
         get_prop(scope, ps, "_paintEntries").and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
@@ -405,49 +406,6 @@ fn all_entries<'s>(
     items.into_iter().map(|(_, e)| e).collect()
 }
 
-fn resolve_time_ref(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    ps: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<f64> {
-    if let Some(marks) =
-        get_prop(scope, ps, "_marks").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        let mut i = marks.length();
-        while i > 0 {
-            i -= 1;
-            if let Some(m) = marks
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let mn = get_prop(scope, m, "name")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                if mn == name {
-                    return get_prop(scope, m, "startTime").and_then(|v| v.number_value(scope));
-                }
-            }
-        }
-    }
-    let t = get_prop(scope, this, "timing").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let nk = v8_str(scope, name);
-    if !t.has(scope, nk.into()).unwrap_or(false) {
-        return None;
-    }
-    let tv = get_prop(scope, t, name)?;
-    if !tv.is_number() {
-        return None;
-    }
-    let t_num = tv.number_value(scope)?;
-    let nav0 = get_prop(scope, t, "navigationStart")
-        .and_then(|v| v.number_value(scope))
-        .filter(|&n| n != 0.0 && !n.is_nan())
-        .or_else(|| get_prop(scope, this, "timeOrigin").and_then(|v| v.number_value(scope)))
-        .unwrap_or(0.0);
-    Some((t_num - nav0).max(0.0))
-}
-
 unsafe extern "C" fn cb_perf_buf_full_timer(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -514,6 +472,19 @@ unsafe extern "C" fn cb_perf_buf_full_timer(info: *const FunctionCallbackInfo) {
             }
         } else {
             break;
+        }
+    }
+    let rem = sec.length();
+    let cap_end = get_prop(scope, ps, "_resourceCap")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(250);
+    if rem > 0 && cap_end > 0 {
+        let pk = priv_sym(scope, "diting:perf_slot");
+        if let Some(st) = global
+            .get_private(scope, pk)
+            .and_then(|sl| read_st(scope, global, sl))
+        {
+            bump_dropped_count(scope, st, "resource", rem);
         }
     }
     let empty = v8::Array::new(scope, 0);
@@ -587,6 +558,10 @@ unsafe extern "C" fn cb_perf_acc(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    if !is_instance_of_global(scope, global, args.this().into(), "Performance") {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    }
     let Some(ps) = perf_slot(scope, global, args.this()) else {
         return;
     };
@@ -645,6 +620,10 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
         return;
     };
     let this = args.this();
+    if !is_instance_of_global(scope, global, this.into(), "Performance") {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    }
     let Some(ps) = perf_slot(scope, global, this) else {
         return;
     };
@@ -667,21 +646,12 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
             let Some(name) = super::convert::dom_string(scope, args.get(0), PRE) else {
                 return;
             };
-            let opts = Local::<v8::Object>::try_from(args.get(1)).ok();
-            let t = opts
-                .and_then(|o| get_prop(scope, o, "startTime"))
-                .filter(|v| v.is_number())
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| n.is_finite())
-                .unwrap_or_else(|| perf_now(scope, global, st, this));
-            let detail = opts.and_then(|o| {
-                let dk = v8_str(scope, "detail");
-                if o.has(scope, dk.into()).unwrap_or(false) {
-                    get_prop(scope, o, "detail")
-                } else {
-                    None
-                }
-            });
+            let default_t = perf_now(scope, global, st, this);
+            let Some((t, detail)) =
+                parse_mark_options(scope, global, &name, args.get(1), default_t, PRE)
+            else {
+                return;
+            };
             if let Some(e) = mint_mark(scope, global, st, &name, t, detail) {
                 if let Some(marks) =
                     get_prop(scope, ps, "_marks").and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -709,120 +679,20 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
             let Some(name) = super::convert::dom_string(scope, args.get(0), PRE) else {
                 return;
             };
-            let mut start_t = 0.0_f64;
-            let mut end_t = perf_now(scope, global, st, this);
-            let mut detail_v: Option<Local<v8::Value>> = None;
-            let a_start = args.get(1);
-            if a_start.is_object() {
-                if let Ok(opts) = Local::<v8::Object>::try_from(a_start) {
-                    if let Some(dv) = get_prop(scope, opts, "detail").filter(|v| !v.is_undefined())
-                    {
-                        detail_v = Some(dv);
-                    }
-                    let opt_start = get_prop(scope, opts, "start").filter(|v| !v.is_undefined());
-                    let opt_end = get_prop(scope, opts, "end").filter(|v| !v.is_undefined());
-                    let opt_dur = get_prop(scope, opts, "duration")
-                        .filter(|v| !v.is_undefined())
-                        .and_then(|v| v.number_value(scope))
-                        .filter(|n| n.is_finite());
-                    if let Some(sv) = opt_start {
-                        if let Some(n) = sv
-                            .is_number()
-                            .then(|| sv.number_value(scope))
-                            .flatten()
-                            .filter(|n| n.is_finite())
-                        {
-                            start_t = n;
-                        } else {
-                            let Some(s) = super::convert::dom_string(scope, sv, PRE) else {
-                                return;
-                            };
-                            let Some(t0) = resolve_time_ref(scope, this, ps, &s) else {
-                                throw_syntax_err(
-                                    scope,
-                                    &format!("Failed to execute 'measure' on 'Performance': The mark '{s}' does not exist."),
-                                );
-                                return;
-                            };
-                            start_t = t0;
-                        }
-                    }
-                    if let Some(ev) = opt_end {
-                        if let Some(n) = ev
-                            .is_number()
-                            .then(|| ev.number_value(scope))
-                            .flatten()
-                            .filter(|n| n.is_finite())
-                        {
-                            end_t = n;
-                        } else {
-                            let Some(s) = super::convert::dom_string(scope, ev, PRE) else {
-                                return;
-                            };
-                            let Some(t1) = resolve_time_ref(scope, this, ps, &s) else {
-                                throw_syntax_err(
-                                    scope,
-                                    &format!("Failed to execute 'measure' on 'Performance': The mark '{s}' does not exist."),
-                                );
-                                return;
-                            };
-                            end_t = t1;
-                        }
-                    } else if let Some(d) = opt_dur {
-                        end_t = start_t + d;
-                    }
-                    if opt_start.is_none() {
-                        if let Some(d) = opt_dur {
-                            start_t = end_t - d;
-                        }
-                    }
-                }
-            } else if !a_start.is_null_or_undefined() {
-                if a_start.is_number() {
-                    if let Some(n) = a_start.number_value(scope).filter(|n| n.is_finite()) {
-                        start_t = n;
-                    }
-                } else {
-                    let Some(s) = super::convert::dom_string(scope, a_start, PRE) else {
-                        return;
-                    };
-                    let Some(t0) = resolve_time_ref(scope, this, ps, &s) else {
-                        throw_syntax_err(
-                            scope,
-                            &format!(
-                                "Failed to execute 'measure' on 'Performance': The mark '{s}' does not exist."
-                            ),
-                        );
-                        return;
-                    };
-                    start_t = t0;
-                }
-            }
-            let a_end = args.get(2);
-            if !a_start.is_object() && !a_end.is_null_or_undefined() {
-                if a_end.is_number() {
-                    if let Some(n) = a_end.number_value(scope).filter(|n| n.is_finite()) {
-                        end_t = n;
-                    }
-                } else {
-                    let Some(s) = super::convert::dom_string(scope, a_end, PRE) else {
-                        return;
-                    };
-                    let Some(t1) = resolve_time_ref(scope, this, ps, &s) else {
-                        throw_syntax_err(
-                            scope,
-                            &format!(
-                                "Failed to execute 'measure' on 'Performance': The mark '{s}' does not exist."
-                            ),
-                        );
-                        return;
-                    };
-                    end_t = t1;
-                }
-            }
-            if let Some(e) =
-                mint_measure(scope, global, st, &name, start_t, end_t - start_t, detail_v)
-            {
+            let now_val = perf_now(scope, global, st, this);
+            let Some((start_t, dur_t, detail_v)) = parse_measure_args(
+                scope,
+                global,
+                this,
+                ps,
+                args.get(1),
+                args.get(2),
+                now_val,
+                PRE,
+            ) else {
+                return;
+            };
+            if let Some(e) = mint_measure(scope, global, st, &name, start_t, dur_t, detail_v) {
                 if let Some(measures) = get_prop(scope, ps, "_measures")
                     .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                 {
@@ -915,22 +785,18 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                     if let Some(arr) = get_prop(scope, ps, "_marks")
                         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                     {
-                        for i in 0..arr.length() {
-                            if let Some(e) = arr.get_index(scope, i) {
-                                out.set_index(scope, i, e);
-                            }
-                        }
+                        let sorted = sort_entries_by_start(scope, arr);
+                        rv.set(sorted.into());
+                        return;
                     }
                 }
                 "measure" => {
                     if let Some(arr) = get_prop(scope, ps, "_measures")
                         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                     {
-                        for i in 0..arr.length() {
-                            if let Some(e) = arr.get_index(scope, i) {
-                                out.set_index(scope, i, e);
-                            }
-                        }
+                        let sorted = sort_entries_by_start(scope, arr);
+                        rv.set(sorted.into());
+                        return;
                     }
                 }
                 "resource" => {
@@ -1030,6 +896,9 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
                 let rl = res.length();
                 res.set_index(scope, rl, re.into());
                 return;
+            }
+            if cap == 0 {
+                bump_dropped_count(scope, st, "resource", 1);
             }
             if sec.length() < cap.max(250) {
                 let sl = sec.length();
@@ -1258,6 +1127,13 @@ pub(crate) fn stamp_page_lifecycle_timing(
     let nv: Local<v8::Value> = v8::Number::new(scope, now).into();
     match phase {
         "loading" => {
+            let is_https = get_prop(scope, global, "location")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|l| get_prop(scope, l, "protocol"))
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "https:");
+            if !is_https {
+                set_prop(scope, timing_store, "secureConnectionStart", z);
+            }
             for k in [
                 "domInteractive",
                 "domContentLoadedEventStart",
@@ -1304,6 +1180,15 @@ pub(crate) fn stamp_page_lifecycle_timing(
             let end = now.max(load_start);
             let ev: Local<v8::Value> = v8::Number::new(scope, end).into();
             set_prop(scope, timing_store, "loadEventEnd", ev);
+            let pk = priv_sym(scope, "diting:perf_slot");
+            if let Some(st) = global
+                .get_private(scope, pk)
+                .and_then(|sl| read_st(scope, global, sl))
+            {
+                if let Some(nav_e) = nav_timing(scope, global, st, perf, ps) {
+                    po_emit(scope, global, st, nav_e);
+                }
+            }
         }
         _ => {}
     }

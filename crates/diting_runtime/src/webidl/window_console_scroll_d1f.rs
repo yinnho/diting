@@ -205,7 +205,18 @@ pub(super) unsafe extern "C" fn cb_console_log_level(info: *const FunctionCallba
     console_emit(scope, global, level, &items);
 }
 
-pub(super) unsafe extern "C" fn cb_console_noop(_info: *const FunctionCallbackInfo) {}
+pub(super) unsafe extern "C" fn cb_console_noop(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    // WHATWG Console: count / countReset / time / timeLog / timeEnd convert
+    // their optional `label` argument to DOMString when provided (!== undefined).
+    if args.data().int32_value(scope) == Some(1) && args.length() > 0 && !args.get(0).is_undefined()
+    {
+        let _ = args.get(0).to_string(scope);
+    }
+}
 
 pub(super) unsafe extern "C" fn cb_console_profile(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -395,14 +406,15 @@ pub fn install_console_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         "group",
         "groupEnd",
         "groupCollapsed",
-        "time",
-        "timeEnd",
-        "timeLog",
-        "count",
-        "countReset",
         "clear",
     ] {
         if let Some(f) = make_native_fn(scope, cb_console_noop, name, 0, None) {
+            set_prop(scope, con, name, f.into());
+        }
+    }
+    let label_tag = v8::Integer::new(scope, 1);
+    for name in ["time", "timeEnd", "timeLog", "count", "countReset"] {
+        if let Some(f) = make_native_fn(scope, cb_console_noop, name, 0, Some(label_tag.into())) {
             set_prop(scope, con, name, f.into());
         }
     }
@@ -414,7 +426,7 @@ pub fn install_console_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     if let Some(f) = make_native_fn(scope, cb_console_profile, "profileEnd", 0, Some(pes.into())) {
         set_prop(scope, con, "profileEnd", f.into());
     }
-    if let Some(f) = make_native_fn(scope, cb_console_assert, "assert", 1, None) {
+    if let Some(f) = make_native_fn(scope, cb_console_assert, "assert", 0, None) {
         set_prop(scope, con, "assert", f.into());
     }
     if let Some(f) = make_native_fn(scope, cb_console_create_task, "createTask", 1, None) {

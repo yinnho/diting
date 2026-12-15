@@ -396,13 +396,22 @@ unsafe extern "C" fn cb_brand_paint_time(info: *const FunctionCallbackInfo) {
         illegal(scope);
         return;
     }
-    let sk = v8::String::new(scope, "startTime").unwrap();
-    let num = this
-        .get(scope, sk.into())
-        .filter(|v| v.is_number())
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
+    let num = {
+        v8::tc_scope!(let tc, scope);
+        let sk = v8::String::new(tc, "startTime").unwrap();
+        let res = this
+            .get(tc, sk.into())
+            .filter(|v| v.is_number())
+            .and_then(|v| v.number_value(tc))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        if tc.has_caught() {
+            tc.reset();
+            0.0
+        } else {
+            res
+        }
+    };
     ReturnValue::from_function_callback_info(info).set(v8::Number::new(scope, num).into());
 }
 
@@ -417,14 +426,29 @@ unsafe extern "C" fn cb_icp_to_json(info: *const FunctionCallbackInfo) {
         illegal(scope);
         return;
     }
-    let base = proto_of(scope, global, "PerformanceEntry")
-        .and_then(|p| {
-            let tk = v8::String::new(scope, "toJSON").unwrap();
-            Local::<v8::Function>::try_from(p.get(scope, tk.into())?).ok()
-        })
-        .and_then(|f| f.call(scope, this.into(), &[]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or_else(|| v8::Object::new(scope));
+    let base_opt = {
+        v8::tc_scope!(let tc, scope);
+        let res = proto_of(tc, global, "PerformanceEntry")
+            .and_then(|p| {
+                let tk = v8::String::new(tc, "toJSON").unwrap();
+                Local::<v8::Function>::try_from(p.get(tc, tk.into())?).ok()
+            })
+            .and_then(|f| f.call(tc, this.into(), &[]))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            tc.reset();
+            None
+        } else {
+            res
+        }
+    };
+    let base = base_opt.unwrap_or_else(|| {
+        let obj = v8::Object::new(scope);
+        let nk = v8::String::new(scope, "navigationId").unwrap();
+        let one = v8::Integer::new(scope, 1);
+        obj.set(scope, nk.into(), one.into());
+        obj
+    });
     for field in [
         "largestContentfulPaint",
         "interactionId",

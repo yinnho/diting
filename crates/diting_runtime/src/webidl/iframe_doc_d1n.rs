@@ -555,6 +555,35 @@ unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
             }
         }
         3 => {
+            if let Some(root) =
+                get_prop(scope, this, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(ch) = get_prop(scope, root, "children")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let len = get_prop(scope, ch, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    for i in 0..len {
+                        if let Some(el) = ch
+                            .get_index(scope, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            let tn = get_prop(scope, el, "tagName")
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            if tn.eq_ignore_ascii_case("BODY")
+                                || tn.eq_ignore_ascii_case("FRAMESET")
+                            {
+                                rv.set(el.into());
+                                return;
+                            }
+                        }
+                    }
+                    rv.set_null();
+                    return;
+                }
+            }
             if let Some(v) = get_prop(scope, this, "_body") {
                 rv.set(v);
             }

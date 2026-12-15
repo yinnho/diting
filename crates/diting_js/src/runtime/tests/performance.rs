@@ -337,6 +337,8 @@ fn test_performance_observer_supported_entry_types_is_honest() {
                 return true;
               } catch (e) { return false; }
             })();
+            // Per Performance Timeline L2 §3.3.1, unsupported entryTypes are
+            // silently ignored rather than throwing TypeError.
             const throwsUnknown = (() => {
               try {
                 const o = new PerformanceObserver(() => {});
@@ -369,7 +371,7 @@ fn test_performance_observer_supported_entry_types_is_honest() {
             [],
             true,
             true,
-            true
+            false
         ])
     );
 }
