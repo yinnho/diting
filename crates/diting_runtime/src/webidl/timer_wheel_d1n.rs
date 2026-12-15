@@ -1143,7 +1143,10 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
                     set_prop(scope, init, "cancelable", tr.into());
                     let et = v8_str(scope, "error");
                     if let Some(ev) = ee_ctor.new_instance(scope, &[et.into(), init.into()]) {
+                        let fl = v8::Boolean::new(scope, false);
+                        set_prop(scope, rw, "_ditingIframeReportingError", tr.into());
                         let _ = call_method(scope, rw, "dispatchEvent", &[ev.into()]);
+                        set_prop(scope, rw, "_ditingIframeReportingError", fl.into());
                     }
                 }
             }
