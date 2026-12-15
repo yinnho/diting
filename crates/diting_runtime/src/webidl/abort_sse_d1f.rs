@@ -15,7 +15,7 @@ use super::convert::{new_dom_exception, throw_type_error};
 use super::finalize_window::RawCb;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, proto_of, read_patch_slot};
-use super::value_families::reflect_construct;
+use super::value_families::{reflect_construct, seal_iface_ro};
 
 pub(crate) fn abort_sse_d1f_external_refs() -> [RawCb; 15] {
     [
@@ -176,26 +176,131 @@ unsafe extern "C" fn cb_as_signal_abort(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if get_prop(scope, this, "_aborted").is_some_and(|v| v.boolean_value(scope)) {
+    let aborted = get_prop(scope, this, "_aborted").is_some_and(|v| v.boolean_value(scope));
+    if aborted {
         return;
     }
-    let t = v8::Boolean::new(scope, true);
-    set_prop(scope, this, "_aborted", t.into());
     let reason_arg = args.get(0);
+    let realm_win =
+        get_prop(scope, this, "_realmWin").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let reason: Local<'_, v8::Value> = if !reason_arg.is_undefined() {
         reason_arg
     } else {
-        new_dom_exception(scope, "The operation was aborted.", "AbortError")
+        new_realm_dom_exception(
+            scope,
+            global,
+            realm_win,
+            "The operation was aborted.",
+            "AbortError",
+        )
     };
+    let t = v8::Boolean::new(scope, true);
+    set_prop(scope, this, "_aborted", t.into());
     set_prop(scope, this, "_reason", reason);
+    let mut deps_to_fire: Vec<Local<v8::Object>> = Vec::new();
+    if let Some(deps) =
+        get_prop(scope, this, "_depSignals").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        for i in 0..deps.length() {
+            if let Some(dep) = deps
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if !get_prop(scope, dep, "_aborted").is_some_and(|v| v.boolean_value(scope)) {
+                    set_prop(scope, dep, "_aborted", t.into());
+                    set_prop(scope, dep, "_reason", reason);
+                    deps_to_fire.push(dep);
+                }
+            }
+        }
+    }
+    dispatch_trusted_abort(scope, global, this);
+    for dep in deps_to_fire {
+        dispatch_trusted_abort(scope, global, dep);
+    }
+}
+
+fn realm_win_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let wm = get_prop(scope, global, "__diting_fnRealmWin")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    call_method(scope, wm, "get", &[obj.into()]).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn new_realm_dom_exception<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    realm_win: Option<Local<'_, v8::Object>>,
+    msg: &str,
+    name: &str,
+) -> Local<'s, v8::Value> {
+    if let Some(rw) = realm_win {
+        if !rw.strict_equals(global.into()) {
+            if let Some(ctor) = get_prop(scope, rw, "DOMException")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let mv = v8_str(scope, msg);
+                let nv = v8_str(scope, name);
+                if let Some(inst) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
+                    return inst.into();
+                }
+            }
+        }
+    }
+    new_dom_exception(scope, msg, name)
+}
+
+fn dispatch_trusted_abort(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+) {
     if let Some(ev_ctor_v) = get_prop(scope, global, "Event") {
         if let Ok(ev_ctor) = Local::<v8::Function>::try_from(ev_ctor_v) {
             let ab = v8_str(scope, "abort");
             if let Some(ev) = ev_ctor.new_instance(scope, &[ab.into()]) {
-                let _ = call_method(scope, this, "dispatchEvent", &[ev.into()]);
+                if let Some(st) = crate::native::event::state_of(scope, ev) {
+                    let tr = v8::Boolean::new(scope, true);
+                    let _ = st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+                }
+                let _ = call_method(scope, target, "dispatchEvent", &[ev.into()]);
             }
         }
     }
+}
+
+fn push_unique_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    arr: Local<'_, v8::Array>,
+    item: Local<'_, v8::Object>,
+) {
+    let len = arr.length();
+    for i in 0..len {
+        if arr
+            .get_index(scope, i)
+            .is_some_and(|v| v.strict_equals(item.into()))
+        {
+            return;
+        }
+    }
+    arr.set_index(scope, len, item.into());
+}
+
+fn get_or_create_hidden_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> Local<'s, v8::Array> {
+    if let Some(a) = get_prop(scope, obj, key).and_then(|v| Local::<v8::Array>::try_from(v).ok()) {
+        return a;
+    }
+    let a = v8::Array::new(scope, 0);
+    let k = v8_str(scope, key);
+    let _ = obj.define_own_property(scope, k.into(), a.into(), PropertyAttribute::DONT_ENUM);
+    a
 }
 
 fn new_abort_controller<'s>(
@@ -214,10 +319,22 @@ unsafe extern "C" fn cb_as_static_abort(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
+    let realm_win = realm_win_of(scope, global, args.this());
     let Some(ac) = new_abort_controller(scope, global) else {
         return;
     };
-    let _ = call_method(scope, ac, "abort", &[args.get(0)]);
+    let reason = if !args.get(0).is_undefined() {
+        args.get(0)
+    } else {
+        new_realm_dom_exception(
+            scope,
+            global,
+            realm_win,
+            "The operation was aborted.",
+            "AbortError",
+        )
+    };
+    let _ = call_method(scope, ac, "abort", &[reason]);
     if let Some(sig) = get_prop(scope, ac, "signal") {
         rv.set(sig);
     }
@@ -242,20 +359,47 @@ unsafe extern "C" fn cb_as_static_timeout(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    let realm_win = realm_win_of(scope, global, args.this());
     let Some(ac) = new_abort_controller(scope, global) else {
         return;
     };
+    let rw_val: Local<v8::Value> = realm_win
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    let payload = v8::Array::new_with_elements(scope, &[ac.into(), rw_val]);
     if let Some(cb) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue<'_>| {
-            if let Ok(ac) = Local::<v8::Object>::try_from(args.data()) {
-                let err = new_dom_exception(scope, "signal timed out", "TimeoutError");
-                let _ = call_method(scope, ac, "abort", &[err]);
+            let global = scope.get_current_context().global(scope);
+            if let Ok(arr) = Local::<v8::Array>::try_from(args.data()) {
+                let rw = arr
+                    .get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                if let Some(w) = rw {
+                    if !w.strict_equals(global.into())
+                        && !super::iframe_proxy_d1n::is_iframe_win_live(scope, w)
+                    {
+                        return;
+                    }
+                }
+                if let Some(ac) = arr
+                    .get_index(scope, 0)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let err = new_realm_dom_exception(
+                        scope,
+                        global,
+                        rw,
+                        "signal timed out",
+                        "TimeoutError",
+                    );
+                    let _ = call_method(scope, ac, "abort", &[err]);
+                }
             }
         },
     )
-    .data(ac.into())
+    .data(payload.into())
     .build(scope)
     {
         let _ = call_global(scope, global, "setTimeout", &[cb.into(), ms_v]);
@@ -272,9 +416,6 @@ unsafe extern "C" fn cb_as_static_any(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
-    let Some(ac) = new_abort_controller(scope, global) else {
-        return;
-    };
     let signals_arg = args.get(0);
     let items: Vec<Local<'_, v8::Value>> = if signals_arg.boolean_value(scope) {
         let Some(v) = super::blob_form_d1e::collect_iterable(scope, signals_arg) else {
@@ -284,48 +425,61 @@ unsafe extern "C" fn cb_as_static_any(info: *const FunctionCallbackInfo) {
     } else {
         Vec::new()
     };
-    let ab_k = v8_str(scope, "abort");
+    let mut sig_objs: Vec<Local<'_, v8::Object>> = Vec::with_capacity(items.len());
     for s in items {
         if !s.is_object() || s.is_null() {
             throw_type_error(scope, "Argument 1 can not be converted to a sequence");
             return;
         }
-        let s_obj = Local::<v8::Object>::try_from(s).unwrap();
+        sig_objs.push(Local::<v8::Object>::try_from(s).unwrap());
+    }
+    let Some(ac) = new_abort_controller(scope, global) else {
+        return;
+    };
+    let Some(res_sig) =
+        get_prop(scope, ac, "signal").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    for &s_obj in &sig_objs {
         if get_prop(scope, s_obj, "aborted").is_some_and(|v| v.boolean_value(scope)) {
             let reason =
                 get_prop(scope, s_obj, "reason").unwrap_or_else(|| v8::undefined(scope).into());
-            let _ = call_method(scope, ac, "abort", &[reason]);
-            break;
+            let tr = v8::Boolean::new(scope, true);
+            set_prop(scope, res_sig, "_aborted", tr.into());
+            set_prop(scope, res_sig, "_reason", reason);
+            rv.set(res_sig.into());
+            return;
         }
-        let pair = v8::Array::new_with_elements(scope, &[ac.into(), s_obj.into()]);
-        if let Some(cb) = v8::Function::builder(
-            |scope: &mut v8::PinScope<'_, '_>,
-             args: v8::FunctionCallbackArguments<'_>,
-             _rv: v8::ReturnValue<'_>| {
-                if let Ok(p) = Local::<v8::Array>::try_from(args.data()) {
-                    if let (Some(ac_v), Some(s_v)) = (p.get_index(scope, 0), p.get_index(scope, 1))
+    }
+    let k_dep = v8_str(scope, "_isDependent");
+    let tr = v8::Boolean::new(scope, true);
+    let _ =
+        res_sig.define_own_property(scope, k_dep.into(), tr.into(), PropertyAttribute::DONT_ENUM);
+    let res_sources = get_or_create_hidden_array(scope, res_sig, "_sourceSignals");
+    for s_obj in sig_objs {
+        if get_prop(scope, s_obj, "_isDependent").is_some_and(|v| v.boolean_value(scope)) {
+            if let Some(srcs) = get_prop(scope, s_obj, "_sourceSignals")
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                for i in 0..srcs.length() {
+                    if let Some(src) = srcs
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     {
-                        if let (Ok(ac), Ok(s_obj)) = (
-                            Local::<v8::Object>::try_from(ac_v),
-                            Local::<v8::Object>::try_from(s_v),
-                        ) {
-                            let reason = get_prop(scope, s_obj, "reason")
-                                .unwrap_or_else(|| v8::undefined(scope).into());
-                            let _ = call_method(scope, ac, "abort", &[reason]);
-                        }
+                        push_unique_obj(scope, res_sources, src);
+                        let deps = get_or_create_hidden_array(scope, src, "_depSignals");
+                        push_unique_obj(scope, deps, res_sig);
                     }
                 }
-            },
-        )
-        .data(pair.into())
-        .build(scope)
-        {
-            let _ = call_method(scope, s_obj, "addEventListener", &[ab_k.into(), cb.into()]);
+            }
+        } else {
+            push_unique_obj(scope, res_sources, s_obj);
+            let deps = get_or_create_hidden_array(scope, s_obj, "_depSignals");
+            push_unique_obj(scope, deps, res_sig);
         }
     }
-    if let Some(sig) = get_prop(scope, ac, "signal") {
-        rv.set(sig);
-    }
+    rv.set(res_sig.into());
 }
 
 unsafe extern "C" fn cb_abort_controller_ctor(info: *const FunctionCallbackInfo) {
@@ -371,11 +525,13 @@ unsafe extern "C" fn cb_ac_abort(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    if let Some(sig_v) = get_prop(scope, args.this(), "signal") {
-        if let Ok(sig) = Local::<v8::Object>::try_from(sig_v) {
-            let _ = call_method(scope, sig, "_signalAbort", &[args.get(0)]);
-        }
-    }
+    let Some(sig) =
+        get_prop(scope, args.this(), "signal").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let _ = call_method(scope, sig, "_signalAbort", &[args.get(0)]);
 }
 
 pub fn install_abort_signals(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -431,6 +587,7 @@ pub fn install_abort_signals(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         None,
     );
     define_method_on(scope, as_ctor.into(), "any", cb_as_static_any, 1, None);
+    seal_iface_ro(scope, as_ctor.into(), as_proto);
     set_prop(scope, global, "AbortSignal", as_ctor.into());
 
     let Some(ac_ctor) = make_ctor(
@@ -446,6 +603,7 @@ pub fn install_abort_signals(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .unwrap();
     define_method_on(scope, ac_proto, "abort", cb_ac_abort, 1, None);
+    seal_iface_ro(scope, ac_ctor.into(), ac_proto);
     set_prop(scope, global, "AbortController", ac_ctor.into());
 
     mark_native(scope, global, as_ctor.into());

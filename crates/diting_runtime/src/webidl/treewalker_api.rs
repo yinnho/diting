@@ -58,16 +58,34 @@ fn call_dom_walk<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     op: &str,
-    root: Local<'_, v8::Object>,
+    root: Local<'s, v8::Object>,
     cur: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    let nk = v8::String::new(scope, "_nid").unwrap();
+    let raw_rnid = root.get(scope, nk.into())?;
+    let effective_root = if raw_rnid.is_number() {
+        root
+    } else {
+        let iframe_root = prop_node(scope, root, "_root")?;
+        // `_IframeDocument` has no own `_nid`; its documentElement (`_root`)
+        // anchors the DomTree subtree.
+        match op {
+            "next_in_subtree" if cur.strict_equals(root.into()) => return Some(iframe_root),
+            "next_after_subtree" if cur.strict_equals(root.into()) => return None,
+            "prev_in_subtree" if cur.strict_equals(root.into()) => return None,
+            "prev_in_subtree" if cur.strict_equals(iframe_root.into()) => return Some(root),
+            _ => iframe_root,
+        }
+    };
     let dk = v8::String::new(scope, "_dom").unwrap();
     let wk = v8::String::new(scope, "_wrap").unwrap();
-    let nk = v8::String::new(scope, "_nid").unwrap();
     let dom_fn = Local::<v8::Function>::try_from(global.get(scope, dk.into())?).ok()?;
     let wrap_fn = Local::<v8::Function>::try_from(global.get(scope, wk.into())?).ok()?;
-    let rnid = root.get(scope, nk.into())?;
+    let rnid = effective_root.get(scope, nk.into())?;
     let cnid = cur.get(scope, nk.into())?;
+    if !rnid.is_number() || !cnid.is_number() {
+        return None;
+    }
     let op_v: Local<v8::Value> = v8::String::new(scope, op).unwrap().into();
     let raw = dom_fn.call(scope, global.into(), &[op_v, rnid, cnid])?;
     let num = raw.number_value(scope)?;
@@ -76,13 +94,28 @@ fn call_dom_walk<'s>(
     Local::<v8::Object>::try_from(wrapped).ok()
 }
 
-/// Three-valued filter verdict: `Some(1)` accept, `Some(2)` reject, `Some(3)` skip.
-/// Returns `None` if a user filter threw an exception.
+/// Filter verdict per WHATWG DOM §6 ("filter"): returns the WebIDL `unsigned short`
+/// (`1` = FILTER_ACCEPT, `2` = FILTER_REJECT, `3` = FILTER_SKIP, or any other `u16`
+/// such as `0` when the callback returns `false`).
+/// Returns `None` if an exception was thrown (including `InvalidStateError` for
+/// recursive invocation or `TypeError` when `acceptNode` is missing/non-callable).
 fn node_verdict(
     scope: &mut v8::PinScope<'_, '_>,
     state: Local<v8::Object>,
     node: Local<v8::Object>,
-) -> Option<u8> {
+) -> Option<u16> {
+    let act_k = v8::String::new(scope, "_active").unwrap();
+    if state
+        .get(scope, act_k.into())
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        super::convert::throw_dom_exception(
+            scope,
+            "The iterator is already active.",
+            "InvalidStateError",
+        );
+        return None;
+    }
     let ntk = v8::String::new(scope, "nodeType").unwrap();
     let nt = node.get(scope, ntk.into())?.uint32_value(scope)?;
     let wtk = v8::String::new(scope, "whatToShow").unwrap();
@@ -98,29 +131,51 @@ fn node_verdict(
     if filter.is_null_or_undefined() {
         return Some(1);
     }
-    let res = if let Ok(f) = Local::<v8::Function>::try_from(filter) {
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
-        f.call(scope, undef, &[node.into()])?
-    } else if let Ok(fo) = Local::<v8::Object>::try_from(filter) {
-        let ak = v8::String::new(scope, "acceptNode").unwrap();
-        let av = fo.get(scope, ak.into())?;
-        if let Ok(af) = Local::<v8::Function>::try_from(av) {
-            af.call(scope, fo.into(), &[node.into()])?
+    let tr = v8::Boolean::new(scope, true);
+    let fl = v8::Boolean::new(scope, false);
+    let _ = state.set(scope, act_k.into(), tr.into());
+    let (res_opt, caught_exc): (Option<f64>, Option<Local<v8::Value>>) = {
+        v8::tc_scope!(let tc, scope);
+        let call_res: Option<Local<v8::Value>> =
+            if let Ok(f) = Local::<v8::Function>::try_from(filter) {
+                let undef: Local<v8::Value> = v8::undefined(tc).into();
+                f.call(tc, undef, &[node.into()])
+            } else if let Ok(fo) = Local::<v8::Object>::try_from(filter) {
+                let ak = v8::String::new(tc, "acceptNode").unwrap();
+                match fo.get(tc, ak.into()) {
+                    None => None,
+                    Some(av) => {
+                        if let Ok(af) = Local::<v8::Function>::try_from(av) {
+                            af.call(tc, fo.into(), &[node.into()])
+                        } else {
+                            super::convert::throw_type_error(
+                                tc,
+                                "NodeFilter object does not have a callable acceptNode property",
+                            );
+                            None
+                        }
+                    }
+                }
+            } else {
+                super::convert::throw_type_error(tc, "NodeFilter is not an object or function");
+                None
+            };
+        let num = call_res.and_then(|v| v.number_value(tc));
+        if tc.has_caught() {
+            let ex = tc.exception();
+            tc.reset();
+            (None, ex)
         } else {
-            return Some(1);
+            (num, None)
         }
-    } else {
-        return Some(1);
     };
-    let n = res.number_value(scope)?;
-    let u = to_ushort(n);
-    Some(if u == 1 {
-        1
-    } else if u == 2 {
-        2
-    } else {
-        3
-    })
+    let _ = state.set(scope, act_k.into(), fl.into());
+    if let Some(ex) = caught_exc {
+        scope.throw_exception(ex);
+        return None;
+    }
+    let n = res_opt?;
+    Some(to_ushort(n))
 }
 
 unsafe extern "C" fn cb_tw_illegal_ctor(info: *const FunctionCallbackInfo) {
@@ -693,11 +748,18 @@ unsafe extern "C" fn cb_ni_traverse(info: *const FunctionCallbackInfo) {
         return;
     };
     let bk = v8::String::new(scope, "pointerBeforeReferenceNode").unwrap();
+    let rk = v8::String::new(scope, "referenceNode").unwrap();
+    let cnk = v8::String::new(scope, "_candNode").unwrap();
+    let cbk = v8::String::new(scope, "_candBefore").unwrap();
+    let ifk = v8::String::new(scope, "_inFlight").unwrap();
     let mut before = st
         .get(scope, bk.into())
         .map(|v| v.boolean_value(scope))
         .unwrap_or(true);
     let global = scope.get_current_context().global(scope);
+    let fl = v8::Boolean::new(scope, false);
+    let tr = v8::Boolean::new(scope, true);
+    let accepted_node;
     loop {
         if forward == before {
             before = !before;
@@ -708,22 +770,37 @@ unsafe extern "C" fn cb_ni_traverse(info: *const FunctionCallbackInfo) {
                 "prev_in_subtree"
             };
             let Some(next) = call_dom_walk(scope, global, op, root, node) else {
+                let _ = st.set(scope, ifk.into(), fl.into());
                 rv.set(v8::null(scope).into());
                 return;
             };
             node = next;
         }
+        let _ = st.set(scope, cnk.into(), node.into());
+        let _ = st.set(scope, cbk.into(), v8::Boolean::new(scope, before).into());
+        let _ = st.set(scope, ifk.into(), tr.into());
         let Some(v) = node_verdict(scope, st, node) else {
+            let _ = st.set(scope, ifk.into(), fl.into());
             return;
         };
+        let cand_node = prop_node(scope, st, "_candNode").unwrap_or(node);
+        let cand_before = st
+            .get(scope, cbk.into())
+            .map(|x| x.boolean_value(scope))
+            .unwrap_or(before);
         if v == 1 {
+            accepted_node = node;
+            node = cand_node;
+            before = cand_before;
             break;
         }
+        node = cand_node;
+        before = cand_before;
     }
-    let rk = v8::String::new(scope, "referenceNode").unwrap();
+    let _ = st.set(scope, ifk.into(), fl.into());
     let _ = st.set(scope, rk.into(), node.into());
     let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, before).into());
-    rv.set(node.into());
+    rv.set(accepted_node.into());
 }
 
 // ---------------------------------------------------------------------------
@@ -899,9 +976,71 @@ fn node_is_inclusive_ancestor(
         .is_some_and(|v| v.boolean_value(scope))
 }
 
+fn adjust_iter_pair(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+    removed: Local<'_, v8::Object>,
+    node_key: &str,
+    before_key: &str,
+) {
+    let Some(ref_node) = prop_node(scope, st, node_key) else {
+        return;
+    };
+    if !node_is_inclusive_ancestor(scope, removed, ref_node) {
+        return;
+    }
+    let rk = v8::String::new(scope, node_key).unwrap();
+    let bk = v8::String::new(scope, before_key).unwrap();
+    let before = st
+        .get(scope, bk.into())
+        .map(|v| v.boolean_value(scope))
+        .unwrap_or(true);
+    if before {
+        // Find first node following the last inclusive descendant of `removed` within `root`.
+        let mut cur = removed;
+        let mut next_opt: Option<Local<v8::Object>> = None;
+        for _ in 0..4096 {
+            if let Some(sib) = prop_node(scope, cur, "nextSibling") {
+                next_opt = Some(sib);
+                break;
+            }
+            let Some(p) = prop_node(scope, cur, "parentNode") else {
+                break;
+            };
+            if p.strict_equals(root.into()) {
+                break;
+            }
+            cur = p;
+        }
+        if let Some(next) = next_opt {
+            let _ = st.set(scope, rk.into(), next.into());
+            return;
+        }
+        let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, false).into());
+    }
+    // `before` is false (or fell through when no following node existed):
+    // move referenceNode to previousSibling's last inclusive descendant, or parentNode.
+    let new_ref = if let Some(mut prev) = prop_node(scope, removed, "previousSibling") {
+        for _ in 0..4096 {
+            let Some(lc) = prop_node(scope, prev, "lastChild") else {
+                break;
+            };
+            prev = lc;
+        }
+        Some(prev)
+    } else {
+        prop_node(scope, removed, "parentNode")
+    };
+    if let Some(nr) = new_ref {
+        let _ = st.set(scope, rk.into(), nr.into());
+    }
+}
+
 /// WHATWG DOM §6.1 NodeIterator pre-removing steps: adjust `referenceNode`
-/// and `pointerBeforeReferenceNode` for any live iterator whose `referenceNode`
-/// is an inclusive descendant of `removed` (while `removed` is a strict descendant of `root`).
+/// and `pointerBeforeReferenceNode` (plus any in-flight traversal candidate)
+/// for any live iterator whose target node is an inclusive descendant of
+/// `removed` (while `removed` is a strict descendant of `root`).
 pub(crate) fn pre_remove_node_iterators(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -924,8 +1063,7 @@ pub(crate) fn pre_remove_node_iterators(
         return;
     }
     let deref_k = v8::String::new(scope, "deref").unwrap();
-    let rk = v8::String::new(scope, "referenceNode").unwrap();
-    let bk = v8::String::new(scope, "pointerBeforeReferenceNode").unwrap();
+    let ifk = v8::String::new(scope, "_inFlight").unwrap();
     let mut alive: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
     let mut pruned = false;
     for i in 0..len {
@@ -950,60 +1088,25 @@ pub(crate) fn pre_remove_node_iterators(
             continue;
         };
         alive.push(entry);
-        let (Some(root), Some(ref_node)) = (
-            prop_node(scope, st, "root"),
-            prop_node(scope, st, "referenceNode"),
-        ) else {
+        let Some(root) = prop_node(scope, st, "root") else {
             continue;
         };
-        if removed.strict_equals(root.into())
-            || !node_is_inclusive_ancestor(scope, root, removed)
-            || !node_is_inclusive_ancestor(scope, removed, ref_node)
+        if removed.strict_equals(root.into()) || !node_is_inclusive_ancestor(scope, root, removed) {
+            continue;
+        }
+        adjust_iter_pair(
+            scope,
+            st,
+            root,
+            removed,
+            "referenceNode",
+            "pointerBeforeReferenceNode",
+        );
+        if st
+            .get(scope, ifk.into())
+            .is_some_and(|v| v.boolean_value(scope))
         {
-            continue;
-        }
-        let before = st
-            .get(scope, bk.into())
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(true);
-        if before {
-            // Find first node following the last inclusive descendant of `removed` within `root`.
-            let mut cur = removed;
-            let mut next_opt: Option<Local<v8::Object>> = None;
-            for _ in 0..4096 {
-                if let Some(sib) = prop_node(scope, cur, "nextSibling") {
-                    next_opt = Some(sib);
-                    break;
-                }
-                let Some(p) = prop_node(scope, cur, "parentNode") else {
-                    break;
-                };
-                if p.strict_equals(root.into()) {
-                    break;
-                }
-                cur = p;
-            }
-            if let Some(next) = next_opt {
-                let _ = st.set(scope, rk.into(), next.into());
-                continue;
-            }
-            let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, false).into());
-        }
-        // `before` is false (or fell through when no following node existed):
-        // move referenceNode to previousSibling's last inclusive descendant, or parentNode.
-        let new_ref = if let Some(mut prev) = prop_node(scope, removed, "previousSibling") {
-            for _ in 0..4096 {
-                let Some(lc) = prop_node(scope, prev, "lastChild") else {
-                    break;
-                };
-                prev = lc;
-            }
-            Some(prev)
-        } else {
-            prop_node(scope, removed, "parentNode")
-        };
-        if let Some(nr) = new_ref {
-            let _ = st.set(scope, rk.into(), nr.into());
+            adjust_iter_pair(scope, st, root, removed, "_candNode", "_candBefore");
         }
     }
     if pruned {

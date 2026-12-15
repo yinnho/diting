@@ -11,7 +11,9 @@ use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_node_d2::{nid_val, ops_obj, wrap_elem, wrap_node};
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::htmlelem_core_d2::{def_own_hidden, push_hide_list};
-use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
+use super::svg_values_d1q::{
+    svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type, throw_dom_in_realm, throw_type_in_realm,
+};
 
 pub(crate) fn domcore_elem_query_external_refs() -> [RawCb; 19] {
     [
@@ -41,6 +43,7 @@ pub(crate) fn domcore_elem_query_external_refs() -> [RawCb; 19] {
 
 fn call_selector_op<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    receiver: Local<'_, v8::Object>,
     ops: Local<'_, v8::Object>,
     op_name: &str,
     args: &[Local<'_, v8::Value>],
@@ -73,7 +76,7 @@ fn call_selector_op<'s>(
         }
     }
     if let Some(msg) = syntax_msg {
-        svg_throw_dom(scope, &msg, "SyntaxError");
+        throw_dom_in_realm(scope, receiver, &msg, "SyntaxError");
     } else if let Some(e) = other_ex {
         scope.throw_exception(e);
     }
@@ -113,7 +116,7 @@ pub(crate) fn frag_query_selector_all<'s>(
     let Some(r) = root else {
         let sel_s = sel.to_string(scope)?;
         let neg = v8::Integer::new(scope, -1);
-        query_selector_all_on(scope, global, neg.into(), sel_s.into())?;
+        query_selector_all_on(scope, global, global, neg.into(), sel_s.into())?;
         let empty = v8::Array::new(scope, 0);
         return Some(
             call_global(scope, global, "__diting_mkNodeList", &[empty.into()])
@@ -150,7 +153,13 @@ pub(crate) fn query_selector_on<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let sel_s = sel.to_string(scope)?;
     let ops = ops_obj(scope, global)?;
-    let id = call_selector_op(scope, ops, "op_query_selector", &[root_nid, sel_s.into()])?;
+    let id = call_selector_op(
+        scope,
+        this,
+        ops,
+        "op_query_selector",
+        &[root_nid, sel_s.into()],
+    )?;
     if call_global(scope, global, "_parserScriptHidden", &[id])
         .is_some_and(|v| v.boolean_value(scope))
     {
@@ -168,6 +177,7 @@ pub(crate) fn query_selector_on<'s>(
 pub(crate) fn query_selector_all_on<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
     root_nid: Local<'s, v8::Value>,
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
@@ -175,6 +185,7 @@ pub(crate) fn query_selector_all_on<'s>(
     let ops = ops_obj(scope, global)?;
     let raw_ids = call_selector_op(
         scope,
+        this,
         ops,
         "op_query_selector_all",
         &[root_nid, sel_s.into()],
@@ -208,6 +219,14 @@ unsafe extern "C" fn cb_el_query_selector(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
+    if args.length() < 1 {
+        throw_type_in_realm(
+            scope,
+            this,
+            "Failed to execute 'querySelector': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let nid = nid_val(scope, this);
     if let Some(res) = query_selector_on(scope, global, this, nid, args.get(0)) {
@@ -221,9 +240,18 @@ unsafe extern "C" fn cb_el_query_selector_all(info: *const FunctionCallbackInfo)
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    if args.length() < 1 {
+        throw_type_in_realm(
+            scope,
+            this,
+            "Failed to execute 'querySelectorAll': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, args.this());
-    if let Some(res) = query_selector_all_on(scope, global, nid, args.get(0)) {
+    let nid = nid_val(scope, this);
+    if let Some(res) = query_selector_all_on(scope, global, this, nid, args.get(0)) {
         rv.set(res);
     }
 }
@@ -305,6 +333,14 @@ unsafe extern "C" fn cb_el_matches(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
+    if args.length() < 1 {
+        throw_type_in_realm(
+            scope,
+            this,
+            "Failed to execute 'matches' on 'Element': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let s_arg = args.get(0);
     if s_arg.is_string() {
         let s_rust = s_arg
@@ -313,26 +349,9 @@ unsafe extern "C" fn cb_el_matches(info: *const FunctionCallbackInfo) {
             .unwrap_or_default();
         let st = s_rust.trim();
         if st == ":valid" || st == ":invalid" {
-            let ln = get_prop(scope, this, "localName")
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            if matches!(ln.as_str(), "input" | "select" | "textarea" | "button") {
-                let wv =
-                    get_prop(scope, this, "willValidate").is_some_and(|v| v.boolean_value(scope));
-                let matched = if !wv {
-                    false
-                } else {
-                    let valid = get_prop(scope, this, "validity")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|vs| get_prop(scope, vs, "valid"))
-                        .is_some_and(|v| v.boolean_value(scope));
-                    if st == ":valid" {
-                        valid
-                    } else {
-                        !valid
-                    }
-                };
+            if let Some(matched) =
+                super::htmlelem_img_win_d2::eval_valid_invalid_pseudo(scope, this, st == ":valid")
+            {
                 rv.set_bool(matched);
                 return;
             }
@@ -382,9 +401,13 @@ unsafe extern "C" fn cb_el_matches(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let nid = nid_val(scope, this);
     if let Some(ops) = ops_obj(scope, global) {
-        if let Some(res) =
-            call_selector_op(scope, ops, "op_matches_selector", &[nid, s_coerced.into()])
-        {
+        if let Some(res) = call_selector_op(
+            scope,
+            this,
+            ops,
+            "op_matches_selector",
+            &[nid, s_coerced.into()],
+        ) {
             rv.set_bool(res.boolean_value(scope));
         }
     }
@@ -397,13 +420,26 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
+    if args.length() < 1 {
+        throw_type_in_realm(
+            scope,
+            this,
+            "Failed to execute 'closest' on 'Element': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let s_arg = args.get(0);
     if s_arg.is_string() {
         let s_rust = s_arg
             .to_string(scope)
             .map(|x| x.to_rust_string_lossy(scope))
             .unwrap_or_default();
-        if s_rust.contains(":popover-open") || s_rust.contains(":modal") {
+        let st = s_rust.trim();
+        if s_rust.contains(":popover-open")
+            || s_rust.contains(":modal")
+            || st == ":valid"
+            || st == ":invalid"
+        {
             let mut cur = Some(this);
             let mut steps = 0usize;
             while let Some(el) = cur {
@@ -439,8 +475,13 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
         rv.set_null();
         return;
     };
-    let Some(res) = call_selector_op(scope, ops, "op_closest_selector", &[nid, s_coerced.into()])
-    else {
+    let Some(res) = call_selector_op(
+        scope,
+        this,
+        ops,
+        "op_closest_selector",
+        &[nid, s_coerced.into()],
+    ) else {
         return;
     };
     if res.int32_value(scope).unwrap_or(-1) >= 0 {
@@ -452,7 +493,7 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
 
 // ---------- insertAdjacentHTML / Element / Text -----------------------------
 
-fn insert_adj_node_native<'s>(
+pub(super) fn insert_adj_node_native<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     dst_parent: Local<'_, v8::Value>,
@@ -646,64 +687,6 @@ unsafe extern "C" fn cb_el_insert_adj_html(info: *const FunctionCallbackInfo) {
     }
 }
 
-pub(super) fn replace_html_child_outer_html<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-    html_js: Local<'_, v8::String>,
-) {
-    let Some(ops) = ops_obj(scope, global) else {
-        return;
-    };
-    let this_nid = nid_val(scope, el);
-    let Some(ref_id) = this_nid.int32_value(scope) else {
-        return;
-    };
-    let parent_nid_i32 = call_method(scope, ops, "op_parent_node", &[this_nid])
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    if parent_nid_i32 < 0 {
-        return;
-    }
-    let tv = v8_str(scope, "html");
-    let xhtml_ns = v8_str(scope, "http://www.w3.org/1999/xhtml");
-    let Some(eid) = call_method(
-        scope,
-        ops,
-        "op_create_element",
-        &[tv.into(), xhtml_ns.into()],
-    )
-    .and_then(|v| v.int32_value(scope))
-    .filter(|&id| id >= 0) else {
-        return;
-    };
-    let holder_nid_v: Local<v8::Value> = v8::Integer::new(scope, eid).into();
-    let sih = v8_str(scope, "set_inner_html");
-    if call_global(
-        scope,
-        global,
-        "_dom",
-        &[sih.into(), holder_nid_v, html_js.into()],
-    )
-    .is_none()
-    {
-        return;
-    }
-    if let Some(child_ids_arr) = call_method(scope, ops, "op_child_nodes", &[holder_nid_v])
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
-        for i in 0..child_ids_arr.length() {
-            if let Some(cid) = child_ids_arr.get_index(scope, i) {
-                if !insert_adj_node_native(scope, global, p_nid_v, Some(ref_id), cid) {
-                    return;
-                }
-            }
-        }
-    }
-    let _ = call_method(scope, el, "remove", &[]);
-}
-
 unsafe extern "C" fn cb_el_insert_adj_elem(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -784,6 +767,10 @@ unsafe extern "C" fn cb_el_insert_adj_text(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
+    if !nid_val(scope, this).is_number() {
+        svg_throw_type(scope, "Illegal invocation");
+        return;
+    }
     let Some(pos_raw_js) = args.get(0).to_string(scope) else {
         return;
     };
@@ -941,30 +928,21 @@ pub(crate) fn invalidate_inline_handler(
     {
         let _ = cache.delete(scope, ks.into());
     }
-    if !was_present {
-        return;
-    }
-    if let Some(store) =
-        get_prop(scope, el, "__onHandlers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let _ = store.delete(scope, ks.into());
-    }
-    let is_body_or_fs = get_prop(scope, el, "localName")
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| matches!(s.to_rust_string_lossy(scope).as_str(), "body" | "frameset"));
-    if is_body_or_fs {
-        let ev_name = v8_str(scope, &attr_name[2..]);
-        let in_body_set = get_prop(scope, global, "_BODY_WINDOW_EVENT_SET")
-            .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-            .is_some_and(|set| set.has(scope, ev_name.into()).unwrap_or(false));
-        if in_body_set {
-            if let Some(wstore) = get_prop(scope, global, "__windowOnHandlers")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = wstore.delete(scope, ks.into());
-            }
+    if was_present {
+        if let Some(store) =
+            get_prop(scope, el, "__onHandlers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = store.delete(scope, ks.into());
         }
     }
+    super::htmlelem_img_win_d2::sync_body_frameset_inline_handler(
+        scope,
+        global,
+        el,
+        attr_name,
+        ks.into(),
+        was_present,
+    );
 }
 
 unsafe extern "C" fn cb_refl_str_get(info: *const FunctionCallbackInfo) {

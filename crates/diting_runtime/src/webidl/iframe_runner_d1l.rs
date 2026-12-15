@@ -555,7 +555,8 @@ pub(super) fn eval_in_frame(
     if !is_seq_live(scope, el, seq) {
         return;
     }
-    let code_s = v8_str(scope, code);
+    let prepared = super::iframe_proxy_d1n::prepare_iframe_classic_script(code);
+    let code_s = v8_str(scope, &prepared);
     let prev_cs = get_prop(scope, doc, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
     let prev_wa = get_prop(scope, doc, "_writeAnchor").unwrap_or_else(|| v8::null(scope).into());
     let saved_inc = super::iframe_nav_d1n::swap_incumbent_window(scope, global, win.into());

@@ -331,17 +331,14 @@ unsafe extern "C" fn cb_client_info_get(info: *const FunctionCallbackInfo) {
 
 unsafe extern "C" fn cb_window_event_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    if let Some(box_arr) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        if let Some(val) = box_arr.get_index(scope, 0) {
-            rv.set(val);
-            return;
-        }
+    let global = scope.get_current_context().global(scope);
+    let pk = v8::String::new(scope, "diting#current-event").unwrap();
+    let priv_key = v8::Private::for_api(scope, Some(pk));
+    if let Some(val) = global.get_private(scope, priv_key) {
+        rv.set(val);
+        return;
     }
     rv.set_undefined();
 }
@@ -351,11 +348,9 @@ unsafe extern "C" fn cb_window_event_set(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    if let Some(box_arr) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        box_arr.set_index(scope, 0, args.get(0));
-    }
+    let this = args.this();
+    let k: Local<Name> = v8::String::new(scope, "event").unwrap().into();
+    let _ = this.define_own_property(scope, k, args.get(0), v8::PropertyAttribute::NONE);
 }
 
 unsafe extern "C" fn cb_noop_setter(_info: *const FunctionCallbackInfo) {}

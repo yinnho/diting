@@ -20,6 +20,50 @@ use super::svg_values_d1q::{
 
 pub(super) unsafe extern "C" fn cb_iframe_unused(_: *const FunctionCallbackInfo) {}
 
+pub(super) fn populate_iframe_doc_xml(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    xml: &str,
+    ct: &str,
+) -> bool {
+    let xv = v8_str(scope, xml);
+    let Some(root) = call_global(scope, global, "_xmlBuildTree", &[xv.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    if let Some(old_root) =
+        get_prop(scope, this, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let fl = v8::Boolean::new(scope, false);
+        set_prop(scope, old_root, "_isIframeDocRoot", fl.into());
+    }
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    set_prop(scope, this, "_doctype", null_v);
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, root, "_isIframeDocRoot", tr.into());
+    set_prop(scope, root, "_ownerDoc", this.into());
+    set_prop(scope, this, "_root", root.into());
+    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let _ = call_method(scope, od, "set", &[root.into(), this.into()]);
+    }
+    if ct == "application/xhtml+xml" {
+        let hs = v8_str(scope, "head");
+        let bs = v8_str(scope, "body, frameset");
+        let head = call_method(scope, root, "querySelector", &[hs.into()]).unwrap_or(null_v);
+        let body = call_method(scope, root, "querySelector", &[bs.into()]).unwrap_or(null_v);
+        set_prop(scope, this, "_head", head);
+        set_prop(scope, this, "_body", body);
+    } else {
+        set_prop(scope, this, "_head", null_v);
+        set_prop(scope, this, "_body", null_v);
+    }
+    true
+}
+
 fn in_iframe_doc(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
     let mut cur: Option<Local<v8::Value>> = Some(el.into());
     for _ in 0..512 {
@@ -44,6 +88,18 @@ fn build_iframe_doc_win(
     html: &str,
     url: &str,
     use_def_hidden: bool,
+) {
+    build_iframe_doc_win_ct(scope, global, el, html, url, use_def_hidden, "");
+}
+
+fn build_iframe_doc_win_ct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    html: &str,
+    url: &str,
+    use_def_hidden: bool,
+    ct_essence: &str,
 ) {
     let Some(doc_ctor) = get_prop(scope, global, "_IframeDocument")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -72,7 +128,13 @@ fn build_iframe_doc_win(
     {
         super::iframe_proxy_d1n::clear_window_proxy_listeners(scope, proxy);
     }
-    let Some(idoc) = doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into()]) else {
+    let idoc = if ct_essence.is_empty() {
+        doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into()])
+    } else {
+        let ctv = v8_str(scope, ct_essence);
+        doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into(), ctv.into()])
+    };
+    let Some(idoc) = idoc else {
         return;
     };
     let Some(iwin) = win_ctor.new_instance(scope, &[idoc.into(), uv.into(), el.into()]) else {
@@ -864,7 +926,8 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
         } else {
             decoded_body
         };
-        build_iframe_doc_win(scope, global, el, &html, &fin_url, false);
+        let ct_essence = ct.split(';').next().unwrap_or("").trim();
+        build_iframe_doc_win_ct(scope, global, el, &html, &fin_url, false, ct_essence);
         if let Some(idoc) =
             get_prop(scope, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -872,10 +935,10 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
             super::iframe_doc_d1n::def_own_val(scope, global, idoc, "characterSet", csv.into());
             super::iframe_doc_d1n::def_own_val(scope, global, idoc, "inputEncoding", csv.into());
             super::iframe_doc_d1n::def_own_val(scope, global, idoc, "charset", csv.into());
-            let ct_essence = ct.split(';').next().unwrap_or("").trim();
             if !ct_essence.is_empty() {
                 let ctv = v8_str(scope, ct_essence);
                 super::iframe_doc_d1n::def_own_val(scope, global, idoc, "contentType", ctv.into());
+                set_prop(scope, idoc, "_contentType", ctv.into());
             }
         }
         let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());

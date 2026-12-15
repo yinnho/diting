@@ -538,6 +538,11 @@ pub(super) unsafe extern "C" fn cb_perf_to_json(info: *const FunctionCallbackInf
     if !check_obj(scope, this.into()) {
         return;
     }
+    let global = scope.get_current_context().global(scope);
+    if !is_instance_of_global(scope, global, this.into(), "Performance") {
+        illegal(scope);
+        return;
+    }
     let out = v8::Object::new(scope);
     let tok = v8::String::new(scope, "timeOrigin").unwrap();
     let tk = v8::String::new(scope, "timing").unwrap();

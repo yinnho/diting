@@ -266,7 +266,16 @@ unsafe extern "C" fn cb_tl_getter(info: *const FunctionCallbackInfo) {
             .get(scope, ok.into())
             .and_then(|v| v.number_value(scope))
             .unwrap_or(0.0);
-        let cur = pnow(scope) - origin;
+        let global = scope.get_current_context().global(scope);
+        let raf_k = v8::String::new(scope, "diting:raf_ts").unwrap();
+        let raf_sym = v8::Private::for_api(scope, Some(raf_k));
+        let now_ms = global
+            .get_private(scope, raf_sym)
+            .filter(|v| v.is_number())
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or_else(|| pnow(scope));
+        let cur = now_ms - origin;
         rv.set(v8::Number::new(scope, cur).into());
     } else {
         rv.set(v8::null(scope).into());

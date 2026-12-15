@@ -23,7 +23,7 @@ use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
 };
 
-pub(crate) fn runtime_shims_external_refs() -> [RawCb; 19] {
+pub(crate) fn runtime_shims_external_refs() -> [RawCb; 20] {
     [
         cb_is_secure_context,
         cb_lift_slot,
@@ -44,6 +44,7 @@ pub(crate) fn runtime_shims_external_refs() -> [RawCb; 19] {
         cb_raf,
         cb_caf,
         cb_raf_frame,
+        cb_raf_clear_ts,
     ]
 }
 
@@ -718,6 +719,16 @@ pub fn install_node_filter(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 // ---------------------------------------------------------------------------
 // rctx layout: [0]=nextId (i32), [1]=timer (i32), [2]=pending (Map), [3]=frameFn
 
+unsafe extern "C" fn cb_raf_clear_ts(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let raf_ts_k = v8::String::new(scope, "diting:raf_ts").unwrap();
+    let raf_ts_sym = v8::Private::for_api(scope, Some(raf_ts_k));
+    let undef_v: Local<v8::Value> = v8::undefined(scope).into();
+    let _ = global.set_private(scope, raf_ts_sym, undef_v);
+}
+
 unsafe extern "C" fn cb_raf_frame(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -761,6 +772,9 @@ unsafe extern "C" fn cb_raf_frame(info: *const FunctionCallbackInfo) {
     }
     pending.clear();
     let rk = v8::String::new(scope, "__diting_reportUncaughtError").unwrap();
+    let raf_ts_k = v8::String::new(scope, "diting:raf_ts").unwrap();
+    let raf_ts_sym = v8::Private::for_api(scope, Some(raf_ts_k));
+    let _ = global.set_private(scope, raf_ts_sym, ts);
     for f in fns {
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let mut tc = tc.init();
@@ -777,6 +791,15 @@ unsafe extern "C" fn cb_raf_frame(info: *const FunctionCallbackInfo) {
                 }
             }
         }
+    }
+    if let Some(clear_fn) = rctx
+        .get_index(scope, 4)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        scope.enqueue_microtask(clear_fn);
+    } else {
+        let undef_v: Local<v8::Value> = v8::undefined(scope).into();
+        let _ = global.set_private(scope, raf_ts_sym, undef_v);
     }
 }
 
@@ -856,7 +879,7 @@ unsafe extern "C" fn cb_caf(info: *const FunctionCallbackInfo) {
 }
 
 pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let rctx = v8::Array::new(scope, 4);
+    let rctx = v8::Array::new(scope, 5);
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let pending = v8::Map::new(scope);
     rctx.set_index(scope, 0, zv);
@@ -865,6 +888,9 @@ pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) 
     let slot = alloc_patch_slot(scope, global, rctx.into());
     if let Some(frame_fn) = make_native_fn(scope, cb_raf_frame, "", 0, Some(slot)) {
         rctx.set_index(scope, 3, frame_fn.into());
+    }
+    if let Some(clear_fn) = make_native_fn(scope, cb_raf_clear_ts, "", 0, None) {
+        rctx.set_index(scope, 4, clear_fn.into());
     }
     if let Some(f) = make_native_fn(scope, cb_raf, "__diting_raf", 1, Some(slot)) {
         let k = v8::String::new(scope, "__diting_raf").unwrap();

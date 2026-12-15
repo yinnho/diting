@@ -1173,7 +1173,9 @@ pub fn dress_dedicated_worker_global_scope(
             let to_v = v8::Number::new(scope, worker_to);
             set_prop(scope, ps, "_timeOrigin", to_v.into());
         }
-        set_prop(scope, global, "performance", perf.into());
+        let pk = v8_str(scope, "performance");
+        let _ = global.delete(scope, pk.into());
+        stamp_worker_priv_state(scope, global, "diting#wgs_performance", perf);
     }
 
     for (opt_val, key) in [

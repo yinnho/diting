@@ -764,7 +764,9 @@ unsafe extern "C" fn cb_sr_get_selection(info: *const FunctionCallbackInfo) {
     if let Some(sel_ctor) =
         get_prop(scope, global, "Selection").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        if let Some(inst) = sel_ctor.new_instance(scope, &[this.into()]) {
+        let mint = get_prop(scope, global, "__diting_ctorMint")
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        if let Some(inst) = sel_ctor.new_instance(scope, &[this.into(), mint]) {
             wm_set(scope, wm, this.into(), inst.into());
             rv.set(inst.into());
         }

@@ -1222,3 +1222,36 @@ pub(super) fn find_named_child_frame<'s>(
     }
     None
 }
+
+pub(super) fn compute_iframe_coi(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner_el: Local<'_, v8::Value>,
+    frame_origin: &str,
+) -> bool {
+    let parent_coi =
+        get_prop(scope, global, "crossOriginIsolated").is_some_and(|v| v.boolean_value(scope));
+    if !parent_coi || frame_origin == "null" {
+        return false;
+    }
+    let parent_origin = get_prop(scope, global, "origin")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if parent_origin.is_empty() || frame_origin != parent_origin {
+        return false;
+    }
+    let allow_attr = Local::<v8::Object>::try_from(owner_el)
+        .ok()
+        .and_then(|o| {
+            let ak = v8_str(scope, "allow");
+            call_method(scope, o, "getAttribute", &[ak.into()])
+        })
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_default();
+    !allow_attr.split(';').any(|part| {
+        let mut toks = part.split_ascii_whitespace();
+        toks.next() == Some("cross-origin-isolated") && toks.any(|t| t == "'none'")
+    })
+}

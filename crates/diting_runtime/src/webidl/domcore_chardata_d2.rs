@@ -136,6 +136,7 @@ unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
                 child_opt = next;
                 continue;
             }
+            let mut sibs: Vec<(Local<v8::Object>, String)> = Vec::new();
             let mut sib_opt = next;
             while let Some(sib) = sib_opt {
                 if steps >= MAX_NORMALIZE_STEPS
@@ -152,19 +153,31 @@ unsafe extern "C" fn cb_node_normalize(info: *const FunctionCallbackInfo) {
                 let after = get_prop(scope, sib, "nextSibling")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     .filter(|n| !n.strict_equals(sib.into()) && !n.strict_equals(child.into()));
-                if let Some(sd) = get_prop(scope, sib, "data")
+                let sdata = get_prop(scope, sib, "data")
                     .and_then(|v| v.to_string(scope))
-                    .filter(|s| s.length() > 0)
-                {
-                    let global = scope.get_current_context().global(scope);
-                    let cur_len = get_prop(scope, child, "data")
-                        .and_then(|v| v.to_string(scope))
-                        .map(|s| s.length())
-                        .unwrap_or(0);
-                    replace_character_data_impl(scope, global, child, cur_len, 0, sd);
-                }
-                let _ = call_method(scope, this, "removeChild", &[sib.into()]);
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                sibs.push((sib, sdata));
                 sib_opt = after;
+            }
+            if !sibs.is_empty() {
+                let global = scope.get_current_context().global(scope);
+                let mut cur_len = get_prop(scope, child, "data")
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.length() as u32)
+                    .unwrap_or(0);
+                for (sib, sdata) in sibs {
+                    if !sdata.is_empty() {
+                        let sv = v8_str(scope, &sdata);
+                        replace_character_data_impl(scope, global, child, cur_len as usize, 0, sv);
+                        let sib_idx = super::range_d1n::rng_node_index(scope, global, sib);
+                        super::selection_text_d1n::adjust_ranges_for_normalize_merge(
+                            scope, global, this, child, sib, sib_idx, cur_len,
+                        );
+                        cur_len = cur_len.saturating_add(sdata.encode_utf16().count() as u32);
+                    }
+                    let _ = call_method(scope, this, "removeChild", &[sib.into()]);
+                }
             }
             child_opt = sib_opt;
             continue;
@@ -894,9 +907,23 @@ unsafe extern "C" fn cb_text_split_text(info: *const FunctionCallbackInfo) {
         return;
     };
     let new_w = wrap_node(scope, global, new_nid);
-    if let Some(parent) =
-        get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+    let parent_opt =
+        get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let parent_with_idx = parent_opt.map(|p| {
+        let idx = super::range_d1n::rng_node_index(scope, global, this);
+        (p, idx)
+    });
+    if let Ok(new_obj) = Local::<v8::Object>::try_from(new_w) {
+        super::selection_text_d1n::adjust_ranges_for_split_text(
+            scope,
+            global,
+            this,
+            off as u32,
+            new_obj,
+            parent_with_idx,
+        );
+    }
+    if let Some(parent) = parent_opt {
         let ref_n = get_prop(scope, this, "nextSibling").unwrap_or_else(|| v8::null(scope).into());
         let _ = call_method(scope, parent, "insertBefore", &[new_w, ref_n]);
     }

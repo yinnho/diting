@@ -349,30 +349,34 @@ unsafe extern "C" fn cb_dispatch_trusted_click(info: *const FunctionCallbackInfo
                             }
                         });
                     if let Some(fel) = flip_changed {
-                        let mk = get_prop(tc, global, "__diting_markTrusted")
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-                        if let Some(ev_ctor) = get_prop(tc, global, "Event")
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        {
-                            for ename in ["input", "change"] {
-                                v8::tc_scope!(let tc2, tc);
-                                let ek = v8_str(tc2, ename);
-                                let init = v8::Object::new(tc2);
-                                let t2 = v8::Boolean::new(tc2, true);
-                                set_prop(tc2, init, "bubbles", t2.into());
-                                if let Some(ev) =
-                                    ev_ctor.new_instance(tc2, &[ek.into(), init.into()])
-                                {
-                                    let ev_v: Local<v8::Value> = match mk {
-                                        Some(m) => m
-                                            .call(tc2, global.into(), &[ev.into()])
-                                            .unwrap_or(ev.into()),
-                                        None => ev.into(),
-                                    };
-                                    let _ = call_method(tc2, fel, "dispatchEvent", &[ev_v]);
-                                }
-                                if tc2.has_caught() {
-                                    tc2.reset();
+                        let connected =
+                            get_prop(tc, fel, "isConnected").is_some_and(|v| v.boolean_value(tc));
+                        if connected {
+                            let mk = get_prop(tc, global, "__diting_markTrusted")
+                                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+                            if let Some(ev_ctor) = get_prop(tc, global, "Event")
+                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                            {
+                                for ename in ["input", "change"] {
+                                    v8::tc_scope!(let tc2, tc);
+                                    let ek = v8_str(tc2, ename);
+                                    let init = v8::Object::new(tc2);
+                                    let t2 = v8::Boolean::new(tc2, true);
+                                    set_prop(tc2, init, "bubbles", t2.into());
+                                    if let Some(ev) =
+                                        ev_ctor.new_instance(tc2, &[ek.into(), init.into()])
+                                    {
+                                        let ev_v: Local<v8::Value> = match mk {
+                                            Some(m) => m
+                                                .call(tc2, global.into(), &[ev.into()])
+                                                .unwrap_or(ev.into()),
+                                            None => ev.into(),
+                                        };
+                                        let _ = call_method(tc2, fel, "dispatchEvent", &[ev_v]);
+                                    }
+                                    if tc2.has_caught() {
+                                        tc2.reset();
+                                    }
                                 }
                             }
                         }
@@ -661,6 +665,9 @@ unsafe extern "C" fn cb_commit_pre_click_flip(info: *const FunctionCallbackInfo)
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
     if cur == old {
+        return;
+    }
+    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
         return;
     }
     if let Some(ev_ctor) =

@@ -60,7 +60,9 @@ pub(crate) const S_DISPATCHED: u32 = 13;
 pub(crate) const S_DETAIL: u32 = 14;
 pub(crate) const S_PATH: u32 = 15;
 pub(crate) const S_PATH_DONE: u32 = 16;
-const S_LEN: u32 = 17;
+pub(crate) const S_UNINITIALIZED: u32 = 17;
+pub(crate) const S_WAS_DISPATCHED: u32 = 18;
+const S_LEN: u32 = 19;
 
 /// The private-slot key under which an object carries its event state.
 /// Presence of the slot IS the Event brand (unforgeable: page scripts can
@@ -347,10 +349,30 @@ unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as f64)
-        .unwrap_or(0.0);
+    let now = {
+        let global = scope.get_current_context().global(scope);
+        let pk = s(scope, "performance");
+        let nk = s(scope, "now");
+        global
+            .get(scope, pk.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|p| {
+                p.get(scope, nk.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(|f| {
+                        v8::tc_scope!(let tc, scope);
+                        let res = f.call(tc, p.into(), &[]);
+                        if tc.has_caught() {
+                            tc.reset();
+                            None
+                        } else {
+                            res.and_then(|n| n.number_value(tc))
+                        }
+                    })
+            })
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0)
+    };
     let null: Local<v8::Value> = v8::null(scope).into();
     let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let stamp: Local<v8::Value> = v8::Number::new(scope, now).into();
@@ -377,6 +399,8 @@ unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
     put(scope, st, S_DETAIL, detail);
     put(scope, st, S_PATH, empty_path);
     put(scope, st, S_PATH_DONE, f_false);
+    put(scope, st, S_UNINITIALIZED, f_false);
+    put(scope, st, S_WAS_DISPATCHED, f_false);
     let this = args.this();
     let key = state_key(scope);
     this.set_private(scope, key, st.into());
@@ -588,6 +612,11 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             put(scope, st, S_PREVENTED, f_false);
             put(scope, st, S_STOPPED, f_false);
             put(scope, st, S_IMMEDIATE, f_false);
+            put(scope, st, S_UNINITIALIZED, f_false);
+            put(scope, st, S_TRUSTED, f_false);
+            put(scope, st, S_WAS_DISPATCHED, f_false);
+            let nul: Local<v8::Value> = v8::null(scope).into();
+            put(scope, st, S_TARGET, nul);
         }
         "preventDefault" => {
             let can = flag(scope, st, S_CANCELABLE);
@@ -677,6 +706,8 @@ unsafe extern "C" fn state(info: *const FunctionCallbackInfo) {
         "detail" => S_DETAIL,
         "path" => S_PATH,
         "pathDone" => S_PATH_DONE,
+        "uninitialized" => S_UNINITIALIZED,
+        "wasDispatched" => S_WAS_DISPATCHED,
         _ => return,
     };
     if val.is_undefined() {
@@ -684,6 +715,10 @@ unsafe extern "C" fn state(info: *const FunctionCallbackInfo) {
         rv.set(idx(scope, st, i));
     } else {
         put(scope, st, i, val);
+        if i == S_TRUSTED && val.boolean_value(scope) {
+            let f = b(scope, false);
+            put(scope, st, S_WAS_DISPATCHED, f);
+        }
     }
 }
 

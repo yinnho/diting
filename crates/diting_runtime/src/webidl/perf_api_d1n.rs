@@ -15,7 +15,7 @@ use super::perf_entries_d1n::{
     ST_PERF_NOISE,
 };
 use super::perf_observer_d1n::{parse_measure_args, po_emit, sort_entries_by_start};
-use super::value_families::{build_iface, is_instance_of_global, seal_iface};
+use super::value_families::{build_sub_iface, is_instance_of_global, seal_iface};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
 pub(crate) fn perf_api_external_refs() -> [RawCb; 9] {
@@ -535,6 +535,7 @@ unsafe extern "C" fn cb_perf_ctor(info: *const FunctionCallbackInfo) {
     let timing = v8::Object::new(scope);
     set_prop(scope, timing, "navigationStart", z.into());
     set_prop(scope, timing, "domContentLoadedEventEnd", z.into());
+    set_prop(scope, timing, "loadEventStart", z.into());
     set_prop(scope, timing, "loadEventEnd", z.into());
     set_prop(scope, ps, "_timing", timing.into());
     let nav = v8::Object::new(scope);
@@ -935,9 +936,15 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
         return;
     };
 
-    if let Some((ctor, proto)) =
-        build_iface(scope, global, "Performance", 0, cb_perf_ctor, Some(slot))
-    {
+    if let Some((ctor, proto)) = build_sub_iface(
+        scope,
+        global,
+        "Performance",
+        0,
+        "EventTarget",
+        cb_perf_ctor,
+        Some(slot),
+    ) {
         for (name, op) in [
             ("timeOrigin", 0),
             ("timing", 1),
@@ -1073,6 +1080,8 @@ pub(super) fn create_iframe_performance<'s>(
             get_prop(scope, ps, "_timing").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             set_prop(scope, timing, "navigationStart", to_v.into());
+            set_prop(scope, timing, "loadEventStart", to_v.into());
+            set_prop(scope, timing, "loadEventEnd", to_v.into());
         }
     }
     Some(perf)

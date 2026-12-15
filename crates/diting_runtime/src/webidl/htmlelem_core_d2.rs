@@ -298,11 +298,16 @@ unsafe extern "C" fn cb_html_has_instance(info: *const FunctionCallbackInfo) {
         rv.set_bool(false);
         return;
     };
-    let tag_lc = get_prop(scope, obj, "tagName")
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
-        .unwrap_or_default();
+    let tag_lc = get_prop(scope, obj, "localName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| {
+            get_prop(scope, obj, "tagName")
+                .filter(|v| !v.is_null_or_undefined())
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
+                .unwrap_or_default()
+        });
     let mut matched = false;
     for i in 0..tags_arr.length() {
         if let Some(tv) = tags_arr

@@ -554,6 +554,30 @@ pub(super) fn ensure_worker_ifaces<'s>(
         let k = v8_str(scope, "crypto");
         let _ = wgs_p.define_property(scope, k.into(), &desc);
     }
+    let d_perf_g = v8::Integer::new(scope, 42);
+    let d_perf_s = v8::Integer::new(scope, 43);
+    if let (Some(gf), Some(sf)) = (
+        make_native_fn(
+            scope,
+            super::worker_classic_d1m::cb_worker_proto_get,
+            "get performance",
+            0,
+            Some(d_perf_g.into()),
+        ),
+        make_native_fn(
+            scope,
+            super::worker_classic_d1m::cb_worker_proto_get,
+            "set performance",
+            1,
+            Some(d_perf_s.into()),
+        ),
+    ) {
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let k = v8_str(scope, "performance");
+        let _ = wgs_p.define_property(scope, k.into(), &desc);
+    }
 
     let bag = v8::Object::new(scope);
     set_prop(scope, bag, "WorkerGlobalScope", wgs_c.into());
@@ -647,7 +671,7 @@ pub(super) fn build_worker_surface<'s>(
         set_prop(scope, fallback, "timeOrigin", to_v.into());
         fallback
     };
-    set_prop(scope, surf, "performance", perf.into());
+    stamp_worker_priv_state(scope, surf, "diting#wgs_performance", perf);
 
     let loc_obj =
         get_prop(scope, global, "location").and_then(|v| Local::<v8::Object>::try_from(v).ok());

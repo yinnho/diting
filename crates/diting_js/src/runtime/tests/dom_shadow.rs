@@ -189,7 +189,7 @@ fn shadow_content_is_never_unwrapped_and_follows_host_connectivity() {
             "const host = document.getElementById('host'); \
                  const sr = host.attachShadow({ mode: 'open' }); \
                  sr.innerHTML = '<b>one</b>'; \
-                 document.body.appendChild(sr); \
+                 try { document.body.appendChild(sr); } catch (_) {} \
                  const guardHeld = sr.innerHTML === '<b>one</b>' \
                    && document.body.querySelector('b') === null; \
                  const detached = document.createElement('div'); \

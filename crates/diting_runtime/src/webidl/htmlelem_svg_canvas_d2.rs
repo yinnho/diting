@@ -276,7 +276,7 @@ unsafe extern "C" fn cb_svg_str_refl_set(info: *const FunctionCallbackInfo) {
     let _ = call_method(scope, args.this(), "setAttribute", &[ak, args.get(0)]);
 }
 
-unsafe extern "C" fn cb_svg_a_rellist_get(info: *const FunctionCallbackInfo) {
+pub(super) unsafe extern "C" fn cb_svg_a_rellist_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);

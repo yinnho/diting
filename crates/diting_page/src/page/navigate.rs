@@ -933,6 +933,8 @@ impl Page {
         let doc_rep_ep = join_hdr("reporting-endpoints");
         let doc_rep_to = join_hdr("report-to");
         let sandboxed_origin = super::scripts_security::header_sandboxes_origin(&response.headers);
+        let cross_origin_isolated =
+            super::scripts_security::header_cross_origin_isolated(&response.headers, &response.url);
 
         type StylesheetLinkSpec = (String, Option<String>, Option<String>, Option<String>);
         let (media_vp, media_type, media_overrides) = self.media_eval_environment();
@@ -1221,6 +1223,14 @@ impl Page {
         if !doc_csp_ro.is_empty() {
             if let Some(js) = &self.js {
                 js.set_csp_report_only_headers(doc_csp_ro, doc_rep_ep, doc_rep_to);
+            }
+        }
+        if cross_origin_isolated {
+            if let Some(js) = self.js.as_mut() {
+                let _ = js.execute_script(
+                    "<coi>",
+                    "Object.defineProperty(globalThis,'crossOriginIsolated',{get:function crossOriginIsolated(){if(this!==undefined&&this!==null&&this!==globalThis&&!(this instanceof Window))throw new TypeError('Illegal invocation');return true;},set:undefined,enumerable:true,configurable:true});",
+                );
             }
         }
         if sandboxed_origin {

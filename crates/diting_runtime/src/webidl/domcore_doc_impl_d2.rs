@@ -265,20 +265,44 @@ pub(super) unsafe extern "C" fn cb_doc_create_event(info: *const FunctionCallbac
         return;
     };
     let emp = v8_str(scope, "");
-    if let Some(ev) = ctor.new_instance(scope, &[emp.into()]) {
+    let ev_opt = if cls_name == Some("BeforeUnloadEvent") {
+        let ev_ctor =
+            get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        let proto = get_prop(scope, ctor.into(), "prototype");
+        ev_ctor
+            .and_then(|c| c.new_instance(scope, &[emp.into()]))
+            .inspect(|ev| {
+                if let Some(p) = proto.filter(|v| v.is_object()) {
+                    let _ = ev.set_prototype(scope, p);
+                }
+            })
+    } else {
+        ctor.new_instance(scope, &[emp.into()])
+    };
+    if let Some(ev) = ev_opt {
+        if let Some(st) = crate::native::event::state_of(scope, ev) {
+            let tr = v8::Boolean::new(scope, true);
+            st.set_index(scope, crate::native::event::S_UNINITIALIZED, tr.into());
+        }
         rv.set(ev.into());
     }
 }
 
 pub(super) unsafe extern "C" fn cb_doc_create_range(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    let this = args.this();
     if let Some(rc) =
         get_prop(scope, global, "Range").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         if let Some(r) = rc.new_instance(scope, &[]) {
+            set_prop(scope, r, "_sc", this.into());
+            set_prop(scope, r, "_ec", this.into());
+            super::range_d1n::register_live_range_node(scope, global, r, this.into());
             rv.set(r.into());
         }
     }

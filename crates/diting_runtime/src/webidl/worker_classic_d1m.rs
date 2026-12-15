@@ -543,6 +543,28 @@ pub(super) unsafe extern "C" fn cb_worker_proto_get(info: *const FunctionCallbac
             return;
         };
         rv.set(c);
+        return;
+    }
+    if op == 42 {
+        let pk = priv_key(scope, "diting#wgs_performance");
+        let Some(p) = this.get_private(scope, pk).filter(|v| !v.is_undefined()) else {
+            super::convert::illegal_invocation(scope);
+            return;
+        };
+        rv.set(p);
+        return;
+    }
+    if op == 43 {
+        let pk = priv_key(scope, "diting#wgs_performance");
+        if this.get_private(scope, pk).is_none_or(|v| v.is_undefined()) {
+            super::convert::illegal_invocation(scope);
+            return;
+        }
+        let k = v8_str(scope, "performance");
+        let mut desc = v8::PropertyDescriptor::new_from_value_writable(args.get(0), true);
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let _ = this.define_property(scope, k.into(), &desc);
     }
 }
 

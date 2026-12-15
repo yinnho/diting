@@ -77,18 +77,96 @@ fn sel_in_doc(
     false
 }
 
+fn sel_range_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+) -> Option<(i64, u32, i64, u32, String)> {
+    let r = get_prop(scope, this, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let sc = get_prop(scope, r, "_sc")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|o| super::range_d1n::node_nid(scope, o))
+        .unwrap_or(-1);
+    let so = get_prop(scope, r, "_so")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let ec = get_prop(scope, r, "_ec")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|o| super::range_d1n::node_nid(scope, o))
+        .unwrap_or(-1);
+    let eo = get_prop(scope, r, "_eo")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let dir = get_prop(scope, this, "_direction")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    Some((sc, so, ec, eo, dir))
+}
+
+fn schedule_selectionchange(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+) {
+    let Some(doc) =
+        get_prop(scope, this, "_doc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    if get_prop(scope, doc, "_selChangePending").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, doc, "_selChangePending", tr.into());
+    if let Some(cb) = v8::Function::builder(
+        |scope: &mut v8::PinScope<'_, '_>,
+         args: v8::FunctionCallbackArguments<'_>,
+         _rv: v8::ReturnValue<'_>| {
+            let global = scope.get_current_context().global(scope);
+            let Ok(doc) = Local::<v8::Object>::try_from(args.data()) else {
+                return;
+            };
+            let fl = v8::Boolean::new(scope, false);
+            set_prop(scope, doc, "_selChangePending", fl.into());
+            if let Some(ev_ctor) = get_prop(scope, global, "Event")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let nm = v8_str(scope, "selectionchange");
+                if let Some(ev) = ev_ctor.new_instance(scope, &[nm.into()]) {
+                    if let Some(st) = crate::native::event::state_of(scope, ev) {
+                        let tr = v8::Boolean::new(scope, true);
+                        let _ = st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+                    }
+                    let _ = call_method(scope, doc, "dispatchEvent", &[ev.into()]);
+                }
+            }
+        },
+    )
+    .data(doc.into())
+    .build(scope)
+    {
+        let z = v8::Integer::new(scope, 0);
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+}
+
 fn sel_set_range(
     scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
     sel_raw: Option<Local<'_, v8::Object>>,
     this: Local<'_, v8::Object>,
     r: Local<'_, v8::Value>,
     dir: &str,
 ) {
+    let prev_key = sel_range_key(scope, this);
     set_prop(scope, this, "_range", r);
     let ds = v8_str(scope, dir);
     set_prop(scope, this, "_direction", ds.into());
     if let Some(wm) = sel_raw {
         let _ = call_method(scope, wm, "delete", &[this.into()]);
+    }
+    let next_key = sel_range_key(scope, this);
+    if prev_key != next_key {
+        schedule_selectionchange(scope, global, this);
     }
 }
 
@@ -120,6 +198,16 @@ unsafe extern "C" fn cb_selection_ctor(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
+    let mint = get_prop(scope, global, "__diting_ctorMint");
+    let has_mint = args.is_construct_call()
+        && mint.is_some_and(|m| !m.is_undefined() && args.get(1).strict_equals(m));
+    if !has_mint {
+        throw_type_error(
+            scope,
+            "Failed to construct 'Selection': Illegal constructor",
+        );
+        return;
+    }
     let this = args.this();
     let nl = v8::null(scope);
     let none = v8_str(scope, "none");
@@ -143,6 +231,9 @@ unsafe extern "C" fn cb_selection_getter(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
+    if !matches!(op, 3 | 4) && !sel_chk(scope, global, this) {
+        return;
+    }
     match op {
         0 => {
             let has = get_prop(scope, this, "_range")
@@ -349,11 +440,14 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         .get_index(scope, 1)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(-1);
+    if op >= 2 && !sel_chk(scope, global, this) {
+        return;
+    }
 
     match op {
         0 => {
             let dir = args.get(1).to_rust_string_lossy(scope);
-            sel_set_range(scope, sel_raw, this, args.get(0), &dir);
+            sel_set_range(scope, global, sel_raw, this, args.get(0), &dir);
         }
         1 => {
             let ok = sel_in_doc(scope, this, args.get(0));
@@ -496,7 +590,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             if !sel_in_doc(scope, this, sc) || !sel_in_doc(scope, this, ec) {
                 return;
             }
-            sel_set_range(scope, sel_raw, this, r.into(), "none");
+            sel_set_range(scope, global, sel_raw, this, r.into(), "none");
         }
         5 => {
             // removeRange(range)
@@ -515,7 +609,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let cur = get_prop(scope, this, "_range");
             if cur.map(|c| c.strict_equals(r_val)).unwrap_or(false) {
                 let nl = v8::null(scope);
-                sel_set_range(scope, sel_raw, this, nl.into(), "none");
+                sel_set_range(scope, global, sel_raw, this, nl.into(), "none");
             } else {
                 throw_dom_exception(scope, "The range was not found.", "NotFoundError");
             }
@@ -523,7 +617,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
         6 | 7 => {
             // removeAllRanges / empty
             let nl = v8::null(scope);
-            sel_set_range(scope, sel_raw, this, nl.into(), "none");
+            sel_set_range(scope, global, sel_raw, this, nl.into(), "none");
         }
         8 | 9 => {
             // collapse / setPosition
@@ -555,7 +649,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             };
             let Some(node) = node_opt else {
                 let nl = v8::null(scope);
-                sel_set_range(scope, sel_raw, this, nl.into(), "none");
+                sel_set_range(scope, global, sel_raw, this, nl.into(), "none");
                 return;
             };
             if node_type(scope, node) == 10 {
@@ -583,7 +677,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let ov = v8::Integer::new_from_unsigned(scope, offset);
             let _ = call_method(scope, r, "setStart", &[node.into(), ov.into()]);
             let _ = call_method(scope, r, "setEnd", &[node.into(), ov.into()]);
-            sel_set_range(scope, sel_raw, this, r.into(), "none");
+            sel_set_range(scope, global, sel_raw, this, r.into(), "none");
         }
         10 | 11 => {
             // collapseToStart / collapseToEnd
@@ -613,7 +707,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             if let (Some(c), Some(o)) = (get_prop(scope, cur, ck), get_prop(scope, cur, ok)) {
                 let _ = call_method(scope, r, "setStart", &[c, o]);
                 let _ = call_method(scope, r, "setEnd", &[c, o]);
-                sel_set_range(scope, sel_raw, this, r.into(), "none");
+                sel_set_range(scope, global, sel_raw, this, r.into(), "none");
             }
         }
         12 => {
@@ -671,17 +765,17 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             if rng_root_nid(scope, global, node) != rng_root_nid(scope, global, an) {
                 let _ = call_method(scope, r, "setStart", &[node.into(), ov.into()]);
                 let _ = call_method(scope, r, "setEnd", &[node.into(), ov.into()]);
-                sel_set_range(scope, sel_raw, this, r.into(), "forwards");
+                sel_set_range(scope, global, sel_raw, this, r.into(), "forwards");
                 return;
             }
             if rng_cmp(scope, global, an, ao, node, offset) <= 0 {
                 let _ = call_method(scope, r, "setStart", &[an_v, ao_v]);
                 let _ = call_method(scope, r, "setEnd", &[node.into(), ov.into()]);
-                sel_set_range(scope, sel_raw, this, r.into(), "forwards");
+                sel_set_range(scope, global, sel_raw, this, r.into(), "forwards");
             } else {
                 let _ = call_method(scope, r, "setStart", &[node.into(), ov.into()]);
                 let _ = call_method(scope, r, "setEnd", &[an_v, ao_v]);
-                sel_set_range(scope, sel_raw, this, r.into(), "backwards");
+                sel_set_range(scope, global, sel_raw, this, r.into(), "backwards");
             }
         }
         13 => {
@@ -717,7 +811,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             }
             if !sel_in_doc(scope, this, an_v) || !sel_in_doc(scope, this, fn_v) {
                 let nl = v8::null(scope);
-                sel_set_range(scope, sel_raw, this, nl.into(), "none");
+                sel_set_range(scope, global, sel_raw, this, nl.into(), "none");
                 return;
             }
             let Some(rc) = get_prop(scope, global, "Range")
@@ -733,11 +827,11 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             if rng_cmp(scope, global, an, ao, fn_obj, fo) <= 0 {
                 let _ = call_method(scope, r, "setStart", &[an_v, ao_v.into()]);
                 let _ = call_method(scope, r, "setEnd", &[fn_v, fo_v.into()]);
-                sel_set_range(scope, sel_raw, this, r.into(), "forwards");
+                sel_set_range(scope, global, sel_raw, this, r.into(), "forwards");
             } else {
                 let _ = call_method(scope, r, "setStart", &[fn_v, fo_v.into()]);
                 let _ = call_method(scope, r, "setEnd", &[an_v, ao_v.into()]);
-                sel_set_range(scope, sel_raw, this, r.into(), "backwards");
+                sel_set_range(scope, global, sel_raw, this, r.into(), "backwards");
             }
             if rng_root_nid(scope, global, an) != rng_root_nid(scope, global, fn_obj) {
                 if let Some(wm) = sel_raw {
@@ -751,7 +845,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             }
         }
         14 => {
-            // selectAllChildren(node)
+            // selectAllChildren(node) — W3C Selection spec uses childNodes.length (0 for CharacterData).
             const PRE: &str = "Failed to execute 'selectAllChildren' on 'Selection'";
             let Some(node) = super::convert::req_node_arg(scope, global, &args, PRE) else {
                 return;
@@ -768,7 +862,11 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             if !sel_in_doc(scope, this, node_v) {
                 return;
             }
-            let len = rng_node_length(scope, node);
+            let len = get_prop(scope, node, "childNodes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|cn| get_prop(scope, cn, "length"))
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
             let Some(rc) = get_prop(scope, global, "Range")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             else {
@@ -781,7 +879,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let lv = v8::Integer::new_from_unsigned(scope, len);
             let _ = call_method(scope, r, "setStart", &[node_v, z.into()]);
             let _ = call_method(scope, r, "setEnd", &[node_v, lv.into()]);
-            sel_set_range(scope, sel_raw, this, r.into(), "forwards");
+            sel_set_range(scope, global, sel_raw, this, r.into(), "forwards");
         }
         15 => {
             // containsNode(node, allowPartial)
@@ -935,26 +1033,12 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let alter_lc = alter.to_ascii_lowercase();
             let dir_lc = dir.to_ascii_lowercase();
             let gran_lc = gran.to_ascii_lowercase();
-            if matches!(alter_lc.as_str(), "move" | "extend") && gran_lc == "character" {
-                let step: i64 = match dir_lc.as_str() {
-                    "forward" | "right" => 1,
-                    "backward" | "left" => -1,
-                    _ => 0,
-                };
-                if step != 0 {
-                    if let Some((fn_v, fo_v)) = sel_anchor_or_focus(scope, this, true) {
-                        if let Ok(fn_obj) = Local::<v8::Object>::try_from(fn_v) {
-                            let cur_off = fo_v.uint32_value(scope).unwrap_or(0) as i64;
-                            let max_off = rng_node_length(scope, fn_obj) as i64;
-                            let next_off = (cur_off + step).clamp(0, max_off) as u32;
-                            let ov = v8::Integer::new_from_unsigned(scope, next_off);
-                            if alter_lc == "move" {
-                                let _ = call_method(scope, this, "collapse", &[fn_v, ov.into()]);
-                            } else {
-                                let _ = call_method(scope, this, "extend", &[fn_v, ov.into()]);
-                            }
-                        }
-                    }
+            if let Some((fn_v, fo_v)) = sel_anchor_or_focus(scope, this, true) {
+                if let Ok(fn_obj) = Local::<v8::Object>::try_from(fn_v) {
+                    let cur_off = fo_v.uint32_value(scope).unwrap_or(0);
+                    super::selection_text_d1n::sel_modify_impl(
+                        scope, global, this, fn_obj, cur_off, &alter_lc, &dir_lc, &gran_lc,
+                    );
                 }
             }
         }
@@ -978,7 +1062,9 @@ fn selection_for<'s>(
     if let Some(ctor) =
         get_prop(scope, global, "Selection").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        if let Some(inst) = ctor.new_instance(scope, &[doc.into()]) {
+        let mint = get_prop(scope, global, "__diting_ctorMint")
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        if let Some(inst) = ctor.new_instance(scope, &[doc.into(), mint]) {
             set_prop(scope, doc, "_selection", inst.into());
             return inst.into();
         }
@@ -1044,7 +1130,7 @@ pub fn install_range_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         return;
     };
 
-    if let Some((ctor, proto)) = build_iface(scope, global, "Selection", 1, cb_selection_ctor, None)
+    if let Some((ctor, proto)) = build_iface(scope, global, "Selection", 0, cb_selection_ctor, None)
     {
         for (name, op) in [
             ("rangeCount", 0),
@@ -1168,14 +1254,28 @@ pub(super) unsafe extern "C" fn cb_static_range_ctor(info: *const FunctionCallba
         );
         return;
     }
-    let so = init
-        .and_then(|io| get_prop(scope, io, "startOffset"))
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let eo = init
-        .and_then(|io| get_prop(scope, io, "endOffset"))
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
+    let pre = "Failed to construct 'StaticRange'";
+    let read_req_offset = |sc: &mut v8::PinScope<'_, '_>, name: &str| -> Option<u32> {
+        let v = init
+            .and_then(|io| get_prop(sc, io, name))
+            .unwrap_or_else(|| v8::undefined(sc).into());
+        if v.is_undefined() {
+            super::convert::throw_type_error(
+                sc,
+                &format!(
+                    "{pre}: Failed to read the '{name}' property from 'StaticRangeInit': Required member is undefined."
+                ),
+            );
+            return None;
+        }
+        super::convert::unsigned_long(sc, v, pre).map(|n| n as u32)
+    };
+    let Some(so) = read_req_offset(scope, "startOffset") else {
+        return;
+    };
+    let Some(eo) = read_req_offset(scope, "endOffset") else {
+        return;
+    };
     let this = args.this();
     let so_v = v8::Integer::new_from_unsigned(scope, so);
     let eo_v = v8::Integer::new_from_unsigned(scope, eo);
@@ -1185,4 +1285,163 @@ pub(super) unsafe extern "C" fn cb_static_range_ctor(info: *const FunctionCallba
     set_prop(scope, this, "_eo", eo_v.into());
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
+}
+
+fn is_rtl_codeunit(u: u16) -> bool {
+    matches!(u, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
+}
+
+fn is_ltr_codeunit(u: u16) -> bool {
+    matches!(
+        u,
+        0x0041..=0x005A
+            | 0x0061..=0x007A
+            | 0x00C0..=0x02AF
+            | 0x0370..=0x058F
+            | 0x0900..=0x1FFF
+            | 0x2C00..=0xD7FF
+    )
+}
+
+pub(super) fn paragraph_is_rtl(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+    units: &[u16],
+) -> bool {
+    let mut cur = Some(node);
+    for _ in 0..64 {
+        let Some(c) = cur else {
+            break;
+        };
+        if super::range_d1n::node_type(scope, c) == 1 {
+            if let Some(d) = get_prop(scope, c, "dir")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            {
+                match d.as_str() {
+                    "rtl" => return true,
+                    "ltr" => return false,
+                    "auto" => {
+                        for &u in units {
+                            if is_rtl_codeunit(u) {
+                                return true;
+                            }
+                            if is_ltr_codeunit(u) {
+                                return false;
+                            }
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cur = get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    false
+}
+
+/// Visual character step (`go_right = true` for `"right"`, `false` for `"left"`)
+/// within a single UTF-16 text buffer using simplified UAX #9 run reordering.
+pub(super) fn bidi_visual_char_step(
+    units: &[u16],
+    cur_off: u32,
+    go_right: bool,
+    base_rtl: bool,
+) -> Option<u32> {
+    let n = units.len();
+    if n == 0 {
+        return None;
+    }
+    let has_rtl = units.iter().any(|&u| is_rtl_codeunit(u));
+    if !has_rtl {
+        return if go_right {
+            (cur_off < n as u32).then_some(cur_off + 1)
+        } else {
+            (cur_off > 0).then_some(cur_off - 1)
+        };
+    }
+    let mut char_rtl = vec![base_rtl; n];
+    let strong: Vec<Option<bool>> = units
+        .iter()
+        .map(|&u| {
+            if is_rtl_codeunit(u) {
+                Some(true)
+            } else if is_ltr_codeunit(u) {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for i in 0..n {
+        if let Some(r) = strong[i] {
+            char_rtl[i] = r;
+        } else {
+            let prev = (0..i).rev().find_map(|j| strong[j]);
+            let next = ((i + 1)..n).find_map(|j| strong[j]);
+            char_rtl[i] = match (prev, next) {
+                (Some(p), Some(nx)) if p == nx => p,
+                _ => base_rtl,
+            };
+        }
+    }
+    let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let r = char_rtl[i];
+        let s = i;
+        while i < n && char_rtl[i] == r {
+            i += 1;
+        }
+        runs.push((s, i, r));
+    }
+    if base_rtl {
+        runs.reverse();
+    }
+    let mut vis: Vec<(u32, u32)> = Vec::with_capacity(n);
+    for (s, e, is_rtl) in runs {
+        if is_rtl {
+            for idx in (s..e).rev() {
+                vis.push(((idx + 1) as u32, idx as u32));
+            }
+        } else {
+            for idx in s..e {
+                vis.push((idx as u32, (idx + 1) as u32));
+            }
+        }
+    }
+    let mut pos: Option<usize> = None;
+    for k in 0..=n {
+        let left_match = k > 0 && vis[k - 1].1 == cur_off;
+        let right_match = k < n && vis[k].0 == cur_off;
+        if left_match && right_match {
+            pos = Some(k);
+            break;
+        }
+    }
+    if pos.is_none() {
+        for k in 0..=n {
+            if (go_right && k < n && vis[k].0 == cur_off)
+                || (!go_right && k > 0 && vis[k - 1].1 == cur_off)
+            {
+                pos = Some(k);
+                break;
+            }
+        }
+    }
+    if pos.is_none() {
+        for k in 0..=n {
+            if (k > 0 && vis[k - 1].1 == cur_off) || (k < n && vis[k].0 == cur_off) {
+                pos = Some(k);
+                break;
+            }
+        }
+    }
+    let k = pos?;
+    if go_right {
+        (k < n).then(|| vis[k].1)
+    } else {
+        (k > 0).then(|| vis[k - 1].0)
+    }
 }

@@ -337,6 +337,105 @@ pub(crate) fn retarget_value_for_event<'s>(
     retarget_for_current(scope, vo, ct).into()
 }
 
+pub(crate) fn is_in_shadow_tree<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'s, v8::Object>,
+) -> bool {
+    let nt = get_prop(scope, obj, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt == 0 {
+        return false;
+    }
+    let global = scope.get_current_context().global(scope);
+    let root = tree_scope_root_obj(scope, global, obj);
+    shadow_host_of_obj(scope, global, root).is_some()
+}
+
+pub(crate) fn is_default_passive_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: Local<'_, v8::Object>,
+    ty_str: &str,
+) -> bool {
+    if !matches!(ty_str, "touchstart" | "touchmove" | "wheel" | "mousewheel") {
+        return false;
+    }
+    let global = scope.get_current_context().global(scope);
+    if target.strict_equals(global.into()) {
+        return true;
+    }
+    let fe_k = v8_str(scope, "frameElement");
+    let u_k = v8_str(scope, "_url");
+    if target.has_own_property(scope, fe_k.into()) == Some(true)
+        && target.has_own_property(scope, u_k.into()) == Some(true)
+    {
+        return true;
+    }
+    let nt = get_prop(scope, target, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt == 9 {
+        return true;
+    }
+    if nt == 1 {
+        let doc_opt = get_prop(scope, target, "ownerDocument")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, global, "document")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            });
+        if let Some(doc) = doc_opt {
+            if get_prop(scope, doc, "documentElement")
+                .is_some_and(|de| de.strict_equals(target.into()))
+                || get_prop(scope, doc, "body").is_some_and(|b| b.strict_equals(target.into()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn set_event_related_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    ev_obj: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    let global = scope.get_current_context().global(scope);
+    if let Some(s) = get_prop(scope, global, "_evx")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|wm| wm_get(scope, wm, ev_obj.into()))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let rk = v8_str(scope, "relatedTarget");
+        if s.has_own_property(scope, rk.into()) == Some(true) {
+            let _ = s.set(scope, rk.into(), val);
+        }
+    }
+    super::uievent_api::set_internal_uievent_related_target(scope, global, ev_obj, val);
+}
+
+pub(crate) fn pre_dispatch_retarget_related<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ev_obj: Local<'_, v8::Object>,
+    target: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let global = scope.get_current_context().global(scope);
+    let rel_from_evx = get_prop(scope, global, "_evx")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|wm| wm_get(scope, wm, ev_obj.into()))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|s| get_prop(scope, s, "relatedTarget"))
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let rel_obj = rel_from_evx
+        .or_else(|| super::uievent_api::internal_uievent_related_target(scope, global, ev_obj))?;
+    if !is_in_shadow_tree(scope, rel_obj) {
+        return None;
+    }
+    Some(retarget_for_current(scope, rel_obj, target))
+}
+
 pub(crate) fn should_suppress_related_target_at<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ev_obj: Local<'_, v8::Object>,
@@ -849,12 +948,15 @@ unsafe extern "C" fn cb_eh_act_post(info: *const FunctionCallbackInfo) {
     let ty = get_prop(scope, ev, "type")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if target.strict_equals(global.into()) {
+    let is_doc_dcl = ty == "DOMContentLoaded"
+        && get_prop(scope, global, "document").is_some_and(|d| target.strict_equals(d));
+    if target.strict_equals(global.into()) || is_doc_dcl {
         if ty == "DOMContentLoaded"
             && super::perf_api_d1n::take_lifecycle_flag(scope, global, "_pendingDclLifecycle")
         {
             super::perf_api_d1n::stamp_page_lifecycle_timing(scope, global, "dcl-end");
-        } else if ty == "load"
+        } else if target.strict_equals(global.into())
+            && ty == "load"
             && super::perf_api_d1n::take_lifecycle_flag(scope, global, "_pendingPageLoadLifecycle")
         {
             // Microtasks queued inside `load` handlers must still see

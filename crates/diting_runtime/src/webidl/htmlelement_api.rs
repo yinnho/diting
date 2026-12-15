@@ -213,23 +213,31 @@ pub(super) unsafe extern "C" fn cb_const_get(info: *const FunctionCallbackInfo) 
     let v: Local<v8::Value> = match tag {
         0 => {
             let this = args.this();
-            let k = v8::String::new(scope, "_pfx").unwrap();
+            let pk_s = v8::String::new(scope, "diting::elPfx").unwrap();
+            let pfx_pk = v8::Private::for_api(scope, Some(pk_s));
             if let Some(pv) = this
-                .get(scope, k.into())
-                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .get_private(scope, pfx_pk)
+                .filter(|v| !v.is_undefined())
             {
                 pv
             } else {
-                let tk = v8::String::new(scope, "tagName").unwrap();
-                this.get(scope, tk.into())
-                    .filter(|v| v.is_string())
-                    .and_then(|v| {
-                        let s = v.to_rust_string_lossy(scope);
-                        s.split_once(':').map(|(p, _)| p.to_string())
-                    })
-                    .filter(|p| !p.is_empty())
-                    .map(|p| v8::String::new(scope, &p).unwrap().into())
-                    .unwrap_or_else(|| v8::null(scope).into())
+                let k = v8::String::new(scope, "_pfx").unwrap();
+                match this.get(scope, k.into()) {
+                    Some(pv) if pv.is_null() => pv,
+                    Some(pv) if pv.is_string() && pv.boolean_value(scope) => pv,
+                    _ => {
+                        let tk = v8::String::new(scope, "tagName").unwrap();
+                        this.get(scope, tk.into())
+                            .filter(|v| v.is_string())
+                            .and_then(|v| {
+                                let s = v.to_rust_string_lossy(scope);
+                                s.split_once(':').map(|(p, _)| p.to_string())
+                            })
+                            .filter(|p| !p.is_empty())
+                            .map(|p| v8::String::new(scope, &p).unwrap().into())
+                            .unwrap_or_else(|| v8::null(scope).into())
+                    }
+                }
             }
         }
         1 => v8::Integer::new(scope, 0).into(),
@@ -888,7 +896,7 @@ pub(super) unsafe extern "C" fn cb_ht_set(info: *const FunctionCallbackInfo) {
             };
             if is_html_parent {
                 let global = scope.get_current_context().global(scope);
-                super::domcore_elem_query_d2::replace_html_child_outer_html(scope, global, el, sv);
+                replace_html_child_outer_html(scope, global, el, sv);
                 return;
             }
             let pos = v8::String::new(scope, "beforebegin").unwrap();
@@ -989,34 +997,99 @@ pub(super) unsafe extern "C" fn cb_ht_call(info: *const FunctionCallbackInfo) {
             }
             let node = args.get(0);
             let ntk = v8::String::new(scope, "nodeType").unwrap();
-            let valid_node = Local::<v8::Object>::try_from(node)
+            let node_type = Local::<v8::Object>::try_from(node)
                 .ok()
                 .and_then(|o| o.get(scope, ntk.into()))
-                .map(|t| t.is_number())
-                .unwrap_or(false);
-            if !valid_node {
+                .and_then(|t| t.int32_value(scope));
+            let Some(nt) = node_type else {
                 fail(scope, "parameter 1 is not of type 'Node'.", Some(&ctx));
                 return;
-            }
+            };
             let node_obj = Local::<v8::Object>::try_from(node).unwrap();
-            let pk = v8::String::new(scope, "parentNode").unwrap();
-            let node_parent = node_obj.get(scope, pk.into());
-            let same_parent = node_parent
-                .map(|p| p.strict_equals(el.into()))
-                .unwrap_or(false);
-            if !same_parent {
-                throw_dom_exception(
-                    scope,
-                    &format!("{ctx}: State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy."),
-                    "HierarchyRequestError",
-                );
+            let ref_arg = args.get(1);
+            let ref_obj: Option<Local<v8::Object>> = if ref_arg.is_null_or_undefined() {
+                None
+            } else {
+                let ref_nt = Local::<v8::Object>::try_from(ref_arg)
+                    .ok()
+                    .and_then(|o| o.get(scope, ntk.into()))
+                    .and_then(|t| t.int32_value(scope));
+                if ref_nt.is_none() {
+                    fail(scope, "parameter 2 is not of type 'Node'.", Some(&ctx));
+                    return;
+                }
+                Some(Local::<v8::Object>::try_from(ref_arg).unwrap())
+            };
+            let invalid_msg = format!(
+                "{ctx}: State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy."
+            );
+            // Node must be an Element or CharacterData (1, 3, 4, 7, 8).
+            if !matches!(nt, 1 | 3 | 4 | 7 | 8) {
+                throw_dom_exception(scope, &invalid_msg, "HierarchyRequestError");
                 return;
             }
-            let ref_arg = args.get(1);
-            if !ref_arg.is_null_or_undefined() {
-                let ref_ok = Local::<v8::Object>::try_from(ref_arg)
-                    .ok()
-                    .and_then(|o| o.get(scope, pk.into()))
+            let pk = v8::String::new(scope, "parentNode").unwrap();
+            let has_parent = node_obj
+                .get(scope, pk.into())
+                .is_some_and(|p| p.is_object() && !p.is_null());
+            if !has_parent {
+                throw_dom_exception(scope, &invalid_msg, "HierarchyRequestError");
+                return;
+            }
+            // Same shadow-including root (`getRootNode({ composed: true })`).
+            let opts = v8::Object::new(scope);
+            let ck = v8::String::new(scope, "composed").unwrap();
+            let tr = v8::Boolean::new(scope, true);
+            opts.set(scope, ck.into(), tr.into());
+            let node_root = call_m(scope, node_obj, "getRootNode", &[opts.into()]);
+            let el_root = call_m(scope, el, "getRootNode", &[opts.into()]);
+            let same_root = match (node_root, el_root) {
+                (Some(nr), Some(er)) => nr.strict_equals(er),
+                _ => false,
+            };
+            if !same_root {
+                throw_dom_exception(scope, &invalid_msg, "HierarchyRequestError");
+                return;
+            }
+            // Reject host-including inclusive ancestor.
+            let mut anc = Some(el);
+            let hk = v8::String::new(scope, "host").unwrap();
+            for _ in 0..4096 {
+                let Some(cur) = anc else {
+                    break;
+                };
+                if cur.strict_equals(node) {
+                    throw_dom_exception(scope, &invalid_msg, "HierarchyRequestError");
+                    return;
+                }
+                let next = cur
+                    .get(scope, pk.into())
+                    .filter(|p| p.is_object() && !p.is_null())
+                    .or_else(|| {
+                        cur.get(scope, hk.into())
+                            .filter(|h| h.is_object() && !h.is_null())
+                    })
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                anc = next.filter(|n| !n.strict_equals(cur.into()));
+            }
+            let global = scope.get_current_context().global(scope);
+            if tag == 5
+                && !super::domcore_node_tree_d2::check_pre_insert_valid(
+                    scope,
+                    global,
+                    el,
+                    node_obj,
+                    ref_obj,
+                    false,
+                    false,
+                    "moveBefore",
+                )
+            {
+                return;
+            }
+            if let Some(ro) = ref_obj {
+                let ref_ok = ro
+                    .get(scope, pk.into())
                     .map(|p| p.strict_equals(el.into()))
                     .unwrap_or(false);
                 if !ref_ok {
@@ -1028,14 +1101,9 @@ pub(super) unsafe extern "C" fn cb_ht_call(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            let ref_val: Local<v8::Value> = if ref_arg.is_undefined() {
-                v8::null(scope).into()
-            } else {
-                ref_arg
-            };
-            if let Some(res) = call_m(scope, el, "insertBefore", &[node, ref_val]) {
-                rv.set(res);
-            }
+            let _ = super::domcore_node_tree_d2::perform_atomic_move_before(
+                scope, global, el, node_obj, ref_obj,
+            );
         }
         7 => {
             let msg = v8::String::new(scope, "Permissions check failed").unwrap();
@@ -1075,4 +1143,68 @@ pub(super) unsafe extern "C" fn cb_ht_call(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
+}
+
+fn replace_html_child_outer_html(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    html_js: Local<'_, v8::String>,
+) {
+    let Some(ops) = super::domcore_node_d2::ops_obj(scope, global) else {
+        return;
+    };
+    let this_nid = super::domcore_node_d2::nid_val(scope, el);
+    let Some(ref_id) = this_nid.int32_value(scope) else {
+        return;
+    };
+    let parent_nid_i32 = call_m(scope, ops, "op_parent_node", &[this_nid])
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    if parent_nid_i32 < 0 {
+        return;
+    }
+    let tv = v8::String::new(scope, "html").unwrap();
+    let xhtml_ns = v8::String::new(scope, "http://www.w3.org/1999/xhtml").unwrap();
+    let Some(eid) = call_m(
+        scope,
+        ops,
+        "op_create_element",
+        &[tv.into(), xhtml_ns.into()],
+    )
+    .and_then(|v| v.int32_value(scope))
+    .filter(|&id| id >= 0) else {
+        return;
+    };
+    let holder_nid_v: Local<v8::Value> = v8::Integer::new(scope, eid).into();
+    let sih = v8::String::new(scope, "set_inner_html").unwrap();
+    if super::blob_form_d1e::call_global(
+        scope,
+        global,
+        "_dom",
+        &[sih.into(), holder_nid_v, html_js.into()],
+    )
+    .is_none()
+    {
+        return;
+    }
+    if let Some(child_ids_arr) = call_m(scope, ops, "op_child_nodes", &[holder_nid_v])
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
+        for i in 0..child_ids_arr.length() {
+            if let Some(cid) = child_ids_arr.get_index(scope, i) {
+                if !super::domcore_elem_query_d2::insert_adj_node_native(
+                    scope,
+                    global,
+                    p_nid_v,
+                    Some(ref_id),
+                    cid,
+                ) {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = call_m(scope, el, "remove", &[]);
 }

@@ -1324,8 +1324,7 @@ impl Page {
             let dcl_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
             let _ = js.execute_script("<dcl-events>",
                 "globalThis.__documentReadyState__ = 'interactive';\n\
-                 try { document.dispatchEvent(new Event('DOMContentLoaded', {bubbles:false,cancelable:false})); } catch(e) {}\n\
-                 try { window.dispatchEvent(new Event('DOMContentLoaded', {bubbles:false,cancelable:false})); } catch(e) {}");
+                 try { var __dcl = new Event('DOMContentLoaded', {bubbles:true,cancelable:false}); if (typeof __diting_markTrusted === 'function') __diting_markTrusted(__dcl); document.dispatchEvent(__dcl); } catch(e) {}");
             js.disarm_watchdog(dcl_wd);
         }
 
@@ -1357,7 +1356,7 @@ impl Page {
                 let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
                 let _ = js.execute_script("<load-events>",
                     "globalThis.__documentReadyState__ = 'complete';\n\
-                     try { window.dispatchEvent(new Event('load', {bubbles:false,cancelable:false})); } catch(e) {}");
+                     try { var __ld = new Event('load', {bubbles:false,cancelable:false}); if (typeof __diting_markTrusted === 'function') __diting_markTrusted(__ld); window.dispatchEvent(__ld); } catch(e) {}");
                 js.disarm_watchdog(load_wd);
             }
 

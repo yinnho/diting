@@ -242,6 +242,64 @@ pub(crate) fn svg_throw_dom(scope: &mut v8::PinScope<'_, '_>, msg: &str, name: &
     scope.throw_exception(ex);
 }
 
+pub(crate) fn throw_dom_in_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    receiver: Local<'_, v8::Object>,
+    msg: &str,
+    name: &str,
+) {
+    let win = get_prop(scope, receiver, "_win")
+        .or_else(|| {
+            get_prop(scope, receiver, "ownerDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| {
+                    get_prop(scope, d, "_win").or_else(|| get_prop(scope, d, "defaultView"))
+                })
+        })
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let Some(w) = win {
+        if let Some(ctor) =
+            get_prop(scope, w, "DOMException").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let mv = v8_str(scope, msg);
+            let nv = v8_str(scope, name);
+            if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
+                scope.throw_exception(ex.into());
+                return;
+            }
+        }
+    }
+    svg_throw_dom(scope, msg, name);
+}
+
+pub(crate) fn throw_type_in_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    receiver: Local<'_, v8::Object>,
+    msg: &str,
+) {
+    let win = get_prop(scope, receiver, "_win")
+        .or_else(|| {
+            get_prop(scope, receiver, "ownerDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| {
+                    get_prop(scope, d, "_win").or_else(|| get_prop(scope, d, "defaultView"))
+                })
+        })
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let Some(w) = win {
+        if let Some(ctor) =
+            get_prop(scope, w, "TypeError").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let mv = v8_str(scope, msg);
+            if let Some(ex) = ctor.new_instance(scope, &[mv.into()]) {
+                scope.throw_exception(ex.into());
+                return;
+            }
+        }
+    }
+    svg_throw_type(scope, msg);
+}
+
 pub(crate) fn svg_throw_type(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     let m = v8_str(scope, msg);
     let ex = v8::Exception::type_error(scope, m);

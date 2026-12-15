@@ -163,6 +163,41 @@ fn is_invalid_nid(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> 
     }
 }
 
+fn maybe_attach_mathml_a_rellist(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    nid: Local<'_, v8::Value>,
+) {
+    let Some(ops) =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let ns_s = call_method(scope, ops, "op_namespace_uri", &[nid])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if ns_s != "http://www.w3.org/1998/Math/MathML" {
+        return;
+    }
+    let tag_s = call_method(scope, ops, "op_raw_tag_name", &[nid])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let ln = tag_s.split_once(':').map(|(_, r)| r).unwrap_or(&tag_s);
+    if ln == "a" {
+        super::svg_values_d1q::svg_dacc(
+            scope,
+            el,
+            "relList",
+            super::htmlelem_svg_canvas_d2::cb_svg_a_rellist_get,
+            None,
+            None,
+        );
+    }
+}
+
 fn maybe_proxy_form<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -223,8 +258,10 @@ fn wrap_impl<'s>(
                 .unwrap_or_else(|| v8::undefined(scope).into());
             let ctor_v = element_class_for_impl(scope, global, state, nid);
             if let Ok(ctor) = Local::<v8::Function>::try_from(ctor_v) {
-                ctor.new_instance(scope, &[mint, nid])
-                    .map(|el| maybe_proxy_form(scope, global, ctor_v, el))
+                ctor.new_instance(scope, &[mint, nid]).map(|el| {
+                    maybe_attach_mathml_a_rellist(scope, global, el, nid);
+                    maybe_proxy_form(scope, global, ctor_v, el)
+                })
             } else {
                 None
             }
@@ -451,6 +488,13 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         }
         .unwrap_or_else(|| {
+            if lower_s.bytes().any(|b| b.is_ascii_uppercase()) {
+                if let Some(unk) = get_prop(scope, global, "HTMLUnknownElement")
+                    .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+                {
+                    return unk;
+                }
+            }
             get_prop(scope, global, "__diting_domNative")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .and_then(|dn| get_prop(scope, dn, "HTMLElement"))
@@ -476,6 +520,9 @@ unsafe extern "C" fn cb_wrap_el(info: *const FunctionCallbackInfo) {
     let Some(el) = ctor.new_instance(scope, &[mint, nid]) else {
         return;
     };
+    if maybe_form {
+        maybe_attach_mathml_a_rellist(scope, global, el, nid);
+    }
     let n = if maybe_form {
         maybe_proxy_form(scope, global, ctor_v, el)
     } else {

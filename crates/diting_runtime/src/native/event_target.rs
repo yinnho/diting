@@ -328,7 +328,7 @@ pub(super) fn flag<'a>(
 /// Parsed addEventListener / removeEventListener options.
 struct Opts<'a> {
     capture: bool,
-    passive: bool,
+    passive: Option<bool>,
     once: bool,
     signal: Option<Local<'a, v8::Value>>,
 }
@@ -343,7 +343,7 @@ fn parse_options<'a>(
 ) -> Option<Opts<'a>> {
     let mut o = Opts {
         capture: false,
-        passive: false,
+        passive: None,
         once: false,
         signal: None,
     };
@@ -358,7 +358,10 @@ fn parse_options<'a>(
         o.capture = get(scope, "capture")?.boolean_value(scope);
         if want_signal {
             o.once = get(scope, "once")?.boolean_value(scope);
-            o.passive = get(scope, "passive")?.boolean_value(scope);
+            let pv = get(scope, "passive")?;
+            if !pv.is_undefined() {
+                o.passive = Some(pv.boolean_value(scope));
+            }
             let sig = get(scope, "signal")?;
             if !sig.is_undefined() {
                 if Local::<v8::Object>::try_from(sig).is_err() {
@@ -416,7 +419,7 @@ fn add_entry<'a>(
     let world: Local<'a, v8::Value> = v8::Integer::new(scope, iso_world).into();
     let (cap, pas, onc, rem, inc, on_p) = (
         b(scope, o.capture),
-        b(scope, o.passive),
+        b(scope, o.passive.unwrap_or(false)),
         b(scope, o.once),
         b(scope, false),
         current_incumbent(scope),
@@ -538,13 +541,19 @@ unsafe extern "C" fn add(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let Some(o) = parse_options(scope, args.get(2), prefix, true) else {
+    let Some(mut o) = parse_options(scope, args.get(2), prefix, true) else {
         return;
     };
     if cb.is_null() || cb.is_undefined() {
         return;
     } // EventListener? - inert registration
-      // already-aborted signal: do not register
+    if o.passive.is_none() {
+        let ty_s = ty.to_rust_string_lossy(scope);
+        if crate::webidl::event_hooks_d1j::is_default_passive_target(scope, target, &ty_s) {
+            o.passive = Some(true);
+        }
+    }
+    // already-aborted signal: do not register
     if let Some(sig) = o.signal {
         if let Ok(so) = Local::<v8::Object>::try_from(sig) {
             let k = s(scope, "aborted");
@@ -678,7 +687,8 @@ unsafe extern "C" fn remove(info: *const FunctionCallbackInfo) {
 
 use super::event::{
     state_of, S_BUBBLES, S_CANCELABLE, S_CURRENT, S_DISPATCHED, S_IMMEDIATE, S_PASSIVE, S_PATH,
-    S_PATH_DONE, S_PHASE, S_PREVENTED, S_STOPPED, S_TARGET, S_TYPE,
+    S_PATH_DONE, S_PHASE, S_PREVENTED, S_STOPPED, S_TARGET, S_TRUSTED, S_TYPE, S_UNINITIALIZED,
+    S_WAS_DISPATCHED,
 };
 
 /// A branded event, viewed as its state array. Invariants are event.rs':
@@ -1028,6 +1038,18 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    if ev.truthy(scope, S_UNINITIALIZED) {
+        throw_dom(
+            scope,
+            &format!("{prefix}: The event provided is uninitialized."),
+            "InvalidStateError",
+        );
+        return;
+    }
+    if ev.truthy(scope, S_WAS_DISPATCHED) {
+        ev.set_bool(scope, S_TRUSTED, false);
+    }
+    ev.set_bool(scope, S_WAS_DISPATCHED, true);
     ev.set_bool(scope, S_DISPATCHED, true);
 
     let ty = match ev.get(scope, S_TYPE).to_string(scope) {
@@ -1047,28 +1069,28 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
         t.strict_equals(u)
     };
     let mut flip: Option<Local<v8::Value>> = None;
+    let mut clear_targets = false;
+    let mut final_rel_override: Option<Local<v8::Object>> = None;
     if !dead_unload {
-        // #335: window.event — the legacy IE global, alive for the whole
-        // synchronous dispatch. Save-and-restore (not clear-to-undefined) so
-        // a listener dispatching a nested event stacks correctly: the inner
-        // dispatch overwrites, its epilogue restores the outer event, and
-        // the outermost epilogue restores the initial undefined. Chrome 157:
-        // visible in every sync listener along the path, never to async
-        // callbacks (setTimeout sees undefined).
+        // #335: window.event via private slot `diting#current-event` so
+        // `[Replaceable]` author overrides (`window.event = ...`) are never
+        // clobbered, workers never gain `self.event`, and shadow-tree listeners
+        // observe `undefined`.
         let global = scope.get_current_context().global(scope);
-        let ekey: v8::Local<v8::Value> = s(scope, "event").into();
-        let wkey: v8::Local<v8::Value> = s(scope, "Window").into();
-        let has_win_event =
-            global.has(scope, ekey).unwrap_or(false) && global.has(scope, wkey).unwrap_or(false);
+        let wkey = s(scope, "Window");
+        let has_win_event = global.has_own_property(scope, wkey.into()) == Some(true);
+        let cur_ev_key = private(scope, "diting#current-event");
         let prev_event: v8::Local<v8::Value> = if has_win_event {
             let p = global
-                .get(scope, ekey)
+                .get_private(scope, cur_ev_key)
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            global.set(scope, ekey, evo.into());
+            let _ = global.set_private(scope, cur_ev_key, evo.into());
             p
         } else {
             v8::undefined(scope).into()
         };
+        let orig_target_in_shadow =
+            crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, target);
         // Origin observation: fires once per dispatch, right after the target is
         // stamped (mouse offsetX/Y resolution for Nodes).
         if let Some(h) = h {
@@ -1094,7 +1116,27 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
                 }
             }
         }
-        let has_shadow = crate::webidl::event_hooks_d1j::path_has_shadow_root(scope, &path);
+        let has_shadow = orig_target_in_shadow
+            || crate::webidl::event_hooks_d1j::path_has_shadow_root(scope, &path);
+        if !orig_target_in_shadow {
+            final_rel_override =
+                crate::webidl::event_hooks_d1j::pre_dispatch_retarget_related(scope, evo, target);
+        }
+        // Snapshot per-entry shadow membership before any listener moves nodes.
+        let path_in_shadow: Vec<bool> = if has_shadow {
+            path.iter()
+                .map(|&n| crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, n))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if has_shadow {
+            if let Some(&last_item) = path.last() {
+                let last_rt =
+                    crate::webidl::event_hooks_d1j::retarget_for_current(scope, target, last_item);
+                clear_targets = crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, last_rt);
+            }
+        }
         // the path is the event's composedPath() for the duration of the dispatch
         let path_arr: Local<v8::Value> = {
             let elems: Vec<Local<v8::Value>> = path.iter().map(|o| (*o).into()).collect();
@@ -1138,6 +1180,7 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
             }
         } else {
             let bubbles = ev.truthy(scope, S_BUBBLES);
+            let undef_ev: Local<v8::Value> = v8::undefined(scope).into();
             // capture phase: root down to path[1], with per-target retargeting
             for i in (1..path.len()).rev() {
                 if ev.truthy(scope, S_STOPPED) {
@@ -1155,6 +1198,15 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
                 );
                 ev.set(scope, S_TARGET, rt.into());
                 ev.set(scope, S_PATH, vis.into());
+                if has_win_event {
+                    let hide = path_in_shadow[i]
+                        || crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, rt);
+                    let _ = global.set_private(
+                        scope,
+                        cur_ev_key,
+                        if hide { undef_ev } else { evo.into() },
+                    );
+                }
                 let at_host_target = rt.strict_equals(cur.into());
                 let phase = if at_host_target { 2 } else { 1 };
                 invoke(scope, h, &ev, cur, ty, phase, true);
@@ -1173,6 +1225,17 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
                 );
                 ev.set(scope, S_TARGET, target.into());
                 ev.set(scope, S_PATH, vis.into());
+                if has_win_event {
+                    let _ = global.set_private(
+                        scope,
+                        cur_ev_key,
+                        if path_in_shadow[0] {
+                            undef_ev
+                        } else {
+                            evo.into()
+                        },
+                    );
+                }
                 invoke(scope, h, &ev, path[0], ty, 2, true);
                 if !ev.truthy(scope, S_STOPPED) {
                     invoke(scope, h, &ev, path[0], ty, 2, false);
@@ -1180,10 +1243,11 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
             }
             // bubble phase
             if bubbles {
-                for &cur in &path[1..] {
+                for i in 1..path.len() {
                     if ev.truthy(scope, S_STOPPED) {
                         break;
                     }
+                    let cur = path[i];
                     if crate::webidl::event_hooks_d1j::should_suppress_related_target_at(
                         scope, evo, target, cur,
                     ) {
@@ -1196,6 +1260,15 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
                     );
                     ev.set(scope, S_TARGET, rt.into());
                     ev.set(scope, S_PATH, vis.into());
+                    if has_win_event {
+                        let hide = path_in_shadow[i]
+                            || crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, rt);
+                        let _ = global.set_private(
+                            scope,
+                            cur_ev_key,
+                            if hide { undef_ev } else { evo.into() },
+                        );
+                    }
                     let phase = if rt.strict_equals(cur.into()) { 2 } else { 3 };
                     invoke(scope, h, &ev, cur, ty, phase, false);
                 }
@@ -1210,7 +1283,7 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
         // nothing page-visible observes the event from here (async callbacks
         // queue with it already restored).
         if has_win_event {
-            global.set(scope, ekey, prev_event);
+            let _ = global.set_private(scope, cur_ev_key, prev_event);
         }
     } // !dead_unload
       // dispatch epilogue: the spec clears the path; composedPath() returns
@@ -1223,6 +1296,12 @@ unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
     ev.set(scope, S_PATH, empty_path);
     ev.set_bool(scope, S_PATH_DONE, true);
     ev.set_bool(scope, S_DISPATCHED, false);
+    if clear_targets {
+        ev.set(scope, S_TARGET, nul.into());
+        crate::webidl::event_hooks_d1j::set_event_related_target(scope, evo, nul.into());
+    } else if let Some(rel_ov) = final_rel_override {
+        crate::webidl::event_hooks_d1j::set_event_related_target(scope, evo, rel_ov.into());
+    }
     let canceled = ev.truthy(scope, S_PREVENTED);
     // Activation epilogue: commit/cancel the flip and run post-click
     // activation. A boolean return overrides dispatchEvent's result (the
@@ -1329,7 +1408,7 @@ unsafe extern "C" fn when(info: *const FunctionCallbackInfo) {
     };
     let o = Opts {
         capture: false,
-        passive: false,
+        passive: Some(false),
         once: true,
         signal: None,
     };

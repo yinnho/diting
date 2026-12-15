@@ -132,3 +132,6 @@ mod wpt_phase4;
 
 #[cfg(test)]
 mod wpt_phase5;
+
+#[cfg(test)]
+mod wpt_phase6;

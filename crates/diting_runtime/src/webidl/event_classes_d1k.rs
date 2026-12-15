@@ -646,6 +646,35 @@ unsafe extern "C" fn cb_ev_sub_ctor(info: *const FunctionCallbackInfo) {
             set_prop(scope, s, "oldState", osv.into());
             set_prop(scope, s, "newState", nsv.into());
         }
+        17 => {
+            let gp = opt_or_null(scope, o, "gamepad");
+            set_prop(scope, s, "gamepad", gp);
+        }
+        18 => {
+            let acc = opt_or_null(scope, o, "acceleration");
+            let acc_g = opt_or_null(scope, o, "accelerationIncludingGravity");
+            let rot = opt_or_null(scope, o, "rotationRate");
+            let iv = o
+                .and_then(|obj| get_prop(scope, obj, "interval"))
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0);
+            let iv_v = v8::Number::new(scope, iv);
+            set_prop(scope, s, "acceleration", acc);
+            set_prop(scope, s, "accelerationIncludingGravity", acc_g);
+            set_prop(scope, s, "rotationRate", rot);
+            set_prop(scope, s, "interval", iv_v.into());
+        }
+        19 => {
+            let alpha = opt_or_null(scope, o, "alpha");
+            let beta = opt_or_null(scope, o, "beta");
+            let gamma = opt_or_null(scope, o, "gamma");
+            let abs = opt_bool(scope, o, "absolute");
+            set_prop(scope, s, "alpha", alpha);
+            set_prop(scope, s, "beta", beta);
+            set_prop(scope, s, "gamma", gamma);
+            set_prop(scope, s, "absolute", abs);
+        }
         15 => {
             let prom = o
                 .and_then(|obj| get_prop(scope, obj, "promise"))
@@ -1141,4 +1170,43 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     let fde = make_ev_subclass(scope, global, slot, "FormDataEvent", 2, 16, "Event");
     install_evx_accessors(scope, global, slot, fde.into(), &["formData"], false);
     let _ = call_global(scope, global, "__diting_markNative", &[fde.into()]);
+
+    let gpe = make_ev_subclass(scope, global, slot, "GamepadEvent", 1, 17, "Event");
+    install_evx_accessors(scope, global, slot, gpe.into(), &["gamepad"], false);
+    let _ = call_global(scope, global, "__diting_markNative", &[gpe.into()]);
+
+    let dme = make_ev_subclass(scope, global, slot, "DeviceMotionEvent", 1, 18, "Event");
+    install_evx_accessors(
+        scope,
+        global,
+        slot,
+        dme.into(),
+        &[
+            "acceleration",
+            "accelerationIncludingGravity",
+            "rotationRate",
+            "interval",
+        ],
+        false,
+    );
+    let _ = call_global(scope, global, "__diting_markNative", &[dme.into()]);
+
+    let doe = make_ev_subclass(
+        scope,
+        global,
+        slot,
+        "DeviceOrientationEvent",
+        1,
+        19,
+        "Event",
+    );
+    install_evx_accessors(
+        scope,
+        global,
+        slot,
+        doe.into(),
+        &["alpha", "beta", "gamma", "absolute"],
+        false,
+    );
+    let _ = call_global(scope, global, "__diting_markNative", &[doe.into()]);
 }

@@ -996,6 +996,21 @@ unsafe extern "C" fn cb_coll_proxy_set(info: *const FunctionCallbackInfo) {
     };
     let k = args.get(1);
     let v = args.get(2);
+    let receiver = args.get(3);
+    if let Some(ctx) =
+        read_patch_slot(scope, args.data()).and_then(|x| Local::<v8::Array>::try_from(x).ok())
+    {
+        let pk = v8::String::new(scope, "proxy").unwrap();
+        let is_self = store_slot(scope, ctx, t.into())
+            .and_then(|st| st.get(scope, pk.into()))
+            .is_some_and(|p| p.strict_equals(receiver));
+        if !is_self {
+            if let Some(res) = reflect_call(scope, "set", &[t.into(), k, v, receiver]) {
+                rv.set(res);
+            }
+            return;
+        }
+    }
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
         if let Some(ctx) =
@@ -1147,6 +1162,18 @@ unsafe extern "C" fn cb_coll_proxy_defprop(info: *const FunctionCallbackInfo) {
             );
             return;
         }
+        if let Some(ctx) =
+            read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            if let Ok(kn) = Local::<v8::Name>::try_from(k) {
+                if !t.has_own_property(scope, kn).unwrap_or(false)
+                    && slot_find(scope, ctx, t, &ks).is_some()
+                {
+                    rv.set(v8::Boolean::new(scope, false).into());
+                    return;
+                }
+            }
+        }
     }
     if let Some(res) = reflect_call(scope, "defineProperty", &[t.into(), k, d]) {
         rv.set(res);
@@ -1175,6 +1202,18 @@ unsafe extern "C" fn cb_coll_proxy_delprop(info: *const FunctionCallbackInfo) {
                 .unwrap_or(0);
             rv.set(v8::Boolean::new(scope, idx >= len).into());
             return;
+        }
+        if let Some(ctx) =
+            read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            if let Ok(kn) = Local::<v8::Name>::try_from(k) {
+                if !t.has_own_property(scope, kn).unwrap_or(false)
+                    && slot_find(scope, ctx, t, &ks).is_some()
+                {
+                    rv.set(v8::Boolean::new(scope, false).into());
+                    return;
+                }
+            }
         }
     }
     if let Some(res) = reflect_call(scope, "deleteProperty", &[t.into(), k]) {
@@ -1263,6 +1302,8 @@ unsafe extern "C" fn cb_coll_make(info: *const FunctionCallbackInfo) {
     wm_set(scope, store_wm, t.into(), st.into());
     if let Some(p) = super::dispatch::new_platform_proxy(scope, t, handler) {
         let pv: Local<v8::Value> = p.into();
+        let pk = v8::String::new(scope, "proxy").unwrap();
+        let _ = st.set(scope, pk.into(), pv);
         wm_set(scope, store_wm, pv, st.into());
         rv.set(pv);
     }

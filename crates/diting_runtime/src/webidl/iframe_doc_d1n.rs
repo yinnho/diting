@@ -493,6 +493,16 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     let html = args.get(0).to_rust_string_lossy(scope);
     let url = args.get(1);
     let iframe_el = args.get(2);
+    let ct_s = if args.length() >= 4 && args.get(3).is_string() {
+        let s = args.get(3).to_rust_string_lossy(scope);
+        if s.is_empty() {
+            "text/html".to_string()
+        } else {
+            s
+        }
+    } else {
+        "text/html".to_string()
+    };
 
     set_prop(scope, this, "_url", url);
     set_prop(scope, this, "_iframeEl", iframe_el);
@@ -501,7 +511,7 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     let doc_name = v8_str(scope, "#document");
     let complete = v8_str(scope, "complete");
     let utf8 = v8_str(scope, "UTF-8");
-    let ctype = v8_str(scope, "text/html");
+    let ctype = v8_str(scope, &ct_s);
     let vis = v8_str(scope, "visible");
     let fls = v8::Boolean::new(scope, false);
     let null_v = v8::null(scope);
@@ -512,6 +522,7 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     def_own_val(scope, global, this, "inputEncoding", utf8.into());
     def_own_val(scope, global, this, "charset", utf8.into());
     def_own_val(scope, global, this, "contentType", ctype.into());
+    set_prop(scope, this, "_contentType", ctype.into());
     def_own_val(scope, global, this, "visibilityState", vis.into());
     def_own_val(scope, global, this, "hidden", fls.into());
     set_prop(scope, this, "_currentScript", null_v.into());
@@ -522,7 +533,12 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
         + 1;
     let cv = v8::Integer::new(scope, cnt);
     set_prop(scope, global, "__diting_iframeDocCount", cv.into());
-    populate_iframe_doc_html(scope, global, this, &html);
+    let is_xml = ct_s == "application/xml" || ct_s == "text/xml" || ct_s.ends_with("+xml");
+    if !is_xml
+        || !super::htmlelem_iframe_d2::populate_iframe_doc_xml(scope, global, this, &html, &ct_s)
+    {
+        populate_iframe_doc_html(scope, global, this, &html);
+    }
 
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
@@ -857,6 +873,14 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
             }
         }
         1 => {
+            if args.length() < 1 {
+                super::svg_values_d1q::throw_type_in_realm(
+                    scope,
+                    this,
+                    "Failed to execute 'querySelector' on 'Document': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
             let sel = args.get(0);
             if sel.is_string() && sel.to_rust_string_lossy(scope).trim() == ":root" {
                 if let Some(root) = get_prop(scope, this, "_root") {
@@ -891,6 +915,14 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {
+            if args.length() < 1 {
+                super::svg_values_d1q::throw_type_in_realm(
+                    scope,
+                    this,
+                    "Failed to execute 'querySelectorAll' on 'Document': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
             let sel = args.get(0);
             if sel.is_string() && sel.to_rust_string_lossy(scope).trim() == ":root" {
                 if let Some(root) = get_prop(scope, this, "_root") {
@@ -1041,42 +1073,55 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
                 11 => "createDocumentFragment",
                 _ => "createEvent",
             };
-            if let Some(doc) = get_prop(scope, global, "document")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let res = match op {
-                    8 => call_method(scope, doc, mname, &[args.get(0), args.get(1)]),
-                    11 => call_method(scope, doc, mname, &[]),
-                    _ => call_method(scope, doc, mname, &[args.get(0)]),
-                };
-                if let Some(r) = res {
-                    if (7..=11).contains(&op) {
-                        if let Ok(ro) = Local::<v8::Object>::try_from(r) {
-                            let od_map = get_prop(scope, global, "__diting_ownerDocs")
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                .or_else(|| {
-                                    let wm = get_prop(scope, global, "WeakMap")
-                                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-                                    let m = wm.new_instance(scope, &[])?;
-                                    let k = v8_str(scope, "__diting_ownerDocs");
-                                    let _ = global.define_own_property(
-                                        scope,
-                                        k.into(),
-                                        m.into(),
-                                        PropertyAttribute::DONT_ENUM,
-                                    );
-                                    Some(m)
-                                });
-                            if let Some(m) = od_map {
-                                let _ = call_method(scope, m, "set", &[ro.into(), this.into()]);
-                            }
-                            if op == 7 || op == 8 {
-                                reproto_iframe_template(scope, this, ro);
-                            }
+            let res = if op == 7 || op == 8 {
+                get_prop(scope, global, "Document")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|c| get_prop(scope, c, "prototype"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|dp| get_prop(scope, dp, mname))
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(|f| {
+                        if op == 8 {
+                            f.call(scope, this.into(), &[args.get(0), args.get(1)])
+                        } else {
+                            f.call(scope, this.into(), &[args.get(0)])
+                        }
+                    })
+            } else {
+                get_prop(scope, global, "document")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|doc| match op {
+                        11 => call_method(scope, doc, mname, &[]),
+                        _ => call_method(scope, doc, mname, &[args.get(0)]),
+                    })
+            };
+            if let Some(r) = res {
+                if (7..=11).contains(&op) {
+                    if let Ok(ro) = Local::<v8::Object>::try_from(r) {
+                        let od_map = get_prop(scope, global, "__diting_ownerDocs")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .or_else(|| {
+                                let wm = get_prop(scope, global, "WeakMap")
+                                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+                                let m = wm.new_instance(scope, &[])?;
+                                let k = v8_str(scope, "__diting_ownerDocs");
+                                let _ = global.define_own_property(
+                                    scope,
+                                    k.into(),
+                                    m.into(),
+                                    PropertyAttribute::DONT_ENUM,
+                                );
+                                Some(m)
+                            });
+                        if let Some(m) = od_map {
+                            let _ = call_method(scope, m, "set", &[ro.into(), this.into()]);
+                        }
+                        if op == 7 || op == 8 {
+                            reproto_iframe_template(scope, this, ro);
                         }
                     }
-                    rv.set(r);
                 }
+                rv.set(r);
             }
         }
         13 => {
@@ -1084,6 +1129,8 @@ unsafe extern "C" fn cb_iframe_doc_method(info: *const FunctionCallbackInfo) {
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
                 if let Some(r) = rc.new_instance(scope, &[]) {
+                    set_prop(scope, r, "_sc", this.into());
+                    set_prop(scope, r, "_ec", this.into());
                     rv.set(r.into());
                 }
             }

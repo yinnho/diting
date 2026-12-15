@@ -413,11 +413,19 @@ unsafe extern "C" fn cb_node_name_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
     let global = scope.get_current_context().global(scope);
-    let nid = nid_val(scope, args.this());
+    let nid = nid_val(scope, this);
     let Some(ops) = ops_obj(scope, global) else {
         return;
     };
+    if call_method(scope, ops, "op_node_type", &[nid]).and_then(|v| v.int32_value(scope)) == Some(1)
+    {
+        if let Some(tn) = get_prop(scope, this, "tagName").filter(|v| v.is_string()) {
+            rv.set(tn);
+            return;
+        }
+    }
     let Some(raw) = call_method(scope, ops, "op_node_name", &[nid]) else {
         return;
     };
@@ -840,6 +848,9 @@ pub(crate) fn install_node_and_chardata<'s>(
     let node_ns = v8_str(scope, "Node");
     let nslot = alloc_patch_slot(scope, global, node_ns.into());
     let (node_ctor, np) = build_dom_root_ctor(scope, "Node", cb_dom_nid_ctor, Some(nslot))?;
+    if let Some(et_ctor) = get_prop(scope, global, "EventTarget") {
+        let _ = node_ctor.set_prototype(scope, et_ctor);
+    }
     let node_co: Local<v8::Object> = node_ctor.into();
     for (k, v) in NODE_CONSTS {
         let iv = v8::Integer::new(scope, v);

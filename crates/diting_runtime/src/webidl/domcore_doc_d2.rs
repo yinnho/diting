@@ -16,7 +16,9 @@ use super::domcore_elem_query_d2::{query_selector_all_on, query_selector_on};
 use super::domcore_node_d2::{dom_checked, nid_val, ops_obj, wrap_elem, wrap_node};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::htmlelem_core_d2::def_own_hidden;
-use super::svg_values_d1q::{svg_throw_dom, svg_throw_type};
+use super::svg_values_d1q::{
+    svg_throw_dom, svg_throw_type, throw_dom_in_realm, throw_type_in_realm,
+};
 
 pub(crate) fn domcore_doc_external_refs() -> [RawCb; 14] {
     [
@@ -147,6 +149,14 @@ fn doc_content_type_str(
         .and_then(|v| v.to_string(scope))
     {
         return ct.to_rust_string_lossy(scope);
+    }
+    if get_prop(scope, this, "_iframeEl").is_some_and(|v| !v.is_undefined()) {
+        if let Some(ct) = get_prop(scope, this, "contentType")
+            .filter(|v| v.is_string() && v.boolean_value(scope))
+            .and_then(|v| v.to_string(scope))
+        {
+            return ct.to_rust_string_lossy(scope);
+        }
     }
     if nid_val(scope, this).is_null_or_undefined() {
         return "application/xml".to_string();
@@ -750,12 +760,20 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
             rv.set_null();
         }
         1 => {
+            if args.length() < 1 {
+                throw_type_in_realm(scope, this, "Failed to execute 'querySelector' on 'Document': 1 argument required, but only 0 present.");
+                return;
+            }
             if let Some(r) = query_selector_on(scope, global, this, scope_nid, args.get(0)) {
                 rv.set(r);
             }
         }
         2 => {
-            if let Some(r) = query_selector_all_on(scope, global, scope_nid, args.get(0)) {
+            if args.length() < 1 {
+                throw_type_in_realm(scope, this, "Failed to execute 'querySelectorAll' on 'Document': 1 argument required, but only 0 present.");
+                return;
+            }
+            if let Some(r) = query_selector_all_on(scope, global, this, scope_nid, args.get(0)) {
                 rv.set(r);
             }
         }
@@ -806,19 +824,20 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
     let Some(ts) = args.get(0).to_string(scope) else {
         return;
     };
     let raw = ts.to_rust_string_lossy(scope);
     if !super::dom_names::is_valid_element_name(&raw) {
-        svg_throw_dom(
+        throw_dom_in_realm(
             scope,
+            this,
             &format!("Failed to execute 'createElement' on 'Document': The tag name provided ('{raw}') is not a valid name."),
             "InvalidCharacterError",
         );
         return;
     }
-    let this = args.this();
     let global = scope.get_current_context().global(scope);
     let ct = doc_content_type_str(scope, global, this);
     let is_html_doc = ct == "text/html";
@@ -851,6 +870,15 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
     } else {
         wrap_elem(scope, global, nid_v)
     };
+    if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
+        let pk_s = v8_str(scope, "diting::elPfx");
+        let pfx_pk = v8::Private::for_api(scope, Some(pk_s));
+        let nl = v8::null(scope);
+        let _ = el_o.set_private(scope, pfx_pk, nl.into());
+        let lk_s = v8_str(scope, "diting::elLname");
+        let ln_pk = v8::Private::for_api(scope, Some(lk_s));
+        let _ = el_o.set_private(scope, ln_pk, lv.into());
+    }
     if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this.into())) {
         if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -880,14 +908,14 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
     let Some(ts) = args.get(1).to_string(scope) else {
         return;
     };
+    let this = args.this();
     let name_rust = ts.to_rust_string_lossy(scope);
     let Some((norm_ns, pfx_opt, lname)) =
-        super::dom_names::validate_and_extract_element(scope, ns_opt, &name_rust)
+        super::dom_names::validate_and_extract_element_for(scope, Some(this), ns_opt, &name_rust)
     else {
         return;
     };
     let ns_s = v8_str(scope, norm_ns.as_deref().unwrap_or(""));
-    let this = args.this();
     let global = scope.get_current_context().global(scope);
     let Some(ops) = ops_obj(scope, global) else {
         return;
@@ -896,14 +924,26 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
     else {
         return;
     };
-    let el_v = wrap_elem(scope, global, nid_v);
+    let lnv = v8_str(scope, &lname);
+    let el_v = if norm_ns.as_deref() == Some("http://www.w3.org/1999/xhtml") {
+        call_global(scope, global, "_wrapEl", &[nid_v, lnv.into()])
+            .unwrap_or_else(|| wrap_elem(scope, global, nid_v))
+    } else {
+        wrap_elem(scope, global, nid_v)
+    };
     if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
+        let pk_s = v8_str(scope, "diting::elPfx");
+        let pfx_pk = v8::Private::for_api(scope, Some(pk_s));
         if let Some(pfx) = pfx_opt {
             let pv = v8_str(scope, &pfx);
-            def_own_hidden(scope, el_o, "_pfx", pv.into());
+            let _ = el_o.set_private(scope, pfx_pk, pv.into());
+        } else {
+            let nl = v8::null(scope);
+            let _ = el_o.set_private(scope, pfx_pk, nl.into());
         }
-        let lnv = v8_str(scope, &lname);
-        def_own_hidden(scope, el_o, "_lname", lnv.into());
+        let lk_s = v8_str(scope, "diting::elLname");
+        let ln_pk = v8::Private::for_api(scope, Some(lk_s));
+        let _ = el_o.set_private(scope, ln_pk, lnv.into());
     }
     if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this.into())) {
         if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")

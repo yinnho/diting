@@ -796,43 +796,27 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         1,
         Some(wm_smi.into()),
     );
-    define_method_on(
-        scope,
-        proto,
-        "forEach",
-        cb_dtl_for_each,
-        1,
-        Some(wm_smi.into()),
-    );
-    define_method_on(
-        scope,
-        proto,
-        "values",
-        cb_dtl_values,
-        0,
-        Some(wm_smi.into()),
-    );
-    define_method_on(scope, proto, "keys", cb_dtl_keys, 0, Some(wm_smi.into()));
-    define_method_on(
-        scope,
-        proto,
-        "entries",
-        cb_dtl_entries,
-        0,
-        Some(wm_smi.into()),
-    );
-    if let Some(iter_fn) = make_native_fn(
-        scope,
-        cb_dtl_values,
-        "[Symbol.iterator]",
-        0,
-        Some(wm_smi.into()),
-    ) {
-        let sym = v8::Symbol::get_iterator(scope);
-        let mut desc = v8::PropertyDescriptor::new_from_value_writable(iter_fn.into(), true);
-        desc.set_enumerable(false);
-        desc.set_configurable(true);
-        let _ = proto.define_property(scope, sym.into(), &desc);
+    if let Some(arr_proto) = get_prop(scope, global, "Array")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|a| get_prop(scope, a, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        for mname in ["forEach", "values", "keys", "entries"] {
+            if let Some(mfn) = get_prop(scope, arr_proto, mname) {
+                let k = v8_str(scope, mname);
+                let mut desc = v8::PropertyDescriptor::new_from_value_writable(mfn, true);
+                desc.set_enumerable(true);
+                desc.set_configurable(true);
+                let _ = proto.define_property(scope, k.into(), &desc);
+            }
+        }
+        if let Some(arr_values) = get_prop(scope, arr_proto, "values") {
+            let sym = v8::Symbol::get_iterator(scope);
+            let mut desc = v8::PropertyDescriptor::new_from_value_writable(arr_values, true);
+            desc.set_enumerable(false);
+            desc.set_configurable(true);
+            let _ = proto.define_property(scope, sym.into(), &desc);
+        }
     }
     define_method_on(scope, proto, "toString", cb_dtl_to_string, 0, None);
     set_prop(scope, global, "DOMTokenList", ctor.into());

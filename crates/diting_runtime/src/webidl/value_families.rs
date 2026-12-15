@@ -198,6 +198,23 @@ pub(super) fn seal_iface(
     );
 }
 
+pub(super) fn seal_iface_ro(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctor_obj: Local<v8::Object>,
+    proto: Local<v8::Object>,
+) {
+    let pk = v8::String::new(scope, "prototype").unwrap();
+    let _ = ctor_obj.define_own_property(
+        scope,
+        pk.into(),
+        proto.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
+    seal_iface(scope, ctor_obj, proto);
+}
+
 pub(super) fn define_method_on<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     proto: Local<'_, v8::Object>,

@@ -136,6 +136,12 @@ fn get_or_create_iframe_fn_wrapper<'s>(
             };
         }
         p = new Proxy(shadow, traps);
+        let wm = hostGlobal.__diting_fnRealmWin;
+        if (!wm) {
+            wm = new WeakMap();
+            try { defProp(hostGlobal, '__diting_fnRealmWin', { value: wm, writable: true, enumerable: false, configurable: true }); } catch (_) {}
+        }
+        try { wm.set(p, win); wm.set(shadow, win); } catch (_) {}
         return p;
     "#;
     let params: [Local<v8::Value>; 4] = [
@@ -395,6 +401,12 @@ unsafe extern "C" fn cb_iframe_win_forced_get(info: *const FunctionCallbackInfo)
                 }
             }
         }
+        3 => {
+            if let Some(v) = cfg.get_index(scope, 0) {
+                rv.set(v);
+                return;
+            }
+        }
         _ => {}
     }
     rv.set(v8::Integer::new(scope, 0).into());
@@ -606,6 +618,35 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     let origin_s = super::iframe_nav_d1n::window_origin(scope, global, Some(this), "null");
     let origin_v = v8_str(scope, &origin_s);
     set_prop(scope, this, "origin", origin_v.into());
+    if let Some(oc) = obj_ctor {
+        let coi = super::iframe_nav_d1n::compute_iframe_coi(scope, global, owner_el, &origin_s);
+        let cfg = v8::Array::new(scope, 2);
+        let fv = v8::Boolean::new(scope, coi);
+        let k3 = v8::Integer::new(scope, 3);
+        cfg.set_index(scope, 0, fv.into());
+        cfg.set_index(scope, 1, k3.into());
+        if let Some(gf) = make_native_fn(
+            scope,
+            cb_iframe_win_forced_get,
+            "get crossOriginIsolated",
+            0,
+            Some(cfg.into()),
+        ) {
+            let _ = call_global(scope, global, "_markNative", &[gf.into()]);
+            let desc = v8::Object::new(scope);
+            let tr = v8::Boolean::new(scope, true);
+            set_prop(scope, desc, "get", gf.into());
+            set_prop(scope, desc, "enumerable", tr.into());
+            set_prop(scope, desc, "configurable", tr.into());
+            let ck = v8_str(scope, "crossOriginIsolated");
+            let _ = call_method(
+                scope,
+                oc,
+                "defineProperty",
+                &[this.into(), ck.into(), desc.into()],
+            );
+        }
+    }
     if let Some(cer_ctor) = get_prop(scope, global, "CustomElementRegistry")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
@@ -1218,8 +1259,10 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
             }
         }
         8 => {
-            if let Some(r) = call_global(scope, global, "getSelection", &[]) {
-                rv.set(r);
+            if let Some(doc) = get_prop(scope, this, "document") {
+                if let Some(r) = call_global(scope, global, "_selectionFor", &[doc]) {
+                    rv.set(r);
+                }
             }
         }
         9 => {

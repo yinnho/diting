@@ -652,12 +652,13 @@ fn get_or_create_iframe_scope_proxy<'s>(
     Some(proxy)
 }
 
-fn extract_top_level_fn_names(code: &str) -> Vec<String> {
+fn extract_top_level_decls(code: &str) -> (Vec<String>, Vec<String>) {
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut depth = 0i32;
-    let mut out = Vec::new();
+    let mut fns = Vec::new();
+    let mut vars = Vec::new();
     let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
     let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     while i < len {
@@ -733,16 +734,183 @@ fn extract_top_level_fn_names(code: &str) -> Vec<String> {
                         }
                         if k < len
                             && bytes[k] == b'('
-                            && !out.iter().any(|s| s == name)
-                            && out.len() < 64
+                            && !fns.iter().any(|s| s == name)
+                            && fns.len() < 128
                         {
-                            out.push(name.to_string());
+                            fns.push(name.to_string());
                         }
                     }
+                } else if word == "var" {
+                    let mut j = i;
+                    let mut d = 0i32;
+                    let mut expect_ident = true;
+                    while j < len {
+                        let c = bytes[j];
+                        if c == b'/' && j + 1 < len {
+                            if bytes[j + 1] == b'/' {
+                                j += 2;
+                                while j < len && bytes[j] != b'\n' {
+                                    j += 1;
+                                }
+                                continue;
+                            }
+                            if bytes[j + 1] == b'*' {
+                                j += 2;
+                                while j + 1 < len && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                                    j += 1;
+                                }
+                                j = (j + 2).min(len);
+                                continue;
+                            }
+                        }
+                        if c == b'\'' || c == b'"' || c == b'`' {
+                            j += 1;
+                            while j < len {
+                                if bytes[j] == b'\\' {
+                                    j = (j + 2).min(len);
+                                    continue;
+                                }
+                                if bytes[j] == c {
+                                    j += 1;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            continue;
+                        }
+                        if c == b'{' || c == b'(' || c == b'[' {
+                            d += 1;
+                            j += 1;
+                            continue;
+                        }
+                        if c == b'}' || c == b')' || c == b']' {
+                            d = (d - 1).max(0);
+                            j += 1;
+                            continue;
+                        }
+                        if d == 0 {
+                            if c == b';' {
+                                j += 1;
+                                break;
+                            }
+                            if c == b',' {
+                                expect_ident = true;
+                                j += 1;
+                                continue;
+                            }
+                            if c == b'=' {
+                                expect_ident = false;
+                                j += 1;
+                                continue;
+                            }
+                            if expect_ident && is_id_start(c) {
+                                let ns = j;
+                                while j < len && is_id_cont(bytes[j]) {
+                                    j += 1;
+                                }
+                                let name = &code[ns..j];
+                                if !vars.iter().any(|s| s == name) && vars.len() < 128 {
+                                    vars.push(name.to_string());
+                                }
+                                expect_ident = false;
+                                continue;
+                            }
+                            if !expect_ident && c == b'\n' {
+                                // Stop at newline unless continuation comma follows
+                                let mut k = j + 1;
+                                while k < len && bytes[k].is_ascii_whitespace() {
+                                    k += 1;
+                                }
+                                if k < len && bytes[k] != b',' {
+                                    break;
+                                }
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j;
                 }
             }
             _ => i += 1,
         }
+    }
+    (fns, vars)
+}
+
+fn has_leading_use_strict(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+                continue;
+            }
+        }
+        let rest = &code[i..];
+        if rest.starts_with("\"use strict\"") || rest.starts_with("'use strict'") {
+            return true;
+        }
+        break;
+    }
+    false
+}
+
+/// For classic `<script>` tags running inside an iframe, ES strict-mode `eval()`
+/// isolates top-level `var` and `function` declarations into an ephemeral
+/// variable environment instead of binding them onto the iframe `window`.
+/// Append live getter/setter bindings for top-level `var`s and direct copies for
+/// top-level `function`s so sibling scripts and parent `contentWindow.*` see them.
+pub(super) fn prepare_iframe_classic_script(code: &str) -> String {
+    if !has_leading_use_strict(code) {
+        return code.to_string();
+    }
+    let (fns, vars) = extract_top_level_decls(code);
+    if fns.is_empty() && vars.is_empty() {
+        return code.to_string();
+    }
+    let mut out = String::with_capacity(code.len() + (fns.len() + vars.len()) * 64 + 32);
+    out.push_str(code);
+    out.push_str("\n;");
+    for name in &fns {
+        out.push_str("try{if(typeof ");
+        out.push_str(name);
+        out.push_str("==='function')__win.");
+        out.push_str(name);
+        out.push('=');
+        out.push_str(name);
+        out.push_str(";}catch(_){}");
+    }
+    for name in &vars {
+        if fns.iter().any(|f| f == name) {
+            continue;
+        }
+        out.push_str("try{if(!Object.prototype.hasOwnProperty.call(__win,'");
+        out.push_str(name);
+        out.push_str("')){Object.defineProperty(__win,'");
+        out.push_str(name);
+        out.push_str("',{configurable:true,enumerable:true,get:function(){return ");
+        out.push_str(name);
+        out.push_str(";},set:function(v){");
+        out.push_str(name);
+        out.push_str("=v;}});}}catch(_){}");
     }
     out
 }
@@ -803,7 +971,7 @@ pub(super) fn eval_code_in_iframe_window<'s>(
         .unwrap_or_else(|| v8::undefined(scope).into());
     let hoist_arg: Local<v8::Value> = if code.is_string() {
         let code_s = code.to_rust_string_lossy(scope);
-        let names = extract_top_level_fn_names(&code_s);
+        let (names, _) = extract_top_level_decls(&code_s);
         if names.is_empty() {
             v8::null(scope).into()
         } else {

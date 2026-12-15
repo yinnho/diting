@@ -1233,3 +1233,26 @@ pub(crate) fn internal_uievent_related_target<'s>(
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
+
+pub(crate) fn set_internal_uievent_related_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ev_obj: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    let priv_k = v8::String::new(scope, "__diting_uievent_slots").unwrap();
+    let priv_sym = v8::Private::for_api(scope, Some(priv_k));
+    let Some(slots_wm) = global
+        .get_private(scope, priv_sym)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(slot) =
+        wm_get(scope, slots_wm, ev_obj.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let rtk = v8::String::new(scope, "relatedTarget").unwrap();
+    let _ = slot.set(scope, rtk.into(), val);
+}

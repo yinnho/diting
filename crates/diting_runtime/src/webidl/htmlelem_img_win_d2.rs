@@ -600,6 +600,61 @@ fn body_window_inline<'s>(
     v8::null(scope).into()
 }
 
+pub(crate) fn sync_body_frameset_inline_handler(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    attr_name: &str,
+    ks: Local<'_, v8::Value>,
+    was_present: bool,
+) {
+    let is_body_or_fs = get_prop(scope, el, "localName")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| matches!(s.to_rust_string_lossy(scope).as_str(), "body" | "frameset"));
+    if !is_body_or_fs {
+        return;
+    }
+    let is_main_doc = get_prop(scope, global, "document").is_some_and(|md| {
+        get_prop(scope, el, "ownerDocument").is_some_and(|od| od.strict_equals(md))
+    });
+    if !is_main_doc {
+        return;
+    }
+    let ev_name_str = &attr_name[2..];
+    let ev_name = v8_str(scope, ev_name_str);
+    let in_body_set = get_prop(scope, global, "_BODY_WINDOW_EVENT_SET")
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        .is_some_and(|set| set.has(scope, ev_name.into()).unwrap_or(false));
+    if !in_body_set {
+        return;
+    }
+    let store = get_prop(scope, global, "__windowOnHandlers")
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or_else(|| {
+            let s = v8::Object::new(scope);
+            set_prop(scope, global, "__windowOnHandlers", s.into());
+            s
+        });
+    let g = scope.get_current_context().global(scope);
+    if was_present {
+        let compiled = call_global(
+            scope,
+            global,
+            "__diting_resolveInlineHandler",
+            &[el.into(), ks],
+        )
+        .filter(|v| v.is_function())
+        .unwrap_or_else(|| v8::null(scope).into());
+        let _ = store.set(scope, ks, compiled);
+        crate::native::event_target::sync_on_handler_listener(scope, g, ev_name_str, compiled);
+    } else {
+        let nl: Local<v8::Value> = v8::null(scope).into();
+        let _ = store.delete(scope, ks);
+        crate::native::event_target::sync_on_handler_listener(scope, g, ev_name_str, nl);
+    }
+}
+
 pub(super) unsafe extern "C" fn cb_body_win_inline_fn(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -833,4 +888,57 @@ pub(super) fn install_image_audio_and_body_win(
             }
         }
     }
+}
+
+pub(super) fn eval_valid_invalid_pseudo(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    want_valid: bool,
+) -> Option<bool> {
+    let ln = get_prop(scope, el, "localName")
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if matches!(ln.as_str(), "input" | "select" | "textarea" | "button") {
+        let wv = get_prop(scope, el, "willValidate").is_some_and(|v| v.boolean_value(scope));
+        if !wv {
+            return Some(false);
+        }
+        let valid = get_prop(scope, el, "validity")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|vs| get_prop(scope, vs, "valid"))
+            .is_some_and(|v| v.boolean_value(scope));
+        return Some(if want_valid { valid } else { !valid });
+    }
+    if matches!(ln.as_str(), "form" | "fieldset") {
+        let sel = v8_str(scope, "input, select, textarea, button");
+        let list = call_method(scope, el, "querySelectorAll", &[sel.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let mut all_valid = true;
+        if let Some(lo) = list {
+            let len = get_prop(scope, lo, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(ctrl) = lo
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if get_prop(scope, ctrl, "willValidate").is_some_and(|v| v.boolean_value(scope))
+                    {
+                        let ok = get_prop(scope, ctrl, "validity")
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            .and_then(|vs| get_prop(scope, vs, "valid"))
+                            .is_some_and(|v| v.boolean_value(scope));
+                        if !ok {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return Some(if want_valid { all_valid } else { !all_valid });
+    }
+    Some(false)
 }

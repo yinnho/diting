@@ -236,14 +236,10 @@ fn rng_kid_list<'s>(
     out
 }
 
+use super::selection_text_d1n::slice_utf16 as slice_utf16_raw;
+
 fn slice_utf16(s: &str, start: usize, end: Option<usize>) -> String {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let s_idx = start.min(units.len());
-    let e_idx = end.map(|e| e.min(units.len())).unwrap_or(units.len());
-    if s_idx >= e_idx {
-        return String::new();
-    }
-    String::from_utf16_lossy(&units[s_idx..e_idx])
+    slice_utf16_raw(s, start as i32, end.map(|e| e as i32).unwrap_or(-1))
 }
 
 fn rng_contents<'s>(
@@ -747,7 +743,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                 .unwrap_or(0);
             let collapse = match ec_opt {
                 Some(ec) => {
-                    rng_root_nid(scope, global, n) != rng_root_nid(scope, global, ec)
+                    !super::selection_text_d1n::same_tree_root(scope, global, n, ec)
                         || rng_cmp(scope, global, n, o, ec, eo) > 0
                 }
                 None => true,
@@ -780,7 +776,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                 .unwrap_or(0);
             let collapse = match sc_opt {
                 Some(sc) => {
-                    rng_root_nid(scope, global, n) != rng_root_nid(scope, global, sc)
+                    !super::selection_text_d1n::same_tree_root(scope, global, n, sc)
                         || rng_cmp(scope, global, sc, so, n, o) > 0
                 }
                 None => true,
@@ -890,7 +886,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             let sc_opt =
                 get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let same_root = sc_opt
-                .map(|sc| rng_root_nid(scope, global, n) == rng_root_nid(scope, global, sc))
+                .map(|sc| super::selection_text_d1n::same_tree_root(scope, global, n, sc))
                 .unwrap_or(false);
             if !same_root {
                 throw_dom_exception(scope, "nodes are in different trees", "WrongDocumentError");
@@ -940,7 +936,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             };
-            if rng_root_nid(scope, global, n) != rng_root_nid(scope, global, sc) {
+            if !super::selection_text_d1n::same_tree_root(scope, global, n, sc) {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             }
@@ -1021,9 +1017,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             };
-            let ra = rng_root_nid(scope, global, an);
-            let rb = rng_root_nid(scope, global, bn);
-            if ra.is_none() || rb.is_none() || ra != rb {
+            if !super::selection_text_d1n::same_tree_root(scope, global, an, bn) {
                 throw_dom_exception(
                     scope,
                     "The two Ranges are not in the same tree.",
@@ -1051,7 +1045,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             };
-            if rng_root_nid(scope, global, n) != rng_root_nid(scope, global, sc) {
+            if !super::selection_text_d1n::same_tree_root(scope, global, n, sc) {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             }
@@ -1088,7 +1082,7 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
             let Some(r) = rc.new_instance(scope, &[]) else {
                 return;
             };
-            for k in ["_sc", "_so", "_ec", "_eo"] {
+            for k in ["_so", "_eo", "_sc", "_ec"] {
                 if let Some(v) = get_prop(scope, this, k) {
                     set_prop(scope, r, k, v);
                     if k == "_sc" || k == "_ec" {
@@ -1229,6 +1223,14 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
                 return;
             };
             let node: Local<v8::Value> = node_o.into();
+            if node_type(scope, node_o) == 2 {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'insertNode' on 'Range': Attr nodes cannot be inserted.",
+                    "HierarchyRequestError",
+                );
+                return;
+            }
             if let Some(sc) =
                 get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -1307,17 +1309,14 @@ unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInfo) {
         }
         21 => {}
         22 => {
-            if let Some(dc) = get_prop(scope, global, "DOMRect")
+            if let Some(r) = get_prop(scope, global, "DOMRect")
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|dc| dc.new_instance(scope, &[]))
             {
-                if let Some(r) = dc.new_instance(scope, &[]) {
-                    rv.set(r.into());
-                }
+                rv.set(r.into());
             }
         }
-        23 => {
-            rv.set(v8::Array::new(scope, 0).into());
-        }
+        23 => rv.set(v8::Array::new(scope, 0).into()),
         _ => {}
     }
 }

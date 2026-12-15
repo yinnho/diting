@@ -150,6 +150,42 @@ pub(super) fn header_sandboxes_origin(response_headers: &HashMap<String, String>
         })
 }
 
+/// HTML §7.1.3 cross-origin isolation capability: true when the document is
+/// served in a potentially trustworthy origin with both
+/// `Cross-Origin-Opener-Policy: same-origin` and
+/// `Cross-Origin-Embedder-Policy: require-corp` or `credentialless`.
+pub(super) fn header_cross_origin_isolated(
+    response_headers: &HashMap<String, String>,
+    url: &Url,
+) -> bool {
+    let secure = url.scheme() == "https"
+        || (url.scheme() == "http"
+            && matches!(
+                url.host_str(),
+                Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+            ));
+    if !secure {
+        return false;
+    }
+    let has_coop = response_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("cross-origin-opener-policy")
+            && v.split(';')
+                .next()
+                .map(str::trim)
+                .is_some_and(|tok| tok.eq_ignore_ascii_case("same-origin"))
+    });
+    if !has_coop {
+        return false;
+    }
+    response_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("cross-origin-embedder-policy")
+            && v.split(';').next().map(str::trim).is_some_and(|tok| {
+                tok.eq_ignore_ascii_case("require-corp")
+                    || tok.eq_ignore_ascii_case("credentialless")
+            })
+    })
+}
+
 /// Validate Fetch CORP (`Cross-Origin-Resource-Policy`) and W3C Subresource Integrity
 /// (`integrity="sha256-... sha384-... sha512-..."`) on a fetched subresource response.
 pub(super) fn subresource_passes_corp_and_sri(

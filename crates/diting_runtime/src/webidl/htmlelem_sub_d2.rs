@@ -517,6 +517,19 @@ pub(crate) fn install_htmlelem_core(
             Some(body_attrs),
             None,
         );
+        let fs_attrs = v8::Array::new(scope, 2);
+        let c0 = v8_str(scope, "cols");
+        let c1 = v8_str(scope, "rows");
+        fs_attrs.set_index(scope, 0, c0.into());
+        fs_attrs.set_index(scope, 1, c1.into());
+        let _ = mint_and_bind(
+            scope,
+            global,
+            "HTMLFrameSetElement",
+            &["frameset"],
+            Some(fs_attrs),
+            None,
+        );
     }
 
     for (iname, t) in [

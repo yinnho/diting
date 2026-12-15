@@ -96,7 +96,13 @@ unsafe extern "C" fn cb_el_local_name_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    if let Some(cached) = get_prop(scope, this, "_lname").filter(|v| v.is_string()) {
+    let lk_s = v8_str(scope, "diting::elLname");
+    let ln_pk = v8::Private::for_api(scope, Some(lk_s));
+    if let Some(cached) = this
+        .get_private(scope, ln_pk)
+        .filter(|v| v.is_string())
+        .or_else(|| get_prop(scope, this, "_lname").filter(|v| v.is_string()))
+    {
         rv.set(cached);
         return;
     }
@@ -113,7 +119,7 @@ unsafe extern "C" fn cb_el_local_name_get(info: *const FunctionCallbackInfo) {
     };
     let lnv = v8_str(scope, ln);
     if !ln.is_empty() {
-        def_own_hidden(scope, this, "_lname", lnv.into());
+        let _ = this.set_private(scope, ln_pk, lnv.into());
     }
     rv.set(lnv.into());
 }
