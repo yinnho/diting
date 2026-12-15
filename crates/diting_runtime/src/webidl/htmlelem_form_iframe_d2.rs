@@ -122,40 +122,6 @@ pub(crate) fn collect_form_associated_controls<'s>(
 
 use super::fetch_helpers_d1j::encode_base64 as base64_encode;
 
-fn form_url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.as_bytes() {
-        match *b {
-            b' ' => out.push('+'),
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'~'
-            | b'\''
-            | b'('
-            | b')'
-            | b'*' => out.push(*b as char),
-            _ => {
-                out.push('%');
-                out.push(
-                    char::from_digit(u32::from(*b >> 4), 16)
-                        .unwrap()
-                        .to_ascii_uppercase(),
-                );
-                out.push(
-                    char::from_digit(u32::from(*b & 0xF), 16)
-                        .unwrap()
-                        .to_ascii_uppercase(),
-                );
-            }
-        }
-    }
-    out
-}
-
 pub(super) fn resolve_url_against(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -630,11 +596,40 @@ fn navigate_form_submit(
         );
         return;
     }
-    let encoded = raw_pairs
-        .iter()
-        .map(|(name, val)| format!("{}={}", form_url_encode(name), form_url_encode(val)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let accept_cs = el_get_attr(scope, el, "accept-charset").unwrap_or_default();
+    let doc_enc = doc_obj
+        .and_then(|d| get_prop(scope, d, "characterSet"))
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            call_global(scope, global, "_docEncoding", &[])
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .unwrap_or_else(|| "UTF-8".to_string());
+    let pairs_arr = v8::Array::new(scope, raw_pairs.len() as i32);
+    for (idx, (k, v)) in raw_pairs.iter().enumerate() {
+        let pair = v8::Array::new(scope, 2);
+        let kv = v8_str(scope, k);
+        let vv = v8_str(scope, v);
+        pair.set_index(scope, 0, kv.into());
+        pair.set_index(scope, 1, vv.into());
+        pairs_arr.set_index(scope, idx as u32, pair.into());
+    }
+    let pairs_json = v8::json::stringify(scope, pairs_arr.into())
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "[]".to_string());
+    let pj_v = v8_str(scope, &pairs_json);
+    let ac_v = v8_str(scope, &accept_cs);
+    let de_v = v8_str(scope, &doc_enc);
+    let encoded = call_method(
+        scope,
+        ops,
+        "op_form_urlencode_pairs",
+        &[pj_v.into(), ac_v.into(), de_v.into()],
+    )
+    .map(|v| v.to_rust_string_lossy(scope))
+    .unwrap_or_default();
     if method == "POST" {
         if let Some(fe) = iframe_target {
             super::htmlelem_iframe_d2::load_iframe_request_impl(

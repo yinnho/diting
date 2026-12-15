@@ -334,8 +334,11 @@ unsafe extern "C" fn cb_url_href_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(href) = url_state(scope, global, wm_slot, args.this())
-        .and_then(|st| get_prop(scope, st, "c"))
+    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    if let Some(href) = get_prop(scope, st, "c")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|c| get_prop(scope, c, "href"))
     {
@@ -351,6 +354,7 @@ unsafe extern "C" fn cb_url_href_set(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
         return;
     };
     let Some(href_str) = super::convert::usv_string(
@@ -391,8 +395,11 @@ unsafe extern "C" fn cb_url_part_get(info: *const FunctionCallbackInfo) {
     let Some(&prop) = URL_RW_PARTS.get(idx) else {
         return;
     };
-    if let Some(v) = url_state(scope, global, wm_slot, args.this())
-        .and_then(|st| get_prop(scope, st, "c"))
+    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    if let Some(v) = get_prop(scope, st, "c")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|c| get_prop(scope, c, prop))
     {
@@ -412,9 +419,11 @@ unsafe extern "C" fn cb_url_part_set(info: *const FunctionCallbackInfo) {
     let Some(&prop) = URL_RW_PARTS.get(idx) else {
         return;
     };
-    if let Some(st) = url_state(scope, global, wm_slot, args.this()) {
-        url_apply_part(scope, global, st, prop, args.get(0));
-    }
+    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    url_apply_part(scope, global, st, prop, args.get(0));
 }
 
 unsafe extern "C" fn cb_url_search_set(info: *const FunctionCallbackInfo) {
@@ -424,10 +433,12 @@ unsafe extern "C" fn cb_url_search_set(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(st) = url_state(scope, global, wm_slot, args.this()) {
-        url_apply_part(scope, global, st, "search", args.get(0));
-        url_refresh_sp(scope, st);
-    }
+    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    url_apply_part(scope, global, st, "search", args.get(0));
+    url_refresh_sp(scope, st);
 }
 
 unsafe extern "C" fn cb_url_origin_get(info: *const FunctionCallbackInfo) {
@@ -438,8 +449,11 @@ unsafe extern "C" fn cb_url_origin_get(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::from_function_callback_info(info);
     let global = scope.get_current_context().global(scope);
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(v) = url_state(scope, global, wm_slot, args.this())
-        .and_then(|st| get_prop(scope, st, "c"))
+    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    if let Some(v) = get_prop(scope, st, "c")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|c| get_prop(scope, c, "origin"))
     {
@@ -457,6 +471,7 @@ unsafe extern "C" fn cb_url_search_params_get(info: *const FunctionCallbackInfo)
     let this = args.this();
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(st) = url_state(scope, global, wm_slot, this) else {
+        throw_type_error(scope, "Illegal invocation");
         return;
     };
     if let Some(existing) = get_prop(scope, st, "sp") {
@@ -556,6 +571,13 @@ unsafe extern "C" fn cb_url_static_parse(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to execute 'parse' on 'URL': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(c) = url_parse_op(scope, global, args.get(0), args.get(1)) else {
         rv.set_null();
@@ -578,6 +600,13 @@ unsafe extern "C" fn cb_url_static_can_parse(info: *const FunctionCallbackInfo) 
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            "Failed to execute 'canParse' on 'URL': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let ok = url_parse_op(scope, global, args.get(0), args.get(1)).is_some();
     rv.set_bool(ok);
@@ -616,6 +645,17 @@ pub fn install_url_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     let proto = get_prop(scope, ctor.into(), "prototype")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .unwrap();
+    {
+        let pk = v8_str(scope, "prototype");
+        let _ = ctor.define_own_property(
+            scope,
+            pk.into(),
+            proto.into(),
+            PropertyAttribute::READ_ONLY
+                | PropertyAttribute::DONT_ENUM
+                | PropertyAttribute::DONT_DELETE,
+        );
+    }
     let proto_slot = alloc_patch_slot(scope, global, proto.into());
 
     // href
@@ -817,7 +857,7 @@ fn doc_base_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>)
 fn apply_doc_query_encoding<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    cache_slot: i32,
+    enc: &str,
     u: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
     let search = get_prop(scope, u, "search")
@@ -844,7 +884,6 @@ fn apply_doc_query_encoding<'s>(
     let Some(decoded) = decoded else {
         return u;
     };
-    let (enc, _) = ensure_doc_encoding(scope, global, cache_slot);
     let proto = get_prop(scope, u, "protocol")
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
@@ -856,7 +895,7 @@ fn apply_doc_query_encoding<'s>(
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|ops| {
                 let dv = v8_str(tc, &decoded);
-                let ev = v8_str(tc, &enc);
+                let ev = v8_str(tc, enc);
                 let sv = v8::Boolean::new(tc, special);
                 call_method(
                     tc,
@@ -912,12 +951,33 @@ fn elem_href_url<'s>(
     if raw.is_null_or_undefined() {
         return None;
     }
-    let base = doc_base_str(scope, global);
+    let owner_doc = get_prop(scope, el, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .filter(|od| {
+            get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals((*od).into()))
+        });
+    let base = owner_doc
+        .and_then(|od| {
+            get_prop(scope, od, "_url")
+                .or_else(|| get_prop(scope, od, "URL"))
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .unwrap_or_else(|| doc_base_str(scope, global));
     let base_v = v8_str(scope, &base);
     let u = url_parse_op(scope, global, raw, base_v.into())?;
-    let (_, is_utf8) = ensure_doc_encoding(scope, global, cache_slot);
+    let owner_enc = owner_doc
+        .and_then(|od| get_prop(scope, od, "characterSet"))
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope));
+    let (enc, is_utf8) = if let Some(oe) = owner_enc {
+        let utf8 = oe.eq_ignore_ascii_case("utf-8");
+        (oe, utf8)
+    } else {
+        ensure_doc_encoding(scope, global, cache_slot)
+    };
     if !is_utf8 {
-        Some(apply_doc_query_encoding(scope, global, cache_slot, u))
+        Some(apply_doc_query_encoding(scope, global, &enc, u))
     } else {
         Some(u)
     }

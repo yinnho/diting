@@ -143,20 +143,76 @@ use super::v8_util::read_slot_obj as read_wm;
 // TextEncoder
 // =========================================================================
 
+fn read_lift_slot<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    if !this.is_object() {
+        return None;
+    }
+    let wm = get_prop(scope, global, "__diting_liftSlots")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    wm_get(scope, wm, this).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn check_codec_brand<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Value>,
+    expected: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let slot = read_lift_slot(scope, global, this)?;
+    let brand = get_prop(scope, slot, "_codecBrand")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    (brand == expected).then_some(slot)
+}
+
 unsafe extern "C" fn cb_te_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    rv.set(args.this().into());
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'TextEncoder': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if let Some(ds) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let bv = v8_str(scope, "TextEncoder");
+        let ev = v8_str(scope, "utf-8");
+        set_prop(scope, ds, "_codecBrand", bv.into());
+        set_prop(scope, ds, "encoding", ev.into());
+    }
+    rv.set(this.into());
 }
 
 unsafe extern "C" fn cb_te_encoding(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    rv.set(v8_str(scope, "utf-8").into());
+    let global = scope.get_current_context().global(scope);
+    let spec = args.data().to_rust_string_lossy(scope);
+    let (iface, prop) = spec.split_once(':').unwrap_or(("TextEncoder", "encoding"));
+    let Some(slot) = check_codec_brand(scope, global, args.this().into(), iface) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    if let Some(v) = get_prop(scope, slot, prop) {
+        rv.set(v);
+    } else {
+        rv.set(v8_str(scope, "utf-8").into());
+    }
 }
 
 unsafe extern "C" fn cb_te_encode(info: *const FunctionCallbackInfo) {
@@ -165,6 +221,11 @@ unsafe extern "C" fn cb_te_encode(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    if check_codec_brand(scope, global, args.this().into(), "TextEncoder").is_none() {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     let units = if args.length() == 0 || args.get(0).is_undefined() {
         Vec::new()
     } else {
@@ -183,6 +244,11 @@ unsafe extern "C" fn cb_te_encode_into(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    if check_codec_brand(scope, global, args.this().into(), "TextEncoder").is_none() {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     if args.length() < 2 {
         throw_type_error(
             scope,
@@ -291,9 +357,16 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    const PRE: &str = "Failed to construct 'TextDecoder'";
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'TextDecoder': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    const PRE: &str = "Failed to construct 'TextDecoder'";
     let label = args.get(0);
     let name = if label.is_undefined() {
         "utf-8".to_string()
@@ -308,7 +381,7 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
             .filter(|v| v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope));
         match resolved {
-            Some(n) if !n.is_empty() => n,
+            Some(n) if !n.is_empty() && n != "replacement" => n,
             _ => {
                 let msg = v8_str(
                     scope,
@@ -352,21 +425,16 @@ unsafe extern "C" fn cb_td_ctor(info: *const FunctionCallbackInfo) {
     if let Some(ds) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        let bv = v8_str(scope, "TextDecoder");
         let nv = v8_str(scope, &name);
         let fv = v8::Boolean::new(scope, fatal);
         let ibv = v8::Boolean::new(scope, ignore_bom);
+        set_prop(scope, ds, "_codecBrand", bv.into());
         set_prop(scope, ds, "encoding", nv.into());
         set_prop(scope, ds, "fatal", fv.into());
         set_prop(scope, ds, "ignoreBOM", ibv.into());
     }
-    if let Some(wm) = read_wm(scope, global, slot) {
-        let st = v8::Array::new(scope, 2);
-        let pend = vec_to_u8_array(scope, &[]);
-        let bc = v8::Boolean::new(scope, false);
-        st.set_index(scope, 0, pend.into());
-        st.set_index(scope, 1, bc.into());
-        wm_set(scope, wm, this.into(), st.into());
-    }
+    let _ = slot;
     rv.set(this.into());
 }
 
@@ -379,120 +447,73 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let stream = Local::<v8::Object>::try_from(args.get(1))
-        .ok()
-        .and_then(|o| get_prop(scope, o, "stream"))
-        .is_some_and(|v| v.boolean_value(scope));
-    let input = args.get(0);
-    let mut bytes = if input.is_undefined() {
-        Vec::new()
+    let Some(lift_slot) = check_codec_brand(scope, global, this.into(), "TextDecoder") else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let opt_v = args.get(1);
+    let stream = if opt_v.is_null_or_undefined() {
+        false
+    } else if let Ok(o) = Local::<v8::Object>::try_from(opt_v) {
+        let sk = v8_str(scope, "stream");
+        let Some(sv) = o.get(scope, sk.into()) else {
+            return;
+        };
+        sv.boolean_value(scope)
     } else {
+        throw_type_error(
+            scope,
+            "Failed to execute 'decode' on 'TextDecoder': The provided value is not of type 'TextDecodeOptions'.",
+        );
+        return;
+    };
+    let input = args.get(0);
+    let bytes = if input.is_undefined() {
+        Vec::new()
+    } else if input.is_array_buffer()
+        || input.is_array_buffer_view()
+        || input.is_shared_array_buffer()
+    {
         read_bytes_from_val(scope, input)
+    } else {
+        throw_type_error(
+            scope,
+            "Failed to execute 'decode' on 'TextDecoder': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.",
+        );
+        return;
     };
 
-    let st = read_wm(scope, global, slot)
+    let wm_opt = read_wm(scope, global, slot);
+    let st = wm_opt
         .and_then(|wm| wm_get(scope, wm, this.into()))
         .and_then(|v| Local::<v8::Array>::try_from(v).ok());
-    let pending = st
-        .and_then(|s| s.get_index(scope, 0))
-        .map(|v| read_bytes_from_val(scope, v))
-        .unwrap_or_default();
+    let has_active_stream = st
+        .and_then(|s| s.get_index(scope, 1))
+        .is_some_and(|v| v.boolean_value(scope));
 
-    let encoding = get_prop(scope, this, "encoding")
+    let encoding = get_prop(scope, lift_slot, "encoding")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "utf-8".to_string());
-    let fatal = get_prop(scope, this, "fatal").is_some_and(|v| v.boolean_value(scope));
-    let ignore_bom = get_prop(scope, this, "ignoreBOM").is_some_and(|v| v.boolean_value(scope));
+    let fatal = get_prop(scope, lift_slot, "fatal").is_some_and(|v| v.boolean_value(scope));
+    let ignore_bom =
+        get_prop(scope, lift_slot, "ignoreBOM").is_some_and(|v| v.boolean_value(scope));
 
-    if !pending.is_empty() || stream {
-        let mut merged = Vec::with_capacity(pending.len() + bytes.len());
-        merged.extend_from_slice(&pending);
-        merged.extend_from_slice(&bytes);
-        bytes = merged;
-        if stream {
-            if encoding == "utf-8" {
-                let mut cut = bytes.len();
-                let start_back = bytes.len().saturating_sub(4);
-                for i in (start_back..bytes.len()).rev() {
-                    let b = bytes[i];
-                    if (b & 0xC0) == 0x80 {
-                        continue;
-                    }
-                    let need = if b < 0x80 {
-                        0
-                    } else if b < 0xE0 {
-                        1
-                    } else if b < 0xF0 {
-                        2
-                    } else {
-                        3
-                    };
-                    if i + need + 1 > bytes.len() {
-                        cut = i;
-                    }
-                    break;
-                }
-                if let Some(s) = st {
-                    let p_arr = vec_to_u8_array(scope, &bytes[cut..]);
-                    s.set_index(scope, 0, p_arr.into());
-                }
-                bytes.truncate(cut);
-            } else {
-                if let Some(s) = st {
-                    let p_arr = vec_to_u8_array(scope, &bytes);
-                    s.set_index(scope, 0, p_arr.into());
-                }
-                rv.set(v8_str(scope, "").into());
-                return;
-            }
-        } else if let Some(s) = st {
-            let empty = vec_to_u8_array(scope, &[]);
-            s.set_index(scope, 0, empty.into());
-        }
-    }
-    if !stream {
-        if let Some(s) = st {
-            let empty = vec_to_u8_array(scope, &[]);
-            s.set_index(scope, 0, empty.into());
-        }
-    }
-
-    if encoding == "utf-8" && !fatal {
-        let mut off = 0usize;
-        let bom_checked = st
-            .and_then(|s| s.get_index(scope, 1))
-            .is_some_and(|v| v.boolean_value(scope));
-        if !bom_checked && !bytes.is_empty() {
-            if stream {
-                if let Some(s) = st {
-                    let tv = v8::Boolean::new(scope, true);
-                    s.set_index(scope, 1, tv.into());
-                }
-            }
-            if !ignore_bom
-                && bytes.len() >= 3
-                && bytes[0] == 0xEF
-                && bytes[1] == 0xBB
-                && bytes[2] == 0xBF
-            {
-                off = 3;
-            }
-        }
-        if !stream {
-            if let Some(s) = st {
-                let fv = v8::Boolean::new(scope, false);
-                s.set_index(scope, 1, fv.into());
-            }
-        }
+    // Zero-allocation fast path for non-streaming, non-fatal UTF-8 when no
+    // prior streaming state is active.
+    if !stream && !has_active_stream && encoding == "utf-8" && !fatal {
+        let off = if !ignore_bom
+            && bytes.len() >= 3
+            && bytes[0] == 0xEF
+            && bytes[1] == 0xBB
+            && bytes[2] == 0xBF
+        {
+            3
+        } else {
+            0
+        };
         let units = whatwg_utf8_decode_u16(&bytes, off);
         rv.set(u16_to_v8_str(scope, &units).into());
         return;
-    }
-    if !stream {
-        if let Some(s) = st {
-            let fv = v8::Boolean::new(scope, false);
-            s.set_index(scope, 1, fv.into());
-        }
     }
 
     let Some(ops) =
@@ -504,12 +525,61 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
     let bv = vec_to_u8_array(scope, &bytes);
     let fv = v8::Boolean::new(scope, fatal);
     let ibv = v8::Boolean::new(scope, ignore_bom);
-    let Some(raw) = call_method(
-        scope,
-        ops,
-        "op_text_decode",
-        &[ev.into(), bv.into(), fv.into(), ibv.into()],
-    ) else {
+
+    let (raw_opt, st_for_update) = if !stream && !has_active_stream {
+        (
+            call_method(
+                scope,
+                ops,
+                "op_text_decode",
+                &[ev.into(), bv.into(), fv.into(), ibv.into()],
+            ),
+            None,
+        )
+    } else {
+        let (st_arr, dec_id) = if let Some(s) = st {
+            let id = s
+                .get_index(scope, 0)
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(1);
+            (Some(s), id)
+        } else if let Some(wm) = wm_opt {
+            let next_id = get_prop(scope, global, "__diting_tdSeq")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0)
+                .wrapping_add(1)
+                .max(1);
+            let id_v = v8::Integer::new_from_unsigned(scope, next_id);
+            set_prop(scope, global, "__diting_tdSeq", id_v.into());
+            let s = v8::Array::new(scope, 2);
+            let fl = v8::Boolean::new(scope, false);
+            s.set_index(scope, 0, id_v.into());
+            s.set_index(scope, 1, fl.into());
+            wm_set(scope, wm, this.into(), s.into());
+            (Some(s), next_id)
+        } else {
+            (None, 0)
+        };
+        let id_v = v8::Integer::new_from_unsigned(scope, dec_id);
+        let sv = v8::Boolean::new(scope, stream);
+        (
+            call_method(
+                scope,
+                ops,
+                "op_text_decoder_stream",
+                &[
+                    id_v.into(),
+                    ev.into(),
+                    bv.into(),
+                    fv.into(),
+                    ibv.into(),
+                    sv.into(),
+                ],
+            ),
+            st_arr,
+        )
+    };
+    let Some(raw) = raw_opt else {
         return;
     };
     let rs = raw.to_rust_string_lossy(scope);
@@ -519,7 +589,12 @@ unsafe extern "C" fn cb_td_decode(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    if !get_prop(scope, parsed, "ok").is_some_and(|v| v.boolean_value(scope)) {
+    let ok = get_prop(scope, parsed, "ok").is_some_and(|v| v.boolean_value(scope));
+    if let Some(s) = st_for_update {
+        let act_v = v8::Boolean::new(scope, stream && ok);
+        s.set_index(scope, 1, act_v.into());
+    }
+    if !ok {
         throw_type_error(
             scope,
             "Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.",
@@ -606,6 +681,13 @@ unsafe extern "C" fn cb_tes_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'TextEncoderStream': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let (Some(te_ctor), Some(ts_ctor)) = (
         get_prop(scope, global, "TextEncoder")
@@ -647,6 +729,10 @@ unsafe extern "C" fn cb_tes_ctor(info: *const FunctionCallbackInfo) {
     if let Some(es) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        let bv = v8_str(scope, "TextEncoderStream");
+        let ev = v8_str(scope, "utf-8");
+        set_prop(scope, es, "_codecBrand", bv.into());
+        set_prop(scope, es, "encoding", ev.into());
         if let Some(r) = get_prop(scope, ts, "readable") {
             set_prop(scope, es, "readable", r);
         }
@@ -704,6 +790,13 @@ unsafe extern "C" fn cb_tds_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'TextDecoderStream': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let (Some(td_ctor), Some(ts_ctor)) = (
         get_prop(scope, global, "TextDecoder")
@@ -739,6 +832,8 @@ unsafe extern "C" fn cb_tds_ctor(info: *const FunctionCallbackInfo) {
     if let Some(ds2) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
+        let bv = v8_str(scope, "TextDecoderStream");
+        set_prop(scope, ds2, "_codecBrand", bv.into());
         for (src, k) in [
             (ts, "readable"),
             (ts, "writable"),
@@ -944,16 +1039,38 @@ unsafe extern "C" fn cb_ds_ctor(info: *const FunctionCallbackInfo) {
 pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let undef: Local<v8::Value> = v8::undefined(scope).into();
 
+    let lock_proto =
+        |scope: &mut v8::PinScope<'_, '_>, ctor: Local<v8::Function>, proto: Local<v8::Object>| {
+            let pk = v8_str(scope, "prototype");
+            let _ = ctor.define_own_property(
+                scope,
+                pk.into(),
+                proto.into(),
+                v8::PropertyAttribute::READ_ONLY
+                    | v8::PropertyAttribute::DONT_ENUM
+                    | v8::PropertyAttribute::DONT_DELETE,
+            );
+        };
+
     if get_prop(scope, global, "TextEncoder").is_none_or(|v| v.is_undefined()) {
         let ctor = mk_ctor(scope, cb_te_ctor, "TextEncoder", 0, undef);
         let proto = get_prop(scope, ctor.into(), "prototype")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .unwrap();
-        def_acc_data(scope, proto, "encoding", cb_te_encoding, None, None);
+        let te_enc_tag = v8_str(scope, "TextEncoder:encoding");
+        def_acc_data(
+            scope,
+            proto,
+            "encoding",
+            cb_te_encoding,
+            None,
+            Some(te_enc_tag.into()),
+        );
         let f_enc = make_native_fn(scope, cb_te_encode, "encode", 1, None).unwrap();
         let f_into = make_native_fn(scope, cb_te_encode_into, "encodeInto", 2, None).unwrap();
         set_prop(scope, proto, "encode", f_enc.into());
         set_prop(scope, proto, "encodeInto", f_into.into());
+        lock_proto(scope, ctor, proto);
         set_prop(scope, global, "TextEncoder", ctor.into());
     }
 
@@ -965,8 +1082,13 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let proto = get_prop(scope, ctor.into(), "prototype")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .unwrap();
+        for prop in ["encoding", "fatal", "ignoreBOM"] {
+            let tag = v8_str(scope, &format!("TextDecoder:{prop}"));
+            def_acc_data(scope, proto, prop, cb_te_encoding, None, Some(tag.into()));
+        }
         let f_dec = mk_fn(scope, cb_td_decode, "decode", 2, sv);
         set_prop(scope, proto, "decode", f_dec.into());
+        lock_proto(scope, ctor, proto);
         set_prop(scope, global, "TextDecoder", ctor.into());
     }
 
@@ -975,10 +1097,27 @@ pub fn install_text_codec(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         let tes_p = get_prop(scope, tes.into(), "prototype")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .unwrap();
-        def_acc_data(scope, tes_p, "encoding", cb_te_encoding, None, None);
+        let tes_enc_tag = v8_str(scope, "TextEncoderStream:encoding");
+        def_acc_data(
+            scope,
+            tes_p,
+            "encoding",
+            cb_te_encoding,
+            None,
+            Some(tes_enc_tag.into()),
+        );
+        lock_proto(scope, tes, tes_p);
         set_prop(scope, global, "TextEncoderStream", tes.into());
 
         let tds = mk_ctor(scope, cb_tds_ctor, "TextDecoderStream", 2, undef);
+        let tds_p = get_prop(scope, tds.into(), "prototype")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .unwrap();
+        for prop in ["encoding", "fatal", "ignoreBOM"] {
+            let tag = v8_str(scope, &format!("TextDecoderStream:{prop}"));
+            def_acc_data(scope, tds_p, prop, cb_te_encoding, None, Some(tag.into()));
+        }
+        lock_proto(scope, tds, tds_p);
         set_prop(scope, global, "TextDecoderStream", tds.into());
 
         let fv = v8::Boolean::new(scope, false);

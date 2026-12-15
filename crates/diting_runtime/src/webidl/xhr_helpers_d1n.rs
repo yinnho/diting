@@ -104,6 +104,21 @@ pub(super) fn decode_xhr_bytes_with_bom_and_charset<'s>(
             if is_utf8 {
                 break;
             }
+            // WHATWG Encoding §4.2: the "replacement" encoding is rejected by
+            // `TextDecoder` but still valid for XHR/document decoding (non-empty -> U+FFFD).
+            let is_replacement = get_prop(scope, global, "_OPS")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|ops| {
+                    let lv = v8_str(scope, &label);
+                    call_method(scope, ops, "op_encoding_for_label", &[lv.into()])
+                })
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "replacement");
+            if is_replacement {
+                let len = Local::<v8::ArrayBufferView>::try_from(bytes)
+                    .map(|v| v.byte_length())
+                    .unwrap_or(0);
+                return v8_str(scope, if len == 0 { "" } else { "\u{FFFD}" });
+            }
             let decoded = {
                 v8::tc_scope!(let tc, scope);
                 let lv = v8_str(tc, &label);

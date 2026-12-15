@@ -125,6 +125,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::document_gaps_d1k::document_gaps_d1k_external_refs());
     refs.extend(super::event_classes_d1k::event_classes_d1k_external_refs());
     refs.extend(super::streams_d1k::streams_d1k_external_refs());
+    refs.extend(super::streams_qs_d1k::streams_qs_external_refs());
     refs.extend(super::message_port_d1k::message_port_d1k_external_refs());
     refs.extend(super::form_validation_d1k::form_validation_d1k_external_refs());
     refs.extend(super::websocket_d1k::websocket_d1k_external_refs());

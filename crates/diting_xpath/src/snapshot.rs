@@ -175,6 +175,24 @@ impl SnapshotBuilder {
         id
     }
 
+    pub fn append_standalone_attribute(
+        &mut self,
+        local_name: impl Into<String>,
+        value: impl Into<String>,
+        prefix: Option<String>,
+        namespace: Option<String>,
+    ) -> SnapshotNodeId {
+        self.push_node(
+            None,
+            SnapshotNodeKind::Attribute(SnapshotAttributeData {
+                prefix,
+                namespace: namespace.unwrap_or_default(),
+                local_name: local_name.into(),
+                value: value.into(),
+            }),
+        )
+    }
+
     pub fn append_text(
         &mut self,
         parent: Option<SnapshotNodeId>,
@@ -567,21 +585,19 @@ impl Document for SnapshotDocument {
         &self,
         id: &str,
     ) -> impl Iterator<Item = <Self::Node as Node>::Element> {
-        let out = (0..self.nodes.len())
-            .filter_map(|node_id| {
-                let node = SnapshotNode {
-                    nodes: Arc::clone(&self.nodes),
-                    id: node_id,
-                };
-                let element = node.as_element()?;
-                let matches_id = element.attributes().any(|attribute| {
-                    let data = attribute.data();
-                    data.local_name == "id" && data.value == id
-                });
-                matches_id.then_some(element)
-            })
-            .collect::<Vec<_>>();
-        out.into_iter()
+        let first = (0..self.nodes.len()).find_map(|node_id| {
+            let node = SnapshotNode {
+                nodes: Arc::clone(&self.nodes),
+                id: node_id,
+            };
+            let element = node.as_element()?;
+            let matches_id = element.attributes().any(|attribute| {
+                let data = attribute.data();
+                data.local_name == "id" && data.value == id
+            });
+            matches_id.then_some(element)
+        });
+        first.into_iter()
     }
 }
 

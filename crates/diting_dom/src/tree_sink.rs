@@ -277,17 +277,21 @@ pub fn parse_html_with_options(
     allow_declarative_shadow_roots: bool,
 ) -> DomTree {
     use diting_html5ever::tendril::TendrilSink;
+    use diting_html5ever::tokenizer::TokenizerOpts;
     use diting_html5ever::tree_builder::TreeBuilderOpts;
     use diting_html5ever::{parse_document, ParseOpts};
 
     let tree = DomTree::new();
     tree.set_scripting_enabled(scripting_enabled);
     let opts = ParseOpts {
+        tokenizer: TokenizerOpts {
+            discard_bom: false,
+            ..Default::default()
+        },
         tree_builder: TreeBuilderOpts {
             scripting_enabled,
             ..Default::default()
         },
-        ..Default::default()
     };
     let tree = parse_document(tree, opts).from_utf8().one(html.as_bytes());
     if allow_declarative_shadow_roots {
@@ -339,17 +343,21 @@ pub fn parse_fragment_with_options(
     allow_declarative_shadow_roots: bool,
 ) -> DomTree {
     use diting_html5ever::tendril::TendrilSink;
+    use diting_html5ever::tokenizer::TokenizerOpts;
     use diting_html5ever::tree_builder::TreeBuilderOpts;
     use diting_html5ever::{parse_fragment, ParseOpts};
 
     let tree = DomTree::new();
     tree.set_scripting_enabled(scripting_enabled);
     let opts = ParseOpts {
+        tokenizer: TokenizerOpts {
+            discard_bom: false,
+            ..Default::default()
+        },
         tree_builder: TreeBuilderOpts {
             scripting_enabled,
             ..Default::default()
         },
-        ..Default::default()
     };
     let tree = parse_fragment(tree, opts, context_name, vec![], true)
         .from_utf8()

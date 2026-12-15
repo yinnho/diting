@@ -461,6 +461,7 @@ fn global_fn<'s>(
 fn wrap_nodes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     list: Local<'_, v8::Array>,
+    standalone_ctx: Option<Local<'_, v8::Object>>,
 ) -> Local<'s, v8::Array> {
     let global = scope.get_current_context().global(scope);
     let out = v8::Array::new(scope, 0);
@@ -471,6 +472,7 @@ fn wrap_nodes<'s>(
     let lift_fn = global_fn(scope, global, "__diting_liftSlot");
     let nid_k = v8::String::new(scope, "nid").unwrap();
     let attr_k = v8::String::new(scope, "attr").unwrap();
+    let sa_k = v8::String::new(scope, "standalone_attr").unwrap();
     let name_k = v8::String::new(scope, "name").unwrap();
     let oek = v8::String::new(scope, "ownerElement").unwrap();
     let null_v: Local<v8::Value> = v8::null(scope).into();
@@ -483,6 +485,16 @@ fn wrap_nodes<'s>(
         else {
             continue;
         };
+        if it
+            .get(scope, sa_k.into())
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            if let Some(sa) = standalone_ctx {
+                out.set_index(scope, dst, sa.into());
+                dst += 1;
+            }
+            continue;
+        }
         if let Some(nid) = it.get(scope, nid_k.into()).filter(|v| !v.is_undefined()) {
             if let Some(n) = wrap_fn.call(scope, global.into(), &[nid]) {
                 if n.boolean_value(scope) {
@@ -556,42 +568,81 @@ pub(crate) fn resolve_map<'s>(
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         let lnu_k = v8::String::new(scope, "lookupNamespaceURI").unwrap();
+        let report_fn = global_fn(scope, global, "__diting_reportUncaughtError");
+        let report_err = |sc: &mut v8::PinScope<'_, '_>, err: Local<v8::Value>| {
+            if let Some(rf) = report_fn {
+                let _ = rf.call(sc, global.into(), &[err]);
+            }
+        };
         for i in 0..pfs.length() {
             let Some(pf) = pfs.get_index(scope, i) else {
                 continue;
             };
-            let uri: Option<Local<v8::Value>> = match resolver {
-                Some(res) if res.is_function() => {
+            let Some(res) = resolver else {
+                continue;
+            };
+            let uri_str: Option<String> = {
+                v8::tc_scope!(let tc, scope);
+                let call_val: Option<Local<v8::Value>> = if res.is_function() {
                     let rf = Local::<v8::Function>::try_from(res).ok()?;
-                    Some(rf.call(scope, global.into(), &[pf])?)
-                }
-                Some(res) if res.is_object() => {
+                    let undef: Local<v8::Value> = v8::undefined(tc).into();
+                    rf.call(tc, undef, &[pf])
+                } else if res.is_object() {
                     let ro = Local::<v8::Object>::try_from(res).ok()?;
-                    if let Some(lf) = ro
-                        .get(scope, lnu_k.into())
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
-                        Some(lf.call(scope, ro.into(), &[pf])?)
-                    } else {
-                        None
+                    match ro.get(tc, lnu_k.into()) {
+                        Some(prop) => {
+                            if let Ok(lf) = Local::<v8::Function>::try_from(prop) {
+                                lf.call(tc, ro.into(), &[pf])
+                            } else {
+                                let msg = v8::String::new(
+                                    tc,
+                                    "Property 'lookupNamespaceURI' is not callable.",
+                                )
+                                .unwrap();
+                                let te = v8::Exception::type_error(tc, msg);
+                                report_err(tc, te);
+                                None
+                            }
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if tc.has_caught() {
+                    let exc = tc.exception();
+                    tc.reset();
+                    if let Some(e) = exc {
+                        report_err(tc, e);
+                    }
+                    None
+                } else {
+                    match call_val {
+                        None => None,
+                        Some(u) if u.is_null_or_undefined() => None,
+                        Some(u) => match u.to_string(tc) {
+                            Some(us) => Some(us.to_rust_string_lossy(tc)),
+                            None => {
+                                let exc = tc.exception();
+                                tc.reset();
+                                if let Some(e) = exc {
+                                    report_err(tc, e);
+                                }
+                                None
+                            }
+                        },
                     }
                 }
-                _ => None,
             };
-            let is_empty = match uri {
-                None => true,
-                Some(u) if u.is_null_or_undefined() => true,
-                Some(u) if u.is_string() && u.to_rust_string_lossy(scope).is_empty() => true,
-                _ => false,
-            };
-            if is_empty {
-                if resolver.is_some() {
+            match uri_str {
+                None => {
                     throw_ns_err(scope, pre, src);
                     return None;
                 }
-            } else if let Some(u) = uri {
-                let us = u.to_string(scope)?;
-                map.set(scope, pf, us.into());
+                Some(us) => {
+                    let v = v8::String::new(scope, &us).unwrap();
+                    map.set(scope, pf, v.into());
+                }
             }
         }
     }
@@ -625,6 +676,10 @@ pub(crate) fn run_native<'s>(
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
         if nt == 2 {
+            let nm = node
+                .get(scope, nk.into())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
             if let Some(oe) = node
                 .get(scope, oek.into())
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -632,13 +687,14 @@ pub(crate) fn run_native<'s>(
                 let onid = oe
                     .get(scope, nid_k.into())
                     .unwrap_or_else(|| v8::Integer::new(scope, -1).into());
-                let nm = node
-                    .get(scope, nk.into())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
                 (onid, nm)
             } else {
-                (v8::Integer::new(scope, -1).into(), String::new())
+                let vk = v8::String::new(scope, "value").unwrap();
+                let val = node
+                    .get(scope, vk.into())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                (v8::Integer::new(scope, -2).into(), format!("{nm}\0{val}"))
             }
         } else {
             (v8::Integer::new(scope, -1).into(), String::new())
@@ -702,7 +758,7 @@ pub(crate) fn run_native<'s>(
         ),
         _ => {
             let raw_nodes = Local::<v8::Array>::try_from(ok.get(scope, nodes_k.into())?).ok()?;
-            XPathOut::Nodes(wrap_nodes(scope, raw_nodes))
+            XPathOut::Nodes(wrap_nodes(scope, raw_nodes, Some(node)))
         }
     };
     make_result(scope, ctx, out, ty, pre)

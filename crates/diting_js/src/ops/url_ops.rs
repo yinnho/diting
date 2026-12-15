@@ -1,6 +1,20 @@
 // URL op 面：parse/set/resolve + 部件写回 — split out of the god file (ratchet, #75).
 use diting_ops::diting_op;
 
+/// WHATWG URL §6 origin serialization: `blob:` only inherits its inner URL's
+/// origin when the inner scheme is `http` or `https` (otherwise `"null"`).
+fn whatwg_url_origin(u: &url::Url) -> String {
+    if u.scheme() == "blob" {
+        if let Ok(inner) = url::Url::parse(u.path()) {
+            if matches!(inner.scheme(), "http" | "https") {
+                return inner.origin().ascii_serialization();
+            }
+        }
+        return "null".to_string();
+    }
+    u.origin().ascii_serialization()
+}
+
 /// Serialize a parsed URL into the WHATWG IDL component shape consumed by the
 /// `URL` class in bootstrap.js. Getters read these fields directly so no op
 /// call happens per property access.
@@ -35,7 +49,7 @@ pub(super) fn url_components(u: &url::Url) -> serde_json::Value {
         "pathname": u.path(),
         "search": search,
         "hash": hash,
-        "origin": u.origin().ascii_serialization(),
+        "origin": whatwg_url_origin(u),
     })
 }
 
@@ -61,6 +75,18 @@ pub(super) fn op_url_parse(#[string] href: &str, #[string] base: &str) -> String
     .unwrap_or_else(|_| "{\"ok\":false}".to_string())
 }
 
+fn strip_ascii_tab_newline(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+        std::borrow::Cow::Owned(
+            s.chars()
+                .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 /// Apply a WHATWG URL setter (`part` = href/protocol/username/password/host/
 /// hostname/port/pathname/search/hash) to `href` and return the new components.
 pub(super) fn url_set_inner(href: &str, part: &str, value: &str) -> Option<serde_json::Value> {
@@ -71,48 +97,69 @@ pub(super) fn url_set_inner(href: &str, part: &str, value: &str) -> Option<serde
             return Some(url_components(&nu));
         }
         "protocol" => {
-            let _ = u.set_scheme(value.trim_end_matches(':'));
+            let clean = strip_ascii_tab_newline(value);
+            let _ = url::quirks::set_protocol(&mut u, &clean);
         }
         "username" => {
-            let _ = u.set_username(value);
+            let _ = url::quirks::set_username(&mut u, value);
         }
         "password" => {
-            let _ = u.set_password(if value.is_empty() { None } else { Some(value) });
+            let _ = url::quirks::set_password(&mut u, value);
         }
-        "host" => set_host_port(&mut u, value),
+        "host" => {
+            let clean = strip_ascii_tab_newline(value);
+            if u.scheme() == "file" {
+                // WHATWG file-host state: stop at '/', '?', '#', '\\'; reject port
+                // (':'), normalize ASCII-case-insensitive "localhost" to empty host.
+                let cut = clean.split(['/', '?', '#', '\\']).next().unwrap_or(&clean);
+                if !cut.contains(':')
+                    && url::quirks::set_hostname(&mut u, cut).is_ok()
+                    && u.host_str()
+                        .is_some_and(|h| h.eq_ignore_ascii_case("localhost"))
+                {
+                    let _ = url::quirks::set_hostname(&mut u, "");
+                }
+            } else {
+                let _ = url::quirks::set_host(&mut u, &clean);
+            }
+        }
         "hostname" => {
-            if !value.is_empty() {
-                let _ = u.set_host(Some(value));
+            let clean = strip_ascii_tab_newline(value);
+            if u.scheme() == "file" {
+                let cut = clean.split(['/', '?', '#', '\\']).next().unwrap_or(&clean);
+                if !cut.contains(':')
+                    && url::quirks::set_hostname(&mut u, cut).is_ok()
+                    && u.host_str()
+                        .is_some_and(|h| h.eq_ignore_ascii_case("localhost"))
+                {
+                    let _ = url::quirks::set_hostname(&mut u, "");
+                }
+            } else {
+                let _ = url::quirks::set_hostname(&mut u, &clean);
             }
         }
         "port" => {
-            // WHATWG port state consumes the leading ASCII digits and stops
-            // at the first non-digit, so "8080abc" sets 8080; no digits or a
-            // number above 65535 leaves the port untouched.
-            if value.is_empty() {
-                let _ = u.set_port(None);
-            } else {
-                let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(p) = digits.parse::<u32>() {
-                    if p <= 65535 {
-                        let _ = u.set_port(Some(p as u16));
-                    }
-                }
-            }
+            let clean = strip_ascii_tab_newline(value);
+            let _ = url::quirks::set_port(&mut u, &clean);
         }
-        "pathname" => u.set_path(value),
+        "pathname" => {
+            let clean = strip_ascii_tab_newline(value);
+            url::quirks::set_pathname(&mut u, &clean);
+        }
         "search" => {
-            // Null only when the ORIGINAL value is the empty string; a bare
-            // "?" sets an empty query that still serializes its delimiter
-            // (href ends in "?").
             let opaque_trailing_space =
                 if u.cannot_be_a_base() && value.is_empty() && u.path().ends_with(' ') {
                     Some(u.path().to_string())
                 } else {
                     None
                 };
-            let q = value.strip_prefix('?').unwrap_or(value);
-            u.set_query(if value.is_empty() { None } else { Some(q) });
+            if value.is_empty() {
+                u.set_query(None);
+            } else {
+                let stripped = value.strip_prefix('?').unwrap_or(value);
+                let clean = strip_ascii_tab_newline(stripped);
+                u.set_query(Some(&clean));
+            }
             if let Some(p) = opaque_trailing_space {
                 if let Some(prefix) = p.strip_suffix(' ') {
                     let frag = u.fragment().map(|f| format!("#{f}")).unwrap_or_default();
@@ -124,8 +171,13 @@ pub(super) fn url_set_inner(href: &str, part: &str, value: &str) -> Option<serde
             }
         }
         "hash" => {
-            let f = value.strip_prefix('#').unwrap_or(value);
-            u.set_fragment(if value.is_empty() { None } else { Some(f) });
+            if value.is_empty() {
+                u.set_fragment(None);
+            } else {
+                let stripped = value.strip_prefix('#').unwrap_or(value);
+                let clean = strip_ascii_tab_newline(stripped);
+                u.set_fragment(Some(&clean));
+            }
         }
         _ => {}
     }
@@ -149,40 +201,6 @@ pub(super) fn op_url_set(
             Err(_) => "{\"ok\":false}".to_string(),
         },
     }
-}
-
-/// Best-effort `host` setter: split `host[:port]` (handling bracketed IPv6) and
-/// apply hostname and port separately, since `url::Url::set_host` rejects a port.
-pub(super) fn set_host_port(u: &mut url::Url, value: &str) {
-    // IPv6 literals are bracketed; never split inside the brackets.
-    if value.starts_with('[') {
-        if let Some(close) = value.find(']') {
-            let host = &value[..=close];
-            let rest = &value[close + 1..];
-            if u.set_host(Some(host)).is_ok() {
-                if let Some(p) = rest.strip_prefix(':') {
-                    if !p.is_empty() {
-                        if let Ok(pn) = p.parse::<u16>() {
-                            let _ = u.set_port(Some(pn));
-                        }
-                    }
-                }
-            }
-            return;
-        }
-    }
-    if let Some(idx) = value.rfind(':') {
-        let (h, p) = (&value[..idx], &value[idx + 1..]);
-        if p.is_empty() || p.chars().all(|c| c.is_ascii_digit()) {
-            if u.set_host(Some(h)).is_ok() && !p.is_empty() {
-                if let Ok(pn) = p.parse::<u16>() {
-                    let _ = u.set_port(Some(pn));
-                }
-            }
-            return;
-        }
-    }
-    let _ = u.set_host(Some(value));
 }
 
 /// Resolve `href` against optional `base` and return only the serialized

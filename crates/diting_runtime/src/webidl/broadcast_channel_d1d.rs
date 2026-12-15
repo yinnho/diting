@@ -704,6 +704,13 @@ pub(super) unsafe extern "C" fn cb_bc_post_message(info: *const FunctionCallback
         return;
     }
     let global = scope.get_current_context().global(scope);
+    let cl_k = v8::String::new(scope, "_closing").unwrap();
+    if global
+        .get(scope, cl_k.into())
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
     let reg_slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(reg) =
         read_patch_slot(scope, global, reg_slot).and_then(|v| Local::<v8::Map>::try_from(v).ok())

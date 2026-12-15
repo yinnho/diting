@@ -1072,5 +1072,16 @@ pub fn install_url_search_params(scope: &mut v8::PinScope<'_, '_>, global: Local
         let _ = proto.define_property(scope, sym.into(), &desc);
     }
 
+    {
+        let pk = v8_str(scope, "prototype");
+        let _ = ctor.define_own_property(
+            scope,
+            pk.into(),
+            proto.into(),
+            v8::PropertyAttribute::READ_ONLY
+                | v8::PropertyAttribute::DONT_ENUM
+                | v8::PropertyAttribute::DONT_DELETE,
+        );
+    }
     set_prop(scope, global, "URLSearchParams", ctor.into());
 }

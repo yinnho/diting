@@ -1668,12 +1668,21 @@ async fn test_compression_and_decompression_streams_all_formats() {
                 }
 
                 // SharedArrayBuffer-backed view must reject with TypeError.
+                // Read from `.readable` to relieve WHATWG TransformStream
+                // initial backpressure (`readableHighWaterMark = 0`), matching
+                // Chrome and WPT `compression/compression-bad-chunks.any.js`.
                 let sabErr = null;
                 try {
                     const cs = new CompressionStream('gzip');
+                    const r = cs.readable.getReader();
                     const w = cs.writable.getWriter();
                     const sab = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
-                    await w.write(new Uint8Array(sab, 0, 8));
+                    const rp = r.read().catch(() => {});
+                    try {
+                        await w.write(new Uint8Array(sab, 0, 8));
+                    } finally {
+                        await rp;
+                    }
                 } catch (e) {
                     sabErr = e && e.name;
                 }

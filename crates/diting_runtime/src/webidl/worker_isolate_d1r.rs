@@ -915,6 +915,7 @@ pub fn dress_dedicated_worker_global_scope(
         "OfflineAudioContext",
         "BaseAudioContext",
         "MediaError",
+        "webkitURL",
         "name",
         "origin",
         "location",

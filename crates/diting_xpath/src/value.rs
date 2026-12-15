@@ -51,6 +51,7 @@ impl<N: Node> NodeSet<N> {
     where
         I: IntoIterator<Item = N>,
     {
+        self.is_sorted = false;
         self.nodes.extend(iter);
     }
 

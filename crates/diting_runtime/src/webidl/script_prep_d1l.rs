@@ -30,7 +30,7 @@ pub(crate) fn script_prep_d1l_external_refs() -> [RawCb; 4] {
 
 use super::v8_util::read_slot_arr as sp_state;
 
-pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
+pub fn decode_data_url_bytes_rust(url: &str) -> Result<(String, Vec<u8>), &'static str> {
     let Some(comma) = url.find(',') else {
         return Err("Invalid dynamic script data URL");
     };
@@ -69,7 +69,6 @@ pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
                 encoded.push('=');
             }
         }
-        // Final strict 4-char group validation matching the regex.
         let bytes_enc = encoded.as_bytes();
         if !bytes_enc.len().is_multiple_of(4) {
             return Err("Invalid dynamic script data URL base64");
@@ -82,11 +81,16 @@ pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
             }
         }
         let decoded = decode_base64_clean(&encoded);
-        return Ok(String::from_utf8_lossy(&decoded).into_owned());
+        return Ok((meta.to_string(), decoded));
     }
 
     let decoded = super::fetch_helpers_d1j::percent_decode_to_bytes(payload);
-    Ok(String::from_utf8_lossy(&decoded).into_owned())
+    Ok((meta.to_string(), decoded))
+}
+
+pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
+    let (_, bytes) = decode_data_url_bytes_rust(url)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 unsafe extern "C" fn cb_decode_data_script_url(info: *const FunctionCallbackInfo) {

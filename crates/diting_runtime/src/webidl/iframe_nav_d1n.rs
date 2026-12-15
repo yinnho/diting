@@ -219,6 +219,12 @@ pub(super) fn window_origin(
             })
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
+        if u.as_bytes()
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+        {
+            return "null".to_string();
+        }
         if u.is_empty() || u == "about:blank" || u == "about:srcdoc" || !u.contains("://") {
             return page_origin(scope, global, fallback);
         }

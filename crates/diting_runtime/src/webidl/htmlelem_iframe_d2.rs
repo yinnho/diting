@@ -348,10 +348,80 @@ pub(crate) fn load_iframe_request_impl(
             .get(..5)
             .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
     {
-        match super::script_prep_d1l::decode_data_text_url_rust(trimmed_url) {
-            Ok(html) => {
+        match super::script_prep_d1l::decode_data_url_bytes_rust(trimmed_url) {
+            Ok((meta, raw_bytes)) => {
+                let meta_ct: String = meta
+                    .split(';')
+                    .filter(|p| !p.trim().eq_ignore_ascii_case("base64"))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                let (html, doc_charset) = if meta_ct.to_ascii_lowercase().contains("charset=") {
+                    let b64 = super::fetch_helpers_d1j::encode_base64(&raw_bytes);
+                    let decoded_obj = get_prop(scope, global, "_OPS")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|ops| {
+                            let bv = v8_str(scope, &b64);
+                            let ctv = v8_str(scope, &meta_ct);
+                            let pev = v8_str(scope, "");
+                            call_method(
+                                scope,
+                                ops,
+                                "op_decode_iframe_doc",
+                                &[bv.into(), ctv.into(), pev.into()],
+                            )
+                        })
+                        .and_then(|v| v.to_string(scope))
+                        .and_then(|s| {
+                            v8::tc_scope!(let tc, scope);
+                            v8::json::parse(tc, s)
+                        })
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    if let Some(dobj) = decoded_obj {
+                        let txt = get_prop(scope, dobj, "text")
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        let cs = get_prop(scope, dobj, "charset")
+                            .filter(|v| v.is_string() && v.boolean_value(scope))
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_else(|| "UTF-8".to_string());
+                        let pl =
+                            get_prop(scope, dobj, "plain").is_some_and(|v| v.boolean_value(scope));
+                        let body_html = if pl {
+                            wrap_text_plain_as_html(&txt)
+                        } else {
+                            txt
+                        };
+                        (body_html, Some(cs))
+                    } else {
+                        (String::from_utf8_lossy(&raw_bytes).into_owned(), None)
+                    }
+                } else {
+                    (String::from_utf8_lossy(&raw_bytes).into_owned(), None)
+                };
                 v8::tc_scope!(let tc, scope);
                 build_iframe_doc_win(tc, global, el, &html, trimmed_url, false);
+                if let Some(cs) = doc_charset {
+                    if let Some(idoc) = get_prop(tc, el, "_iframeDoc")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let csv = v8_str(tc, &cs);
+                        super::iframe_doc_d1n::def_own_val(
+                            tc,
+                            global,
+                            idoc,
+                            "characterSet",
+                            csv.into(),
+                        );
+                        super::iframe_doc_d1n::def_own_val(
+                            tc,
+                            global,
+                            idoc,
+                            "inputEncoding",
+                            csv.into(),
+                        );
+                        super::iframe_doc_d1n::def_own_val(tc, global, idoc, "charset", csv.into());
+                    }
+                }
                 let seq_v = v8::Number::new(tc, seq);
                 let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
                 if let Some(ex) = tc.exception() {
@@ -724,29 +794,90 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
             finish_empty_iframe_load(scope, global, el, &fin_url);
             return;
         }
-        let raw_html = parsed
-            .and_then(|p| get_prop(scope, p, "body"))
-            .filter(|v| v.is_string())
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
+        let parent_enc = get_prop(scope, el, "_parentWin")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|pw| get_prop(scope, pw, "document"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|d| get_prop(scope, d, "characterSet"))
+            .filter(|v| v.is_string() && v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope))
             .or_else(|| {
-                parsed
-                    .and_then(|p| get_prop(scope, p, "bodyBase64"))
-                    .filter(|v| v.is_string())
-                    .and_then(|v| v.to_string(scope))
-                    .map(|s| {
-                        let b64 = s.to_rust_string_lossy(scope);
-                        let bytes = super::fetch_helpers_d1j::decode_base64_clean(&b64);
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    })
+                call_global(scope, global, "_docEncoding", &[])
+                    .filter(|v| v.is_string() && v.boolean_value(scope))
+                    .map(|v| v.to_rust_string_lossy(scope))
             })
             .unwrap_or_default();
-        let html = if is_plain_text_ct(&ct) {
-            wrap_text_plain_as_html(&raw_html)
+        let b64_opt = parsed
+            .and_then(|p| get_prop(scope, p, "bodyBase64"))
+            .filter(|v| v.is_string())
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope));
+        let (decoded_body, doc_charset, wrap_plain) = if let Some(b64) = b64_opt {
+            let decoded_obj = get_prop(scope, global, "_OPS")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|ops| {
+                    let bv = v8_str(scope, &b64);
+                    let ctv = v8_str(scope, &ct);
+                    let pev = v8_str(scope, &parent_enc);
+                    call_method(
+                        scope,
+                        ops,
+                        "op_decode_iframe_doc",
+                        &[bv.into(), ctv.into(), pev.into()],
+                    )
+                })
+                .and_then(|v| v.to_string(scope))
+                .and_then(|s| {
+                    v8::tc_scope!(let tc, scope);
+                    v8::json::parse(tc, s)
+                })
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if let Some(dobj) = decoded_obj {
+                let txt = get_prop(scope, dobj, "text")
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let cs = get_prop(scope, dobj, "charset")
+                    .filter(|v| v.is_string() && v.boolean_value(scope))
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_else(|| "UTF-8".to_string());
+                let pl = get_prop(scope, dobj, "plain").is_some_and(|v| v.boolean_value(scope));
+                (txt, cs, pl)
+            } else {
+                let bytes = super::fetch_helpers_d1j::decode_base64_clean(&b64);
+                (
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                    "UTF-8".to_string(),
+                    is_plain_text_ct(&ct),
+                )
+            }
         } else {
-            raw_html
+            let raw = parsed
+                .and_then(|p| get_prop(scope, p, "body"))
+                .filter(|v| v.is_string())
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            (raw, "UTF-8".to_string(), is_plain_text_ct(&ct))
+        };
+        let html = if wrap_plain {
+            wrap_text_plain_as_html(&decoded_body)
+        } else {
+            decoded_body
         };
         build_iframe_doc_win(scope, global, el, &html, &fin_url, false);
+        if let Some(idoc) =
+            get_prop(scope, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let csv = v8_str(scope, &doc_charset);
+            super::iframe_doc_d1n::def_own_val(scope, global, idoc, "characterSet", csv.into());
+            super::iframe_doc_d1n::def_own_val(scope, global, idoc, "inputEncoding", csv.into());
+            super::iframe_doc_d1n::def_own_val(scope, global, idoc, "charset", csv.into());
+            let ct_essence = ct.split(';').next().unwrap_or("").trim();
+            if !ct_essence.is_empty() {
+                let ctv = v8_str(scope, ct_essence);
+                super::iframe_doc_d1n::def_own_val(scope, global, idoc, "contentType", ctv.into());
+            }
+        }
         let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());
         let _ = call_global(scope, global, "_registerIframe", &[el.into(), pwin]);
         let seq_v = v8::Number::new(scope, seq);

@@ -89,7 +89,7 @@ fn collect_transfer_list<'s>(
     } else {
         let tk = v8_str(scope, "transfer");
         let tv = obj.get(scope, tk.into())?;
-        if tv.is_null_or_undefined() {
+        if tv.is_undefined() {
             return Some(TransferSet::default());
         }
         tv

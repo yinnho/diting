@@ -509,6 +509,8 @@ unsafe extern "C" fn cb_iframe_doc_ctor(info: *const FunctionCallbackInfo) {
     def_own_val(scope, global, this, "nodeName", doc_name.into());
     set_prop(scope, this, "_readyState", complete.into());
     def_own_val(scope, global, this, "characterSet", utf8.into());
+    def_own_val(scope, global, this, "inputEncoding", utf8.into());
+    def_own_val(scope, global, this, "charset", utf8.into());
     def_own_val(scope, global, this, "contentType", ctype.into());
     def_own_val(scope, global, this, "visibilityState", vis.into());
     def_own_val(scope, global, this, "hidden", fls.into());

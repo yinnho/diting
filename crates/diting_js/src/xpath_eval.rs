@@ -32,13 +32,23 @@ pub struct Built {
 }
 
 fn qual_parts(name: &diting_html5ever::QualName) -> (String, Option<String>, Option<String>) {
-    let local = name.local.to_string();
-    let prefix = name.prefix.as_ref().map(|p| p.to_string());
+    let mut local = name.local.to_string();
+    let mut prefix = name.prefix.as_ref().map(|p| p.to_string());
     let ns = if name.ns.is_empty() {
         None
     } else {
         Some(name.ns.to_string())
     };
+    if prefix.is_none()
+        && ns
+            .as_deref()
+            .is_some_and(|u| u != "http://www.w3.org/1999/xhtml")
+    {
+        if let Some((p, l)) = local.split_once(':') {
+            prefix = Some(p.to_string());
+            local = l.to_string();
+        }
+    }
     (local, prefix, ns)
 }
 
@@ -89,7 +99,10 @@ pub fn build_snapshot(tree: &DomTree, context: NodeId) -> Option<Built> {
     // root, so `/` selects it and `/x` walks its children.
     let root_data = tree.get_node(root)?;
     let root_snap;
-    if matches!(root_data.data, NodeData::Document) {
+    if matches!(
+        root_data.data,
+        NodeData::Document | NodeData::DocumentFragment
+    ) {
         let doc_snap = b.append_document();
         // the document node itself is a selectable result (`/`, `/.`)
         push_tracking(

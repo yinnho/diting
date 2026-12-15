@@ -622,6 +622,7 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
     set_prop(scope, this, "history", hist.into());
     let fnav = super::iframe_nav_api::make_frame_navigation(scope, global, this, hist, owner_el);
     set_prop(scope, this, "navigation", fnav.into());
+    super::streams_qs_d1k::install_queuing_strategies_on(scope, global, this);
 
     if let Some(ef) = make_native_fn(scope, cb_iframe_win_eval, "eval", 1, Some(this.into())) {
         set_prop(scope, this, "eval", ef.into());
@@ -1013,6 +1014,28 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
     match op {
         0 => {
             // postMessage(data, targetOriginOrOptions, transfer)
+            let rethrow_realm_exc = |scope: &mut v8::PinScope<'_, '_>, err: Local<v8::Value>| {
+                if let Ok(eo) = Local::<v8::Object>::try_from(err) {
+                    let is_dom_ex = get_prop(scope, global, "DOMException")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .is_some_and(|c| err.instance_of(scope, c).unwrap_or(false));
+                    if is_dom_ex {
+                        if let Some(child_ctor) = get_prop(scope, this, "DOMException")
+                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        {
+                            let msg = get_prop(scope, eo, "message")
+                                .unwrap_or_else(|| v8_str(scope, "").into());
+                            let nm = get_prop(scope, eo, "name")
+                                .unwrap_or_else(|| v8_str(scope, "Error").into());
+                            if let Some(wrapped) = child_ctor.new_instance(scope, &[msg, nm]) {
+                                scope.throw_exception(wrapped.into());
+                                return;
+                            }
+                        }
+                    }
+                }
+                scope.throw_exception(err);
+            };
             let data = args.get(0);
             let opt_or_origin = args.get(1);
             let Some(t_str) = super::iframe_nav_d1n::parse_target_origin_arg(scope, opt_or_origin)
@@ -1022,28 +1045,73 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
             let transfer_arg = if args.length() >= 3 && !args.get(2).is_undefined() {
                 args.get(2)
             } else if opt_or_origin.is_object() && !opt_or_origin.is_null() {
-                Local::<v8::Object>::try_from(opt_or_origin)
+                match Local::<v8::Object>::try_from(opt_or_origin)
                     .ok()
                     .and_then(|o| get_prop(scope, o, "transfer"))
-                    .unwrap_or_else(|| v8::undefined(scope).into())
+                {
+                    Some(v) => v,
+                    None => return,
+                }
             } else {
                 v8::undefined(scope).into()
             };
-            let (cloned_data, ports_arr) = if !transfer_arg.is_null_or_undefined() {
-                let Some(pair) = super::clone_worker_d1h::structured_clone_with_transfer_ports(
-                    scope,
-                    global,
-                    data,
-                    Some(transfer_arg),
-                    true,
-                ) else {
+            if !transfer_arg.is_undefined() {
+                let iter_sym = v8::Symbol::get_iterator(scope);
+                let is_iterable = Local::<v8::Object>::try_from(transfer_arg)
+                    .ok()
+                    .and_then(|o| o.get(scope, iter_sym.into()))
+                    .is_some_and(|m| m.is_function());
+                if !is_iterable {
+                    super::convert::throw_type_error(
+                        scope,
+                        "Failed to execute 'postMessage' on 'Window': The provided value cannot be converted to a sequence.",
+                    );
                     return;
-                };
-                pair
+                }
+            }
+            let req_origin_opt = if t_str != "*" && t_str != "/" {
+                match url::Url::parse(&t_str) {
+                    Ok(u) => Some(u.origin().ascii_serialization()),
+                    Err(_) => {
+                        let msg = format!(
+                            "Failed to execute 'postMessage' on 'DOMWindow': Invalid target origin '{t_str}' in a call to 'postMessage'."
+                        );
+                        let exc = super::convert::new_dom_exception(scope, &msg, "SyntaxError");
+                        rethrow_realm_exc(scope, exc);
+                        return;
+                    }
+                }
             } else {
-                let cloned = super::clone_worker_d1h::structured_clone_value(scope, global, data)
-                    .unwrap_or(data);
-                (cloned, v8::Array::new(scope, 0))
+                None
+            };
+            let (clone_res, clone_err) = {
+                v8::tc_scope!(let tc, scope);
+                let out = if !transfer_arg.is_undefined() {
+                    super::clone_worker_d1h::structured_clone_with_transfer_ports(
+                        tc,
+                        global,
+                        data,
+                        Some(transfer_arg),
+                        true,
+                    )
+                } else {
+                    super::clone_worker_d1h::structured_clone_value(tc, global, data)
+                        .map(|cloned| (cloned, v8::Array::new(tc, 0)))
+                };
+                if tc.has_caught() {
+                    let caught = tc.exception();
+                    tc.reset();
+                    (None, caught)
+                } else {
+                    (out, None)
+                }
+            };
+            if let Some(ex) = clone_err {
+                rethrow_realm_exc(scope, ex);
+                return;
+            }
+            let Some((cloned_data, ports_arr)) = clone_res else {
+                return;
             };
             if !is_iframe_win_live(scope, this) {
                 return;
@@ -1057,18 +1125,7 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
                     if target_origin.is_empty() || target_origin != sender_origin {
                         return;
                     }
-                } else {
-                    let req_origin = match url::Url::parse(&t_str) {
-                        Ok(u) => u.origin().ascii_serialization(),
-                        Err(_) => {
-                            let msg = format!(
-                                "Failed to execute 'postMessage' on 'DOMWindow': Invalid target origin '{t_str}' in a call to 'postMessage'."
-                            );
-                            let exc = super::convert::new_dom_exception(scope, &msg, "SyntaxError");
-                            scope.throw_exception(exc);
-                            return;
-                        }
-                    };
+                } else if let Some(req_origin) = req_origin_opt {
                     if req_origin.is_empty() || req_origin != target_origin {
                         return;
                     }
@@ -1085,12 +1142,20 @@ unsafe extern "C" fn cb_iframe_win_method(info: *const FunctionCallbackInfo) {
                     sender_win,
                     Some(this),
                 );
+                if cloned_data.is_undefined() {
+                    let tv = v8::Boolean::new(scope, true);
+                    set_prop(scope, init, "__rawUndefinedData", tv.into());
+                }
                 set_prop(scope, init, "data", cloned_data);
                 set_prop(scope, init, "origin", os.into());
                 set_prop(scope, init, "source", src_proxy);
                 set_prop(scope, init, "ports", ports_arr.into());
                 let mt = v8_str(scope, "message");
                 if let Some(ev) = me_ctor.new_instance(scope, &[mt.into(), init.into()]) {
+                    if let Some(st) = crate::native::event::state_of(scope, ev) {
+                        let tv = v8::Boolean::new(scope, true);
+                        st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
+                    }
                     let task_cfg = v8::Array::new(scope, 3);
                     let z = v8::Integer::new(scope, 0);
                     task_cfg.set_index(scope, 0, z.into());

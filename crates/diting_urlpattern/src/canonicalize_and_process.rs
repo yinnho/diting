@@ -54,17 +54,24 @@ pub fn canonicalize_password(value: &str) -> Result<String, Error> {
 
 // Ref: https://wicg.github.io/urlpattern/#canonicalize-a-hostname
 pub fn canonicalize_hostname(value: &str) -> Result<String, Error> {
-    if value.is_empty() {
+    let cleaned: String = value
+        .chars()
+        .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    if cleaned.is_empty() {
         return Ok(String::new());
     }
     // diting: the host parser stops at / ? # \ (state override) — the
     // canonicalizer keeps only that prefix (measured: 'a/b' -> 'a' is a VALID
     // hostname pattern). Validation is the dummy round-trip: a failed set
     // leaves the dummy host in place, which is what Chrome detects.
-    let cut = value
+    let cut = cleaned
         .split(|c| matches!(c, '/' | '?' | '#' | '\\'))
         .next()
-        .unwrap_or(value);
+        .unwrap_or(&cleaned);
+    if !cut.starts_with('[') && cut.contains(':') {
+        return Err(Error::Message(format!("Invalid hostname '{value}'.")));
+    }
     let mut url = url::Url::parse("http://dummy.test").unwrap();
     let set_ok = url.set_host(Some(cut)).is_ok();
     let host = url::quirks::hostname(&url).to_string();
@@ -88,7 +95,11 @@ pub fn canonicalize_ipv6_hostname(value: &str) -> Result<String, Error> {
 
 // Ref: https://wicg.github.io/urlpattern/#canonicalize-a-port
 pub fn canonicalize_port(value: &str, mut protocol: Option<&str>) -> Result<String, Error> {
-    if value.is_empty() {
+    let cleaned: String = value
+        .chars()
+        .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    if cleaned.is_empty() {
         return Ok(String::new());
     }
     if let Some("") = protocol {
@@ -97,7 +108,7 @@ pub fn canonicalize_port(value: &str, mut protocol: Option<&str>) -> Result<Stri
     // diting: liburlpattern ports parseInt semantics — the leading digit run
     // is the whole value ('1.5' -> 1 is a VALID port pattern, measured), then
     // the u16 range check, then re-serialization strips leading zeros
-    let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = cleaned.chars().take_while(|c| c.is_ascii_digit()).collect();
     let port: u64 = if digits.is_empty() {
         u64::MAX
     } else {

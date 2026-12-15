@@ -15,6 +15,56 @@
 
 use encoding_rs::{DecoderResult, EncoderResult, Encoding, UTF_8};
 
+/// Stateful streaming `TextDecoder` backed by `encoding_rs::Decoder` so
+/// multibyte state, split BOMs, and fatal-error resets follow WHATWG Encoding.
+pub struct StreamTextDecoder {
+    inner: encoding_rs::Decoder,
+}
+
+impl StreamTextDecoder {
+    pub fn new(label: &str, ignore_bom: bool) -> Option<Self> {
+        let enc = Encoding::for_label(label.as_bytes())?;
+        let inner = if ignore_bom {
+            enc.new_decoder_without_bom_handling()
+        } else {
+            enc.new_decoder_with_bom_removal()
+        };
+        Some(Self { inner })
+    }
+
+    pub fn decode(&mut self, bytes: &[u8], fatal: bool, last: bool) -> Option<String> {
+        let mut out = String::new();
+        let mut input = bytes;
+        loop {
+            let cap = if fatal {
+                self.inner
+                    .max_utf8_buffer_length_without_replacement(input.len())?
+            } else {
+                self.inner.max_utf8_buffer_length(input.len())?
+            };
+            out.reserve(cap.max(16));
+            if fatal {
+                let (res, read) = self
+                    .inner
+                    .decode_to_string_without_replacement(input, &mut out, last);
+                input = &input[read..];
+                match res {
+                    DecoderResult::InputEmpty => return Some(out),
+                    DecoderResult::OutputFull => continue,
+                    DecoderResult::Malformed(_, _) => return None,
+                }
+            } else {
+                let (res, read, _) = self.inner.decode_to_string(input, &mut out, last);
+                input = &input[read..];
+                match res {
+                    encoding_rs::CoderResult::InputEmpty => return Some(out),
+                    encoding_rs::CoderResult::OutputFull => continue,
+                }
+            }
+        }
+    }
+}
+
 /// WHATWG canonical (lowercased) name for an encoding label, or None if the
 /// label is not a known encoding. Backs `TextDecoder`'s label validation and
 /// its `.encoding` property.
@@ -35,7 +85,7 @@ pub fn decode_with_label(
     let mut dec = if ignore_bom {
         enc.new_decoder_without_bom_handling()
     } else {
-        enc.new_decoder()
+        enc.new_decoder_with_bom_removal()
     };
     if fatal {
         let capacity = dec.max_utf8_buffer_length_without_replacement(bytes.len())?;
@@ -169,13 +219,12 @@ fn push_pct(out: &mut String, b: u8) {
     out.push(PCT_HEX[(b & 0x0F) as usize] as char);
 }
 
-/// Append an ASCII `byte` to a URL query string, percent-encoding it when it is
-/// in the WHATWG query percent-encode set (C0 controls, space, `"`, `#`, `<`,
-/// `>`, 0x7F), plus `'` for special schemes (the special-query set). ASCII
-/// delimiters like `=` and `&` are left literal, so structured queries survive.
-fn push_query_ascii(out: &mut String, b: u8, special: bool) {
+/// Append a byte to a URL query string, percent-encoding it when it is in the
+/// WHATWG query percent-encode set (C0 controls, space, `"`, `#`, `<`, `>`,
+/// >= 0x7F), plus `'` for special schemes (the special-query set).
+fn push_query_byte(out: &mut String, b: u8, special: bool) {
     let must_encode =
-        b <= 0x20 || b == 0x7F || matches!(b, 0x22 | 0x23 | 0x3C | 0x3E) || (special && b == 0x27);
+        b <= 0x20 || b >= 0x7F || matches!(b, 0x22 | 0x23 | 0x3C | 0x3E) || (special && b == 0x27);
     if must_encode {
         push_pct(out, b);
     } else {
@@ -183,59 +232,192 @@ fn push_query_ascii(out: &mut String, b: u8, special: bool) {
     }
 }
 
-/// Encode a run of non-ASCII code points to the target charset and percent-
-/// encode EVERY resulting byte. The bytes serialize a non-ASCII character, so
-/// all of them are escaped (this is what the WPT legacy-mb encode-href tests
-/// expect, e.g. Big5 `一` -> `%A4%40` even though the 0x40 trail byte is ASCII).
-/// Unmappable code points become the literal `%26%23<decimal>%3B` sequence (a
-/// percent-encoded `&#NNN;` numeric character reference), per the URL spec.
-fn encode_run_pct(out: &mut String, run: &str, enc: &'static Encoding) {
-    let mut encoder = enc.new_encoder();
-    let mut input = run;
+/// Append a byte using WHATWG `application/x-www-form-urlencoded` byte
+/// serialization rules (`0x20` -> `+`, unreserved -> literal, else `%XX`).
+fn push_form_byte(out: &mut String, b: u8) {
+    if b == 0x20 {
+        out.push('+');
+    } else if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') {
+        out.push(b as char);
+    } else {
+        push_pct(out, b);
+    }
+}
+
+/// WHATWG Encoding §4.2 "get an output encoding" (retaining `x-user-defined`
+/// which `encoding_rs::Encoding::output_encoding()` folds into UTF-8).
+fn whatwg_output_encoding(enc: &'static Encoding) -> &'static Encoding {
+    if enc == encoding_rs::X_USER_DEFINED {
+        encoding_rs::X_USER_DEFINED
+    } else {
+        enc.output_encoding()
+    }
+}
+
+fn encode_with_output_encoding<F: FnMut(&mut String, u8)>(
+    out: &mut String,
+    text: &str,
+    enc: &'static Encoding,
+    mut emit: F,
+) {
+    let out_enc = whatwg_output_encoding(enc);
+    if out_enc == encoding_rs::X_USER_DEFINED {
+        for ch in text.chars() {
+            let cp = ch as u32;
+            if cp <= 0x7F {
+                emit(out, cp as u8);
+            } else if (0xF780..=0xF7FF).contains(&cp) {
+                emit(out, (cp - 0xF700) as u8);
+            } else {
+                out.push_str(&format!("%26%23{cp}%3B"));
+            }
+        }
+        return;
+    }
+    let mut encoder = out_enc.new_encoder();
+    let mut input = text;
     let mut buf = [0u8; 256];
     loop {
         let (result, read, written) =
             encoder.encode_from_utf8_without_replacement(input, &mut buf, true);
         for &b in &buf[..written] {
-            push_pct(out, b);
+            emit(out, b);
         }
         input = &input[read..];
         match result {
             EncoderResult::InputEmpty => break,
             EncoderResult::OutputFull => continue,
             EncoderResult::Unmappable(c) => {
-                out.push_str("%26%23");
-                out.push_str(&(c as u32).to_string());
-                out.push_str("%3B");
+                out.push_str(&format!("%26%23{}%3B", c as u32));
             }
         }
     }
 }
 
 /// WHATWG URL "percent-encode after encoding" for the query component, using a
-/// non-UTF-8 document encoding override (`label`). `query` is the already
-/// UTF-8-percent-decoded query string. ASCII code points use the (special-)
-/// query percent-encode set so real query delimiters (`=`, `&`) stay literal;
-/// runs of non-ASCII code points are encoded to the target charset with every
-/// byte percent-encoded. Returns None when the label is unknown.
+/// document encoding override (`label`). Encodes the entire query through the
+/// target output encoding (so stateful encodings like ISO-2022-JP and trail
+/// bytes in Big5/Shift_JIS match WHATWG URL §4.3) and applies the (special-)
+/// query percent-encode set to the encoded bytes.
 pub fn url_encode_query(query: &str, label: &str, special: bool) -> Option<String> {
     let enc = Encoding::for_label(label.as_bytes())?;
     let mut out = String::with_capacity(query.len() * 3);
-    let mut run_start: Option<usize> = None;
-    for (idx, c) in query.char_indices() {
-        if c.is_ascii() {
-            if let Some(s) = run_start.take() {
-                encode_run_pct(&mut out, &query[s..idx], enc);
+    encode_with_output_encoding(&mut out, query, enc, |dst, b| {
+        push_query_byte(dst, b, special)
+    });
+    Some(out)
+}
+
+fn normalize_form_crlf(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            out.push_str("\r\n");
+            if chars.peek() == Some(&'\n') {
+                chars.next();
             }
-            push_query_ascii(&mut out, c as u8, special);
-        } else if run_start.is_none() {
-            run_start = Some(idx);
+        } else if c == '\n' {
+            out.push_str("\r\n");
+        } else {
+            out.push(c);
         }
     }
-    if let Some(s) = run_start {
-        encode_run_pct(&mut out, &query[s..], enc);
+    out
+}
+
+/// Serialize HTML form `(name, value)` pairs as `application/x-www-form-urlencoded`
+/// per HTML §4.10.21.4 + URL §5.2, honoring `<form accept-charset>` with fallback
+/// to `document.characterSet` and WHATWG output-encoding NCR fallback (`&#N;`).
+pub fn form_urlencode_pairs(
+    pairs: &[(String, String)],
+    accept_charset: &str,
+    doc_encoding: &str,
+) -> String {
+    let chosen = accept_charset
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .find_map(|tok| {
+            let t = tok.trim();
+            (!t.is_empty()).then(|| Encoding::for_label(t.as_bytes()))?
+        })
+        .or_else(|| Encoding::for_label(doc_encoding.trim().as_bytes()))
+        .unwrap_or(UTF_8);
+    let out_enc = whatwg_output_encoding(chosen);
+    let mut out = String::new();
+    for (idx, (raw_name, raw_val)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        let name = normalize_form_crlf(raw_name);
+        let val = if raw_name == "_charset_" && raw_val.is_empty() {
+            out_enc.name().to_string()
+        } else {
+            normalize_form_crlf(raw_val)
+        };
+        encode_with_output_encoding(&mut out, &name, out_enc, push_form_byte);
+        out.push('=');
+        encode_with_output_encoding(&mut out, &val, out_enc, push_form_byte);
     }
-    Some(out)
+    out
+}
+
+/// Decode an iframe HTTP response body with exact WHATWG charset detection and
+/// single-BOM stripping:
+/// - JSON (`application/json`, `text/json`, `*+json`) is always UTF-8 (RFC 8259).
+/// - `text/plain` follows BOM -> `Content-Type` charset -> parent encoding -> UTF-8.
+/// - HTML follows BOM -> `Content-Type` charset -> `<meta charset>` -> parent encoding -> UTF-8.
+///
+/// Returns `(decoded_text, canonical_charset_name, wrap_as_pre)`.
+pub fn decode_iframe_document(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    parent_encoding: Option<&str>,
+) -> (String, &'static str, bool) {
+    let essence = content_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_json =
+        essence == "application/json" || essence == "text/json" || essence.ends_with("+json");
+    if is_json {
+        let (cow, _) = UTF_8.decode_with_bom_removal(bytes);
+        return (cow.into_owned(), UTF_8.name(), true);
+    }
+    let is_xml = essence == "application/xml" || essence == "text/xml" || essence.ends_with("+xml");
+    if is_xml {
+        let enc = if let Some((bom_enc, _)) = Encoding::for_bom(bytes) {
+            bom_enc
+        } else if let Some(cs) = content_type.and_then(charset_from_content_type) {
+            Encoding::for_label(cs.as_bytes()).unwrap_or(UTF_8)
+        } else {
+            UTF_8
+        };
+        let (cow, _) = enc.decode_with_bom_removal(bytes);
+        return (cow.into_owned(), enc.name(), false);
+    }
+    let is_plain = essence == "text/plain";
+    let enc = if let Some((bom_enc, _)) = Encoding::for_bom(bytes) {
+        bom_enc
+    } else if let Some(cs) = content_type.and_then(charset_from_content_type) {
+        Encoding::for_label(cs.as_bytes()).unwrap_or_else(|| {
+            parent_encoding
+                .and_then(|p| Encoding::for_label(p.trim().as_bytes()))
+                .unwrap_or(UTF_8)
+        })
+    } else if !is_plain {
+        sniff_meta_charset(bytes)
+            .or_else(|| parent_encoding.and_then(|p| Encoding::for_label(p.trim().as_bytes())))
+            .unwrap_or(UTF_8)
+    } else {
+        parent_encoding
+            .and_then(|p| Encoding::for_label(p.trim().as_bytes()))
+            .unwrap_or(UTF_8)
+    };
+    let (cow, _) = enc.decode_with_bom_removal(bytes);
+    (cow.into_owned(), enc.name(), is_plain)
 }
 
 /// Same as `decode_response` but skips the `<meta charset>` sniff. Use for
@@ -805,13 +987,10 @@ mod tests {
     }
 
     #[test]
-    fn url_encode_query_big5_low_trail_byte_is_escaped() {
-        // U+4E00 (一) is Big5 A4 40; the 0x40 trail byte is ASCII '@' but must
-        // still be percent-encoded because it serializes a non-ASCII char.
-        assert_eq!(
-            url_encode_query("\u{4e00}", "big5", true).unwrap(),
-            "%A4%40"
-        );
+    fn url_encode_query_big5_low_trail_byte_is_literal() {
+        // U+4E00 (一) is Big5 A4 40; per WHATWG URL §4.3 "percent-encode after
+        // encoding", 0x40 ('@') is not in the query percent-encode set so stays literal.
+        assert_eq!(url_encode_query("\u{4e00}", "big5", true).unwrap(), "%A4@");
     }
 
     #[test]
@@ -891,5 +1070,53 @@ mod tests {
             "meta charset sniff took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn phase4_stream_decoder_no_cross_encoding_bom_sniff() {
+        let mut gb = StreamTextDecoder::new("gb18030", false).unwrap();
+        let out_gb = gb.decode(&[0xFE, 0xFF], false, true).unwrap();
+        assert!(
+            !out_gb.is_empty(),
+            "gb18030 must not consume 0xFE 0xFF as UTF-16BE BOM"
+        );
+
+        let mut u8d = StreamTextDecoder::new("utf-8", false).unwrap();
+        let chunk = u8d.decode(&[0xFF], false, false).unwrap();
+        assert_eq!(
+            chunk, "\u{FFFD}",
+            "utf-8 must not buffer 0xFF as potential UTF-16LE BOM"
+        );
+
+        let mut bom2 = StreamTextDecoder::new("utf-8", false).unwrap();
+        let out_bom = bom2
+            .decode(&[0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF, b'a'], false, true)
+            .unwrap();
+        assert_eq!(out_bom, "\u{FEFF}a");
+    }
+
+    #[test]
+    fn phase4_iframe_document_xml_and_form_ncr() {
+        let (_txt, enc, wrap) =
+            decode_iframe_document(b"<r/>", Some("application/xml"), Some("windows-1252"));
+        assert_eq!(enc, "UTF-8");
+        assert!(!wrap);
+
+        let (html, _, _) = decode_iframe_document(
+            &[0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF, b'x'],
+            Some("text/html"),
+            None,
+        );
+        assert_eq!(html, "\u{FEFF}x");
+
+        let form = form_urlencode_pairs(
+            &[
+                ("_charset_".to_string(), String::new()),
+                ("q".to_string(), "\u{3402}".to_string()),
+            ],
+            "shift_jis",
+            "utf-8",
+        );
+        assert_eq!(form, "_charset_=Shift_JIS&q=%26%2313314%3B");
     }
 }

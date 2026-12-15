@@ -144,41 +144,13 @@ pub(super) fn mp_enqueue_on_port(
 }
 
 pub(super) fn mp_schedule_remote_close_event(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    port: Local<'_, v8::Object>,
-    rec: Local<'_, v8::Array>,
+    _scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
+    _port: Local<'_, v8::Object>,
+    _rec: Local<'_, v8::Array>,
 ) {
-    if rec
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        return;
-    }
-    let tv = v8::Boolean::new(scope, true);
-    if let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        let ty = v8_str(scope, "close");
-        if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
-            if let Some(st) = crate::native::event::state_of(scope, ev) {
-                st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
-            }
-            if let Some(dis_fn) = get_prop(scope, port, "dispatchEvent")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(bound) = call_method(scope, dis_fn, "bind", &[port.into(), ev.into()]) {
-                    if let Some(deliver) = rec
-                        .get_index(scope, 0)
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
-                        let undef: Local<v8::Value> = v8::undefined(scope).into();
-                        let _ = deliver.call(scope, undef, &[bound]);
-                    }
-                }
-            }
-        }
-    }
+    // Per HTML spec (webmessaging/message-channels/historical.any.html),
+    // closing an entangled port does NOT fire a `close` event on its peer.
 }
 
 pub(super) fn mint_transferred_port<'s>(
@@ -1008,6 +980,8 @@ fn mp_close_rec(
     rec.set_index(scope, 3, nv.into());
     rec.set_index(scope, 5, tv.into());
     rec.set_index(scope, 6, q.into());
+    // Per HTML spec, closing a MessagePort detaches it (but NOT its entangled peer).
+    rec.set_index(scope, 11, tv.into());
     if let Some(pend) = rec
         .get_index(scope, 7)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -1022,35 +996,6 @@ fn mp_close_rec(
         return;
     };
     prec.set_index(scope, 3, nv.into());
-    if prec
-        .get_index(scope, 5)
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        return;
-    }
-    if let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        let ty = v8_str(scope, "close");
-        if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
-            if let Some(st) = crate::native::event::state_of(scope, ev) {
-                st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
-            }
-            if let Some(dis_fn) = get_prop(scope, peer, "dispatchEvent")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(bound) = call_method(scope, dis_fn, "bind", &[peer.into(), ev.into()]) {
-                    if let Some(deliver) = prec
-                        .get_index(scope, 0)
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
-                        let undef: Local<v8::Value> = v8::undefined(scope).into();
-                        let _ = deliver.call(scope, undef, &[bound]);
-                    }
-                }
-            }
-        }
-    }
 }
 
 unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
@@ -1089,6 +1034,7 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
             let other_opt = rec
                 .get_index(scope, 3)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let mut doomed = false;
             if let Some(raw_tx) = tx_opt.filter(|v| v.is_object() && !v.is_null()) {
                 if let Ok(tx_obj) = Local::<v8::Object>::try_from(raw_tx) {
                     let check_arr = if tx_obj.is_array() {
@@ -1101,15 +1047,16 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
                     {
                         for i in 0..arr.length() {
                             if let Some(item) = arr.get_index(scope, i) {
-                                if item.strict_equals(this.into())
-                                    || other_opt.is_some_and(|o| item.strict_equals(o.into()))
-                                {
+                                if item.strict_equals(this.into()) {
                                     super::convert::throw_dom_exception(
                                         scope,
                                         "Failed to execute 'postMessage' on 'MessagePort': Port at index cannot be transferred.",
                                         "DataCloneError",
                                     );
                                     return;
+                                }
+                                if other_opt.is_some_and(|o| item.strict_equals(o.into())) {
+                                    doomed = true;
                                 }
                             }
                         }
@@ -1121,9 +1068,10 @@ unsafe extern "C" fn cb_mp_method(info: *const FunctionCallbackInfo) {
             else {
                 return;
             };
-            if rec
-                .get_index(scope, 5)
-                .is_some_and(|v| v.boolean_value(scope))
+            if doomed
+                || rec
+                    .get_index(scope, 5)
+                    .is_some_and(|v| v.boolean_value(scope))
             {
                 return;
             }
@@ -1328,7 +1276,6 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
 
     let d_om: Local<v8::Value> = v8::Integer::new(scope, slot << 2).into();
     let d_ome: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | 1).into();
-    let d_ocl: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | 2).into();
     def_acc_data(
         scope,
         mp_proto,
@@ -1344,14 +1291,6 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
         cb_mp_on_get,
         Some(cb_mp_on_set),
         Some(d_ome),
-    );
-    def_acc_data(
-        scope,
-        mp_proto,
-        "onclose",
-        cb_mp_on_get,
-        Some(cb_mp_on_set),
-        Some(d_ocl),
     );
     for (name, len, k) in [("postMessage", 1, 0), ("start", 0, 1), ("close", 0, 2)] {
         let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 2) | k).into();

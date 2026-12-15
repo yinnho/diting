@@ -158,7 +158,13 @@ impl PathExpression {
     fn evaluate<D: Dom>(&self, context: &EvaluationCtx<D>) -> Result<Value<D::Node>, Error> {
         // Use root node for absolute paths, context_node otherwise
         let starting_node = if self.is_absolute {
-            context.context_node.get_root_node()
+            let root = context.context_node.get_root_node();
+            // A standalone attribute (ownerElement == null) has no document/element
+            // root, so an absolute location path selects an empty node-set.
+            if root.as_attribute().is_some() {
+                return Ok(Value::NodeSet(NodeSet::default()));
+            }
+            root
         } else {
             context.context_node.clone()
         };
@@ -423,10 +429,11 @@ impl FilterExpression {
     fn evaluate<D: Dom>(&self, context: &EvaluationCtx<D>) -> Result<Value<D::Node>, Error> {
         debug_assert!(!self.predicates.predicates.is_empty());
 
-        let Value::NodeSet(node_set) = self.expression.evaluate(context)? else {
+        let Value::NodeSet(mut node_set) = self.expression.evaluate(context)? else {
             // You can't use filtering expressions `[]` on other than node-sets
             return Err(Error::NotANodeset);
         };
+        node_set.sort();
         Ok(Value::NodeSet(self.predicates.apply::<D>(node_set)))
     }
 }

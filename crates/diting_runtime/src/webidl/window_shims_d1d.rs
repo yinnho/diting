@@ -1222,14 +1222,39 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
         args.get(2)
     } else if opt_or_origin.is_object() && !opt_or_origin.is_null() {
         let tk = v8::String::new(scope, "transfer").unwrap();
-        Local::<v8::Object>::try_from(opt_or_origin)
+        match Local::<v8::Object>::try_from(opt_or_origin)
             .ok()
             .and_then(|o| o.get(scope, tk.into()))
-            .unwrap_or_else(|| v8::undefined(scope).into())
+        {
+            Some(v) => v,
+            None => return,
+        }
     } else {
         v8::undefined(scope).into()
     };
-    let (cloned_data, ports_arr) = if !transfer_arg.is_null_or_undefined() {
+    if !transfer_arg.is_undefined() {
+        let iter_sym = v8::Symbol::get_iterator(scope);
+        let is_iterable = Local::<v8::Object>::try_from(transfer_arg)
+            .ok()
+            .and_then(|o| o.get(scope, iter_sym.into()))
+            .is_some_and(|m| m.is_function());
+        if !is_iterable {
+            super::convert::throw_type_error(
+                scope,
+                "Failed to execute 'postMessage' on 'Window': The provided value cannot be converted to a sequence.",
+            );
+            return;
+        }
+    }
+    if t != "*" && t != "/" && origin_of(&t).is_empty() {
+        let msg = format!(
+            "Failed to execute 'postMessage' on 'DOMWindow': Invalid target origin '{t}' in a call to 'postMessage'."
+        );
+        let exc = super::convert::new_dom_exception(scope, &msg, "SyntaxError");
+        scope.throw_exception(exc);
+        return;
+    }
+    let (cloned_data, ports_arr) = if !transfer_arg.is_undefined() {
         let Some(pair) = super::clone_worker_d1h::structured_clone_with_transfer_ports(
             scope,
             global,
@@ -1241,8 +1266,11 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
         };
         pair
     } else {
-        let cloned = super::clone_worker_d1h::structured_clone_value(scope, global, args.get(0))
-            .unwrap_or_else(|| args.get(0));
+        let Some(cloned) =
+            super::clone_worker_d1h::structured_clone_value(scope, global, args.get(0))
+        else {
+            return;
+        };
         (cloned, v8::Array::new(scope, 0))
     };
     let sender_win = super::iframe_nav_d1n::active_incumbent_window(scope, global);
@@ -1264,14 +1292,6 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
             }
         } else {
             let t_origin = origin_of(&t);
-            if t_origin.is_empty() {
-                let msg = format!(
-                    "Failed to execute 'postMessage' on 'DOMWindow': Invalid target origin '{t}' in a call to 'postMessage'."
-                );
-                let exc = super::convert::new_dom_exception(scope, &msg, "SyntaxError");
-                scope.throw_exception(exc);
-                return;
-            }
             if t_origin != target_origin {
                 return;
             }
@@ -1292,6 +1312,11 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     let os = v8::String::new(scope, &sender_origin).unwrap();
     let src_proxy =
         super::iframe_nav_d1n::window_proxy_for_receiver(scope, global, sender_win, None);
+    if cloned_data.is_undefined() {
+        let rk = v8::String::new(scope, "__rawUndefinedData").unwrap();
+        let tv = v8::Boolean::new(scope, true);
+        init.set(scope, rk.into(), tv.into());
+    }
     init.set(scope, dk.into(), cloned_data);
     init.set(scope, ok.into(), os.into());
     init.set(scope, sk.into(), src_proxy);
@@ -1300,6 +1325,10 @@ unsafe extern "C" fn cb_win_post_message(info: *const FunctionCallbackInfo) {
     let Some(ev) = mc.new_instance(scope, &[mt.into(), init.into()]) else {
         return;
     };
+    if let Some(st) = crate::native::event::state_of(scope, ev) {
+        let tv = v8::Boolean::new(scope, true);
+        st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
+    }
     if let Some(res) = v8::PromiseResolver::new(scope) {
         let p = res.get_promise(scope);
         let u = v8::undefined(scope);

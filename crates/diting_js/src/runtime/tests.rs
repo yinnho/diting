@@ -126,3 +126,6 @@ mod workers;
 
 #[cfg(test)]
 mod workers_threaded;
+
+#[cfg(test)]
+mod wpt_phase4;

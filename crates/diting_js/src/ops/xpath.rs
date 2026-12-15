@@ -236,6 +236,57 @@ fn op_xpath_eval_inner(
             return serde_json::json!({ "err": "syntax", "detail": format!("{e:?}") }).to_string();
         }
     };
+    if ctx_nid == -2 {
+        // Standalone Attr context node (ownerElement == null): build a 1-node
+        // snapshot so `/` selects empty and `.`/`string(.)`/`name(.)` work.
+        let (aname, aval) = attr_name.split_once('\0').unwrap_or((attr_name, ""));
+        let (pfx, loc) = match aname.split_once(':') {
+            Some((p, l)) => (Some(p.to_string()), l),
+            None => (None, aname),
+        };
+        let mut b = diting_xpath::SnapshotBuilder::new();
+        let aid = b.append_standalone_attribute(loc, aval, pfx, None);
+        let snap = b.finish(aid);
+        return match evaluate_parsed_snapshot_xpath(&snap, &expr_parsed, aid) {
+            Ok(SnapshotValue::Boolean(v)) => {
+                serde_json::json!({ "ok": { "kind": "boolean", "v": v } }).to_string()
+            }
+            Ok(SnapshotValue::Number(v)) => {
+                let sv = if v.is_nan() {
+                    serde_json::json!("#NaN")
+                } else if v.is_infinite() {
+                    serde_json::json!(if v > 0.0 { "#Infinity" } else { "#-Infinity" })
+                } else {
+                    serde_json::json!(v)
+                };
+                serde_json::json!({ "ok": { "kind": "number", "v": sv } }).to_string()
+            }
+            Ok(SnapshotValue::String(v)) => {
+                serde_json::json!({ "ok": { "kind": "string", "v": v } }).to_string()
+            }
+            Ok(SnapshotValue::Nodes(ids)) => {
+                let nodes: Vec<serde_json::Value> = ids
+                    .into_iter()
+                    .filter(|&i| i == aid)
+                    .map(|_| serde_json::json!({ "standalone_attr": true }))
+                    .collect();
+                serde_json::json!({ "ok": { "kind": "nodes", "nodes": nodes } }).to_string()
+            }
+            Err(e) => {
+                let kind = if matches!(
+                    e,
+                    diting_xpath::SnapshotXPathEvaluationError::Evaluation(
+                        diting_xpath::Error::NotANodeset
+                    )
+                ) {
+                    "typeconv"
+                } else {
+                    "eval"
+                };
+                serde_json::json!({ "err": kind, "detail": format!("{e:?}") }).to_string()
+            }
+        };
+    }
     if ctx_nid < 0 {
         return serde_json::json!({ "err": "no-context" }).to_string();
     }

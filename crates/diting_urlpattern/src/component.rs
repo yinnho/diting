@@ -147,7 +147,11 @@ fn generate_regular_expression_and_name_list(
         };
 
         if part.prefix.is_empty() && part.suffix.is_empty() {
-            if matches!(part.modifier, PartModifier::None | PartModifier::Optional) {
+            if part.modifier == PartModifier::Optional
+                && regexp_value == FULL_WILDCARD_REGEXP_VALUE
+            {
+                write!(result, "(.+)?").unwrap();
+            } else if matches!(part.modifier, PartModifier::None | PartModifier::Optional) {
                 write!(result, "({}){}", regexp_value, part.modifier).unwrap();
             } else {
                 write!(result, "((?:{}){})", regexp_value, part.modifier).unwrap();

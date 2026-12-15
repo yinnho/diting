@@ -242,6 +242,7 @@ impl CoreFunction {
                     extend_result_with_matching_nodes(&argument.convert_to_string())
                 }
 
+                result.deduplicate();
                 result.sort();
                 Ok(Value::NodeSet(result))
             }
