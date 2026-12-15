@@ -558,10 +558,10 @@ pub(super) fn evaluate_target_intersection(
     let ratio = if !overlaps {
         0.0
     } else if area <= 0.0
-        || ((ix0 - rx).abs() < 1e-6
-            && (ix1 - (rx + rw)).abs() < 1e-6
-            && (iy0 - ry).abs() < 1e-6
-            && (iy1 - (ry + rh)).abs() < 1e-6)
+        || ((ix0 - rx).abs() < 0.05
+            && (ix1 - (rx + rw)).abs() < 0.05
+            && (iy0 - ry).abs() < 0.05
+            && (iy1 - (ry + rh)).abs() < 0.05)
     {
         1.0
     } else {

@@ -596,9 +596,11 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
                 rv.set(cm);
                 return;
             }
-            let quirks = ops_obj(scope, global)
-                .and_then(|ops| call_method(scope, ops, "op_document_is_quirks", &[]))
-                .is_some_and(|v| v.boolean_value(scope));
+            let is_html = doc_content_type_str(scope, global, this) == "text/html";
+            let quirks = is_html
+                && ops_obj(scope, global)
+                    .and_then(|ops| call_method(scope, ops, "op_document_is_quirks", &[]))
+                    .is_some_and(|v| v.boolean_value(scope));
             rv.set(v8_str(scope, if quirks { "BackCompat" } else { "CSS1Compat" }).into());
         }
         19 => {

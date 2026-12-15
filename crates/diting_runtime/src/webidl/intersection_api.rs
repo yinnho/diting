@@ -152,9 +152,17 @@ fn fire_observer(
             .map(|v| v.to_rust_string_lossy(scope));
         let tg = evaluate_target_intersection(scope, global, &root_ctx, to);
         if !tg.active && prev_key.is_none() {
-            // W3C IO §3.2.8: do not emit an initial notification while the
-            // target is disconnected or in a detached document.
-            continue;
+            // W3C IO §3.2.8 & issue #457: skip initial notification when the
+            // target is disconnected or uses the implicit root in an inactive
+            // document; an explicit root observing a connected target in a
+            // different document still emits a non-intersecting entry.
+            let conn_k = v8::String::new(scope, "isConnected").unwrap();
+            let is_conn = to
+                .get(scope, conn_k.into())
+                .is_some_and(|v| v.boolean_value(scope));
+            if root_ctx.root_el.is_none() || !is_conn {
+                continue;
+            }
         }
         let min_th = thresholds.first().copied().unwrap_or(0.0);
         let is_intersecting = if !tg.active {
