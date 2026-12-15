@@ -1234,4 +1234,51 @@ pub(super) fn install_css_and_state_hooks(
         1,
         cb_dispatch_event_state_hook,
     );
+    // Keep `window.dispatchEvent === EventTarget.prototype.dispatchEvent`:
+    // `dom_shims_d1d` copies `dispatchEvent` onto `global` and `apply_global_surface`
+    // relocates it onto `Object.getPrototypeOf(global)` (and `_IframeWindow.prototype`)
+    // before `install_adopted_sheets` runs.
+    if let Some(etp) = get_prop(scope, global, "EventTarget")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(etp_de) = get_prop(scope, etp, "dispatchEvent") {
+            let dk = v8_str(scope, "dispatchEvent");
+            let mut cur = Some(global);
+            for _ in 0..8 {
+                let Some(obj) = cur else { break };
+                if obj.strict_equals(etp.into()) {
+                    break;
+                }
+                if obj.has_own_property(scope, dk.into()) == Some(true) {
+                    let _ = obj.define_own_property(
+                        scope,
+                        dk.into(),
+                        etp_de,
+                        v8::PropertyAttribute::NONE,
+                    );
+                }
+                cur = obj
+                    .get_prototype(scope)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            }
+            for cname in ["Window", "_IframeWindow"] {
+                if let Some(proto) = get_prop(scope, global, cname)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|c| get_prop(scope, c, "prototype"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if proto.has_own_property(scope, dk.into()) == Some(true) {
+                        let _ = proto.define_own_property(
+                            scope,
+                            dk.into(),
+                            etp_de,
+                            v8::PropertyAttribute::NONE,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

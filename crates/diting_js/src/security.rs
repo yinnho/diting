@@ -773,6 +773,12 @@ impl CspPolicy {
             let exprs: Vec<SourceExpr> = raw_val
                 .split_ascii_whitespace()
                 .filter_map(parse_source_expr)
+                .filter(|expr| {
+                    // CSP3 §7.7.1: `frame-ancestors` uses `ancestor-source`, which
+                    // does NOT allow a `path-part` on host sources.
+                    !(name == "frame-ancestors"
+                        && matches!(expr, SourceExpr::Host { path: Some(_), .. }))
+                })
                 .collect();
             directives.insert(name, exprs);
         }

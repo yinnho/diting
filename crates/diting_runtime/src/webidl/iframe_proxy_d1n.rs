@@ -874,48 +874,6 @@ fn has_leading_use_strict(code: &str) -> bool {
     false
 }
 
-/// For classic `<script>` tags running inside an iframe, ES strict-mode `eval()`
-/// isolates top-level `var` and `function` declarations into an ephemeral
-/// variable environment instead of binding them onto the iframe `window`.
-/// Append live getter/setter bindings for top-level `var`s and direct copies for
-/// top-level `function`s so sibling scripts and parent `contentWindow.*` see them.
-pub(super) fn prepare_iframe_classic_script(code: &str) -> String {
-    if !has_leading_use_strict(code) {
-        return code.to_string();
-    }
-    let (fns, vars) = extract_top_level_decls(code);
-    if fns.is_empty() && vars.is_empty() {
-        return code.to_string();
-    }
-    let mut out = String::with_capacity(code.len() + (fns.len() + vars.len()) * 64 + 32);
-    out.push_str(code);
-    out.push_str("\n;");
-    for name in &fns {
-        out.push_str("try{if(typeof ");
-        out.push_str(name);
-        out.push_str("==='function')__win.");
-        out.push_str(name);
-        out.push('=');
-        out.push_str(name);
-        out.push_str(";}catch(_){}");
-    }
-    for name in &vars {
-        if fns.iter().any(|f| f == name) {
-            continue;
-        }
-        out.push_str("try{if(!Object.prototype.hasOwnProperty.call(__win,'");
-        out.push_str(name);
-        out.push_str("')){Object.defineProperty(__win,'");
-        out.push_str(name);
-        out.push_str("',{configurable:true,enumerable:true,get:function(){return ");
-        out.push_str(name);
-        out.push_str(";},set:function(v){");
-        out.push_str(name);
-        out.push_str("=v;}});}}catch(_){}");
-    }
-    out
-}
-
 pub(super) fn eval_code_in_iframe_window<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -1005,6 +963,146 @@ pub(super) fn eval_code_in_iframe_window<'s>(
         code,
     ];
     helper.call(scope, win_view.into(), &argv)
+}
+
+/// Compile and execute a classic `<script>` inside an iframe window without
+/// calling `eval(code)` at runtime, so a parent document CSP that omits
+/// `'unsafe-eval'` never throws `EvalError` on the engine's own iframe script
+/// runner while `eval()`/`new Function()` calls *inside* the iframe script
+/// remain subject to V8's codegen gate.
+pub(super) fn exec_script_in_iframe_window<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    w: Local<'_, v8::Object>,
+    code_str: &str,
+) -> Option<Local<'s, v8::Value>> {
+    if code_str.trim().is_empty() {
+        return None;
+    }
+    let fc = get_prop(scope, global, "Function")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let is_strict = has_leading_use_strict(code_str);
+    let (fns, vars) = extract_top_level_decls(code_str);
+    let mut body = String::with_capacity(code_str.len() + (fns.len() + vars.len()) * 64 + 96);
+    let reserved = |n: &str| {
+        matches!(
+            n,
+            "window"
+                | "document"
+                | "self"
+                | "location"
+                | "frames"
+                | "parent"
+                | "top"
+                | "frameElement"
+                | "globalThis"
+                | "history"
+                | "__scope"
+                | "__win"
+        )
+    };
+    if is_strict {
+        // Run inside an inner strict IIFE nested in `with (__scope)` so `"use strict"`
+        // stays active (e.g., `eval` / `this` / undeclared-assignment checks), bare
+        // globals still resolve through `__scope`, and inner strict `var`/`function`
+        // declarations hoist cleanly onto `__win` without recursing into `__scope`.
+        body.push_str("with (__scope) { (function() {\n");
+        body.push_str(code_str);
+        body.push_str("\n;");
+        for name in &fns {
+            if reserved(name) {
+                continue;
+            }
+            body.push_str("try{if(typeof ");
+            body.push_str(name);
+            body.push_str("==='function')__win.");
+            body.push_str(name);
+            body.push('=');
+            body.push_str(name);
+            body.push_str(";}catch(_){}");
+        }
+        for name in &vars {
+            if reserved(name) || fns.iter().any(|f| f == name) {
+                continue;
+            }
+            body.push_str("try{if(!Object.prototype.hasOwnProperty.call(__win,'");
+            body.push_str(name);
+            body.push_str("')){Object.defineProperty(__win,'");
+            body.push_str(name);
+            body.push_str("',{configurable:true,enumerable:true,get:function(){return ");
+            body.push_str(name);
+            body.push_str(";},set:function(v){");
+            body.push_str(name);
+            body.push_str("=v;}});}}catch(_){}");
+        }
+        body.push_str("\n}).call(this); }");
+    } else {
+        body.push_str("with (__scope) {\n");
+        body.push_str(code_str);
+        body.push_str("\n}\n;");
+        // Hoist OUTSIDE `with (__scope) { ... }` so identifiers resolve directly to
+        // the function's local variable environment and never recurse through `__scope`.
+        for name in &fns {
+            if reserved(name) {
+                continue;
+            }
+            body.push_str("try{if(typeof ");
+            body.push_str(name);
+            body.push_str("==='function')__win.");
+            body.push_str(name);
+            body.push('=');
+            body.push_str(name);
+            body.push_str(";}catch(_){}");
+        }
+    }
+    let params: [Local<v8::Value>; 13] = [
+        v8_str(scope, "window").into(),
+        v8_str(scope, "document").into(),
+        v8_str(scope, "self").into(),
+        v8_str(scope, "location").into(),
+        v8_str(scope, "frames").into(),
+        v8_str(scope, "parent").into(),
+        v8_str(scope, "top").into(),
+        v8_str(scope, "frameElement").into(),
+        v8_str(scope, "globalThis").into(),
+        v8_str(scope, "history").into(),
+        v8_str(scope, "__scope").into(),
+        v8_str(scope, "__win").into(),
+        v8_str(scope, &body).into(),
+    ];
+    let compiled = crate::vm::with_internal_codegen_allowed(scope, |s| {
+        fc.new_instance(s, &params)
+            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+    })?;
+    let scope_arg: Local<v8::Value> = get_or_create_iframe_scope_proxy(scope, global, w)
+        .map(Into::into)
+        .unwrap_or_else(|| w.into());
+    let d = get_prop(scope, w, "document").unwrap_or_else(|| v8::undefined(scope).into());
+    let loc = get_prop(scope, w, "location").unwrap_or_else(|| v8::undefined(scope).into());
+    let par = get_prop(scope, w, "parent")
+        .filter(|v| v.boolean_value(scope))
+        .unwrap_or_else(|| global.into());
+    let fe = get_prop(scope, w, "frameElement").unwrap_or_else(|| v8::null(scope).into());
+    let hist = get_prop(scope, w, "history")
+        .filter(|v| v.boolean_value(scope))
+        .or_else(|| get_prop(scope, global, "history"))
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let win_view = event_target_for_iframe_win(scope, global, w);
+    let argv = [
+        win_view.into(),
+        d,
+        win_view.into(),
+        loc,
+        win_view.into(),
+        par,
+        global.into(),
+        fe,
+        win_view.into(),
+        hist,
+        scope_arg,
+        w.into(),
+    ];
+    compiled.call(scope, win_view.into(), &argv)
 }
 
 pub(super) fn is_iframe_win_live(

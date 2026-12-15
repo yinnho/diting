@@ -555,8 +555,6 @@ pub(super) fn eval_in_frame(
     if !is_seq_live(scope, el, seq) {
         return;
     }
-    let prepared = super::iframe_proxy_d1n::prepare_iframe_classic_script(code);
-    let code_s = v8_str(scope, &prepared);
     let prev_cs = get_prop(scope, doc, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
     let prev_wa = get_prop(scope, doc, "_writeAnchor").unwrap_or_else(|| v8::null(scope).into());
     let saved_inc = super::iframe_nav_d1n::swap_incumbent_window(scope, global, win.into());
@@ -567,7 +565,7 @@ pub(super) fn eval_in_frame(
     }
     let caught = {
         v8::tc_scope!(let tc, scope);
-        let _ = super::iframe_win_d1n::eval_code_in_iframe_window(tc, global, win, code_s.into());
+        let _ = super::iframe_win_d1n::exec_script_in_iframe_window(tc, global, win, code);
         if tc.has_caught() {
             let ex = tc.exception();
             tc.reset();

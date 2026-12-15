@@ -271,7 +271,9 @@ fn get_or_create_iframe_globals_installer<'s>(
     Some(f)
 }
 
-pub(super) use super::iframe_proxy_d1n::{eval_code_in_iframe_window, is_iframe_win_live};
+pub(super) use super::iframe_proxy_d1n::{
+    eval_code_in_iframe_window, exec_script_in_iframe_window, is_iframe_win_live,
+};
 
 // data: win
 unsafe extern "C" fn cb_iframe_win_eval(info: *const FunctionCallbackInfo) {

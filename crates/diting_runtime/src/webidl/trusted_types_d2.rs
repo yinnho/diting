@@ -514,12 +514,18 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
     let tt_enforced = (gate_state & 2) != 0;
     let tt_ro = (gate_state & 4) != 0;
     let all_trusted = is_code_like || crate::vm::is_trusted_function_args(scope);
-    let sink_name = if crate::vm::is_in_function_ctor(scope) {
-        "Function"
+    let in_fn_ctor = crate::vm::is_in_function_ctor(scope);
+    let sink_name = if in_fn_ctor { "Function" } else { "eval" };
+    let raw_src = source.to_rust_string_lossy(scope);
+    // V8 wraps synthesized `new Function(...)` source in outer `(...)`, while
+    // Trusted Types §4.3.2 passes the unwrapped `"function anonymous(\n) {\n...\n}"`
+    // string to `defaultPolicy.createScript` and violation reports.
+    let (wrapped_fn, src_str) = if in_fn_ctor && raw_src.starts_with('(') && raw_src.ends_with(')')
+    {
+        (true, raw_src[1..raw_src.len() - 1].to_string())
     } else {
-        "eval"
+        (false, raw_src)
     };
-    let src_str = source.to_rust_string_lossy(scope);
     let mut is_trusted_script = all_trusted;
     let mut final_str = src_str.clone();
     let mut modified_str: Option<String> = None;
@@ -529,7 +535,11 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
             EvalDefaultPolicyResult::Allowed(out) => {
                 is_trusted_script = true;
                 if out != src_str {
-                    modified_str = Some(out.clone());
+                    modified_str = Some(if wrapped_fn {
+                        format!("({out})")
+                    } else {
+                        out.clone()
+                    });
                 }
                 final_str = out;
             }

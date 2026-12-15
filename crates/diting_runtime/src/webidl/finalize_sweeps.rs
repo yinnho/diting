@@ -182,6 +182,7 @@ fn run_name_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     });
 
+    let mut wrapped_cache: Vec<(Local<v8::Function>, Local<v8::Function>)> = Vec::new();
     for cname in ["Document", "Element", "Window", "EventTarget"] {
         let Some((_, proto)) = get_proto(scope, global, cname) else {
             continue;
@@ -206,18 +207,28 @@ fn run_name_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
                     continue;
                 }
             }
-            let orig_len = orig
-                .get(scope, k_len.into())
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
-            let slot_idx = alloc_patch_slot(scope, global, orig.into());
-            let Some(w) = make_native_fn(scope, cb_detached_et_wrap, m, orig_len, Some(slot_idx))
-            else {
-                continue;
+            let w = if let Some((_, cached)) = wrapped_cache
+                .iter()
+                .find(|(k, _)| k.strict_equals(orig.into()))
+            {
+                *cached
+            } else {
+                let orig_len = orig
+                    .get(scope, k_len.into())
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                let slot_idx = alloc_patch_slot(scope, global, orig.into());
+                let Some(w) =
+                    make_native_fn(scope, cb_detached_et_wrap, m, orig_len, Some(slot_idx))
+                else {
+                    continue;
+                };
+                if let (Some(ws), Some(add_f)) = (fixed_ws, ws_add_fn) {
+                    let _ = add_f.call(scope, ws.into(), &[w.into()]);
+                }
+                wrapped_cache.push((orig, w));
+                w
             };
-            if let (Some(ws), Some(add_f)) = (fixed_ws, ws_add_fn) {
-                let _ = add_f.call(scope, ws.into(), &[w.into()]);
-            }
             let wr = d
                 .get(scope, k_writ.into())
                 .map(|v| v.boolean_value(scope))

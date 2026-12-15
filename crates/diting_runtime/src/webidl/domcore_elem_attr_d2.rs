@@ -676,7 +676,11 @@ pub(super) unsafe extern "C" fn cb_el_toggle_attr(info: *const FunctionCallbackI
     };
     if want && !present {
         let emp = v8_str(scope, "");
-        if call_method(scope, this, "setAttribute", &[ns.into(), emp.into()]).is_none() {
+        if super::trusted_types_d2::with_skip_attr_tt_check(|| {
+            call_method(scope, this, "setAttribute", &[ns.into(), emp.into()])
+        })
+        .is_none()
+        {
             return;
         }
         rv.set_bool(true);

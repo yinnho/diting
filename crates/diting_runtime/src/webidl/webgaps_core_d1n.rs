@@ -563,6 +563,10 @@ unsafe extern "C" fn cb_blob_stream(info: *const FunctionCallbackInfo) {
         make_native_fn(scope, cb_blob_stream_start, "start", 1, Some(cfg.into()))
     {
         let src = v8::Object::new(scope);
+        if kind == 0 {
+            let bv = v8_str(scope, "bytes");
+            set_prop(scope, src, "type", bv.into());
+        }
         set_prop(scope, src, "start", start_fn.into());
         if let Some(rs) = rs_ctor.new_instance(scope, &[src.into()]) {
             rv.set(rs.into());

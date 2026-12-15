@@ -679,3 +679,63 @@ async fn worker_exposes_trusted_types_and_reporting_apis() {
         })
     );
 }
+
+#[tokio::test]
+async fn phase8_regression_fixes_csp_tt_blob_and_window_dispatch() {
+    // 1. CSP3 frame-ancestors ignores host sources that carry a path-part.
+    let mut fa = CspPolicyList::default();
+    fa.add_header_value("frame-ancestors https://app.example/some/path");
+    let frame_u = url::Url::parse("https://app.example/child").unwrap();
+    assert!(!fa.allows_frame_ancestors(Some(&frame_u), &["https://app.example".to_string()]));
+
+    // 2. Window inherits exact EventTarget.prototype.{add,remove}EventListener/dispatchEvent,
+    //    Blob.stream() supports BYOB reader, toggleAttribute bypasses TT, and Function
+    //    defaultPolicy receives unwrapped `"function anonymous(\n) {\n...\n}"`.
+    let mut rt = setup_csp_runtime(
+        "<html><body><div id='d'></div><iframe id='f'></iframe></body></html>",
+        "https://app.example/",
+        &["script-src 'self' 'unsafe-eval'; require-trusted-types-for 'script'"],
+        &[],
+        "",
+        "",
+    );
+    let ok = rt
+        .evaluate(
+            r#"(() => {
+                let seenFnArg = null;
+                trustedTypes.createPolicy('default', {
+                    createScript: (s, _t, sink) => {
+                        if (sink === 'Function') seenFnArg = s;
+                        return s;
+                    },
+                });
+                const fnVal = new Function('return 2+2')();
+                const d = document.getElementById('d');
+                const toggled = d.toggleAttribute('onclick');
+                const sameDispatch = window.dispatchEvent === EventTarget.prototype.dispatchEvent;
+                const sameAdd = window.addEventListener === EventTarget.prototype.addEventListener;
+                globalThis.__byob = null;
+                const r = new Blob([new Uint8Array([1, 2, 3])]).stream().getReader({ mode: 'byob' });
+                r.read(new Uint8Array(8)).then(res => {
+                    globalThis.__byob = Array.from(res.value);
+                });
+                return { fnVal, seenFnArg, toggled, sameDispatch, sameAdd };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        ok,
+        serde_json::json!({
+            "fnVal": 4,
+            "seenFnArg": "function anonymous(\n) {\nreturn 2+2\n}",
+            "toggled": true,
+            "sameDispatch": true,
+            "sameAdd": true,
+        })
+    );
+    rt.run_event_loop_until_idle(2000).await;
+    assert_eq!(
+        rt.evaluate("globalThis.__byob").unwrap(),
+        serde_json::json!([1, 2, 3])
+    );
+}
