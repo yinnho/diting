@@ -740,12 +740,17 @@ pub(super) fn send_sync_xhr(
         v8::tc_scope!(let tc, scope);
         let hdrs = v8::Object::new(tc);
         let mut body_str = String::new();
-        let mut body_is_string = false;
+        let mut body_default_ct: Option<&'static str> = None;
         let mut blob_bail = false;
         if !ignore_body && !body.is_null_or_undefined() {
-            if body.is_string() {
+            if let Some((doc_s, doc_ct)) =
+                super::xhr_helpers_d1n::serialize_xhr_document(tc, global, body)
+            {
+                body_str = doc_s;
+                body_default_ct = Some(doc_ct);
+            } else if body.is_string() {
                 body_str = body.to_rust_string_lossy(tc);
-                body_is_string = true;
+                body_default_ct = Some("text/plain;charset=UTF-8");
             } else if body.is_array_buffer() {
                 if let Some(u8a) = get_prop(tc, global, "Uint8Array")
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -798,7 +803,7 @@ pub(super) fn send_sync_xhr(
                 blob_bail = true;
             } else {
                 body_str = body.to_rust_string_lossy(tc);
-                body_is_string = true;
+                body_default_ct = Some("text/plain;charset=UTF-8");
             }
         }
         if blob_bail {
@@ -827,9 +832,11 @@ pub(super) fn send_sync_xhr(
                 }
             }
         }
-        if body_is_string && !has_ct {
-            let ct = v8_str(tc, "text/plain;charset=UTF-8");
-            set_prop(tc, hdrs, "Content-Type", ct.into());
+        if !has_ct {
+            if let Some(def_ct) = body_default_ct {
+                let ct = v8_str(tc, def_ct);
+                set_prop(tc, hdrs, "Content-Type", ct.into());
+            }
         }
         let bag_inc = get_prop(tc, bag, "incumbentWin")
             .filter(|v| v.is_object() && !v.is_null())
@@ -954,12 +961,16 @@ pub(super) fn send_sync_xhr(
                     let status_num = get_prop(tc, p, "status")
                         .and_then(|v| v.int32_value(tc))
                         .unwrap_or(0);
-                    if status_num != 204 {
+                    let has_enc = header_ci(tc, raw_rh, "content-encoding").is_some_and(|v| {
+                        let t = v.trim();
+                        !t.is_empty() && !t.eq_ignore_ascii_case("identity")
+                    });
+                    if status_num != 204 && !has_enc {
                         if let Some(cl) = header_ci(tc, raw_rh, "content-length")
-                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .and_then(|s| super::xhr_resp_d1n::parse_identical_content_length(&s))
                         {
                             sync_computable = true;
-                            sync_total = cl;
+                            sync_total = cl as f64;
                         }
                     }
                     tc.has_caught()
@@ -1073,9 +1084,20 @@ pub(super) fn prepare_xhr_upload_body<'s>(
     if body.is_null_or_undefined() {
         return (v8::undefined(scope).into(), None, None);
     }
+    if let Some((doc_s, doc_ct)) =
+        super::xhr_helpers_d1n::serialize_xhr_document(scope, global, body)
+    {
+        let len = doc_s.len();
+        return (
+            v8_str(scope, &doc_s).into(),
+            Some(doc_ct.to_string()),
+            Some(len),
+        );
+    }
     if body.is_string() {
-        let len = body.to_rust_string_lossy(scope).len();
-        return (body, None, Some(len));
+        let s = body.to_rust_string_lossy(scope);
+        let len = s.len();
+        return (v8_str(scope, &s).into(), None, Some(len));
     }
     if body.is_array_buffer() || body.is_array_buffer_view() {
         let len = super::fetch_helpers_d1j::read_bytes_from_val(scope, body).len();
@@ -1272,8 +1294,13 @@ pub(super) fn set_xhr_response_value(
         .unwrap_or_default();
     let eff_ct = super::xhr_helpers_d1n::effective_xhr_mime(scope, bag, data.content_type);
     if rtype.is_empty() || rtype == "document" {
-        let xml_doc =
-            super::xhr_helpers_d1n::parse_xhr_document(scope, global, data.text, &eff_ct, &rtype);
+        let resp_url = get_prop(scope, xs, "responseURL")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let xml_doc = super::xhr_helpers_d1n::parse_xhr_document(
+            scope, global, data.text, &eff_ct, &rtype, &resp_url,
+        );
         set_prop(scope, xs, "responseXML", xml_doc);
         if rtype == "document" {
             set_prop(scope, xs, "response", xml_doc);

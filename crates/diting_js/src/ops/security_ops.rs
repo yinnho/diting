@@ -1,7 +1,8 @@
-//! Sync ops exposing `crate::security` (CSP, SRI, CORP, `X-Frame-Options`) to
-//! native WebIDL shims (`fetch`, `XMLHttpRequest`, `WebSocket`, dynamic
-//! `<script>`, dynamic `<link rel="stylesheet">`, `<style>`, `<iframe>`, and
-//! dynamically inserted `<meta http-equiv="Content-Security-Policy">`).
+//! Sync ops exposing `crate::security` (CSP, SRI, CORP, `X-Frame-Options`,
+//! violation reporting, eval/WASM gates, and Trusted Types CSP checks) to
+//! native WebIDL shims (`fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`,
+//! `sendBeacon`, dynamic `<script>`, `<link>`, `<style>`, `<iframe>`, `<meta>`,
+//! `eval`/`Function`/`WebAssembly`, and `trustedTypes`).
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -10,9 +11,32 @@ use diting_runtime::state::OpState;
 use url::Url;
 
 use super::SharedState;
-use crate::security::{check_x_frame_options, verify_subresource_integrity, CspPolicyList};
+use crate::security::{
+    check_x_frame_options, verify_subresource_integrity, CspPolicyList, ViolationCtx,
+};
 
 const MAX_CSP_META_BYTES: usize = 64 * 1024;
+
+/// Optional leading `\0file\0line\0col\0rest` callsite framing used by V8
+/// callbacks and Trusted Types wrappers to pass JS stack locations without
+/// widening op signatures.
+fn split_callsite_prefix(raw: &str) -> (&str, u32, u32, &str) {
+    if let Some(after) = raw.strip_prefix('\0') {
+        let mut parts = after.splitn(4, '\0');
+        let file = parts.next().unwrap_or("");
+        let line = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let col = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let rest = parts.next().unwrap_or("");
+        return (file, line, col, rest);
+    }
+    ("", 0, 0, raw)
+}
 
 #[diting_op]
 pub(super) fn op_csp_add_meta(state: &OpState, #[string] content: String) {
@@ -25,6 +49,47 @@ pub(super) fn op_csp_add_meta(state: &OpState, #[string] content: String) {
 }
 
 #[diting_op]
+pub(super) fn op_csp_add_header(
+    state: &OpState,
+    #[string] csp_header: String,
+    #[string] csp_ro_header: String,
+    #[string] reporting_endpoints: String,
+    #[string] report_to: String,
+) {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    let mut csp = gs.csp.borrow_mut();
+    if !csp_header.trim().is_empty() && csp_header.len() <= MAX_CSP_META_BYTES {
+        csp.add_header_value(&csp_header);
+    }
+    if !csp_ro_header.trim().is_empty() && csp_ro_header.len() <= MAX_CSP_META_BYTES {
+        csp.add_report_only_header_value(&csp_ro_header);
+    }
+    if !reporting_endpoints.is_empty() || !report_to.is_empty() {
+        csp.set_reporting_headers(reporting_endpoints, report_to);
+    }
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_csp_get_serialized(state: &OpState) -> String {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    let csp = gs.csp.borrow();
+    if csp.is_empty() {
+        return String::new();
+    }
+    let (ep, rt) = csp.reporting_headers();
+    serde_json::json!({
+        "csp": csp.serialized_enforced(),
+        "cspRo": csp.serialized_report_only(),
+        "ep": ep,
+        "rt": rt,
+    })
+    .to_string()
+}
+
+#[diting_op]
 pub(super) fn op_csp_allows_url(
     state: &OpState,
     #[string] kind: String,
@@ -33,23 +98,34 @@ pub(super) fn op_csp_allows_url(
 ) -> bool {
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
-    let csp = gs.csp.borrow();
-    if csp.is_empty() {
+    if gs.csp.borrow().is_empty() {
         return true;
     }
-    let Ok(target) = Url::parse(&url) else {
-        return false;
+    let doc_url_str = gs.document.url();
+    let referrer = gs.document.referrer();
+    let doc_url = Url::parse(&doc_url_str).ok();
+    let target = match Url::parse(&url) {
+        Ok(u) => u,
+        Err(_) => match doc_url.as_ref().and_then(|du| du.join(&url).ok()) {
+            Some(u) => u,
+            None => return false,
+        },
     };
-    let doc_url = Url::parse(&gs.document.url()).ok();
+    let (base_kind, is_redirect) = match kind.strip_suffix(":redirect") {
+        Some(k) => (k, true),
+        None => (kind.as_str(), false),
+    };
     let nonce_opt = (!nonce.is_empty()).then_some(nonce.as_str());
-    match kind.as_str() {
-        "script" => csp.allows_external_script(doc_url.as_ref(), &target, nonce_opt),
-        "script-dynamic" => csp.allows_dynamic_script(doc_url.as_ref(), &target, nonce_opt),
-        "style" => csp.allows_external_style(doc_url.as_ref(), &target, nonce_opt),
-        "connect" => csp.allows_connect(doc_url.as_ref(), &target),
-        "worker" => csp.allows_worker(doc_url.as_ref(), &target),
-        _ => true,
-    }
+    let ctx = ViolationCtx {
+        doc_url: doc_url.as_ref(),
+        doc_uri: &doc_url_str,
+        referrer: &referrer,
+        source_file: "",
+        line: 0,
+        col: 0,
+    };
+    let mut csp = gs.csp.borrow_mut();
+    csp.check_url_and_record(ctx, base_kind, &target, nonce_opt, is_redirect)
 }
 
 #[diting_op]
@@ -61,16 +137,224 @@ pub(super) fn op_csp_allows_inline(
 ) -> bool {
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
-    let csp = gs.csp.borrow();
-    if csp.is_empty() {
+    if gs.csp.borrow().is_empty() {
         return true;
     }
+    let doc_url_str = gs.document.url();
+    let referrer = gs.document.referrer();
+    let doc_url = Url::parse(&doc_url_str).ok();
+    let (source_file, line, col, actual_source) = split_callsite_prefix(&source);
     let nonce_opt = (!nonce.is_empty()).then_some(nonce.as_str());
-    match kind.as_str() {
-        "script" => csp.allows_inline_script(&source, nonce_opt),
-        "style" => csp.allows_inline_style(&source, nonce_opt),
-        _ => true,
+    let ctx = ViolationCtx {
+        doc_url: doc_url.as_ref(),
+        doc_uri: &doc_url_str,
+        referrer: &referrer,
+        source_file,
+        line,
+        col,
+    };
+    let mut csp = gs.csp.borrow_mut();
+    csp.check_inline_and_record(ctx, &kind, actual_source, nonce_opt)
+}
+
+#[diting_op]
+pub(super) fn op_csp_check_element(
+    state: &OpState,
+    #[string] kind: String,
+    #[string] url: String,
+    #[string] nonce_or_sample: String,
+) -> bool {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    if gs.csp.borrow().is_empty() {
+        return true;
     }
+    let doc_url_str = gs.document.url();
+    let referrer = gs.document.referrer();
+    let doc_url = Url::parse(&doc_url_str).ok();
+    let (source_file, line, col, actual_val) = split_callsite_prefix(&nonce_or_sample);
+    let ctx = ViolationCtx {
+        doc_url: doc_url.as_ref(),
+        doc_uri: &doc_url_str,
+        referrer: &referrer,
+        source_file,
+        line,
+        col,
+    };
+    let mut csp = gs.csp.borrow_mut();
+    if matches!(
+        kind.as_str(),
+        "script-attr" | "style-attr" | "inline-script" | "inline-style"
+    ) {
+        let inline_kind = match kind.as_str() {
+            "inline-script" => "script",
+            "inline-style" => "style",
+            other => other,
+        };
+        let nonce_opt = (!url.is_empty()).then_some(url.as_str());
+        return csp.check_inline_and_record(ctx, inline_kind, actual_val, nonce_opt);
+    }
+    let target = match Url::parse(&url) {
+        Ok(u) => u,
+        Err(_) => match doc_url.as_ref().and_then(|du| du.join(&url).ok()) {
+            Some(u) => u,
+            None => return true,
+        },
+    };
+    let (base_kind, is_redirect) = match kind.strip_suffix(":redirect") {
+        Some(k) => (k, true),
+        None => (kind.as_str(), false),
+    };
+    let nonce_opt = (!actual_val.is_empty()).then_some(actual_val);
+    csp.check_url_and_record(ctx, base_kind, &target, nonce_opt, is_redirect)
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_csp_take_violations(state: &OpState) -> String {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    let violations = gs.csp.borrow_mut().take_violations();
+    if violations.is_empty() {
+        return String::new();
+    }
+    let items: Vec<serde_json::Value> = violations
+        .into_iter()
+        .map(|v| {
+            serde_json::json!({
+                "documentURI": v.document_uri,
+                "referrer": v.referrer,
+                "blockedURI": v.blocked_uri,
+                "violatedDirective": v.violated_directive,
+                "effectiveDirective": v.effective_directive,
+                "originalPolicy": v.original_policy,
+                "disposition": v.disposition,
+                "statusCode": v.status_code,
+                "sourceFile": v.source_file,
+                "lineNumber": v.line_number,
+                "columnNumber": v.column_number,
+                "sample": v.sample,
+                "reportUris": v.report_uris,
+                "reportTo": v.report_to.unwrap_or_default(),
+                "reportingEndpoints": v.reporting_endpoints,
+                "reportToHeader": v.report_to_header,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items).to_string()
+}
+
+/// Bitmask: bit 0 = needs eval gate, bit 1 = require-trusted-types-for 'script'
+/// enforced, bit 2 = require-trusted-types-for 'script' report-only.
+#[diting_op]
+pub(super) fn op_csp_eval_gate_state(state: &OpState) -> i32 {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    let csp = gs.csp.borrow();
+    if csp.is_empty() {
+        return 0;
+    }
+    let (tt_enf, tt_ro) = csp.tt_sink_flags();
+    let mut bits = 0;
+    if csp.needs_eval_gate() {
+        bits |= 1;
+    }
+    if tt_enf {
+        bits |= 2;
+    }
+    if tt_ro {
+        bits |= 4;
+    }
+    bits
+}
+
+#[diting_op]
+pub(super) fn op_csp_eval_check(
+    state: &OpState,
+    is_wasm: bool,
+    is_trusted_script: bool,
+    #[string] sample: String,
+) -> bool {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    if gs.csp.borrow().is_empty() {
+        return true;
+    }
+    let doc_url_str = gs.document.url();
+    let referrer = gs.document.referrer();
+    let doc_url = Url::parse(&doc_url_str).ok();
+    let (source_file, line, col, actual_sample) = split_callsite_prefix(&sample);
+    let ctx = ViolationCtx {
+        doc_url: doc_url.as_ref(),
+        doc_uri: &doc_url_str,
+        referrer: &referrer,
+        source_file,
+        line,
+        col,
+    };
+    let mut csp = gs.csp.borrow_mut();
+    csp.check_eval_and_record(ctx, is_wasm, is_trusted_script, actual_sample)
+}
+
+#[diting_op]
+pub(super) fn op_csp_tt_sink_required(state: &OpState) -> i32 {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    let (enf, ro) = gs.csp.borrow().tt_sink_flags();
+    (if enf { 1 } else { 0 }) | (if ro { 2 } else { 0 })
+}
+
+#[diting_op]
+pub(super) fn op_csp_tt_sink_violation(
+    state: &OpState,
+    #[string] sink_name: String,
+    #[string] value_sample: String,
+    #[string] source_file: String,
+    line: u32,
+    col: u32,
+) -> bool {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    let doc_url_str = gs.document.url();
+    let referrer = gs.document.referrer();
+    let doc_url = Url::parse(&doc_url_str).ok();
+    let ctx = ViolationCtx {
+        doc_url: doc_url.as_ref(),
+        doc_uri: &doc_url_str,
+        referrer: &referrer,
+        source_file: &source_file,
+        line,
+        col,
+    };
+    let mut csp = gs.csp.borrow_mut();
+    csp.record_tt_sink_violation(ctx, &sink_name, &value_sample)
+}
+
+#[diting_op]
+pub(super) fn op_csp_tt_policy_check(
+    state: &OpState,
+    #[string] policy_name: String,
+    is_dup: bool,
+) -> bool {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    if gs.csp.borrow().is_empty() {
+        return true;
+    }
+    let doc_url_str = gs.document.url();
+    let referrer = gs.document.referrer();
+    let doc_url = Url::parse(&doc_url_str).ok();
+    let (source_file, line, col, actual_name) = split_callsite_prefix(&policy_name);
+    let ctx = ViolationCtx {
+        doc_url: doc_url.as_ref(),
+        doc_uri: &doc_url_str,
+        referrer: &referrer,
+        source_file,
+        line,
+        col,
+    };
+    let mut csp = gs.csp.borrow_mut();
+    csp.check_tt_policy_create(ctx, actual_name, is_dup)
 }
 
 #[diting_op]
@@ -102,6 +386,7 @@ pub(super) fn op_csp_check_policy(
                 "violatedDirective": v.violated_directive,
                 "originalPolicy": v.original_policy,
                 "reportTo": v.report_to.unwrap_or_default(),
+                "reportUris": v.report_uris,
             })
         })
         .collect();
@@ -140,6 +425,7 @@ pub(super) fn op_csp_doc_report_only_check(
                 "violatedDirective": v.violated_directive,
                 "originalPolicy": v.original_policy,
                 "reportTo": v.report_to.unwrap_or_default(),
+                "reportUris": v.report_uris,
             })
         })
         .collect();

@@ -1,26 +1,289 @@
-//! `var()` substitution (god-file ratchet split from mod.rs, pure move).
+//! `var()` substitution and custom-property cycle/fallback resolution
+//! (CSS Custom Properties for Cascading Variables Level 1).
 
-/// ASCII case-insensitive search for `"var("` without allocating a lowercased copy.
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+/// Cap on a fully substituted value. Exceeding it (e.g. the exponential
+/// `--b: var(--a) var(--a); --c: var(--b) var(--b); …` blow-up) makes the
+/// value invalid at computed-value time instead of exhausting memory.
+const MAX_SUBSTITUTED_LEN: usize = 64 * 1024;
+
+/// Maximum acyclic custom-property dependency chain depth resolved on the
+/// native stack (prevents stack overflow on thousands of chained `--v{i}: var(--v{i-1})`).
+const MAX_CUSTOM_CHAIN_DEPTH: usize = 128;
+const MAX_CUSTOM_RESOLVE_STEPS: usize = 65_536;
+
+/// Strip CSS `/* ... */` comments outside quoted strings and escapes.
+pub(crate) fn strip_css_comments(s: &str) -> Cow<'_, str> {
+    if !s.contains("/*") {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            continue;
+        }
+        // Preserve multi-byte UTF-8 safely by advancing by char when non-ASCII.
+        if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Validate a CSS `<custom-property-name>` (`<dashed-ident>` other than bare `--`).
+pub(crate) fn is_valid_custom_prop_name(name: &str) -> bool {
+    if name.len() <= 2 || !name.starts_with("--") {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let mut i = 2;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'{' | b'}' | b'[' | b']' | b'(' | b')' | b';' | b',' | b':' | b'!' | b'"' | b'\''
+            )
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// ASCII case-insensitive search for `"var("` outside quoted strings and
+/// identifier prefixes (e.g. `myvar(` is NOT `var(`).
 fn find_var_ci(s: &str) -> Option<usize> {
-    s.as_bytes()
-        .windows(4)
-        .position(|w| w.eq_ignore_ascii_case(b"var("))
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
+            let preceded_by_ident = i > 0 && {
+                let p = bytes[i - 1];
+                p.is_ascii_alphanumeric() || p == b'-' || p == b'_' || p >= 0x80
+            };
+            if !preceded_by_ident {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse one `var(...)` call starting at `start` (pointing at `v` of `var(`).
+/// Returns `(raw_name, optional_raw_fallback, next_byte_offset_after_call)`.
+///
+/// Enforces CSS Variables 1 + CSS Syntax 3 rules:
+/// - Rejects any `{...}`, `[...]`, `(...)`, `;`, or `!` before the comma.
+/// - Tracks balanced `()`, `[]`, `{}` and strings inside the fallback.
+/// - Rejects mismatched closing delimiters (`[)`, `{)`, unmatched `}` / `]`).
+/// - Auto-closes missing `)` at EOF per CSS Syntax 3 §5.4.8.
+/// - Rejects bare `--` or malformed custom property names.
+fn parse_var_call(rest: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
+    let bytes = rest.as_bytes();
+    let mut stack: Vec<u8> = Vec::with_capacity(8);
+    stack.push(b'(');
+    let mut quote: Option<u8> = None;
+    let mut comma_idx: Option<usize> = None;
+    let mut i = start + 4;
+    let mut end: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                if comma_idx.is_none() && stack.len() == 1 {
+                    return None;
+                }
+                quote = Some(b);
+            }
+            b'(' => {
+                if comma_idx.is_none() && stack.len() == 1 {
+                    return None;
+                }
+                stack.push(b'(');
+            }
+            b'[' => {
+                if comma_idx.is_none() && stack.len() == 1 {
+                    return None;
+                }
+                stack.push(b'[');
+            }
+            b'{' => {
+                if comma_idx.is_none() && stack.len() == 1 {
+                    return None;
+                }
+                stack.push(b'{');
+            }
+            b')' => {
+                if stack.last() != Some(&b'(') {
+                    return None;
+                }
+                stack.pop();
+                if stack.is_empty() {
+                    end = Some(i);
+                    break;
+                }
+            }
+            b']' => {
+                if stack.last() != Some(&b'[') {
+                    return None;
+                }
+                stack.pop();
+            }
+            b'}' => {
+                if stack.last() != Some(&b'{') {
+                    return None;
+                }
+                stack.pop();
+            }
+            b',' if stack.len() == 1 && comma_idx.is_none() => {
+                comma_idx = Some(i);
+            }
+            b';' if stack.len() == 1 => {
+                // Top-level semicolon inside var() is invalid.
+                return None;
+            }
+            b'!' if stack.len() == 1 => {
+                // Top-level `!` (e.g. `!important` inside var()) is invalid.
+                return None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let (inner_end, next_offset) = match end {
+        Some(pos) => (pos, pos + 1),
+        None => {
+            // CSS Syntax 3 §5.4.8: open parens/blocks auto-close at EOF.
+            // If an inner `[` or `{` was left unclosed without matching `]`,
+            // reject mismatched brackets only if they were mismatched above;
+            // open `(` (or nested `var(`) auto-closes cleanly at EOF.
+            if stack.iter().any(|&d| d == b'[' || d == b'{') {
+                return None;
+            }
+            (bytes.len(), bytes.len())
+        }
+    };
+
+    let (name_raw, fallback_raw) = match comma_idx {
+        Some(ci) => (&rest[start + 4..ci], Some(&rest[ci + 1..inner_end])),
+        None => (&rest[start + 4..inner_end], None),
+    };
+    let name = name_raw.trim();
+    if !is_valid_custom_prop_name(name) {
+        return None;
+    }
+    Some((name, fallback_raw, next_offset))
+}
+
+/// Normalize a `var()` fallback slice: preserve `" "` for whitespace-only
+/// fallbacks (`var(--missing, )`) while trimming surrounding padding around
+/// non-empty tokens (`var(--missing, red)` -> `"red"`).
+fn normalize_fallback(fb: &str) -> &str {
+    let trimmed = fb.trim();
+    if trimmed.is_empty() && !fb.is_empty() {
+        " "
+    } else {
+        trimmed
+    }
 }
 
 /// Replace every `var(--name[, fallback])` in `value` using `custom`.
 /// `None` when any reference is unresolvable (no such property AND no
-/// usable fallback) — the caller then drops the declaration (IACVT).
-/// Depth-capped to break `--a: var(--b); --b: var(--a)` cycles.
-pub(crate) fn substitute_vars(
+/// usable fallback) or has invalid `var()` syntax — the caller then drops
+/// the declaration (IACVT).
+pub fn substitute_vars(
     value: &str,
-    custom: &std::collections::HashMap<String, String>,
+    custom: &HashMap<String, String>,
     depth: usize,
 ) -> Option<String> {
-    const MAX_DEPTH: usize = 8;
+    const MAX_DEPTH: usize = 16;
     if depth > MAX_DEPTH {
         return None;
     }
-    // Fast path: no reference at all.
+    let clean = strip_css_comments(value);
+    let value = clean.as_ref();
     if find_var_ci(value).is_none() {
         return Some(value.to_string());
     }
@@ -31,41 +294,14 @@ pub(crate) fn substitute_vars(
             out.push_str(rest);
             break;
         };
-        // Walk to the matching close paren. `start`/`end` are byte offsets
-        // of ASCII chars, so slicing between them is char-boundary safe;
-        // interior UTF-8 bytes (>= 0x80) never match the ASCII delimiters.
-        let bytes = rest.as_bytes();
-        let mut level = 0usize;
-        let mut end = None;
-        let mut i = start;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'(' => level += 1,
-                b')' => {
-                    level -= 1;
-                    if level == 0 {
-                        end = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        let end = end?;
-        // Inside the parens: `--name` + optional `, fallback`.
-        let inner = &rest[start + 4..end];
-        let (name, fallback) = match split_top_comma(inner) {
-            Some((n, f)) => (n.trim(), Some(f)),
-            None => (inner.trim(), None),
-        };
+        let (name, fallback, next_offset) = parse_var_call(rest, start)?;
         let replacement = match super::props::lookup(custom, name)
             .and_then(|v| substitute_vars(&v, custom, depth + 1))
         {
             Some(resolved) => resolved,
             None => {
                 let f = fallback?;
-                substitute_vars(f.trim(), custom, depth + 1)?
+                substitute_vars(normalize_fallback(f), custom, depth + 1)?
             }
         };
         out.push_str(&rest[..start]);
@@ -73,40 +309,9 @@ pub(crate) fn substitute_vars(
         if out.len() > MAX_SUBSTITUTED_LEN {
             return None;
         }
-        // The tail may contain further var() references.
-        rest = &rest[end + 1..];
+        rest = &rest[next_offset..];
     }
     (out.len() <= MAX_SUBSTITUTED_LEN).then_some(out)
-}
-
-/// Cap on a fully substituted value. Exceeding it (e.g. the exponential
-/// `--b: var(--a) var(--a); --c: var(--b) var(--b); …` blow-up) makes the
-/// value invalid at computed-value time instead of exhausting memory.
-const MAX_SUBSTITUTED_LEN: usize = 64 * 1024;
-
-/// Split at the first top-level comma (outside parens/quotes) — used to
-/// separate a var() fallback, which may itself contain commas and nested
-/// functions like `var(--x, 1px, 2px)` / `var(--y, rgb(0, 0, 0))`.
-fn split_top_comma(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    let mut paren = 0i32;
-    let mut quote: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => paren += 1,
-            b')' => paren -= 1,
-            b',' if paren == 0 => return Some((&s[..i], &s[i + 1..])),
-            _ => {}
-        }
-    }
-    None
 }
 
 enum RState {
@@ -115,35 +320,41 @@ enum RState {
     Done {
         value: Option<String>,
         chain_depth: usize,
+        in_cycle: bool,
     },
 }
 
-/// Maximum acyclic custom-property dependency chain depth resolved on the
-/// native stack (prevents stack overflow on thousands of chained `--v{i}: var(--v{i-1})`).
-const MAX_CUSTOM_CHAIN_DEPTH: usize = 128;
-const MAX_CUSTOM_RESOLVE_STEPS: usize = 65_536;
+struct ResolveCtx<'a> {
+    raw_custom: &'a HashMap<String, String>,
+    base_custom: &'a HashMap<String, String>,
+    fonts: &'a super::FontCtx,
+    parent: Option<&'a super::ComputedStyle>,
+    memo: HashMap<String, RState>,
+    visiting: Vec<String>,
+    cycle_members: HashSet<String>,
+    steps_left: usize,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn substitute_vars_resolving(
+    owner: &str,
     value: &str,
-    raw_custom: &std::collections::HashMap<String, String>,
-    base_custom: &std::collections::HashMap<String, String>,
-    fonts: &super::FontCtx,
-    parent: Option<&super::ComputedStyle>,
-    memo: &mut std::collections::HashMap<String, RState>,
+    ctx: &mut ResolveCtx<'_>,
     depth: usize,
     custom_depth: usize,
-    steps_left: &mut usize,
     depth_truncated: &mut bool,
     max_sub_chain: &mut usize,
+    hit_cycle: &mut bool,
 ) -> Option<String> {
-    const MAX_DEPTH: usize = 8;
+    const MAX_DEPTH: usize = 16;
     if depth > MAX_DEPTH || custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
         if custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
             *depth_truncated = true;
         }
         return None;
     }
+    let clean = strip_css_comments(value);
+    let value = clean.as_ref();
     if find_var_ci(value).is_none() {
         return Some(value.to_string());
     }
@@ -154,40 +365,18 @@ fn substitute_vars_resolving(
             out.push_str(rest);
             break;
         };
-        let bytes = rest.as_bytes();
-        let mut level = 0usize;
-        let mut end = None;
-        let mut i = start;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'(' => level += 1,
-                b')' => {
-                    level -= 1;
-                    if level == 0 {
-                        end = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
+        let (name, fallback, next_offset) = parse_var_call(rest, start)?;
+        let (dep_val, dep_chain, dep_trunc, dep_cycle) =
+            resolve_one_custom(name, ctx, custom_depth + 1);
+        if dep_cycle {
+            *hit_cycle = true;
         }
-        let end = end?;
-        let inner = &rest[start + 4..end];
-        let (name, fallback) = match split_top_comma(inner) {
-            Some((n, f)) => (n.trim(), Some(f)),
-            None => (inner.trim(), None),
-        };
-        let (dep_val, dep_chain, dep_trunc) = resolve_one_custom(
-            name,
-            raw_custom,
-            base_custom,
-            fonts,
-            parent,
-            memo,
-            custom_depth + 1,
-            steps_left,
-        );
+        // Per CSS Variables 1 §3, if `owner` itself participates in a cycle,
+        // even a fallback CANNOT break the cycle — all cycle members compute
+        // to the guaranteed-invalid value.
+        if ctx.cycle_members.contains(owner) {
+            return None;
+        }
         let eff_dep_chain = dep_chain.saturating_add(1);
         let usable_dep = if dep_trunc || eff_dep_chain > MAX_CUSTOM_CHAIN_DEPTH {
             if dep_trunc {
@@ -204,17 +393,14 @@ fn substitute_vars_resolving(
             None => {
                 let f = fallback?;
                 substitute_vars_resolving(
-                    f.trim(),
-                    raw_custom,
-                    base_custom,
-                    fonts,
-                    parent,
-                    memo,
+                    owner,
+                    normalize_fallback(f),
+                    ctx,
                     depth + 1,
                     custom_depth,
-                    steps_left,
                     depth_truncated,
                     max_sub_chain,
+                    hit_cycle,
                 )?
             }
         };
@@ -223,50 +409,67 @@ fn substitute_vars_resolving(
         if out.len() > MAX_SUBSTITUTED_LEN {
             return None;
         }
-        rest = &rest[end + 1..];
+        rest = &rest[next_offset..];
     }
     (out.len() <= MAX_SUBSTITUTED_LEN).then_some(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolve_one_custom(
     name: &str,
-    raw_custom: &std::collections::HashMap<String, String>,
-    base_custom: &std::collections::HashMap<String, String>,
-    fonts: &super::FontCtx,
-    parent: Option<&super::ComputedStyle>,
-    memo: &mut std::collections::HashMap<String, RState>,
+    ctx: &mut ResolveCtx<'_>,
     custom_depth: usize,
-    steps_left: &mut usize,
-) -> (Option<String>, usize, bool) {
-    if custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
-        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true);
+) -> (Option<String>, usize, bool, bool) {
+    if !is_valid_custom_prop_name(name) {
+        return (None, 0, false, false);
     }
-    if let Some(st) = memo.get(name) {
+    if custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
+        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
+    }
+    if let Some(st) = ctx.memo.get(name) {
         match st {
-            RState::Visiting => return (None, 0, false),
+            RState::Visiting => {
+                // Mark every node on the active cycle from `name` to top of stack.
+                if let Some(pos) = ctx.visiting.iter().position(|n| n == name) {
+                    for member in &ctx.visiting[pos..] {
+                        ctx.cycle_members.insert(member.clone());
+                    }
+                } else {
+                    ctx.cycle_members.insert(name.to_string());
+                }
+                return (None, 0, false, true);
+            }
             RState::TooDeepAt(prev_depth) if custom_depth >= *prev_depth => {
-                return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true);
+                return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
             }
             RState::TooDeepAt(_) => {}
-            RState::Done { value, chain_depth } => {
+            RState::Done {
+                value,
+                chain_depth,
+                in_cycle,
+            } => {
                 let out = value
                     .clone()
-                    .or_else(|| super::props::lookup(&std::collections::HashMap::new(), name));
-                return (out, *chain_depth, false);
+                    .or_else(|| super::props::lookup(&HashMap::new(), name));
+                return (out, *chain_depth, false, *in_cycle);
             }
         }
     }
-    let Some(raw) = raw_custom.get(name) else {
-        return (super::props::lookup(base_custom, name), 0, false);
+    let Some(raw) = ctx.raw_custom.get(name) else {
+        return (super::props::lookup(ctx.base_custom, name), 0, false, false);
     };
-    if *steps_left == 0 {
-        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, false);
+    if ctx.steps_left == 0 {
+        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, false, false);
     }
-    *steps_left -= 1;
-    memo.insert(name.to_string(), RState::Visiting);
-    let v = raw.trim();
-    let kw = v.to_ascii_lowercase();
+    ctx.steps_left -= 1;
+    ctx.memo.insert(name.to_string(), RState::Visiting);
+    ctx.visiting.push(name.to_string());
+
+    let stripped = strip_css_comments(raw);
+    let raw_clean = stripped.as_ref();
+    let trimmed = raw_clean.trim();
+    let kw = trimmed.to_ascii_lowercase();
+    let is_registered_typed = super::props::compute_registered(name, "", ctx.fonts).is_some();
+    let parent = ctx.parent;
     let unset_val = || -> Option<String> {
         if super::props::is_non_inherited(name) {
             None
@@ -274,62 +477,95 @@ fn resolve_one_custom(
             parent.and_then(|p| p.custom.get(name)).cloned()
         }
     };
+
     let mut depth_truncated = false;
     let mut chain_depth = 0usize;
+    let mut hit_cycle = false;
+
     let stored = if kw == "initial" {
         None
     } else if kw == "inherit" {
-        parent.and_then(|p| p.custom.get(name)).cloned()
+        ctx.parent.and_then(|p| p.custom.get(name)).cloned()
     } else if matches!(kw.as_str(), "unset" | "revert" | "revert-layer") {
         unset_val()
-    } else if v.is_empty() {
-        None
-    } else {
-        match substitute_vars_resolving(
-            v,
-            raw_custom,
-            base_custom,
-            fonts,
-            parent,
-            memo,
-            0,
-            custom_depth,
-            steps_left,
-            &mut depth_truncated,
-            &mut chain_depth,
-        ) {
-            None => unset_val(),
-            Some(sub) => match super::props::compute_registered(name, &sub, fonts) {
-                None => Some(sub),
+    } else if trimmed.is_empty() {
+        // CSS Variables 1: `--x: ;` (non-empty whitespace) is a valid custom
+        // property value computing to `" "`, NOT guaranteed-invalid!
+        if !raw_clean.is_empty() {
+            match super::props::compute_registered(name, " ", ctx.fonts) {
+                None => Some(" ".to_string()),
                 Some(Some(computed)) => Some(computed),
                 Some(None) => unset_val(),
-            },
+            }
+        } else {
+            None
+        }
+    } else {
+        match substitute_vars_resolving(
+            name,
+            trimmed,
+            ctx,
+            0,
+            custom_depth,
+            &mut depth_truncated,
+            &mut chain_depth,
+            &mut hit_cycle,
+        ) {
+            None => {
+                // Guaranteed-invalid (`None`): cyclic properties AND
+                // unregistered custom properties whose var() substitution
+                // failed MUST NOT inherit parent values! Registered typed
+                // properties fall back to `unset` when non-cyclic.
+                if ctx.cycle_members.contains(name) || hit_cycle || !is_registered_typed {
+                    None
+                } else {
+                    unset_val()
+                }
+            }
+            Some(sub) => {
+                if ctx.cycle_members.contains(name) {
+                    None
+                } else {
+                    match super::props::compute_registered(name, &sub, ctx.fonts) {
+                        None => Some(sub),
+                        Some(Some(computed)) => Some(computed),
+                        Some(None) => unset_val(),
+                    }
+                }
+            }
         }
     };
-    if depth_truncated && custom_depth > 0 {
-        memo.insert(name.to_string(), RState::TooDeepAt(custom_depth));
-        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true);
+
+    ctx.visiting.pop();
+    let in_cycle = ctx.cycle_members.contains(name);
+
+    if depth_truncated && custom_depth > 0 && !in_cycle {
+        ctx.memo
+            .insert(name.to_string(), RState::TooDeepAt(custom_depth));
+        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
     }
-    memo.insert(
+    ctx.memo.insert(
         name.to_string(),
         RState::Done {
             value: stored.clone(),
             chain_depth,
+            in_cycle,
         },
     );
     (
-        stored.or_else(|| super::props::lookup(&std::collections::HashMap::new(), name)),
+        stored.or_else(|| super::props::lookup(&HashMap::new(), name)),
         chain_depth,
         false,
+        in_cycle,
     )
 }
 
 /// Resolve all winning custom-property declarations on an element (handling
 /// `var()` dependencies, cycle detection, registered syntax validation,
-/// computed-value normalization, and IACVT → `unset` fallback).
+/// computed-value normalization, and guaranteed-invalid semantics).
 pub(crate) fn resolve_custom_properties(
     style: &mut super::ComputedStyle,
-    raw_custom: &std::collections::HashMap<String, String>,
+    raw_custom: &HashMap<String, String>,
     fonts: &super::FontCtx,
     parent: Option<&super::ComputedStyle>,
 ) {
@@ -337,23 +573,22 @@ pub(crate) fn resolve_custom_properties(
         return;
     }
     let base_custom = (*style.custom).clone();
-    let mut memo = std::collections::HashMap::with_capacity(raw_custom.len());
-    let mut steps_left = MAX_CUSTOM_RESOLVE_STEPS;
+    let mut ctx = ResolveCtx {
+        raw_custom,
+        base_custom: &base_custom,
+        fonts,
+        parent,
+        memo: HashMap::with_capacity(raw_custom.len()),
+        visiting: Vec::new(),
+        cycle_members: HashSet::new(),
+        steps_left: MAX_CUSTOM_RESOLVE_STEPS,
+    };
     for name in raw_custom.keys() {
-        let _ = resolve_one_custom(
-            name,
-            raw_custom,
-            &base_custom,
-            fonts,
-            parent,
-            &mut memo,
-            0,
-            &mut steps_left,
-        );
+        let _ = resolve_one_custom(name, &mut ctx, 0);
     }
     let target = std::sync::Arc::make_mut(&mut style.custom);
     for name in raw_custom.keys() {
-        if let Some(RState::Done { value: val, .. }) = memo.get(name) {
+        if let Some(RState::Done { value: val, .. }) = ctx.memo.get(name) {
             match val {
                 Some(v) => {
                     target.insert(name.clone(), v.clone());
@@ -394,6 +629,28 @@ mod tests {
         assert_eq!(
             substitute_vars("a var(--v0) b", &custom, 0).as_deref(),
             Some(format!("a {} b", "x".repeat(64)).as_str())
+        );
+    }
+
+    #[test]
+    fn rejects_bare_double_dash_and_blocks_before_comma() {
+        let mut custom = HashMap::new();
+        custom.insert("--a".to_string(), "red".to_string());
+        assert!(substitute_vars("var(--)", &custom, 0).is_none());
+        assert!(substitute_vars("var(--, blue)", &custom, 0).is_none());
+        assert!(substitute_vars("var(--a {}, blue)", &custom, 0).is_none());
+        assert!(substitute_vars("var(--a [], blue)", &custom, 0).is_none());
+        assert_eq!(
+            substitute_vars("var(--missing, {a: 1})", &custom, 0).as_deref(),
+            Some("{a: 1}")
+        );
+        assert_eq!(
+            substitute_vars("var(--a", &custom, 0).as_deref(),
+            Some("red")
+        );
+        assert_eq!(
+            substitute_vars("var(/* comment */ --a /* c */)", &custom, 0).as_deref(),
+            Some("red")
         );
     }
 }

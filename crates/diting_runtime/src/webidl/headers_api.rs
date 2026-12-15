@@ -225,6 +225,7 @@ fn append_guarded(
     guard: &str,
     n: &str,
     v: &str,
+    orig: &str,
 ) {
     if guard == "request-no-cors" {
         let entries = read_list(scope, list);
@@ -246,25 +247,35 @@ fn append_guarded(
         if is_blocked(guard, n, &combined) {
             return;
         }
-        list_push(scope, list, n, v);
+        list_push(scope, list, n, v, orig);
         return;
     }
     if !is_blocked(guard, n, v) {
-        list_push(scope, list, n, v);
+        list_push(scope, list, n, v, orig);
     }
 }
 
 use super::v8_util::ctx_obj;
 
-fn list_push(scope: &mut v8::PinScope<'_, '_>, list: Local<v8::Array>, n: &str, v: &str) {
-    let pair = v8::Array::new(scope, 2);
+fn list_push(
+    scope: &mut v8::PinScope<'_, '_>,
+    list: Local<v8::Array>,
+    n: &str,
+    v: &str,
+    orig: &str,
+) {
+    let pair = v8::Array::new(scope, 3);
     pair.set_index(scope, 0, v8::String::new(scope, n).unwrap().into());
     pair.set_index(scope, 1, v8::String::new(scope, v).unwrap().into());
+    pair.set_index(scope, 2, v8::String::new(scope, orig).unwrap().into());
     let len = list.length();
     list.set_index(scope, len, pair.into());
 }
 
-fn read_list(scope: &mut v8::PinScope<'_, '_>, list: Local<v8::Array>) -> Vec<(String, String)> {
+fn read_list_full(
+    scope: &mut v8::PinScope<'_, '_>,
+    list: Local<v8::Array>,
+) -> Vec<(String, String, String)> {
     let len = list.length();
     let mut out = Vec::with_capacity((len as usize).min(4_096));
     for i in 0..len {
@@ -282,26 +293,87 @@ fn read_list(scope: &mut v8::PinScope<'_, '_>, list: Local<v8::Array>) -> Vec<(S
             .get_index(scope, 1)
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
-        out.push((n, v));
+        let orig = p
+            .get_index(scope, 2)
+            .filter(|x| x.is_string())
+            .map(|x| x.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| n.clone());
+        out.push((n, v, orig));
     }
     out
 }
 
-fn write_list(
+fn read_list(scope: &mut v8::PinScope<'_, '_>, list: Local<v8::Array>) -> Vec<(String, String)> {
+    read_list_full(scope, list)
+        .into_iter()
+        .map(|(n, v, _)| (n, v))
+        .collect()
+}
+
+fn write_list_full(
     scope: &mut v8::PinScope<'_, '_>,
     list: Local<v8::Array>,
-    entries: &[(String, String)],
+    entries: &[(String, String, String)],
 ) {
     let lk = v8::String::new(scope, "length").unwrap();
     let len_v: Local<v8::Value> =
         v8::Integer::new_from_unsigned(scope, entries.len() as u32).into();
     list.set(scope, lk.into(), len_v);
-    for (i, (n, v)) in entries.iter().enumerate() {
-        let pair = v8::Array::new(scope, 2);
+    for (i, (n, v, orig)) in entries.iter().enumerate() {
+        let pair = v8::Array::new(scope, 3);
         pair.set_index(scope, 0, v8::String::new(scope, n).unwrap().into());
         pair.set_index(scope, 1, v8::String::new(scope, v).unwrap().into());
+        pair.set_index(scope, 2, v8::String::new(scope, orig).unwrap().into());
         list.set_index(scope, i as u32, pair.into());
     }
+}
+
+fn headers_ctx_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8::String::new_from_one_byte(
+        scope,
+        b"diting:headers_ctx",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+/// Extract combined `(first_seen_original_name, value)` pairs from a native
+/// `Headers` instance for wire transmission (preserving HTTP/1.1 casing).
+pub(super) fn headers_wire_entries(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    h: Local<'_, v8::Object>,
+) -> Option<Vec<(String, String)>> {
+    let key = headers_ctx_priv_key(scope);
+    let ctx = global
+        .get_private(scope, key)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let list = ctx_obj(scope, ctx, 0)
+        .and_then(|wm| wm_get(scope, wm, h.into()))
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let raw = read_list_full(scope, list);
+    let mut order: Vec<String> = Vec::new();
+    let mut orig_by_lower: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut vals_by_lower: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for (lower, val, orig) in raw {
+        if !orig_by_lower.contains_key(&lower) {
+            order.push(lower.clone());
+            orig_by_lower.insert(lower.clone(), orig);
+        }
+        vals_by_lower.entry(lower).or_default().push(val);
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for lower in order {
+        let orig = orig_by_lower
+            .remove(&lower)
+            .unwrap_or_else(|| lower.clone());
+        let vals = vals_by_lower.remove(&lower).unwrap_or_default();
+        out.push((orig, vals.join(", ")));
+    }
+    Some(out)
 }
 
 fn sorted_view(entries: &[(String, String)]) -> Vec<(String, String)> {
@@ -404,7 +476,31 @@ fn fill_headers(
         fail(scope, not_msg, Some(pre));
         return false;
     };
+    let global = scope.get_current_context().global(scope);
     let sym_iter: Local<v8::Value> = v8::Symbol::get_iterator(scope).into();
+    // If `init` is a native `Headers` instance with unpatched `[Symbol.iterator]`,
+    // copy directly from its backing list so original header name casing survives.
+    let hctx_pk = headers_ctx_priv_key(scope);
+    if let Some(ctx) = global
+        .get_private(scope, hctx_pk)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        if let Some(src_list) = ctx_obj(scope, ctx, 0)
+            .and_then(|wm| wm_get(scope, wm, init))
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            let default_iter = ctx_obj(scope, ctx, 3).and_then(|hp| hp.get(scope, sym_iter));
+            let cur_iter = init_obj.get(scope, sym_iter);
+            if let (Some(di), Some(ci)) = (default_iter, cur_iter) {
+                if di.strict_equals(ci) {
+                    for (n, v, orig) in read_list_full(scope, src_list) {
+                        append_guarded(scope, list, guard, &n, &v, &orig);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
     let Some(iter_prop) = init_obj.get(scope, sym_iter) else {
         return false;
     };
@@ -494,7 +590,7 @@ fn fill_headers(
             let Some(v) = check_value(scope, &vs, pre) else {
                 return false;
             };
-            append_guarded(scope, list, guard, &n, &v);
+            append_guarded(scope, list, guard, &n, &v, &ns);
         }
         return true;
     }
@@ -547,9 +643,7 @@ fn fill_headers(
         let Some(v) = check_value(scope, &vs, pre) else {
             return false;
         };
-        if !is_blocked(guard, &n, &v) {
-            list_push(scope, list, &n, &v);
-        }
+        append_guarded(scope, list, guard, &n, &v, &ns);
     }
     true
 }
@@ -622,7 +716,7 @@ pub(super) fn headers_add_raw(
         .and_then(|wm| wm_get(scope, wm, h.into()))
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        list_push(scope, list, name, value);
+        list_push(scope, list, &name.to_ascii_lowercase(), value, name);
     }
 }
 
@@ -635,18 +729,18 @@ pub(super) fn headers_copy<'s>(
     let src_list = ctx_obj(scope, hctx, 0)
         .and_then(|wm| wm_get(scope, wm, h.into()))
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
-    let entries = read_list(scope, src_list);
+    let entries = read_list_full(scope, src_list);
     let dst_list = v8::Array::new(scope, 0);
     let g_str = match guard {
         Some(g) => g.to_string(),
         None => guard_of(scope, hctx, h.into()),
     };
     if guard.is_some() {
-        for (n, v) in &entries {
-            append_guarded(scope, dst_list, &g_str, n, v);
+        for (n, v, orig) in &entries {
+            append_guarded(scope, dst_list, &g_str, n, v, orig);
         }
     } else {
-        write_list(scope, dst_list, &entries);
+        write_list_full(scope, dst_list, &entries);
     }
     let hp = ctx_obj(scope, hctx, 3)?;
     let c = object_create(scope, hp)?;
@@ -757,7 +851,7 @@ unsafe extern "C" fn cb_headers_append(info: *const FunctionCallbackInfo) {
         return;
     }
     let g = guard_of(scope, ctx, this_v);
-    append_guarded(scope, list, &g, &n, &v);
+    append_guarded(scope, list, &g, &n, &v, &ns);
 }
 
 unsafe extern "C" fn cb_headers_delete(info: *const FunctionCallbackInfo) {
@@ -791,9 +885,9 @@ unsafe extern "C" fn cb_headers_delete(info: *const FunctionCallbackInfo) {
     if is_delete_blocked(&g, &n) {
         return;
     }
-    let mut entries = read_list(scope, list);
-    entries.retain(|(en, _)| en != &n);
-    write_list(scope, list, &entries);
+    let mut entries = read_list_full(scope, list);
+    entries.retain(|(en, _, _)| en != &n);
+    write_list_full(scope, list, &entries);
 }
 
 unsafe extern "C" fn cb_headers_get(info: *const FunctionCallbackInfo) {
@@ -921,8 +1015,8 @@ unsafe extern "C" fn cb_headers_set(info: *const FunctionCallbackInfo) {
     if is_blocked(&g, &n, &v) {
         return;
     }
-    let mut entries = read_list(scope, list);
-    if let Some(first) = entries.iter().position(|(en, _)| en == &n) {
+    let mut entries = read_list_full(scope, list);
+    if let Some(first) = entries.iter().position(|(en, _, _)| en == &n) {
         entries[first].1 = v;
         let mut i = entries.len();
         while i > first + 1 {
@@ -931,9 +1025,9 @@ unsafe extern "C" fn cb_headers_set(info: *const FunctionCallbackInfo) {
                 entries.remove(i);
             }
         }
-        write_list(scope, list, &entries);
+        write_list_full(scope, list, &entries);
     } else {
-        list_push(scope, list, &n, &v);
+        list_push(scope, list, &n, &v, &ns);
     }
 }
 
@@ -1141,6 +1235,8 @@ pub(super) fn install_headers_api<'s>(
     ctx.set_index(scope, 1, guards_wm.into());
     ctx.set_index(scope, 2, iter_wm.into());
     let ctx_slot = alloc_patch_slot(scope, global, ctx.into());
+    let hkey = headers_ctx_priv_key(scope);
+    let _ = global.set_private(scope, hkey, ctx.into());
 
     let (hdr_ctor, hp) = build_iface(scope, global, "Headers", 0, cb_headers_ctor, Some(ctx_slot))?;
     ctx.set_index(scope, 3, hp.into());

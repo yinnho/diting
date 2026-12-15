@@ -5,7 +5,8 @@
 use super::convert::{dom_string, fail, illegal_invocation};
 use super::fetchbody::{
     attach_consume_finish, clone_body, consume_body, encode_utf8, extract_body, follow_signal,
-    is_disturbed, make_bytes_body, make_rec, make_text_stream, own_stream, to_bytes_u8,
+    is_disturbed, is_locked, make_bytes_body, make_rec, make_text_stream, own_stream,
+    req_ctor_post_fixup, to_bytes_u8,
 };
 use super::finalize::obj_helpers;
 use super::finalize_window::{
@@ -25,8 +26,8 @@ use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
 };
 
-pub(crate) fn fetchapi_external_refs() -> [RawCb; 9] {
-    [
+pub(crate) fn fetchapi_external_refs() -> Vec<RawCb> {
+    vec![
         cb_res_ctor,
         cb_res_getter,
         cb_body_async_method,
@@ -36,6 +37,7 @@ pub(crate) fn fetchapi_external_refs() -> [RawCb; 9] {
         cb_res_static_json,
         cb_res_static_redirect,
         cb_mk_response,
+        cb_req_ctor_ext,
     ]
 }
 
@@ -317,6 +319,51 @@ fn build_response<'s>(
 // Callbacks
 // ---------------------------------------------------------------------------
 
+/// Wrapper around `request_api::cb_req_ctor` enforcing Fetch §5.4 `RequestInit.window`
+/// and independent body/stream ownership for `new Request(req)`.
+unsafe extern "C" fn cb_req_ctor_ext(info: *const FunctionCallbackInfo) {
+    let info_ref = unsafe { &*info };
+    let parts = info_ref.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
+    v8::callback_scope!(unsafe scope, info_ref);
+    let fctx =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let from_rec = fctx
+        .and_then(|fc| {
+            let input = args.get(0);
+            input
+                .is_object()
+                .then(|| ctx_obj(scope, fc, 0))
+                .flatten()
+                .and_then(|wm| wm_get(scope, wm, input))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+        .and_then(|slot| {
+            let rk = v8::String::new(scope, "rec").unwrap();
+            slot.get(scope, rk.into())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    let uk = v8::String::new(scope, "used").unwrap();
+    let was_used = from_rec
+        .and_then(|r| r.get(scope, uk.into()))
+        .is_some_and(|v| v.boolean_value(scope));
+
+    let threw = {
+        v8::tc_scope!(let tc, scope);
+        unsafe { cb_req_ctor(info) };
+        if tc.has_caught() {
+            tc.rethrow();
+            true
+        } else {
+            false
+        }
+    };
+    if threw {
+        return;
+    }
+    req_ctor_post_fixup(scope, args.get(1), from_rec, was_used);
+}
+
 unsafe extern "C" fn cb_res_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -464,6 +511,61 @@ unsafe extern "C" fn cb_body_async_method(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
+    // Fetch §5.2: if the Response's AbortSignal is already aborted, lock/disturb
+    // the body and reject immediately with `signal.reason`.
+    if is_res && !is_disturbed(&mut tc, rec) && !is_locked(&mut tc, rec) {
+        let sig_k = v8::String::new(&tc, "__diting_abortSignal").unwrap();
+        if let Some(sig) = args
+            .this()
+            .get(&tc, sig_k.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let ab_k = v8::String::new(&tc, "aborted").unwrap();
+            if sig
+                .get(&tc, ab_k.into())
+                .is_some_and(|v| v.boolean_value(&tc))
+            {
+                let bk = v8::String::new(&tc, "body").unwrap();
+                if rec.get(&tc, bk.into()).is_some_and(|v| !v.is_null()) {
+                    let uk = v8::String::new(&tc, "used").unwrap();
+                    let clk = v8::String::new(&tc, "consumedLocked").unwrap();
+                    let tv: Local<v8::Value> = v8::Boolean::new(&tc, true).into();
+                    rec.set(&tc, uk.into(), tv);
+                    rec.set(&tc, clk.into(), tv);
+                    let sk = v8::String::new(&tc, "stream").unwrap();
+                    if let Some(st) = rec
+                        .get(&tc, bk.into())
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|b| b.get(&tc, sk.into()))
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let _ = super::value_families::call_method(&mut tc, st, "getReader", &[]);
+                    }
+                }
+                let reas_k = v8::String::new(&tc, "reason").unwrap();
+                let reason = sig
+                    .get(&tc, reas_k.into())
+                    .filter(|v| !v.is_undefined())
+                    .unwrap_or_else(|| {
+                        let global = tc.get_current_context().global(&tc);
+                        let dek = v8::String::new(&tc, "DOMException").unwrap();
+                        let msg = v8::String::new(&tc, "The operation was aborted.").unwrap();
+                        let nm = v8::String::new(&tc, "AbortError").unwrap();
+                        global
+                            .get(&tc, dek.into())
+                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                            .and_then(|c| c.new_instance(&tc, &[msg.into(), nm.into()]))
+                            .map(Into::into)
+                            .unwrap_or_else(|| v8::Exception::error(&tc, msg))
+                    });
+                if let Some(res) = v8::PromiseResolver::new(&tc) {
+                    res.reject(&tc, reason);
+                    rv.set(res.get_promise(&tc).into());
+                }
+                return;
+            }
+        }
+    }
     let ct = if kind == 1 || kind == 2 {
         let hk = v8::String::new(&tc, "headers").unwrap();
         let hdr = s
@@ -569,6 +671,15 @@ unsafe extern "C" fn cb_body_clone(info: *const FunctionCallbackInfo) {
         ns.set(scope, rk.into(), new_rec.into());
         if let Some(wm) = ctx_obj(scope, fctx, 1) {
             wm_set(scope, wm, c.into(), ns.into());
+        }
+        let sig_k = v8::String::new(scope, "__diting_abortSignal").unwrap();
+        if let Some(sig_v) = args
+            .this()
+            .get(scope, sig_k.into())
+            .filter(|v| v.is_object())
+        {
+            let _ =
+                c.define_own_property(scope, sig_k.into(), sig_v, v8::PropertyAttribute::DONT_ENUM);
         }
         ReturnValue::from_function_callback_info(info).set(c.into());
     } else {
@@ -1045,9 +1156,14 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     let fctx_slot = alloc_patch_slot(scope, global, fctx.into());
 
     // Request
-    let Some((req_ctor, rp)) =
-        build_iface(scope, global, "Request", 1, cb_req_ctor, Some(fctx_slot))
-    else {
+    let Some((req_ctor, rp)) = build_iface(
+        scope,
+        global,
+        "Request",
+        1,
+        cb_req_ctor_ext,
+        Some(fctx_slot),
+    ) else {
         return;
     };
     fctx.set_index(scope, 3, rp.into());

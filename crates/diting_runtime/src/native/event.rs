@@ -519,7 +519,15 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
                 .ok()
                 .unwrap_or_else(|| v8::Array::new(scope, 0));
             if path.length() > 0 {
-                rv.set(path.into());
+                // DOM §2.2: composedPath() returns a fresh Array copy each call.
+                let n = path.length();
+                let copy = v8::Array::new(scope, n as i32);
+                for i in 0..n {
+                    if let Some(el) = path.get_index(scope, i) {
+                        copy.set_index(scope, i, el);
+                    }
+                }
+                rv.set(copy.into());
                 return;
             }
             // Outside a (native) dispatch the path is either fresh

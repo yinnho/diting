@@ -4055,8 +4055,8 @@ async fn click_xy_pierces_closed_shadow_dom() {
         .unwrap();
     let v: Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
     assert_eq!(
-        v["hit"], "inner",
-        "elementFromPoint must pierce the closed root"
+        v["hit"], "host",
+        "page JS elementFromPoint retargets closed shadow hits to the host"
     );
     assert_eq!(
         v["closed"], true,

@@ -585,6 +585,18 @@ impl DitingWorker {
             cmd_timeout,
         )
         .await?;
+        self.cdp_call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": 800,
+                "height": 600,
+                "deviceScaleFactor": 1,
+                "mobile": false,
+            }),
+            Some(&session_id),
+            cmd_timeout,
+        )
+        .await?;
 
         let nav_timeout = request.timeout + Duration::from_secs(5);
         let nav_res = self

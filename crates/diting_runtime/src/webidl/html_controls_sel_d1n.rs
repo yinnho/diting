@@ -83,12 +83,14 @@ fn collect_option_text_depth(
             let ln = get_prop(scope, child, "localName")
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            if ln == "script" {
+            if ln == "script" || ln == "img" {
                 let ns = get_prop(scope, child, "namespaceURI")
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
-                if ns == "http://www.w3.org/1999/xhtml" || ns == "http://www.w3.org/2000/svg" {
+                if ns == "http://www.w3.org/1999/xhtml"
+                    || (ln == "script" && ns == "http://www.w3.org/2000/svg")
+                {
                     continue;
                 }
             }
@@ -282,6 +284,71 @@ pub(crate) fn sync_option_selected_attr(
     }
 }
 
+fn select_display_size(scope: &mut v8::PinScope<'_, '_>, select_el: Local<'_, v8::Object>) -> u32 {
+    let sk_sz = v8_str(scope, "size");
+    call_method(scope, select_el, "getAttribute", &[sk_sz.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .and_then(|s| {
+            let t = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
+            let t = t.strip_prefix('+').unwrap_or(t);
+            let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok().filter(|&n| n >= 1)
+        })
+        .unwrap_or(1)
+}
+
+/// HTML §4.10.7 "ask for a reset" algorithm for `<select>`:
+/// For a non-multiple `<select>`, ensures at most one option is selected
+/// (keeping the last), and when display size <= 1 with none selected, selects
+/// the first non-disabled option.
+pub(crate) fn select_ask_for_reset(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    select_el: Local<'_, v8::Object>,
+) {
+    let mk = v8_str(scope, "multiple");
+    let mult = call_method(scope, select_el, "hasAttribute", &[mk.into()])
+        .is_some_and(|v| v.boolean_value(scope));
+    if mult {
+        let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
+        return;
+    }
+    let fl = v8::Boolean::new(scope, false);
+    set_prop(scope, select_el, "_selEmpty", fl.into());
+    let opts = eval_select_options(scope, select_el);
+    let sel: Vec<Local<v8::Object>> = opts
+        .iter()
+        .copied()
+        .filter(|&o| option_raw_selected(scope, o))
+        .collect();
+    let ops = ops_obj(scope, global);
+    if sel.len() > 1 {
+        let sk = v8_str(scope, "_selected");
+        for &o in &sel[..sel.len() - 1] {
+            let _ = call_global(scope, global, "__def", &[o.into(), sk.into(), fl.into()]);
+            if let (Some(op), Some(nid)) = (ops, get_prop(scope, o, "_nid")) {
+                let _ = call_method(scope, op, "op_set_live_checked", &[nid, fl.into()]);
+            }
+        }
+    } else if sel.is_empty() && select_display_size(scope, select_el) <= 1 {
+        let tr = v8::Boolean::new(scope, true);
+        let sk = v8_str(scope, "_selected");
+        if let Some(&first_en) = opts.iter().find(|&&o| !is_option_disabled(scope, o)) {
+            let _ = call_global(
+                scope,
+                global,
+                "__def",
+                &[first_en.into(), sk.into(), tr.into()],
+            );
+            if let (Some(op), Some(nid)) = (ops, get_prop(scope, first_en, "_nid")) {
+                let _ = call_method(scope, op, "op_set_live_checked", &[nid, tr.into()]);
+            }
+        }
+    }
+    let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
+}
+
 pub(crate) fn sync_select_multiple_removed(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -293,59 +360,7 @@ pub(crate) fn sync_select_multiple_removed(
     if ln != "select" {
         return;
     }
-    let opts = eval_select_options(scope, el);
-    let sel: Vec<Local<v8::Object>> = opts
-        .iter()
-        .copied()
-        .filter(|&o| get_prop(scope, o, "selected").is_some_and(|v| v.boolean_value(scope)))
-        .collect();
-    if sel.len() > 1 {
-        let fl = v8::Boolean::new(scope, false);
-        let ops = ops_obj(scope, global);
-        for &o in &sel[..sel.len() - 1] {
-            let sk = v8_str(scope, "_selected");
-            let _ = call_global(scope, global, "__def", &[o.into(), sk.into(), fl.into()]);
-            if let (Some(op), Some(nid)) = (ops, get_prop(scope, o, "_nid")) {
-                let _ = call_method(scope, op, "op_set_live_checked", &[nid, fl.into()]);
-            }
-        }
-    } else if sel.is_empty() {
-        let sk_sz = v8_str(scope, "size");
-        let disp_size = call_method(scope, el, "getAttribute", &[sk_sz.into()])
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .and_then(|s| {
-                let t = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
-                let t = t.strip_prefix('+').unwrap_or(t);
-                let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-                digits.parse::<u32>().ok().filter(|&n| n >= 1)
-            })
-            .unwrap_or(1);
-        if disp_size <= 1 {
-            let tr = v8::Boolean::new(scope, true);
-            let ops = ops_obj(scope, global);
-            for &o in &opts {
-                let is_dis = get_prop(scope, o, "disabled").is_some_and(|v| v.boolean_value(scope))
-                    || get_prop(scope, o, "parentElement")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .is_some_and(|p| {
-                            get_prop(scope, p, "localName")
-                                .is_some_and(|v| v.to_rust_string_lossy(scope) == "optgroup")
-                                && get_prop(scope, p, "disabled")
-                                    .is_some_and(|v| v.boolean_value(scope))
-                        });
-                if !is_dis {
-                    let sk = v8_str(scope, "_selected");
-                    let _ = call_global(scope, global, "__def", &[o.into(), sk.into(), tr.into()]);
-                    if let (Some(op), Some(nid)) = (ops, get_prop(scope, o, "_nid")) {
-                        let _ = call_method(scope, op, "op_set_live_checked", &[nid, tr.into()]);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    let _ = call_global(scope, global, "_mirrorSelectLabel", &[el.into()]);
+    select_ask_for_reset(scope, global, el);
 }
 
 fn sync_select_after_add(
@@ -398,8 +413,10 @@ fn sync_select_after_add(
         }
         let fl = v8::Boolean::new(scope, false);
         set_prop(scope, select_el, "_selEmpty", fl.into());
+        let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
+    } else {
+        select_ask_for_reset(scope, global, select_el);
     }
-    let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
 }
 
 pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackInfo) {
@@ -768,8 +785,10 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 if v {
                     let fl = v8::Boolean::new(scope, false);
                     set_prop(scope, p, "_selEmpty", fl.into());
+                    let _ = call_global(scope, global, "_mirrorSelectLabel", &[p.into()]);
+                } else {
+                    select_ask_for_reset(scope, global, p);
                 }
-                let _ = call_global(scope, global, "_mirrorSelectLabel", &[p.into()]);
             }
         }
         13 => {
@@ -836,6 +855,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 get_prop(scope, this, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 let _ = call_method(scope, opts, "remove", &[args.get(0)]);
+                select_ask_for_reset(scope, global, this);
             }
         }
         _ => {}

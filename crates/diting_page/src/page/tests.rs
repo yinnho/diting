@@ -6129,7 +6129,7 @@ async fn round23_csp_sri_corp_and_frame_ancestors_enforcement() {
                     .to_string();
                 let (extra_hdrs, ct, body): (&str, &str, String) = match path.as_str() {
                     "/csp" => (
-                        "content-security-policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'nonce-ok123'; style-src 'self' 'nonce-css123'; connect-src 'self'\r\n",
+                        "content-security-policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'nonce-ok123'; script-src-attr 'unsafe-inline'; style-src 'self' 'nonce-css123'; connect-src 'self'\r\n",
                         "text/html",
                         main_html,
                     ),
@@ -6369,7 +6369,7 @@ async fn round24_cors_crossorigin_script_and_stylesheet_send_origin_and_dedup_mo
                      </head><body><div id=\"styled\">hello</div></body></html>"
                 );
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-security-policy: script-src 'nonce-boot24' 'strict-dynamic' http://127.0.0.1:{cdn_port}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
+                    "HTTP/1.1 200 OK\r\ncontent-security-policy: script-src 'nonce-boot24' 'strict-dynamic' http://127.0.0.1:{cdn_port}; script-src-attr 'unsafe-inline'\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
                     html.len()
                 );
                 let _ = stream.write_all(resp.as_bytes());

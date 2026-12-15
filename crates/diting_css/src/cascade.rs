@@ -12,7 +12,7 @@ use crate::layers;
 use crate::len_parse::{font_size_px, parse_font_size_len, CssF32};
 use crate::props;
 use crate::split_declarations;
-use crate::style_kw::{Display, VerticalAlign, WhiteSpace};
+use crate::style_kw::{Display, PositionMode, VerticalAlign, WhiteSpace};
 use crate::text_align::TextDirection;
 use crate::ua::{
     ua_border, ua_display, ua_font_family, ua_font_size, ua_font_weight, ua_list_style, ua_margin,
@@ -359,19 +359,29 @@ pub fn cascade_element(
         .unwrap_or(DEFAULT_ROOT_FONT_SIZE);
     let mut fs_decl: Option<CssLength> = None;
     let mut fs_inherit = false;
-    for candidate in &candidates {
-        let (d, inherit) = last_font_size_decl(candidate.declarations);
-        if d.is_some() || inherit {
-            fs_decl = d;
-            fs_inherit = inherit;
+    let has_revert_any = candidates
+        .iter()
+        .any(|c| contains_revert_ci(c.declarations))
+        || inline_css.is_some_and(contains_revert_ci);
+    if !has_revert_any {
+        for candidate in &candidates {
+            let (d, inherit) = last_font_size_decl(candidate.declarations);
+            if d.is_some() || inherit {
+                fs_decl = d;
+                fs_inherit = inherit;
+            }
         }
-    }
-    if let Some(inline) = inline_css {
-        let (d, inherit) = last_font_size_decl(inline);
-        if d.is_some() || inherit {
-            fs_decl = d;
-            fs_inherit = inherit;
+        if let Some(inline) = inline_css {
+            let (d, inherit) = last_font_size_decl(inline);
+            if d.is_some() || inherit {
+                fs_decl = d;
+                fs_inherit = inherit;
+            }
         }
+    } else {
+        let (d, inherit) = resolve_font_size_with_revert(&candidates, &important_order, inline_css);
+        fs_decl = d;
+        fs_inherit = inherit;
     }
     // An author's explicit `font-size: inherit` beats the UA default
     // (blitz#940: controls carry one); it rides a flag because the keyword
@@ -409,6 +419,29 @@ pub fn cascade_element(
         style.padding.right = style.padding.right.or(Some(r));
         style.padding.bottom = style.padding.bottom.or(Some(b));
         style.padding.left = style.padding.left.or(Some(l));
+    }
+    // HTML UA rule: `dialog:modal { position: fixed; inset: 0; max-width:
+    // calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); margin: auto; }`
+    // Takes open modal dialogs out of normal flow (prevents polluting scrollHeight).
+    if tag == "dialog" && tree.is_modal_dialog(node_id) {
+        style.position = Some(PositionMode::Fixed);
+        style.top = Some(Length::Px(0.0));
+        style.right = Some(Length::Px(0.0));
+        style.bottom = Some(Length::Px(0.0));
+        style.left = Some(Length::Px(0.0));
+        let inset_px = -(6.0 + 2.0 * fonts.own);
+        style.max_width = Some(Length::Calc {
+            percent: 100.0,
+            px: inset_px,
+        });
+        style.max_height = Some(Length::Calc {
+            percent: 100.0,
+            px: inset_px,
+        });
+        style.margin.top = Some(Length::Auto);
+        style.margin.right = Some(Length::Auto);
+        style.margin.bottom = Some(Length::Auto);
+        style.margin.left = Some(Length::Auto);
     }
 
     // Presentational attribute hint (blitz#507): the `height` attribute on
@@ -497,34 +530,11 @@ pub fn cascade_element(
         }
     }
     // Custom property cascade pass first (CSS Properties & Values 1):
-    // cascade raw token streams across normal + !important passes, then
-    // resolve var() dependencies, syntax validation, and computed-value
+    // cascade raw token streams across normal + !important passes (preserving
+    // empty-whitespace `--x: ;` values and layer-aware `revert`/`revert-layer`),
+    // then resolve var() dependencies, syntax validation, and computed-value
     // normalization before normal properties read style.custom.
-    let mut raw_custom = std::collections::HashMap::new();
-    for candidate in &candidates {
-        super::apply_decl::collect_custom_declarations(
-            candidate.declarations,
-            Importance::Normal,
-            &mut raw_custom,
-        );
-    }
-    if let Some(inline) = inline_css {
-        super::apply_decl::collect_custom_declarations(inline, Importance::Normal, &mut raw_custom);
-    }
-    for candidate in &important_order {
-        super::apply_decl::collect_custom_declarations(
-            candidate.declarations,
-            Importance::Important,
-            &mut raw_custom,
-        );
-    }
-    if let Some(inline) = inline_css {
-        super::apply_decl::collect_custom_declarations(
-            inline,
-            Importance::Important,
-            &mut raw_custom,
-        );
-    }
+    let raw_custom = collect_cascaded_custom(&candidates, &important_order, inline_css);
     if !raw_custom.is_empty() {
         super::vars::resolve_custom_properties(&mut style, &raw_custom, &fonts, parent);
     }
@@ -534,46 +544,58 @@ pub fn cascade_element(
     // style last, the top of normal. Important pass on top of everything:
     // author !important beats every author-normal declaration INCLUDING
     // inline style, and inline !important beats stylesheet !important
-    // (Chrome order). Without the second pass a print override like
-    // `transform: none !important` would lose to the inline
-    // translateX(...) a carousel script parks on every slide.
-    for candidate in &candidates {
-        super::apply_decl::apply_declarations_importance_no_custom(
+    // (Chrome order). When any declaration uses `revert` or `revert-layer`
+    // (directly or via `var()`), resolve layer/origin rollbacks against the
+    // UA baseline before applying surviving declarations.
+    let needs_revert_pass = has_revert_any || style.custom.values().any(|v| contains_revert_ci(v));
+    if needs_revert_pass {
+        apply_author_decls_with_revert(
             &mut style,
-            candidate.declarations,
+            &candidates,
+            &important_order,
+            inline_css,
             &fonts,
-            Importance::Normal,
             parent,
         );
-    }
-    // Inline style (same font context: inline em resolves against the
-    // element's own font-size too).
-    if let Some(inline) = inline_css {
-        super::apply_decl::apply_declarations_importance_no_custom(
-            &mut style,
-            inline,
-            &fonts,
-            Importance::Normal,
-            parent,
-        );
-    }
-    for candidate in &important_order {
-        super::apply_decl::apply_declarations_importance_no_custom(
-            &mut style,
-            candidate.declarations,
-            &fonts,
-            Importance::Important,
-            parent,
-        );
-    }
-    if let Some(inline) = inline_css {
-        super::apply_decl::apply_declarations_importance_no_custom(
-            &mut style,
-            inline,
-            &fonts,
-            Importance::Important,
-            parent,
-        );
+    } else {
+        for candidate in &candidates {
+            super::apply_decl::apply_declarations_importance_no_custom(
+                &mut style,
+                candidate.declarations,
+                &fonts,
+                Importance::Normal,
+                parent,
+            );
+        }
+        // Inline style (same font context: inline em resolves against the
+        // element's own font-size too).
+        if let Some(inline) = inline_css {
+            super::apply_decl::apply_declarations_importance_no_custom(
+                &mut style,
+                inline,
+                &fonts,
+                Importance::Normal,
+                parent,
+            );
+        }
+        for candidate in &important_order {
+            super::apply_decl::apply_declarations_importance_no_custom(
+                &mut style,
+                candidate.declarations,
+                &fonts,
+                Importance::Important,
+                parent,
+            );
+        }
+        if let Some(inline) = inline_css {
+            super::apply_decl::apply_declarations_importance_no_custom(
+                &mut style,
+                inline,
+                &fonts,
+                Importance::Important,
+                parent,
+            );
+        }
     }
     // HTML UA `!important`: `input[type="hidden" i]` and `audio:not([controls])`
     // always compute `display: none` regardless of author `display` rules.
@@ -602,14 +624,572 @@ fn last_font_size_decl(declarations: &str) -> (Option<CssLength>, bool) {
     let mut inherit = false;
     for (name, value) in split_declarations(declarations) {
         if name == "font-size" {
-            if let Some(d) = parse_font_size_len(&value) {
+            let (v, _) = strip_important_decl(&value);
+            if let Some(d) = parse_font_size_len(&v) {
                 found = Some(d);
                 inherit = false;
-            } else if value.trim().eq_ignore_ascii_case("inherit") {
+            } else if v.trim().eq_ignore_ascii_case("inherit") {
                 found = None;
                 inherit = true;
             }
         }
     }
     (found, inherit)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayerKey {
+    important: bool,
+    encap: i8,
+    layer: u32,
+    inline: bool,
+}
+
+fn contains_revert_ci(s: &str) -> bool {
+    s.as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"revert"))
+}
+
+fn strip_important_decl(value: &str) -> (String, bool) {
+    let v = value.trim_end();
+    if v.len() >= 10 && v[v.len() - 10..].eq_ignore_ascii_case("!important") {
+        // Also strip whitespace before `!` if formatted as `! important`? Handle standard `!important`.
+        (v[..v.len() - 10].trim_end().to_string(), true)
+    } else {
+        // Handle `! important` with whitespace between `!` and `important`.
+        if let Some(bang) = v.rfind('!') {
+            if v[bang + 1..].trim().eq_ignore_ascii_case("important") {
+                return (v[..bang].trim_end().to_string(), true);
+            }
+        }
+        (value.to_string(), false)
+    }
+}
+
+/// Split raw declarations preserving exact whitespace on custom property values
+/// (so `--x: ;` preserves `" "` while empty `--x:;` is rejected).
+fn split_raw_custom_decls(css: &str) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    let bytes = css.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut push_chunk = |chunk: &str| {
+        // Find top-level colon outside comments/quotes.
+        let mut q: Option<u8> = None;
+        let mut d = 0i32;
+        let cb = chunk.as_bytes();
+        let mut j = 0usize;
+        let mut colon = None;
+        while j < cb.len() {
+            let b = cb[j];
+            if let Some(qc) = q {
+                if b == b'\\' && j + 1 < cb.len() {
+                    j += 2;
+                    continue;
+                }
+                if b == qc {
+                    q = None;
+                }
+                j += 1;
+                continue;
+            }
+            if b == b'/' && j + 1 < cb.len() && cb[j + 1] == b'*' {
+                j += 2;
+                while j + 1 < cb.len() && !(cb[j] == b'*' && cb[j + 1] == b'/') {
+                    j += 1;
+                }
+                j = (j + 2).min(cb.len());
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => q = Some(b),
+                b'(' | b'[' | b'{' => d += 1,
+                b')' | b']' | b'}' => d = (d - 1).max(0),
+                b':' if d == 0 => {
+                    colon = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(ci) = colon else {
+            return;
+        };
+        let raw_name = super::vars::strip_css_comments(&chunk[..ci]);
+        let name = raw_name.trim();
+        if !super::vars::is_valid_custom_prop_name(name) {
+            return;
+        }
+        let raw_val = &chunk[ci + 1..];
+        let (stripped_val, important) = strip_important_decl(raw_val);
+        // Truly empty (`--x:;` with zero bytes before `;`) is invalid.
+        if stripped_val.is_empty() {
+            return;
+        }
+        let val = if stripped_val.trim().is_empty() {
+            " ".to_string()
+        } else {
+            stripped_val.trim().to_string()
+        };
+        out.push((name.to_string(), val, important));
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b';' if depth == 0 => {
+                push_chunk(&css[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < css.len() {
+        push_chunk(&css[start..]);
+    }
+    out
+}
+
+fn collect_cascaded_custom(
+    candidates: &[CascadeCandidate<'_>],
+    important_order: &[&CascadeCandidate<'_>],
+    inline_css: Option<&str>,
+) -> std::collections::HashMap<String, String> {
+    let mut seq: Vec<(LayerKey, String, String)> = Vec::new();
+    let mut push_block = |lk: LayerKey, declarations: &str, want_imp: bool| {
+        if !declarations.contains("--") {
+            return;
+        }
+        for (name, val, imp) in split_raw_custom_decls(declarations) {
+            if imp == want_imp {
+                seq.push((lk, name, val));
+            }
+        }
+    };
+    for c in candidates {
+        let lk = LayerKey {
+            important: false,
+            encap: c.encap_rank,
+            layer: c.layer_rank,
+            inline: false,
+        };
+        push_block(lk, c.declarations, false);
+    }
+    if let Some(inline) = inline_css {
+        let lk = LayerKey {
+            important: false,
+            encap: 0,
+            layer: u32::MAX,
+            inline: true,
+        };
+        push_block(lk, inline, false);
+    }
+    for c in important_order {
+        let lk = LayerKey {
+            important: true,
+            encap: c.encap_rank,
+            layer: c.layer_rank,
+            inline: false,
+        };
+        push_block(lk, c.declarations, true);
+    }
+    if let Some(inline) = inline_css {
+        let lk = LayerKey {
+            important: true,
+            encap: 0,
+            layer: u32::MAX,
+            inline: true,
+        };
+        push_block(lk, inline, true);
+    }
+
+    let mut killed = vec![false; seq.len()];
+    for i in 0..seq.len() {
+        let kw = seq[i].2.trim();
+        if kw.eq_ignore_ascii_case("revert") {
+            let name = seq[i].1.as_str();
+            for j in 0..i {
+                if seq[j].1 == name {
+                    killed[j] = true;
+                }
+            }
+            // Keep seq[i] as `"unset"` so custom prop reverts to inherited/initial.
+        } else if kw.eq_ignore_ascii_case("revert-layer") {
+            let lk = seq[i].0;
+            let name = seq[i].1.as_str();
+            let mut found_earlier = false;
+            for j in 0..i {
+                if seq[j].1 == name {
+                    if seq[j].0 == lk {
+                        killed[j] = true;
+                    } else if !killed[j] {
+                        found_earlier = true;
+                    }
+                }
+            }
+            if found_earlier {
+                killed[i] = true;
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for (i, (_, name, val)) in seq.into_iter().enumerate() {
+        if !killed[i] {
+            out.insert(name, val);
+        }
+    }
+    out
+}
+
+fn resolve_font_size_with_revert(
+    candidates: &[CascadeCandidate<'_>],
+    important_order: &[&CascadeCandidate<'_>],
+    inline_css: Option<&str>,
+) -> (Option<CssLength>, bool) {
+    let mut entries: Vec<(LayerKey, String)> = Vec::new();
+    let mut push = |lk: LayerKey, decls: &str, want_imp: bool| {
+        for (name, val) in split_declarations(decls) {
+            if name != "font-size" && name != "all" {
+                continue;
+            }
+            let (v, imp) = strip_important_decl(&val);
+            if imp == want_imp {
+                entries.push((lk, v));
+            }
+        }
+    };
+    for c in candidates {
+        push(
+            LayerKey {
+                important: false,
+                encap: c.encap_rank,
+                layer: c.layer_rank,
+                inline: false,
+            },
+            c.declarations,
+            false,
+        );
+    }
+    if let Some(inline) = inline_css {
+        push(
+            LayerKey {
+                important: false,
+                encap: 0,
+                layer: u32::MAX,
+                inline: true,
+            },
+            inline,
+            false,
+        );
+    }
+    for c in important_order {
+        push(
+            LayerKey {
+                important: true,
+                encap: c.encap_rank,
+                layer: c.layer_rank,
+                inline: false,
+            },
+            c.declarations,
+            true,
+        );
+    }
+    if let Some(inline) = inline_css {
+        push(
+            LayerKey {
+                important: true,
+                encap: 0,
+                layer: u32::MAX,
+                inline: true,
+            },
+            inline,
+            true,
+        );
+    }
+    let mut killed = vec![false; entries.len()];
+    for i in 0..entries.len() {
+        let kw = entries[i].1.trim();
+        if kw.eq_ignore_ascii_case("revert") {
+            killed[i] = true;
+            for item in killed.iter_mut().take(i) {
+                *item = true;
+            }
+        } else if kw.eq_ignore_ascii_case("revert-layer") {
+            killed[i] = true;
+            let lk = entries[i].0;
+            for j in 0..i {
+                if entries[j].0 == lk {
+                    killed[j] = true;
+                }
+            }
+        }
+    }
+    let mut found = None;
+    let mut inherit = false;
+    for (i, (_, v)) in entries.into_iter().enumerate() {
+        if killed[i] {
+            continue;
+        }
+        let vt = v.trim();
+        if let Some(d) = parse_font_size_len(vt) {
+            found = Some(d);
+            inherit = false;
+        } else if vt.eq_ignore_ascii_case("inherit") || vt.eq_ignore_ascii_case("unset") {
+            found = None;
+            inherit = true;
+        } else if vt.eq_ignore_ascii_case("initial") {
+            found = Some(CssLength::Px(DEFAULT_ROOT_FONT_SIZE));
+            inherit = false;
+        }
+    }
+    (found, inherit)
+}
+
+/// Whether a revert targeting `target` cancels an earlier declaration `earlier`.
+fn revert_cancels_prop(earlier: &str, target: &str) -> bool {
+    if earlier == target || target == "all" {
+        return true;
+    }
+    match target {
+        "margin" => matches!(
+            earlier,
+            "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+        ),
+        "padding" => matches!(
+            earlier,
+            "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+        ),
+        "inset" => matches!(earlier, "top" | "right" | "bottom" | "left"),
+        "overflow" => matches!(earlier, "overflow-x" | "overflow-y"),
+        "gap" => matches!(earlier, "row-gap" | "column-gap"),
+        "flex" => matches!(earlier, "flex-grow" | "flex-shrink" | "flex-basis"),
+        "border" => earlier.starts_with("border-"),
+        "background" => earlier.starts_with("background-"),
+        "font" => earlier.starts_with("font-") || earlier == "line-height",
+        "outline" => earlier.starts_with("outline-"),
+        _ => false,
+    }
+}
+
+/// Expand basic box/two-axis shorthands during the revert pass so a longhand
+/// `revert` / `revert-layer` (e.g. `margin: 10px; margin-top: revert-layer`)
+/// only cancels that single longhand side.
+fn push_expanded_decl(
+    out: &mut Vec<(LayerKey, String, String)>,
+    lk: LayerKey,
+    name: String,
+    val: String,
+) {
+    let t = val.trim();
+    if matches!(name.as_str(), "margin" | "padding" | "inset")
+        && !matches!(
+            t.to_ascii_lowercase().as_str(),
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+        )
+    {
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if (1..=4).contains(&parts.len()) {
+            let (s0, s1, s2, s3) = match parts.len() {
+                1 => (parts[0], parts[0], parts[0], parts[0]),
+                2 => (parts[0], parts[1], parts[0], parts[1]),
+                3 => (parts[0], parts[1], parts[2], parts[1]),
+                _ => (parts[0], parts[1], parts[2], parts[3]),
+            };
+            let keys = match name.as_str() {
+                "margin" => ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+                "padding" => [
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                ],
+                _ => ["top", "right", "bottom", "left"],
+            };
+            for (k, v) in keys.into_iter().zip([s0, s1, s2, s3]) {
+                out.push((lk, k.to_string(), v.to_string()));
+            }
+            return;
+        }
+    }
+    if name == "overflow"
+        && !matches!(
+            t.to_ascii_lowercase().as_str(),
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+        )
+    {
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if (1..=2).contains(&parts.len()) {
+            let x = parts[0];
+            let y = parts.get(1).copied().unwrap_or(x);
+            out.push((lk, "overflow-x".to_string(), x.to_string()));
+            out.push((lk, "overflow-y".to_string(), y.to_string()));
+            return;
+        }
+    }
+    if name == "gap"
+        && !matches!(
+            t.to_ascii_lowercase().as_str(),
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+        )
+    {
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if (1..=2).contains(&parts.len()) {
+            let r = parts[0];
+            let c = parts.get(1).copied().unwrap_or(r);
+            out.push((lk, "row-gap".to_string(), r.to_string()));
+            out.push((lk, "column-gap".to_string(), c.to_string()));
+            return;
+        }
+    }
+    out.push((lk, name, val));
+}
+
+fn apply_author_decls_with_revert(
+    style: &mut ComputedStyle,
+    candidates: &[CascadeCandidate<'_>],
+    important_order: &[&CascadeCandidate<'_>],
+    inline_css: Option<&str>,
+    fonts: &FontCtx,
+    parent: Option<&ComputedStyle>,
+) {
+    let mut seq: Vec<(LayerKey, String, String)> = Vec::new();
+    let custom_snapshot = (*style.custom).clone();
+    let mut push_block = |lk: LayerKey, decls: &str, want_imp: bool| {
+        for (name, raw_val) in split_declarations(decls) {
+            if name.starts_with("--") {
+                continue;
+            }
+            let (v, imp) = strip_important_decl(&raw_val);
+            if imp != want_imp {
+                continue;
+            }
+            let resolved = if v.to_ascii_lowercase().contains("var(") {
+                match super::vars::substitute_vars(&v, &custom_snapshot, 0) {
+                    Some(sub) => sub,
+                    None => "unset".to_string(),
+                }
+            } else {
+                v
+            };
+            push_expanded_decl(&mut seq, lk, name, resolved);
+        }
+    };
+    for c in candidates {
+        push_block(
+            LayerKey {
+                important: false,
+                encap: c.encap_rank,
+                layer: c.layer_rank,
+                inline: false,
+            },
+            c.declarations,
+            false,
+        );
+    }
+    if let Some(inline) = inline_css {
+        push_block(
+            LayerKey {
+                important: false,
+                encap: 0,
+                layer: u32::MAX,
+                inline: true,
+            },
+            inline,
+            false,
+        );
+    }
+    for c in important_order {
+        push_block(
+            LayerKey {
+                important: true,
+                encap: c.encap_rank,
+                layer: c.layer_rank,
+                inline: false,
+            },
+            c.declarations,
+            true,
+        );
+    }
+    if let Some(inline) = inline_css {
+        push_block(
+            LayerKey {
+                important: true,
+                encap: 0,
+                layer: u32::MAX,
+                inline: true,
+            },
+            inline,
+            true,
+        );
+    }
+
+    let mut killed = vec![false; seq.len()];
+    for i in 0..seq.len() {
+        let kw = seq[i].2.trim();
+        if kw.eq_ignore_ascii_case("revert") {
+            killed[i] = true;
+            let target = seq[i].1.as_str();
+            for j in 0..i {
+                if revert_cancels_prop(&seq[j].1, target) {
+                    killed[j] = true;
+                }
+            }
+        } else if kw.eq_ignore_ascii_case("revert-layer") {
+            killed[i] = true;
+            let lk = seq[i].0;
+            let target = seq[i].1.as_str();
+            for j in 0..i {
+                if seq[j].0 == lk && revert_cancels_prop(&seq[j].1, target) {
+                    killed[j] = true;
+                }
+            }
+        }
+    }
+
+    let mut replay = String::new();
+    for (i, (_, name, val)) in seq.into_iter().enumerate() {
+        if killed[i] {
+            continue;
+        }
+        replay.push_str(&name);
+        replay.push(':');
+        replay.push_str(&val);
+        replay.push(';');
+    }
+    if !replay.is_empty() {
+        super::apply_decl::apply_declarations_importance_no_custom(
+            style,
+            &replay,
+            fonts,
+            Importance::Any,
+            parent,
+        );
+    }
 }

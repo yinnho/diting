@@ -388,6 +388,13 @@ unsafe extern "C" fn cb_tt_create_policy(info: *const FunctionCallbackInfo) {
         illegal(scope);
         return;
     }
+    if args.length() < 1 {
+        fail(
+            scope,
+            "Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
     let options = args.get(1);
     if !options.is_undefined() && !options.is_null() && !options.is_object() {
         fail(
@@ -400,6 +407,68 @@ unsafe extern "C" fn cb_tt_create_policy(info: *const FunctionCallbackInfo) {
     let Some(name_s) = args.get(0).to_string(scope) else {
         return;
     };
+    let name_rust = name_s.to_rust_string_lossy(scope);
+    let this = args.this();
+
+    // Per W3C Trusted Types §4.1.1: duplicate "default" policy is ALWAYS forbidden,
+    // even when CSP has `'allow-duplicates'` or no `trusted-types` directive.
+    let def_name = v8::String::new(scope, "diting.tt.defaultPolicy").unwrap();
+    let def_priv = v8::Private::for_api(scope, Some(def_name));
+    if name_rust == "default"
+        && this
+            .get_private(scope, def_priv)
+            .is_some_and(|v| v.is_object())
+    {
+        fail(
+            scope,
+            "Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy with name \"default\" already exists.",
+        );
+        return;
+    }
+
+    // Track created policy names per factory instance for accurate duplicate detection.
+    let names_key = v8::String::new(scope, "diting.tt.createdNames").unwrap();
+    let names_priv = v8::Private::for_api(scope, Some(names_key));
+    let names_set = this
+        .get_private(scope, names_priv)
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+        .unwrap_or_else(|| {
+            let s = v8::Set::new(scope);
+            let _ = this.set_private(scope, names_priv, s.into());
+            s
+        });
+    let is_dup = names_set.has(scope, name_s.into()).unwrap_or(false);
+
+    // Check CSP `trusted-types` directive (enforced + report-only) & flush violations.
+    let ok_key = v8::String::new(scope, "_OPS").unwrap();
+    if let Some(ops) = global
+        .get(scope, ok_key.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let chk_k = v8::String::new(scope, "op_csp_tt_policy_check").unwrap();
+        if let Some(chk_fn) = ops
+            .get(scope, chk_k.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let framed = super::csp_report_d2::format_callsite_sample(scope, &name_rust);
+            let fv = v8::String::new(scope, &framed).unwrap();
+            let dv = v8::Boolean::new(scope, is_dup);
+            let allowed = chk_fn
+                .call(scope, ops.into(), &[fv.into(), dv.into()])
+                .is_none_or(|v| v.boolean_value(scope));
+            super::csp_report_d2::flush_csp_violations(scope, global);
+            if !allowed {
+                fail(
+                    scope,
+                    &format!(
+                        "Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy \"{name_rust}\" disallowed."
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
     let Some(pp) = proto_of(scope, global, "TrustedTypePolicy") else {
         return;
     };
@@ -415,15 +484,29 @@ unsafe extern "C" fn cb_tt_create_policy(info: *const FunctionCallbackInfo) {
         ("script", "createScript"),
         ("url", "createScriptURL"),
     ] {
-        let val: Local<v8::Value> = opts
-            .and_then(|op| {
-                let k = v8::String::new(scope, opt_k).unwrap();
-                op.get(scope, k.into()).filter(|v| v.is_function())
-            })
-            .unwrap_or_else(|| v8::null(scope).into());
+        let mut val: Local<v8::Value> = v8::null(scope).into();
+        if let Some(op) = opts {
+            let k = v8::String::new(scope, opt_k).unwrap();
+            let Some(raw_v) = op.get(scope, k.into()) else {
+                return;
+            };
+            if !raw_v.is_undefined() && !raw_v.is_null() {
+                if !raw_v.is_function() {
+                    fail(
+                        scope,
+                        &format!(
+                            "Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Failed to read the '{opt_k}' property from 'TrustedTypePolicyOptions': The provided value is not of type 'Function'."
+                        ),
+                    );
+                    return;
+                }
+                val = raw_v;
+            }
+        }
         let rk = v8::String::new(scope, rec_k).unwrap();
         rec.set(scope, rk.into(), val);
     }
+    let _ = names_set.add(scope, name_s.into());
     let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(wm) =
         read_patch_slot(scope, global, wm_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -440,10 +523,8 @@ unsafe extern "C" fn cb_tt_create_policy(info: *const FunctionCallbackInfo) {
             | PropertyAttribute::DONT_ENUM
             | PropertyAttribute::DONT_DELETE,
     );
-    if name_s.to_rust_string_lossy(scope) == "default" {
-        let def_name = v8::String::new(scope, "diting.tt.defaultPolicy").unwrap();
-        let def_priv = v8::Private::for_api(scope, Some(def_name));
-        let _ = args.this().set_private(scope, def_priv, o.into());
+    if name_rust == "default" {
+        let _ = this.set_private(scope, def_priv, o.into());
     }
     ReturnValue::from_function_callback_info(info).set(o.into());
 }

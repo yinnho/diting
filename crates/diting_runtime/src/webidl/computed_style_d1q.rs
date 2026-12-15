@@ -8,7 +8,7 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::computed_style_norm_d1q::{
-    cb_cs_get_prop_prio, cb_cs_item, cb_cs_px_set, cb_cs_readonly_throw, columns_string,
+    cb_cs_get_prop_prio, cb_cs_px_set, cb_cs_readonly_throw, columns_string,
     css_animation_shorthand, css_collapse4, css_computed_color, css_computed_keyword, css_expand4,
     css_pair, css_transition_shorthand, emphasis_style, font_synthesis_bits,
     is_computed_color_prop, is_css_wide_kw, is_len_unit_tok, is_rebuilt_shorthand,
@@ -16,8 +16,8 @@ use super::computed_style_norm_d1q::{
 };
 pub use super::computed_style_proxy_d1q::install_computed_style;
 use super::computed_style_proxy_d1q::{
-    cb_cs_get_prop_val, cb_cs_px_get, cb_cs_px_gopd, cb_cs_px_has, cb_cs_px_own_keys,
-    cb_get_computed_style,
+    cb_cs_get_prop_val, cb_cs_item_checked, cb_cs_px_get, cb_cs_px_gopd, cb_cs_px_has,
+    cb_cs_px_own_keys, cb_get_computed_style,
 };
 use super::computed_style_tables_d1q::default_kebab;
 use super::finalize_window::{wm_get, wm_set, RawCb};
@@ -28,7 +28,7 @@ pub(crate) fn computed_style_external_refs() -> [RawCb; 11] {
         cb_cs_lookup_fn,
         cb_cs_get_prop_val,
         cb_cs_get_prop_prio,
-        cb_cs_item,
+        cb_cs_item_checked,
         cb_cs_px_get,
         cb_cs_px_set,
         cb_cs_px_own_keys,
@@ -38,6 +38,25 @@ pub(crate) fn computed_style_external_refs() -> [RawCb; 11] {
     ]
 }
 
+/// Sentinel pseudo name marking an invalid/unknown pseudo-element argument
+/// (e.g. `"::before(test)"`, `"::part(foo)"`, `":invalid"`), which per CSSOM
+/// produces an empty `CSSStyleDeclaration` (`length === 0`, all values `""`).
+pub(super) const INVALID_PSEUDO_SENTINEL: &str = "\0invalid";
+
+fn is_valid_css_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80)
+}
+
+/// CSSOM §6.4 `getComputedStyle(elt, pseudoElt)` pseudo-element parsing.
+/// Never throws `TypeError` for string inputs:
+/// - `null` / `undefined` / empty / string without leading `:` -> `Ok(None)` (element style)
+/// - known pseudo-element (`::before`, `:before`, `::after`, `:after`, `::first-line`,
+///   `::first-letter`, `::marker`, `::backdrop`, `::placeholder`, `::selection`, etc.)
+///   -> `Ok(Some(canonical))`
+/// - starts with `:` but unknown/invalid (`::before(test)`, `::part(foo)`, `:invalid`)
+///   -> `Ok(Some(INVALID_PSEUDO_SENTINEL))` (empty `CSSStyleDeclaration`)
 pub(super) fn normalize_pseudo_elt(
     scope: &mut v8::PinScope<'_, '_>,
     pseudo_val: Local<'_, v8::Value>,
@@ -50,11 +69,8 @@ pub(super) fn normalize_pseudo_elt(
     };
     let raw = raw_js.to_rust_string_lossy(scope);
     let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() {
+    if s.is_empty() || !s.starts_with(':') {
         return Ok(None);
-    }
-    if s.starts_with("::") {
-        return Ok(Some(s));
     }
     if matches!(
         s.as_str(),
@@ -62,13 +78,107 @@ pub(super) fn normalize_pseudo_elt(
     ) {
         return Ok(Some(format!(":{s}")));
     }
-    let msg = v8_str(
-        scope,
-        &format!("Failed to execute 'getComputedStyle' on 'Window': '{raw}' is not a valid pseudo-element."),
-    );
-    let ex = v8::Exception::type_error(scope, msg);
-    scope.throw_exception(ex);
-    Err(())
+    if matches!(
+        s.as_str(),
+        "::before"
+            | "::after"
+            | "::first-line"
+            | "::first-letter"
+            | "::marker"
+            | "::backdrop"
+            | "::placeholder"
+            | "::selection"
+            | "::file-selector-button"
+            | "::cue"
+            | "::target-text"
+            | "::spelling-error"
+            | "::grammar-error"
+            | "::details-content"
+            | "::checkmark"
+            | "::picker-icon"
+            | "::view-transition"
+    ) {
+        return Ok(Some(s));
+    }
+    if let Some(rest) = s
+        .strip_prefix("::highlight(")
+        .or_else(|| s.strip_prefix("::view-transition-group("))
+        .or_else(|| s.strip_prefix("::view-transition-image-pair("))
+        .or_else(|| s.strip_prefix("::view-transition-old("))
+        .or_else(|| s.strip_prefix("::view-transition-new("))
+    {
+        if let Some(arg) = rest.strip_suffix(')') {
+            let t = arg.trim();
+            if is_valid_css_ident(t) || t == "*" {
+                return Ok(Some(s));
+            }
+        }
+    }
+    Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()))
+}
+
+/// True when the computed-style proxy must behave as an empty
+/// `CSSStyleDeclaration` (`length === 0`, all values `""`): either an
+/// unknown/invalid pseudo-element OR an element not connected to an active
+/// document (CSSOM §6.4).
+pub(super) fn is_empty_computed_style(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctx: Local<'_, v8::Array>,
+) -> bool {
+    if ctx
+        .get_index(scope, 2)
+        .filter(|v| v.is_string())
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == INVALID_PSEUDO_SENTINEL)
+    {
+        return true;
+    }
+    let Some(el) = ctx.get_index(scope, 0) else {
+        return false;
+    };
+    let Ok(eo) = Local::<v8::Object>::try_from(el) else {
+        return false;
+    };
+    if el.is_null_or_undefined() {
+        return false;
+    }
+    if get_prop(scope, eo, "_nid").is_none_or(|v| v.is_null_or_undefined()) {
+        return false;
+    }
+    let is_conn = get_prop(scope, eo, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    if is_conn {
+        if let Some(doc) = get_prop(scope, eo, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(dv) = get_prop(scope, doc, "defaultView") {
+                if dv.is_null() {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if let Some(doc) = get_prop(scope, eo, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let has_view =
+            get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined());
+        if has_view {
+            if let Some(iframe) = get_prop(scope, doc, "_iframeEl")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if get_prop(scope, iframe, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                    && call_method(scope, doc, "contains", &[el])
+                        .is_some_and(|v| v.boolean_value(scope))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn get_snapshot_obj<'s>(
@@ -260,10 +370,18 @@ fn read_inline_prop(
     if tc.has_caught() {
         tc.reset();
     }
+    // Never leak raw unresolved `var(...)` tokens through the inline fallback.
+    if out
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"var("))
+    {
+        return String::new();
+    }
     out
 }
 
-fn rendered_own_prop(
+pub(super) fn rendered_own_prop(
     scope: &mut v8::PinScope<'_, '_>,
     snapshot: Local<'_, v8::Object>,
     key: &str,
@@ -318,6 +436,9 @@ pub(super) fn lookup_prop(
     ctx: Local<'_, v8::Array>,
     raw_prop: &str,
 ) -> String {
+    if is_empty_computed_style(scope, ctx) {
+        return String::new();
+    }
     let el = ctx
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -343,6 +464,13 @@ pub(super) fn lookup_prop(
     let kebab = prop_to_kebab(raw_prop);
     if let Some(hit) = rendered_own_prop(scope, snapshot, &kebab) {
         return hit;
+    }
+    let has_rendered =
+        get_prop(scope, snapshot, "rendered").is_some_and(|v| v.is_object() && !v.is_null());
+    // When `snapshot.rendered` is populated for a connected node, absent `--*`
+    // means guaranteed-invalid (or undeclared) — NEVER fall back to raw inline!
+    if kebab.starts_with("--") && has_rendered {
+        return String::new();
     }
 
     if pseudo_ref.is_none() && matches!(kebab.as_str(), "left" | "top" | "right" | "bottom") {
@@ -387,14 +515,9 @@ pub(super) fn lookup_prop(
                             .and_then(|s| s.parse::<f64>().ok())
                             .filter(|z| z.is_finite() && *z > 0.0 && (*z - 1.0).abs() > 1e-6),
                     ) {
-                        let unzoomed = ((px / z).max(0.0) * 1000.0).round() / 1000.0;
-                        return if unzoomed == 0.0 {
-                            "0px".to_string()
-                        } else if unzoomed.fract() == 0.0 {
-                            format!("{}px", unzoomed as i64)
-                        } else {
-                            format!("{unzoomed}px")
-                        };
+                        return super::computed_style_proxy_d1q::unzoom_used_size(
+                            scope, snapshot, used_kebab, px, z,
+                        );
                     }
                 }
                 return raw_used;
@@ -405,6 +528,22 @@ pub(super) fn lookup_prop(
     if pseudo_ref.is_none() {
         let inline_val = read_inline_prop(scope, target, &kebab);
         if !inline_val.is_empty() && !is_css_wide_kw(&inline_val) && !is_rebuilt_shorthand(&kebab) {
+            if kebab == "line-height" {
+                if let Ok(n) = inline_val.trim().parse::<f64>() {
+                    if n.is_finite() && n >= 0.0 {
+                        let fs = lookup_prop(scope, global, ctx, "font-size")
+                            .strip_suffix("px")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(16.0);
+                        let px = ((n * fs) * 1000.0).round() / 1000.0;
+                        return if px.fract() == 0.0 {
+                            format!("{}px", px as i64)
+                        } else {
+                            format!("{px}px")
+                        };
+                    }
+                }
+            }
             if is_computed_color_prop(&kebab) {
                 if let Some(painted) = css_computed_color(&inline_val) {
                     return painted;

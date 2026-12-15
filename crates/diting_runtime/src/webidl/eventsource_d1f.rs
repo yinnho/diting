@@ -358,6 +358,33 @@ pub(super) unsafe extern "C" fn cb_eventsource_ctor(info: *const FunctionCallbac
                 return;
             };
             let url_v = get_prop(scope, ctx, "url").unwrap_or_else(|| v8_str(scope, "").into());
+            {
+                let kv = v8_str(scope, "connect");
+                let ev = v8_str(scope, "");
+                let allowed = call_method(
+                    scope,
+                    ops,
+                    "op_csp_allows_url",
+                    &[kv.into(), url_v, ev.into()],
+                )
+                .is_none_or(|v| v.boolean_value(scope));
+                super::csp_report_d2::flush_csp_violations(scope, global);
+                if !allowed {
+                    let two = v8::Integer::new(scope, 2);
+                    call_def(scope, global, es, "_readyState", two.into());
+                    let f_v = v8::Boolean::new(scope, false);
+                    call_def(scope, global, es, "_sseActive", f_v.into());
+                    if let Some(ev_ctor) = get_prop(scope, global, "Event")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    {
+                        let et = v8_str(scope, "error");
+                        if let Some(eobj) = ev_ctor.new_instance(scope, &[et.into()]) {
+                            let _ = call_method(scope, es, "dispatchEvent", &[eobj.into()]);
+                        }
+                    }
+                    return;
+                }
+            }
             let lid_v =
                 get_prop(scope, ctx, "lastEventId").unwrap_or_else(|| v8_str(scope, "").into());
             let wc =

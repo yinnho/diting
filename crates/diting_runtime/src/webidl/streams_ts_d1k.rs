@@ -4,13 +4,81 @@
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::crypto_keys_d1p::as_resolver;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::finalize_window::wm_get;
-use super::streams_d1k::{cb_stream_runtime_cb, mk_iter_res, st_ctor, st_wm};
+use super::streams_byob_d1k::{reject_pending_byob, settle_pending_byob_on_close};
+use super::streams_d1k::{cb_stream_runtime_cb, st_ctor, st_wm};
 use super::streams_qs_d1k::{
-    convert_queuing_strategy_idl, def_data_prop, extract_high_water_mark, mk_promise_box,
-    null_proto_obj, p_reject_native, p_then1, p_then2, p_to_promise, settle_box_err, settle_box_ok,
+    convert_queuing_strategy_idl, def_data_prop, extract_high_water_mark, null_proto_obj,
+    p_reject_native, p_then1, p_then2, p_to_promise, settle_box_err, settle_box_ok,
 };
+use super::streams_reader_d1k::{settle_pending_read_err, settle_pending_read_ok};
+
+pub(crate) const WS_WRITABLE: i32 = 0;
+pub(crate) const WS_CLOSED: i32 = 1;
+pub(crate) const WS_ERRORING: i32 = 2;
+pub(crate) const WS_ERRORED: i32 = 3;
+
+/// Create a `[promise, v8::PromiseResolver]` box without touching `globalThis.Promise`.
+pub(crate) fn mk_resolver_box<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<Local<'s, v8::Array>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let prom = resolver.get_promise(scope);
+    let b = v8::Array::new(scope, 2);
+    b.set_index(scope, 0, prom.into());
+    b.set_index(scope, 1, resolver.into());
+    Some(b)
+}
+
+/// Resolve either a `[prom, v8::PromiseResolver]` box or a legacy `[prom, resFn, rejFn]` box.
+pub(crate) fn settle_any_box_ok(
+    scope: &mut v8::PinScope<'_, '_>,
+    box_arr: Local<'_, v8::Array>,
+    val: Option<Local<'_, v8::Value>>,
+) {
+    if box_arr.length() == 2 {
+        if let Some(slot1) = box_arr.get_index(scope, 1).filter(|v| !v.is_function()) {
+            if let Some(resolver) = as_resolver(slot1) {
+                if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
+                    let v = val.unwrap_or_else(|| v8::undefined(scope).into());
+                    let _ = resolver.resolve(scope, v);
+                }
+                return;
+            }
+        }
+    }
+    settle_box_ok(scope, box_arr, val);
+}
+
+/// Reject either a `[prom, v8::PromiseResolver]` box or a legacy `[prom, resFn, rejFn]` box.
+pub(crate) fn settle_any_box_err(
+    scope: &mut v8::PinScope<'_, '_>,
+    box_arr: Local<'_, v8::Array>,
+    err: Local<'_, v8::Value>,
+    mark_handled: bool,
+) {
+    if mark_handled {
+        if let Some(p) = box_arr
+            .get_index(scope, 0)
+            .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
+        {
+            p.mark_as_handled();
+        }
+    }
+    if box_arr.length() == 2 {
+        if let Some(slot1) = box_arr.get_index(scope, 1).filter(|v| !v.is_function()) {
+            if let Some(resolver) = as_resolver(slot1) {
+                if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
+                    let _ = resolver.reject(scope, err);
+                }
+                return;
+            }
+        }
+    }
+    settle_box_err(scope, box_arr, err, mark_handled);
+}
 
 pub(crate) fn rs_has_error(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Array>) -> bool {
     rec.get_index(scope, 18)
@@ -62,25 +130,21 @@ pub(crate) fn rs_finalize_close(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_,
         rec.set_index(scope, 6, fresh.into());
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         for i in 0..pending.length() {
-            if let Some(res) = pending
+            if let Some(entry) = pending
                 .get_index(scope, i)
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .and_then(|w| w.get_index(scope, 0))
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
-                let done_obj = mk_iter_res(scope, undef, true);
-                let _ = res.call(scope, undef, &[done_obj.into()]);
+                settle_pending_read_ok(scope, entry, undef, true);
             }
         }
     }
-    if let Some(res) = rec
+    let global = scope.get_current_context().global(scope);
+    settle_pending_byob_on_close(scope, global, rec);
+    if let Some(cbox) = rec
         .get_index(scope, 8)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .and_then(|b| b.get_index(scope, 1))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
-        let _ = res.call(scope, undef, &[undef]);
+        settle_any_box_ok(scope, cbox, None);
     }
 }
 
@@ -111,23 +175,21 @@ pub(crate) fn ctrl_error_impl(
     {
         let fresh = v8::Array::new(scope, 0);
         rec.set_index(scope, 6, fresh.into());
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
         for i in 0..pending.length() {
-            if let Some(rej) = pending
+            if let Some(entry) = pending
                 .get_index(scope, i)
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .and_then(|w| w.get_index(scope, 1))
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
-                let _ = rej.call(scope, undef, &[err_in]);
+                settle_pending_read_err(scope, entry, err_in);
             }
         }
     }
+    reject_pending_byob(scope, rec, err_in);
     if let Some(cbox) = rec
         .get_index(scope, 8)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        settle_box_err(scope, cbox, err_in, true);
+        settle_any_box_err(scope, cbox, err_in, true);
     }
 }
 
@@ -154,10 +216,10 @@ pub(crate) fn ctrl_close_impl(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v
 
 pub(crate) fn init_reader_closed_resolver(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
 ) {
-    let Some(cbox) = mk_promise_box(scope, global) else {
+    let Some(cbox) = mk_resolver_box(scope) else {
         return;
     };
     if rec
@@ -168,9 +230,9 @@ pub(crate) fn init_reader_closed_resolver(
             let err = rec
                 .get_index(scope, 3)
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            settle_box_err(scope, cbox, err, true);
+            settle_any_box_err(scope, cbox, err, true);
         } else {
-            settle_box_ok(scope, cbox, None);
+            settle_any_box_ok(scope, cbox, None);
         }
     }
     rec.set_index(scope, 8, cbox.into());
@@ -242,10 +304,87 @@ pub(crate) fn rs_cancel_impl<'s>(
     p_to_promise(scope, None).map(Into::into)
 }
 
-pub(crate) fn ws_has_error(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_, v8::Array>) -> bool {
-    ws_rec
+pub(crate) fn ws_state(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_, v8::Array>) -> i32 {
+    if let Some(st) = ws_rec
+        .get_index(scope, 16)
+        .and_then(|v| v.int32_value(scope))
+    {
+        return st;
+    }
+    if ws_rec
         .get_index(scope, 12)
         .is_some_and(|v| v.boolean_value(scope))
+    {
+        return WS_ERRORED;
+    }
+    if ws_rec
+        .get_index(scope, 11)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return WS_CLOSED;
+    }
+    WS_WRITABLE
+}
+
+pub(crate) fn ws_has_error(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_, v8::Array>) -> bool {
+    let st = ws_state(scope, ws_rec);
+    st == WS_ERRORING || st == WS_ERRORED
+}
+
+/// WHATWG Streams §4.3.7 `WritableStreamStartErroring`:
+/// transitions `writable` -> `erroring` if an in-flight write/close/start is active,
+/// or straight to `errored` if idle.
+pub(crate) fn ws_start_erroring(
+    scope: &mut v8::PinScope<'_, '_>,
+    ws_rec: Local<'_, v8::Array>,
+    err: Local<'_, v8::Value>,
+) {
+    if ws_state(scope, ws_rec) != WS_WRITABLE {
+        return;
+    }
+    let has_in_flight = ws_rec
+        .get_index(scope, 3)
+        .is_some_and(|v| !v.is_null_or_undefined());
+    if !has_in_flight {
+        ws_error_stream(scope, ws_rec, err);
+        return;
+    }
+    let tv = v8::Boolean::new(scope, true);
+    ws_rec.set_index(scope, 4, err);
+    ws_rec.set_index(scope, 12, tv.into());
+    ws_rec.set_index(scope, 16, v8::Integer::new(scope, WS_ERRORING).into());
+    if let Some(rbox) = ws_rec
+        .get_index(scope, 9)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        settle_any_box_err(scope, rbox, err, true);
+    }
+}
+
+/// WHATWG Streams §4.3.7 `WritableStreamFinishErroring`:
+/// transitions `erroring` -> `errored` once the in-flight operation settles.
+pub(crate) fn ws_finish_erroring(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_, v8::Array>) {
+    if ws_state(scope, ws_rec) != WS_ERRORING {
+        return;
+    }
+    let err = ws_rec
+        .get_index(scope, 4)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let tv = v8::Boolean::new(scope, true);
+    ws_rec.set_index(scope, 12, tv.into());
+    ws_rec.set_index(scope, 16, v8::Integer::new(scope, WS_ERRORED).into());
+    if let Some(rbox) = ws_rec
+        .get_index(scope, 9)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        settle_any_box_err(scope, rbox, err, true);
+    }
+    if let Some(cbox) = ws_rec
+        .get_index(scope, 13)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        settle_any_box_err(scope, cbox, err, true);
+    }
 }
 
 pub(crate) fn ws_error_stream(
@@ -253,45 +392,50 @@ pub(crate) fn ws_error_stream(
     ws_rec: Local<'_, v8::Array>,
     err: Local<'_, v8::Value>,
 ) {
-    if ws_has_error(scope, ws_rec)
-        || ws_rec
-            .get_index(scope, 11)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    let st = ws_state(scope, ws_rec);
+    if st == WS_ERRORED || st == WS_CLOSED {
         return;
     }
+    let stored = if st == WS_ERRORING {
+        ws_rec.get_index(scope, 4).unwrap_or(err)
+    } else {
+        ws_rec.set_index(scope, 4, err);
+        err
+    };
     let tv = v8::Boolean::new(scope, true);
-    ws_rec.set_index(scope, 4, err);
     ws_rec.set_index(scope, 12, tv.into());
+    ws_rec.set_index(scope, 16, v8::Integer::new(scope, WS_ERRORED).into());
     if let Some(rbox) = ws_rec
         .get_index(scope, 9)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        settle_box_err(scope, rbox, err, true);
+        settle_any_box_err(scope, rbox, stored, true);
     }
     if let Some(cbox) = ws_rec
         .get_index(scope, 13)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        settle_box_err(scope, cbox, err, true);
+        settle_any_box_err(scope, cbox, stored, true);
     }
 }
 
 pub(crate) fn ws_mark_closed(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_, v8::Array>) {
-    if ws_has_error(scope, ws_rec)
-        || ws_rec
-            .get_index(scope, 11)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    let st = ws_state(scope, ws_rec);
+    if st == WS_ERRORING {
+        ws_finish_erroring(scope, ws_rec);
+        return;
+    }
+    if st != WS_WRITABLE {
         return;
     }
     let tv = v8::Boolean::new(scope, true);
     ws_rec.set_index(scope, 11, tv.into());
+    ws_rec.set_index(scope, 16, v8::Integer::new(scope, WS_CLOSED).into());
     if let Some(cbox) = ws_rec
         .get_index(scope, 13)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
-        settle_box_ok(scope, cbox, None);
+        settle_any_box_ok(scope, cbox, None);
     }
     if let Some(rbox) = ws_rec
         .get_index(scope, 9)
@@ -299,7 +443,7 @@ pub(crate) fn ws_mark_closed(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_,
     {
         let nv = v8::null(scope);
         ws_rec.set_index(scope, 9, nv.into());
-        settle_box_ok(scope, rbox, None);
+        settle_any_box_ok(scope, rbox, None);
     }
 }
 
@@ -307,11 +451,7 @@ pub(crate) fn ws_update_backpressure(
     scope: &mut v8::PinScope<'_, '_>,
     ws_rec: Local<'_, v8::Array>,
 ) {
-    if ws_has_error(scope, ws_rec)
-        || ws_rec
-            .get_index(scope, 11)
-            .is_some_and(|v| v.boolean_value(scope))
-    {
+    if ws_state(scope, ws_rec) != WS_WRITABLE {
         return;
     }
     let hwm = ws_rec
@@ -329,7 +469,7 @@ pub(crate) fn ws_update_backpressure(
         {
             let nv = v8::null(scope);
             ws_rec.set_index(scope, 9, nv.into());
-            settle_box_ok(scope, rbox, None);
+            settle_any_box_ok(scope, rbox, None);
         }
     }
 }
@@ -353,14 +493,14 @@ fn ts_get_ws_rec<'s>(
 
 pub(crate) fn ts_set_backpressure(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     rc_box: Local<'_, v8::Array>,
     bp: bool,
 ) {
     if bp {
         let already = rc_box.get_index(scope, 3).is_some_and(|v| v.is_array());
         if !already {
-            if let Some(bp_box) = mk_promise_box(scope, global) {
+            if let Some(bp_box) = mk_resolver_box(scope) {
                 rc_box.set_index(scope, 3, bp_box.into());
             }
         }
@@ -370,7 +510,7 @@ pub(crate) fn ts_set_backpressure(
     {
         let nv = v8::null(scope);
         rc_box.set_index(scope, 3, nv.into());
-        settle_box_ok(scope, bp_box, None);
+        settle_any_box_ok(scope, bp_box, None);
     }
 }
 
@@ -385,7 +525,7 @@ fn ts_reject_backpressure(
     {
         let nv = v8::null(scope);
         rc_box.set_index(scope, 3, nv.into());
-        settle_box_err(scope, bp_box, err, true);
+        settle_any_box_err(scope, bp_box, err, true);
     }
 }
 
@@ -402,11 +542,19 @@ fn ts_perform_transform<'s>(
             .get_index(sc, 0)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     };
+    let cached_tf = rc_box
+        .get_index(scope, 5)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
     let mut tf_ret = None;
     let mut used_identity = false;
     let caught = {
         v8::tc_scope!(let tc, scope);
-        if let Some(t) = tf {
+        if let Some(tf_fn) = cached_tf {
+            let recv: Local<v8::Value> = tf
+                .map(Into::into)
+                .unwrap_or_else(|| v8::undefined(tc).into());
+            tf_ret = tf_fn.call(tc, recv, &[chunk, ctrl]);
+        } else if let Some(t) = tf {
             if get_prop(tc, t, "transform").is_some_and(|v| v.is_function()) {
                 tf_ret = call_method(tc, t, "transform", &[chunk, ctrl]);
             } else if let Some(rc) = get_rc(tc) {
@@ -485,10 +633,13 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     }
     match sub {
-        // 0: start(c) { rc = c }
+        // 0: readable start(c) { rc = c; return startPromise }
         0 => {
             rc_box.set_index(scope, 0, args.get(0));
-            None
+            rc_box
+                .get_index(scope, 4)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .and_then(|b| b.get_index(scope, 0))
         }
         // 1: controller.enqueue(c2)
         1 => {
@@ -609,11 +760,20 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             let ctrl = ctx
                 .get_index(scope, 4)
                 .unwrap_or_else(|| v8::undefined(scope).into());
+            let cached_flush = rc_box
+                .get_index(scope, 6)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
             let mut fl_ret = None;
             let mut had_flush = false;
             let caught = {
                 v8::tc_scope!(let tc, scope);
-                if let Some(t) = tf {
+                if let Some(ffn) = cached_flush {
+                    had_flush = true;
+                    let recv: Local<v8::Value> = tf
+                        .map(Into::into)
+                        .unwrap_or_else(|| v8::undefined(tc).into());
+                    fl_ret = ffn.call(tc, recv, &[ctrl]);
+                } else if let Some(t) = tf {
                     if get_prop(tc, t, "flush").is_some_and(|v| v.is_function()) {
                         had_flush = true;
                         fl_ret = call_method(tc, t, "flush", &[ctrl]);
@@ -734,15 +894,25 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                         .is_some_and(|v| v.boolean_value(scope))
             });
             if closing_or_closed {
+                // Always unblock backpressure on readable cancel so pending close/writes never hang.
+                ts_set_backpressure(scope, global, rc_box, false);
                 return None;
             }
             let tf = ctx
                 .get_index(scope, 3)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let cached_cancel = rc_box
+                .get_index(scope, 7)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
             let mut cancel_ret = None;
             let caught = {
                 v8::tc_scope!(let tc, scope);
-                if let Some(t) = tf {
+                if let Some(cfn) = cached_cancel {
+                    let recv: Local<v8::Value> = tf
+                        .map(Into::into)
+                        .unwrap_or_else(|| v8::undefined(tc).into());
+                    cancel_ret = cfn.call(tc, recv, &[reason]);
+                } else if let Some(t) = tf {
                     if get_prop(tc, t, "cancel").is_some_and(|v| v.is_function()) {
                         cancel_ret = call_method(tc, t, "cancel", &[reason]);
                     }
@@ -796,6 +966,83 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             scope.throw_exception(args.get(0));
             None
         }
+        // 13: writable sink.abort(reason)
+        13 => {
+            let reason = args.get(0);
+            let tf = ctx
+                .get_index(scope, 3)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let cached_cancel = rc_box
+                .get_index(scope, 7)
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+            let mut cancel_ret = None;
+            let caught = {
+                v8::tc_scope!(let tc, scope);
+                if let Some(cfn) = cached_cancel {
+                    let recv: Local<v8::Value> = tf
+                        .map(Into::into)
+                        .unwrap_or_else(|| v8::undefined(tc).into());
+                    cancel_ret = cfn.call(tc, recv, &[reason]);
+                } else if let Some(t) = tf {
+                    if get_prop(tc, t, "cancel").is_some_and(|v| v.is_function()) {
+                        cancel_ret = call_method(tc, t, "cancel", &[reason]);
+                    }
+                }
+                if tc.has_caught() {
+                    let ex = tc.exception();
+                    tc.reset();
+                    ex
+                } else {
+                    None
+                }
+            };
+            if let Some(e) = caught {
+                if let Some(rc) = get_rc(scope, rc_box) {
+                    let _ = call_method(scope, rc, "error", &[e]);
+                }
+                ts_reject_backpressure(scope, rc_box, e);
+                scope.throw_exception(e);
+                return None;
+            }
+            if let Some(rc) = get_rc(scope, rc_box) {
+                let _ = call_method(scope, rc, "error", &[reason]);
+            }
+            ts_reject_backpressure(scope, rc_box, reason);
+            cancel_ret
+        }
+        // 14: writable sink.start() -> return startPromise (gates write & close behind start())
+        14 => rc_box
+            .get_index(scope, 4)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(|b| b.get_index(scope, 0)),
+        // 15: transformer.start() resolved -> resolve start_box
+        15 => {
+            if let Some(sbox) = rc_box
+                .get_index(scope, 4)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                settle_any_box_ok(scope, sbox, None);
+            }
+            None
+        }
+        // 16: transformer.start() rejected -> reject start_box & error both sides
+        16 => {
+            let e = args.get(0);
+            if let Some(sbox) = rc_box
+                .get_index(scope, 4)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                settle_any_box_err(scope, sbox, e, true);
+            }
+            if let Some(rc) = get_rc(scope, rc_box) {
+                let _ = call_method(scope, rc, "error", &[e]);
+            }
+            if let Some(ws_rec) = ts_get_ws_rec(scope, global, rc_box) {
+                ws_error_stream(scope, ws_rec, e);
+            }
+            ts_reject_backpressure(scope, rc_box, e);
+            None
+        }
         _ => None,
     }
 }
@@ -832,15 +1079,89 @@ pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
         );
         return;
     }
-    let transformer =
-        Local::<v8::Object>::try_from(raw_tf).unwrap_or_else(|_| v8::Object::new(scope));
-    let rc_box = v8::Array::new(scope, 4);
+    let transformer = if raw_tf.is_null_or_undefined() {
+        null_proto_obj(scope)
+    } else {
+        match Local::<v8::Object>::try_from(raw_tf) {
+            Ok(o) => o,
+            Err(_) => return,
+        }
+    };
+    let mut cancel_fn: Option<Local<v8::Function>> = None;
+    let mut flush_fn: Option<Local<v8::Function>> = None;
+    let mut start_fn: Option<Local<v8::Function>> = None;
+    let mut transform_fn: Option<Local<v8::Function>> = None;
+    if !raw_tf.is_null_or_undefined() {
+        // WebIDL Transformer dictionary member order:
+        // cancel, flush, readableType, start, transform, writableType
+        for mname in [
+            "cancel",
+            "flush",
+            "readableType",
+            "start",
+            "transform",
+            "writableType",
+        ] {
+            let mk = v8_str(scope, mname);
+            let Some(mv) = transformer.get(scope, mk.into()) else {
+                return;
+            };
+            if mv.is_undefined() {
+                continue;
+            }
+            if matches!(mname, "readableType" | "writableType") {
+                let msg = v8_str(
+                    scope,
+                    &format!("Failed to construct 'TransformStream': Invalid {mname}."),
+                );
+                let err = v8::Exception::range_error(scope, msg);
+                scope.throw_exception(err);
+                return;
+            }
+            let Ok(f) = Local::<v8::Function>::try_from(mv) else {
+                super::convert::throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to construct 'TransformStream': Failed to read the '{mname}' property from 'Transformer': The provided value is not a function."
+                    ),
+                );
+                return;
+            };
+            match mname {
+                "cancel" => cancel_fn = Some(f),
+                "flush" => flush_fn = Some(f),
+                "start" => start_fn = Some(f),
+                "transform" => transform_fn = Some(f),
+                _ => {}
+            }
+        }
+    }
+    let Some(start_box) = mk_resolver_box(scope) else {
+        return;
+    };
+    let rc_box = v8::Array::new(scope, 8);
     let nv = v8::null(scope);
     let slot_v = v8::Integer::new(scope, slot);
     rc_box.set_index(scope, 0, nv.into());
     rc_box.set_index(scope, 1, nv.into());
     rc_box.set_index(scope, 2, slot_v.into());
     rc_box.set_index(scope, 3, nv.into());
+    rc_box.set_index(scope, 4, start_box.into());
+    rc_box.set_index(
+        scope,
+        5,
+        transform_fn.map(Into::into).unwrap_or_else(|| nv.into()),
+    );
+    rc_box.set_index(
+        scope,
+        6,
+        flush_fn.map(Into::into).unwrap_or_else(|| nv.into()),
+    );
+    rc_box.set_index(
+        scope,
+        7,
+        cancel_fn.map(Into::into).unwrap_or_else(|| nv.into()),
+    );
 
     fn mk_cb<'s>(
         sc: &mut v8::PinScope<'s, '_>,
@@ -898,10 +1219,14 @@ pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
     def_data_prop(scope, rs_src, "cancel", cn_fn.into());
 
     let ws_sink = null_proto_obj(scope);
+    let ws_st_fn = mk_cb(scope, rc_box, transformer, 14, "start", 1, None);
     let w_fn = mk_cb(scope, rc_box, transformer, 4, "write", 1, Some(ctrl));
     let cl_fn = mk_cb(scope, rc_box, transformer, 5, "close", 0, Some(ctrl));
+    let ab_fn = mk_cb(scope, rc_box, transformer, 13, "abort", 1, Some(ctrl));
+    def_data_prop(scope, ws_sink, "start", ws_st_fn.into());
     def_data_prop(scope, ws_sink, "write", w_fn.into());
     def_data_prop(scope, ws_sink, "close", cl_fn.into());
+    def_data_prop(scope, ws_sink, "abort", ab_fn.into());
 
     let Some((w_hwm_opt, w_size_opt)) =
         convert_queuing_strategy_idl(scope, w_strat, "TransformStream", 2)
@@ -945,29 +1270,29 @@ pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
     if r_hwm_val <= 0.0 {
         ts_set_backpressure(scope, global, rc_box, true);
     }
-    if !raw_tf.is_null_or_undefined() {
-        let sk = v8_str(scope, "start");
-        let Some(sv) = transformer.get(scope, sk.into()) else {
+    if let Some(sf) = start_fn {
+        let Some(start_ret) = sf.call(scope, transformer.into(), &[ctrl.into()]) else {
             return;
         };
-        if let Ok(sf) = Local::<v8::Function>::try_from(sv) {
-            let Some(start_ret) = sf.call(scope, transformer.into(), &[ctrl.into()]) else {
-                return;
-            };
-            if start_ret.is_object() {
-                let nc = v8::Array::new(scope, 1);
-                let k0 = v8::Integer::new(scope, 0);
-                nc.set_index(scope, 0, k0.into());
-                let ok_f = mk_fn(scope, cb_stream_runtime_cb, "", 0, nc.into());
-                let ec = v8::Array::new(scope, 3);
-                let s6 = v8::Integer::new(scope, 6);
-                ec.set_index(scope, 0, k14.into());
-                ec.set_index(scope, 1, s6.into());
-                ec.set_index(scope, 2, rc_box.into());
-                let ef = mk_fn(scope, cb_stream_runtime_cb, "", 1, ec.into());
-                let _ = p_then2(scope, Some(start_ret), ok_f, ef);
-            }
+        let ok_c = v8::Array::new(scope, 3);
+        let s15 = v8::Integer::new(scope, 15);
+        ok_c.set_index(scope, 0, k14.into());
+        ok_c.set_index(scope, 1, s15.into());
+        ok_c.set_index(scope, 2, rc_box.into());
+        let ok_f = mk_fn(scope, cb_stream_runtime_cb, "", 0, ok_c.into());
+
+        let er_c = v8::Array::new(scope, 3);
+        let s16 = v8::Integer::new(scope, 16);
+        er_c.set_index(scope, 0, k14.into());
+        er_c.set_index(scope, 1, s16.into());
+        er_c.set_index(scope, 2, rc_box.into());
+        let er_f = mk_fn(scope, cb_stream_runtime_cb, "", 1, er_c.into());
+
+        if let Some(p) = p_then2(scope, Some(start_ret), ok_f, er_f) {
+            p.mark_as_handled();
         }
+    } else {
+        settle_any_box_ok(scope, start_box, None);
     }
     let this = args.this();
     if let Some(ls) = call_global(scope, global, "__diting_liftSlot", &[this.into()])

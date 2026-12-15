@@ -38,6 +38,7 @@ pub(super) fn check_doc_worker_csp(
         &[kind_v.into(), url_v.into(), emp_v.into()],
     )
     .is_none_or(|v| v.boolean_value(scope));
+    super::csp_report_d2::flush_csp_violations(scope, global);
     if !allowed {
         return false;
     }
@@ -181,14 +182,11 @@ pub(super) fn install_worker_csp_checker(
                     return map;
                 }
                 function dispatchSpv(target, docUri, blockedUri, v, disposition) {
-                    const EventCtor = globalThis.Event;
                     const SpvCtor = globalThis.SecurityPolicyViolationEvent;
-                    if (typeof EventCtor !== 'function') return;
-                    const ev = new EventCtor('securitypolicyviolation', { bubbles: false, cancelable: false });
-                    if (SpvCtor && SpvCtor.prototype) {
-                        try { Object.setPrototypeOf(ev, SpvCtor.prototype); } catch (_) {}
-                    }
+                    if (typeof SpvCtor !== 'function') return;
                     const fields = {
+                        bubbles: false,
+                        cancelable: false,
                         documentURI: docUri,
                         referrer: '',
                         blockedURI: blockedUri,
@@ -202,16 +200,52 @@ pub(super) fn install_worker_csp_checker(
                         columnNumber: 0,
                         sample: '',
                     };
-                    for (const k of Object.keys(fields)) {
-                        try {
-                            Object.defineProperty(ev, k, { value: fields[k], enumerable: true, configurable: true });
-                        } catch (_) {}
-                    }
+                    let ev;
+                    try {
+                        ev = new SpvCtor('securitypolicyviolation', fields);
+                    } catch (_) { return; }
                     try {
                         if (target && typeof target.dispatchEvent === 'function') {
                             target.dispatchEvent(ev);
                         }
                     } catch (_) {}
+                }
+                function sendReportUri(reportUris, docUri, blockedUri, v, disposition) {
+                    const origFetch = globalThis.fetch;
+                    if (typeof origFetch !== 'function' || !Array.isArray(reportUris) || reportUris.length === 0) return;
+                    const payload = JSON.stringify({
+                        'csp-report': {
+                            'document-uri': docUri,
+                            'referrer': '',
+                            'violated-directive': v.violatedDirective || v.effectiveDirective || '',
+                            'effective-directive': v.effectiveDirective || '',
+                            'original-policy': v.originalPolicy || '',
+                            'disposition': disposition,
+                            'blocked-uri': blockedUri,
+                            'status-code': 200,
+                            'script-sample': '',
+                        },
+                    });
+                    for (const raw of reportUris) {
+                        let ep;
+                        try { ep = new URL(raw, docUri).href; } catch (_) { continue; }
+                        const prevHint = globalThis._initiatorHint;
+                        globalThis._initiatorHint = '__skip__';
+                        try {
+                            const reportInit = {
+                                method: 'POST',
+                                credentials: 'same-origin',
+                                headers: { 'Content-Type': 'application/csp-report' },
+                                body: payload,
+                            };
+                            markSkipDocCsp(reportInit);
+                            const p = origFetch.call(globalThis, ep, reportInit);
+                            if (p && typeof p.catch === 'function') p.catch(function () {});
+                        } catch (_) {
+                        } finally {
+                            globalThis._initiatorHint = prevHint;
+                        }
+                    }
                 }
                 function sendReport(endpointUrl, docUri, blockedUri, v, disposition) {
                     const origFetch = globalThis.fetch;
@@ -277,6 +311,8 @@ pub(super) fn install_worker_csp_checker(
                                         dispatchSpv(target, docUri, blockedUri, v, 'enforce');
                                         if (v.reportTo && endpoints[v.reportTo]) {
                                             sendReport(endpoints[v.reportTo], docUri, blockedUri, v, 'enforce');
+                                        } else {
+                                            sendReportUri(v.reportUris, docUri, blockedUri, v, 'enforce');
                                         }
                                     }
                                 }
@@ -293,6 +329,8 @@ pub(super) fn install_worker_csp_checker(
                                         dispatchSpv(target, docUri, blockedUri, v, 'report');
                                         if (v.reportTo && endpoints[v.reportTo]) {
                                             sendReport(endpoints[v.reportTo], docUri, blockedUri, v, 'report');
+                                        } else {
+                                            sendReportUri(v.reportUris, docUri, blockedUri, v, 'report');
                                         }
                                     }
                                 }
@@ -309,10 +347,10 @@ pub(super) fn install_worker_csp_checker(
                 v8_str(scope, "markSkipDocCsp").into(),
                 v8_str(scope, src).into(),
             ];
-            let Some(f) = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-            else {
+            let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
+                fc.new_instance(s, &params)
+                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            }) else {
                 return;
             };
             super::v8_util::set_priv_val(scope, global, PRIV_FACTORY, f.into());
@@ -358,148 +396,84 @@ pub(crate) fn check_worker_csp_rust(
         .is_none_or(|v| v.boolean_value(scope))
 }
 
-/// Evaluate document-level `Content-Security-Policy-Report-Only` for `kind` /
-/// `target_url` without blocking the request, dispatching
-/// `SecurityPolicyViolationEvent` on `document` and sending Reporting API POSTs.
+/// Schedule flushing of CSP violations queued by the immediately following
+/// `op_csp_allows_url` call (used by `fetch_d1l` & `xhr_d1n` without duplicating
+/// report-only events now that `op_csp_allows_url` evaluates both enforced and
+/// report-only policies).
 pub(super) fn report_doc_csp_report_only(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    ops: Local<'_, v8::Object>,
-    kind: &str,
-    target_url: &str,
+    _ops: Local<'_, v8::Object>,
+    _kind: &str,
+    _target_url: &str,
 ) {
-    let kv = v8_str(scope, kind);
-    let uv = v8_str(scope, target_url);
-    let Some(raw_v) = call_method(
-        scope,
-        ops,
-        "op_csp_doc_report_only_check",
-        &[kv.into(), uv.into()],
-    )
-    .filter(|v| v.is_string() && v.boolean_value(scope)) else {
-        return;
-    };
-    const PRIV_DELIVER: &str = "diting:deliver_doc_csp_report_only";
-    let deliver = match super::v8_util::get_priv_val(scope, global, PRIV_DELIVER)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    if let Some(flush_fn) =
+        get_prop(scope, global, "__diting_flushCspViolations").filter(|v| v.is_function())
     {
-        Some(f) => f,
-        None => {
-            let Some(fc) = get_prop(scope, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
-                return;
-            };
-            let src = r#"
-                let info;
-                try { info = JSON.parse(rawJson); } catch (_) { return; }
-                if (!info || !Array.isArray(info.violations) || info.violations.length === 0) return;
-                const doc = globalThis.document;
-                const docUri = String(info.docUrl || (globalThis.location && globalThis.location.href) || '');
-                const bUri = String(blockedUri || '');
-                const map = Object.create(null);
-                if (typeof info.reportingEndpoints === 'string' && info.reportingEndpoints.trim()) {
-                    const re = /([!#$%&'*+\-.^_`|~0-9A-Za-z]+)\s*=\s*"([^"]*)"/g;
-                    let m;
-                    while ((m = re.exec(info.reportingEndpoints)) !== null) {
-                        try { map[m[1]] = new URL(m[2], docUri).href; } catch (_) {}
-                    }
-                }
-                if (typeof info.reportTo === 'string' && info.reportTo.trim()) {
-                    try {
-                        const arr = JSON.parse('[' + info.reportTo + ']');
-                        for (const grp of arr) {
-                            if (grp && grp.group && Array.isArray(grp.endpoints) && grp.endpoints[0] && grp.endpoints[0].url && !map[grp.group]) {
-                                try { map[grp.group] = new URL(grp.endpoints[0].url, docUri).href; } catch (_) {}
-                            }
-                        }
-                    } catch (_) {}
-                }
-                const EventCtor = globalThis.Event;
-                const SpvCtor = globalThis.SecurityPolicyViolationEvent;
-                const origFetch = globalThis.fetch;
-                for (const v of info.violations) {
-                    if (doc && typeof doc.dispatchEvent === 'function' && typeof EventCtor === 'function') {
-                        const ev = new EventCtor('securitypolicyviolation', { bubbles: true, cancelable: false, composed: true });
-                        if (SpvCtor && SpvCtor.prototype) {
-                            try { Object.setPrototypeOf(ev, SpvCtor.prototype); } catch (_) {}
-                        }
-                        const fields = {
-                            documentURI: docUri,
-                            referrer: (doc && doc.referrer) || '',
-                            blockedURI: bUri,
-                            violatedDirective: v.violatedDirective || v.effectiveDirective || '',
-                            effectiveDirective: v.effectiveDirective || '',
-                            originalPolicy: v.originalPolicy || '',
-                            disposition: 'report',
-                            sourceFile: '',
-                            statusCode: 200,
-                            lineNumber: 0,
-                            columnNumber: 0,
-                            sample: '',
-                        };
-                        for (const k of Object.keys(fields)) {
-                            try { Object.defineProperty(ev, k, { value: fields[k], enumerable: true, configurable: true }); } catch (_) {}
-                        }
-                        try { doc.dispatchEvent(ev); } catch (_) {}
-                    }
-                    const ep = v.reportTo && map[v.reportTo];
-                    if (ep && typeof origFetch === 'function') {
-                        const payload = [{
-                            type: 'csp-violation',
-                            age: 0,
-                            url: docUri,
-                            user_agent: (globalThis.navigator && globalThis.navigator.userAgent) || '',
-                            body: {
-                                documentURL: docUri,
-                                referrer: (doc && doc.referrer) || '',
-                                blockedURL: bUri,
-                                effectiveDirective: v.effectiveDirective || '',
-                                originalPolicy: v.originalPolicy || '',
-                                sourceFile: '',
-                                sample: '',
-                                disposition: 'report',
-                                statusCode: 200,
-                                lineNumber: 0,
-                                columnNumber: 0,
-                            },
-                        }];
-                        const prevHint = globalThis._initiatorHint;
-                        globalThis._initiatorHint = '__skip__';
-                        try {
-                            const reportInit = {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/reports+json' },
-                                body: JSON.stringify(payload),
-                            };
-                            markSkipDocCsp(reportInit);
-                            const p = origFetch.call(globalThis, ep, reportInit);
-                            if (p && typeof p.catch === 'function') p.catch(function () {});
-                        } catch (_) {
-                        } finally {
-                            globalThis._initiatorHint = prevHint;
-                        }
-                    }
-                }
-            "#;
-            let params: [Local<v8::Value>; 4] = [
-                v8_str(scope, "rawJson").into(),
-                v8_str(scope, "blockedUri").into(),
-                v8_str(scope, "markSkipDocCsp").into(),
-                v8_str(scope, src).into(),
-            ];
-            let Some(f) = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-            else {
-                return;
-            };
-            super::v8_util::set_priv_val(scope, global, PRIV_DELIVER, f.into());
-            f
+        let _ = super::blob_form_d1e::call_global(scope, global, "queueMicrotask", &[flush_fn]);
+    }
+}
+
+/// Seed the DedicatedWorker isolate's `CspPolicyList` from response headers
+/// (enabling V8 `eval`/`Function`/`WASM` + Trusted Types + `setTimeout` gates)
+/// and install the 0-arg `TypeError` guard on `setTimeout`/`setInterval`.
+pub(super) fn install_worker_csp_and_timers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    resp_csp: &str,
+    resp_csp_ro: &str,
+    resp_ep: &str,
+    resp_rt: &str,
+) {
+    super::csp_report_d2::install_wasm_compile_streaming(scope, global);
+    if !resp_csp.is_empty() || !resp_csp_ro.is_empty() || !resp_ep.is_empty() || !resp_rt.is_empty()
+    {
+        if let Some(ops) =
+            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let a0 = v8_str(scope, resp_csp);
+            let a1 = v8_str(scope, resp_csp_ro);
+            let a2 = v8_str(scope, resp_ep);
+            let a3 = v8_str(scope, resp_rt);
+            let _ = call_method(
+                scope,
+                ops,
+                "op_csp_add_header",
+                &[a0.into(), a1.into(), a2.into(), a3.into()],
+            );
         }
-    };
-    let Some(mark_fn) = v8::Function::new(scope, cb_mark_skip_doc_csp) else {
+    }
+    let Some(fc) =
+        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
         return;
     };
-    let _ = deliver.call(scope, global.into(), &[raw_v, uv.into(), mark_fn.into()]);
+    let src = r#"
+        const origST = globalThis.setTimeout;
+        const origSI = globalThis.setInterval;
+        if (typeof origST === 'function') {
+            globalThis.setTimeout = function setTimeout(handler, timeout) {
+                if (arguments.length < 1) {
+                    throw new TypeError("Failed to execute 'setTimeout' on 'WorkerGlobalScope': 1 argument required, but only 0 present.");
+                }
+                return origST.apply(globalThis, arguments);
+            };
+        }
+        if (typeof origSI === 'function') {
+            globalThis.setInterval = function setInterval(handler, timeout) {
+                if (arguments.length < 1) {
+                    throw new TypeError("Failed to execute 'setInterval' on 'WorkerGlobalScope': 1 argument required, but only 0 present.");
+                }
+                return origSI.apply(globalThis, arguments);
+            };
+        }
+    "#;
+    let body = v8_str(scope, src);
+    let f_opt = crate::vm::with_internal_codegen_allowed(scope, |s| {
+        fc.new_instance(s, &[body.into()])
+            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+    });
+    if let Some(f) = f_opt {
+        let _ = f.call(scope, global.into(), &[]);
+    }
 }

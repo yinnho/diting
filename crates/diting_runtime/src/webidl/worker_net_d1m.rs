@@ -363,10 +363,10 @@ pub(super) fn attach_worker_network_wrappers(
                 v8_str(scope, "tagInternal").into(),
                 v8_str(scope, src).into(),
             ];
-            let Some(f) = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-            else {
+            let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
+                fc.new_instance(s, &params)
+                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            }) else {
                 return;
             };
             super::v8_util::set_priv_val(scope, global, PRIV_FACTORY, f.into());
@@ -552,10 +552,10 @@ pub(super) fn attach_worker_extra_surface(
                 v8_str(scope, "resolvedOrigin").into(),
                 v8_str(scope, src).into(),
             ];
-            let Some(f) = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-            else {
+            let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
+                fc.new_instance(s, &params)
+                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            }) else {
                 return;
             };
             install_hidden_val(scope, global, "__diting_attachWorkerExtraSurface", f.into());

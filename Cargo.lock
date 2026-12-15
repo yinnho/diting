@@ -926,6 +926,7 @@ dependencies = [
  "diting_env",
  "diting_profiles",
  "diting_wire",
+ "diting_wire_proto",
  "encoding_rs",
  "serde",
  "serde_json",

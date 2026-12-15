@@ -14,14 +14,41 @@ pub struct DitingSelector;
 impl parser::SelectorImpl for DitingSelector {
     type ExtraMatchingData<'a> = ();
     type AttrValue = CssString;
-    type Identifier = CssString;
+    type Identifier = CssIdent;
     type LocalName = CssLocalName;
     type NamespaceUrl = CssNamespace;
-    type NamespacePrefix = CssString;
+    type NamespacePrefix = CssIdent;
     type BorrowedLocalName = CssLocalName;
     type BorrowedNamespaceUrl = CssNamespace;
     type NonTSPseudoClass = PseudoClass;
     type PseudoElement = PseudoElement;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct CssIdent(pub String);
+
+impl<'a> From<&'a str> for CssIdent {
+    fn from(s: &'a str) -> Self {
+        CssIdent(s.to_string())
+    }
+}
+
+impl AsRef<str> for CssIdent {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl ToCss for CssIdent {
+    fn to_css<W: std::fmt::Write>(&self, dest: &mut W) -> std::fmt::Result {
+        diting_cssparser::serialize_identifier(&self.0, dest)
+    }
+}
+
+impl PrecomputedHash for CssIdent {
+    fn precomputed_hash(&self) -> u32 {
+        djb2_hash(self.0.as_bytes())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -144,6 +171,10 @@ pub enum PseudoClass {
     Invalid,
     /// CSS Selectors 4 §7.2 `:lang(...)`.
     Lang(Vec<String>),
+    /// CSS Selectors 4 §14.3.2 `:modal` (`<dialog>` opened via `showModal()`).
+    Modal,
+    /// Internal rewrite target for `:host:has(...)` shadow-tree relative selectors.
+    HostHas(String),
 }
 
 impl parser::NonTSPseudoClass for PseudoClass {
@@ -206,6 +237,12 @@ impl ToCss for PseudoClass {
             PseudoClass::Valid => dest.write_str(":valid"),
             PseudoClass::Invalid => dest.write_str(":invalid"),
             PseudoClass::Lang(ranges) => crate::selector_lang::write_lang_css(ranges, dest),
+            PseudoClass::Modal => dest.write_str(":modal"),
+            PseudoClass::HostHas(raw) => {
+                dest.write_str(":has(")?;
+                dest.write_str(raw)?;
+                dest.write_str(")")
+            }
         }
     }
 }
@@ -301,6 +338,7 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             "valid" => Ok(PseudoClass::Valid),
             "invalid" => Ok(PseudoClass::Invalid),
             "autofill" | "-webkit-autofill" => Ok(PseudoClass::Autofill),
+            "modal" => Ok(PseudoClass::Modal),
             // 0.41: the error kind dropped its payload and the trait dropped
             // the SourceLocation param — ParseError::custom fills both.
             _ => Err(diting_cssparser::ParseError::custom(
@@ -347,6 +385,14 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
         if name.eq_ignore_ascii_case("host-context") {
             let list = SelectorList::parse_disallow_pseudo(self, parser, ParseRelative::No)?;
             return Ok(PseudoClass::HostContext(Box::new(list)));
+        }
+        if name.eq_ignore_ascii_case("__diting-host-has") {
+            let raw = parser.expect_string().map_err(|_| {
+                diting_cssparser::ParseError::custom(
+                    SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+                )
+            })?;
+            return Ok(PseudoClass::HostHas(raw.as_ref().to_string()));
         }
         Err(diting_cssparser::ParseError::custom(
             SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
@@ -536,323 +582,20 @@ impl<'a> DomElement<'a> {
             .unwrap_or(false)
     }
 
-    /// Chrome's :focus-visible text-entry family: textarea, select, a text
-    /// flavor of input (absent/unknown type defaults to text), or anything
-    /// contenteditable. Buttons, links, checkboxes stay mouse-ish.
-    fn is_text_entry_control(&self) -> bool {
-        self.tree
-            .with_node(self.node_id, |n| {
-                let e = n.as_element()?;
-                let local = e.local.to_ascii_lowercase();
-                if matches!(local.as_str(), "textarea" | "select") {
-                    return Some(true);
-                }
-                if local.as_str() == "input" {
-                    let t = n
-                        .get_attribute("type")
-                        .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_else(|| "text".into());
-                    return Some(!matches!(
-                        t.as_str(),
-                        "button"
-                            | "submit"
-                            | "reset"
-                            | "image"
-                            | "checkbox"
-                            | "radio"
-                            | "file"
-                            | "hidden"
-                    ));
-                }
-                Some(n.get_attribute("contenteditable").is_some_and(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "" | "true" | "plaintext-only"
-                    )
-                }))
-            })
-            .flatten()
-            .unwrap_or(false)
-    }
-
-    /// The :read-write face (#219 / lightpanda #3718). Chrome: an editable
-    /// text control (input of a text flavor / textarea, neither readonly
-    /// nor disabled), or ANY element inside an editing host — the
-    /// contenteditable chain walks ancestors, so an input inside a custom
-    /// element whose host is editable resolves through the host. Everything
-    /// else is :read-only (plain divs included).
     fn is_read_write(&self) -> bool {
-        let control = self
-            .tree
-            .with_node(self.node_id, |n| {
-                let e = n.as_element()?;
-                let local = e.local.to_ascii_lowercase();
-                let editable_control = if local.as_str() == "textarea" {
-                    true
-                } else if local.as_str() == "input" {
-                    // Same text-family cut as is_text_entry_control minus
-                    // select (a usable <select> is still :read-only).
-                    let t = n
-                        .get_attribute("type")
-                        .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_else(|| "text".into());
-                    !matches!(
-                        t.as_str(),
-                        "button"
-                            | "submit"
-                            | "reset"
-                            | "image"
-                            | "checkbox"
-                            | "radio"
-                            | "file"
-                            | "hidden"
-                            | "range"
-                            | "color"
-                    )
-                } else {
-                    false
-                };
-                Some(
-                    editable_control
-                        && n.get_attribute("readonly").is_none()
-                        && !self.tree.is_control_disabled(self.node_id),
-                )
-            })
-            .flatten()
-            .unwrap_or(false);
-        if control {
-            return true;
-        }
-        // Editing-host chain (HTML §6.7): "", "true", "plaintext-only" make
-        // the element editable; explicit "false" stops inheritance immediately;
-        // any other invalid value inherits from the parent chain.
-        let mut cur = Some(self.node_id);
-        while let Some(id) = cur {
-            let state = self
-                .tree
-                .with_node(id, |n| {
-                    n.get_attribute("contenteditable").and_then(|v| {
-                        match v.trim().to_ascii_lowercase().as_str() {
-                            "" | "true" | "plaintext-only" => Some(true),
-                            "false" => Some(false),
-                            _ => None,
-                        }
-                    })
-                })
-                .flatten();
-            if let Some(editable) = state {
-                return editable;
-            }
-            cur = self.tree.with_node(id, |n| n.parent).flatten();
-        }
-        false
+        selector_pseudo::is_read_write(self)
     }
 
-    /// CSS Selectors Level 4 §14.3.7 / HTML §4.15.3 `:placeholder-shown`:
-    /// `<input>` (of a text-entry/number type supporting `placeholder`) or
-    /// `<textarea>` with a non-empty `placeholder` attribute and an empty value.
     fn is_placeholder_shown(&self) -> bool {
-        enum Kind {
-            None,
-            Input { empty: bool },
-            Textarea { live_empty: Option<bool> },
-        }
-        let kind = self
-            .tree
-            .with_node(self.node_id, |n| {
-                let Some(e) = n.as_element() else {
-                    return Kind::None;
-                };
-                let Some(ph) = n.get_attribute("placeholder") else {
-                    return Kind::None;
-                };
-                if ph.is_empty() {
-                    return Kind::None;
-                }
-                let local = e.local.to_ascii_lowercase();
-                if local.as_str() == "textarea" {
-                    return Kind::Textarea {
-                        live_empty: n.live_value().map(str::is_empty),
-                    };
-                }
-                if local.as_str() == "input" {
-                    if ph.chars().all(|c| c == '\r' || c == '\n') {
-                        return Kind::None;
-                    }
-                    let t = n
-                        .get_attribute("type")
-                        .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_else(|| "text".into());
-                    let supports_placeholder = !matches!(
-                        t.as_str(),
-                        "hidden"
-                            | "checkbox"
-                            | "radio"
-                            | "file"
-                            | "submit"
-                            | "image"
-                            | "reset"
-                            | "button"
-                            | "range"
-                            | "color"
-                            | "date"
-                            | "month"
-                            | "week"
-                            | "time"
-                            | "datetime-local"
-                    );
-                    if !supports_placeholder {
-                        return Kind::None;
-                    }
-                    let val = n
-                        .live_value()
-                        .or_else(|| n.get_attribute("value"))
-                        .unwrap_or("");
-                    return Kind::Input {
-                        empty: val.is_empty(),
-                    };
-                }
-                Kind::None
-            })
-            .unwrap_or(Kind::None);
-        match kind {
-            Kind::None => false,
-            Kind::Input { empty } => empty,
-            Kind::Textarea {
-                live_empty: Some(empty),
-            } => empty,
-            Kind::Textarea { live_empty: None } => self.tree.text_content(self.node_id).is_empty(),
-        }
+        selector_pseudo::is_placeholder_shown(self)
     }
 
-    /// HTML §4.15.3 `:required` / `:optional` applicability: `<select>`,
-    /// `<textarea>`, or `<input>` whose type supports the `required` attribute.
     fn supports_required_attr(&self) -> bool {
-        self.tree
-            .with_node(self.node_id, |n| {
-                let Some(e) = n.as_element() else {
-                    return false;
-                };
-                let local = e.local.to_ascii_lowercase();
-                if matches!(local.as_str(), "select" | "textarea") {
-                    return true;
-                }
-                if local.as_str() == "input" {
-                    let t = n
-                        .get_attribute("type")
-                        .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_else(|| "text".into());
-                    return !matches!(
-                        t.as_str(),
-                        "hidden" | "range" | "color" | "button" | "submit" | "reset" | "image"
-                    );
-                }
-                false
-            })
-            .unwrap_or(false)
+        selector_pseudo::supports_required_attr(self)
     }
 
-    /// HTML §4.15.3 `:default`: checkbox/radio with `checked` attribute,
-    /// `<option selected>`, or the first submit button in its enclosing `<form>`.
     fn is_default_control(&self) -> bool {
-        enum Kind {
-            No,
-            Yes,
-            SubmitButton,
-        }
-        let kind = self
-            .tree
-            .with_node(self.node_id, |n| {
-                let Some(e) = n.as_element() else {
-                    return Kind::No;
-                };
-                let local = e.local.to_ascii_lowercase();
-                match local.as_str() {
-                    "option" => {
-                        if n.get_attribute("selected").is_some() {
-                            Kind::Yes
-                        } else {
-                            Kind::No
-                        }
-                    }
-                    "input" => {
-                        let t = n
-                            .get_attribute("type")
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if matches!(t.as_str(), "checkbox" | "radio") {
-                            if n.get_attribute("checked").is_some() {
-                                Kind::Yes
-                            } else {
-                                Kind::No
-                            }
-                        } else if matches!(t.as_str(), "submit" | "image") {
-                            Kind::SubmitButton
-                        } else {
-                            Kind::No
-                        }
-                    }
-                    "button" => {
-                        let t = n
-                            .get_attribute("type")
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if t.is_empty() || t == "submit" {
-                            Kind::SubmitButton
-                        } else {
-                            Kind::No
-                        }
-                    }
-                    _ => Kind::No,
-                }
-            })
-            .unwrap_or(Kind::No);
-        match kind {
-            Kind::No => false,
-            Kind::Yes => true,
-            Kind::SubmitButton => {
-                let form_of = |id: NodeId| {
-                    self.tree.ancestors(id).into_iter().find(|a| {
-                        self.tree
-                            .with_node(*a, |n| {
-                                n.as_element()
-                                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("form"))
-                            })
-                            .unwrap_or(false)
-                    })
-                };
-                let Some(owner) = form_of(self.node_id) else {
-                    return false;
-                };
-                let first_submit = self.tree.descendants(owner).into_iter().find(|&id| {
-                    let is_sub = self
-                        .tree
-                        .with_node(id, |n| {
-                            let Some(e) = n.as_element() else {
-                                return false;
-                            };
-                            let local = e.local.to_ascii_lowercase();
-                            if local.as_str() == "button" {
-                                let t = n
-                                    .get_attribute("type")
-                                    .map(|s| s.to_ascii_lowercase())
-                                    .unwrap_or_default();
-                                return t.is_empty() || t == "submit";
-                            }
-                            if local.as_str() == "input" {
-                                return n.get_attribute("type").is_some_and(|t| {
-                                    t.eq_ignore_ascii_case("submit")
-                                        || t.eq_ignore_ascii_case("image")
-                                });
-                            }
-                            false
-                        })
-                        .unwrap_or(false);
-                    is_sub && form_of(id) == Some(owner)
-                });
-                first_submit == Some(self.node_id)
-            }
-        }
+        selector_pseudo::is_default_control(self)
     }
 }
 
@@ -1159,14 +902,10 @@ impl<'a> Element for DomElement<'a> {
                 // the focused node — the shared containment climb.
                 self.chain_contains(self.tree.focused_node())
             }
-            // Chrome's :focus-visible heuristic narrowed to what a
-            // script-driven engine knows: text-entry controls show the ring
-            // on programmatic focus, mouse-ish targets (button/link) don't.
-            // Keyboard Tab would light those too, but Tab traversal isn't
-            // implemented — this matches Chrome for every focus() probe an
-            // agent actually runs.
-            PseudoClass::FocusVisible => {
-                self.tree.focused_node() == Some(self.node_id) && self.is_text_entry_control()
+            PseudoClass::FocusVisible => self.tree.is_focus_visible(self.node_id),
+            PseudoClass::Modal => self.tree.is_modal_dialog(self.node_id),
+            PseudoClass::HostHas(rel) => {
+                selector_pseudo::matches_host_has(self.tree, self.node_id, rel)
             }
             // Hover/active track the live pointer state the interaction
             // layer mirrors into the tree (#152): a mousemove that changes
@@ -1324,7 +1063,7 @@ impl<'a> Element for DomElement<'a> {
             .map(|s| DomElement::new(self.tree, s))
     }
 
-    fn has_id(&self, id: &CssString, case_sensitivity: CaseSensitivity) -> bool {
+    fn has_id(&self, id: &CssIdent, case_sensitivity: CaseSensitivity) -> bool {
         self.tree
             .with_node(self.node_id, |n| {
                 n.get_attribute("id")
@@ -1334,7 +1073,7 @@ impl<'a> Element for DomElement<'a> {
             .unwrap_or(false)
     }
 
-    fn has_class(&self, name: &CssString, case_sensitivity: CaseSensitivity) -> bool {
+    fn has_class(&self, name: &CssIdent, case_sensitivity: CaseSensitivity) -> bool {
         self.tree
             .with_node(self.node_id, |n| {
                 n.get_attribute("class")
@@ -1353,11 +1092,11 @@ impl<'a> Element for DomElement<'a> {
             .unwrap_or(false)
     }
 
-    fn has_custom_state(&self, _name: &CssString) -> bool {
+    fn has_custom_state(&self, _name: &CssIdent) -> bool {
         false
     }
 
-    fn imported_part(&self, name: &CssString) -> Option<CssString> {
+    fn imported_part(&self, name: &CssIdent) -> Option<CssIdent> {
         self.tree
             .with_node(self.node_id, |n| {
                 let raw = n.get_attribute("exportparts")?;
@@ -1371,7 +1110,7 @@ impl<'a> Element for DomElement<'a> {
                         None => (entry, entry),
                     };
                     if !inner.is_empty() && outer == name.0.as_str() {
-                        return Some(CssString(inner.to_string()));
+                        return Some(CssIdent(inner.to_string()));
                     }
                 }
                 None
@@ -1379,7 +1118,7 @@ impl<'a> Element for DomElement<'a> {
             .flatten()
     }
 
-    fn is_part(&self, name: &CssString) -> bool {
+    fn is_part(&self, name: &CssIdent) -> bool {
         self.tree
             .with_node(self.node_id, |n| {
                 n.get_attribute("part")
@@ -1447,12 +1186,16 @@ mod rule_compile;
 // Rule-dependency collection for the incremental sync's zone routing,
 // split from match_index.rs (god-file ratchet, ARCHITECTURE.md §6 P2).
 mod rule_deps;
+#[path = "selector_pseudo.rs"]
+mod selector_pseudo;
 mod shadow_match;
 
 pub(crate) use dirty::MatchDirty;
 pub(crate) use match_index::MatchCacheBox;
 pub use match_index::RuleMatchSets;
 pub use query::{parse_selector, CompiledSelector};
+pub(crate) use selector_pseudo::is_text_entry_node;
+pub use selector_pseudo::parse_and_serialize_cssom_selector;
 #[cfg(test)]
 mod invalidation_tests;
 #[cfg(test)]

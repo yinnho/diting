@@ -58,6 +58,7 @@ pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
         hooks_set as Cb,
         abort_remove as Cb,
         get_listeners as Cb,
+        has_non_passive_listener as Cb,
     ]
     .into_iter()
     .map(|f| v8::ExternalReference { function: f })
@@ -77,18 +78,17 @@ pub(crate) fn sync_on_handler_listener<'a>(
     ev_name: &str,
     stored: Local<'a, v8::Value>,
 ) {
-    // Chrome 157 (knife93): the four legacy `onwebkit*` attributes are stored
-    // on the object but never fire as event handler listeners.
-    if matches!(
-        ev_name,
-        "webkitanimationend"
-            | "webkitanimationiteration"
-            | "webkitanimationstart"
-            | "webkittransitionend"
-    ) {
-        return;
-    }
-    sync_on_handler_inner(scope, this, ev_name, stored);
+    // HTML / CSS Animations & Transitions: the four legacy `onwebkit*` IDL
+    // attributes map to their camelCase event types (`webkitAnimationEnd`,
+    // etc.), NOT lowercase `webkitanimationend` (which stays dead per knife93).
+    let mapped = match ev_name {
+        "webkitanimationend" => "webkitAnimationEnd",
+        "webkitanimationiteration" => "webkitAnimationIteration",
+        "webkitanimationstart" => "webkitAnimationStart",
+        "webkittransitionend" => "webkitTransitionEnd",
+        _ => ev_name,
+    };
+    sync_on_handler_inner(scope, this, mapped, stored);
 }
 
 pub(super) fn s<'a>(scope: &mut v8::PinScope<'a, '_, ()>, text: &str) -> Local<'a, v8::String> {
@@ -779,6 +779,114 @@ unsafe extern "C" fn when(info: *const FunctionCallbackInfo) {
     ReturnValue::from_function_callback_info(info).set(promise.into());
 }
 
+fn target_has_non_passive<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'s, v8::Object>,
+    ty: Local<'s, v8::String>,
+) -> bool {
+    if let Some(st) = store(scope, target, false) {
+        if let Some(l) = list(scope, st, ty, false) {
+            for i in 0..l.length() {
+                if let Some(e) = l
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    if !flag(scope, e, E_REMOVED) && !flag(scope, e, E_PASSIVE) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `__diting_hasNonPassiveListener(target, type)`: returns `true` iff any
+/// EventTarget on `target`'s ancestor/document/window propagation path has an
+/// active non-passive listener (or inline `on<type>` attribute) for `type`.
+unsafe extern "C" fn has_non_passive_listener(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(mut cur) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set(v8::Boolean::new(scope, false).into());
+        return;
+    };
+    let Some(ty) = args.get(1).to_string(scope) else {
+        rv.set(v8::Boolean::new(scope, false).into());
+        return;
+    };
+    let ty_s = ty.to_rust_string_lossy(scope);
+    let on_attr = format!("on{ty_s}");
+    let global = scope.get_current_context().global(scope);
+    let h = hooks(scope);
+    let pf = h.and_then(|ho| hook_fn(scope, ho, "parent"));
+    let mut visited_win = false;
+    for _ in 0..512 {
+        if target_has_non_passive(scope, cur, ty) {
+            rv.set(v8::Boolean::new(scope, true).into());
+            return;
+        }
+        // Check un-synced inline HTML attribute `onwheel`/`ontouchstart`/etc.
+        let nt_k = s(scope, "nodeType");
+        if cur
+            .get(scope, nt_k.into())
+            .and_then(|v| v.int32_value(scope))
+            == Some(1)
+        {
+            let ga_k = s(scope, "getAttribute");
+            if let Some(ga) = cur
+                .get(scope, ga_k.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let ak = s(scope, &on_attr);
+                if ga
+                    .call(scope, cur.into(), &[ak.into()])
+                    .is_some_and(|v| v.is_string())
+                {
+                    rv.set(v8::Boolean::new(scope, true).into());
+                    return;
+                }
+            }
+        }
+        if cur.strict_equals(global.into()) {
+            visited_win = true;
+            break;
+        }
+        let next = if let Some(pf_fn) = pf {
+            let u = v8::undefined(scope);
+            let dummy = v8::Object::new(scope);
+            let ck = s(scope, "composed");
+            let tv = v8::Boolean::new(scope, true);
+            dummy.set(scope, ck.into(), tv.into());
+            pf_fn
+                .call(scope, u.into(), &[cur.into(), dummy.into(), args.get(0)])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        } else {
+            let pk = s(scope, "parentNode");
+            cur.get(scope, pk.into())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        };
+        match next {
+            Some(n) if !n.strict_equals(cur.into()) => cur = n,
+            _ => break,
+        }
+    }
+    if !visited_win && target_has_non_passive(scope, global, ty) {
+        // Only check global window if `cur` was in the main document tree.
+        let doc_k = s(scope, "document");
+        if let Some(doc_v) = global.get(scope, doc_k.into()) {
+            if cur.strict_equals(doc_v) {
+                rv.set(v8::Boolean::new(scope, true).into());
+                return;
+            }
+        }
+    }
+    rv.set(v8::Boolean::new(scope, false).into());
+}
+
 // ---- hooks registration (one-shot, JS side) -----------------------------
 
 unsafe extern "C" fn hooks_set(info: *const FunctionCallbackInfo) {
@@ -837,6 +945,10 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let gl = v8::Function::new_raw(scope, get_listeners as Cb).unwrap();
     let gk = s(scope, "__diting_getEventListeners");
     global.define_own_property(scope, gk.into(), gl.into(), PropertyAttribute::DONT_ENUM);
+    // internal passive-listener check for wheel/touchstart/touchmove cancelable
+    let hnp = v8::Function::new_raw(scope, has_non_passive_listener as Cb).unwrap();
+    let hnpk = s(scope, "__diting_hasNonPassiveListener");
+    global.define_own_property(scope, hnpk.into(), hnp.into(), PropertyAttribute::DONT_ENUM);
 }
 
 /// Called by `install` after the other interfaces exist: remember the native

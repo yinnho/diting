@@ -8,201 +8,18 @@ use url::Url;
 
 use crate::client::{NetError, ResourceType, Response};
 use crate::cookies::CookieJar;
+use crate::WireResponseMeta;
 
-pub const STEALTH_USER_AGENT: &str = diting_env::chrome_target::UA_DEFAULT;
-
-/// The TLS fingerprint stealth builds present by default. `with_proxy_and_os`
-/// constructs the matching emulation and `/health` reports this string, so
-/// the wire behavior and the reported name cannot drift apart. UNGATED on
-/// purpose (#276 P2-6): the face is single-sourced — account personas, the
-/// UA/TLS coherence warning, and this preset all read the pair below, and
-/// the tripwire test runs in every build.
-pub const DEFAULT_TLS_FINGERPRINT: &str = diting_env::chrome_target::TLS_PROFILE_NAME;
-
-/// Map a user-friendly TLS fingerprint name to a wreq-util `Profile`
-/// variant. Accepted values (case-insensitive): "chrome"/"chrome157" (the
-/// current target), "chrome145", "chrome131", "firefox133"/"firefox",
-/// "firefox147", "safari17_5"/"safari", "safari18", "edge145"/"edge". Returns
-/// None for unknown names (caller falls back to the chrome-target default).
-/// Only meaningful when the `stealth` feature is enabled.
-/// (rc.28→rc.31: this used to return an `Emulation` variant directly; the
-/// flat enum is now `Profile`, and `Emulation` is the profile+platform
-/// builder passed to `ClientBuilder::emulation`.)
-pub fn parse_tls_fingerprint(s: &str) -> Option<diting_profiles::Profile> {
-    match s.to_ascii_lowercase().as_str() {
-        "chrome" => Some(diting_env::chrome_target::target_tls_profile()),
-        "chrome145" => Some(diting_profiles::Profile::Chrome145),
-        "chrome157" => Some(diting_profiles::Profile::Chrome157),
-        "chrome131" => Some(diting_profiles::Profile::Chrome131),
-        "firefox133" | "firefox" => Some(diting_profiles::Profile::Firefox133),
-        "firefox147" => Some(diting_profiles::Profile::Firefox147),
-        "safari17_5" | "safari" => Some(diting_profiles::Profile::Safari17_5),
-        "safari18" => Some(diting_profiles::Profile::Safari18),
-        "edge145" | "edge" => Some(diting_profiles::Profile::Edge145),
-        _ => None,
-    }
-}
-
-/// Derive the TLS emulation's OS from an advertised User-Agent. The
-/// fingerprint's platform (JA3 is OS-specific) must match the UA the
-/// transport sends — "shape coherence".
-pub fn emulation_os_for_ua(ua: &str) -> diting_profiles::Platform {
-    if ua.contains("Windows") {
-        diting_profiles::Platform::Windows
-    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
-        diting_profiles::Platform::MacOS
-    } else if ua.contains("Android") {
-        diting_profiles::Platform::Android
-    } else if ua.contains("iPhone") || ua.contains("iPad") {
-        diting_profiles::Platform::IOS
-    } else {
-        diting_profiles::Platform::Linux
-    }
-}
-
-/// Browser family + major version from a User-Agent ("Chrome/152.0.0.0" ->
-/// ("chrome", 152)). Edge is matched before Chrome because an Edge UA embeds
-/// both tokens; Safari's own version hides in `Version/`, not `Safari/`.
-pub fn ua_browser_version(ua: &str) -> Option<(&'static str, u32)> {
-    let (family, marker) = if ua.contains("Edg/") {
-        ("edge", "Edg/")
-    } else if ua.contains("Firefox/") {
-        ("firefox", "Firefox/")
-    } else if ua.contains("Chrome/") {
-        ("chrome", "Chrome/")
-    } else if ua.contains("Safari/") {
-        ("safari", "Version/")
-    } else {
-        return None;
-    };
-    let version = ua.split(marker).nth(1)?;
-    let major = version.split('.').next()?.parse().ok()?;
-    Some((family, major))
-}
-
-/// (family, major version) for a TLS fingerprint name ("safari17_5" ->
-/// ("safari", 17)).
-fn fingerprint_family_version(name: &str) -> Option<(&'static str, u32)> {
-    let lower = name.to_ascii_lowercase();
-    let digits = lower.find(|c: char| c.is_ascii_digit())?;
-    let family = match &lower[..digits] {
-        "chrome" => "chrome",
-        "firefox" => "firefox",
-        "safari" => "safari",
-        "edge" => "edge",
-        _ => return None,
-    };
-    let major = lower[digits..].split(['_', '.']).next()?.parse().ok()?;
-    Some((family, major))
-}
-
-/// The Chrome major the whole fleet claims in UA strings (and GL / uad /
-/// sec-ch-ua), so UA and ClientHello agree. UNGATED (#276 P2-6): this is
-/// the single source the account-persona coerce and the mismatch warning
-/// read — the days of a mirrored copy in diting/src/account.rs
-/// ended 2026-10-25. The value follows Chrome stable via chrome-target
-/// (157 since 2026-11-06, #25): the wreq stack is vendored so presets are
-/// self-owned. The xhs edge routes UA majors non-monotonously (157 reaches
-/// production; 2026-10-17 probe — re-probe per bump before a large crawl).
-/// History: the fleet claimed 154 over a chrome145-shaped handshake from
-/// 2026-10-17 to 2026-10-20 (UA/TLS mismatch, 300015 on publish_render
-/// persisted); the 2026-10-20 restore made the pair coherent.
-pub const CLAIMED_CHROME_MAJOR: u32 = diting_env::chrome_target::CHROME_MAJOR;
+#[path = "wreq_client_profile.rs"]
+mod wreq_client_profile;
 
 #[cfg(test)]
-mod face_tripwire {
-    /// #276 P2-6 "face follows": the preset name's numeric tail must equal
-    /// the claimed Chrome major. Bump one without the other and this fails —
-    /// the mismatch that lived in the README and the account mirror for days
-    /// can't recur.
-    #[test]
-    fn fleet_face_is_one_coherent_pair() {
-        let tail = super::DEFAULT_TLS_FINGERPRINT
-            .strip_prefix("chrome")
-            .expect("default preset is a chromeN name");
-        let major: u32 = tail
-            .parse()
-            .unwrap_or_else(|_| panic!("default preset tail is numeric: {tail}"));
-        assert_eq!(
-            major,
-            super::CLAIMED_CHROME_MAJOR,
-            "TLS preset face and claimed UA major must move together"
-        );
-    }
-}
-
-/// Warn when the effective UA and the browser claim disagree on family or
-/// major version. With an explicit `tls_fingerprint`, coherence means the UA
-/// rides that fingerprint's family+major (operator chose the pair). With the
-/// default handshake, coherence means the fleet claim: UA major equal to the
-/// chrome-target major over the chrome-target preset — "Chrome/152" over a
-/// Chrome/157 fleet is the kind of tell WAFs diff (taobao compat report Ⅴ). Returns true when a
-/// mismatch was logged; `None` fingerprint means the default handshake.
-pub fn warn_on_ua_tls_mismatch(ua: &str, tls_fingerprint: Option<&str>) -> bool {
-    let Some((ua_family, ua_major)) = ua_browser_version(ua) else {
-        return false;
-    };
-    let (tls_family, tls_major) = match tls_fingerprint {
-        Some(name) => match fingerprint_family_version(name) {
-            Some(v) => v,
-            None => return false,
-        },
-        None => ("chrome", CLAIMED_CHROME_MAJOR),
-    };
-    if ua_family != tls_family || ua_major != tls_major {
-        tracing::warn!(
-            "fingerprint mismatch: UA advertises {}/{} but the TLS handshake emulates {}/{} — align DITING_UA with the tls_fingerprint (or drop the override)",
-            ua_family,
-            ua_major,
-            tls_family,
-            tls_major
-        );
-        true
-    } else {
-        false
-    }
-}
-
-/// Builder for the product tools' one-shot clients (search engines,
-/// download, robots, captcha, flow HTTP steps): the env-proxy-free base
-/// plus the default Chrome emulation, platform taken from `DITING_UA`, so a
-/// tool request presents the same handshake a stealth session does.
-/// `DITING_STEALTH=0` drops the emulation (diagnostic backdoor).
-pub fn chrome_client_builder() -> diting_wire::ClientBuilder {
-    let builder = crate::client::client_builder_no_env_proxy();
-    if !diting_env::env_knobs::stealth_enabled() {
-        return builder;
-    }
-    let profile = parse_tls_fingerprint(DEFAULT_TLS_FINGERPRINT)
-        .unwrap_or_else(diting_env::chrome_target::target_tls_profile);
-    let os = emulation_os_for_ua(&std::env::var("DITING_UA").unwrap_or_default());
-    builder.emulation(
-        diting_profiles::Emulation::builder()
-            .profile(profile)
-            .platform(os)
-            .build(),
-    )
-}
-
-/// GETs are idempotent, so a connection reset mid-request is safe to retry
-/// once. Some anti-bot frontends RST the first TLS connection from a fresh IP
-/// and only serve the retry.
-async fn send_get_with_connection_reset_retry(
-    request: diting_wire::RequestBuilder,
-    url: &Url,
-) -> Result<diting_wire::Response, diting_wire::Error> {
-    let retry = request.try_clone();
-    match request.send().await {
-        Err(error) if error.is_connection_reset() && url.scheme() == "https" => {
-            let Some(retry) = retry else {
-                return Err(error);
-            };
-            tracing::debug!(%url, "retrying GET after connection reset");
-            retry.send().await
-        }
-        result => result,
-    }
-}
+use wreq_client_profile::fingerprint_family_version;
+pub use wreq_client_profile::{
+    chrome_client_builder, emulation_os_for_ua, parse_tls_fingerprint, ua_browser_version,
+    warn_on_ua_tls_mismatch, CLAIMED_CHROME_MAJOR, DEFAULT_TLS_FINGERPRINT, STEALTH_USER_AGENT,
+};
+use wreq_client_profile::{merge_orig_header_order, send_get_with_connection_reset_retry};
 
 pub struct StealthHttpClient {
     /// Proxy-configured client. None when no proxy is set.
@@ -663,7 +480,7 @@ impl StealthHttpClient {
     ) -> Result<Response, NetError> {
         let method = diting_wire::Method::from_bytes(method.as_bytes())
             .map_err(|e| NetError::Network(format!("invalid method {method:?}: {e}")))?;
-        self.fetch_inner_with_redirects(
+        self.fetch_inner_with_meta(
             url,
             referrer,
             initiator_url,
@@ -673,6 +490,42 @@ impl StealthHttpClient {
             request_headers,
             include_cookies,
             ResourceType::Fetch,
+            false,
+            true,
+        )
+        .await
+        .map(|(r, _)| r)
+    }
+
+    /// Single-hop scripted fetch variant returning both the raw wire `Response`
+    /// (with `tower_http` auto-decompression disabled so `Content-Encoding`,
+    /// `Content-Length`, raw RFC 1951 deflate, and `encodedBodySize` survive)
+    /// and its captured [`WireResponseMeta`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_single_hop_with_meta(
+        &self,
+        url: &Url,
+        referrer: Option<&str>,
+        initiator_url: Option<&str>,
+        method: &str,
+        body: Option<&[u8]>,
+        content_type: Option<&str>,
+        request_headers: Option<&HashMap<String, String>>,
+        include_cookies: bool,
+    ) -> Result<(Response, WireResponseMeta), NetError> {
+        let method = diting_wire::Method::from_bytes(method.as_bytes())
+            .map_err(|e| NetError::Network(format!("invalid method {method:?}: {e}")))?;
+        self.fetch_inner_with_meta(
+            url,
+            referrer,
+            initiator_url,
+            method,
+            body,
+            content_type,
+            request_headers,
+            include_cookies,
+            ResourceType::Fetch,
+            false,
             false,
         )
         .await
@@ -691,7 +544,7 @@ impl StealthHttpClient {
         include_cookies: bool,
         resource_type: ResourceType,
     ) -> Result<Response, NetError> {
-        self.fetch_inner_with_redirects(
+        self.fetch_inner_with_meta(
             url,
             referrer,
             initiator_override,
@@ -702,12 +555,14 @@ impl StealthHttpClient {
             include_cookies,
             resource_type,
             true,
+            true,
         )
         .await
+        .map(|(r, _)| r)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn fetch_inner_with_redirects(
+    async fn fetch_inner_with_meta(
         &self,
         url: &Url,
         referrer: Option<&str>,
@@ -719,7 +574,8 @@ impl StealthHttpClient {
         include_cookies: bool,
         resource_type: ResourceType,
         follow_redirects: bool,
-    ) -> Result<Response, NetError> {
+        auto_decompress: bool,
+    ) -> Result<(Response, WireResponseMeta), NetError> {
         // The stealth path must enforce the same SSRF rules as the plain
         // path — without this, StealthHttpClient could reach loopback/private
         // addresses that HttpClient rejects. The per-context opt-in rides the
@@ -727,7 +583,9 @@ impl StealthHttpClient {
         // OR'd inside `validate_url`.
         crate::client::validate_url(url, self.allow_private_network.load(Ordering::Relaxed))?;
         if url.scheme() == "file" {
-            return crate::client::fetch_file_url(url).await;
+            return crate::client::fetch_file_url(url)
+                .await
+                .map(|r| (r, WireResponseMeta::default()));
         }
 
         let mut current_url = url.clone();
@@ -735,7 +593,7 @@ impl StealthHttpClient {
         if let Some(resp) =
             crate::pipeline::maybe_block_tracker(self.block_trackers, &current_url, resource_type)
         {
-            return Ok(resp);
+            return Ok((resp, WireResponseMeta::default()));
         }
 
         let mut redirects = Vec::new();
@@ -823,6 +681,9 @@ impl StealthHttpClient {
             }
             let (route_client, backup_client, via_proxy) = self.select_hop_clients(hop_plan);
             let mut req = route_client.request(method.clone(), current_url.as_str());
+            if !auto_decompress {
+                req = req.gzip(false).deflate(false).brotli(false).zstd(false);
+            }
 
             // Override the emulation's hardcoded Linux UA + en-US locale so the
             // advertised identity is internally consistent (UA platform must
@@ -1075,7 +936,12 @@ impl StealthHttpClient {
                         .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("accept")))
                         .map(|(_, v)| v.trim() != "*/*")
                         .unwrap_or(false);
-                crate::chrome_headers::header_order(navigation, authored, authored_accept)
+                let base_order =
+                    crate::chrome_headers::header_order(navigation, authored, authored_accept);
+                merge_orig_header_order(
+                    base_order,
+                    request_headers.filter(|_| redirects.is_empty()),
+                )
             };
             req = req.orig_headers(orig_order.clone());
 
@@ -1115,6 +981,9 @@ impl StealthHttpClient {
                     let backup_method = method.clone();
                     let make_backup = || {
                         let mut b = backup_client.request(backup_method, backup_url.as_str());
+                        if !auto_decompress {
+                            b = b.gzip(false).deflate(false).brotli(false).zstd(false);
+                        }
                         for (k, v) in hdrs.iter() {
                             if k == diting_wire::header::ACCEPT_LANGUAGE && backup_override_lang {
                                 b = b.header(k, &backup_lang);
@@ -1199,6 +1068,7 @@ impl StealthHttpClient {
             };
 
             let mut status = resp.status();
+            let mut wire_meta = crate::extract_wire_response_meta(&resp);
             tracing::info!("stealth fetch {} -> status {}", current_url, status);
 
             crate::pipeline::absorb_set_cookies(
@@ -1215,17 +1085,20 @@ impl StealthHttpClient {
                 if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
                     && resp.headers().contains_key(diting_wire::header::LOCATION)
                 {
-                    return Ok(Response {
-                        url: current_url,
-                        status: status.as_u16(),
-                        headers: response_headers,
-                        body: Vec::new(),
-                        redirected_from: redirects,
-                        redirect_hops,
-                        request_headers: wire_headers,
-                        from_cache: false,
-                        via_proxy: actual_via_proxy,
-                    });
+                    return Ok((
+                        Response {
+                            url: current_url,
+                            status: status.as_u16(),
+                            headers: response_headers,
+                            body: Vec::new(),
+                            redirected_from: redirects,
+                            redirect_hops,
+                            request_headers: wire_headers,
+                            from_cache: false,
+                            via_proxy: actual_via_proxy,
+                        },
+                        wire_meta,
+                    ));
                 }
             } else if let Some(redirect) = crate::pipeline::resolve_redirect(
                 status,
@@ -1281,6 +1154,9 @@ impl StealthHttpClient {
                     Some(move || async move {
                         let t0 = std::time::Instant::now();
                         let mut b = backup_client.request(b_method, b_url.as_str());
+                        if !auto_decompress {
+                            b = b.gzip(false).deflate(false).brotli(false).zstd(false);
+                        }
                         for (k, v) in b_hdrs.iter() {
                             if k == diting_wire::header::ACCEPT_LANGUAGE && backup_override_lang {
                                 b = b.header(k, &backup_lang);
@@ -1356,17 +1232,24 @@ impl StealthHttpClient {
                 }
             };
 
-            return Ok(Response {
-                url: current_url,
-                status: status.as_u16(),
-                headers: response_headers,
-                body,
-                redirected_from: redirects,
-                redirect_hops,
-                request_headers: wire_headers,
-                from_cache: false,
-                via_proxy: actual_via_proxy,
-            });
+            if !auto_decompress {
+                wire_meta.encoded_body_size = Some(body.len());
+            }
+
+            return Ok((
+                Response {
+                    url: current_url,
+                    status: status.as_u16(),
+                    headers: response_headers,
+                    body,
+                    redirected_from: redirects,
+                    redirect_hops,
+                    request_headers: wire_headers,
+                    from_cache: false,
+                    via_proxy: actual_via_proxy,
+                },
+                wire_meta,
+            ));
         }
 
         Err(NetError::TooManyRedirects(url.to_string()))

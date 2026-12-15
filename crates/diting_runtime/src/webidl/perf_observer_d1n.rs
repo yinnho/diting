@@ -7,7 +7,7 @@ use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
 use super::perf_entries_d1n::{
     get_dropped_count, is_window_global, mk_op, object_create_proto, read_op_st, read_st,
     throw_illegal_ctor, throw_type_err, RESERVED_TIMING_ATTRS, ST_POEL_WM, ST_PO_KICK_FN,
-    ST_PO_LIVE, ST_PO_SCHED, ST_PO_WM, ST_SUPPORTED_TYPES, SUPPORTED_ENTRY_TYPES,
+    ST_PO_LIVE, ST_PO_SCHED, ST_PO_WM, ST_PST_WM, ST_SUPPORTED_TYPES, SUPPORTED_ENTRY_TYPES,
 };
 use super::value_families::{build_iface, seal_iface};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
@@ -211,11 +211,43 @@ unsafe extern "C" fn cb_po_kick(info: *const FunctionCallbackInfo) {
     }
 }
 
+pub(super) fn mint_server_timing<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+    name: &str,
+    duration: f64,
+    description: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let obj = object_create_proto(scope, global, "PerformanceServerTiming")?;
+    if let Some(wm) = st
+        .get_index(scope, ST_PST_WM)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let bag = v8::Object::new(scope);
+        let nv = v8_str(scope, name);
+        let dv = v8::Number::new(scope, duration);
+        let descv = v8_str(scope, description);
+        set_prop(scope, bag, "name", nv.into());
+        set_prop(scope, bag, "duration", dv.into());
+        set_prop(scope, bag, "description", descv.into());
+        wm_set(scope, wm, obj.into(), bag.into());
+    }
+    Some(obj)
+}
+
 unsafe extern "C" fn cb_pst_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !args.is_construct_call() {
+        throw_type_err(
+            scope,
+            "Failed to construct 'PerformanceServerTiming': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     throw_illegal_ctor(scope, &args, "PerformanceServerTiming");
 }
 
@@ -225,16 +257,44 @@ unsafe extern "C" fn cb_pst_acc(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    match args.data().int32_value(scope).unwrap_or(-1) {
-        0 | 2 => rv.set(v8_str(scope, "").into()),
-        1 => rv.set(v8::Integer::new(scope, 0).into()),
+    let global = scope.get_current_context().global(scope);
+    let Some((st, op)) = read_op_st(scope, global, args.data()) else {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    };
+    let Some(bag) = st
+        .get_index(scope, ST_PST_WM)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|wm| wm_get(scope, wm, args.this().into()))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    };
+    match op {
+        0 => {
+            let v = get_prop(scope, bag, "name").unwrap_or_else(|| v8_str(scope, "").into());
+            rv.set(v);
+        }
+        1 => {
+            let v = get_prop(scope, bag, "duration")
+                .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+            rv.set(v);
+        }
+        2 => {
+            let v = get_prop(scope, bag, "description").unwrap_or_else(|| v8_str(scope, "").into());
+            rv.set(v);
+        }
         3 => {
             let o = v8::Object::new(scope);
-            let e = v8_str(scope, "");
-            let z = v8::Integer::new(scope, 0);
-            set_prop(scope, o, "name", e.into());
-            set_prop(scope, o, "duration", z.into());
-            set_prop(scope, o, "description", e.into());
+            let nv = get_prop(scope, bag, "name").unwrap_or_else(|| v8_str(scope, "").into());
+            let dv = get_prop(scope, bag, "duration")
+                .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+            let descv =
+                get_prop(scope, bag, "description").unwrap_or_else(|| v8_str(scope, "").into());
+            set_prop(scope, o, "name", nv);
+            set_prop(scope, o, "duration", dv);
+            set_prop(scope, o, "description", descv);
             rv.set(o.into());
         }
         _ => {}
@@ -725,14 +785,14 @@ pub(super) fn install_perf_observers<'s>(
         None,
     ) {
         for (name, op) in [("name", 0), ("duration", 1), ("description", 2)] {
-            let ov = v8::Integer::new(scope, op);
+            let os = mk_op(scope, global, slot, op);
             let gn = format!("get {name}");
-            if let Some(gf) = make_native_fn(scope, cb_pst_acc, &gn, 0, Some(ov.into())) {
+            if let Some(gf) = make_native_fn(scope, cb_pst_acc, &gn, 0, Some(os)) {
                 def_acc_on(scope, global, proto, name, gf, None);
             }
         }
-        let ov3 = v8::Integer::new(scope, 3);
-        if let Some(tj) = make_native_fn(scope, cb_pst_acc, "toJSON", 0, Some(ov3.into())) {
+        let os3 = mk_op(scope, global, slot, 3);
+        if let Some(tj) = make_native_fn(scope, cb_pst_acc, "toJSON", 0, Some(os3)) {
             let k = v8_str(scope, "toJSON");
             let _ = proto.define_own_property(scope, k.into(), tj.into(), PropertyAttribute::NONE);
         }

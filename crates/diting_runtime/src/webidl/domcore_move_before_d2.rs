@@ -1,0 +1,677 @@
+//! Phase D2b split: atomic `moveBefore` helpers, fragment/pre-insertion validation,
+//! WebIDL `Node` argument checking, `Document.prototype.adoptNode` spec wrapper,
+//! and `Element.prototype.webkitMatchesSelector` override.
+
+use v8::{
+    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
+};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::domcore_node_d2::{has_proto_fast, is_native_shadow_root, nid_val, ops_obj, wrap_node};
+use super::domcore_node_tree_d2::collect_array_like;
+use super::finalize_window::{make_native_fn, RawCb};
+use super::svg_values_d1q::{svg_throw_dom, svg_throw_type};
+
+pub(crate) fn domcore_move_before_external_refs() -> [RawCb; 2] {
+    [cb_doc_adopt_node_v2, cb_el_webkit_matches]
+}
+
+/// Returns `true` if `val` is a real DOM `Node` (same-realm, iframe Document,
+/// or cross-realm iframe Node). Rejects plain JS objects like `{ nodeType: 1 }`.
+pub(crate) fn is_dom_node(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) -> bool {
+    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
+        return false;
+    };
+    if super::value_families::is_instance_of_global(scope, global, val, "Node") {
+        return true;
+    }
+    if get_prop(scope, obj, "_iframeEl").is_some_and(|v| !v.is_undefined())
+        && get_prop(scope, obj, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9)
+    {
+        return true;
+    }
+    if let Some(od) =
+        get_prop(scope, obj, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(win) = get_prop(scope, od, "_win")
+            .or_else(|| get_prop(scope, od, "defaultView"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(node_ctor) =
+                get_prop(scope, win, "Node").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if obj.instance_of(scope, node_ctor).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validates a required `Node` argument at `idx` (0-based), throwing WebIDL
+/// `TypeError` on missing argument or non-`Node` value.
+pub(crate) fn req_dom_node_arg<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    args: &FunctionCallbackArguments<'s>,
+    idx: i32,
+    iface: &str,
+    mth: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let min_args = idx + 1;
+    if args.length() < min_args {
+        svg_throw_type(
+            scope,
+            &format!(
+                "Failed to execute '{mth}' on '{iface}': {min_args} argument{} required, but only {} present.",
+                if min_args == 1 { "" } else { "s" },
+                args.length()
+            ),
+        );
+        return None;
+    }
+    let val = args.get(idx);
+    if !is_dom_node(scope, global, val) {
+        svg_throw_type(
+            scope,
+            &format!(
+                "Failed to execute '{mth}' on '{iface}': parameter {} is not of type 'Node'.",
+                idx + 1
+            ),
+        );
+        return None;
+    }
+    Local::<v8::Object>::try_from(val).ok()
+}
+
+/// Validates a nullable `Node?` argument at `idx` (0-based): `null`/`undefined`
+/// yields `Ok(None)`; a valid `Node` yields `Ok(Some(obj))`; anything else
+/// throws WebIDL `TypeError` and yields `Err(())`.
+pub(crate) fn opt_dom_node_arg<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    args: &FunctionCallbackArguments<'s>,
+    idx: i32,
+    iface: &str,
+    mth: &str,
+    required: bool,
+) -> Result<Option<Local<'s, v8::Object>>, ()> {
+    if required && args.length() < idx + 1 {
+        let min_args = idx + 1;
+        svg_throw_type(
+            scope,
+            &format!(
+                "Failed to execute '{mth}' on '{iface}': {min_args} argument{} required, but only {} present.",
+                if min_args == 1 { "" } else { "s" },
+                args.length()
+            ),
+        );
+        return Err(());
+    }
+    let val = args.get(idx);
+    if val.is_null_or_undefined() {
+        return Ok(None);
+    }
+    if !is_dom_node(scope, global, val) {
+        svg_throw_type(
+            scope,
+            &format!(
+                "Failed to execute '{mth}' on '{iface}': parameter {} is not of type 'Node'.",
+                idx + 1
+            ),
+        );
+        return Err(());
+    }
+    Ok(Local::<v8::Object>::try_from(val).ok())
+}
+
+/// Returns `true` if `node` is a host-including inclusive ancestor of `parent`
+/// (DOM §4.2.2: follows both `parentNode` and `ShadowRoot.host`).
+pub(crate) fn is_host_including_inclusive_ancestor(
+    scope: &mut v8::PinScope<'_, '_>,
+    parent: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> bool {
+    let node_v: Local<v8::Value> = node.into();
+    let nnid = nid_val(scope, node);
+    let mut cur = Some(parent);
+    for _ in 0..4096 {
+        let Some(c) = cur else {
+            break;
+        };
+        if c.strict_equals(node_v) {
+            return true;
+        }
+        if nnid.is_int32() {
+            let cnid = nid_val(scope, c);
+            if cnid.is_int32() && cnid.strict_equals(nnid) {
+                return true;
+            }
+        }
+        let next = get_prop(scope, c, "parentNode")
+            .filter(|v| v.is_object() && !v.is_null())
+            .or_else(|| get_prop(scope, c, "host").filter(|v| v.is_object() && !v.is_null()))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        cur = next.filter(|n| !n.strict_equals(c.into()));
+    }
+    false
+}
+
+pub(crate) fn notify_frag_insert(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    kids: &[Local<'_, v8::Object>],
+) {
+    if kids.is_empty()
+        || !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    let added = v8::Array::new(scope, kids.len() as i32);
+    for (i, k) in kids.iter().enumerate() {
+        let kn = nid_val(scope, *k);
+        added.set_index(scope, i as u32, kn);
+    }
+    let empty = v8::Array::new(scope, 0);
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let prev_nid = get_prop(scope, kids[0], "previousSibling")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|o| nid_val(scope, o))
+        .unwrap_or(nl);
+    let next_nid = get_prop(scope, kids[kids.len() - 1], "nextSibling")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|o| nid_val(scope, o))
+        .unwrap_or(nl);
+    let cl = v8_str(scope, "childList");
+    let pnid = nid_val(scope, parent);
+    let _ = call_global(
+        scope,
+        global,
+        "__notifyMutation",
+        &[
+            cl.into(),
+            pnid,
+            added.into(),
+            empty.into(),
+            nl,
+            nl,
+            prev_nid,
+            next_nid,
+        ],
+    );
+}
+
+/// Validates inserting a `DocumentFragment`'s children into a `Document` per
+/// WHATWG DOM §4.2.4 step 6 (both pre-insert and replace).
+pub(crate) fn validate_fragment_for_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    parent: Local<'_, v8::Object>,
+    kids: &[Local<'_, v8::Object>],
+    child_opt: Option<Local<'_, v8::Object>>,
+    is_replace: bool,
+    mth: &str,
+) -> bool {
+    if get_prop(scope, parent, "nodeType").and_then(|v| v.int32_value(scope)) != Some(9) {
+        return true;
+    }
+    let mut frag_elems = 0usize;
+    let mut frag_dts = 0usize;
+    let mut saw_elem = false;
+    for &k in kids {
+        let kt = get_prop(scope, k, "nodeType")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if matches!(kt, 3 | 4) {
+            svg_throw_dom(
+                scope,
+                &format!(
+                    "Failed to execute '{mth}' on 'Node': Nodes of type '#text' may not be inserted inside nodes of type '#document'."
+                ),
+                "HierarchyRequestError",
+            );
+            return false;
+        }
+        if kt == 1 {
+            frag_elems += 1;
+            saw_elem = true;
+        } else if kt == 10 {
+            frag_dts += 1;
+            if saw_elem {
+                svg_throw_dom(
+                    scope,
+                    &format!(
+                        "Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."
+                    ),
+                    "HierarchyRequestError",
+                );
+                return false;
+            }
+        }
+    }
+    if frag_elems > 1 || frag_dts > 1 {
+        svg_throw_dom(
+            scope,
+            &format!(
+                "Failed to execute '{mth}' on 'Node': Only one element or doctype on document allowed."
+            ),
+            "HierarchyRequestError",
+        );
+        return false;
+    }
+    if frag_elems == 1 || frag_dts == 1 {
+        let doc_kids = get_prop(scope, parent, "childNodes")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .map(|cn| collect_array_like(scope, cn))
+            .unwrap_or_default();
+        let ref_pos =
+            child_opt.and_then(|ch| doc_kids.iter().position(|k| k.strict_equals(ch.into())));
+        for (idx, dk) in doc_kids.iter().enumerate() {
+            if is_replace && ref_pos == Some(idx) {
+                continue;
+            }
+            let dkt = get_prop(scope, *dk, "nodeType")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if frag_elems == 1 {
+                if dkt == 1 {
+                    svg_throw_dom(
+                        scope,
+                        &format!(
+                            "Failed to execute '{mth}' on 'Node': Only one element on document allowed."
+                        ),
+                        "HierarchyRequestError",
+                    );
+                    return false;
+                }
+                if dkt == 10 {
+                    if let Some(rp) = ref_pos {
+                        if (!is_replace && idx >= rp) || (is_replace && idx > rp) {
+                            svg_throw_dom(
+                                scope,
+                                &format!(
+                                    "Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."
+                                ),
+                                "HierarchyRequestError",
+                            );
+                            return false;
+                        }
+                    }
+                }
+            }
+            if frag_dts == 1 {
+                if dkt == 10 {
+                    svg_throw_dom(
+                        scope,
+                        &format!(
+                            "Failed to execute '{mth}' on 'Node': Only one doctype on document allowed."
+                        ),
+                        "HierarchyRequestError",
+                    );
+                    return false;
+                }
+                if dkt == 1 && ref_pos.is_none_or(|rp| idx < rp) {
+                    svg_throw_dom(
+                        scope,
+                        &format!(
+                            "Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."
+                        ),
+                        "HierarchyRequestError",
+                    );
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn pre_remove_for_move_or_insert(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    c: Local<'_, v8::Object>,
+    cnid: Local<'_, v8::Value>,
+    ref_o: Option<Local<'_, v8::Object>>,
+) {
+    if !super::selection_text_d1n::has_live_ranges(scope, global) {
+        return;
+    }
+    let old_p_opt = if cnid.is_int32() {
+        ops_obj(scope, global)
+            .and_then(|ops| call_method(scope, ops, "op_parent_node", &[cnid]))
+            .and_then(|v| v.int32_value(scope))
+            .filter(|&pid| pid >= 0)
+            .and_then(|pid| {
+                let pv = v8::Integer::new(scope, pid);
+                Local::<v8::Object>::try_from(wrap_node(scope, global, pv.into())).ok()
+            })
+    } else {
+        get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    };
+    let this_has_ranges = ref_o.is_some()
+        && super::domcore_node_d2::nid_i32(scope, this).is_some_and(|pid| {
+            super::selection_text_d1n::has_live_ranges_for_nid(scope, global, pid)
+        });
+    if old_p_opt.is_none() && !this_has_ranges {
+        return;
+    }
+    let mut ins_idx = if this_has_ranges {
+        ref_o.map_or(0, |ro| super::range_d1n::rng_node_index(scope, global, ro))
+    } else {
+        0
+    };
+    if let Some(old_p) = old_p_opt {
+        let old_idx = super::range_d1n::rng_node_index(scope, global, c);
+        super::selection_text_d1n::adjust_ranges_for_pre_remove(
+            scope,
+            global,
+            old_p,
+            c,
+            Some(old_idx),
+        );
+        if this_has_ranges && old_p.strict_equals(this.into()) && old_idx < ins_idx {
+            ins_idx -= 1;
+        }
+    }
+    if this_has_ranges {
+        super::selection_text_d1n::adjust_ranges_for_insert(scope, global, this, ins_idx, 1);
+    }
+}
+
+fn invoke_custom_element_move_reactions(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+) {
+    let has_ce = get_prop(scope, global, "customElements")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|ce| get_prop(scope, ce, "_registry"))
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .is_some_and(|m| m.size() > 0);
+    if !has_ce {
+        return;
+    }
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(el) = stack.pop() {
+        visited += 1;
+        if visited > 16_384 {
+            break;
+        }
+        if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+            let is_custom = get_prop(scope, el, "localName")
+                .filter(|v| v.is_string())
+                .is_some_and(|v| v.to_rust_string_lossy(scope).contains('-'))
+                || get_prop(scope, el, "connectedMoveCallback").is_some_and(|v| v.is_function());
+            if is_custom {
+                if let Some(f) = get_prop(scope, el, "connectedMoveCallback")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    v8::tc_scope!(let tc, scope);
+                    let _ = f.call(tc, el.into(), &[]);
+                } else {
+                    if let Some(f) = get_prop(scope, el, "disconnectedCallback")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    {
+                        v8::tc_scope!(let tc, scope);
+                        let _ = f.call(tc, el.into(), &[]);
+                    }
+                    if let Some(f) = get_prop(scope, el, "connectedCallback")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    {
+                        v8::tc_scope!(let tc, scope);
+                        let _ = f.call(tc, el.into(), &[]);
+                    }
+                }
+            }
+        }
+        if let Some(ch) =
+            get_prop(scope, el, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let kids = collect_array_like(scope, ch);
+            for k in kids.into_iter().rev() {
+                stack.push(k);
+            }
+        }
+    }
+}
+
+pub(crate) fn perform_atomic_move_before<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+    mut ref_opt: Option<Local<'s, v8::Object>>,
+) -> bool {
+    if ref_opt.is_some_and(|r| r.strict_equals(node.into())) {
+        ref_opt = get_prop(scope, node, "nextSibling")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    let was_connected =
+        get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    let old_parent =
+        get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let old_prev = get_prop(scope, node, "previousSibling")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|o| nid_val(scope, o))
+        .unwrap_or(nl);
+    let old_next = get_prop(scope, node, "nextSibling")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|o| nid_val(scope, o))
+        .unwrap_or(nl);
+    super::treewalker_api::pre_remove_node_iterators(scope, global, node);
+    let nnid = nid_val(scope, node);
+    pre_remove_for_move_or_insert(scope, global, parent, node, nnid, ref_opt);
+    let hint = nnid.int32_value(scope).map(|id| (id, node));
+    let scan_v = if let Some(ref_o) = ref_opt {
+        let rnid = nid_val(scope, ref_o);
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, 1, nnid, rnid, true, hint)
+    } else {
+        let pnid = nid_val(scope, parent);
+        super::dom_tokens_life_d1g::run_scan_op(scope, global, 0, pnid, nnid, true, hint)
+    };
+    let Some(sv) = scan_v else {
+        return false;
+    };
+    if let Ok(sc) = Local::<v8::Object>::try_from(sv) {
+        if let Some(nd) = get_prop(scope, sc, "nd") {
+            let _ = call_global(scope, global, "_namedDelta", &[nd]);
+        }
+    }
+    if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+        let cl = v8_str(scope, "childList");
+        let empty = v8::Array::new(scope, 0);
+        let one = v8::Array::new(scope, 1);
+        one.set_index(scope, 0, nnid);
+        if let Some(op) = old_parent {
+            let opn = nid_val(scope, op);
+            let _ = call_global(
+                scope,
+                global,
+                "__notifyMutation",
+                &[
+                    cl.into(),
+                    opn,
+                    empty.into(),
+                    one.into(),
+                    nl,
+                    nl,
+                    old_prev,
+                    old_next,
+                ],
+            );
+        }
+        let new_prev = get_prop(scope, node, "previousSibling")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .map(|o| nid_val(scope, o))
+            .unwrap_or(nl);
+        let new_next = get_prop(scope, node, "nextSibling")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .map(|o| nid_val(scope, o))
+            .unwrap_or(nl);
+        let pnid = nid_val(scope, parent);
+        let _ = call_global(
+            scope,
+            global,
+            "__notifyMutation",
+            &[
+                cl.into(),
+                pnid,
+                one.into(),
+                empty.into(),
+                nl,
+                nl,
+                new_prev,
+                new_next,
+            ],
+        );
+    }
+    super::face_d1q::sync_face_after_dom_mutation(scope, global, node.into());
+    if was_connected && get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope))
+    {
+        invoke_custom_element_move_reactions(scope, global, node);
+    }
+    true
+}
+
+/// Spec-compliant `Document.prototype.adoptNode(node)` enforcing WebIDL `Node`
+/// checking, `NotSupportedError` for `Document`, `HierarchyRequestError` for
+/// `ShadowRoot`, and proper `Attr` detachment from `ownerElement`.
+unsafe extern "C" fn cb_doc_adopt_node_v2(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    if get_prop(scope, this, "nodeType").and_then(|v| v.int32_value(scope)) != Some(9) {
+        svg_throw_type(scope, "Illegal invocation");
+        return;
+    }
+    let Some(node) = req_dom_node_arg(scope, global, &args, 0, "Document", "adoptNode") else {
+        return;
+    };
+    let nt = get_prop(scope, node, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt == 9 {
+        svg_throw_dom(
+            scope,
+            "Failed to execute 'adoptNode' on 'Document': The node provided is of type 'DOCUMENT_NODE', which may not be adopted.",
+            "NotSupportedError",
+        );
+        return;
+    }
+    if nt == 11 && is_native_shadow_root(scope, global, node.into()) {
+        svg_throw_dom(
+            scope,
+            "Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted.",
+            "HierarchyRequestError",
+        );
+        return;
+    }
+    if nt == 2 {
+        // Attr node: preserve value, detach from ownerElement if attached, update ownerDocument.
+        let val_snap = get_prop(scope, node, "value").filter(|v| v.is_string());
+        if let Some(owner_el) = get_prop(scope, node, "ownerElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, owner_el, "removeAttributeNode", &[node.into()]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+        if let Some(slot_o) = call_global(scope, global, "__diting_liftSlot", &[node.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let nl: Local<v8::Value> = v8::null(scope).into();
+            set_prop(scope, slot_o, "ownerElement", nl);
+        }
+        if let Some(vs) = val_snap {
+            set_prop(scope, node, "_v", vs);
+        }
+        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, od, "set", &[node.into(), this.into()]);
+        }
+        rv.set(node.into());
+        return;
+    }
+    let out = super::face_d1q::adopt_node_impl(scope, global, this, node.into());
+    rv.set(out);
+}
+
+unsafe extern "C" fn cb_el_webkit_matches(info: *const FunctionCallbackInfo) {
+    super::domcore_elem_query_d2::el_matches_entry(info, "webkitMatchesSelector");
+}
+
+/// Late installer (called after `install_domcore` and `install_htmlelement_api`)
+/// installing spec-hardened `Document.prototype.adoptNode` and
+/// `Element.prototype.webkitMatchesSelector`.
+pub(crate) fn install_domcore_overrides(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    if let Some(dp) = get_prop(scope, global, "Document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(f) = make_native_fn(scope, cb_doc_adopt_node_v2, "adoptNode", 1, None) {
+            let k: Local<Name> = v8_str(scope, "adoptNode").into();
+            let _ = dp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
+        }
+    }
+    if let Some(ep) = get_prop(scope, global, "Element")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(f) = make_native_fn(
+            scope,
+            cb_el_webkit_matches,
+            "webkitMatchesSelector",
+            1,
+            None,
+        ) {
+            let k: Local<Name> = v8_str(scope, "webkitMatchesSelector").into();
+            let _ = ep.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
+        }
+    }
+    if let Some(fp) = get_prop(scope, global, "HTMLFormElement")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(f) = make_native_fn(
+            scope,
+            super::forms_act_d1i::cb_form_reset_v2,
+            "reset",
+            0,
+            None,
+        ) {
+            let k: Local<Name> = v8_str(scope, "reset").into();
+            let _ = fp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
+        }
+    }
+}
+
+/// Helper to check whether `obj` inherits from `Element.prototype` fast.
+#[allow(dead_code)]
+pub(crate) fn is_elem_proto_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    ep: Option<Local<'_, v8::Value>>,
+) -> bool {
+    ep.is_some_and(|p| has_proto_fast(scope, obj, p))
+}

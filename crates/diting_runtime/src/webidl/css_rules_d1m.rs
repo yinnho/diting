@@ -14,15 +14,19 @@
 //! - `globalThis.__cssParseRules` and `globalThis.__cssSetRules`
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::convert::{throw_dom_exception, throw_type_error};
+use super::convert::throw_dom_exception;
+use super::css_rules_keyframes_d1m::{
+    build_keyframe, css_rules_keyframes_external_refs, parse_import_layer_name_strict,
+    sync_keyframes_indices, validate_and_norm_key_text, validate_and_norm_selector_via_op,
+};
 use super::css_rules_parse_d1m::{
-    collapse_ws, cs_valid_decl_head, is_valid_selector_text, norm_condition, norm_key_text,
-    norm_selector, parse_at_head, parse_container_conditions, parse_import_href,
-    parse_import_layer_name, parse_import_media_text, parse_namespace, quote_urls, scan_css,
-    split_top, CssItem, CS_ORDER,
+    collapse_ws, cs_valid_decl_head, norm_condition, norm_selector, parse_at_head,
+    parse_container_conditions, parse_import_href, parse_import_media_text, parse_namespace,
+    quote_urls, scan_css, split_top, CssItem, CS_ORDER,
 };
 use super::css_rules_sheet_d1m::{
     cb_cs_get, cb_cs_set, cb_global_helper, cb_list_op, cb_media_list_op, cb_sheet_method,
+    sync_media_list_indices,
 };
 use super::finalize_window::RawCb;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
@@ -59,17 +63,19 @@ pub(super) fn unpack_op(packed: i32) -> i32 {
     packed & 0x7F
 }
 
-pub(crate) fn css_rules_d1m_external_refs() -> [RawCb; 9] {
+pub(crate) fn css_rules_d1m_external_refs() -> [RawCb; 10] {
+    let kf = css_rules_keyframes_external_refs();
     [
         cb_rule_get,
         cb_rule_set,
-        cb_rule_method,
         cb_cs_get,
         cb_cs_set,
         cb_sheet_method,
         cb_list_op,
         cb_media_list_op,
         cb_global_helper,
+        kf[0],
+        kf[1],
     ]
 }
 
@@ -129,7 +135,7 @@ pub(super) fn get_rec<'s>(
 
 pub(super) use super::blob_form_d1e::call_method;
 
-fn make_decl<'s>(
+pub(super) fn make_decl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     text: &str,
@@ -185,7 +191,13 @@ fn sync_rule_list_obj(
         let _ = o.delete_index(scope, j);
     }
     let lv = v8::Integer::new_from_unsigned(scope, new_len);
-    super::dom_shims_d1c::install_hidden_val(scope, rules.into(), "_rlSyncedLen", lv.into());
+    let lk = v8_str(scope, "_rlSyncedLen");
+    let _ = rules.define_own_property(
+        scope,
+        lk.into(),
+        lv.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
 }
 
 pub(super) fn sync_rule_list_wrapper(
@@ -231,7 +243,7 @@ pub(super) fn as_rule_list<'s>(
     o.into()
 }
 
-fn mk_rule<'s>(
+pub(super) fn mk_rule<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     slot: i32,
@@ -282,7 +294,8 @@ fn build_rule_rec<'s>(
         }
         let data = v8::Object::new(scope);
         let kind_v = v8_str(scope, "style");
-        let sel = norm_selector(&item.head);
+        let sel = validate_and_norm_selector_via_op(scope, global, &item.head)
+            .unwrap_or_else(|| norm_selector(&item.head));
         let sel_v = v8_str(scope, &sel);
         let kids = attach_list_item(scope, v8::Array::new(scope, 0), slot);
         set_prop(scope, data, "kind", kind_v.into());
@@ -523,37 +536,10 @@ fn build_rule_rec<'s>(
                 idx += 1;
             }
         }
+        sync_keyframes_indices(scope, r, kids);
         return Some(r);
     }
     None
-}
-
-fn build_keyframe<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    slot: i32,
-    item: &CssItem,
-    parent: Local<'s, v8::Value>,
-    sheet: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Object>> {
-    let data = v8::Object::new(scope);
-    let kv = v8_str(scope, "keyframe");
-    let kt = v8_str(scope, &norm_key_text(&item.head));
-    let decl_str = scan_css(&item.body)
-        .into_iter()
-        .filter(|y| !y.block)
-        .map(|y| y.head)
-        .collect::<Vec<_>>()
-        .join("; ");
-    set_prop(scope, data, "kind", kv.into());
-    set_prop(scope, data, "keyText", kt.into());
-    set_prop(scope, data, "parent", parent);
-    set_prop(scope, data, "sheet", sheet);
-    let r = mk_rule(scope, global, slot, "CSSKeyframeRule", data)?;
-    if let Some(st) = make_decl(scope, global, &decl_str, r) {
-        set_prop(scope, data, "style", st.into());
-    }
-    Some(r)
 }
 
 fn indent_lines(s: &str) -> String {
@@ -819,7 +805,12 @@ pub(super) fn notify_sheet_changed(scope: &mut v8::PinScope<'_, '_>, d: Local<v8
     }
 }
 
-fn make_media_list<'s>(
+pub(super) fn normalize_media_query(raw: &str) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.to_ascii_lowercase()
+}
+
+pub(super) fn make_media_list<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     slot: i32,
@@ -827,7 +818,7 @@ fn make_media_list<'s>(
 ) -> Local<'s, v8::Object> {
     let items_vec: Vec<String> = split_top(text, ',')
         .into_iter()
-        .map(|x| x.trim().to_string())
+        .map(|x| normalize_media_query(&x))
         .filter(|x| !x.is_empty())
         .collect();
     let arr = v8::Array::new(scope, items_vec.len() as i32);
@@ -847,6 +838,7 @@ fn make_media_list<'s>(
     if let Some(ml_wm) = get_wm(scope, global, slot, ST_MEDIALIST_WM) {
         wm_set(scope, ml_wm, obj.into(), arr.into());
     }
+    sync_media_list_indices(scope, obj, arr);
     obj
 }
 
@@ -936,14 +928,6 @@ pub(super) fn set_sheet_rules(
     sync_rule_list_wrapper(scope, global, slot, dst);
 }
 
-fn owner_ctor_name(scope: &mut v8::PinScope<'_, '_>, owner: Local<v8::Object>) -> String {
-    get_prop(scope, owner, "constructor")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| get_prop(scope, c, "name"))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "CSSGroupingRule".to_string())
-}
-
 // Rule getters (op in 0..24):
 //  0: type
 //  1: cssText
@@ -994,10 +978,40 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
                 return;
             }
         }
+        // Ensure `importRule.media` exists so `importRule.styleSheet.media` shares
+        // the exact same MediaList identity (`importRule.media === importRule.styleSheet.media`).
+        let shared_media = match get_prop(scope, d, "mediaObj")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            Some(mo) => mo,
+            None => {
+                let rest = get_prop(scope, d, "rest")
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let mt = parse_import_media_text(&rest);
+                let mo = make_media_list(scope, global, slot, &mt);
+                set_prop(scope, d, "mediaObj", mo.into());
+                mo
+            }
+        };
         if let Some(ctor) = get_prop(scope, global, "CSSStyleSheet")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
             if let Some(imp_sheet) = ctor.new_instance(scope, &[]) {
+                let fl = v8::Boolean::new(scope, false);
+                let ck = v8_str(scope, "_constructed");
+                let _ = imp_sheet.define_own_property(
+                    scope,
+                    ck.into(),
+                    fl.into(),
+                    v8::PropertyAttribute::DONT_ENUM,
+                );
+                super::cssom_sheets_d1h::set_sheet_media_internal(
+                    scope,
+                    global,
+                    imp_sheet,
+                    shared_media.into(),
+                );
                 if let Some(cs) =
                     call_global(scope, global, "__diting_liftSlot", &[imp_sheet.into()])
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1171,7 +1185,7 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
             let rest = get_prop(scope, d, "rest")
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            match parse_import_layer_name(&rest) {
+            match parse_import_layer_name_strict(&rest) {
                 Some(s) => rv.set(v8_str(scope, &s).into()),
                 None => rv.set(v8::null(scope).into()),
             }
@@ -1242,30 +1256,36 @@ pub(super) unsafe extern "C" fn cb_rule_set(info: *const FunctionCallbackInfo) {
     let raw = args.get(0).to_rust_string_lossy(scope);
     match op {
         1 => {
-            if is_valid_selector_text(&raw) {
-                let sv = v8_str(scope, &norm_selector(&raw));
+            if let Some(norm) = validate_and_norm_selector_via_op(scope, global, &raw) {
+                let sv = v8_str(scope, &norm);
                 set_prop(scope, d, "selector", sv.into());
                 notify_sheet_changed(scope, d);
             }
         }
         2 => {
-            let kv = v8_str(scope, &norm_key_text(&raw));
+            let Some(norm) = validate_and_norm_key_text(&raw) else {
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to set the 'keyText' property on 'CSSKeyframeRule': The key '{raw}' is invalid and cannot be parsed"
+                    ),
+                    "SyntaxError",
+                );
+                return;
+            };
+            let kv = v8_str(scope, &norm);
             set_prop(scope, d, "keyText", kv.into());
+            notify_sheet_changed(scope, d);
         }
         3 => {
             let nv = v8_str(scope, &raw);
             set_prop(scope, d, "name", nv.into());
+            notify_sheet_changed(scope, d);
         }
         _ => {}
     }
 }
 
-// Rule methods:
-// 0: Grouping/Style insertRule(text, index)
-// 1: Grouping/Style deleteRule(index)
-// 2: Keyframes appendRule(text)
-// 3: Keyframes deleteRule(sel)
-// 4: Keyframes findRule(sel)
 pub(super) fn detach_rule_tree(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1290,182 +1310,5 @@ pub(super) fn detach_rule_tree(
                 detach_rule_tree(scope, global, slot, child, depth + 1);
             }
         }
-    }
-}
-
-pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let slot = unpack_slot(packed);
-    let op = unpack_op(packed);
-    let global = scope.get_current_context().global(scope);
-    let owner = args.this();
-    let Some(d) = get_rec(scope, global, slot, owner.into()) else {
-        return;
-    };
-    let Some(kids) =
-        get_prop(scope, d, "children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-
-    match op {
-        0 => {
-            if args.length() < 1 {
-                let cname = owner_ctor_name(scope, owner);
-                throw_type_error(
-                    scope,
-                    &format!("Failed to execute 'insertRule' on '{cname}': 1 argument required, but only 0 present."),
-                );
-                return;
-            }
-            let Some(text_js) = args.get(0).to_string(scope) else {
-                return;
-            };
-            let idx = if args.get(1).is_undefined() {
-                0u32
-            } else {
-                let Some(v) = args.get(1).uint32_value(scope) else {
-                    return;
-                };
-                v
-            };
-            let len = kids.length();
-            if idx > len {
-                let cname = owner_ctor_name(scope, owner);
-                throw_dom_exception(
-                    scope,
-                    &format!(
-                        "Failed to execute 'insertRule' on '{cname}': The index provided ({idx}) is larger than the maximum index ({len})."
-                    ),
-                    "IndexSizeError",
-                );
-                return;
-            }
-            let text = text_js.to_rust_string_lossy(scope);
-            let items = scan_css(&text);
-            if items.len() != 1 {
-                let cname = owner_ctor_name(scope, owner);
-                throw_dom_exception(
-                    scope,
-                    &format!(
-                        "Failed to execute 'insertRule' on '{cname}': Failed to parse the rule '{text}'."
-                    ),
-                    "SyntaxError",
-                );
-                return;
-            }
-            let sheet = get_prop(scope, d, "sheet").unwrap_or_else(|| v8::null(scope).into());
-            let Some(r) = build_rule(scope, global, slot, &items[0], owner.into(), sheet) else {
-                let cname = owner_ctor_name(scope, owner);
-                throw_dom_exception(
-                    scope,
-                    &format!(
-                        "Failed to execute 'insertRule' on '{cname}': Failed to parse the rule '{text}'."
-                    ),
-                    "SyntaxError",
-                );
-                return;
-            };
-            let iv = v8::Integer::new_from_unsigned(scope, idx);
-            let zv = v8::Integer::new(scope, 0);
-            let _ = call_method(
-                scope,
-                kids.into(),
-                "splice",
-                &[iv.into(), zv.into(), r.into()],
-            );
-            sync_rule_list_wrapper(scope, global, slot, kids);
-            notify_sheet_changed(scope, d);
-            rv.set(iv.into());
-        }
-        1 => {
-            if args.length() < 1 {
-                let cname = owner_ctor_name(scope, owner);
-                throw_type_error(
-                    scope,
-                    &format!("Failed to execute 'deleteRule' on '{cname}': 1 argument required, but only 0 present."),
-                );
-                return;
-            }
-            let Some(idx) = args.get(0).uint32_value(scope) else {
-                return;
-            };
-            let len = kids.length();
-            if idx >= len {
-                let cname = owner_ctor_name(scope, owner);
-                let raw_idx = args.get(0).to_rust_string_lossy(scope);
-                let max = len as i64 - 1;
-                throw_dom_exception(
-                    scope,
-                    &format!(
-                        "Failed to execute 'deleteRule' on '{cname}': The index provided ({raw_idx}) is larger than the maximum index ({max})."
-                    ),
-                    "IndexSizeError",
-                );
-                return;
-            }
-            let removed = kids.get_index(scope, idx);
-            let iv = v8::Integer::new_from_unsigned(scope, idx);
-            let one = v8::Integer::new(scope, 1);
-            let _ = call_method(scope, kids.into(), "splice", &[iv.into(), one.into()]);
-            if let Some(r) = removed {
-                detach_rule_tree(scope, global, slot, r, 0);
-            }
-            sync_rule_list_wrapper(scope, global, slot, kids);
-            notify_sheet_changed(scope, d);
-        }
-        2 => {
-            let text = args.get(0).to_rust_string_lossy(scope);
-            let items = scan_css(&text);
-            if let Some(first) = items.first() {
-                if first.block {
-                    let sheet =
-                        get_prop(scope, d, "sheet").unwrap_or_else(|| v8::null(scope).into());
-                    if let Some(k) = build_keyframe(scope, global, slot, first, owner.into(), sheet)
-                    {
-                        let len = kids.length();
-                        kids.set_index(scope, len, k.into());
-                        sync_rule_list_wrapper(scope, global, slot, kids);
-                        notify_sheet_changed(scope, d);
-                    }
-                }
-            }
-        }
-        3 | 4 => {
-            let sel = norm_key_text(&args.get(0).to_rust_string_lossy(scope));
-            let mut found: Option<(u32, Local<v8::Value>)> = None;
-            for i in 0..kids.length() {
-                let Some(k) = kids.get_index(scope, i) else {
-                    continue;
-                };
-                if let Some(kd) = get_rec(scope, global, slot, k) {
-                    if get_prop(scope, kd, "keyText").map(|v| v.to_rust_string_lossy(scope))
-                        == Some(sel.clone())
-                    {
-                        found = Some((i, k));
-                        break;
-                    }
-                }
-            }
-            if op == 3 {
-                if let Some((i, _)) = found {
-                    let iv = v8::Integer::new_from_unsigned(scope, i);
-                    let one = v8::Integer::new(scope, 1);
-                    let _ = call_method(scope, kids.into(), "splice", &[iv.into(), one.into()]);
-                    sync_rule_list_wrapper(scope, global, slot, kids);
-                    notify_sheet_changed(scope, d);
-                }
-            } else if let Some((_, k)) = found {
-                rv.set(k);
-            } else {
-                rv.set(v8::null(scope).into());
-            }
-        }
-        _ => {}
     }
 }

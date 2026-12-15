@@ -144,7 +144,7 @@ pub(super) unsafe extern "C" fn cb_img_timer_data_blob(info: *const FunctionCall
     img_succeed(scope, global, img, st, &dj);
 }
 
-// ctx = [img, st, fullUrl, pageOrigin]
+// ctx = [img, st, fullUrl, pageOrigin, start_t, isCors, seq]
 pub(super) unsafe extern "C" fn cb_img_fetch_start(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -154,6 +154,18 @@ pub(super) unsafe extern "C" fn cb_img_fetch_start(info: *const FunctionCallback
     let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
+    let Some(img) = ctx
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(st) = ctx
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
     let Some(full_url) = ctx.get_index(scope, 2) else {
         return;
     };
@@ -161,10 +173,30 @@ pub(super) unsafe extern "C" fn cb_img_fetch_start(info: *const FunctionCallback
         return;
     };
     let global = scope.get_current_context().global(scope);
+    if let Some(check) = get_prop(scope, global, "__diting_checkElementCsp")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let kind_v = v8_str(scope, "img");
+        v8::tc_scope!(let tc, scope);
+        let allowed = check
+            .call(tc, global.into(), &[kind_v.into(), full_url])
+            .is_none_or(|v| v.boolean_value(tc));
+        if !allowed {
+            img_fail(tc, global, img, st);
+            rv.set(v8_str(tc, "__diting_csp_blocked").into());
+            return;
+        }
+    }
     let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
+    };
+    let co_attr = el_get_attr(scope, img, "crossorigin");
+    let (mode_str, cred_str) = match co_attr.as_deref() {
+        Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => ("cors", "include"),
+        Some(_) => ("cors", "same-origin"),
+        None => ("no-cors", "include"),
     };
     let get_s = v8_str(scope, "GET");
     let hdr_s = v8_str(
@@ -172,8 +204,8 @@ pub(super) unsafe extern "C" fn cb_img_fetch_start(info: *const FunctionCallback
         "{\"__diting_resource_type\":\"Image\",\"Sec-Fetch-Dest\":\"image\"}",
     );
     let empty_s = v8_str(scope, "");
-    let mode_s = v8_str(scope, "no-cors");
-    let cred_s = v8_str(scope, "include");
+    let mode_s = v8_str(scope, mode_str);
+    let cred_s = v8_str(scope, cred_str);
     let ref_s = v8_str(scope, "\0about:client");
     if let Some(p) = call_method(
         scope,
@@ -214,54 +246,85 @@ pub(super) unsafe extern "C" fn cb_img_fetch_ok(info: *const FunctionCallbackInf
     else {
         return;
     };
+    if let Some(raw_str) = args.get(0).to_string(scope) {
+        if raw_str.to_rust_string_lossy(scope) == "__diting_csp_blocked" {
+            return;
+        }
+    }
+    let req_seq = ctx
+        .get_index(scope, 6)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let cur_seq = get_num(scope, st, "_seq").unwrap_or(0.0);
+    if req_seq != 0.0 && cur_seq != req_seq {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let mut ok = false;
-    let mut status_code = 0i32;
     let mut body_b64 = String::new();
-    if let Some(raw_s) = args.get(0).to_string(scope) {
-        v8::tc_scope!(let tc, scope);
-        if let Some(parsed) =
-            v8::json::parse(tc, raw_s).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            status_code = get_prop(tc, parsed, "status")
-                .and_then(|v| v.int32_value(tc))
-                .unwrap_or(0);
-            ok = (200..=299).contains(&status_code);
-            body_b64 = get_prop(tc, parsed, "bodyBase64")
-                .and_then(|v| v.to_string(tc))
-                .map(|s| s.to_rust_string_lossy(tc))
+    let parsed_obj = args
+        .get(0)
+        .to_string(scope)
+        .and_then(|raw_s| {
+            v8::tc_scope!(let tc, scope);
+            v8::json::parse(tc, raw_s)
+        })
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let Some(parsed) = parsed_obj {
+        let status_code = get_prop(scope, parsed, "status")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        ok = (200..=299).contains(&status_code);
+        body_b64 = get_prop(scope, parsed, "bodyBase64")
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let is_cors = ctx
+            .get_index(scope, 5)
+            .is_some_and(|v| v.boolean_value(scope));
+        if !is_cors {
+            let page_origin = ctx
+                .get_index(scope, 3)
+                .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
+            let full_url_s = ctx
+                .get_index(scope, 2)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let is_cross = {
+                v8::tc_scope!(let tc, scope);
+                get_prop(tc, global, "URL")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                    .and_then(|uc| {
+                        let uv = v8_str(tc, &full_url_s);
+                        uc.new_instance(tc, &[uv.into()])
+                    })
+                    .and_then(|uo| get_prop(tc, uo, "origin"))
+                    .map(|v| v.to_rust_string_lossy(tc))
+                    .is_some_and(|o| !o.is_empty() && o != page_origin)
+            };
+            if is_cross {
+                set_bool(scope, parsed, "isOpaqueNoCors", true);
+            }
         }
     }
     if let Some(full_url_v) = ctx.get_index(scope, 2).filter(|v| v.is_string()) {
-        if let Some(perf) = get_prop(scope, global, "performance")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let start_t = ctx
-                .get_index(scope, 4)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let end_t = call_method(scope, perf, "now", &[])
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(start_t);
-            let rec = v8::Object::new(scope);
-            set_prop(scope, rec, "name", full_url_v);
-            let stv = v8::Number::new(scope, start_t);
-            set_prop(scope, rec, "startTime", stv.into());
-            let durv = v8::Number::new(scope, (end_t - start_t).max(0.0));
-            set_prop(scope, rec, "duration", durv.into());
-            let init_s = v8_str(scope, "img");
-            set_prop(scope, rec, "initiatorType", init_s.into());
-            let sz = ((body_b64.len() * 3) / 4) as f64;
-            let szv = v8::Number::new(scope, sz);
-            set_prop(scope, rec, "transferSize", szv.into());
-            set_prop(scope, rec, "encodedBodySize", szv.into());
-            set_prop(scope, rec, "decodedBodySize", szv.into());
-            let stsv = v8::Integer::new(scope, status_code);
-            set_prop(scope, rec, "responseStatus", stsv.into());
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, perf, "_recordResource", &[rec.into()]);
-        }
+        let start_t = ctx
+            .get_index(scope, 4)
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let stv = v8::Number::new(scope, start_t);
+        let init_v = v8_str(scope, "img");
+        let parsed_v: Local<v8::Value> = parsed_obj
+            .map(|p| p.into())
+            .unwrap_or_else(|| v8::null(scope).into());
+        v8::tc_scope!(let tc, scope);
+        let _ = call_global(
+            tc,
+            global,
+            "__recordFetchTiming",
+            &[stv.into(), full_url_v, init_v.into(), parsed_v],
+        );
     }
     if ok {
         let dj = dims_from_b64(scope, global, &body_b64);
@@ -367,7 +430,11 @@ pub(super) unsafe extern "C" fn cb_img_st_load(info: *const FunctionCallbackInfo
             .unwrap_or_default()
     };
 
-    let ctx = v8::Array::new(scope, 5);
+    let next_seq = get_num(scope, st, "_seq").unwrap_or(0.0) + 1.0;
+    set_num(scope, st, "_seq", next_seq);
+    let is_cors = el_get_attr(scope, img, "crossorigin").is_some();
+
+    let ctx = v8::Array::new(scope, 7);
     ctx.set_index(scope, 0, img.into());
     ctx.set_index(scope, 1, st.into());
     let fuv = v8_str(scope, &full_url);
@@ -380,6 +447,8 @@ pub(super) unsafe extern "C" fn cb_img_st_load(info: *const FunctionCallbackInfo
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
     ctx.set_index(scope, 4, v8::Number::new(scope, start_t).into());
+    ctx.set_index(scope, 5, v8::Boolean::new(scope, is_cors).into());
+    ctx.set_index(scope, 6, v8::Number::new(scope, next_seq).into());
 
     let Some(res0) = v8::PromiseResolver::new(scope) else {
         return;

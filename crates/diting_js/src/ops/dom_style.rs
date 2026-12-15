@@ -6,24 +6,27 @@ use std::collections::HashMap;
 #[cfg(not(feature = "screenshot"))]
 use diting_dom::DomTree;
 #[cfg(feature = "screenshot")]
-use diting_dom::{DomTree, NodeData, NodeId};
+use diting_dom::{DomTree, NodeId};
 
 #[cfg(feature = "screenshot")]
-use super::cssom_value::{self, cb_inline_for, computed_style_value};
+use super::cssom_value;
 #[cfg(feature = "screenshot")]
 use super::dom::parse_nid;
 use super::dom::DomCmd;
 #[cfg(feature = "screenshot")]
+use super::dom_style_snap::{computed_style_snapshot_json, inner_text_style_json};
+#[cfg(feature = "screenshot")]
+pub(super) use super::hit_test::hit_test_point_impl;
+#[cfg(feature = "screenshot")]
 use super::layout_run::{
-    ensure_layout_run, ensure_layout_run_needed, ensure_styles_needed, flat_parent,
-    iframe_layout_run, is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed,
-    parse_iframe_viewport, sticky_shifts,
+    ensure_layout_run, iframe_layout_run, is_element_scroller, is_in_viewport_fixed_subtree,
+    is_viewport_fixed, parse_iframe_viewport, sticky_shifts,
 };
 use super::text_geom;
 use super::JsState;
 
 #[cfg(feature = "screenshot")]
-fn border_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
+pub(super) fn border_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
     if style.border_style.is_none() {
         return [0.0; 4];
     }
@@ -103,95 +106,6 @@ pub(super) fn is_non_replaced_inline(
 }
 
 #[cfg(feature = "screenshot")]
-#[allow(clippy::too_many_arguments)]
-fn hit_point_clipped_by_ancestors(
-    dom: &DomTree,
-    rects: &HashMap<NodeId, [f32; 4]>,
-    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
-    shifts: &HashMap<NodeId, [f32; 2]>,
-    doc_el: Option<NodeId>,
-    doc_body: Option<NodeId>,
-    sx: f32,
-    sy: f32,
-    x: f32,
-    y: f32,
-    nid: NodeId,
-) -> bool {
-    use diting_css::{Overflow, PositionMode};
-    let mut need_transform_cb = false;
-    let mut need_positioned = false;
-    if let Some(st) = styles.get(&nid) {
-        match st.position {
-            Some(PositionMode::Fixed) => need_transform_cb = true,
-            Some(PositionMode::Absolute) => need_positioned = true,
-            _ => {}
-        }
-    }
-    let mut cur = flat_parent(dom, nid);
-    while let Some(anc) = cur {
-        if anc == dom.document() || Some(anc) == doc_el {
-            break;
-        }
-        let Some(ast) = styles.get(&anc) else {
-            cur = flat_parent(dom, anc);
-            continue;
-        };
-        let is_xf_cb = ast.effective_transform().is_some()
-            || ast.filter.is_some()
-            || ast.perspective.is_some();
-        let is_pos_cb = is_xf_cb || !matches!(ast.position, None | Some(PositionMode::Static));
-        if need_transform_cb && !is_xf_cb {
-            cur = flat_parent(dom, anc);
-            continue;
-        }
-        if need_positioned && !is_pos_cb {
-            cur = flat_parent(dom, anc);
-            continue;
-        }
-        need_transform_cb = false;
-        need_positioned = false;
-        match ast.position {
-            Some(PositionMode::Fixed) => need_transform_cb = true,
-            Some(PositionMode::Absolute) => need_positioned = true,
-            _ => {}
-        }
-        let body_prop = Some(anc) == doc_body
-            && diting_layout::body_overflow_propagates(dom, styles, anc, |id| {
-                rects.contains_key(&id)
-            });
-        if !body_prop && ast.clips_descendants() {
-            if let Some(&[ax, ay, aw, ah]) = rects.get(&anc) {
-                let (anc_sx, anc_sy) = if is_in_viewport_fixed_subtree(dom, styles, anc) {
-                    (0.0, 0.0)
-                } else {
-                    (sx, sy)
-                };
-                let ash = shifts.get(&anc).copied().unwrap_or([0.0, 0.0]);
-                let [bt, br, bb, bl] = border_sides_px(ast);
-                let u = ast.used_scrollbar.unwrap_or_default();
-                let cx0 = ax + ash[0] - anc_sx + bl + u.left;
-                let cx1 = (ax + ash[0] - anc_sx + aw - br - u.right).max(cx0);
-                let cy0 = ay + ash[1] - anc_sy + bt + u.top;
-                let cy1 = (ay + ash[1] - anc_sy + ah - bb - u.bottom).max(cy0);
-                let (ox, oy) = ast.resolved_overflow();
-                if ox != Overflow::Visible && (x < cx0 || x >= cx1) {
-                    return true;
-                }
-                if oy != Overflow::Visible && (y < cy0 || y >= cy1) {
-                    return true;
-                }
-            }
-        }
-        cur = flat_parent(dom, anc);
-    }
-    false
-}
-
-/// Native Rust hit-test over the cached layout run (`rects` + `sticky_shifts` +
-/// `local_geom` transform inverse check + `paint_order` ranking). Replaces the
-/// JS-side full-DOM `querySelectorAll('*')` + N×`getBoundingClientRect()` loop
-/// that caused multi-second stalls on heavy SPAs running grid white-screen probes.
-#[cfg(feature = "screenshot")]
 fn fmt_f32_array(vals: &[f32]) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(vals.len() * 8 + 2);
@@ -204,104 +118,6 @@ fn fmt_f32_array(vals: &[f32]) -> String {
     }
     s.push(']');
     s
-}
-
-#[cfg(feature = "screenshot")]
-pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -> Option<Vec<i32>> {
-    if !x.is_finite() || !y.is_finite() {
-        return Some(Vec::new());
-    }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
-    let (sx, sy) = gs.scroll_offset;
-    let shifts = sticky_shifts(gs, dom);
-    let doc_el = dom.children(dom.document()).into_iter().find(|id| {
-        dom.with_node(*id, |n| n.as_element().is_some())
-            .unwrap_or(false)
-    });
-    let doc_body = doc_el.and_then(|html| {
-        dom.children(html).into_iter().find(|id| {
-            dom.with_node(*id, |n| match &n.data {
-                NodeData::Element { name, .. } => {
-                    name.ns == diting_html5ever::ns!(html)
-                        && (name.local.as_str() == "body" || name.local.as_str() == "frameset")
-                }
-                _ => false,
-            })
-            .unwrap_or(false)
-        })
-    });
-    let guard = gs.layout_cache.borrow();
-    let (_, (rects, order, styles, _, local_geom, _, _)) =
-        guard.as_ref().filter(|(e, _)| *e == epoch)?;
-    let mut cands: Vec<NodeId> = Vec::new();
-    for (&nid, &[rx, ry, rw, rh]) in rects.iter() {
-        if Some(nid) == doc_el || Some(nid) == doc_body {
-            continue;
-        }
-        if rw == 0.0 || rh == 0.0 {
-            continue;
-        }
-        if styles.get(&nid).is_some_and(|s| {
-            s.pointer_events_none
-                || matches!(
-                    s.visibility,
-                    Some(diting_css::Visibility::Hidden | diting_css::Visibility::Collapse)
-                )
-        }) {
-            continue;
-        }
-        let (eff_sx, eff_sy) = if is_in_viewport_fixed_subtree(dom, styles, nid) {
-            (0.0, 0.0)
-        } else {
-            (sx, sy)
-        };
-        let gx = x + eff_sx;
-        let gy = y + eff_sy;
-        let sh = shifts.get(&nid).copied().unwrap_or([0.0, 0.0]);
-        let left = rx + sh[0] - eff_sx;
-        let top = ry + sh[1] - eff_sy;
-        if !(x >= left && x < left + rw && y >= top && y < top + rh) {
-            continue;
-        }
-        if let Some(([lx0, ly0, lw, lh], [a, b, c, d, e, f])) = local_geom.get(&nid).copied() {
-            if b != 0.0 || c != 0.0 {
-                let det = a * d - b * c;
-                if det != 0.0 {
-                    let tx = e + sh[0];
-                    let ty = f + sh[1];
-                    let lx = (d * (gx - tx) - c * (gy - ty)) / det;
-                    let ly = (a * (gy - ty) - b * (gx - tx)) / det;
-                    if !(lx >= lx0 && lx < lx0 + lw && ly >= ly0 && ly < ly0 + lh) {
-                        continue;
-                    }
-                }
-            }
-        }
-        if hit_point_clipped_by_ancestors(
-            dom, rects, styles, &shifts, doc_el, doc_body, sx, sy, x, y, nid,
-        ) {
-            continue;
-        }
-        cands.push(nid);
-    }
-    if cands.len() > 1 {
-        let rank_of = |nid: NodeId| -> i32 {
-            let mut cur = Some(nid);
-            while let Some(id) = cur {
-                if let Some(pos) = order.iter().position(|&o| o == id) {
-                    return pos as i32;
-                }
-                cur = flat_parent(dom, id);
-            }
-            -1
-        };
-        let mut ranked: Vec<(i32, NodeId)> =
-            cands.into_iter().map(|id| (rank_of(id), id)).collect();
-        ranked.sort_by(|(ra, a), (rb, b)| rb.cmp(ra).then_with(|| b.raw().cmp(&a.raw())));
-        return Some(ranked.into_iter().map(|(_, id)| id.raw() as i32).collect());
-    }
-    Some(cands.into_iter().map(|id| id.raw() as i32).collect())
 }
 
 /// `op_dom` family: external stylesheets, resource timings, CSS rule parsing.
@@ -861,6 +677,15 @@ pub(crate) fn dom_cmd_geometry(
             let sh = unscrolled_shift(nid);
             let (lx, ly) = (bx + sh[0], by + sh[1]);
             let style = run.2.get(&nid);
+            let zoom = style
+                .map(|s| s.zoom_accum)
+                .filter(|z| z.is_finite() && *z > 0.0)
+                .unwrap_or(1.0);
+            let inv_z = if (zoom - 1.0).abs() > 1e-6 {
+                1.0 / zoom
+            } else {
+                1.0
+            };
             let (ct, cl, cw, ch) = match style {
                 Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
                 Some(st) => {
@@ -871,13 +696,18 @@ pub(crate) fn dom_cmd_geometry(
                         .used_scrollbar
                         .map_or([0.0; 4], |u| [u.top, u.right, u.bottom, u.left]);
                     (
-                        (bt + ut).round() as i32,
-                        (bl + ul).round() as i32,
-                        (bw - bl - br - ul - ur).max(0.0).round() as i32,
-                        (bh - bt - bb - ut - ub).max(0.0).round() as i32,
+                        ((bt + ut) * inv_z).round() as i32,
+                        ((bl + ul) * inv_z).round() as i32,
+                        ((bw - bl - br - ul - ur).max(0.0) * inv_z).round() as i32,
+                        ((bh - bt - bb - ut - ub).max(0.0) * inv_z).round() as i32,
                     )
                 }
-                None => (0, 0, bw.max(0.0).round() as i32, bh.max(0.0).round() as i32),
+                None => (
+                    0,
+                    0,
+                    (bw.max(0.0) * inv_z).round() as i32,
+                    (bh.max(0.0) * inv_z).round() as i32,
+                ),
             };
             let mut ox = 0.0f32;
             let mut oy = 0.0f32;
@@ -911,8 +741,8 @@ pub(crate) fn dom_cmd_geometry(
                     }
                 }
             }
-            let ot = (ly - oy).round() as i32;
-            let ol = (lx - ox).round() as i32;
+            let ot = ((ly - oy) * inv_z).round() as i32;
+            let ol = ((lx - ox) * inv_z).round() as i32;
             format!("[{ct},{cl},{cw},{ch},{ot},{ol}]")
         }
         _ => return Err((arg1, arg2)),
@@ -1195,162 +1025,7 @@ pub(crate) fn dom_cmd_scroll_style(
                 Some(id) => id,
                 None => return Ok("null".into()),
             };
-            // Pseudo-element face (batch 102): arg2 routes to the host's
-            // cascaded ::before/::after styles. The JS wrapper validates the
-            // argument (TypeError for anything not `::name` or a legacy
-            // single-colon form), so anything non-empty reaching here answers
-            // either a pseudo cascade or — for pseudos with no matching rule
-            // and for `::name` forms the engine doesn't model — an
-            // initial-value table, matching Chrome's no-throw posture.
-            let pseudo_kind = match arg2.trim().to_ascii_lowercase().as_str() {
-                "" => 0u8,
-                "::before" | ":before" => 1,
-                "::after" | ":after" => 2,
-                _ => 3,
-            };
-            let cssom_tag = dom
-                .with_node(nid, |n| {
-                    n.as_element()
-                        .map(|e| e.local.as_str().to_ascii_lowercase())
-                })
-                .flatten();
-            let epoch = dom.layout_epoch();
-            ensure_layout_run_needed(gs, dom, epoch, Some(nid));
-            let viewport = gs.viewport;
-            let style_and_cb = if gs.layout_policy.uses_real_layout() {
-                gs.layout_cache.borrow().as_ref().and_then(|(e, r)| {
-                    if *e != epoch {
-                        return None;
-                    }
-                    let (rects, _, styles, _, local_geom, _, _) = r;
-                    let style = styles.get(&nid).cloned();
-                    // #242: percentage padding/margin resolves to used px against
-                    // the containing block — Chrome's gCS posture. Pseudos share
-                    // the host's containing block.
-                    let cb = cb_inline_for(dom, rects, styles, nid, 8);
-                    let cb_block = cssom_value::content_block_for(dom, rects, styles, nid, 8);
-                    let sticky_port =
-                        super::layout_run::sticky_scrollport(dom, rects, styles, nid, viewport);
-                    let origin_box = local_geom.get(&nid).map(|(b, _)| (b[2], b[3]));
-                    let placed = match (
-                        local_geom.get(&nid).map(|(b, _)| *b),
-                        cssom_value::cb_pad_box(dom, rects, styles, nid, viewport),
-                    ) {
-                        (Some(border), Some(cb_box)) => {
-                            Some(cssom_value::PlacedBox { border, cb: cb_box })
-                        }
-                        _ => None,
-                    };
-                    style.map(|s| (s, cb, cb_block, origin_box, placed, sticky_port))
-                })
-            } else {
-                // Mock keeps the cascade and skips the box tree, so there is
-                // no containing-block width to resolve percentages against.
-                gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
-                    if *e != epoch {
-                        return None;
-                    }
-                    styles
-                        .get(&nid)
-                        .cloned()
-                        .map(|s| (s, None, None, None, None, viewport))
-                })
-            };
-            match style_and_cb {
-                Some((s, cb, cb_block, origin_box, placed, sticky_port)) => {
-                    // The pseudo cascade lives on the host's ComputedStyle;
-                    // a pseudo with no rule serializes the initial-value
-                    // table rather than an empty declaration.
-                    let pseudo_style = match pseudo_kind {
-                        1 => s.pseudos.as_ref().and_then(|p| p.before.as_ref()).cloned(),
-                        2 => s.pseudos.as_ref().and_then(|p| p.after.as_ref()).cloned(),
-                        _ => None,
-                    };
-                    let (target, tag) = match pseudo_style {
-                        Some(ps) => (ps, None),
-                        None if pseudo_kind == 0 => (s, cssom_tag),
-                        None => (diting_css::ComputedStyle::default(), None),
-                    };
-                    let mut obj = serde_json::Map::with_capacity(
-                        cssom_value::COMPUTED_STYLE_PROPS.len() + target.custom.len(),
-                    );
-                    for prop in cssom_value::COMPUTED_STYLE_PROPS {
-                        if let Some(v) = computed_style_value(&target, prop, tag.as_deref(), cb) {
-                            obj.insert((*prop).to_string(), serde_json::Value::String(v));
-                        }
-                    }
-                    // Custom properties ride the same snapshot (case-sensitive
-                    // keys — the JS lookup skips its kebab-lowercase step for
-                    // `--` names): getComputedStyle(el).getPropertyValue('--x').
-                    for (k, v) in target.custom.iter() {
-                        obj.insert(k.clone(), serde_json::Value::String(v.clone()));
-                    }
-                    for (k, v) in diting_css::props::missing_initials(&target.custom) {
-                        obj.insert(k, serde_json::Value::String(v));
-                    }
-                    if pseudo_kind == 0 && (target.zoom_accum - 1.0).abs() > 1e-6 {
-                        obj.insert(
-                            "_zoom_accum".to_string(),
-                            serde_json::Value::String(target.zoom_accum.to_string()),
-                        );
-                    }
-                    // Insets and a resolved transform-origin. Pseudos have no
-                    // box of their own, so they keep the specified spelling.
-                    if pseudo_kind == 0 {
-                        let used = cssom_value::used_geometry(
-                            &target,
-                            cb,
-                            cb_block,
-                            origin_box,
-                            placed.as_ref(),
-                            sticky_port,
-                        );
-                        if let Some(origin) = used.transform_origin {
-                            obj.insert(
-                                "transform-origin".to_string(),
-                                serde_json::Value::String(origin),
-                            );
-                        }
-                        for (name, value) in [
-                            ("left", used.left),
-                            ("top", used.top),
-                            ("right", used.right),
-                            ("bottom", used.bottom),
-                        ] {
-                            obj.insert(name.to_string(), serde_json::Value::String(value));
-                        }
-                        // A grid container's template rows/columns resolve to
-                        // the used track list. A block keeps the specified
-                        // spelling (`repeat()`, `1fr`), and so does
-                        // `display: none`, which never becomes a grid box.
-                        if target.display == Some(diting_css::Display::Grid) {
-                            let tracks =
-                                gs.geometry_cache
-                                    .borrow()
-                                    .as_ref()
-                                    .and_then(|(e, solved, _)| {
-                                        if *e == epoch {
-                                            solved.used_grid_templates(nid)
-                                        } else {
-                                            None
-                                        }
-                                    });
-                            if let Some((rows, cols)) = tracks {
-                                obj.insert(
-                                    "grid-template-rows".to_string(),
-                                    serde_json::Value::String(rows),
-                                );
-                                obj.insert(
-                                    "grid-template-columns".to_string(),
-                                    serde_json::Value::String(cols),
-                                );
-                            }
-                        }
-                    }
-                    serde_json::Value::Object(obj).to_string()
-                }
-                None => "null".into(),
-            }
+            computed_style_snapshot_json(gs, dom, nid, &arg2)
         }
         #[cfg(not(feature = "screenshot"))]
         "computed_style" => "null".into(),
@@ -1380,49 +1055,6 @@ pub(crate) fn dom_cmd_scroll_style(
         "iframe_host_geom" | "client_offset_geom" | "scrollbar_hit" => "null".into(),
         _ => return Err((arg1, arg2)),
     })
-}
-
-/// display / white-space / text-transform for one element, as a small
-/// JSON object. `null` when the style cache has no row for it (the JS
-/// walk then uses the tag defaults). Containing-block size is unused:
-/// none of these three properties resolve a percentage.
-#[cfg(feature = "screenshot")]
-fn inner_text_style_json(gs: &JsState, dom: &DomTree, nid: diting_dom::NodeId) -> String {
-    let cssom_tag = dom
-        .with_node(nid, |n| {
-            n.as_element()
-                .map(|e| e.local.as_str().to_ascii_lowercase())
-        })
-        .flatten();
-    let epoch = dom.layout_epoch();
-    ensure_styles_needed(gs, dom, epoch, Some(nid));
-    let style =
-        gs.layout_cache
-            .borrow()
-            .as_ref()
-            .and_then(|(e, run)| (*e == epoch).then(|| run.2.get(&nid).cloned()).flatten())
-            .or_else(|| {
-                gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
-                    (*e == epoch).then(|| styles.get(&nid).cloned()).flatten()
-                })
-            });
-    let Some(style) = style else {
-        return "null".into();
-    };
-    let live_inline = gs.layout_burst_borrowed.get();
-    let mut obj = serde_json::Map::with_capacity(3);
-    for prop in ["display", "white-space", "text-transform"] {
-        if prop == "display" && live_inline {
-            if let Some(d) = super::mock_box::inline_display_override(dom, nid) {
-                obj.insert("display".to_string(), serde_json::Value::String(d));
-                continue;
-            }
-        }
-        if let Some(v) = computed_style_value(&style, prop, cssom_tag.as_deref(), None) {
-            obj.insert((*prop).to_string(), serde_json::Value::String(v));
-        }
-    }
-    serde_json::Value::Object(obj).to_string()
 }
 
 /// Inline style string as an effective property map (lowercased names,

@@ -452,14 +452,20 @@ unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInf
     if argc == 0 {
         return;
     }
+    let global = scope.get_current_context().global(scope);
     let mut raw_urls = Vec::with_capacity(argc as usize);
     for i in 0..argc {
-        let Some(js_s) = args.get(i).to_string(scope) else {
+        let Some((js_s, _)) = super::trusted_types_d2::get_trusted_type_compliant_string(
+            scope,
+            global,
+            2,
+            args.get(i),
+            "WorkerGlobalScope importScripts",
+        ) else {
             return;
         };
         raw_urls.push(js_s.to_rust_string_lossy(scope));
     }
-    let global = scope.get_current_context().global(scope);
     let mut targets: Vec<(String, String, Option<Option<String>>)> =
         Vec::with_capacity(raw_urls.len());
     for raw in raw_urls {
@@ -537,6 +543,18 @@ unsafe extern "C" fn cb_threaded_import_scripts(info: *const FunctionCallbackInf
             );
             return;
         };
+        if final_url != resolved
+            && !check_worker_csp_rust(scope, global, "script-elem:redirect", &final_url)
+        {
+            throw_worker_dom_exception_at_callsite(
+                scope,
+                &format!(
+                    "Failed to execute 'importScripts' on 'WorkerGlobalScope': Refused to load the redirected script '{final_url}' because it violates Content Security Policy."
+                ),
+                "NetworkError",
+            );
+            return;
+        }
         let low_final = final_url.to_ascii_lowercase();
         if low_final.starts_with("http:") || low_final.starts_with("https:") {
             if let Some(perf) = get_prop(scope, global, "performance")
@@ -764,57 +782,6 @@ pub fn report_dedicated_worker_exception(
                 colno: nc,
             });
         });
-    }
-}
-
-fn install_worker_string_timer_support(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-) {
-    let Some(fc) =
-        get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let src = r#"
-        const origST = globalThis.setTimeout;
-        const origSI = globalThis.setInterval;
-        const globalEval = globalThis.eval;
-        if (typeof origST === 'function') {
-            globalThis.setTimeout = function setTimeout(handler, timeout) {
-                if (arguments.length < 1) {
-                    throw new TypeError("Failed to execute 'setTimeout' on 'WorkerGlobalScope': 1 argument required, but only 0 present.");
-                }
-                if (typeof handler === 'function') {
-                    return origST.apply(globalThis, arguments);
-                }
-                const code = String(handler);
-                return origST.call(globalThis, function () {
-                    globalEval(code);
-                }, timeout);
-            };
-        }
-        if (typeof origSI === 'function') {
-            globalThis.setInterval = function setInterval(handler, timeout) {
-                if (arguments.length < 1) {
-                    throw new TypeError("Failed to execute 'setInterval' on 'WorkerGlobalScope': 1 argument required, but only 0 present.");
-                }
-                if (typeof handler === 'function') {
-                    return origSI.apply(globalThis, arguments);
-                }
-                const code = String(handler);
-                return origSI.call(globalThis, function () {
-                    globalEval(code);
-                }, timeout);
-            };
-        }
-    "#;
-    let body = v8_str(scope, src);
-    if let Some(f) = fc
-        .new_instance(scope, &[body.into()])
-        .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-    {
-        let _ = f.call(scope, global.into(), &[]);
     }
 }
 
@@ -1193,7 +1160,14 @@ pub fn dress_dedicated_worker_global_scope(
     install_worker_csp_checker(scope, global, global, global, None);
     attach_worker_network_wrappers(scope, global, global, &init.wid, Some(global));
     attach_worker_extra_surface(scope, global, global, "dedicated", &resolved_origin);
-    install_worker_string_timer_support(scope, global);
+    super::worker_csp_d1m::install_worker_csp_and_timers(
+        scope,
+        global,
+        init.resp_csp.as_deref().unwrap_or(""),
+        init.resp_csp_report_only.as_deref().unwrap_or(""),
+        init.resp_reporting_endpoints.as_deref().unwrap_or(""),
+        init.resp_report_to.as_deref().unwrap_or(""),
+    );
 
     if let Some(err_fn) = make_native_fn(
         scope,

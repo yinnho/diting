@@ -75,6 +75,49 @@ pub(super) fn is_instance_of_ctor(
 // event_hooks.js
 // =========================================================================
 
+fn doc_is_fully_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> bool {
+    if get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(doc.into())) {
+        return true;
+    }
+    if let Some(el) =
+        get_prop(scope, doc, "_iframeEl").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    }
+    get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined())
+}
+
+fn iframe_win_for_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let nt = get_prop(scope, target, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let doc = if nt == 9 {
+        target
+    } else if nt > 0 {
+        get_prop(scope, target, "ownerDocument")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?
+    } else {
+        return None;
+    };
+    if get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(doc.into())) {
+        return None;
+    }
+    let el =
+        get_prop(scope, doc, "_iframeEl").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        return None;
+    }
+    get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
 fn is_handler_slot(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -645,7 +688,7 @@ unsafe extern "C" fn cb_eh_parent(info: *const FunctionCallbackInfo) {
     if get_prop(scope, tobj, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9)
         && get_prop(scope, tobj, "_iframeEl").is_some_and(|v| !v.is_undefined())
     {
-        if !is_load {
+        if !is_load && doc_is_fully_active(scope, global, tobj) {
             if let Some(el) = get_prop(scope, tobj, "_iframeEl")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -689,10 +732,19 @@ unsafe extern "C" fn cb_eh_handler(info: *const FunctionCallbackInfo) {
     let ev_type = get_prop(scope, ev, "type")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let key = format!("on{ev_type}");
-    if DEAD_HANDLERS.contains(&key.as_str()) {
-        return;
-    }
+    let key = match ev_type.as_str() {
+        "webkitAnimationEnd" => "onwebkitanimationend".to_string(),
+        "webkitAnimationIteration" => "onwebkitanimationiteration".to_string(),
+        "webkitAnimationStart" => "onwebkitanimationstart".to_string(),
+        "webkitTransitionEnd" => "onwebkittransitionend".to_string(),
+        _ => {
+            let k = format!("on{ev_type}");
+            if DEAD_HANDLERS.contains(&k.as_str()) {
+                return;
+            }
+            k
+        }
+    };
     if target.strict_equals(global.into()) {
         if ev_type == "error" {
             return;
@@ -747,14 +799,19 @@ unsafe extern "C" fn cb_eh_handler(info: *const FunctionCallbackInfo) {
             }
         }
         if get_prop(scope, target, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
-            if let Some(inline) = call_global(
-                scope,
-                global,
-                "__diting_resolveInlineHandler",
-                &[target.into(), ks.into()],
-            ) {
-                if inline.is_function() {
-                    rv.set(inline);
+            let active_doc = get_prop(scope, target, "ownerDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_none_or(|od| doc_is_fully_active(scope, global, od));
+            if active_doc {
+                if let Some(inline) = call_global(
+                    scope,
+                    global,
+                    "__diting_resolveInlineHandler",
+                    &[target.into(), ks.into()],
+                ) {
+                    if inline.is_function() {
+                        rv.set(inline);
+                    }
                 }
             }
         }
@@ -800,6 +857,22 @@ unsafe extern "C" fn cb_eh_origin(info: *const FunctionCallbackInfo) {
             }
         }
         return;
+    }
+    if let Some(iwin) = iframe_win_for_target(scope, global, target) {
+        let sk_s = v8_str(scope, "diting#iframe-ev-stack");
+        let sk = v8::Private::for_api(scope, Some(sk_s));
+        let stack = iwin
+            .get_private(scope, sk)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .unwrap_or_else(|| {
+                let a = v8::Array::new(scope, 0);
+                let _ = iwin.set_private(scope, sk, a.into());
+                a
+            });
+        let prev = get_prop(scope, iwin, "event").unwrap_or_else(|| v8::undefined(scope).into());
+        let len = stack.length();
+        stack.set_index(scope, len, prev);
+        set_prop(scope, iwin, "event", ev.into());
     }
     let is_node = read_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 0))
@@ -920,6 +993,25 @@ unsafe extern "C" fn cb_eh_act_post(info: *const FunctionCallbackInfo) {
     let Ok(ev) = Local::<v8::Object>::try_from(args.get(1)) else {
         return;
     };
+    if let Ok(tobj) = Local::<v8::Object>::try_from(target) {
+        if let Some(iwin) = iframe_win_for_target(scope, global, tobj) {
+            let sk_s = v8_str(scope, "diting#iframe-ev-stack");
+            let sk = v8::Private::for_api(scope, Some(sk_s));
+            if let Some(stack) = iwin
+                .get_private(scope, sk)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                let len = stack.length();
+                if len > 0 {
+                    let prev = stack
+                        .get_index(scope, len - 1)
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let _ = call_method(scope, stack.into(), "pop", &[]);
+                    set_prop(scope, iwin, "event", prev);
+                }
+            }
+        }
+    }
     let flip = args.get(2);
     let dp = get_prop(scope, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(scope));
     if flip.boolean_value(scope) {

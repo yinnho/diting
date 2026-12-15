@@ -4,13 +4,41 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::css_rules_d1m::{
-    alloc_slot, as_rule_list, build_rule, call_method, cb_rule_get, cb_rule_method, cb_rule_set,
-    detach_rule_tree, get_rec, get_wm, mk_fn, notify_sheet_changed, pack_data, parse_rule_list,
-    set_sheet_rules, sync_rule_list_wrapper, unpack_op, unpack_slot, wm_get, ST_MEDIALIST_WM,
-    ST_RULELIST_REV_WM, ST_RULELIST_WM, ST_RULES_WM,
+    alloc_slot, as_rule_list, build_rule, call_method, cb_rule_get, cb_rule_set, detach_rule_tree,
+    get_rec, get_wm, make_media_list, mk_fn, normalize_media_query, notify_sheet_changed,
+    pack_data, parse_rule_list, set_sheet_rules, sync_rule_list_wrapper, unpack_op, unpack_slot,
+    wm_get, ST_MEDIALIST_WM, ST_RULELIST_REV_WM, ST_RULELIST_WM, ST_RULES_WM,
 };
+use super::css_rules_keyframes_d1m::{cb_kf_length_get, cb_rule_method};
 use super::css_rules_parse_d1m::{cs_validate_descriptor, is_cs_ident, scan_css, split_top};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+pub(super) fn sync_media_list_indices(
+    scope: &mut v8::PinScope<'_, '_>,
+    ml: Local<'_, v8::Object>,
+    items: Local<'_, v8::Array>,
+) {
+    let new_len = items.length();
+    let old_len = get_prop(scope, ml, "_mlSyncedLen")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..new_len {
+        if let Some(el) = items.get_index(scope, i) {
+            let _ = ml.set_index(scope, i, el);
+        }
+    }
+    for j in new_len..old_len {
+        let _ = ml.delete_index(scope, j);
+    }
+    let lv = v8::Integer::new_from_unsigned(scope, new_len);
+    let lk = v8_str(scope, "_mlSyncedLen");
+    let _ = ml.define_own_property(
+        scope,
+        lk.into(),
+        lv.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
+}
 
 const CHAIN_PAIRS: &[(&str, &str)] = &[
     ("CSSGroupingRule", "CSSRule"),
@@ -359,6 +387,35 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 return;
             }
             let removed = rules.get_index(scope, idx);
+            // CSSOM §6.4.1: deleting a `@namespace` rule throws `InvalidStateError`
+            // if the sheet contains any rule other than `@import` or `@namespace`.
+            let is_ns = removed
+                .and_then(|r| get_rec(scope, global, slot, r))
+                .and_then(|d| get_prop(scope, d, "kind"))
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "namespace");
+            if is_ns {
+                let mut has_other = false;
+                for i in 0..len {
+                    if let Some(r) = rules.get_index(scope, i) {
+                        let k = get_rec(scope, global, slot, r)
+                            .and_then(|d| get_prop(scope, d, "kind"))
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        if k != "import" && k != "namespace" && k != "charset" {
+                            has_other = true;
+                            break;
+                        }
+                    }
+                }
+                if has_other {
+                    throw_dom_exception(
+                        scope,
+                        "Failed to execute 'deleteRule' on 'CSSStyleSheet': Failed to delete the rule.",
+                        "InvalidStateError",
+                    );
+                    return;
+                }
+            }
             let iv = v8::Integer::new_from_unsigned(scope, idx);
             let one = v8::Integer::new(scope, 1);
             let _ = call_method(scope, rules.into(), "splice", &[iv.into(), one.into()]);
@@ -403,6 +460,17 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 );
                 return;
             }
+            // CSSOM §6.2: `replaceSync`/`replace` only allowed on constructed stylesheets.
+            let is_constructed =
+                get_prop(scope, this, "_constructed").is_some_and(|v| v.boolean_value(scope));
+            if !is_constructed {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'replaceSync' on 'CSSStyleSheet': Can't call replaceSync on non-constructed CSSStyleSheets.",
+                    "NotAllowedError",
+                );
+                return;
+            }
             let Some(text_js) = args.get(0).to_string(scope) else {
                 return;
             };
@@ -421,6 +489,16 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 if !is_imp {
                     filtered.set_index(scope, fidx, r);
                     fidx += 1;
+                }
+            }
+            // Detach all previously owned rules before replacing.
+            if let Some(old_rules) =
+                get_prop(scope, this, "_rules").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                for i in 0..old_rules.length() {
+                    if let Some(old_r) = old_rules.get_index(scope, i) {
+                        detach_rule_tree(scope, global, slot, old_r, 0);
+                    }
                 }
             }
             set_sheet_rules(scope, global, slot, this, filtered);
@@ -582,10 +660,14 @@ pub(super) unsafe extern "C" fn cb_media_list_op(info: *const FunctionCallbackIn
             rv.set(v8_str(scope, &parts.join(", ")).into());
         }
         3 => {
-            let raw = args.get(0).to_rust_string_lossy(scope);
+            let raw = if args.get(0).is_null() {
+                String::new()
+            } else {
+                args.get(0).to_rust_string_lossy(scope)
+            };
             let new_items: Vec<String> = split_top(&raw, ',')
                 .into_iter()
-                .map(|x| x.trim().to_string())
+                .map(|x| normalize_media_query(&x))
                 .filter(|x| !x.is_empty())
                 .collect();
             let z = v8::Integer::new(scope, 0);
@@ -594,26 +676,53 @@ pub(super) unsafe extern "C" fn cb_media_list_op(info: *const FunctionCallbackIn
                 let sv = v8_str(scope, s);
                 items.set_index(scope, i as u32, sv.into());
             }
+            sync_media_list_indices(scope, args.this(), items);
         }
         4 => {
-            let raw = args.get(0).to_rust_string_lossy(scope);
-            let sv = v8_str(scope, &raw);
-            let len = items.length();
-            items.set_index(scope, len, sv.into());
-        }
-        5 => {
-            let target = args.get(0).to_rust_string_lossy(scope);
+            let norm = normalize_media_query(&args.get(0).to_rust_string_lossy(scope));
+            if norm.is_empty() {
+                return;
+            }
+            // CSSOM §3.2: dedup existing identical media queries on `appendMedium`.
             for i in 0..items.length() {
                 if items
                     .get_index(scope, i)
                     .map(|v| v.to_rust_string_lossy(scope))
-                    == Some(target.clone())
+                    .as_deref()
+                    == Some(norm.as_str())
+                {
+                    return;
+                }
+            }
+            let sv = v8_str(scope, &norm);
+            let len = items.length();
+            items.set_index(scope, len, sv.into());
+            sync_media_list_indices(scope, args.this(), items);
+        }
+        5 => {
+            let target = normalize_media_query(&args.get(0).to_rust_string_lossy(scope));
+            let mut deleted = false;
+            for i in 0..items.length() {
+                if items
+                    .get_index(scope, i)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .as_deref()
+                    == Some(target.as_str())
                 {
                     let iv = v8::Integer::new_from_unsigned(scope, i);
                     let one = v8::Integer::new(scope, 1);
                     let _ = call_method(scope, items.into(), "splice", &[iv.into(), one.into()]);
+                    sync_media_list_indices(scope, args.this(), items);
+                    deleted = true;
                     break;
                 }
+            }
+            if !deleted {
+                throw_dom_exception(
+                    scope,
+                    &format!("Failed to execute 'deleteMedium' on 'MediaList': Failed to delete '{target}'."),
+                    "NotFoundError",
+                );
             }
         }
         _ => {}
@@ -635,6 +744,14 @@ pub(super) unsafe extern "C" fn cb_global_helper(info: *const FunctionCallbackIn
         let sheet = args.get(1);
         let list = parse_rule_list(scope, global, slot, &text, sheet);
         rv.set(list.into());
+    } else if op == 2 {
+        let text = if args.get(0).is_null_or_undefined() {
+            String::new()
+        } else {
+            args.get(0).to_rust_string_lossy(scope)
+        };
+        let ml = make_media_list(scope, global, slot, &text);
+        rv.set(ml.into());
     } else if let (Ok(sheet), Ok(rules)) = (
         Local::<v8::Object>::try_from(args.get(0)),
         Local::<v8::Array>::try_from(args.get(1)),
@@ -821,6 +938,13 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         def_proto_fn(scope, proto, "appendRule", f_app);
         def_proto_fn(scope, proto, "deleteRule", f_del);
         def_proto_fn(scope, proto, "findRule", f_fnd);
+        let g_klen = mk_fn(scope, cb_kf_length_get, "get length", 0, pack_data(slot, 0));
+        let lk = v8_str(scope, "length");
+        let mut dl =
+            v8::PropertyDescriptor::new_from_get_set(g_klen.into(), v8::undefined(scope).into());
+        dl.set_enumerable(true);
+        dl.set_configurable(true);
+        let _ = proto.define_property(scope, lk.into(), &dl);
     }
 
     def_acc(scope, global, "CSSMediaRule", "media", slot, 10, None);
@@ -1056,6 +1180,17 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         2,
         pack_data(slot, 1),
     );
+    let f_ml = mk_fn(
+        scope,
+        cb_global_helper,
+        "__diting_makeMediaList",
+        1,
+        pack_data(slot, 2),
+    );
     set_prop(scope, global, "__cssParseRules", f_parse.into());
     set_prop(scope, global, "__cssSetRules", f_set.into());
+    super::dom_shims_d1c::install_hidden_val(scope, global, "__diting_makeMediaList", f_ml.into());
+
+    // Install strict `CSS.supports` wrapper + Cluster 1 live state hooks.
+    super::cssom_sheets_d1h::install_css_and_state_hooks(scope, global);
 }

@@ -9,10 +9,11 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnVal
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::computed_style_d1q::{
-    cb_cs_lookup_fn, get_snapshot_obj, lookup_prop, normalize_pseudo_elt, refresh_rendered_for_ctx,
+    cb_cs_lookup_fn, get_snapshot_obj, is_empty_computed_style, lookup_prop, normalize_pseudo_elt,
+    refresh_rendered_for_ctx,
 };
 use super::computed_style_norm_d1q::{
-    cb_cs_get_prop_prio, cb_cs_item, cb_cs_px_set, cb_cs_readonly_throw, parse_canonical_uint,
+    cb_cs_get_prop_prio, cb_cs_px_set, cb_cs_readonly_throw, parse_canonical_uint,
 };
 use super::computed_style_tables_d1q::COMPUTED_PROPS_KEBAB;
 use super::crypto_keys_d1p::{set_bool, set_str};
@@ -24,6 +25,9 @@ pub(super) fn collect_custom_props(
     global: Local<'_, v8::Object>,
     ctx: Local<'_, v8::Array>,
 ) -> Vec<String> {
+    if is_empty_computed_style(scope, ctx) {
+        return Vec::new();
+    }
     refresh_rendered_for_ctx(scope, global, ctx);
     let mut out: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -32,13 +36,13 @@ pub(super) fn collect_custom_props(
             out.push(name);
         }
     };
-    if let Some(rend) = ctx
+    let rend_opt = ctx
         .get_index(scope, 3)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|s| get_prop(scope, s, "rendered"))
         .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let Some(rend) = rend_opt {
         if let Some(names) = rend.get_own_property_names(scope, Default::default()) {
             for i in 0..names.length() {
                 if let Some(k) = names.get_index(scope, i) {
@@ -46,6 +50,9 @@ pub(super) fn collect_custom_props(
                 }
             }
         }
+        // Snapshot is authoritative for connected elements; do not re-expose
+        // guaranteed-invalid inline custom properties.
+        return out;
     }
     let pseudo_is_none = ctx.get_index(scope, 2).is_none_or(|v| !v.is_string());
     if pseudo_is_none {
@@ -78,6 +85,27 @@ pub(super) fn collect_custom_props(
         }
     }
     out
+}
+
+pub(super) unsafe extern "C" fn cb_cs_item_checked(info_ptr: *const FunctionCallbackInfo) {
+    let is_empty = {
+        let info = unsafe { &*info_ptr };
+        let parts = info.get_parts();
+        let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+        let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+        v8::callback_scope!(unsafe scope, info);
+        let empty = match Local::<v8::Array>::try_from(args.data()) {
+            Ok(ctx) => is_empty_computed_style(scope, ctx),
+            Err(_) => true,
+        };
+        if empty {
+            rv.set(v8_str(scope, "").into());
+        }
+        empty
+    };
+    if !is_empty {
+        unsafe { super::computed_style_norm_d1q::cb_cs_item(info_ptr) };
+    }
 }
 
 pub(super) unsafe extern "C" fn cb_cs_get_prop_val(info: *const FunctionCallbackInfo) {
@@ -157,7 +185,7 @@ pub(super) unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) 
             return;
         }
         "item" => {
-            if let Some(f) = v8::Function::builder_raw(cb_cs_item)
+            if let Some(f) = v8::Function::builder_raw(cb_cs_item_checked)
                 .data(ctx.into())
                 .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .build(scope)
@@ -176,6 +204,9 @@ pub(super) unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) 
             return;
         }
         "length" => {
+            if is_empty_computed_style(scope, ctx) {
+                return rv.set(v8::Integer::new_from_unsigned(scope, 0).into());
+            }
             let extra = collect_custom_props(scope, global, ctx).len();
             return rv.set(
                 v8::Integer::new_from_unsigned(scope, (COMPUTED_PROPS_KEBAB.len() + extra) as u32)
@@ -187,25 +218,28 @@ pub(super) unsafe extern "C" fn cb_cs_px_get(info: *const FunctionCallbackInfo) 
         _ => {}
     }
 
-    if !s.is_empty() && !s.contains('.') {
-        if let Ok(n) = s.trim().parse::<f64>() {
-            if n.is_finite() && n.fract() == 0.0 && n >= 0.0 {
-                let idx = n as usize;
-                if let Some(&kv) = COMPUTED_PROPS_KEBAB.get(idx) {
-                    rv.set(v8_str(scope, kv).into());
-                    return;
-                }
-                let custom = collect_custom_props(scope, global, ctx);
-                if let Some(cv) = custom.get(idx - COMPUTED_PROPS_KEBAB.len()) {
-                    rv.set(v8_str(scope, cv).into());
-                    return;
-                }
-            }
+    if let Some(idx) = parse_canonical_uint(&s) {
+        if is_empty_computed_style(scope, ctx) {
+            rv.set_undefined();
+            return;
         }
+        if let Some(&kv) = COMPUTED_PROPS_KEBAB.get(idx) {
+            rv.set(v8_str(scope, kv).into());
+            return;
+        }
+        let custom = collect_custom_props(scope, global, ctx);
+        if let Some(cv) = custom.get(idx - COMPUTED_PROPS_KEBAB.len()) {
+            rv.set(v8_str(scope, cv).into());
+            return;
+        }
+        // Out-of-bounds integer index `style[i]` returns `undefined` (while
+        // `style.item(i)` returns `""`), per WebIDL indexed getter rules.
+        rv.set_undefined();
+        return;
     }
 
     let val = lookup_prop(scope, global, ctx, &s);
-    if !val.is_empty() {
+    if !val.is_empty() || css_names_has(scope, global, prop) {
         rv.set(v8_str(scope, &val).into());
         return;
     }
@@ -225,16 +259,27 @@ pub(super) unsafe extern "C" fn cb_cs_px_own_keys(info: *const FunctionCallbackI
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let custom_n = Local::<v8::Array>::try_from(args.data())
+    let empty = Local::<v8::Array>::try_from(args.data())
         .ok()
-        .map(|ctx| collect_custom_props(scope, global, ctx).len() as u32)
-        .unwrap_or(0);
+        .is_some_and(|ctx| is_empty_computed_style(scope, ctx));
+    let custom_n = if empty {
+        0
+    } else {
+        Local::<v8::Array>::try_from(args.data())
+            .ok()
+            .map(|ctx| collect_custom_props(scope, global, ctx).len() as u32)
+            .unwrap_or(0)
+    };
     let list_opt = get_prop(scope, global, "__diting_cssNames")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|cn| get_prop(scope, cn, "list"))
         .and_then(|v| Local::<v8::Array>::try_from(v).ok());
     let extra_n = list_opt.map(|a| a.length()).unwrap_or(0);
-    let base_n = COMPUTED_PROPS_KEBAB.len() as u32 + custom_n;
+    let base_n = if empty {
+        0
+    } else {
+        COMPUTED_PROPS_KEBAB.len() as u32 + custom_n
+    };
     let out = v8::Array::new(scope, (base_n + extra_n) as i32);
     for i in 0..base_n {
         let sv = v8_str(scope, &i.to_string());
@@ -267,6 +312,10 @@ pub(super) unsafe extern "C" fn cb_cs_px_gopd(info: *const FunctionCallbackInfo)
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_canonical_uint(&s) {
+            if is_empty_computed_style(scope, ctx) {
+                rv.set_undefined();
+                return;
+            }
             let prop_name: Option<String> = COMPUTED_PROPS_KEBAB
                 .get(idx)
                 .map(|&s| s.to_string())
@@ -319,6 +368,13 @@ pub(super) unsafe extern "C" fn cb_cs_px_has(info: *const FunctionCallbackInfo) 
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_canonical_uint(&s) {
+            let empty = Local::<v8::Array>::try_from(args.data())
+                .ok()
+                .is_some_and(|ctx| is_empty_computed_style(scope, ctx));
+            if empty {
+                rv.set_bool(false);
+                return;
+            }
             let total = COMPUTED_PROPS_KEBAB.len()
                 + Local::<v8::Array>::try_from(args.data())
                     .ok()
@@ -418,5 +474,56 @@ pub fn install_computed_style(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
 
     if let Some(fn_v) = make_native_fn(scope, cb_get_computed_style, "getComputedStyle", 1, None) {
         set_prop(scope, global, "getComputedStyle", fn_v.into());
+    }
+}
+
+pub(super) fn unzoom_used_size(
+    scope: &mut v8::PinScope<'_, '_>,
+    snapshot: Local<'_, v8::Object>,
+    used_kebab: &str,
+    px: f64,
+    z: f64,
+) -> String {
+    use super::computed_style_d1q::rendered_own_prop;
+    let is_border_box =
+        rendered_own_prop(scope, snapshot, "box-sizing").as_deref() == Some("border-box");
+    let unzoomed_raw = if is_border_box {
+        px / z
+    } else {
+        let parse_rp = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> f64 {
+            rendered_own_prop(sc, snapshot, k)
+                .and_then(|v| v.strip_suffix("px")?.parse::<f64>().ok())
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0)
+        };
+        let bdr = |sc: &mut v8::PinScope<'_, '_>, side: &str| -> f64 {
+            let st = rendered_own_prop(sc, snapshot, &format!("border-{side}-style"))
+                .unwrap_or_default();
+            if st == "none" || st == "hidden" {
+                0.0
+            } else {
+                parse_rp(sc, &format!("border-{side}-width"))
+            }
+        };
+        let edges = if used_kebab == "width" {
+            parse_rp(scope, "padding-left")
+                + parse_rp(scope, "padding-right")
+                + bdr(scope, "left")
+                + bdr(scope, "right")
+        } else {
+            parse_rp(scope, "padding-top")
+                + parse_rp(scope, "padding-bottom")
+                + bdr(scope, "top")
+                + bdr(scope, "bottom")
+        };
+        (px + edges) / z - edges
+    };
+    let unzoomed = (unzoomed_raw.max(0.0) * 1000.0).round() / 1000.0;
+    if unzoomed == 0.0 {
+        "0px".to_string()
+    } else if unzoomed.fract() == 0.0 {
+        format!("{}px", unzoomed as i64)
+    } else {
+        format!("{unzoomed}px")
     }
 }

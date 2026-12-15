@@ -410,7 +410,304 @@ fn wrap_imported_css(body: &str, modifiers: &str) -> String {
 /// Cascade L4 §6.2, honoring `@charset` / parent encoding fallback, media
 /// query wrappers, cycle detection, and the WHATWG stylesheet MIME/status gate.
 /// Sibling `@import` fetches run concurrently while splicing back in exact
-pub(super) type ImportedCssLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Response)>>>;
+pub(super) type ImportedCssLog =
+    std::sync::Arc<std::sync::Mutex<Vec<(String, Response, f64, f64)>>>;
+
+fn tao_allows_origin(tao: &str, origin: &str) -> bool {
+    let valid_origin = !origin.is_empty() && origin != "null";
+    for raw in tao.split(',') {
+        let tok = raw.trim_matches(|c: char| matches!(c, ' ' | '\t'));
+        if tok == "*" || (valid_origin && tok == origin) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build an expanded [`diting_js::ops::ResourceTimingRecord`] from a real
+/// subresource [`Response`] with full TAO, sizes, content-type/encoding,
+/// redirect timing, protocol, and Server-Timing metadata.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_rt_record(
+    req_url: &str,
+    initiator: &'static str,
+    resp: &Response,
+    start_epoch_ms: f64,
+    duration_ms: f64,
+    render_blocking: bool,
+    doc_url: Option<&Url>,
+    is_cors: bool,
+) -> diting_js::ops::ResourceTimingRecord {
+    let req_parsed = Url::parse(req_url).ok();
+    let doc_origin = doc_url
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    let is_data = req_parsed
+        .as_ref()
+        .is_some_and(|u| matches!(u.scheme(), "data" | "blob"));
+    let mut tao_passed = true;
+    let mut any_cross_origin = false;
+    if !is_data {
+        if let Some(d_url) = doc_url {
+            // Check every redirect hop's TAO when cross-origin.
+            for (idx, hop) in resp.redirect_hops.iter().enumerate() {
+                let hop_from = resp
+                    .redirected_from
+                    .get(idx)
+                    .cloned()
+                    .or_else(|| Url::parse(&hop.url).ok());
+                let hop_cross = hop_from
+                    .as_ref()
+                    .is_some_and(|u| u.origin() != d_url.origin());
+                if hop_cross {
+                    any_cross_origin = true;
+                    let hop_tao = hop
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("timing-allow-origin"))
+                        .map(|(_, v)| v.as_str());
+                    if !hop_tao.is_some_and(|v| tao_allows_origin(v, &doc_origin)) {
+                        tao_passed = false;
+                    }
+                }
+            }
+            let req_cross = req_parsed
+                .as_ref()
+                .is_some_and(|u| u.origin() != d_url.origin());
+            let final_cross = resp.url.origin() != d_url.origin();
+            if req_cross || final_cross {
+                any_cross_origin = true;
+                let final_tao = resp.header("timing-allow-origin");
+                if !final_tao.is_some_and(|v| tao_allows_origin(v, &doc_origin)) {
+                    tao_passed = false;
+                }
+            }
+        }
+    }
+    let has_redirects = !resp.redirected_from.is_empty() || !resp.redirect_hops.is_empty();
+    let (redirect_start_ms, redirect_end_ms) = if has_redirects && tao_passed {
+        (start_epoch_ms, start_epoch_ms)
+    } else {
+        (0.0, 0.0)
+    };
+    let ct = resp
+        .content_type()
+        .map(diting_js::module_loader::mime_essence)
+        .unwrap_or_default();
+    let ce_raw = resp
+        .header("content-encoding")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let content_encoding = if ce_raw == "identity" {
+        String::new()
+    } else {
+        ce_raw
+    };
+    let encoded_body_size = if !content_encoding.is_empty() {
+        resp.header("content-length")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .or(Some(resp.body.len()))
+    } else {
+        Some(resp.body.len())
+    };
+    let next_hop_protocol = if is_data || resp.status == 0 {
+        String::new()
+    } else {
+        "http/1.1".to_string()
+    };
+    let server_timing = resp
+        .header("server-timing")
+        .map(str::to_string)
+        .unwrap_or_default();
+    let is_opaque_no_cors = !is_data && !is_cors && any_cross_origin;
+    diting_js::ops::ResourceTimingRecord {
+        name: req_url.to_string(),
+        initiator,
+        start_epoch_ms,
+        duration_ms,
+        status: resp.status,
+        body_size: resp.body.len(),
+        render_blocking,
+        content_type: ct,
+        content_encoding,
+        next_hop_protocol,
+        from_cache: resp.from_cache,
+        tao_passed,
+        encoded_body_size,
+        redirect_start_ms,
+        redirect_end_ms,
+        server_timing,
+        is_opaque_no_cors,
+    }
+}
+
+/// Boot parser-discovered subresources (`<img>`/`<picture><source>`/`srcset`,
+/// `<input type="image">`, `<audio>`, `<video>`/`poster`, `<embed>`, `<object>`,
+/// `<svg><image>`) alongside iframe boot, honoring `loading="lazy"`,
+/// `__diting_checkElementCsp`, and Resource Timing `initiatorType`.
+pub(super) const PARSER_SUBRESOURCE_BOOT_JS: &str = r#"(function(){
+  if (!location || (location.protocol !== 'http:' && location.protocol !== 'https:')) return;
+  if (!globalThis._OPS || typeof globalThis._OPS.op_fetch_url !== 'function') return;
+  var pageOrigin = location.origin || '';
+  var baseHref = (document && document.baseURI) || location.href;
+  function resolveU(raw) {
+    if (!raw) return '';
+    var s = String(raw).trim();
+    if (!s || /^(?:data:|blob:|javascript:|about:)/i.test(s)) return '';
+    try {
+      var u = new URL(s, baseHref);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      return u.href;
+    } catch (_) { return ''; }
+  }
+  function firstSrcsetUrl(srcset) {
+    if (!srcset) return '';
+    var parts = String(srcset).split(',');
+    for (var i = 0; i < parts.length; i++) {
+      var tok = parts[i].trim().split(/\s+/)[0];
+      if (tok) return tok;
+    }
+    return '';
+  }
+  function pickImgUrl(img) {
+    var parent = img.parentNode;
+    if (parent && parent.tagName && String(parent.tagName).toLowerCase() === 'picture') {
+      var ch = parent.children || [];
+      for (var i = 0; i < ch.length; i++) {
+        var c = ch[i];
+        if (c === img) break;
+        if (!c.tagName || String(c.tagName).toLowerCase() !== 'source') continue;
+        var m = c.getAttribute('media');
+        if (m && m.trim() && typeof window.matchMedia === 'function') {
+          try { if (!window.matchMedia(m).matches) continue; } catch (_) {}
+        }
+        var u = firstSrcsetUrl(c.getAttribute('srcset'));
+        if (u) return u;
+      }
+    }
+    var ss = firstSrcsetUrl(img.getAttribute('srcset'));
+    if (ss) return ss;
+    return img.getAttribute('src') || '';
+  }
+  var items = [];
+  var rq = [document], seen = new Set();
+  while (rq.length && seen.size < 128 && items.length < 64) {
+    var root = rq.shift();
+    if (!root || !root.querySelectorAll || seen.has(root)) continue;
+    seen.add(root);
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length && j < 4000 && items.length < 64; j++) {
+      var el = all[j];
+      var sr = el._shadowRoot || el.shadowRoot;
+      if (sr && !seen.has(sr)) rq.push(sr);
+      if (el._ditingRtBooted) continue;
+      var tag = el.tagName ? String(el.tagName).toLowerCase() : '';
+      var ns = el.namespaceURI || '';
+      if (tag === 'img' && ns !== 'http://www.w3.org/2000/svg') {
+        var loading = (el.getAttribute('loading') || '').trim().toLowerCase();
+        if (loading === 'lazy') continue;
+        var u1 = resolveU(pickImgUrl(el));
+        if (u1) items.push({ el: el, url: u1, init: 'img', csp: 'img', rt: 'Image', dest: 'image', isImg: true });
+      } else if (tag === 'input' && (el.getAttribute('type') || '').trim().toLowerCase() === 'image') {
+        var u2 = resolveU(el.getAttribute('src'));
+        if (u2) items.push({ el: el, url: u2, init: 'input', csp: 'img', rt: 'Image', dest: 'image' });
+      } else if (tag === 'audio') {
+        var au = el.getAttribute('src');
+        if (!au) {
+          var asrc = el.querySelector && el.querySelector('source[src]');
+          if (asrc) au = asrc.getAttribute('src');
+        }
+        var u3 = resolveU(au);
+        if (u3) items.push({ el: el, url: u3, init: 'audio', csp: 'media', rt: 'Media', dest: 'audio', isMedia: true });
+      } else if (tag === 'video') {
+        var pu = resolveU(el.getAttribute('poster'));
+        if (pu) items.push({ el: el, url: pu, init: 'video', csp: 'img', rt: 'Image', dest: 'image', isPoster: true });
+        var vu = el.getAttribute('src');
+        if (!vu) {
+          var vsrc = el.querySelector && el.querySelector('source[src]');
+          if (vsrc) vu = vsrc.getAttribute('src');
+        }
+        var u4 = resolveU(vu);
+        if (u4) {
+          var vPreload = (el.getAttribute('preload') || '').trim().toLowerCase();
+          var vAutoFetch = el.hasAttribute('autoplay') || vPreload === 'auto';
+          items.push({ el: el, url: u4, init: 'video', csp: 'media', rt: 'Media', dest: 'video', isMedia: true, cspOnly: !vAutoFetch });
+        }
+      } else if (tag === 'embed') {
+        var u5 = resolveU(el.getAttribute('src'));
+        if (u5) items.push({ el: el, url: u5, init: 'embed', csp: 'object', rt: 'Other', dest: 'embed' });
+      } else if (tag === 'object') {
+        var u6 = resolveU(el.getAttribute('data'));
+        if (u6) items.push({ el: el, url: u6, init: 'object', csp: 'object', rt: 'Other', dest: 'object' });
+      } else if (tag === 'image' && ns === 'http://www.w3.org/2000/svg') {
+        var su = el.getAttribute('href') || el.getAttribute('xlink:href');
+        var u7 = resolveU(su);
+        if (u7) items.push({ el: el, url: u7, init: 'image', csp: 'img', rt: 'Image', dest: 'image' });
+      }
+    }
+  }
+  for (var k = 0; k < items.length; k++) {
+    (function(it){
+      it.el._ditingRtBooted = true;
+      if (typeof globalThis.__diting_checkElementCsp === 'function') {
+        var okCsp = true;
+        try { okCsp = !!globalThis.__diting_checkElementCsp(it.csp, it.url); } catch (_) {}
+        if (!okCsp) {
+          if (!it.isPoster) {
+            try { it.el.dispatchEvent(new Event('error')); } catch (_) {}
+          }
+          return;
+        }
+      }
+      if (it.cspOnly) return;
+      var co = it.el.getAttribute ? it.el.getAttribute('crossorigin') : null;
+      var isCors = co !== null && co !== undefined;
+      var mode = isCors ? 'cors' : 'no-cors';
+      var cred = isCors ? (String(co).trim().toLowerCase() === 'use-credentials' ? 'include' : 'same-origin') : 'include';
+      var hdr = JSON.stringify({ __diting_resource_type: it.rt, 'Sec-Fetch-Dest': it.dest });
+      var t0 = (globalThis.performance && typeof performance.now === 'function') ? performance.now() : 0;
+      Promise.resolve().then(function(){
+        return globalThis._OPS.op_fetch_url(it.url, 'GET', hdr, '', pageOrigin, mode, cred, '\0about:client');
+      }).then(function(raw){
+        var parsed = null;
+        try { parsed = JSON.parse(raw); } catch (_) {}
+        var ok = parsed && parsed.status >= 200 && parsed.status <= 299;
+        if (parsed && !isCors) {
+          try {
+            if (new URL(it.url).origin !== pageOrigin) parsed.isOpaqueNoCors = true;
+          } catch (_) {}
+        }
+        if (typeof globalThis.__recordFetchTiming === 'function') {
+          try { globalThis.__recordFetchTiming(t0, it.url, it.init, parsed); } catch (_) {}
+        }
+        if (it.isImg && globalThis.__diting_imgState) {
+          var st = globalThis.__diting_imgState.get(it.el);
+          if (st) {
+            st.complete = !!ok;
+            if (ok && parsed && parsed.bodyBase64 && typeof globalThis._OPS.op_image_info === 'function') {
+              try {
+                var info = JSON.parse(globalThis._OPS.op_image_info(parsed.bodyBase64));
+                if (info && info.width > 0) {
+                  st.naturalWidth = info.width;
+                  st.naturalHeight = info.height || 0;
+                }
+              } catch (_) {}
+            }
+          }
+        }
+        if (!it.isPoster) {
+          var evName = ok ? (it.isMedia ? 'loadeddata' : 'load') : 'error';
+          try { it.el.dispatchEvent(new Event(evName)); } catch (_) {}
+        }
+      }, function(){
+        if (!it.isPoster) {
+          try { it.el.dispatchEvent(new Event('error')); } catch (_) {}
+        }
+      });
+    })(items[k]);
+  }
+})();"#;
 
 /// cascade source order.
 pub(super) fn expand_css_imports<'a>(
@@ -561,6 +858,11 @@ pub(super) fn expand_css_imports<'a>(
                 })
             } else {
                 let _permit = ctx.sem.acquire().await.ok()?;
+                let imp_start_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                let imp_t0 = std::time::Instant::now();
                 let fetched = tokio::time::timeout(
                     tokio::time::Duration::from_millis(ctx.budget_ms),
                     ctx.transport.fetch(
@@ -573,9 +875,15 @@ pub(super) fn expand_css_imports<'a>(
                 .await;
                 match fetched {
                     Ok(Ok(resp)) => {
+                        let imp_dur_ms = imp_t0.elapsed().as_secs_f64() * 1000.0;
                         if let Some(log) = ctx.imported_log {
                             if let Ok(mut guard) = log.lock() {
-                                guard.push((resolved_str.clone(), resp.clone()));
+                                guard.push((
+                                    resolved_str.clone(),
+                                    resp.clone(),
+                                    imp_start_ms,
+                                    imp_dur_ms,
+                                ));
                             }
                         }
                         if super::scripts_security::subresource_passes_corp_and_sri(
@@ -640,6 +948,50 @@ pub(super) fn expand_css_imports<'a>(
         }
         out
     })
+}
+
+/// Collect all HTML-namespace and SVG-namespace `<script>` elements in tree
+/// order (supporting XML prefixes such as `<h:script>` and `<svg:script>`).
+pub(super) fn collect_script_nodes(dom: &diting_dom::DomTree) -> Vec<diting_dom::NodeId> {
+    const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+    const SVG_NS: &str = "http://www.w3.org/2000/svg";
+    let mut out = Vec::new();
+    for nid in dom.descendants(dom.document()) {
+        let is_script = dom
+            .get_node(nid)
+            .and_then(|n| {
+                n.as_element()
+                    .map(|e| &*e.local == "script" && (&*e.ns == HTML_NS || &*e.ns == SVG_NS))
+            })
+            .unwrap_or(false);
+        if is_script {
+            out.push(nid);
+        }
+    }
+    out
+}
+
+/// Extract the external script URL attribute (`src` for HTML `<script>`,
+/// `href` or `xlink:href` for SVG `<script>`).
+pub(super) fn script_external_url(node: &diting_dom::tree::Node) -> Option<String> {
+    const SVG_NS: &str = "http://www.w3.org/2000/svg";
+    const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+    let is_svg = node.as_element().is_some_and(|e| &*e.ns == SVG_NS);
+    if is_svg {
+        if let Some(href) = node.get_attribute("href") {
+            return Some(href.to_string());
+        }
+        if let Some(attrs) = node.attrs() {
+            for a in attrs {
+                if &*a.name.local == "href" && &*a.name.ns == XLINK_NS {
+                    return Some(a.value.clone());
+                }
+            }
+        }
+        node.get_attribute("xlink:href").map(str::to_string)
+    } else {
+        node.get_attribute("src").map(str::to_string)
+    }
 }
 
 /// Collect parser-discovered `<img src>`, `<audio src>`, `<video src>`,

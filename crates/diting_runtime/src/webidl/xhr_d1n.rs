@@ -12,10 +12,13 @@ use super::finalize_window::{
 };
 use super::value_families::{build_sub_iface, seal_iface};
 use super::xhr_gate_d1n::{
-    abort_xhr_controller, apply_local_xhr, attach_xhr_worker_opts, cb_signer_gate_hold,
-    cb_xhr_local_apply, clone_headers_with_ct, dispatch_xhr_upload_events, has_xs_header,
-    prepare_xhr_upload_body, send_sync_xhr, set_xhr_response_value, signer_gate_hold,
-    xhr_set_with_credentials, XhrResponseData,
+    apply_local_xhr, attach_xhr_worker_opts, cb_signer_gate_hold, cb_xhr_local_apply,
+    clone_headers_with_ct, dispatch_xhr_upload_events, has_xs_header, prepare_xhr_upload_body,
+    send_sync_xhr, signer_gate_hold, xhr_set_with_credentials,
+};
+use super::xhr_resp_d1n::{
+    cb_xhr_body_then, cb_xhr_hdr_foreach, cb_xhr_resp_catch, cb_xhr_resp_then,
+    cb_xhr_timeout_timer, schedule_xhr_timeout_timer,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
@@ -27,8 +30,8 @@ const XHR_CONSTS: [(&str, i32); 5] = [
     ("DONE", 4),
 ];
 
-pub(crate) fn xhr_external_refs() -> [RawCb; 8] {
-    [
+pub(crate) fn xhr_external_refs() -> Vec<RawCb> {
+    vec![
         cb_xhret_ctor,
         cb_xhr_ctor,
         cb_xhr_method,
@@ -37,7 +40,72 @@ pub(crate) fn xhr_external_refs() -> [RawCb; 8] {
         cb_xhr_body_then,
         cb_xhr_resp_catch,
         cb_xhr_hdr_foreach,
+        cb_xhr_event_handler,
     ]
+}
+
+fn xhr_upload_brand_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "diting:xhr_upload_brand");
+    v8::Private::for_api(scope, Some(k))
+}
+
+unsafe extern "C" fn cb_xhr_event_handler(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let Some(cfg) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(wm_slot) = cfg.get_index(scope, 0) else {
+        return;
+    };
+    let Some(wm) = read_wm(scope, global, wm_slot) else {
+        return;
+    };
+    let prop_name = cfg
+        .get_index(scope, 1)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let is_setter = cfg
+        .get_index(scope, 2)
+        .is_some_and(|v| v.boolean_value(scope));
+    let xhr_only = cfg
+        .get_index(scope, 3)
+        .is_some_and(|v| v.boolean_value(scope));
+    let this = args.this();
+    let is_xhr = xhr_bag(scope, wm, this).is_some();
+    let is_valid = if xhr_only {
+        is_xhr
+    } else {
+        let up_key = xhr_upload_brand_key(scope);
+        is_xhr || this.get_private(scope, up_key).is_some_and(|v| v.is_true())
+    };
+    if !is_valid {
+        super::convert::throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let pk_s = v8_str(scope, &format!("diting:xhr_evh_{prop_name}"));
+    let pk = v8::Private::for_api(scope, Some(pk_s));
+    if is_setter {
+        let v = args.get(0);
+        let stored: Local<v8::Value> = if v.is_function() {
+            v
+        } else {
+            v8::null(scope).into()
+        };
+        let _ = this.set_private(scope, pk, stored);
+    } else {
+        let val = this
+            .get_private(scope, pk)
+            .filter(|v| v.is_function())
+            .unwrap_or_else(|| v8::null(scope).into());
+        rv.set(val);
+    }
 }
 
 pub(super) fn read_wm<'s>(
@@ -200,427 +268,6 @@ pub(super) fn header_ci(
 
 pub(super) use super::xhr_helpers_d1n::xhr_query_in_doc_charset;
 
-fn schedule_xhr_timeout_timer(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    xhr: Local<'_, v8::Object>,
-    bag: Local<'_, v8::Object>,
-    seq: i32,
-    delay_ms: f64,
-) {
-    let tcfg = v8::Array::new(scope, 3);
-    tcfg.set_index(scope, 0, xhr.into());
-    tcfg.set_index(scope, 1, bag.into());
-    let seq_v = v8::Integer::new(scope, seq);
-    tcfg.set_index(scope, 2, seq_v.into());
-    if let Some(cb) = make_native_fn(scope, cb_xhr_timeout_timer, "", 0, Some(tcfg.into())) {
-        let tv = v8::Number::new(scope, delay_ms.max(0.0));
-        if let Some(tid) = call_global(scope, global, "setTimeout", &[cb.into(), tv.into()]) {
-            set_prop(scope, bag, "timeoutTimer", tid);
-        }
-    }
-}
-
-unsafe extern "C" fn cb_xhr_timeout_timer(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    let (Some(xhr), Some(bag)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
-        return;
-    };
-    let Some(xs) = lift_slot(scope, global, xhr) else {
-        return;
-    };
-    let aborted = get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope));
-    let expected_seq = cfg
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let cur_seq = get_prop(scope, bag, "seq")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let rs = get_prop(scope, xs, "readyState")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    if aborted || cur_seq != expected_seq || rs == 4 {
-        return;
-    }
-    let t = v8::Boolean::new(scope, true);
-    let f = v8::Boolean::new(scope, false);
-    set_prop(scope, bag, "timedOut", t.into());
-    set_prop(scope, bag, "aborted", t.into());
-    set_prop(scope, bag, "sent", f.into());
-    super::xhr_helpers_d1n::xhr_unregister_stop_hook(scope, global, bag);
-    abort_xhr_controller(scope, bag);
-    super::xhr_helpers_d1n::xhr_clear_response_fields(scope, global, xhr, bag);
-    let saved_inc = get_prop(scope, bag, "incumbentWin")
-        .filter(|v| v.is_object() && !v.is_null())
-        .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
-    set_ready_state(scope, global, xhr, 4);
-    super::xhr_helpers_d1n::xhr_finish_upload_events(scope, global, xhr, bag, "timeout");
-    fire_xhr_event(scope, global, xhr, "timeout");
-    fire_xhr_event(scope, global, xhr, "loadend");
-    if let Some(s) = saved_inc {
-        super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
-    }
-}
-
-unsafe extern "C" fn cb_xhr_hdr_foreach(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(rh) = Local::<v8::Object>::try_from(args.data()) else {
-        return;
-    };
-    let v = args.get(0);
-    let k = args.get(1);
-    let _ = rh.set(scope, k, v);
-}
-
-unsafe extern "C" fn cb_xhr_resp_then(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    let (Some(xhr), Some(bag)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
-        return;
-    };
-    let expected_seq = cfg
-        .get_index(scope, 3)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let cur_seq = get_prop(scope, bag, "seq")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-        || cur_seq != expected_seq
-    {
-        return;
-    }
-    let Ok(resp) = Local::<v8::Object>::try_from(args.get(0)) else {
-        return;
-    };
-    let Some(xs) = lift_slot(scope, global, xhr) else {
-        return;
-    };
-    let fallback_url = cfg
-        .get_index(scope, 2)
-        .unwrap_or_else(|| v8_str(scope, "").into());
-    if let Some(st) = get_prop(scope, resp, "status") {
-        set_prop(scope, xs, "status", st);
-    }
-    let st_text = get_prop(scope, resp, "statusText")
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| v8_str(scope, "").into());
-    set_prop(scope, xs, "statusText", st_text);
-    let rurl = get_prop(scope, resp, "url")
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or(fallback_url);
-    set_prop(scope, xs, "responseURL", rurl);
-
-    let rh = get_prop(scope, bag, "responseHeaders")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .unwrap_or_else(|| {
-            let o = v8::Object::new(scope);
-            set_prop(scope, bag, "responseHeaders", o.into());
-            o
-        });
-    let mut ctype = String::new();
-    let mut cl_val: f64 = -1.0;
-    let mut has_encoding = false;
-    if let Some(hdrs) =
-        get_prop(scope, resp, "headers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(fe) = make_native_fn(scope, cb_xhr_hdr_foreach, "", 2, Some(rh.into())) {
-            let _ = call_method(scope, hdrs, "forEach", &[fe.into()]);
-        }
-        let ck = v8_str(scope, "content-type");
-        if let Some(ctv) =
-            call_method(scope, hdrs, "get", &[ck.into()]).filter(|v| !v.is_null_or_undefined())
-        {
-            ctype = ctv.to_rust_string_lossy(scope);
-        }
-        let ce_k = v8_str(scope, "content-encoding");
-        if let Some(cev) =
-            call_method(scope, hdrs, "get", &[ce_k.into()]).filter(|v| !v.is_null_or_undefined())
-        {
-            let ces = cev.to_rust_string_lossy(scope);
-            let cet = ces.trim();
-            if !cet.is_empty() && !cet.eq_ignore_ascii_case("identity") {
-                has_encoding = true;
-            }
-        }
-        let cl_k = v8_str(scope, "content-length");
-        if !has_encoding {
-            if let Some(clv) = call_method(scope, hdrs, "get", &[cl_k.into()])
-                .filter(|v| !v.is_null_or_undefined())
-            {
-                if let Ok(n) = clv.to_rust_string_lossy(scope).trim().parse::<u64>() {
-                    cl_val = n as f64;
-                }
-            }
-        }
-    }
-    {
-        let saved_inc = get_prop(scope, bag, "incumbentWin")
-            .filter(|v| v.is_object() && !v.is_null())
-            .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
-        super::xhr_helpers_d1n::xhr_finish_upload_events(scope, global, xhr, bag, "load");
-        let still_live = !get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-            && get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope)) == Some(expected_seq);
-        if still_live {
-            set_ready_state(scope, global, xhr, 2);
-        }
-        if let Some(s) = saved_inc {
-            super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
-        }
-    }
-    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope)) != Some(expected_seq)
-    {
-        return;
-    }
-
-    let Some(ab_p) = call_method(scope, resp, "arrayBuffer", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let bcfg = v8::Array::new(scope, 5);
-    bcfg.set_index(scope, 0, xhr.into());
-    bcfg.set_index(scope, 1, bag.into());
-    let ctv = v8_str(scope, &ctype);
-    bcfg.set_index(scope, 2, ctv.into());
-    let seq_v = v8::Integer::new(scope, expected_seq);
-    bcfg.set_index(scope, 3, seq_v.into());
-    let cl_num = v8::Number::new(scope, cl_val);
-    bcfg.set_index(scope, 4, cl_num.into());
-    if let Some(on_body) = make_native_fn(scope, cb_xhr_body_then, "", 1, Some(bcfg.into())) {
-        if let Some(chained) = call_method(scope, ab_p, "then", &[on_body.into()]) {
-            rv.set(chained);
-        }
-    }
-}
-
-unsafe extern "C" fn cb_xhr_body_then(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    let (Some(xhr), Some(bag)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
-        return;
-    };
-    let ctype = cfg
-        .get_index(scope, 2)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let body_buf = args.get(0);
-    let u8_val: Local<v8::Value> = get_prop(scope, global, "Uint8Array")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|ctor| ctor.new_instance(scope, &[body_buf]))
-        .map(Into::into)
-        .unwrap_or(body_buf);
-    let text = super::xhr_helpers_d1n::decode_xhr_bytes_with_bom_and_charset(
-        scope,
-        global,
-        u8_val,
-        &ctype,
-        Some(bag),
-    );
-    let expected_seq = cfg
-        .get_index(scope, 3)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let cur_seq = get_prop(scope, bag, "seq")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-        || cur_seq != expected_seq
-    {
-        return;
-    }
-    let Some(xs) = lift_slot(scope, global, xhr) else {
-        return;
-    };
-    let saved_inc = get_prop(scope, bag, "incumbentWin")
-        .filter(|v| v.is_object() && !v.is_null())
-        .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
-    let loaded_bytes = Local::<v8::Object>::try_from(u8_val)
-        .ok()
-        .and_then(|o| get_prop(scope, o, "byteLength"))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let cl_hdr = cfg
-        .get_index(scope, 4)
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(-1.0);
-    let status_cur = get_prop(scope, xs, "status")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let (total_bytes, length_computable) =
-        if cl_hdr >= 0.0 && status_cur != 204 && loaded_bytes <= cl_hdr {
-            (cl_hdr, true)
-        } else {
-            (0.0, false)
-        };
-    let rtype_cur = get_prop(scope, xs, "responseType")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    set_prop(scope, xs, "responseText", text.into());
-    if rtype_cur.is_empty() || rtype_cur == "text" {
-        set_prop(scope, xs, "response", text.into());
-    } else {
-        let nv: Local<v8::Value> = v8::null(scope).into();
-        set_prop(scope, xs, "response", nv);
-    }
-    if loaded_bytes > 0.0 {
-        set_ready_state(scope, global, xhr, 3);
-    }
-    if !get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-        && get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope)) == Some(expected_seq)
-    {
-        fire_xhr_progress_event(
-            scope,
-            global,
-            xhr,
-            "progress",
-            loaded_bytes,
-            total_bytes,
-            length_computable,
-        );
-    }
-    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope)) != Some(expected_seq)
-    {
-        if let Some(s) = saved_inc {
-            super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
-        }
-        return;
-    }
-    super::xhr_helpers_d1n::xhr_unregister_stop_hook(scope, global, bag);
-    let f = v8::Boolean::new(scope, false);
-    set_prop(scope, bag, "sent", f.into());
-    set_xhr_response_value(
-        scope,
-        global,
-        xhr,
-        xs,
-        Some(bag),
-        XhrResponseData {
-            text,
-            buf: body_buf,
-            blob_part: body_buf,
-            content_type: &ctype,
-        },
-    );
-    set_ready_state(scope, global, xhr, 4);
-    clear_timeout_timer(scope, global, bag);
-    if !get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-        && get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope)) == Some(expected_seq)
-    {
-        fire_xhr_progress_event(
-            scope,
-            global,
-            xhr,
-            "load",
-            loaded_bytes,
-            total_bytes,
-            length_computable,
-        );
-        fire_xhr_progress_event(
-            scope,
-            global,
-            xhr,
-            "loadend",
-            loaded_bytes,
-            total_bytes,
-            length_computable,
-        );
-    }
-    if let Some(s) = saved_inc {
-        super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
-    }
-}
-
-unsafe extern "C" fn cb_xhr_resp_catch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    let (Some(xhr), Some(bag)) = (
-        cfg.get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        cfg.get_index(scope, 1)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-    ) else {
-        return;
-    };
-    let expected_seq = cfg
-        .get_index(scope, 2)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let cur_seq = get_prop(scope, bag, "seq")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    if cur_seq != expected_seq {
-        return;
-    }
-    clear_timeout_timer(scope, global, bag);
-    super::xhr_helpers_d1n::xhr_unregister_stop_hook(scope, global, bag);
-    let f = v8::Boolean::new(scope, false);
-    set_prop(scope, bag, "sent", f.into());
-    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, bag, "stopPending").is_some_and(|v| v.boolean_value(scope))
-    {
-        return;
-    }
-    super::xhr_helpers_d1n::xhr_clear_response_fields(scope, global, xhr, bag);
-    let saved_inc = get_prop(scope, bag, "incumbentWin")
-        .filter(|v| v.is_object() && !v.is_null())
-        .map(|inc| super::iframe_nav_d1n::swap_incumbent_window(scope, global, inc));
-    set_ready_state(scope, global, xhr, 4);
-    super::xhr_helpers_d1n::xhr_finish_upload_events(scope, global, xhr, bag, "error");
-    fire_xhr_event(scope, global, xhr, "error");
-    fire_xhr_event(scope, global, xhr, "loadend");
-    if let Some(s) = saved_inc {
-        super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
-    }
-}
-
 unsafe extern "C" fn cb_xhret_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     v8::callback_scope!(unsafe scope, info);
@@ -665,6 +312,10 @@ unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
     ) {
         if let Some(u) = call_method(scope, oc, "create", &[u_proto]) {
+            if let Ok(uo) = Local::<v8::Object>::try_from(u) {
+                let up_key = xhr_upload_brand_key(scope);
+                let _ = uo.set_private(scope, up_key, t.into());
+            }
             set_prop(scope, xs, "upload", u);
         }
     }
@@ -687,19 +338,6 @@ unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
         .unwrap_or(null_v);
     set_prop(scope, bag, "incumbentWin", inc_v);
     wm_set(scope, wm, this.into(), bag.into());
-
-    for on_k in [
-        "onreadystatechange",
-        "onload",
-        "onerror",
-        "onabort",
-        "onprogress",
-        "ontimeout",
-        "onloadstart",
-        "onloadend",
-    ] {
-        set_prop(scope, this, on_k, null_v);
-    }
 }
 
 unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
@@ -714,6 +352,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
     };
     let this = args.this();
     let Some(bag) = xhr_bag(scope, wm, this) else {
+        super::convert::throw_type_error(scope, "Illegal invocation");
         return;
     };
     match op {
@@ -727,7 +366,17 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
         }
         2 => {
             // getResponseHeader(name)
-            let want = args.get(0).to_rust_string_lossy(scope).to_ascii_lowercase();
+            if args.length() < 1 {
+                super::convert::throw_type_error(
+                    scope,
+                    "Failed to execute 'getResponseHeader' on 'XMLHttpRequest': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(name_s) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let want = name_s.to_rust_string_lossy(scope).to_ascii_lowercase();
             if let Some(rh) = get_prop(scope, bag, "responseHeaders")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -879,6 +528,11 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                         )
                     })
                     .is_some_and(|v| !v.boolean_value(scope));
+            if let Some(flush_fn) = get_prop(scope, global, "__diting_flushCspViolations")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let _ = flush_fn.call(scope, global.into(), &[]);
+            }
             if !is_worker_xhr_csp
                 && (!is_async
                     || url.starts_with("data:")
@@ -1263,6 +917,22 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             let v = get_prop(scope, xs, "responseXML").unwrap_or_else(|| v8::null(scope).into());
             rv.set(v);
         }
+        17..=22 => {
+            // Brand-checked read-only getters for lifted XHR attributes.
+            let prop = match op {
+                17 => "readyState",
+                18 => "status",
+                19 => "statusText",
+                20 => "responseURL",
+                21 => "response",
+                _ => "upload",
+            };
+            if let Some(xs) = lift_slot(scope, global, this) {
+                if let Some(v) = get_prop(scope, xs, prop) {
+                    rv.set(v);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1284,6 +954,57 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
         let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
     }
 
+    let def_ev_handler = |sc: &mut v8::PinScope<'_, '_>,
+                          proto_obj: Local<'_, v8::Object>,
+                          name: &str,
+                          xhr_only: bool| {
+        let gcfg = v8::Array::new(sc, 4);
+        let scfg = v8::Array::new(sc, 4);
+        let nv = v8_str(sc, name);
+        let fv = v8::Boolean::new(sc, false);
+        let tv = v8::Boolean::new(sc, true);
+        let xov = v8::Boolean::new(sc, xhr_only);
+        gcfg.set_index(sc, 0, slot);
+        gcfg.set_index(sc, 1, nv.into());
+        gcfg.set_index(sc, 2, fv.into());
+        gcfg.set_index(sc, 3, xov.into());
+        scfg.set_index(sc, 0, slot);
+        scfg.set_index(sc, 1, nv.into());
+        scfg.set_index(sc, 2, tv.into());
+        scfg.set_index(sc, 3, xov.into());
+        let gsl = alloc_patch_slot(sc, global, gcfg.into());
+        let ssl = alloc_patch_slot(sc, global, scfg.into());
+        if let (Some(gf), Some(sf), Some(oc)) = (
+            make_native_fn(
+                sc,
+                cb_xhr_event_handler,
+                &format!("get {name}"),
+                0,
+                Some(gsl),
+            ),
+            make_native_fn(
+                sc,
+                cb_xhr_event_handler,
+                &format!("set {name}"),
+                1,
+                Some(ssl),
+            ),
+            get_prop(sc, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ) {
+            let desc = v8::Object::new(sc);
+            set_prop(sc, desc, "get", gf.into());
+            set_prop(sc, desc, "set", sf.into());
+            set_prop(sc, desc, "enumerable", tv.into());
+            set_prop(sc, desc, "configurable", tv.into());
+            let _ = call_method(
+                sc,
+                oc,
+                "defineProperty",
+                &[proto_obj.into(), nv.into(), desc.into()],
+            );
+        }
+    };
+
     // XMLHttpRequestEventTarget extends EventTarget
     if let Some((et_ctor, et_proto)) = build_sub_iface(
         scope,
@@ -1296,8 +1017,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
     ) {
         seal_iface(scope, et_ctor, et_proto);
         let _ = call_global(scope, global, "_markNative", &[et_ctor.into()]);
-        let arr = v8::Array::new(scope, 7);
-        for (i, name) in [
+        for name in [
             "onloadstart",
             "onprogress",
             "onabort",
@@ -1305,14 +1025,9 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             "onload",
             "ontimeout",
             "onloadend",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let s = v8_str(scope, name);
-            arr.set_index(scope, i as u32, s.into());
+        ] {
+            def_ev_handler(scope, et_proto, name, false);
         }
-        let _ = call_global(scope, global, "__acc", &[et_ctor.into(), arr.into()]);
     }
 
     // XMLHttpRequest extends XMLHttpRequestEventTarget
@@ -1385,7 +1100,16 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
                 }
             }
         }
-        for (prop_name, g_op) in [("responseText", 15), ("responseXML", 16)] {
+        for (prop_name, g_op) in [
+            ("responseText", 15),
+            ("responseXML", 16),
+            ("readyState", 17),
+            ("status", 18),
+            ("statusText", 19),
+            ("responseURL", 20),
+            ("response", 21),
+            ("upload", 22),
+        ] {
             let ug = mk_op(scope, global, slot, g_op);
             let gn = format!("get {prop_name}");
             if let (Some(gf), Some(oc)) = (
@@ -1408,10 +1132,7 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             }
         }
         seal_iface(scope, ctor, proto);
-        let arr = v8::Array::new(scope, 1);
-        let rs = v8_str(scope, "onreadystatechange");
-        arr.set_index(scope, 0, rs.into());
-        let _ = call_global(scope, global, "__acc", &[ctor.into(), arr.into()]);
+        def_ev_handler(scope, proto, "onreadystatechange", true);
         let _ = call_global(scope, global, "_markNative", &[ctor.into()]);
     }
 }

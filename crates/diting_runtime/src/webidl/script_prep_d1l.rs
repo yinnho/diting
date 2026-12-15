@@ -126,7 +126,9 @@ fn global_eval_code(
             get_prop(tc, global, "eval").and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
             let undef: Local<v8::Value> = v8::undefined(tc).into();
-            let _ = ev_fn.call(tc, undef, &[code]);
+            crate::vm::with_internal_codegen_allowed(tc, |s| {
+                let _ = ev_fn.call(s, undef, &[code]);
+            });
         }
         if tc.has_caught() {
             let ex = tc.exception();
@@ -729,6 +731,33 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 handle_script_error(scope, global, slot, script, &full_url, inorder, err);
                 return;
             }
+            // CSP3 post-redirect check: re-validate final URL after redirect.
+            if let Some(fin) = get_prop(scope, parsed, "final_url")
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|f| !f.is_empty() && *f != full_url)
+            {
+                let nonce_s = get_prop(scope, script, "nonce")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let ok = super::csp_report_d2::check_element_csp(
+                    scope,
+                    global,
+                    "script-dynamic:redirect",
+                    &fin,
+                    &nonce_s,
+                );
+                if !ok {
+                    let mv = v8_str(
+                        scope,
+                        "Blocked redirected script by Content-Security-Policy",
+                    );
+                    let err = v8::Exception::error(scope, mv);
+                    handle_script_error(scope, global, slot, script, &full_url, inorder, err);
+                    return;
+                }
+            }
             let integrity = fctx
                 .get_index(scope, 5)
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -1056,14 +1085,15 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         let kv = v8_str(scope, "script-dynamic");
         let uv_csp = v8_str(scope, &full_url);
         let nv_csp = v8_str(scope, &nonce_s);
-        if call_method(
+        let csp_ok = call_method(
             scope,
             ops,
             "op_csp_allows_url",
             &[kv.into(), uv_csp.into(), nv_csp.into()],
         )
-        .is_some_and(|v| !v.boolean_value(scope))
-        {
+        .is_none_or(|v| v.boolean_value(scope));
+        super::csp_report_d2::flush_csp_violations(scope, global);
+        if !csp_ok {
             if inorder {
                 let em = v8_str(scope, "Blocked by Content-Security-Policy");
                 let err = v8::Exception::error(scope, em);
@@ -1138,16 +1168,22 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = run_fn.call(scope, undef, &[]);
     } else if let Some(code_v) = get_prop(scope, prep, "code").filter(|v| v.boolean_value(scope)) {
+        let Some(code_v) =
+            super::trusted_types_d2::check_script_text_on_prepare(scope, global, script, code_v)
+        else {
+            return;
+        };
         let kv = v8_str(scope, "script");
         let nv_csp = v8_str(scope, &nonce_s);
-        if call_method(
+        let inline_ok = call_method(
             scope,
             ops,
             "op_csp_allows_inline",
             &[kv.into(), nv_csp.into(), code_v],
         )
-        .is_some_and(|v| !v.boolean_value(scope))
-        {
+        .is_none_or(|v| v.boolean_value(scope));
+        super::csp_report_d2::flush_csp_violations(scope, global);
+        if !inline_ok {
             return;
         }
         if is_module {
@@ -1194,7 +1230,9 @@ pub fn install_script_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
     {
         let p = v8_str(scope, "u");
         let b = v8_str(scope, "return import(u);");
-        if let Some(imp) = fn_ctor.new_instance(scope, &[p.into(), b.into()]) {
+        if let Some(imp) = crate::vm::with_internal_codegen_allowed(scope, |s| {
+            fn_ctor.new_instance(s, &[p.into(), b.into()])
+        }) {
             state.set_index(scope, 2, imp.into());
         }
     }

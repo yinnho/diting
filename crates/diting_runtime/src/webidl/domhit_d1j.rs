@@ -545,11 +545,24 @@ pub(super) unsafe extern "C" fn cb_hit_target(info: *const FunctionCallbackInfo)
         let px = v8::Number::new(scope, x - ox);
         let py = v8::Number::new(scope, y - oy);
         v8::tc_scope!(let tc, scope);
-        let el_opt = call_method(tc, doc, "elementFromPoint", &[px.into(), py.into()])
+        let cand_el = get_prop(tc, global, "__ditingHitCandidates")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|f| f.call(tc, doc.into(), &[px.into(), py.into()]))
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .filter(|a| a.length() > 0)
+            .and_then(|a| a.get_index(tc, 0))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         if tc.has_caught() {
             tc.reset();
         }
+        let el_opt = cand_el.or_else(|| {
+            let e = call_method(tc, doc, "elementFromPoint", &[px.into(), py.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if tc.has_caught() {
+                tc.reset();
+            }
+            e
+        });
         let Some(el) = el_opt else {
             hit_el = None;
             break;

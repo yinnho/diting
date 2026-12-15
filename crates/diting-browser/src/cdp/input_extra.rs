@@ -101,7 +101,11 @@ globalThis.__diting_hitTarget = function(x, y) {
   globalThis.__diting_lastRootXY = [x, y];
   var doc = document, cx = x, cy = y, el = null;
   for (var depth = 0; depth < 8; depth++) {
-    el = (doc && doc.elementFromPoint) ? doc.elementFromPoint(cx, cy) : null;
+    var cands = (typeof globalThis.__ditingHitCandidates === 'function' && doc)
+      ? globalThis.__ditingHitCandidates.call(doc, cx, cy) : null;
+    el = (cands && cands.length)
+      ? cands[0]
+      : ((doc && doc.elementFromPoint) ? doc.elementFromPoint(cx, cy) : null);
     if (!el || el.localName !== 'iframe') break;
     var idoc = el._iframeDoc || null;
     if (!idoc || typeof idoc.elementFromPoint !== 'function') break;

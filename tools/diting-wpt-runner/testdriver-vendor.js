@@ -657,16 +657,32 @@
     }
   }
 
+  function hasNonPassive(win, target, type) {
+    const fn =
+      (win && typeof win.__diting_hasNonPassiveListener === "function" && win.__diting_hasNonPassiveListener) ||
+      (typeof global.__diting_hasNonPassiveListener === "function" && global.__diting_hasNonPassiveListener);
+    if (fn) {
+      try {
+        return !!fn(target, type);
+      } catch (_) {}
+    }
+    return true;
+  }
+
   function dispatchTouch(win, target, type, ps, mods) {
     const TE = winCtor(win, "TouchEvent");
     const Ev = winCtor(win, "Event");
     if (!target) return true;
+    let cancelable = type !== "touchcancel";
+    if (type === "touchstart" || type === "touchmove") {
+      cancelable = hasNonPassive(win, target, type);
+    }
     try {
       if (TE) {
         return target.dispatchEvent(
           new TE(type, {
             bubbles: true,
-            cancelable: type !== "touchcancel",
+            cancelable,
             composed: true,
             view: win,
             ctrlKey: !!mods.ctrlKey,
@@ -680,7 +696,7 @@
     if (Ev) {
       try {
         return target.dispatchEvent(
-          new Ev(type, { bubbles: true, cancelable: type !== "touchcancel", composed: true })
+          new Ev(type, { bubbles: true, cancelable, composed: true })
         );
       } catch (_) {}
     }
@@ -1069,11 +1085,12 @@
     const WE = winCtor(activeWin, "WheelEvent");
     const Ev = winCtor(activeWin, "Event");
     let ok = true;
+    const wheelCancelable = hasNonPassive(activeWin, target, "wheel");
     if (WE) {
       ok = target.dispatchEvent(
         new WE("wheel", {
           bubbles: true,
-          cancelable: true,
+          cancelable: wheelCancelable,
           composed: true,
           view: activeWin,
           clientX: resolved.x,
@@ -1087,6 +1104,33 @@
           metaKey: inputState.modifiers.metaKey,
         })
       );
+    }
+    if (ok && WE) {
+      const mwCancelable = hasNonPassive(activeWin, target, "mousewheel");
+      const mw = new WE("mousewheel", {
+        bubbles: true,
+        cancelable: mwCancelable,
+        composed: true,
+        view: activeWin,
+        clientX: resolved.x,
+        clientY: resolved.y,
+        deltaX: dx,
+        deltaY: dy,
+        deltaMode: 0,
+        ctrlKey: inputState.modifiers.ctrlKey,
+        shiftKey: inputState.modifiers.shiftKey,
+        altKey: inputState.modifiers.altKey,
+        metaKey: inputState.modifiers.metaKey,
+      });
+      const wdY = Math.round(-dy * 3);
+      const wdX = Math.round(-dx * 3);
+      const wd = wdY !== 0 ? wdY : wdX;
+      try {
+        if (!("wheelDelta" in mw)) Object.defineProperty(mw, "wheelDelta", { value: wd, configurable: true });
+        if (!("wheelDeltaX" in mw)) Object.defineProperty(mw, "wheelDeltaX", { value: wdX, configurable: true });
+        if (!("wheelDeltaY" in mw)) Object.defineProperty(mw, "wheelDeltaY", { value: wdY, configurable: true });
+      } catch (_) {}
+      ok = target.dispatchEvent(mw) && ok;
     }
     if (!ok) return;
     let scroller = target;

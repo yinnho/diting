@@ -4,6 +4,7 @@ mod selector_lang;
 pub mod serialize;
 pub mod tree;
 pub mod tree_sink;
+pub mod xml_parse;
 
 pub use export::{
     DomExportOptions, EmbeddedDoc, EmbeddedDocProvider, ExportResult, FrameInlineMode,
@@ -17,6 +18,7 @@ pub use tree_sink::{
     parse_fragment_without_dsd, parse_fragment_without_dsd_with_context, parse_html,
     parse_html_with_options, parse_template_fragment, parse_template_fragment_without_dsd,
 };
+pub use xml_parse::parse_xml;
 
 #[cfg(test)]
 mod tests;

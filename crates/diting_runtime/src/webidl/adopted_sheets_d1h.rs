@@ -11,7 +11,7 @@ use super::blob_form_d1e::{
 };
 use super::convert::throw_type_error;
 use super::cssom_sheets_d1h::read_slot_obj;
-use super::dom_wrap_sel_d1h::mk_fn;
+use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
@@ -1024,6 +1024,42 @@ pub(super) unsafe extern "C" fn cb_adopted_wrap_method(info: *const FunctionCall
     ReturnValue::from_function_callback_info(info).set(res);
 }
 
+/// `ShadowRoot.prototype.styleSheets`: returns a `StyleSheetList` containing
+/// only `<style>` / `<link rel="stylesheet">` sheets inside the shadow tree,
+/// strictly EXCLUDING `adoptedStyleSheets`.
+pub(super) unsafe extern "C" fn cb_shadow_stylesheets_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let sheets = v8::Array::new(scope, 0);
+    let mut idx = 0u32;
+    let qsel = v8_str(scope, "style, link");
+    if let Some(list) = call_method(scope, this, "querySelectorAll", &[qsel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let len = get_prop(scope, list, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            let Some(el) = list.get_index(scope, i) else {
+                continue;
+            };
+            if let Some(sh) = call_global(scope, global, "_elementSheet", &[el])
+                .filter(|v| v.is_object() && !v.is_null())
+            {
+                let _ = sheets.set_index(scope, idx, sh);
+                idx += 1;
+            }
+        }
+    }
+    let out =
+        call_global(scope, global, "_sheetList", &[sheets.into()]).unwrap_or_else(|| sheets.into());
+    ReturnValue::from_function_callback_info(info).set(out);
+}
+
 pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(sheet_cache) = new_wm(scope, global) else {
         return;
@@ -1093,5 +1129,161 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             let _ = cs_proto.define_property(scope, k.into(), &d);
             let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
         }
+    }
+
+    if let Some(sr_proto) = get_prop(scope, global, "ShadowRoot")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        def_acc_data(
+            scope,
+            sr_proto,
+            "styleSheets",
+            cb_shadow_stylesheets_get,
+            None,
+            None,
+        );
+    }
+}
+
+fn is_text_entry_element(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let tag = get_prop(scope, el, "tagName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(tag.as_str(), "textarea" | "select") {
+        return true;
+    }
+    if tag == "input" {
+        let tk = v8_str(scope, "type");
+        let t = call_method(scope, el, "getAttribute", &[tk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_else(|| "text".to_string());
+        return !matches!(
+            t.as_str(),
+            "button" | "submit" | "reset" | "image" | "checkbox" | "radio" | "file" | "hidden"
+        );
+    }
+    let ck = v8_str(scope, "contenteditable");
+    call_method(scope, el, "getAttribute", &[ck.into()])
+        .filter(|v| v.is_string())
+        .is_some_and(|v| {
+            matches!(
+                v.to_rust_string_lossy(scope)
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "" | "true" | "plaintext-only"
+            )
+        })
+}
+
+pub(super) unsafe extern "C" fn cb_elem_focus_hook(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let this = args.this();
+    let Some(orig) = super::tail_dom_canvas::read_patch_slot(scope, global, slot)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let prev_state: (i32, bool, bool) =
+        super::cssom_sheets_d1h::call_dom_state_op(scope, global, "op_get_focus_state", &[])
+            .filter(|v| v.is_string())
+            .map(|v| {
+                let s = v.to_rust_string_lossy(scope);
+                let mut it = s.split(',');
+                let fid = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
+                let vis = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0) != 0;
+                let kbd = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(1) != 0;
+                (fid, vis, kbd)
+            })
+            .unwrap_or((-1, false, true));
+
+    let opt_arg = args.get(0);
+    let explicit_fv = if opt_arg.is_object() && !opt_arg.is_null() {
+        Local::<v8::Object>::try_from(opt_arg)
+            .ok()
+            .and_then(|o| get_prop(scope, o, "focusVisible"))
+            .filter(|v| !v.is_undefined())
+            .map(|v| v.boolean_value(scope))
+    } else {
+        None
+    };
+
+    let mut argv = Vec::with_capacity(args.length() as usize);
+    for i in 0..args.length() {
+        argv.push(args.get(i));
+    }
+    if orig.call(scope, this.into(), &argv).is_none() {
+        return;
+    }
+    let Some(nid) = get_prop(scope, this, "_nid").and_then(|v| v.int32_value(scope)) else {
+        return;
+    };
+    let is_now_active = get_prop(scope, global, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "activeElement"))
+        .is_some_and(|ae| ae.strict_equals(this.into()));
+    if !is_now_active {
+        return;
+    }
+    let visible = match explicit_fv {
+        Some(v) => v,
+        None => {
+            if prev_state.0 == nid {
+                prev_state.1 || is_text_entry_element(scope, this)
+            } else {
+                is_text_entry_element(scope, this) || prev_state.2
+            }
+        }
+    };
+    let nv = v8::Integer::new(scope, nid);
+    let tr = v8::Boolean::new(scope, true);
+    let vv = v8::Boolean::new(scope, visible);
+    let neg1 = v8::Integer::new(scope, -1);
+    let _ = super::cssom_sheets_d1h::call_dom_state_op(
+        scope,
+        global,
+        "op_set_focus_visible",
+        &[nv.into(), tr.into(), vv.into(), neg1.into()],
+    );
+}
+
+pub(super) unsafe extern "C" fn cb_elem_blur_hook(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let this = args.this();
+    let Some(orig) = super::tail_dom_canvas::read_patch_slot(scope, global, slot)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    if orig.call(scope, this.into(), &[]).is_none() {
+        return;
+    }
+    let still_active = get_prop(scope, global, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "activeElement"))
+        .is_some_and(|ae| ae.strict_equals(this.into()));
+    if !still_active {
+        let neg1 = v8::Integer::new(scope, -1);
+        let fl = v8::Boolean::new(scope, false);
+        let _ = super::cssom_sheets_d1h::call_dom_state_op(
+            scope,
+            global,
+            "op_set_focus_visible",
+            &[neg1.into(), fl.into(), fl.into(), neg1.into()],
+        );
     }
 }

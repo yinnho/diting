@@ -25,7 +25,8 @@ pub(super) const ST_PERF_NOISE: u32 = 8;
 pub(super) const ST_PERF_INIT: u32 = 9;
 pub(super) const ST_SUPPORTED_TYPES: u32 = 10;
 pub(super) const ST_DROPPED_MAP: u32 = 11;
-pub(super) const ST_LEN: i32 = 12;
+pub(super) const ST_PST_WM: u32 = 12;
+pub(super) const ST_LEN: i32 = 13;
 
 pub(super) const RESERVED_TIMING_ATTRS: [&str; 21] = [
     "navigationStart",
@@ -585,28 +586,87 @@ unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
     let Some((st, op)) = read_op_st(scope, global, args.data()) else {
         return;
     };
+    let Some(bag) = entry_bag(scope, st, args.this().into()) else {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    };
+    let Some(prt) = get_prop(scope, bag, "prt").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    };
     match op {
-        3 | 22 | 23 => {
-            rv.set(v8_str(scope, "").into());
+        3 => {
+            let s = get_prop(scope, prt, "deliveryType")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| {
+                    if get_prop(scope, prt, "fromCache").is_some_and(|v| v.boolean_value(scope)) {
+                        "cache".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
+            rv.set(v8_str(scope, &s).into());
             return;
         }
         17 => {
-            rv.set(v8::Array::new(scope, 0).into());
+            if let Some(cached) =
+                get_prop(scope, prt, "_stFrozen").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                rv.set(cached.into());
+                return;
+            }
+            let out = v8::Array::new(scope, 0);
+            let mut oi = 0u32;
+            if let Some(raw_arr) = get_prop(scope, prt, "serverTiming")
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                for i in 0..raw_arr.length() {
+                    if let Some(item) = raw_arr
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let n = get_prop(scope, item, "name")
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        let d = get_prop(scope, item, "duration")
+                            .and_then(|v| v.number_value(scope))
+                            .filter(|x| x.is_finite())
+                            .unwrap_or(0.0);
+                        let desc = get_prop(scope, item, "description")
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        if let Some(pst) = super::perf_observer_d1n::mint_server_timing(
+                            scope, global, st, &n, d, &desc,
+                        ) {
+                            out.set_index(scope, oi, pst.into());
+                            oi += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(oc) = get_prop(scope, global, "Object")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, oc, "freeze", &[out.into()]);
+            }
+            set_prop(scope, prt, "_stFrozen", out.into());
+            rv.set(out.into());
             return;
         }
         20 | 21 => {
             rv.set(v8::Integer::new(scope, 0).into());
             return;
         }
+        22 | 23 => {
+            rv.set(v8_str(scope, "").into());
+            return;
+        }
         _ => {}
     }
-    let Some(bag) = entry_bag(scope, st, args.this().into()) else {
-        return;
-    };
-    let Some(prt) = get_prop(scope, bag, "prt").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
     match op {
         0 => {
             let s = get_prop(scope, prt, "initiatorType")
@@ -795,6 +855,17 @@ unsafe extern "C" fn cb_prt_to_json(info: *const FunctionCallbackInfo) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
+    let Some(bag) = entry_bag(scope, st, args.this().into()) else {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    };
+    if get_prop(scope, bag, "prt")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .is_none()
+    {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    }
     rv.set(prt_to_json_obj(scope, st, args.this()).into());
 }
 
@@ -959,6 +1030,20 @@ unsafe extern "C" fn cb_pnav_acc(info: *const FunctionCallbackInfo) {
     let Some((st, op)) = read_op_st(scope, global, args.data()) else {
         return;
     };
+    let Some(bag) = entry_bag(scope, st, args.this().into()) else {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    };
+    let is_nav = get_prop(scope, bag, "entryType")
+        .map(|v| v.to_rust_string_lossy(scope) == "navigation")
+        .unwrap_or(false);
+    let Some(prt) = get_prop(scope, bag, "prt")
+        .filter(|_| is_nav)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    };
     match op {
         10 | 11 => {
             rv.set(v8::Integer::new(scope, 0).into());
@@ -970,13 +1055,6 @@ unsafe extern "C" fn cb_pnav_acc(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-    let Some(bag) = entry_bag(scope, st, args.this().into()) else {
-        return;
-    };
-    let Some(prt) = get_prop(scope, bag, "prt").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
     if op == 8 {
         let s = get_prop(scope, prt, "type")
             .filter(|v| v.boolean_value(scope))
@@ -1030,6 +1108,17 @@ unsafe extern "C" fn cb_pnav_to_json(info: *const FunctionCallbackInfo) {
     let Some(st) = read_st(scope, global, args.data()) else {
         return;
     };
+    let Some(bag) = entry_bag(scope, st, args.this().into()) else {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    };
+    if !get_prop(scope, bag, "entryType")
+        .map(|v| v.to_rust_string_lossy(scope) == "navigation")
+        .unwrap_or(false)
+    {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    }
     let this = args.this();
     let o = prt_to_json_obj(scope, st, this);
     for k in [
@@ -1059,7 +1148,7 @@ pub(super) fn install_perf_entries<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let st = v8::Array::new(scope, ST_LEN);
-    for idx in [ST_ENTRY_WM, ST_POEL_WM, ST_PO_WM] {
+    for idx in [ST_ENTRY_WM, ST_POEL_WM, ST_PO_WM, ST_PST_WM] {
         let wm = new_weak_map(scope, global)?;
         st.set_index(scope, idx, wm.into());
     }

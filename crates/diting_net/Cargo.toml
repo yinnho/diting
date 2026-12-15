@@ -27,6 +27,7 @@ url = "2"
 # The browser-fidelity HTTP stack lives in this repository (vendored from the wreq
 # family, see crates/VENDORED.md) - no external pre-release pins to track.
 diting_profiles = { path = "../diting_profiles" }
+diting_wire_proto = { path = "../diting_wire_proto" }
 
 # prefix-symbols renames BoringSSL exports to avoid clashing with system OpenSSL,
 # but the renaming is only correct on Linux/Android (per the wreq README it came from).

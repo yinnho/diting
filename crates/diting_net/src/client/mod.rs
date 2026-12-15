@@ -16,6 +16,7 @@ pub(crate) mod metadata;
 mod observer;
 pub mod policy;
 pub(crate) mod routing;
+mod scripted_meta;
 mod shared_pool;
 pub mod ssrf;
 mod stealth;
@@ -28,6 +29,7 @@ pub use observer::{
     CallbackRegistry, InterceptResolution, InterceptedRequest, RedirectHop, RequestCallback,
     RequestInfo, ResponseCallback, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
+pub use scripted_meta::NetError;
 
 use policy::custom_cert_store_requested;
 pub(crate) use policy::fetch_file_url;
@@ -1365,67 +1367,6 @@ impl HttpClient {
 
         Err(NetError::TooManyRedirects(current_url.to_string()))
     }
-
-    pub async fn set_user_agent(&self, ua: &str) {
-        *self.user_agent.write().await = ua.to_string();
-    }
-
-    pub async fn set_accept_language(&self, lang: &str) {
-        *self.accept_language.write().await = lang.to_string();
-        // An explicit setter pins the language on both routes.
-        self.lang_pinned
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Put the language back the way the caller found it: the string and
-    /// the pin move together, so a client that followed its route follows
-    /// it again.
-    pub async fn restore_accept_language(&self, lang: &str, pinned: bool) {
-        *self.accept_language.write().await = lang.to_string();
-        self.lang_pinned
-            .store(pinned, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    pub async fn set_extra_headers(&self, headers: HashMap<String, String>) {
-        *self.extra_headers.write().await = headers;
-    }
-
-    pub fn active_requests(&self) -> u32 {
-        self.in_flight.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-impl Default for HttpClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl NetError {
-    /// How the request failed, where that is known.
-    pub fn failure(&self) -> crate::NetFailure {
-        match self {
-            NetError::Transport { kind, .. } => kind.clone(),
-            _ => crate::NetFailure::Other,
-        }
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum NetError {
-    #[error("Network error: {0}")]
-    Network(String),
-
-    /// A request that failed in transit: what happened, and the words for
-    /// it. Reads exactly as [`NetError::Network`] does.
-    #[error("Network error: {message}")]
-    Transport {
-        kind: crate::NetFailure,
-        message: String,
-    },
-
-    #[error("Too many redirects: {0}")]
-    TooManyRedirects(String),
 }
 
 #[cfg(test)]

@@ -6,6 +6,10 @@ use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnVal
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
+use super::css_rules_keyframes_d1m::{
+    canonicalize_css_decl_value, canonicalize_flex_shorthand, canonicalize_overflow_shorthand,
+    contains_var_ci, format_css_color_read_value, is_css_wide_keyword, split_css_important,
+};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{wm_get, wm_set, RawCb};
@@ -31,55 +35,6 @@ use super::v8_util::read_slot_obj;
 // ============================================================================
 // 1. css_style_decl.js
 // ============================================================================
-
-/// Pure-Rust implementation of Chrome's comma-space formatting for `rgb()`/`rgba()`
-/// inside `color` / `*-color` property values.
-fn format_css_color_read_value(name: &str, value: &str) -> String {
-    if value.is_empty() || (name != "color" && !name.ends_with("-color")) {
-        return value.to_string();
-    }
-    let bytes = value.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 8);
-    let mut i = 0;
-    while i < len {
-        // Case-insensitive check for "rgb(" or "rgba("
-        let rem = &value[i..];
-        let prefix_len = if rem
-            .get(..5)
-            .is_some_and(|p| p.eq_ignore_ascii_case("rgba("))
-        {
-            Some(5)
-        } else if rem.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("rgb(")) {
-            Some(4)
-        } else {
-            None
-        };
-        if let Some(plen) = prefix_len {
-            if let Some(close_rel) = rem[plen..].find(')') {
-                let inner = &rem[plen..plen + close_rel];
-                if inner.contains(',') {
-                    out.push_str(&rem[..plen]);
-                    let mut first = true;
-                    for part in inner.split(',') {
-                        if !first {
-                            out.push_str(", ");
-                        }
-                        first = false;
-                        out.push_str(part.trim());
-                    }
-                    out.push(')');
-                    i += plen + close_rel + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = rem.chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
 
 fn own_string_entries<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -108,233 +63,39 @@ fn own_string_entries<'s>(
     out
 }
 
-/// Split a trailing CSS `!important` annotation (`! important`, ASCII
-/// case-insensitive, per CSS Syntax §8.2) from a declaration value.
-fn split_css_important(raw: &str) -> (&str, bool) {
-    let trimmed = raw.trim();
-    if trimmed.len() < 10 {
-        return (trimmed, false);
+fn normalize_css_prop_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    raw_k: &str,
+    from_css_block: bool,
+) -> String {
+    let t = raw_k.trim();
+    if t.is_empty() {
+        return String::new();
     }
-    let tail_start = trimmed.len() - 9;
-    if !trimmed.is_char_boundary(tail_start)
-        || !trimmed[tail_start..].eq_ignore_ascii_case("important")
+    if t.starts_with("--") {
+        return if t.len() > 2 {
+            t.to_string()
+        } else {
+            String::new()
+        };
+    }
+    if from_css_block {
+        return t.to_ascii_lowercase();
+    }
+    let starts_upper = t.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
+    let is_vendor_pascal = t.starts_with("Webkit") || t.starts_with("Moz");
+    if t.contains('-')
+        || t.bytes().all(|b| !b.is_ascii_lowercase())
+        || (starts_upper && !is_vendor_pascal)
     {
-        return (trimmed, false);
+        return t.to_ascii_lowercase();
     }
-    let before_kw = trimmed[..tail_start].trim_end_matches(|c: char| c.is_ascii_whitespace());
-    if let Some(val) = before_kw.strip_suffix('!') {
-        (
-            val.trim_end_matches(|c: char| c.is_ascii_whitespace()),
-            true,
-        )
-    } else {
-        (trimmed, false)
-    }
-}
-
-fn is_css_wide_keyword(s: &str) -> bool {
-    s.eq_ignore_ascii_case("inherit")
-        || s.eq_ignore_ascii_case("initial")
-        || s.eq_ignore_ascii_case("unset")
-        || s.eq_ignore_ascii_case("revert")
-        || s.eq_ignore_ascii_case("revert-layer")
-}
-
-fn is_css_value_function(s: &str) -> bool {
-    let Some(open) = s.find('(') else {
-        return false;
-    };
-    if open == 0 || !s.ends_with(')') {
-        return false;
-    }
-    let name = &s[..open];
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return false;
-    }
-    let mut depth = 0i32;
-    for b in s[open..].bytes() {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    depth == 0
-}
-
-fn parse_css_number(s: &str) -> Option<f64> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut i = 0;
-    if bytes[i] == b'+' || bytes[i] == b'-' {
-        i += 1;
-    }
-    let mut saw_digit = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        saw_digit = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        let frac_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            saw_digit = true;
-            i += 1;
-        }
-        // CSS Syntax §4.3.3: a decimal point MUST be followed by at least one digit.
-        if i == frac_start {
-            return None;
-        }
-    }
-    if !saw_digit {
-        return None;
-    }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let exp_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == exp_start {
-            return None;
-        }
-    }
-    if i != bytes.len() {
-        return None;
-    }
-    let n = s.parse::<f64>().ok()?;
-    n.is_finite().then_some(n)
-}
-
-fn format_css_number(n: f64) -> String {
-    let norm = if n == 0.0 { 0.0 } else { n };
-    norm.to_string()
-}
-
-fn parse_css_integer(s: &str) -> Option<i64> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let start = usize::from(bytes[0] == b'+' || bytes[0] == b'-');
-    if start >= bytes.len() || !bytes[start..].iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    s.parse::<i64>().ok()
-}
-
-/// CSSOM §6.7.2 specified-value validation and canonical `<number>` / `<integer>`
-/// serialization for numeric CSS properties.
-///
-/// Crucially, `opacity: .55` MUST serialize as `"0.55"` (canonical `<number>`):
-/// legacy jQuery 1.x capability-tests `/^0.55$/.test(a.style.opacity)` and falls
-/// back to IE8 `style.removeAttribute("filter")` when leading zero is omitted.
-fn has_top_level_colon(s: &str) -> bool {
-    let mut quote: u8 = 0;
-    let mut paren: i32 = 0;
-    let mut esc = false;
-    for b in s.bytes() {
-        if esc {
-            esc = false;
-            continue;
-        }
-        if b == b'\\' {
-            esc = true;
-            continue;
-        }
-        if quote != 0 {
-            if b == quote {
-                quote = 0;
-            }
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = b,
-            b'(' => paren += 1,
-            b')' => paren = (paren - 1).max(0),
-            b':' if paren == 0 => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<String> {
-    if prop.starts_with("--") {
-        return Some(raw.to_string());
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || has_top_level_colon(trimmed) {
-        return None;
-    }
-    match prop {
-        "opacity"
-        | "fill-opacity"
-        | "stroke-opacity"
-        | "flood-opacity"
-        | "stop-opacity"
-        | "shape-image-threshold" => {
-            if is_css_wide_keyword(trimmed) {
-                return Some(trimmed.to_ascii_lowercase());
-            }
-            if is_css_value_function(trimmed) {
-                return Some(trimmed.to_string());
-            }
-            if let Some(pct) = trimmed.strip_suffix('%') {
-                let n = parse_css_number(pct)?;
-                return Some(format!("{}%", format_css_number(n)));
-            }
-            let n = parse_css_number(trimmed)?;
-            Some(format_css_number(n))
-        }
-        "flex-grow" | "flex-shrink" => {
-            if is_css_wide_keyword(trimmed) {
-                return Some(trimmed.to_ascii_lowercase());
-            }
-            if is_css_value_function(trimmed) {
-                return Some(trimmed.to_string());
-            }
-            let n = parse_css_number(trimmed)?;
-            if n < 0.0 {
-                return None;
-            }
-            Some(format_css_number(n))
-        }
-        "z-index" => {
-            if trimmed.eq_ignore_ascii_case("auto") || is_css_wide_keyword(trimmed) {
-                return Some(trimmed.to_ascii_lowercase());
-            }
-            if is_css_value_function(trimmed) {
-                return Some(trimmed.to_string());
-            }
-            let n = parse_css_integer(trimmed)?;
-            Some(n.to_string())
-        }
-        "order" => {
-            if is_css_wide_keyword(trimmed) {
-                return Some(trimmed.to_ascii_lowercase());
-            }
-            if is_css_value_function(trimmed) {
-                return Some(trimmed.to_string());
-            }
-            let n = parse_css_integer(trimmed)?;
-            Some(n.to_string())
-        }
-        _ => Some(trimmed.to_string()),
-    }
+    let ks = v8_str(scope, t);
+    call_global(scope, global, "_cssCamelToKebab", &[ks.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| t.to_ascii_lowercase())
 }
 
 fn ensure_priorities<'s>(
@@ -365,6 +126,20 @@ fn clear_own_props(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>)
     }
 }
 
+fn get_prio_flag(
+    scope: &mut v8::PinScope<'_, '_>,
+    priorities: Option<Local<'_, v8::Object>>,
+    k: &str,
+) -> bool {
+    let Some(prios) = priorities else {
+        return false;
+    };
+    let kv = v8_str(scope, k);
+    prios
+        .get(scope, kv.into())
+        .is_some_and(|pv| pv.is_string() && pv.to_rust_string_lossy(scope) == "important")
+}
+
 fn serialize_css_props(
     scope: &mut v8::PinScope<'_, '_>,
     props: Local<'_, v8::Object>,
@@ -374,26 +149,125 @@ fn serialize_css_props(
     if entries.is_empty() {
         return String::new();
     }
+    let map: std::collections::HashMap<&str, &str> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let merge_overflow = map.contains_key("overflow-x")
+        && map.contains_key("overflow-y")
+        && get_prio_flag(scope, priorities, "overflow-x")
+            == get_prio_flag(scope, priorities, "overflow-y");
+    let merge_flex = map.contains_key("flex-grow")
+        && map.contains_key("flex-shrink")
+        && map.contains_key("flex-basis")
+        && get_prio_flag(scope, priorities, "flex-grow")
+            == get_prio_flag(scope, priorities, "flex-shrink")
+        && get_prio_flag(scope, priorities, "flex-grow")
+            == get_prio_flag(scope, priorities, "flex-basis");
+
+    let mut emitted_overflow = false;
+    let mut emitted_flex = false;
     let mut out = String::new();
-    for (idx, (k, v)) in entries.iter().enumerate() {
-        if idx > 0 {
+    let mut count = 0usize;
+    for (k, v) in &entries {
+        if merge_overflow && (k == "overflow-x" || k == "overflow-y") {
+            if emitted_overflow {
+                continue;
+            }
+            emitted_overflow = true;
+            let ox = map["overflow-x"];
+            let oy = map["overflow-y"];
+            let sh = if ox == oy {
+                ox.to_string()
+            } else {
+                format!("{ox} {oy}")
+            };
+            if count > 0 {
+                out.push_str("; ");
+            }
+            count += 1;
+            out.push_str("overflow: ");
+            out.push_str(&sh);
+            if get_prio_flag(scope, priorities, "overflow-x") {
+                out.push_str(" !important");
+            }
+            continue;
+        }
+        if merge_flex && matches!(k.as_str(), "flex-grow" | "flex-shrink" | "flex-basis") {
+            if emitted_flex {
+                continue;
+            }
+            emitted_flex = true;
+            let g = map["flex-grow"];
+            let s = map["flex-shrink"];
+            let b = map["flex-basis"];
+            let sh = if g == s && s == b && is_css_wide_keyword(g) {
+                g.to_string()
+            } else {
+                format!("{g} {s} {b}")
+            };
+            if count > 0 {
+                out.push_str("; ");
+            }
+            count += 1;
+            out.push_str("flex: ");
+            out.push_str(&sh);
+            if get_prio_flag(scope, priorities, "flex-grow") {
+                out.push_str(" !important");
+            }
+            continue;
+        }
+        if count > 0 {
             out.push_str("; ");
         }
+        count += 1;
         out.push_str(k);
         out.push_str(": ");
         out.push_str(v);
-        if let Some(prios) = priorities {
-            let kv = v8_str(scope, k);
-            if prios
-                .get(scope, kv.into())
-                .is_some_and(|pv| pv.is_string() && pv.to_rust_string_lossy(scope) == "important")
-            {
-                out.push_str(" !important");
-            }
+        if get_prio_flag(scope, priorities, k) {
+            out.push_str(" !important");
         }
     }
-    out.push(';');
+    if count > 0 {
+        out.push(';');
+    }
     out
+}
+
+/// Set one property/priority slot into `props`/`priorities`, returning whether
+/// the stored value or priority actually changed.
+#[allow(clippy::too_many_arguments)]
+fn set_one_decl_slot(
+    scope: &mut v8::PinScope<'_, '_>,
+    props: Local<'_, v8::Object>,
+    priorities: Local<'_, v8::Object>,
+    key: &str,
+    val: Local<'_, v8::Value>,
+    val_str: &str,
+    is_important: bool,
+    respect_existing_important: bool,
+) -> bool {
+    let kv = v8_str(scope, key);
+    let was_imp = get_prio_flag(scope, Some(priorities), key);
+    if respect_existing_important && was_imp && !is_important {
+        return false;
+    }
+    let old_opt = props
+        .get(scope, kv.into())
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    let same = old_opt.as_deref() == Some(val_str) && was_imp == is_important;
+    if same {
+        return false;
+    }
+    let _ = props.set(scope, kv.into(), val);
+    if is_important {
+        let imp = v8_str(scope, "important");
+        let _ = priorities.set(scope, kv.into(), imp.into());
+    } else {
+        let _ = priorities.delete(scope, kv.into());
+    }
+    true
 }
 
 fn parse_css_into(
@@ -413,21 +287,97 @@ fn parse_css_into(
         if let Some(colon) = decl.find(':') {
             if colon > 0 {
                 let raw_k = decl[..colon].trim();
-                let raw_v_full = decl[colon + 1..].trim();
-                if raw_k.is_empty() || raw_v_full.is_empty() {
-                    continue;
-                }
-                let (raw_v, is_important) = split_css_important(raw_v_full);
-                if raw_v.is_empty() {
-                    continue;
-                }
-                let rk = v8_str(scope, raw_k);
-                let k_val = call_global(scope, global, "_cssCamelToKebab", &[rk.into()]);
-                let k_str = k_val
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
+                let raw_after_colon = &decl[colon + 1..];
+                let k_str = normalize_css_prop_name(scope, global, raw_k, true);
                 if k_str.is_empty() {
+                    continue;
+                }
+                let (raw_v, is_important) = if k_str.starts_with("--") {
+                    let (stripped, imp) = split_css_important(raw_after_colon);
+                    if stripped.is_empty() {
+                        if !imp && !raw_after_colon.is_empty() && raw_after_colon.trim().is_empty()
+                        {
+                            (" ", false)
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        (stripped, imp)
+                    }
+                } else {
+                    let raw_v_full = raw_after_colon.trim();
+                    if raw_v_full.is_empty() {
+                        continue;
+                    }
+                    let (rv, imp) = split_css_important(raw_v_full);
+                    if rv.is_empty() {
+                        continue;
+                    }
+                    (rv, imp)
+                };
+                if k_str == "overflow" && !contains_var_ci(raw_v) {
+                    if let Some((ox, oy)) = canonicalize_overflow_shorthand(raw_v) {
+                        let oxv = v8_str(scope, &ox);
+                        let oyv = v8_str(scope, &oy);
+                        let _ = set_one_decl_slot(
+                            scope,
+                            props,
+                            priorities,
+                            "overflow-x",
+                            oxv.into(),
+                            &ox,
+                            is_important,
+                            true,
+                        );
+                        let _ = set_one_decl_slot(
+                            scope,
+                            props,
+                            priorities,
+                            "overflow-y",
+                            oyv.into(),
+                            &oy,
+                            is_important,
+                            true,
+                        );
+                    }
+                    continue;
+                }
+                if k_str == "flex" && !contains_var_ci(raw_v) {
+                    if let Some((g, s, b)) = canonicalize_flex_shorthand(raw_v) {
+                        let gv = v8_str(scope, &g);
+                        let sv = v8_str(scope, &s);
+                        let bv = v8_str(scope, &b);
+                        let _ = set_one_decl_slot(
+                            scope,
+                            props,
+                            priorities,
+                            "flex-grow",
+                            gv.into(),
+                            &g,
+                            is_important,
+                            true,
+                        );
+                        let _ = set_one_decl_slot(
+                            scope,
+                            props,
+                            priorities,
+                            "flex-shrink",
+                            sv.into(),
+                            &s,
+                            is_important,
+                            true,
+                        );
+                        let _ = set_one_decl_slot(
+                            scope,
+                            props,
+                            priorities,
+                            "flex-basis",
+                            bv.into(),
+                            &b,
+                            is_important,
+                            true,
+                        );
+                    }
                     continue;
                 }
                 let Some(canon_v) = canonicalize_css_decl_value(&k_str, raw_v) else {
@@ -440,13 +390,16 @@ fn parse_css_into(
                         .map(|v| v.boolean_value(scope))
                         .unwrap_or(false);
                 if accepted {
-                    let _ = props.set(scope, kv.into(), vv.into());
-                    if is_important {
-                        let imp = v8_str(scope, "important");
-                        let _ = priorities.set(scope, kv.into(), imp.into());
-                    } else {
-                        let _ = priorities.delete(scope, kv.into());
-                    }
+                    let _ = set_one_decl_slot(
+                        scope,
+                        props,
+                        priorities,
+                        &k_str,
+                        vv.into(),
+                        &canon_v,
+                        is_important,
+                        true,
+                    );
                 }
             }
         }
@@ -534,10 +487,47 @@ fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) 
     let tv = v8_str(scope, &text);
     set_prop(scope, st, "last", tv.into());
     let sk = v8_str(scope, "style");
-    if !text.is_empty() {
-        let _ = call_method(scope, owner, "setAttribute", &[sk.into(), tv.into()]);
-    } else {
-        let _ = call_method(scope, owner, "removeAttribute", &[sk.into()]);
+    // CSSOM §6.7.2: updating the style attribute ALWAYS writes `setAttribute("style", text)`
+    // (including `""`), never removing the attribute.
+    let _ = call_method(scope, owner, "setAttribute", &[sk.into(), tv.into()]);
+    // HTML §6.6.3: setting `display: none` on the focused element or an ancestor clears focus.
+    let disp_k = v8_str(scope, "display");
+    if props.get(scope, disp_k.into()).is_some_and(|v| {
+        v.is_string() && v.to_rust_string_lossy(scope).eq_ignore_ascii_case("none")
+    }) {
+        if let Some(doc) =
+            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(ae) =
+                get_prop(scope, doc, "activeElement").filter(|v| v.is_object() && !v.is_null())
+            {
+                let hidden_focus = ae.strict_equals(owner.into())
+                    || call_method(scope, owner, "contains", &[ae])
+                        .is_some_and(|v| v.boolean_value(scope));
+                if hidden_focus {
+                    if let Some(ops) = get_prop(scope, global, "_OPS")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let neg1 = v8::Integer::new(scope, -1);
+                        let fl = v8::Boolean::new(scope, false);
+                        let _ = call_method(
+                            scope,
+                            ops,
+                            "op_set_focus_visible",
+                            &[neg1.into(), fl.into(), fl.into(), neg1.into()],
+                        );
+                    }
+                    let sf = v8_str(scope, "set_focus");
+                    let emp = v8_str(scope, "");
+                    let _ = call_global(
+                        scope,
+                        global,
+                        "_domCmd",
+                        &[sf.into(), emp.into(), emp.into()],
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -658,16 +648,32 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
     };
     let priorities = ensure_priorities(scope, raw);
     let name_raw = args.get(0).to_rust_string_lossy(scope);
-    let name_s = v8_str(scope, &name_raw);
-    let k_str = call_global(scope, global, "_cssCamelToKebab", &[name_s.into()])
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let k_str = normalize_css_prop_name(scope, global, &name_raw, false);
+    if k_str.is_empty() {
+        return;
+    }
     let kv = v8_str(scope, &k_str);
     let val = args.get(1);
-    if val.is_null_or_undefined() || (val.is_string() && val.to_rust_string_lossy(scope).is_empty())
-    {
-        let _ = props.delete(scope, kv.into());
-        let _ = priorities.delete(scope, kv.into());
+    // WebIDL `[LegacyNullToEmptyString] DOMString value`:
+    // `null` -> `""` (removes property), while `undefined` -> `"undefined"`
+    // (invalid no-op for standard properties; literal `"undefined"` for `--*`).
+    let is_empty_remove =
+        val.is_null() || (val.is_string() && val.to_rust_string_lossy(scope).is_empty());
+    let mut changed = false;
+    if is_empty_remove {
+        let keys: &[&str] = match k_str.as_str() {
+            "overflow" => &["overflow", "overflow-x", "overflow-y"],
+            "flex" => &["flex", "flex-grow", "flex-shrink", "flex-basis"],
+            _ => &[k_str.as_str()],
+        };
+        for &dk in keys {
+            let dkv = v8_str(scope, dk);
+            if props.has_own_property(scope, dkv.into()).unwrap_or(false) {
+                let _ = props.delete(scope, dkv.into());
+                let _ = priorities.delete(scope, dkv.into());
+                changed = true;
+            }
+        }
     } else {
         // CSSOM §6.7.2: priority must be "" or ASCII case-insensitive "important",
         // otherwise setProperty returns without modifying the declaration.
@@ -684,40 +690,118 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                 return;
             }
         };
-        let v_str = val.to_rust_string_lossy(scope);
+        let Some(v_js) = val.to_string(scope) else {
+            return;
+        };
+        let v_str = v_js.to_rust_string_lossy(scope);
         // CSSOM §6.7.2: `!important` in the value argument of setProperty is invalid
         // for standard properties and must be ignored.
         if !k_str.starts_with("--") && split_css_important(&v_str).1 {
             return;
         }
-        let Some(canon_str) = canonicalize_css_decl_value(&k_str, &v_str) else {
-            return;
-        };
-        let vv = v8_str(scope, &canon_str);
-        let c_val: Option<Local<v8::Value>> = if k_str == "font-family" {
-            call_global(scope, global, "_cssFontFamilyCanon", &[vv.into()])
+        if k_str == "overflow" && !contains_var_ci(&v_str) {
+            let Some((ox, oy)) = canonicalize_overflow_shorthand(v_str.trim()) else {
+                return;
+            };
+            let _ = props.delete(scope, kv.into());
+            let _ = priorities.delete(scope, kv.into());
+            let oxv = v8_str(scope, &ox);
+            let oyv = v8_str(scope, &oy);
+            changed |= set_one_decl_slot(
+                scope,
+                props,
+                priorities,
+                "overflow-x",
+                oxv.into(),
+                &ox,
+                is_important,
+                false,
+            );
+            changed |= set_one_decl_slot(
+                scope,
+                props,
+                priorities,
+                "overflow-y",
+                oyv.into(),
+                &oy,
+                is_important,
+                false,
+            );
+        } else if k_str == "flex" && !contains_var_ci(&v_str) {
+            let Some((g, s, b)) = canonicalize_flex_shorthand(v_str.trim()) else {
+                return;
+            };
+            let _ = props.delete(scope, kv.into());
+            let _ = priorities.delete(scope, kv.into());
+            let gv = v8_str(scope, &g);
+            let sv = v8_str(scope, &s);
+            let bv = v8_str(scope, &b);
+            changed |= set_one_decl_slot(
+                scope,
+                props,
+                priorities,
+                "flex-grow",
+                gv.into(),
+                &g,
+                is_important,
+                false,
+            );
+            changed |= set_one_decl_slot(
+                scope,
+                props,
+                priorities,
+                "flex-shrink",
+                sv.into(),
+                &s,
+                is_important,
+                false,
+            );
+            changed |= set_one_decl_slot(
+                scope,
+                props,
+                priorities,
+                "flex-basis",
+                bv.into(),
+                &b,
+                is_important,
+                false,
+            );
         } else {
-            Some(vv.into())
-        };
-        if let Some(cv) = c_val {
-            if !cv.is_null() {
-                let accepted =
-                    call_global(scope, global, "_cssDeclAccepted", &[kv.into(), vv.into()])
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
-                if accepted {
-                    let _ = props.set(scope, kv.into(), cv);
-                    if is_important {
-                        let imp = v8_str(scope, "important");
-                        let _ = priorities.set(scope, kv.into(), imp.into());
-                    } else {
-                        let _ = priorities.delete(scope, kv.into());
+            let Some(canon_str) = canonicalize_css_decl_value(&k_str, &v_str) else {
+                return;
+            };
+            let vv = v8_str(scope, &canon_str);
+            let c_val: Option<Local<v8::Value>> = if k_str == "font-family" {
+                call_global(scope, global, "_cssFontFamilyCanon", &[vv.into()])
+            } else {
+                Some(vv.into())
+            };
+            if let Some(cv) = c_val {
+                if !cv.is_null() {
+                    let accepted =
+                        call_global(scope, global, "_cssDeclAccepted", &[kv.into(), vv.into()])
+                            .map(|v| v.boolean_value(scope))
+                            .unwrap_or(false);
+                    if accepted {
+                        let cv_str = cv.to_rust_string_lossy(scope);
+                        changed |= set_one_decl_slot(
+                            scope,
+                            props,
+                            priorities,
+                            &k_str,
+                            cv,
+                            &cv_str,
+                            is_important,
+                            false,
+                        );
                     }
                 }
             }
         }
     }
-    css_decl_push(scope, raw);
+    if changed {
+        css_decl_push(scope, raw);
+    }
 }
 
 unsafe extern "C" fn cb_css_decl_remove_property(info: *const FunctionCallbackInfo) {
@@ -738,23 +822,94 @@ unsafe extern "C" fn cb_css_decl_remove_property(info: *const FunctionCallbackIn
         return;
     };
     let name_raw = args.get(0).to_rust_string_lossy(scope);
-    let name_s = v8_str(scope, &name_raw);
-    let k_str = call_global(scope, global, "_cssCamelToKebab", &[name_s.into()])
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let kv = v8_str(scope, &k_str);
-    let old = props
-        .get(scope, kv.into())
-        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        .unwrap_or_else(|| v8_str(scope, "").into());
-    let _ = props.delete(scope, kv.into());
-    if let Some(prios) =
-        get_prop(scope, raw, "_priorities").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let _ = prios.delete(scope, kv.into());
+    let k_str = normalize_css_prop_name(scope, global, &name_raw, false);
+    if k_str.is_empty() {
+        ReturnValue::from_function_callback_info(info).set(v8_str(scope, "").into());
+        return;
     }
-    css_decl_push(scope, raw);
-    ReturnValue::from_function_callback_info(info).set(old);
+    let prios =
+        get_prop(scope, raw, "_priorities").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let old_str = read_decl_prop_value(scope, props, prios, &k_str);
+    let keys: &[&str] = match k_str.as_str() {
+        "overflow" => &["overflow", "overflow-x", "overflow-y"],
+        "flex" => &["flex", "flex-grow", "flex-shrink", "flex-basis"],
+        _ => &[k_str.as_str()],
+    };
+    let mut changed = false;
+    for &dk in keys {
+        let dkv = v8_str(scope, dk);
+        if props.has_own_property(scope, dkv.into()).unwrap_or(false) {
+            let _ = props.delete(scope, dkv.into());
+            if let Some(p) = prios {
+                let _ = p.delete(scope, dkv.into());
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        css_decl_push(scope, raw);
+    }
+    ReturnValue::from_function_callback_info(info).set(v8_str(scope, &old_str).into());
+}
+
+fn read_decl_prop_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    props: Local<'_, v8::Object>,
+    priorities: Option<Local<'_, v8::Object>>,
+    k_str: &str,
+) -> String {
+    let kv = v8_str(scope, k_str);
+    if let Some(v) = props
+        .get(scope, kv.into())
+        .filter(|v| v.is_string() && !v.to_rust_string_lossy(scope).is_empty())
+    {
+        return v.to_rust_string_lossy(scope);
+    }
+    if k_str == "overflow" {
+        let oxk = v8_str(scope, "overflow-x");
+        let oyk = v8_str(scope, "overflow-y");
+        if let (Some(ox), Some(oy)) = (
+            props.get(scope, oxk.into()).filter(|v| v.is_string()),
+            props.get(scope, oyk.into()).filter(|v| v.is_string()),
+        ) {
+            if get_prio_flag(scope, priorities, "overflow-x")
+                == get_prio_flag(scope, priorities, "overflow-y")
+            {
+                let xs = ox.to_rust_string_lossy(scope);
+                let ys = oy.to_rust_string_lossy(scope);
+                if !xs.is_empty() && !ys.is_empty() {
+                    return if xs == ys { xs } else { format!("{xs} {ys}") };
+                }
+            }
+        }
+    }
+    if k_str == "flex" {
+        let gk = v8_str(scope, "flex-grow");
+        let sk = v8_str(scope, "flex-shrink");
+        let bk = v8_str(scope, "flex-basis");
+        if let (Some(g), Some(s), Some(b)) = (
+            props.get(scope, gk.into()).filter(|v| v.is_string()),
+            props.get(scope, sk.into()).filter(|v| v.is_string()),
+            props.get(scope, bk.into()).filter(|v| v.is_string()),
+        ) {
+            if get_prio_flag(scope, priorities, "flex-grow")
+                == get_prio_flag(scope, priorities, "flex-shrink")
+                && get_prio_flag(scope, priorities, "flex-grow")
+                    == get_prio_flag(scope, priorities, "flex-basis")
+            {
+                let gs = g.to_rust_string_lossy(scope);
+                let ss = s.to_rust_string_lossy(scope);
+                let bs = b.to_rust_string_lossy(scope);
+                if !gs.is_empty() && !ss.is_empty() && !bs.is_empty() {
+                    if gs == ss && ss == bs && is_css_wide_keyword(&gs) {
+                        return gs;
+                    }
+                    return format!("{gs} {ss} {bs}");
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 unsafe extern "C" fn cb_css_decl_get_property_value(info: *const FunctionCallbackInfo) {
@@ -785,16 +940,14 @@ unsafe extern "C" fn cb_css_decl_get_property_value(info: *const FunctionCallbac
         return;
     };
     let name_raw = args.get(0).to_rust_string_lossy(scope);
-    let name_s = v8_str(scope, &name_raw);
-    let k_str = call_global(scope, global, "_cssCamelToKebab", &[name_s.into()])
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let kv = v8_str(scope, &k_str);
-    let raw = props
-        .get(scope, kv.into())
-        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let k_str = normalize_css_prop_name(scope, global, &name_raw, false);
+    if k_str.is_empty() {
+        ReturnValue::from_function_callback_info(info).set(v8_str(scope, "").into());
+        return;
+    }
+    let prios = get_prop(scope, raw_decl, "_priorities")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let raw = read_decl_prop_value(scope, props, prios, &k_str);
     let formatted = format_css_color_read_value(&k_str, &raw);
     let out = v8_str(scope, &formatted);
     ReturnValue::from_function_callback_info(info).set(out.into());
@@ -814,10 +967,20 @@ unsafe extern "C" fn cb_css_decl_get_property_priority(info: *const FunctionCall
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|prios| {
             let name_raw = args.get(0).to_rust_string_lossy(scope);
-            let name_s = v8_str(scope, &name_raw);
-            let k_str = call_global(scope, global, "_cssCamelToKebab", &[name_s.into()])
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let k_str = normalize_css_prop_name(scope, global, &name_raw, false);
+            if k_str == "overflow"
+                && get_prio_flag(scope, Some(prios), "overflow-x")
+                && get_prio_flag(scope, Some(prios), "overflow-y")
+            {
+                return Some("important".to_string());
+            }
+            if k_str == "flex"
+                && get_prio_flag(scope, Some(prios), "flex-grow")
+                && get_prio_flag(scope, Some(prios), "flex-shrink")
+                && get_prio_flag(scope, Some(prios), "flex-basis")
+            {
+                return Some("important".to_string());
+            }
             let kv = v8_str(scope, &k_str);
             prios
                 .get(scope, kv.into())

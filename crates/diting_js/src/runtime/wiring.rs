@@ -162,8 +162,32 @@ impl JsRuntime {
         self.state.borrow_mut().blocked_urls = patterns;
     }
 
-    pub fn set_csp(&self, csp: crate::security::CspPolicyList) {
-        *self.state.borrow().csp.borrow_mut() = csp;
+    pub fn set_csp(&self, mut csp: crate::security::CspPolicyList) {
+        let gs = self.state.borrow();
+        let doc_url_str = gs.document.url();
+        let referrer = gs.document.referrer();
+        let doc_url = url::Url::parse(&doc_url_str).ok();
+        if let Some(dom) = gs.dom.as_ref().filter(|d| d.may_have_base()) {
+            if let Some(href) = dom
+                .query_selector("base[href]")
+                .ok()
+                .flatten()
+                .and_then(|nid| dom.get_node(nid)?.get_attribute("href").map(str::to_string))
+            {
+                if let Some(target) = doc_url.as_ref().and_then(|du| du.join(&href).ok()) {
+                    let ctx = crate::security::ViolationCtx {
+                        doc_url: doc_url.as_ref(),
+                        doc_uri: &doc_url_str,
+                        referrer: &referrer,
+                        source_file: "",
+                        line: 0,
+                        col: 0,
+                    };
+                    csp.check_url_and_record(ctx, "base-uri", &target, None, false);
+                }
+            }
+        }
+        *gs.csp.borrow_mut() = csp;
     }
 
     pub fn set_csp_report_only_headers(
@@ -172,24 +196,71 @@ impl JsRuntime {
         reporting_endpoints: String,
         report_to: String,
     ) {
-        *self.state.borrow().csp_report_only_headers.borrow_mut() =
+        let gs = self.state.borrow();
+        gs.csp.borrow_mut().set_report_only_and_endpoints(
+            &csp_report_only,
+            &reporting_endpoints,
+            &report_to,
+        );
+        *gs.csp_report_only_headers.borrow_mut() =
             (csp_report_only, reporting_endpoints, report_to);
     }
 
     pub fn csp_allows_external_script(&self, script_url: &url::Url, nonce: Option<&str>) -> bool {
+        self.csp_allows_external_script_inner(script_url, nonce, false)
+    }
+
+    pub fn csp_allows_external_script_redirect(
+        &self,
+        script_url: &url::Url,
+        nonce: Option<&str>,
+    ) -> bool {
+        self.csp_allows_external_script_inner(script_url, nonce, true)
+    }
+
+    fn csp_allows_external_script_inner(
+        &self,
+        script_url: &url::Url,
+        nonce: Option<&str>,
+        is_redirect: bool,
+    ) -> bool {
         let gs = self.state.borrow();
-        let csp = gs.csp.borrow();
-        if csp.is_empty() {
+        if gs.csp.borrow().is_empty() {
             return true;
         }
-        let doc_url = url::Url::parse(&gs.document.url()).ok();
-        csp.allows_external_script(doc_url.as_ref(), script_url, nonce)
+        let doc_url_str = gs.document.url();
+        let referrer = gs.document.referrer();
+        let doc_url = url::Url::parse(&doc_url_str).ok();
+        let ctx = crate::security::ViolationCtx {
+            doc_url: doc_url.as_ref(),
+            doc_uri: &doc_url_str,
+            referrer: &referrer,
+            source_file: "",
+            line: 0,
+            col: 0,
+        };
+        let mut csp = gs.csp.borrow_mut();
+        csp.check_url_and_record(ctx, "script", script_url, nonce, is_redirect)
     }
 
     pub fn csp_allows_inline_script(&self, code: &str, nonce: Option<&str>) -> bool {
         let gs = self.state.borrow();
-        let csp = gs.csp.borrow();
-        csp.is_empty() || csp.allows_inline_script(code, nonce)
+        if gs.csp.borrow().is_empty() {
+            return true;
+        }
+        let doc_url_str = gs.document.url();
+        let referrer = gs.document.referrer();
+        let doc_url = url::Url::parse(&doc_url_str).ok();
+        let ctx = crate::security::ViolationCtx {
+            doc_url: doc_url.as_ref(),
+            doc_uri: &doc_url_str,
+            referrer: &referrer,
+            source_file: "",
+            line: 0,
+            col: 0,
+        };
+        let mut csp = gs.csp.borrow_mut();
+        csp.check_inline_and_record(ctx, "script", code, nonce)
     }
 
     pub fn set_bypass_service_worker(&self, bypass: bool) {

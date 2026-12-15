@@ -48,7 +48,7 @@ pub(super) fn mark_user_edit(
     }
 }
 
-pub(super) fn clear_user_edit(
+pub(crate) fn clear_user_edit(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -60,6 +60,27 @@ pub(super) fn clear_user_edit(
             let _ = call_method(scope, wm, "delete", &[el.into()]);
         }
     }
+}
+
+pub(crate) fn set_checked_clean_after_reset(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    clean: bool,
+) {
+    let key_s = v8_str(scope, "diting#checked-clean-after-reset");
+    let pk = v8::Private::for_api(scope, Some(key_s));
+    let bv = v8::Boolean::new(scope, clean);
+    let _ = el.set_private(scope, pk, bv.into());
+}
+
+pub(super) fn is_checked_clean_after_reset(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let key_s = v8_str(scope, "diting#checked-clean-after-reset");
+    let pk = v8::Private::for_api(scope, Some(key_s));
+    el.get_private(scope, pk)
+        .is_some_and(|v| v.boolean_value(scope))
 }
 
 pub(super) fn is_user_edited(
@@ -136,7 +157,7 @@ pub(super) fn cache_file_list<'s>(
     wm_get(scope, wm, el.into()).filter(|v| v.is_object())
 }
 
-pub(super) fn clear_cached_file_list(
+pub(crate) fn clear_cached_file_list(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -182,8 +203,8 @@ pub(super) fn set_input_files_value<'s>(
         return;
     };
     if v.is_null() || v.is_undefined() {
-        let _ = fi.delete(scope, nid);
-        clear_cached_file_list(scope, global, el);
+        // HTML §4.10.5.3: setting `input.files = null` (or undefined) is a no-op
+        // and MUST NOT clear the existing FileList.
         return;
     }
     if is_file {
@@ -263,39 +284,72 @@ pub(super) fn step_input_calc(
     n: i64,
     is_down: bool,
 ) -> Option<f64> {
+    if !allowed.is_finite() || allowed <= 0.0 {
+        return None;
+    }
+    if eff_min.is_finite() && eff_max.is_finite() && eff_min > eff_max {
+        return None;
+    }
+    let signed_n = if is_down { n.saturating_neg() } else { n };
+    let dir_down = signed_n < 0;
+    let abs_n = signed_n.unsigned_abs();
     let had_value = value_before.is_some();
     let mut val = value_before.unwrap_or(0.0);
-    let aligned = {
-        let q = (val - step_base) / allowed;
-        (q - q.round()).abs() <= 1e-9
-    };
-    if aligned {
-        let signed = if is_down { -(n as f64) } else { n as f64 };
-        val += signed * allowed;
-    } else if !is_down {
+    let q = (val - step_base) / allowed;
+    let aligned = (q - q.round()).abs() <= 1e-9;
+    if abs_n == 0 {
+        if !aligned {
+            val = step_base + q.round() * allowed;
+        }
+    } else if aligned {
+        let delta = if dir_down {
+            -(abs_n as f64) * allowed
+        } else {
+            (abs_n as f64) * allowed
+        };
+        val += delta;
+    } else if !dir_down {
         let cand = step_base + ((val - step_base) / allowed).ceil() * allowed;
-        let cand = if cand <= val { cand + allowed } else { cand };
-        let extra = (n - 1).max(0) as f64;
+        let cand = if cand <= val + 1e-12 * allowed.abs().max(1.0) {
+            cand + allowed
+        } else {
+            cand
+        };
+        let extra = (abs_n.saturating_sub(1)) as f64;
         val = cand + extra * allowed;
     } else {
         let cand = step_base + ((val - step_base) / allowed).floor() * allowed;
-        let cand = if cand >= val { cand - allowed } else { cand };
-        let extra = (n - 1).max(0) as f64;
+        let cand = if cand >= val - 1e-12 * allowed.abs().max(1.0) {
+            cand - allowed
+        } else {
+            cand
+        };
+        let extra = (abs_n.saturating_sub(1)) as f64;
         val = cand - extra * allowed;
     }
-    if eff_min.is_finite() && val < eff_min {
+    if eff_min.is_finite() && val < eff_min - 1e-12 * allowed.abs().max(1.0) {
         let k = ((eff_min - step_base) / allowed).ceil();
         val = step_base + k * allowed;
     }
-    if eff_max.is_finite() && val > eff_max {
+    if eff_max.is_finite() && val > eff_max + 1e-12 * allowed.abs().max(1.0) {
         let k = ((eff_max - step_base) / allowed).floor();
         val = step_base + k * allowed;
     }
-    if had_value {
+    // Verify a valid stepped value actually exists within [eff_min, eff_max].
+    if eff_min.is_finite() && val < eff_min - 1e-9 * allowed.abs().max(1.0) {
+        return None;
+    }
+    if eff_max.is_finite() && val > eff_max + 1e-9 * allowed.abs().max(1.0) {
+        return None;
+    }
+    if had_value && abs_n > 0 {
         let orig = value_before.unwrap();
-        if (!is_down && val < orig) || (is_down && val > orig) {
+        if (!dir_down && val < orig) || (dir_down && val > orig) {
             return None;
         }
+    }
+    if val == 0.0 {
+        val = 0.0;
     }
     Some(val)
 }
@@ -385,8 +439,53 @@ pub(super) fn resolve_control_form_owner<'s>(
     global: Local<'_, v8::Object>,
     ctrl: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
+    // HTML §4.10.10: `HTMLOptionElement.form` delegates to its owning `<select>`
+    // (parent `<select>`, or parent `<optgroup>` whose parent is `<select>`),
+    // ignoring any `form` content attribute on `<option>` itself.
+    let ln = get_prop(scope, ctrl, "localName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if ln == "option" {
+        let is_select = |sc: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>| -> bool {
+            get_prop(sc, o, "localName").is_some_and(|v| v.to_rust_string_lossy(sc) == "select")
+        };
+        let is_optgroup = |sc: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>| -> bool {
+            get_prop(sc, o, "localName").is_some_and(|v| v.to_rust_string_lossy(sc) == "optgroup")
+        };
+        if let Some(p) =
+            get_prop(scope, ctrl, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let sel = if is_select(scope, p) {
+                Some(p)
+            } else if is_optgroup(scope, p) {
+                get_prop(scope, p, "parentNode")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .filter(|gp| is_select(scope, *gp))
+            } else {
+                None
+            };
+            if let Some(sel_el) = sel {
+                return resolve_control_form_owner(scope, global, sel_el);
+            }
+        }
+        return v8::null(scope).into();
+    }
     let fk = v8_str(scope, "form");
-    let has_form_attr = get_prop(scope, ctrl, "hasAttribute").is_some_and(|v| v.is_function())
+    // HTML §4.10.18.3 ("Reset the form owner"):
+    // Only honor the `form` content attribute when `ctrl` is connected!
+    // When disconnected, ignore the `form` attribute and associate with the
+    // nearest ancestor `<form>` element.
+    let is_connected = if let (Some(ops), Some(nid)) = (
+        ops_obj(scope, global),
+        get_prop(scope, ctrl, "_nid").filter(|v| v.is_number()),
+    ) {
+        call_method(scope, ops, "op_is_connected", &[nid]).is_some_and(|v| v.boolean_value(scope))
+    } else {
+        get_prop(scope, ctrl, "isConnected").is_some_and(|v| v.boolean_value(scope))
+    };
+    let has_form_attr = is_connected
+        && get_prop(scope, ctrl, "hasAttribute").is_some_and(|v| v.is_function())
         && call_method(scope, ctrl, "hasAttribute", &[fk.into()])
             .is_some_and(|v| v.boolean_value(scope));
     if has_form_attr {
@@ -403,7 +502,18 @@ pub(super) fn resolve_control_form_owner<'s>(
             return v8::null(scope).into();
         };
         let is_html_form = |sc: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> bool {
-            if let (Some(ops), Some(enid)) = (ops_obj(sc, global), get_prop(sc, el, "_nid")) {
+            // Query via `_OPS` using `_nid` so we NEVER invoke `HTMLFormElement` Proxy
+            // named-property traps (which call `form.elements` -> `resolve_control_form_owner`!).
+            if let (Some(ops), Some(enid)) = (
+                ops_obj(sc, global),
+                get_prop(sc, el, "_nid").filter(|v| v.is_number()),
+            ) {
+                let ns_ok = call_method(sc, ops, "op_namespace_uri", &[enid])
+                    .filter(|v| v.is_string())
+                    .is_some_and(|v| v.to_rust_string_lossy(sc) == "http://www.w3.org/1999/xhtml");
+                if !ns_ok {
+                    return false;
+                }
                 if let Some(tag_v) = call_method(sc, ops, "op_tag_name", &[enid]) {
                     return tag_v.to_rust_string_lossy(sc).eq_ignore_ascii_case("form");
                 }
@@ -481,7 +591,7 @@ pub(super) fn resolve_control_form_owner<'s>(
     v8::null(scope).into()
 }
 
-fn parse_html_float(s: &str) -> Option<f64> {
+pub(super) fn parse_html_float(s: &str) -> Option<f64> {
     if s.is_empty() || !s.is_ascii() {
         return None;
     }
@@ -540,6 +650,54 @@ fn trim_html_ascii_ws(s: &str) -> &str {
     s.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '))
 }
 
+/// HTML §4.10.5.1.5 email IDNA ToASCII conversion for a single address token.
+fn sanitize_email_single(part: &str) -> String {
+    let no_nl = strip_newlines(part);
+    let trimmed = trim_html_ascii_ws(&no_nl);
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        if !domain.is_empty()
+            && !domain.contains('@')
+            && !domain.is_ascii()
+            && !domain.bytes().any(|b| {
+                b <= 0x20 || matches!(b, b'%' | b'/' | b'?' | b'#' | b'\\' | b':' | b'[' | b']')
+            })
+        {
+            if let Ok(url::Host::Domain(ascii_dom)) = url::Host::parse(domain) {
+                return format!("{local}@{ascii_dom}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// HTML §2.3.5.5 normalized local date and time string: strip trailing fractional
+/// zeros, and omit `:00` when seconds and fractional seconds are both zero.
+pub(super) fn normalize_datetime_local_frac(s: &str) -> String {
+    let Some((date_part, time_part)) = s.split_once('T') else {
+        return s.to_string();
+    };
+    if time_part.len() <= 5 {
+        return s.to_string();
+    }
+    let hhmm = &time_part[..5];
+    let rest = &time_part[5..];
+    let Some(after_colon) = rest.strip_prefix(':') else {
+        return s.to_string();
+    };
+    let (ss, frac_opt) = match after_colon.split_once('.') {
+        Some((sec, frac)) => (sec, Some(frac)),
+        None => (after_colon, None),
+    };
+    let frac_clean = frac_opt.map(|f| f.trim_end_matches('0')).unwrap_or("");
+    if !frac_clean.is_empty() {
+        format!("{date_part}T{hhmm}:{ss}.{frac_clean}")
+    } else if ss != "00" {
+        format!("{date_part}T{hhmm}:{ss}")
+    } else {
+        format!("{date_part}T{hhmm}")
+    }
+}
+
 pub(super) fn sanitize_input_value_mode(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -559,15 +717,11 @@ pub(super) fn sanitize_input_value_mode(
                 .is_some_and(|v| v.boolean_value(scope));
             if is_mult {
                 raw.split(',')
-                    .map(|part| {
-                        let no_nl = strip_newlines(part);
-                        trim_html_ascii_ws(&no_nl).to_string()
-                    })
+                    .map(sanitize_email_single)
                     .collect::<Vec<_>>()
                     .join(",")
             } else {
-                let no_nl = strip_newlines(raw);
-                trim_html_ascii_ws(&no_nl).to_string()
+                sanitize_email_single(raw)
             }
         }
         "number" => {
@@ -639,7 +793,8 @@ pub(super) fn sanitize_input_value_mode(
                 .unwrap_or_else(|| "50".to_string())
         }
         "color" => {
-            if raw.len() == 7
+            if raw.is_ascii()
+                && raw.len() == 7
                 && raw.as_bytes()[0] == b'#'
                 && raw.as_bytes()[1..].iter().all(|b| b.is_ascii_hexdigit())
             {
@@ -651,14 +806,19 @@ pub(super) fn sanitize_input_value_mode(
         "date" | "month" | "week" | "time" | "datetime-local" => {
             let ts = v8_str(scope, eff_type);
             let rs = v8_str(scope, raw);
-            call_global(
+            let s = call_global(
                 scope,
                 global,
                 "_ns_sanitizeDateValue",
                 &[ts.into(), rs.into()],
             )
             .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default()
+            .unwrap_or_default();
+            if eff_type == "datetime-local" && !s.is_empty() {
+                normalize_datetime_local_frac(&s)
+            } else {
+                s
+            }
         }
         _ => strip_newlines(raw),
     }

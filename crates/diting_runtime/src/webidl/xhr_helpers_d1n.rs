@@ -98,6 +98,32 @@ pub(super) fn decode_xhr_bytes_with_bom_and_charset<'s>(
             if !ct_cs.is_empty() {
                 candidates.push(ct_cs);
             }
+            if candidates.is_empty() {
+                let eff_m = effective_xhr_mime(scope, bag, content_type);
+                let eff_e = eff_m
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let is_doc_mime = eff_e.is_empty()
+                    || eff_e == "text/html"
+                    || eff_e == "text/xml"
+                    || eff_e == "application/xml"
+                    || eff_e.ends_with("+xml");
+                if is_doc_mime {
+                    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bytes) {
+                        let n = view.byte_length().min(512);
+                        let mut buf = vec![0u8; n];
+                        if n > 0 {
+                            view.copy_contents(&mut buf);
+                            if let Some(sniffed) = sniff_doc_decl_charset(&buf) {
+                                candidates.push(sniffed);
+                            }
+                        }
+                    }
+                }
+            }
         }
         for label in candidates {
             let is_utf8 = label.eq_ignore_ascii_case("utf-8") || label.eq_ignore_ascii_case("utf8");
@@ -174,6 +200,166 @@ pub(super) fn parse_xhr_json_utf8<'s>(
     v8::json::parse(tc, utf8_str).unwrap_or_else(|| v8::null(tc).into())
 }
 
+fn is_valid_mime_essence(essence: &str) -> bool {
+    essence.split_once('/').is_some_and(|(t, sub)| {
+        let t = t.trim();
+        let sub = sub.trim();
+        !t.is_empty()
+            && !sub.is_empty()
+            && !sub.contains('/')
+            && super::headers_api::is_http_token(t)
+            && super::headers_api::is_http_token(sub)
+    })
+}
+
+/// Sniff `<?xml ... encoding="..."?>` or `<meta charset="...">` from the head
+/// of a document payload when no BOM or header charset was provided.
+fn sniff_doc_decl_charset(bytes: &[u8]) -> Option<String> {
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).ok()?;
+    let low = head.to_ascii_lowercase();
+    if let Some(xml_pos) = low.find("<?xml") {
+        if let Some(end) = low[xml_pos..].find("?>") {
+            let decl = &head[xml_pos..xml_pos + end];
+            let decl_low = &low[xml_pos..xml_pos + end];
+            if let Some(ep) = decl_low.find("encoding") {
+                let rest = decl[ep + 8..].trim_start();
+                if let Some(rest) = rest.strip_prefix('=') {
+                    let rest = rest.trim_start();
+                    let q = rest.as_bytes().first().copied();
+                    if q == Some(b'"') || q == Some(b'\'') {
+                        let qc = q.unwrap() as char;
+                        let inner = &rest[1..];
+                        if let Some(e) = inner.find(qc) {
+                            let label = inner[..e].trim();
+                            if !label.is_empty() {
+                                return Some(label.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(mp) = low.find("charset=") {
+        let rest = &head[mp + 8..];
+        let rest = rest.trim_start_matches(['"', '\'', ' ']);
+        let end = rest
+            .find(['"', '\'', ';', '>', ' ', '\t', '\r', '\n'])
+            .unwrap_or(rest.len());
+        let label = rest[..end].trim();
+        if !label.is_empty() {
+            return Some(label.to_string());
+        }
+    }
+    None
+}
+
+/// WHATWG XHR §4.6.3: Serialize a `Document` passed to `xhr.send(doc)`:
+/// - HTML document -> HTML serialization + default `text/html;charset=UTF-8`
+/// - XML document -> `XMLSerializer` + default `application/xml;charset=UTF-8`
+///
+/// Lone UTF-16 surrogates are replaced with U+FFFD via UTF-8 conversion.
+pub(super) fn serialize_xhr_document(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    body: Local<'_, v8::Value>,
+) -> Option<(String, &'static str)> {
+    if !body.is_object()
+        || !super::value_families::is_instance_of_global(scope, global, body, "Document")
+    {
+        return None;
+    }
+    let doc = Local::<v8::Object>::try_from(body).ok()?;
+    let ctype = get_prop(scope, doc, "contentType")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_html = ctype == "text/html"
+        || (ctype.is_empty()
+            && super::value_families::is_instance_of_global(scope, global, body, "HTMLDocument"));
+    if is_html {
+        let mut out = String::new();
+        let mut serialized_children = false;
+        if let Some(cn) =
+            get_prop(scope, doc, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, cn, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            if len > 0 {
+                serialized_children = true;
+                for i in 0..len {
+                    let Some(node) = cn
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    let ntype = get_prop(scope, node, "nodeType")
+                        .and_then(|v| v.int32_value(scope))
+                        .unwrap_or(0);
+                    match ntype {
+                        10 => {
+                            let nm = get_prop(scope, node, "name")
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_else(|| "html".to_string());
+                            out.push_str("<!DOCTYPE ");
+                            out.push_str(&nm);
+                            out.push('>');
+                        }
+                        1 => {
+                            if let Some(oh) =
+                                get_prop(scope, node, "outerHTML").filter(|v| v.is_string())
+                            {
+                                out.push_str(&oh.to_rust_string_lossy(scope));
+                            }
+                        }
+                        8 => {
+                            let d = get_prop(scope, node, "data")
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            out.push_str("<!--");
+                            out.push_str(&d);
+                            out.push_str("-->");
+                        }
+                        7 => {
+                            let t = get_prop(scope, node, "target")
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            let d = get_prop(scope, node, "data")
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            out.push_str("<?");
+                            out.push_str(&t);
+                            out.push(' ');
+                            out.push_str(&d);
+                            out.push('>');
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !serialized_children {
+            if let Some(de) = get_prop(scope, doc, "documentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(oh) = get_prop(scope, de, "outerHTML").filter(|v| v.is_string()) {
+                    out.push_str(&oh.to_rust_string_lossy(scope));
+                }
+            }
+        }
+        return Some((out, "text/html;charset=UTF-8"));
+    }
+    let ser = get_prop(scope, global, "XMLSerializer")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|c| c.new_instance(scope, &[]))
+        .and_then(|s| call_method(scope, s, "serializeToString", &[body]))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    Some((ser, "application/xml;charset=UTF-8"))
+}
+
 /// WHATWG XHR §4.7.3: Build the Document for `responseXML` / `responseType === "document"`.
 pub(super) fn parse_xhr_document<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -181,19 +367,22 @@ pub(super) fn parse_xhr_document<'s>(
     text: Local<'_, v8::String>,
     eff_ct: &str,
     rtype: &str,
+    response_url: &str,
 ) -> Local<'s, v8::Value> {
-    let essence = eff_ct
+    let raw_essence = eff_ct
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let essence = if raw_essence.is_empty() || !is_valid_mime_essence(&raw_essence) {
+        "text/xml".to_string()
+    } else {
+        raw_essence
+    };
     let is_html = rtype == "document" && essence == "text/html";
     let is_xml = (rtype.is_empty() || rtype == "document")
-        && (essence.is_empty()
-            || essence == "text/xml"
-            || essence == "application/xml"
-            || essence.ends_with("+xml"));
+        && (essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml"));
     if !is_html && !is_xml {
         return v8::null(scope).into();
     }
@@ -204,8 +393,6 @@ pub(super) fn parse_xhr_document<'s>(
     };
     let mime_arg = if is_html {
         "text/html"
-    } else if essence.is_empty() {
-        "text/xml"
     } else {
         essence.as_str()
     };
@@ -238,6 +425,10 @@ pub(super) fn parse_xhr_document<'s>(
         if has_err || !has_root {
             return v8::null(tc).into();
         }
+    }
+    if !response_url.is_empty() {
+        let uv = v8_str(tc, response_url);
+        super::htmlelem_core_d2::def_own_hidden(tc, doc, "_url", uv.into());
     }
     doc.into()
 }

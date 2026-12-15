@@ -606,7 +606,10 @@ fn computed_text(
             .into(),
         ),
         "line-height" => Some(match s.line_height {
-            Some(LineHeightSpec::Number(n)) => format_number(n),
+            Some(LineHeightSpec::Number(n)) => {
+                let fs = s.font_size.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE);
+                format!("{}px", format_number(n * fs))
+            }
             Some(LineHeightSpec::Px(v)) => format!("{}px", format_number(v)),
             _ => "normal".into(),
         }),

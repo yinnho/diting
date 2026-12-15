@@ -96,7 +96,6 @@ pub(super) const WORKER_MAIN_ONLY: &[&str] = &[
     "Audio",
     "Option",
     "customElements",
-    "trustedTypes",
     "Node",
     "Element",
     "HTMLElement",
@@ -216,6 +215,15 @@ const SURFACE_COPIES: &[&str] = &[
     "MessageEvent",
     "ErrorEvent",
     "SecurityPolicyViolationEvent",
+    "ReportingObserver",
+    "ReportBody",
+    "CSPViolationReportBody",
+    "trustedTypes",
+    "TrustedHTML",
+    "TrustedScript",
+    "TrustedScriptURL",
+    "TrustedTypePolicy",
+    "TrustedTypePolicyFactory",
     "CloseEvent",
     "ProgressEvent",
     "PromiseRejectionEvent",
@@ -634,6 +642,15 @@ pub(super) fn build_worker_surface<'s>(
                 set_prop(scope, surf, k, v);
             }
         }
+    }
+    // Give each worker scope its own isolated TrustedTypePolicyFactory instance
+    // so `trustedTypes.defaultPolicy` does not collide with Window's.
+    if let Some(tt_proto) = get_prop(scope, global, "TrustedTypePolicyFactory")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+    {
+        let isolated_tt = v8::Object::with_prototype_and_properties(scope, tt_proto, &[], &[]);
+        set_prop(scope, surf, "trustedTypes", isolated_tt.into());
     }
     if let Some(gc) =
         get_prop(scope, global, "crypto").and_then(|v| Local::<v8::Object>::try_from(v).ok())

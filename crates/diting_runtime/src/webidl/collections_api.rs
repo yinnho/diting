@@ -2,6 +2,10 @@
 //! `RadioNodeList`, and `__diting_mkCollection` (Phase C3c-1).
 //! Replaces `platform/collections.impl.js`.
 
+use super::collections_static_nl::{
+    cb_ctrl_named_item, cb_opt_add, cb_opt_len_set, cb_opt_remove, cb_opt_sel_get, cb_opt_sel_set,
+    cb_radio_val_get, cb_radio_val_set, install_static_nodelist_hardening,
+};
 use super::convert::{dom_string, fail, illegal_invocation, throw_type_error, unsigned_long};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
@@ -185,7 +189,7 @@ fn make_radio_list<'s>(
     }
 }
 
-fn lookup_controls<'s>(
+pub(super) fn lookup_controls<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: Local<'_, v8::Array>,
     owner: Option<Local<'_, v8::Value>>,
@@ -249,7 +253,7 @@ fn supported_names(scope: &mut v8::PinScope<'_, '_>, arr: Local<v8::Array>) -> V
 use super::v8_util::reflect_call;
 
 /// Shared ctx layout: `[store_wm, hp, op, fp, rp, radios_wm, handler]`.
-fn store_slot<'s>(
+pub(super) fn store_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ctx: Local<'_, v8::Array>,
     key: Local<'_, v8::Value>,
@@ -258,7 +262,7 @@ fn store_slot<'s>(
     Local::<v8::Object>::try_from(wm_get(scope, wm, key)?).ok()
 }
 
-fn slot_arr<'s>(
+pub(super) fn slot_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     st: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
@@ -440,338 +444,6 @@ unsafe extern "C" fn cb_coll_named_item(info: *const FunctionCallbackInfo) {
         return;
     };
     let hit = slot_arr(scope, st).and_then(|a| lookup_single(scope, a, &name));
-    rv.set(hit.unwrap_or_else(|| v8::null(scope).into()));
-}
-
-unsafe extern "C" fn cb_opt_len_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = store_slot(scope, ctx, args.this().into()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(n_f) = unsigned_long(
-        scope,
-        args.get(0),
-        "Failed to set the 'length' property on 'HTMLOptionsCollection'",
-    ) else {
-        return;
-    };
-    let n = n_f as u32;
-    if n > 100_000 {
-        return;
-    }
-    let Some(arr) = slot_arr(scope, st) else {
-        return;
-    };
-    let cur = arr.length();
-    if n < cur {
-        let pnk = v8::String::new(scope, "parentNode").unwrap();
-        for i in (n..cur).rev() {
-            if let Some(o) = arr
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(p) = o
-                    .get(scope, pnk.into())
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let _ = call_method(scope, p, "removeChild", &[o.into()]);
-                }
-            }
-        }
-        let lk = v8::String::new(scope, "length").unwrap();
-        let _ = arr.set(
-            scope,
-            lk.into(),
-            v8::Integer::new_from_unsigned(scope, n).into(),
-        );
-    } else if n > cur {
-        let ok = v8::String::new(scope, "owner").unwrap();
-        let Some(sel) = st
-            .get(scope, ok.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            return;
-        };
-        let odk = v8::String::new(scope, "ownerDocument").unwrap();
-        let Some(doc) = sel
-            .get(scope, odk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            return;
-        };
-        let opt_tag: Local<v8::Value> = v8::String::new(scope, "option").unwrap().into();
-        for i in cur..n {
-            if let Some(o) = call_method(scope, doc, "createElement", &[opt_tag]) {
-                let _ = call_method(scope, sel, "appendChild", &[o]);
-                arr.set_index(scope, i, o);
-            }
-        }
-    }
-}
-
-unsafe extern "C" fn cb_opt_sel_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = store_slot(scope, ctx, args.this().into()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let ok = v8::String::new(scope, "owner").unwrap();
-    let sik = v8::String::new(scope, "selectedIndex").unwrap();
-    if let Some(v) = st
-        .get(scope, ok.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|sel| sel.get(scope, sik.into()))
-    {
-        rv.set(v);
-    }
-}
-
-unsafe extern "C" fn cb_opt_sel_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = store_slot(scope, ctx, args.this().into()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let ok = v8::String::new(scope, "owner").unwrap();
-    let sik = v8::String::new(scope, "selectedIndex").unwrap();
-    if let Some(sel) = st
-        .get(scope, ok.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let _ = sel.set(scope, sik.into(), args.get(0));
-    }
-}
-
-unsafe extern "C" fn cb_opt_add(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = store_slot(scope, ctx, args.this().into()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    const PRE: &str = "Failed to execute 'add' on 'HTMLOptionsCollection'";
-    if !require_args(scope, args.length(), 1, PRE) {
-        return;
-    }
-    let ok = v8::String::new(scope, "owner").unwrap();
-    if let Some(sel) = st
-        .get(scope, ok.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let before: Local<v8::Value> = if args.length() < 2 || args.get(1).is_undefined() {
-            v8::null(scope).into()
-        } else {
-            args.get(1)
-        };
-        let _ = call_method(scope, sel, "add", &[args.get(0), before]);
-    }
-}
-
-unsafe extern "C" fn cb_opt_remove(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = store_slot(scope, ctx, args.this().into()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    const PRE: &str = "Failed to execute 'remove' on 'HTMLOptionsCollection'";
-    if !require_args(scope, args.length(), 1, PRE) {
-        return;
-    }
-    let Some(n) = args.get(0).int32_value(scope) else {
-        return;
-    };
-    if n < 0 {
-        return;
-    }
-    if let Some(arr) = slot_arr(scope, st) {
-        if let Some(o) = arr
-            .get_index(scope, n as u32)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let pnk = v8::String::new(scope, "parentNode").unwrap();
-            if let Some(p) = o
-                .get(scope, pnk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = call_method(scope, p, "removeChild", &[o.into()]);
-            }
-        }
-    }
-}
-
-fn is_radio_input(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
-    let lk = v8::String::new(scope, "localName").unwrap();
-    let tk = v8::String::new(scope, "type").unwrap();
-    el.get(scope, lk.into())
-        .is_some_and(|v| v.to_rust_string_lossy(scope) == "input")
-        && el
-            .get(scope, tk.into())
-            .is_some_and(|v| v.to_rust_string_lossy(scope).eq_ignore_ascii_case("radio"))
-}
-
-unsafe extern "C" fn cb_radio_val_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(items) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let ck = v8::String::new(scope, "checked").unwrap();
-    let vk = v8::String::new(scope, "value").unwrap();
-    for i in 0..items.length() {
-        if let Some(el) = items
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if is_radio_input(scope, el)
-                && el
-                    .get(scope, ck.into())
-                    .is_some_and(|v| v.boolean_value(scope))
-            {
-                if let Some(v) = el.get(scope, vk.into()) {
-                    rv.set(v);
-                    return;
-                }
-            }
-        }
-    }
-    rv.set(v8::String::empty(scope).into());
-}
-
-unsafe extern "C" fn cb_radio_val_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(items) =
-        wm_get(scope, wm, args.this().into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(want) = dom_string(
-        scope,
-        args.get(0),
-        "Failed to set the 'value' property on 'RadioNodeList'",
-    ) else {
-        return;
-    };
-    let vk = v8::String::new(scope, "value").unwrap();
-    let ck = v8::String::new(scope, "checked").unwrap();
-    for i in 0..items.length() {
-        if let Some(el) = items
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if is_radio_input(scope, el)
-                && el
-                    .get(scope, vk.into())
-                    .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == want)
-            {
-                let _ = el.set(scope, ck.into(), v8::Boolean::new(scope, true).into());
-                return;
-            }
-        }
-    }
-}
-
-unsafe extern "C" fn cb_ctrl_named_item(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = store_slot(scope, ctx, args.this().into()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    const PRE: &str = "Failed to execute 'namedItem' on 'HTMLFormControlsCollection'";
-    if !require_args(scope, args.length(), 1, PRE) {
-        return;
-    }
-    let Some(name) = dom_string(scope, args.get(0), PRE) else {
-        return;
-    };
-    let ok = v8::String::new(scope, "owner").unwrap();
-    let owner = st.get(scope, ok.into());
-    let hit = slot_arr(scope, st).and_then(|a| lookup_controls(scope, ctx, owner, a, &name));
     rv.set(hit.unwrap_or_else(|| v8::null(scope).into()));
 }
 
@@ -1036,6 +708,10 @@ unsafe extern "C" fn cb_coll_proxy_set(info: *const FunctionCallbackInfo) {
                                             .and_then(|x| Local::<v8::Object>::try_from(x).ok())
                                         {
                                             let _ = call_method(scope, el, "remove", &[]);
+                                            let global = scope.get_current_context().global(scope);
+                                            super::html_controls_sel_d1n::select_ask_for_reset(
+                                                scope, global, owner,
+                                            );
                                         }
                                     }
                                 }
@@ -1050,6 +726,11 @@ unsafe extern "C" fn cb_coll_proxy_set(info: *const FunctionCallbackInfo) {
                                     .as_deref()
                                     == Some("option");
                                 if is_opt {
+                                    // HTML §4.10.7: ignore indexed assignment >= 100,000 cap.
+                                    if idx >= 100_000 {
+                                        rv.set(v8::Boolean::new(scope, true).into());
+                                        return;
+                                    }
                                     if let Some(arr) = slot_arr(scope, st) {
                                         let len = arr.length();
                                         if idx >= len {
@@ -1063,7 +744,7 @@ unsafe extern "C" fn cb_coll_proxy_set(info: *const FunctionCallbackInfo) {
                                             if let Some(d) = doc {
                                                 let opt_tag =
                                                     v8::String::new(scope, "option").unwrap();
-                                                let pad = (idx - len).min(100_000);
+                                                let pad = idx - len;
                                                 for _ in 0..pad {
                                                     if let Some(blank) = call_method(
                                                         scope,
@@ -1098,6 +779,10 @@ unsafe extern "C" fn cb_coll_proxy_set(info: *const FunctionCallbackInfo) {
                                                 );
                                             }
                                         }
+                                        let global = scope.get_current_context().global(scope);
+                                        super::html_controls_sel_d1n::select_ask_for_reset(
+                                            scope, global, owner,
+                                        );
                                     }
                                     rv.set(v8::Boolean::new(scope, true).into());
                                     return;
@@ -1480,4 +1165,5 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             global.define_own_property(scope, k.into(), mk_fn.into(), PropertyAttribute::DONT_ENUM);
         push_hide_list(scope, global, "__diting_mkCollection");
     }
+    install_static_nodelist_hardening(scope, global, ctx_slot);
 }

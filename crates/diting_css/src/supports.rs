@@ -118,9 +118,15 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         "text-wrap",
         "accent-color",
     ];
+    if name.is_empty() || name != name.trim() {
+        return false;
+    }
     let name_l = name.to_ascii_lowercase();
     // Custom-property declarations always probe true when the value parses
-    // (css-variables-1); every other unknown property stays false.
+    // (css-variables-1); bare `--` and every other unknown property stay false.
+    if name_l == "--" {
+        return false;
+    }
     if name_l.starts_with("--") {
         return !value.is_empty();
     }

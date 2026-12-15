@@ -519,7 +519,11 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
         }
         9 => {
             if is_detached {
-                rv.set(v8_str(scope, "about:blank").into());
+                let u = get_prop(scope, this, "_docUrl")
+                    .filter(|v| v.is_string())
+                    .filter(|v| v.to_string(scope).is_some_and(|s| s.length() > 0))
+                    .unwrap_or_else(|| v8_str(scope, "about:blank").into());
+                rv.set(u);
                 return;
             }
             let v = ops_obj(scope, global)
@@ -604,8 +608,12 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set(v8_str(scope, if quirks { "BackCompat" } else { "CSS1Compat" }).into());
         }
         19 => {
-            if nid_val(scope, this).is_null_or_undefined() {
-                rv.set(v8_str(scope, "UTF-8").into());
+            if is_detached || nid_val(scope, this).is_null_or_undefined() {
+                let cs = get_prop(scope, this, "_characterSet")
+                    .filter(|v| v.is_string())
+                    .filter(|v| v.to_string(scope).is_some_and(|s| s.length() > 0))
+                    .unwrap_or_else(|| v8_str(scope, "UTF-8").into());
+                rv.set(cs);
             } else if let Some(enc) = call_global(scope, global, "_docEncoding", &[]) {
                 rv.set(enc);
             }
@@ -894,6 +902,15 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
     }
     let ctv = v8_str(scope, &ct);
     def_own_hidden(scope, cloned, "_contentType", ctv.into());
+    if let Some(u) = get_prop(scope, this, "URL").filter(|v| v.is_string()) {
+        def_own_hidden(scope, cloned, "_docUrl", u);
+    }
+    if let Some(cs) = get_prop(scope, this, "characterSet").filter(|v| v.is_string()) {
+        def_own_hidden(scope, cloned, "_characterSet", cs);
+    }
+    if let Some(cm) = get_prop(scope, this, "compatMode").filter(|v| v.is_string()) {
+        def_own_hidden(scope, cloned, "_compatMode", cm);
+    }
     if deep {
         if let Some(kids) =
             get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())

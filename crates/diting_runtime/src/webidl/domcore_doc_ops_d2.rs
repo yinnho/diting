@@ -34,11 +34,19 @@ pub(crate) fn domcore_doc_ops_external_refs() -> [RawCb; 13] {
 
 fn join_write_args(
     scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
     args: &FunctionCallbackArguments<'_>,
+    sink_name: &str,
 ) -> Option<String> {
     let mut out = String::new();
     for i in 0..args.length() {
-        let s = args.get(i).to_string(scope)?;
+        let (s, _) = super::trusted_types_d2::get_trusted_type_compliant_string(
+            scope,
+            global,
+            0,
+            args.get(i),
+            sink_name,
+        )?;
         out.push_str(&s.to_rust_string_lossy(scope));
     }
     Some(out)
@@ -93,7 +101,8 @@ unsafe extern "C" fn cb_doc_write(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let Some(html) = join_write_args(scope, &args) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(html) = join_write_args(scope, global, &args, "Document write") else {
         return;
     };
     if html.is_empty() {
@@ -105,7 +114,6 @@ unsafe extern "C" fn cb_doc_write(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
     let Some(ops) = ops_obj(scope, global) else {
         return;
     };
@@ -150,8 +158,20 @@ unsafe extern "C" fn cb_doc_write(info: *const FunctionCallbackInfo) {
         };
         let anv = v8::Number::new(scope, anchor_nid);
         if let Ok(ao) = Local::<v8::Object>::try_from(wrap_node(scope, global, anv.into())) {
-            if get_prop(scope, ao, "parentNode").is_some_and(|v| v.boolean_value(scope)) {
+            if get_prop(scope, ao, "parentNode").is_some_and(|v| v.boolean_value(scope))
+                && get_prop(scope, ao, "isConnected").is_some_and(|v| v.boolean_value(scope))
+            {
                 after_opt = Some(ao);
+            }
+        }
+        if after_opt.is_none() && anchor_nid != script_nid {
+            let snv = v8::Number::new(scope, script_nid);
+            if let Ok(so) = Local::<v8::Object>::try_from(wrap_node(scope, global, snv.into())) {
+                if get_prop(scope, so, "parentNode").is_some_and(|v| v.boolean_value(scope))
+                    && get_prop(scope, so, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                {
+                    after_opt = Some(so);
+                }
             }
         }
     }
@@ -188,10 +208,15 @@ unsafe extern "C" fn cb_doc_write(info: *const FunctionCallbackInfo) {
             }
             continue;
         }
+        let mut inserted_after = false;
         if let Some(after) = after_opt {
             if let Some(ap) = get_prop(scope, after, "parentNode")
+                .filter(|_| {
+                    get_prop(scope, after, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                })
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
+                inserted_after = true;
                 let body_nid = nid_val(scope, body).number_value(scope).unwrap_or(0.0);
                 if is_head_element(scope, ap) && !node_allowed_in_head(scope, node_o) {
                     // HTML5 §13.2.6.4.4 / §13.2.6.4.6: non-metadata markup written by
@@ -240,8 +265,10 @@ unsafe extern "C" fn cb_doc_write(info: *const FunctionCallbackInfo) {
                     after_opt = Some(node_o);
                 }
             }
-        } else {
+        }
+        if !inserted_after {
             let _ = call_method(scope, body, "appendChild", &[node_o.into()]);
+            after_opt = Some(node_o);
         }
     }
     if script_nid != 0.0 {
@@ -259,7 +286,8 @@ unsafe extern "C" fn cb_doc_writeln(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let Some(mut html) = join_write_args(scope, &args) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(mut html) = join_write_args(scope, global, &args, "Document writeln") else {
         return;
     };
     html.push('\n');
@@ -346,12 +374,27 @@ unsafe extern "C" fn cb_doc_exec_command(info: *const FunctionCallbackInfo) {
         String::new()
     };
     let val = args.get(2);
+    let global = scope.get_current_context().global(scope);
+    if cmd == "inserthtml" {
+        if super::trusted_types_d2::get_trusted_type_compliant_string(
+            scope,
+            global,
+            0,
+            val,
+            "Document execCommand",
+        )
+        .is_none()
+        {
+            return;
+        }
+        rv.set_bool(false);
+        return;
+    }
     if cmd != "inserttext" || val.is_null_or_undefined() {
         rv.set_bool(false);
         return;
     }
     let this = args.this();
-    let global = scope.get_current_context().global(scope);
     let Some(el) =
         get_prop(scope, this, "activeElement").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {

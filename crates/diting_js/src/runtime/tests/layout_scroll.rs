@@ -55,9 +55,9 @@ async fn test_window_scroll_moves_page_offset_shared_with_scrolling_element() {
             document.addEventListener('scroll', () => doc++);
             window.scrollBy(0, 400);
             await new Promise(r => setTimeout(r, 10));
-            // Five window scroll ops ran in total (four above the listeners
-            // plus the final scrollBy); each fires exactly one scroll at the
-            // document and one at the window, all drained by the await.
+            // Six viewport scroll ops ran in total (four window scrolls +
+            // scrollingElement.scrollTop = 90 + final scrollBy); each fires
+            // a bubbling scroll event at document reaching window.
             return [isDocEl, afterTo, afterBy, afterOptions, afterClamp, viaWindow, win, doc, window.scrollY];
         }"#;
     let result = rt
@@ -66,7 +66,7 @@ async fn test_window_scroll_moves_page_offset_shared_with_scrolling_element() {
         .unwrap();
     assert_eq!(
         result.value.unwrap(),
-        serde_json::json!([true, [0, 500], [0, 700], [10, 40], 0, 90, 5, 5, 490])
+        serde_json::json!([true, [0, 500], [0, 700], [10, 40], 0, 90, 6, 6, 490])
     );
 }
 
@@ -89,9 +89,9 @@ async fn test_scrollend_fires_after_scroll_completes_and_not_without_translation
             el.addEventListener('scrollend', () => se++);
             window.addEventListener('scrollend', () => wse++);
             document.addEventListener('scrollend', () => dse++);
-            el.scrollTop = 100;       // moved -> element scrollend, bubbles to document + window
+            el.scrollTop = 100;       // moved -> element scrollend (does not bubble per CSSOM-View)
             el.scrollTo(0, 100);      // same position -> no move -> nothing
-            window.scrollTo(0, 400);  // moved -> document + window scrollend
+            window.scrollTo(0, 400);  // moved -> document scrollend bubbles to window
             window.scrollTo(0, 400);  // same position -> no move -> nothing
             await new Promise(r => setTimeout(r, 10));
             return [se, wse, dse];
@@ -100,7 +100,7 @@ async fn test_scrollend_fires_after_scroll_completes_and_not_without_translation
         .call_function_on_remote(script, None, &[], true, true)
         .await
         .unwrap();
-    assert_eq!(result.value.unwrap(), serde_json::json!([1, 2, 2]));
+    assert_eq!(result.value.unwrap(), serde_json::json!([1, 1, 1]));
 }
 
 #[tokio::test(flavor = "current_thread")]

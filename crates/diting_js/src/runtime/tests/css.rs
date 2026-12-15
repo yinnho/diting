@@ -734,7 +734,7 @@ fn test_style_attribute_syncs_both_directions() {
         .unwrap();
     assert_eq!(
         result,
-        serde_json::json!(["red", "color: blue;", "5px", "", null])
+        serde_json::json!(["red", "color: blue;", "5px", "", ""])
     );
 }
 

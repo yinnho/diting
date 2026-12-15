@@ -98,10 +98,29 @@ pub(super) fn extract_document_csp(
     dom: &DomTree,
 ) -> CspPolicyList {
     let mut csp = CspPolicyList::default();
+    let mut reporting_endpoints = String::new();
+    let mut report_to = String::new();
     for (k, v) in response_headers {
         if k.eq_ignore_ascii_case("content-security-policy") && !v.trim().is_empty() {
             csp.add_header_value(v);
+        } else if k.eq_ignore_ascii_case("content-security-policy-report-only")
+            && !v.trim().is_empty()
+        {
+            csp.add_report_only_header_value(v);
+        } else if k.eq_ignore_ascii_case("reporting-endpoints") && !v.trim().is_empty() {
+            if !reporting_endpoints.is_empty() {
+                reporting_endpoints.push_str(", ");
+            }
+            reporting_endpoints.push_str(v.trim());
+        } else if k.eq_ignore_ascii_case("report-to") && !v.trim().is_empty() {
+            if !report_to.is_empty() {
+                report_to.push_str(", ");
+            }
+            report_to.push_str(v.trim());
         }
+    }
+    if !reporting_endpoints.is_empty() || !report_to.is_empty() {
+        csp.set_reporting_headers(reporting_endpoints, report_to);
     }
     if let Ok(Some(head_id)) = dom.query_selector("head") {
         for nid in dom.descendants(head_id) {
@@ -481,7 +500,8 @@ impl Page {
             let _ = js.execute_script(
                 "<script-event>",
                 &format!(
-                    "globalThis.__fireParserScriptEvent&&__fireParserScriptEvent({nid},'{event_name}');"
+                    "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();\
+                     globalThis.__fireParserScriptEvent&&__fireParserScriptEvent({nid},'{event_name}');"
                 ),
             );
         }
@@ -526,6 +546,20 @@ impl Page {
                     );
                     self.fire_parser_script_event(nid, "error");
                     return;
+                }
+                if !resp.redirected_from.is_empty() {
+                    let allowed = self.js.as_ref().is_none_or(|js| {
+                        js.csp_allows_external_script_redirect(&resp.url, sec.nonce)
+                    });
+                    if !allowed {
+                        tracing::warn!(
+                            "Blocked redirected external script {} -> {} by CSP",
+                            url,
+                            resp.url
+                        );
+                        self.fire_parser_script_event(nid, "error");
+                        return;
+                    }
                 }
                 if let Err(reason) = subresource_passes_corp_and_sri(
                     &resp,
@@ -574,8 +608,16 @@ impl Page {
             if let Some(js) = &mut self.js {
                 if !js.csp_allows_inline_script(inline_code, sec.nonce) {
                     tracing::info!("Blocked inline script [nid {}] by CSP", nid);
+                    let _ = js.execute_script(
+                        "<csp-flush>",
+                        "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();",
+                    );
                     return;
                 }
+                let _ = js.execute_script(
+                    "<csp-flush>",
+                    "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();",
+                );
                 tracing::info!(
                     "Executing inline script ({} bytes) [nid {}]",
                     inline_code.len(),

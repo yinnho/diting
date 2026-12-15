@@ -571,6 +571,7 @@ unsafe extern "C" fn cb_nav_method(info: *const FunctionCallbackInfo) {
             let b_hint = v8_str(scope, "beacon");
             set_prop(scope, global, "_initiatorHint", b_hint.into());
             let fp_opt = call_global(scope, global, "fetch", &[av.into(), init.into()]);
+            super::csp_report_d2::flush_csp_violations(scope, global);
             let nv: Local<v8::Value> = v8::null(scope).into();
             set_prop(scope, global, "_initiatorHint", nv);
             if let Some(fp) = fp_opt {

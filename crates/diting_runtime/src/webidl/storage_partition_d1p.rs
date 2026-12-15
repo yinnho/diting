@@ -505,9 +505,12 @@ pub(super) fn storage_notify(
                                             .unwrap()
                                             .into(),
                                         ];
-                                        if let Some(fn_v) = fctor
-                                            .new_instance(btc, &params)
-                                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                                        if let Some(fn_v) =
+                                            crate::vm::with_internal_codegen_allowed(btc, |s| {
+                                                fctor.new_instance(s, &params).and_then(|v| {
+                                                    Local::<v8::Function>::try_from(v).ok()
+                                                })
+                                            })
                                         {
                                             let argv: [Local<v8::Value>; 7] = [
                                                 et.into(),

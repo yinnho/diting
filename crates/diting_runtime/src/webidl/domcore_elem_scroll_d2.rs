@@ -169,22 +169,33 @@ pub(super) unsafe extern "C" fn cb_fire_scroll_timer(info: *const FunctionCallba
     else {
         return;
     };
+    let is_root = is_viewport_root(scope, el);
+    let target = if is_root {
+        get_prop(scope, el, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .or_else(|| get_prop(scope, global, "document"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .unwrap_or(el)
+    } else {
+        el
+    };
+    let bubbles = is_root;
     {
         v8::tc_scope!(let tc, scope);
         let i1 = v8::Object::new(tc);
-        set_bool(tc, i1, "bubbles", false);
+        set_bool(tc, i1, "bubbles", bubbles);
         let s1 = v8_str(tc, "scroll");
         if let Some(ev) = ev_ctor.new_instance(tc, &[s1.into(), i1.into()]) {
-            let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+            let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
         }
     }
     {
         v8::tc_scope!(let tc, scope);
         let i2 = v8::Object::new(tc);
-        set_bool(tc, i2, "bubbles", true);
+        set_bool(tc, i2, "bubbles", bubbles);
         let s2 = v8_str(tc, "scrollend");
         if let Some(ev) = ev_ctor.new_instance(tc, &[s2.into(), i2.into()]) {
-            let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+            let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
         }
     }
 }
@@ -718,7 +729,13 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
     let mut container = "all".to_string();
     if let Some(o) = opts {
         const PRE: &str = "Failed to execute 'scrollIntoView' on 'Element'";
+        let mut behavior = "auto".to_string();
         for (prop, allowed, dst) in [
+            (
+                "behavior",
+                &["auto", "instant", "smooth"][..],
+                &mut behavior,
+            ),
             (
                 "block",
                 &["start", "center", "end", "nearest"][..],
@@ -829,6 +846,59 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
     scroll_container_to_target(scope, global, root, this, &root_cfg);
 }
 
+/// WebIDL overload validation for `Element.prototype.{scroll, scrollTo, scrollBy}`:
+/// 0 args -> `(undefined, undefined)` (empty options dict);
+/// 1 arg -> `ScrollToOptions` dictionary (`undefined`/`null`/Object, validating `behavior`);
+/// >=2 args -> `(x, y)` coordinates.
+fn parse_scroll_args<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &FunctionCallbackArguments<'s>,
+    method: &str,
+) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Value>)> {
+    let argc = args.length();
+    if argc == 0 {
+        let u = v8::undefined(scope);
+        return Some((u.into(), u.into()));
+    }
+    if argc == 1 {
+        let x = args.get(0);
+        if x.is_undefined() || x.is_null() {
+            let u = v8::undefined(scope);
+            return Some((u.into(), u.into()));
+        }
+        if !x.is_object() {
+            throw_type_error(
+                scope,
+                &format!(
+                    "Failed to execute '{method}' on 'Element': The provided value is not of type 'ScrollToOptions'."
+                ),
+            );
+            return None;
+        }
+        let xo = Local::<v8::Object>::try_from(x).ok()?;
+        let bk = v8_str(scope, "behavior");
+        let bv = xo.get(scope, bk.into())?;
+        if !bv.is_undefined() {
+            let bs = bv.to_string(scope)?.to_rust_string_lossy(scope);
+            if !matches!(bs.as_str(), "auto" | "instant" | "smooth") {
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute '{method}' on 'Element': Failed to read the 'behavior' property from 'ScrollToOptions': The provided value '{bs}' is not a valid enum value of type ScrollBehavior."
+                    ),
+                );
+                return None;
+            }
+        }
+        let lk = v8_str(scope, "left");
+        let left = xo.get(scope, lk.into())?;
+        let tk = v8_str(scope, "top");
+        let top = xo.get(scope, tk.into())?;
+        return Some((left, top));
+    }
+    Some((args.get(0), args.get(1)))
+}
+
 pub(super) unsafe extern "C" fn cb_el_scroll_to(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -838,15 +908,24 @@ pub(super) unsafe extern "C" fn cb_el_scroll_to(info: *const FunctionCallbackInf
         return;
     }
     let this = args.this();
-    let x = args.get(0);
-    let (left, top) = if !x.is_null() && x.is_object() {
-        let xo = Local::<v8::Object>::try_from(x).unwrap();
-        (
-            get_prop(scope, xo, "left").unwrap_or_else(|| v8::undefined(scope).into()),
-            get_prop(scope, xo, "top").unwrap_or_else(|| v8::undefined(scope).into()),
-        )
+    let Some((left, top)) = parse_scroll_args(scope, &args, "scrollTo") else {
+        return;
+    };
+    let left_num = if !left.is_undefined() {
+        let Some(n) = left.number_value(scope) else {
+            return;
+        };
+        Some(if n.is_finite() { n } else { 0.0 })
     } else {
-        (x, args.get(1))
+        None
+    };
+    let top_num = if !top.is_undefined() {
+        let Some(n) = top.number_value(scope) else {
+            return;
+        };
+        Some(if n.is_finite() { n } else { 0.0 })
+    } else {
+        None
     };
     let global = scope.get_current_context().global(scope);
     let root = root_scroller(scope, global, this);
@@ -866,18 +945,10 @@ pub(super) unsafe extern "C" fn cb_el_scroll_to(info: *const FunctionCallbackInf
         .unwrap_or(0.0);
     let t_bool = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_scrollSuppress", t_bool.into());
-    if !left.is_undefined() {
-        let lv = left
-            .number_value(scope)
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
+    if let Some(lv) = left_num {
         set_num(scope, this, "scrollLeft", lv);
     }
-    if !top.is_undefined() {
-        let tv = top
-            .number_value(scope)
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
+    if let Some(tv) = top_num {
         set_num(scope, this, "scrollTop", tv);
     }
     set_bool(scope, this, "_scrollSuppress", false);
@@ -903,24 +974,33 @@ pub(super) unsafe extern "C" fn cb_el_scroll_by(info: *const FunctionCallbackInf
         return;
     }
     let this = args.this();
-    let x = args.get(0);
-    let (dl_v, dt_v) = if !x.is_null() && x.is_object() {
-        let xo = Local::<v8::Object>::try_from(x).unwrap();
-        (
-            get_prop(scope, xo, "left").unwrap_or_else(|| v8::undefined(scope).into()),
-            get_prop(scope, xo, "top").unwrap_or_else(|| v8::undefined(scope).into()),
-        )
-    } else {
-        (x, args.get(1))
+    let Some((dl_v, dt_v)) = parse_scroll_args(scope, &args, "scrollBy") else {
+        return;
     };
-    let dl = dl_v
-        .number_value(scope)
-        .filter(|n| !n.is_nan())
-        .unwrap_or(0.0);
-    let dt = dt_v
-        .number_value(scope)
-        .filter(|n| !n.is_nan())
-        .unwrap_or(0.0);
+    let dl = if !dl_v.is_undefined() {
+        let Some(n) = dl_v.number_value(scope) else {
+            return;
+        };
+        if n.is_finite() {
+            n
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let dt = if !dt_v.is_undefined() {
+        let Some(n) = dt_v.number_value(scope) else {
+            return;
+        };
+        if n.is_finite() {
+            n
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
     let global = scope.get_current_context().global(scope);
     let root = root_scroller(scope, global, this);
     if !is_viewport_root(scope, root)
@@ -939,16 +1019,20 @@ pub(super) unsafe extern "C" fn cb_el_scroll_by(info: *const FunctionCallbackInf
         .unwrap_or(0.0);
     let t_bool = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_scrollSuppress", t_bool.into());
-    let cur_l = get_prop(scope, this, "scrollLeft")
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| !n.is_nan())
-        .unwrap_or(0.0);
-    let cur_t = get_prop(scope, this, "scrollTop")
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| !n.is_nan())
-        .unwrap_or(0.0);
-    set_num(scope, this, "scrollLeft", cur_l + dl);
-    set_num(scope, this, "scrollTop", cur_t + dt);
+    if !dl_v.is_undefined() {
+        let cur_l = get_prop(scope, this, "scrollLeft")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0);
+        set_num(scope, this, "scrollLeft", cur_l + dl);
+    }
+    if !dt_v.is_undefined() {
+        let cur_t = get_prop(scope, this, "scrollTop")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0);
+        set_num(scope, this, "scrollTop", cur_t + dt);
+    }
     set_bool(scope, this, "_scrollSuppress", false);
     let al = get_prop(scope, root, "scrollLeft")
         .and_then(|v| v.number_value(scope))

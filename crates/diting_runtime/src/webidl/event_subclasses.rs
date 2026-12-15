@@ -25,7 +25,9 @@ pub enum EventFieldType {
     UsvString,
     Boolean,
     Double,
+    UnsignedShort,
     UnsignedLong,
+    CspDisposition,
     NullConst,
     NullableAny,
 }
@@ -160,6 +162,61 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
             EventFieldSpec {
                 name: "total",
                 ty: EventFieldType::Double,
+            },
+        ],
+    },
+    EventSubclassSpec {
+        name: "SecurityPolicyViolationEvent",
+        parent: "Event",
+        init_dict: "SecurityPolicyViolationEventInit",
+        fields: &[
+            EventFieldSpec {
+                name: "documentURI",
+                ty: EventFieldType::UsvString,
+            },
+            EventFieldSpec {
+                name: "referrer",
+                ty: EventFieldType::UsvString,
+            },
+            EventFieldSpec {
+                name: "blockedURI",
+                ty: EventFieldType::UsvString,
+            },
+            EventFieldSpec {
+                name: "violatedDirective",
+                ty: EventFieldType::DomString,
+            },
+            EventFieldSpec {
+                name: "effectiveDirective",
+                ty: EventFieldType::DomString,
+            },
+            EventFieldSpec {
+                name: "originalPolicy",
+                ty: EventFieldType::DomString,
+            },
+            EventFieldSpec {
+                name: "disposition",
+                ty: EventFieldType::CspDisposition,
+            },
+            EventFieldSpec {
+                name: "sourceFile",
+                ty: EventFieldType::UsvString,
+            },
+            EventFieldSpec {
+                name: "statusCode",
+                ty: EventFieldType::UnsignedShort,
+            },
+            EventFieldSpec {
+                name: "lineNumber",
+                ty: EventFieldType::UnsignedLong,
+            },
+            EventFieldSpec {
+                name: "columnNumber",
+                ty: EventFieldType::UnsignedLong,
+            },
+            EventFieldSpec {
+                name: "sample",
+                ty: EventFieldType::DomString,
             },
         ],
     },
@@ -404,6 +461,17 @@ unsafe extern "C" fn cb_event_sub_ctor(info: *const FunctionCallbackInfo) {
                 };
                 v8::Number::new(scope, n).into()
             }
+            EventFieldType::UnsignedShort => {
+                let n = if raw.is_undefined() {
+                    0u32
+                } else {
+                    let Some(n) = unsigned_long(scope, raw, &fprefix) else {
+                        return;
+                    };
+                    (n as u32) & 0xFFFF
+                };
+                v8::Integer::new_from_unsigned(scope, n).into()
+            }
             EventFieldType::UnsignedLong => {
                 let n = if raw.is_undefined() {
                     0.0
@@ -414,6 +482,26 @@ unsafe extern "C" fn cb_event_sub_ctor(info: *const FunctionCallbackInfo) {
                     n
                 };
                 v8::Number::new(scope, n).into()
+            }
+            EventFieldType::CspDisposition => {
+                if raw.is_undefined() {
+                    v8::String::new(scope, "enforce").unwrap().into()
+                } else {
+                    let Some(s) = dom_string(scope, raw, &fprefix) else {
+                        return;
+                    };
+                    if s != "enforce" && s != "report" {
+                        fail(
+                            scope,
+                            &format!(
+                                "The provided value '{s}' is not a valid enum value of type SecurityPolicyViolationEventDisposition."
+                            ),
+                            Some(&fprefix),
+                        );
+                        return;
+                    }
+                    v8::String::new(scope, &s).unwrap().into()
+                }
             }
             EventFieldType::NullConst => v8::null(scope).into(),
             EventFieldType::NullableAny => {

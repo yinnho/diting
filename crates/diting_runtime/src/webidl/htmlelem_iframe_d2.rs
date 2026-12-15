@@ -622,7 +622,7 @@ pub(crate) fn load_iframe_request_impl(
 
     let page_origin = page_origin_str(scope, global);
 
-    let ctx = v8::Array::new(scope, 7);
+    let ctx = v8::Array::new(scope, 8);
     ctx.set_index(scope, 0, el.into());
     let sv = v8::Number::new(scope, seq);
     ctx.set_index(scope, 1, sv.into());
@@ -636,6 +636,8 @@ pub(crate) fn load_iframe_request_impl(
     ctx.set_index(scope, 5, hv.into());
     let bv = v8_str(scope, body);
     ctx.set_index(scope, 6, bv.into());
+    let z = v8::Number::new(scope, 0.0);
+    ctx.set_index(scope, 7, z.into());
 
     let Some(res0) = v8::PromiseResolver::new(scope) else {
         return;
@@ -686,6 +688,13 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_start(info: *const FunctionCallb
         return;
     };
     let global = scope.get_current_context().global(scope);
+    let t0 = get_prop(scope, global, "performance")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    ctx.set_index(scope, 7, v8::Number::new(scope, t0).into());
     let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -762,6 +771,21 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    let t0 = ctx
+        .get_index(scope, 7)
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let initiator = get_prop(scope, el, "tagName")
+        .and_then(|v| v.to_string(scope))
+        .map(|s| {
+            if s.to_rust_string_lossy(scope).eq_ignore_ascii_case("frame") {
+                "frame"
+            } else {
+                "iframe"
+            }
+        })
+        .unwrap_or("iframe");
 
     let parsed = args
         .get(0)
@@ -771,6 +795,44 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_ok(info: *const FunctionCallback
             v8::json::parse(tc, s)
         })
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+
+    // Record Resource Timing for the iframe/frame fetch BEFORE firing load.
+    if !full_url.is_empty() && !full_url.starts_with("about:") {
+        let opts = v8::Object::new(scope);
+        let page_orig = ctx
+            .get_index(scope, 3)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let is_cross = {
+            v8::tc_scope!(let tc, scope);
+            get_prop(tc, global, "URL")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|uc| {
+                    let uv = v8_str(tc, &full_url);
+                    uc.new_instance(tc, &[uv.into()])
+                })
+                .and_then(|uo| get_prop(tc, uo, "origin"))
+                .map(|v| v.to_rust_string_lossy(tc))
+                .is_some_and(|o| !o.is_empty() && o != page_orig)
+        };
+        if is_cross {
+            let tv = v8::Boolean::new(scope, true);
+            set_prop(scope, opts, "isOpaqueNoCors", tv.into());
+        }
+        let t0v = v8::Number::new(scope, t0);
+        let uv = v8_str(scope, &full_url);
+        let iv = v8_str(scope, initiator);
+        let pv: Local<v8::Value> = parsed
+            .map(|p| p.into())
+            .unwrap_or_else(|| v8::null(scope).into());
+        v8::tc_scope!(let tc, scope);
+        let _ = call_global(
+            tc,
+            global,
+            "__recordFetchTiming",
+            &[t0v.into(), uv.into(), iv.into(), pv, opts.into()],
+        );
+    }
 
     let status = parsed
         .and_then(|p| get_prop(scope, p, "status"))
@@ -995,6 +1057,34 @@ pub(super) unsafe extern "C" fn cb_iframe_fetch_err(info: *const FunctionCallbac
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    if !full_url.is_empty() && !full_url.starts_with("about:") {
+        let t0 = ctx
+            .get_index(scope, 7)
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        let initiator = get_prop(scope, el, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .map(|s| {
+                if s.to_rust_string_lossy(scope).eq_ignore_ascii_case("frame") {
+                    "frame"
+                } else {
+                    "iframe"
+                }
+            })
+            .unwrap_or("iframe");
+        let t0v = v8::Number::new(scope, t0);
+        let uv = v8_str(scope, &full_url);
+        let iv = v8_str(scope, initiator);
+        let nv = v8::null(scope);
+        v8::tc_scope!(let tc, scope);
+        let _ = call_global(
+            tc,
+            global,
+            "__recordFetchTiming",
+            &[t0v.into(), uv.into(), iv.into(), nv.into()],
+        );
+    }
     finish_empty_iframe_load(scope, global, el, &full_url);
 }
 

@@ -11,7 +11,7 @@ use diting_net::{CookieJar, HttpClient};
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 
-use super::cors::{cors_response_allows, request_origin};
+use super::cors::request_origin;
 use super::fetch_gate::{gate_failure, validate_fetch_url};
 use super::fetch_intercept::{
     is_internal_diting_header, is_unsafe_port_only_error, pause_initial_hop,
@@ -21,13 +21,16 @@ use super::fetch_stream::{finish_blocked_fetch_kind, finish_fulfilled_fetch};
 use super::fetch_walk::{fetch_url_walk, FetchFailure, FetchNetworkEvent, FetchWalkDeps};
 use super::referrer::resolve_document_referrer_policy;
 use super::state::{
-    fetch_body_byte_limit, response_body_byte_limit, response_body_entry_limit,
-    response_body_total_byte_limit, DocumentPreloadOutcome, DocumentScriptPreload,
+    response_body_byte_limit, response_body_entry_limit, response_body_total_byte_limit,
     InterceptedRequest, JsNetworkEvent, StoredNetworkResponseBody,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use super::SharedState;
+#[path = "fetch_ops_preload.rs"]
+pub(super) mod fetch_ops_preload;
+use fetch_ops_preload::serve_document_script_preload;
+
+use super::{DocumentScriptPreload, SharedState};
 
 /// Cap on the number of redirect hops op_fetch_url will follow.
 ///
@@ -848,164 +851,6 @@ fn preload_resource_type(
         "cors" => Some(diting_net::ResourceType::CorsScript),
         _ => None,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_document_script_preload(
-    state: &Rc<RefCell<OpState>>,
-    mut preload: DocumentScriptPreload,
-    url: &str,
-    method: &str,
-    page_origin: &str,
-    mode: &str,
-    credentials: FetchCredentials,
-    callbacks: &Option<Arc<diting_net::CallbackRegistry>>,
-    started_unix: f64,
-    settle_key: &str,
-) -> Option<String> {
-    let outcome = {
-        let ready = preload.rx.wait_for(|v| v.is_some()).await.ok()?;
-        ready.clone()?
-    };
-    let resp = match outcome {
-        DocumentPreloadOutcome::Ok(resp, _dur) if (200..=299).contains(&resp.status) => resp,
-        _ => return None,
-    };
-    if resp.body.len() > fetch_body_byte_limit() {
-        return None;
-    }
-    let final_url = resp.url.to_string();
-    let mut resp_headers: HashMap<String, String> = HashMap::with_capacity(resp.headers.len());
-    for (k, v) in &resp.headers {
-        resp_headers.insert(k.to_ascii_lowercase(), v.clone());
-    }
-    let initial_cross = request_origin(url)
-        .map(|o| !page_origin.is_empty() && o != page_origin)
-        .unwrap_or(false);
-    let final_cross = request_origin(&final_url)
-        .map(|o| !page_origin.is_empty() && o != page_origin)
-        .unwrap_or(false);
-    let mut hop_cross = false;
-    for hop_url in &resp.redirected_from {
-        if !page_origin.is_empty() && hop_url.origin().ascii_serialization() != page_origin {
-            hop_cross = true;
-            break;
-        }
-    }
-    let is_cross_origin = initial_cross || final_cross || hop_cross;
-    let tainted_origin = !resp.redirected_from.is_empty() && initial_cross && final_cross && {
-        request_origin(url) != request_origin(&final_url)
-    };
-    let expected_origin = if tainted_origin { "null" } else { page_origin };
-
-    let mut redirect_chain: Vec<String> = resp
-        .redirected_from
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    if redirect_chain.is_empty() {
-        redirect_chain.push(url.to_string());
-    } else if redirect_chain.last().map(String::as_str) != Some(final_url.as_str()) {
-        redirect_chain.push(final_url.clone());
-    }
-
-    if mode == "cors" && is_cross_origin {
-        let allowed = resp_headers
-            .get("access-control-allow-origin")
-            .map(String::as_str)
-            .unwrap_or("");
-        let allow_credentials = resp_headers
-            .get("access-control-allow-credentials")
-            .map(String::as_str)
-            .unwrap_or("");
-        if !cors_response_allows(credentials, expected_origin, allowed, allow_credentials) {
-            let error = format!(
-                "CORS error: Origin '{}' not in Access-Control-Allow-Origin '{}'",
-                expected_origin, allowed
-            );
-            let json = serde_json::json!({
-                "status": 0,
-                "body": "",
-                "url": url,
-                "headers": {},
-                "corsBlocked": true,
-                "corsError": error,
-            })
-            .to_string();
-            if !settle_key.is_empty() {
-                push_fetch_settlement(state, settle_key, json.clone());
-            }
-            return Some(json);
-        }
-    }
-    if mode == "no-cors" && is_cross_origin {
-        if let Err(corp_err) =
-            crate::security::check_corp_headers(&resp_headers, expected_origin, &resp.url)
-        {
-            let json = serde_json::json!({
-                "status": 0,
-                "body": "",
-                "url": url,
-                "headers": {},
-                "blocked": true,
-                "error": corp_err,
-                "redirect_chain": redirect_chain,
-            })
-            .to_string();
-            if !settle_key.is_empty() {
-                push_fetch_settlement(state, settle_key, json.clone());
-            }
-            return Some(json);
-        }
-    }
-
-    let stored_text = diting_net::decode_devtools_body(
-        &resp.body,
-        resp_headers.get("content-type").map(String::as_str),
-    );
-    let resp_body_base64 = BASE64.encode(&resp.body);
-    let ev = FetchNetworkEvent {
-        url: url.to_string(),
-        method: method.to_string(),
-        status: resp.status,
-        response_headers: resp_headers.clone(),
-        request_headers: resp.request_headers.clone(),
-        body_size: resp.body.len(),
-        stored_text: stored_text.clone(),
-        resp_body_base64: resp_body_base64.clone(),
-        final_url: final_url.clone(),
-        redirects: resp.redirect_hops.clone(),
-        started: started_unix,
-        post_data: None,
-    };
-    let _ = record_fetch_network_event(&state.borrow(), &ev);
-    if let Some(cbs) = callbacks.as_ref() {
-        if cbs.has_response_callbacks().await {
-            let info = diting_net::RequestInfo {
-                url: resp.url.clone(),
-                method: method.to_string(),
-                headers: resp_headers.clone(),
-                resource_type: diting_net::ResourceType::Fetch,
-            };
-            cbs.fire_response(&info, &resp).await;
-        }
-    }
-    let json = serde_json::json!({
-        "status": resp.status,
-        "body": stored_text.unwrap_or_default(),
-        "bodyBase64": resp_body_base64,
-        "url": url,
-        "final_url": final_url,
-        "redirected": !resp.redirected_from.is_empty(),
-        "redirect_chain": redirect_chain,
-        "headers": resp_headers,
-        "corsTainted": is_cross_origin,
-    })
-    .to_string();
-    if !settle_key.is_empty() {
-        push_fetch_settlement(state, settle_key, json.clone());
-    }
-    Some(json)
 }
 
 /// The seven Referrer Policy tokens ("" is the "unset" marker, not a policy).

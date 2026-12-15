@@ -1121,9 +1121,11 @@ fn boot_service_worker<'s>(
 
         let eval_res = {
             v8::tc_scope!(let tc, scope);
-            let compiled = fn_ctor
-                .new_instance(tc, &fn_args)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok());
+            let compiled = crate::vm::with_internal_codegen_allowed(tc, |s| {
+                fn_ctor
+                    .new_instance(s, &fn_args)
+                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            });
             match compiled {
                 Some(func) => {
                     let call_args = [

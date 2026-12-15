@@ -1,7 +1,7 @@
 //! Single-hop document fetch, commit, stylesheet expansion, and parser-park
 //! handoff split out of `page/navigate.rs`.
 
-use diting_dom::{parse_html, DomTree};
+use diting_dom::{parse_html, parse_xml, DomTree};
 use url::Url;
 
 use super::load::{decode_data_uri, subresource_allowed};
@@ -396,10 +396,9 @@ impl Page {
             let is_svg_doc = response
                 .content_type()
                 .is_some_and(|ct| ct.starts_with("image/svg"));
+            let is_xhtml_doc = content_type.as_deref() == Some("application/xhtml+xml");
             if is_svg_doc {
-                let dom = parse_html(&format!(
-                    "<style>html,body{{margin:0;padding:0}}</style>{body_text}"
-                ));
+                let dom = parse_xml(&body_text);
                 if let Some(svg_id) = dom.query_selector("svg").ok().flatten() {
                     let (vw, vh) = self.effective_viewport();
                     dom.with_node_mut(svg_id, |n| {
@@ -412,6 +411,8 @@ impl Page {
                     });
                 }
                 dom
+            } else if is_xhtml_doc {
+                parse_xml(&body_text)
             } else if content_type
                 .as_deref()
                 .is_some_and(renders_as_text_document)
@@ -422,7 +423,13 @@ impl Page {
             }
         };
         #[cfg(not(feature = "screenshot"))]
-        let dom = if content_type
+        let dom = if response
+            .content_type()
+            .is_some_and(|ct| ct.starts_with("image/svg"))
+            || content_type.as_deref() == Some("application/xhtml+xml")
+        {
+            parse_xml(&body_text)
+        } else if content_type
             .as_deref()
             .is_some_and(renders_as_text_document)
         {
@@ -463,7 +470,7 @@ impl Page {
         let cross_origin_isolated =
             super::scripts_security::header_cross_origin_isolated(&response.headers, &response.url);
 
-        type StylesheetLinkSpec = (String, Option<String>, Option<String>, Option<String>);
+        type StylesheetLinkSpec = (String, Option<String>, Option<String>, Option<String>, bool);
         let (media_vp, media_type, media_overrides) = self.media_eval_environment();
         let stylesheet_links: Vec<StylesheetLinkSpec> = dom
             .query_selector_all("link")
@@ -484,24 +491,47 @@ impl Page {
                 if !has_stylesheet || has_alternate || node.get_attribute("disabled").is_some() {
                     return None;
                 }
-                if let Some(media) = node.get_attribute("media") {
-                    let trimmed = media.trim();
-                    if !trimmed.is_empty()
-                        && !diting_js::media_query_applies_with(
-                            trimmed,
-                            media_vp,
-                            media_type,
-                            &media_overrides,
-                        )
-                    {
-                        return None;
+                let media_matches = match node.get_attribute("media") {
+                    Some(media) => {
+                        let trimmed = media.trim();
+                        trimmed.is_empty()
+                            || diting_js::media_query_applies_with(
+                                trimmed,
+                                media_vp,
+                                media_type,
+                                &media_overrides,
+                            )
+                    }
+                    None => true,
+                };
+                if !media_matches {
+                    return None;
+                }
+                let mut in_head = false;
+                let mut cur = node.parent;
+                while let Some(pid) = cur {
+                    if let Some(p) = dom.get_node(pid) {
+                        if p.as_element()
+                            .is_some_and(|n| str::eq_ignore_ascii_case(&n.local, "head"))
+                        {
+                            in_head = true;
+                            break;
+                        }
+                        cur = p.parent;
+                    } else {
+                        break;
                     }
                 }
+                let explicit_blocking = node.get_attribute("blocking").is_some_and(|b| {
+                    b.split_ascii_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("render"))
+                });
                 Some((
                     node.get_attribute("href")?.to_string(),
                     node.get_attribute("nonce").map(str::to_string),
                     node.get_attribute("integrity").map(str::to_string),
                     node.get_attribute("crossorigin").map(str::to_string),
+                    in_head || explicit_blocking,
                 ))
             })
             .collect();
@@ -509,11 +539,13 @@ impl Page {
         let sheet_base = stylesheet_base(&response.url, &dom);
         let mut css_fetch_urls: Vec<(String, diting_net::ResourceType)> = Vec::new();
         let mut seen_css_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut css_sec_meta: std::collections::HashMap<String, (Option<String>, Option<String>)> =
-            std::collections::HashMap::new();
+        let mut css_sec_meta: std::collections::HashMap<
+            String,
+            (Option<String>, Option<String>, bool),
+        > = std::collections::HashMap::new();
         let mut pre_rejected_css_urls: Vec<String> = Vec::new();
         const MAX_STYLESHEET_LINKS: usize = 256;
-        for (href, nonce, integrity, crossorigin) in &stylesheet_links {
+        for (href, nonce, integrity, crossorigin, is_render_blocking) in &stylesheet_links {
             if css_fetch_urls.len() >= MAX_STYLESHEET_LINKS {
                 break;
             }
@@ -549,7 +581,12 @@ impl Page {
             }
             css_sec_meta
                 .entry(full_url.clone())
-                .or_insert_with(|| (integrity.clone(), crossorigin.clone()));
+                .and_modify(|e| {
+                    if *is_render_blocking {
+                        e.2 = true;
+                    }
+                })
+                .or_insert_with(|| (integrity.clone(), crossorigin.clone(), *is_render_blocking));
             if seen_css_urls.insert(full_url.clone()) {
                 let css_rt = diting_net::ResourceType::for_stylesheet(crossorigin.as_deref());
                 css_fetch_urls.push((full_url, css_rt));
@@ -747,7 +784,7 @@ impl Page {
                 js.set_csp(doc_csp);
             }
         }
-        if !doc_csp_ro.is_empty() {
+        if !doc_csp_ro.is_empty() || !doc_rep_ep.is_empty() || !doc_rep_to.is_empty() {
             if let Some(js) = &self.js {
                 js.set_csp_report_only_headers(doc_csp_ro, doc_rep_ep, doc_rep_to);
             }
@@ -791,19 +828,20 @@ impl Page {
                 &resp.request_headers,
                 &resp.body,
             );
-            css_timings.push(diting_js::ops::ResourceTimingRecord {
-                name: url_str.clone(),
-                initiator: "link",
-                start_epoch_ms: rt_start_ms,
-                duration_ms: dur_ms,
-                status: resp.status,
-                body_size: resp.body.len(),
-                render_blocking: true,
-            });
-            let (integ_opt, co_opt) = css_sec_meta
+            let (integ_opt, co_opt, is_render_blocking) = css_sec_meta
                 .get(&url_str)
-                .map(|(i, c)| (i.as_deref(), c.as_deref()))
-                .unwrap_or((None, None));
+                .map(|(i, c, b)| (i.as_deref(), c.as_deref(), *b))
+                .unwrap_or((None, None, true));
+            css_timings.push(super::load::build_rt_record(
+                &url_str,
+                "link",
+                &resp,
+                rt_start_ms,
+                dur_ms,
+                is_render_blocking,
+                Some(&doc_url_for_css),
+                co_opt.is_some(),
+            ));
             if super::scripts_security::subresource_passes_corp_and_sri(
                 &resp,
                 Some(&doc_url_for_css),
@@ -836,9 +874,8 @@ impl Page {
 
         // Expand `@import` trees across all external stylesheets and inline
         // `<style>` blocks concurrently while preserving exact cascade order.
-        let imported_css_log: std::sync::Arc<
-            std::sync::Mutex<Vec<(String, diting_net::Response)>>,
-        > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let imported_css_log: super::load::ImportedCssLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let css_import_ctx = super::load::CssImportContext::new(
             &doc_url_for_css,
             is_quirks_doc,
@@ -900,7 +937,7 @@ impl Page {
         )
         .await;
         if let Ok(mut imported) = imported_css_log.lock() {
-            for (imp_url, imp_resp) in imported.drain(..) {
+            for (imp_url, imp_resp, imp_start_ms, imp_dur_ms) in imported.drain(..) {
                 self.record_network_event_with_body(
                     &imp_url,
                     "GET",
@@ -910,6 +947,16 @@ impl Page {
                     &imp_resp.request_headers,
                     &imp_resp.body,
                 );
+                css_timings.push(super::load::build_rt_record(
+                    &imp_url,
+                    "css",
+                    &imp_resp,
+                    imp_start_ms,
+                    imp_dur_ms,
+                    true,
+                    Some(&doc_url_for_css),
+                    false,
+                ));
             }
         }
         let inline_expanded_sheets: Vec<(String, String)> =

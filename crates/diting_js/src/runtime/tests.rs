@@ -144,3 +144,15 @@ mod wpt_phase7a_html;
 
 #[cfg(test)]
 mod wpt_phase7b_cssom_obs;
+
+#[cfg(test)]
+mod wpt_phase8a_css;
+
+#[cfg(test)]
+mod wpt_phase8b_net_streams;
+
+#[cfg(test)]
+mod wpt_phase8c_csp_tt;
+
+#[cfg(test)]
+mod wpt_phase8d_rt_dom;

@@ -1938,6 +1938,7 @@ S Range :: END_TO_END,END_TO_START,START_TO_END,START_TO_START
 P Range :: END_TO_END,END_TO_START,START_TO_END,START_TO_START,cloneContents,cloneRange,collapse,commonAncestorContainer,compareBoundaryPoints,comparePoint,constructor,createContextualFragment,deleteContents,detach,expand,extractContents,getBoundingClientRect,getClientRects,insertNode,intersectsNode,isPointInRange,selectNode,selectNodeContents,setEnd,setEndAfter,setEndBefore,setStart,setStartAfter,setStartBefore,surroundContents,toString
 P RangeError :: constructor,message,name
 P ReadableByteStreamController :: byobRequest,close,constructor,desiredSize,enqueue,error
+S ReadableStream :: from
 P ReadableStream :: cancel,constructor,getReader,locked,pipeThrough,pipeTo,tee,values
 P ReadableStreamBYOBReader :: cancel,closed,constructor,read,releaseLock
 P ReadableStreamBYOBRequest :: constructor,respond,respondWithNewView,view

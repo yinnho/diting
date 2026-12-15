@@ -155,6 +155,12 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom::op_get_live_indeterminate(),
         dom::op_set_live_indeterminate(),
         dom::op_set_popover_open(),
+        dom_state::op_set_modal_dialog(),
+        dom_state::op_set_focus_visible(),
+        dom_state::op_get_focus_state(),
+        dom_state::op_set_active_node(),
+        dom_state::op_selector_valid(),
+        dom_state::op_selector_normalize(),
         webmcp::op_set_tool_active(),
         dom::op_get_scroll_x(),
         dom::op_get_scroll_y(),
@@ -269,12 +275,23 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         crate::ws::op_ws_close(),
         crate::sse::op_sse_close(),
         security_ops::op_csp_add_meta(),
+        security_ops::op_csp_add_header(),
+        security_ops::op_csp_get_serialized(),
         security_ops::op_csp_allows_url(),
         security_ops::op_csp_allows_inline(),
+        security_ops::op_csp_check_element(),
+        security_ops::op_csp_take_violations(),
+        security_ops::op_csp_eval_gate_state(),
+        security_ops::op_csp_eval_check(),
+        security_ops::op_csp_tt_sink_required(),
+        security_ops::op_csp_tt_sink_violation(),
+        security_ops::op_csp_tt_policy_check(),
         security_ops::op_csp_allows_framing(),
         security_ops::op_csp_check_policy(),
         security_ops::op_csp_doc_report_only_check(),
         security_ops::op_sri_verify(),
+        perf_ops::op_resource_timings_json(),
+        perf_ops::op_clear_live_state(),
     ];
     // The async four ride the hand glue (promise stub + OpDriver spawn).
     decls.extend(crate::async_glue::all_decls());
@@ -287,14 +304,18 @@ mod dom_cmds;
 mod dom_cmds_scan;
 mod dom_named;
 mod dom_scan;
+mod dom_state;
 mod dom_style;
+mod dom_style_snap;
 mod fetch_ops;
+mod hit_test;
 #[cfg(feature = "screenshot")]
 mod hover_reveal;
 mod layout_run;
 #[cfg(feature = "screenshot")]
 mod mock_box;
 mod nav;
+mod perf_ops;
 mod script_start;
 mod scrollbar_items;
 mod security_ops;

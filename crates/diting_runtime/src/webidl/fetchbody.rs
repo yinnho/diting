@@ -6,13 +6,16 @@ use super::finalize_window::RawCb;
 use super::value_families::{call_method, is_instance_of_global};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
-pub(crate) fn fetchbody_external_refs() -> [RawCb; 5] {
-    [
+pub(crate) fn fetchbody_external_refs() -> Vec<RawCb> {
+    vec![
         cb_body_stream_pull,
         cb_body_textstream_start,
         cb_body_drain_step,
         cb_body_consume_finish,
         cb_follow_signal_abort,
+        cb_body_proxy_pull,
+        cb_body_proxy_cancel,
+        cb_body_proxy_step,
     ]
 }
 
@@ -109,6 +112,39 @@ fn extract_quoted_param(header: &str, key: &str) -> Option<String> {
     None
 }
 
+fn extract_mime_param(ct: &str, want_key: &str) -> Option<String> {
+    let mut parts = ct.split(';');
+    let _essence = parts.next()?;
+    for raw_param in parts {
+        let p = raw_param.trim();
+        let Some((k, v)) = p.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case(want_key) {
+            continue;
+        }
+        let v = v.trim();
+        if let Some(qrest) = v.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = qrest.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(n) = chars.next() {
+                        out.push(n);
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+            return Some(out);
+        }
+        return Some(v.to_string());
+    }
+    None
+}
+
 fn form_from_bytes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     bytes: &[u8],
@@ -119,9 +155,13 @@ fn form_from_bytes<'s>(
     let fd_ctor = Local::<v8::Function>::try_from(global.get(scope, fdk.into())?).ok()?;
     let fd = fd_ctor.new_instance(scope, &[])?;
 
-    let trimmed = ct.trim_start();
-    let lo = trimmed.to_ascii_lowercase();
-    if lo.starts_with("application/x-www-form-urlencoded") {
+    let essence = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if essence == "application/x-www-form-urlencoded" {
         let upk = v8::String::new(scope, "URLSearchParams").unwrap();
         let up_ctor = Local::<v8::Function>::try_from(global.get(scope, upk.into())?).ok()?;
         // WHATWG urlencoded parser decodes UTF-8 without stripping BOM.
@@ -162,24 +202,14 @@ fn form_from_bytes<'s>(
         return Some(fd.into());
     }
 
-    if !lo.starts_with("multipart/form-data") {
+    if essence != "multipart/form-data" {
         fail(scope, "Failed to fetch", None);
         return None;
     }
-    let Some(bpos) = lo.find("boundary=") else {
+    let Some(boundary) = extract_mime_param(ct, "boundary").filter(|b| !b.is_empty()) else {
         fail(scope, "Failed to fetch", None);
         return None;
     };
-    let rest = &trimmed[bpos + 9..];
-    let boundary = if let Some(qrest) = rest.strip_prefix('"') {
-        qrest.split('"').next().unwrap_or("").trim()
-    } else {
-        rest.split(';').next().unwrap_or("").trim()
-    };
-    if boundary.is_empty() {
-        fail(scope, "Failed to fetch", None);
-        return None;
-    }
 
     let delim = format!("--{boundary}");
     let delim_b = delim.as_bytes();
@@ -243,11 +273,20 @@ fn form_from_bytes<'s>(
             fail(scope, "Failed to parse multipart/form-data", None);
             return None;
         };
-        if !cd.to_ascii_lowercase().contains("form-data;") {
+        let cd_val = cd.split_once(':').map(|(_, v)| v).unwrap_or("");
+        let cd_type = cd_val
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if cd_type != "form-data" {
             fail(scope, "Failed to parse multipart/form-data", None);
             return None;
         }
-        let Some(name) = extract_quoted_param(cd, "name") else {
+        let Some(name) =
+            extract_quoted_param(cd, "name").or_else(|| extract_mime_param(cd_val, "name"))
+        else {
             fail(scope, "Failed to parse multipart/form-data", None);
             return None;
         };
@@ -497,6 +536,11 @@ pub(super) fn own_stream<'s>(
     let rsk = v8::String::new(scope, "ReadableStream").unwrap();
     let rs_ctor = Local::<v8::Function>::try_from(global.get(scope, rsk.into())?).ok()?;
     let stream = rs_ctor.new_instance(scope, &[src.into()])?;
+    let clk = v8::String::new(scope, "consumedLocked").unwrap();
+    if rec.get(scope, clk.into()).is_some_and(|v| v.is_true()) {
+        // Body was already consumed or transferred: expose a locked/disturbed stream.
+        let _ = call_method(scope, stream, "getReader", &[]);
+    }
     body.set(scope, sk.into(), stream.into());
     Some(stream.into())
 }
@@ -622,8 +666,10 @@ pub(super) fn consume_body<'s>(
         .unwrap_or(false)
     {
         let uk = v8::String::new(scope, "used").unwrap();
+        let clk = v8::String::new(scope, "consumedLocked").unwrap();
         let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
         rec.set(scope, uk.into(), tv);
+        rec.set(scope, clk.into(), tv);
     }
     drain_body(scope, rec)
 }
@@ -675,8 +721,12 @@ pub(super) fn clone_body<'s>(
         else {
             return Err(());
         };
+        let global = scope.get_current_context().global(scope);
         let Some(teed) =
-            call_method(scope, st, "tee", &[]).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            super::streams_d1k::rs_tee_clone_branch2(scope, global, st).or_else(|| {
+                call_method(scope, st, "tee", &[])
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            })
         else {
             return Err(());
         };
@@ -1050,4 +1100,221 @@ unsafe extern "C" fn cb_follow_signal_abort(info: *const FunctionCallbackInfo) {
         .get(scope, rk.into())
         .unwrap_or_else(|| v8::undefined(scope).into());
     call_method(scope, ac, "abort", &[reason]);
+}
+
+/// Wrap `src_stream` in a fresh `ReadableStream` that immediately locks `src_stream`
+/// via `getReader()`. When `clone_abv` is true (for `Response.clone()` branch 2),
+/// any `ArrayBufferView` chunk is cloned with `structuredClone` so branch 1 and
+/// branch 2 never alias the same backing `ArrayBuffer`.
+pub(super) fn proxy_readable_stream<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    src_stream: Local<'_, v8::Object>,
+    clone_abv: bool,
+) -> Option<Local<'s, v8::Object>> {
+    let reader = call_method(scope, src_stream, "getReader", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let state = v8::Array::new(scope, 2);
+    state.set_index(scope, 0, reader.into());
+    state.set_index(scope, 1, v8::Boolean::new(scope, clone_abv).into());
+    let pull_fn = v8::Function::builder_raw(cb_body_proxy_pull)
+        .length(1)
+        .data(state.into())
+        .build(scope)?;
+    let cancel_fn = v8::Function::builder_raw(cb_body_proxy_cancel)
+        .length(1)
+        .data(state.into())
+        .build(scope)?;
+    let src = v8::Object::new(scope);
+    let pk = v8::String::new(scope, "pull").unwrap();
+    let ck = v8::String::new(scope, "cancel").unwrap();
+    src.set(scope, pk.into(), pull_fn.into());
+    src.set(scope, ck.into(), cancel_fn.into());
+    let rsk = v8::String::new(scope, "ReadableStream").unwrap();
+    let rs_ctor = Local::<v8::Function>::try_from(global.get(scope, rsk.into())?).ok()?;
+    rs_ctor.new_instance(scope, &[src.into()])
+}
+
+unsafe extern "C" fn cb_body_proxy_pull(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(state) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let Some(reader) = state
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let clone_abv = state
+        .get_index(scope, 1)
+        .is_some_and(|v| v.boolean_value(scope));
+    let ctrl = args.get(0);
+    let Some(read_p) = call_method(scope, reader, "read", &[])
+        .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
+    else {
+        return;
+    };
+    let step_data = v8::Array::new(scope, 2);
+    step_data.set_index(scope, 0, ctrl);
+    step_data.set_index(scope, 1, v8::Boolean::new(scope, clone_abv).into());
+    if let Some(step_fn) = v8::Function::builder_raw(cb_body_proxy_step)
+        .length(1)
+        .data(step_data.into())
+        .build(scope)
+    {
+        if let Some(p) = read_p.then(scope, step_fn) {
+            rv.set(p.into());
+        }
+    }
+}
+
+unsafe extern "C" fn cb_body_proxy_step(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(step_data) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let Some(ctrl) = step_data
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let clone_abv = step_data
+        .get_index(scope, 1)
+        .is_some_and(|v| v.boolean_value(scope));
+    let Ok(res) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let dk = v8::String::new(scope, "done").unwrap();
+    if res
+        .get(scope, dk.into())
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        let _ = call_method(scope, ctrl, "close", &[]);
+        return;
+    }
+    let vk = v8::String::new(scope, "value").unwrap();
+    let mut val = res
+        .get(scope, vk.into())
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    if clone_abv && val.is_array_buffer_view() {
+        let global = scope.get_current_context().global(scope);
+        let sck = v8::String::new(scope, "structuredClone").unwrap();
+        if let Some(sc_fn) = global
+            .get(scope, sck.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            v8::tc_scope!(let tc, scope);
+            if let Some(cloned) = sc_fn.call(tc, global.into(), &[val]) {
+                if !tc.has_caught() {
+                    val = cloned;
+                } else {
+                    tc.reset();
+                }
+            }
+        }
+    }
+    let _ = call_method(scope, ctrl, "enqueue", &[val]);
+}
+
+unsafe extern "C" fn cb_body_proxy_cancel(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(state) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    if let Some(reader) = state
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(p) = call_method(scope, reader, "cancel", &[args.get(0)]) {
+            rv.set(p);
+        }
+    }
+}
+
+/// Post-construction fixup for `new Request(input, init)`:
+/// 1. Reject `RequestInit.window` unless `null` or `undefined`.
+/// 2. When `new Request(req)` consumed `req`'s body (`!was_used && now_used`),
+///    give the new `Request` its own fresh stream/body object while keeping
+///    `req`'s body locked and disturbed.
+pub(super) fn req_ctor_post_fixup(
+    scope: &mut v8::PinScope<'_, '_>,
+    init_v: Local<'_, v8::Value>,
+    from_rec: Option<Local<'_, v8::Object>>,
+    was_used: bool,
+) {
+    let uk = v8::String::new(scope, "used").unwrap();
+    if !init_v.is_null_or_undefined() && (init_v.is_object() || init_v.is_function()) {
+        if let Ok(io) = Local::<v8::Object>::try_from(init_v) {
+            let wk = v8::String::new(scope, "window").unwrap();
+            let Some(wv) = io.get(scope, wk.into()) else {
+                if let Some(fr) = from_rec.filter(|_| !was_used) {
+                    let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+                    fr.set(scope, uk.into(), fv);
+                }
+                return;
+            };
+            if !wv.is_null_or_undefined() {
+                if let Some(fr) = from_rec.filter(|_| !was_used) {
+                    let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+                    fr.set(scope, uk.into(), fv);
+                }
+                fail(
+                    scope,
+                    "'window' option can only be set to null.",
+                    Some("Failed to construct 'Request'"),
+                );
+                return;
+            }
+        }
+    }
+    let Some(fr) = from_rec.filter(|_| !was_used) else {
+        return;
+    };
+    let now_used = fr
+        .get(scope, uk.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    if !now_used {
+        return;
+    }
+    let bk = v8::String::new(scope, "body").unwrap();
+    let Some(fb) = fr
+        .get(scope, bk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let sk = v8::String::new(scope, "stream").unwrap();
+    let global = scope.get_current_context().global(scope);
+    if let Some(old_st) = fb
+        .get(scope, sk.into())
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(new_st) = proxy_readable_stream(scope, global, old_st, false) {
+            fb.set(scope, sk.into(), new_st.into());
+            let old_wrap = v8::Object::new(scope);
+            old_wrap.set(scope, sk.into(), old_st.into());
+            fr.set(scope, bk.into(), old_wrap.into());
+        }
+    } else {
+        let empty = u8_from_slice(scope, &[]);
+        let old_body = make_bytes_body(scope, empty);
+        fr.set(scope, bk.into(), old_body.into());
+        let clk = v8::String::new(scope, "consumedLocked").unwrap();
+        let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+        fr.set(scope, clk.into(), tv);
+    }
 }

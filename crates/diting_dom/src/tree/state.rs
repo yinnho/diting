@@ -8,6 +8,38 @@ use std::collections::HashMap;
 
 use super::{DomTree, DomTreeInner, NodeId};
 
+/// Reserved internal state keys stored inside `DomTreeInner::custom_states`
+/// so `:focus-visible`, keyboard-input heuristic, and `<dialog>:modal` share
+/// the tree's lifetime and node-free cleanup without touching `tree.rs`.
+const KEY_FOCUS_VISIBLE: &str = "\0__diting_focus_visible";
+const KEY_LAST_INPUT_NOT_KBD: &str = "\0__diting_last_input_not_kbd";
+const KEY_MODAL_DIALOG: &str = "\0__diting_modal_dialog";
+
+fn set_internal_flag(inner: &mut DomTreeInner, id: NodeId, key: &str, on: bool) -> bool {
+    if on {
+        inner
+            .custom_states
+            .entry(id)
+            .or_default()
+            .insert(key.to_string())
+    } else if let Some(set) = inner.custom_states.get_mut(&id) {
+        let removed = set.remove(key);
+        if set.is_empty() {
+            inner.custom_states.remove(&id);
+        }
+        removed
+    } else {
+        false
+    }
+}
+
+fn has_internal_flag(inner: &DomTreeInner, id: NodeId, key: &str) -> bool {
+    inner
+        .custom_states
+        .get(&id)
+        .is_some_and(|s| s.contains(key))
+}
+
 /// Percent-decode a URL fragment. A broken `%` sequence stays as written.
 fn decode_fragment(raw: &str) -> String {
     let raw = raw.strip_prefix('#').unwrap_or(raw);
@@ -80,7 +112,16 @@ impl DomTree {
             if inner.focused_node == id {
                 return;
             }
+            let vis = id.is_some_and(|nid| {
+                inner
+                    .nodes
+                    .get(nid.index())
+                    .and_then(|n| n.as_ref())
+                    .is_some_and(crate::selector::is_text_entry_node)
+            });
+            let doc = inner.document;
             inner.focused_node = id;
+            set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE, vis);
             // A pseudo-state flip changes computed styles (:focus, :focus-within)
             // without touching tree shape, and the style-carrying caches
             // (layout_cache behind computed_style, solved boxes) only re-key
@@ -94,6 +135,73 @@ impl DomTree {
         // on the next sync (the old always-full match picked this up
         // implicitly).
         self.note_state_change();
+    }
+
+    /// True when `id` is the focused node and `:focus-visible` is active.
+    pub fn is_focus_visible(&self, id: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        inner.focused_node == Some(id)
+            && has_internal_flag(&inner, inner.document, KEY_FOCUS_VISIBLE)
+    }
+
+    /// Chromium initial-load heuristic: defaults to `true` before any pointer
+    /// interaction so initial programmatic/keyboard focus shows `:focus-visible`.
+    pub fn last_input_was_keyboard(&self) -> bool {
+        let inner = self.inner.borrow();
+        !has_internal_flag(&inner, inner.document, KEY_LAST_INPUT_NOT_KBD)
+    }
+
+    pub fn set_last_input_was_keyboard(&self, was_kbd: bool) {
+        let mut inner = self.inner.borrow_mut();
+        let doc = inner.document;
+        set_internal_flag(&mut inner, doc, KEY_LAST_INPUT_NOT_KBD, !was_kbd);
+    }
+
+    /// Atomically update focus target, `:focus-visible` flag, and optionally
+    /// the `last_input_was_keyboard` modality tracker.
+    pub fn set_focus_visible(&self, id: Option<NodeId>, visible: bool, was_kbd: Option<bool>) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let doc = inner.document;
+            if let Some(wk) = was_kbd {
+                set_internal_flag(&mut inner, doc, KEY_LAST_INPUT_NOT_KBD, !wk);
+            }
+            let focus_changed = inner.focused_node != id;
+            inner.focused_node = id;
+            let vis_changed =
+                set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE, id.is_some() && visible);
+            let any = focus_changed || vis_changed;
+            if any {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            any
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
+
+    /// True when `id` is an open modal `<dialog>` (opened via `showModal()`).
+    pub fn is_modal_dialog(&self, id: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        has_internal_flag(&inner, id, KEY_MODAL_DIALOG)
+    }
+
+    /// Set or clear `<dialog>:modal` state for `id`.
+    pub fn set_modal_dialog(&self, id: NodeId, is_modal: bool) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = set_internal_flag(&mut inner, id, KEY_MODAL_DIALOG, is_modal);
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
     }
 
     /// The element under the pointer, if any (#152). An element matches
@@ -317,6 +425,9 @@ impl DomTree {
     }
 
     pub fn has_custom_state(&self, id: NodeId, state: &str) -> bool {
+        if state.starts_with('\0') {
+            return false;
+        }
         self.inner
             .borrow()
             .custom_states
@@ -325,6 +436,9 @@ impl DomTree {
     }
 
     pub fn add_custom_state(&self, id: NodeId, state: String) {
+        if state.starts_with('\0') {
+            return;
+        }
         let changed = {
             let mut inner = self.inner.borrow_mut();
             let changed = inner.custom_states.entry(id).or_default().insert(state);
@@ -340,6 +454,9 @@ impl DomTree {
     }
 
     pub fn delete_custom_state(&self, id: NodeId, state: &str) {
+        if state.starts_with('\0') {
+            return;
+        }
         let changed = {
             let mut inner = self.inner.borrow_mut();
             let changed = inner
@@ -360,10 +477,17 @@ impl DomTree {
     pub fn clear_custom_states(&self, id: NodeId) {
         let changed = {
             let mut inner = self.inner.borrow_mut();
-            let changed = inner
-                .custom_states
-                .remove(&id)
-                .is_some_and(|s| !s.is_empty());
+            let changed = if let Some(set) = inner.custom_states.get_mut(&id) {
+                let before = set.len();
+                set.retain(|k| k.starts_with('\0'));
+                let removed = set.len() != before;
+                if set.is_empty() {
+                    inner.custom_states.remove(&id);
+                }
+                removed
+            } else {
+                false
+            };
             if changed {
                 inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
                 inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);

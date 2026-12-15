@@ -222,10 +222,12 @@ pub(crate) fn dom_cmd_document(
             };
             let doc_url = gs.document.url();
             let folded = base.and_then(|href| {
-                url::Url::parse(&doc_url)
-                    .ok()
-                    .and_then(|doc| doc.join(&href).ok())
-                    .map(|u| u.to_string())
+                let doc = url::Url::parse(&doc_url).ok()?;
+                let u = doc.join(&href).ok()?;
+                gs.csp
+                    .borrow()
+                    .allows_base_uri(Some(&doc), &u)
+                    .then(|| u.to_string())
             });
             serde_json::to_string(&folded.unwrap_or(doc_url)).unwrap_or("\"\"".into())
         }

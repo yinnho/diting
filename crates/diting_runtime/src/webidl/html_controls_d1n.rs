@@ -5,6 +5,10 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
+pub(crate) use super::html_controls_label_d1n::compute_ctrl_labels;
+use super::html_controls_label_d1n::{
+    cb_ctrl_labels, cb_ctrl_len_acc, cb_label_form, parse_leading_pos_int, step_by,
+};
 use super::html_controls_sel_d1n::{cb_option_factory, cb_select_opt_acc, cb_text_sel_acc};
 use super::value_families::{call_method, is_instance_of_global};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
@@ -94,7 +98,7 @@ unsafe extern "C" fn cb_select_px_set(info: *const FunctionCallbackInfo) {
     }
 }
 
-fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
+pub(super) fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
     let ln = get_prop(scope, el, "localName")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -155,140 +159,10 @@ fn is_date_value_type(t: &str) -> bool {
     matches!(t, "date" | "month" | "week" | "time" | "datetime-local")
 }
 
-fn parse_leading_signed_int(s: &str) -> Option<i64> {
-    let trimmed = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
-    let mut chars = trimmed.chars().peekable();
-    let mut neg = false;
-    if let Some(&c) = chars.peek() {
-        if c == '+' {
-            chars.next();
-        } else if c == '-' {
-            neg = true;
-            chars.next();
-        }
-    }
-    let mut digits = String::new();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() {
-            digits.push(c);
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    if digits.is_empty() {
-        return None;
-    }
-    let val = digits.parse::<i64>().ok()?;
-    Some(if neg { -val } else { val })
-}
-
-fn parse_leading_pos_int(s: &str) -> Option<i64> {
-    let trimmed = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
-    let mut chars = trimmed.chars().peekable();
-    if let Some(&'+') = chars.peek() {
-        chars.next();
-    }
-    let mut digits = String::new();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() {
-            digits.push(c);
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<i64>().ok()
-}
-
-fn step_by(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-    n: i64,
-    is_down: bool,
-) {
-    let t = input_type(scope, el);
-    let sk = v8_str(scope, "step");
-    let step_attr = call_method(scope, el, "getAttribute", &[sk.into()])
-        .filter(|v| !v.is_null() && !v.is_undefined())
-        .map(|v| v.to_rust_string_lossy(scope));
-    let scale = get_prop(scope, global, "_INPUT_STEP_SCALE")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|m| get_prop(scope, m, &t))
-        .and_then(|v| v.number_value(scope))
-        .filter(|x| !x.is_nan() && *x != 0.0);
-    if scale.is_none()
-        || step_attr
-            .as_deref()
-            .map(|s| s.trim().eq_ignore_ascii_case("any"))
-            .unwrap_or(false)
-    {
-        let mname = if is_down { "stepDown" } else { "stepUp" };
-        throw_dom_exception(
-            scope,
-            &format!("Failed to execute '{mname}' on 'HTMLInputElement': This form element does not have allowed value steps."),
-            "InvalidStateError",
-        );
-        return;
-    }
-    let scale = scale.unwrap();
-    let mut step_n = get_prop(scope, global, "_INPUT_STEP_DEFAULT")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|m| get_prop(scope, m, &t))
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(1.0);
-    if let Some(sa) = step_attr {
-        if let Ok(s) = sa.trim().parse::<f64>() {
-            if s.is_finite() && s > 0.0 {
-                step_n = s;
-            }
-        }
-    }
-    let allowed = step_n * scale;
-    let ts = v8_str(scope, &t);
-    let mink = v8_str(scope, "min");
-    let maxk = v8_str(scope, "max");
-    let min_attr = call_method(scope, el, "getAttribute", &[mink.into()])
-        .unwrap_or_else(|| v8::null(scope).into());
-    let max_attr = call_method(scope, el, "getAttribute", &[maxk.into()])
-        .unwrap_or_else(|| v8::null(scope).into());
-    let min_n = call_global(scope, global, "_inputParseNumber", &[ts.into(), min_attr])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(f64::NAN);
-    let max_n = call_global(scope, global, "_inputParseNumber", &[ts.into(), max_attr])
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(f64::NAN);
-    let step_base = if min_n.is_nan() { 0.0 } else { min_n };
-    let val_before = get_prop(scope, el, "valueAsNumber")
-        .and_then(|v| v.number_value(scope))
-        .filter(|x| x.is_finite());
-    let eff_min = if t == "range" && min_n.is_nan() {
-        0.0
-    } else {
-        min_n
-    };
-    let eff_max = if t == "range" && max_n.is_nan() {
-        100.0
-    } else {
-        max_n
-    };
-    let Some(val) = step_input_calc(val_before, step_base, allowed, eff_min, eff_max, n, is_down)
-    else {
-        return;
-    };
-    let vv = v8::Number::new(scope, val);
-    if let Some(fmt) = call_global(scope, global, "_inputFormatNumber", &[ts.into(), vv.into()]) {
-        set_prop(scope, el, "value", fmt);
-    }
-}
-
 use super::html_input_sanitize_d1n::{
-    clear_cached_file_list, clear_user_edit, get_or_build_file_list, mark_user_edit,
-    resolve_control_form_owner, sanitize_input_value_mode, set_input_files_value, step_input_calc,
+    clear_cached_file_list, clear_user_edit, get_or_build_file_list, is_checked_clean_after_reset,
+    mark_user_edit, resolve_control_form_owner, sanitize_input_value_mode,
+    set_checked_clean_after_reset, set_input_files_value,
 };
 
 unsafe extern "C" fn cb_ctrl_form(info: *const FunctionCallbackInfo) {
@@ -299,154 +173,6 @@ unsafe extern "C" fn cb_ctrl_form(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     rv.set(resolve_control_form_owner(scope, global, args.this()));
-}
-
-pub(crate) fn compute_ctrl_labels<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    this: Local<'_, v8::Object>,
-) -> Vec<Local<'s, v8::Value>> {
-    let labelable = get_prop(scope, global, "_LABELABLE");
-    let is_lab = get_prop(scope, this, "matches")
-        .map(|v| v.is_function())
-        .unwrap_or(false)
-        && labelable
-            .and_then(|l| call_method(scope, this, "matches", &[l]))
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
-    if !is_lab {
-        return Vec::new();
-    }
-    let mut out: Vec<Local<v8::Value>> = Vec::new();
-    let doc = get_prop(scope, this, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| {
-            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
-    if let Some(d) = doc {
-        if get_prop(scope, d, "querySelectorAll")
-            .map(|v| v.is_function())
-            .unwrap_or(false)
-        {
-            let lk = v8_str(scope, "label");
-            if let Some(all) = call_method(scope, d, "querySelectorAll", &[lk.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, all, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    if let Some(lbl) = all
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if let Some(ctrl) =
-                            call_global(scope, global, "_labeledControl", &[lbl.into()])
-                        {
-                            if ctrl.strict_equals(this.into()) {
-                                out.push(lbl.into());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut cur =
-        get_prop(scope, this, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    for _ in 0..4096 {
-        let Some(p) = cur else {
-            break;
-        };
-        let tag = get_prop(scope, p, "tagName")
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        if tag == "LABEL" {
-            if let Some(ctrl) = call_global(scope, global, "_labeledControl", &[p.into()]) {
-                if ctrl.strict_equals(this.into()) && !out.iter().any(|x| x.strict_equals(p.into()))
-                {
-                    out.push(p.into());
-                }
-            }
-        }
-        cur =
-            get_prop(scope, p, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    }
-    out
-}
-
-unsafe extern "C" fn cb_ctrl_labels(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-    let this = args.this();
-    let labelable = get_prop(scope, global, "_LABELABLE");
-    let is_lab = get_prop(scope, this, "matches")
-        .map(|v| v.is_function())
-        .unwrap_or(false)
-        && labelable
-            .and_then(|l| call_method(scope, this, "matches", &[l]))
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false);
-    if !is_lab {
-        rv.set_null();
-        return;
-    }
-    if let Some(nl) = super::live_collections::get_or_create_ctrl_labels(scope, global, this) {
-        rv.set(nl);
-    }
-}
-
-// 0=get maxLength, 1=set maxLength, 2=get minLength, 3=set minLength
-unsafe extern "C" fn cb_ctrl_len_acc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let this = args.this();
-    let op = args.data().int32_value(scope).unwrap_or(-1);
-    let (attr, prop) = if op <= 1 {
-        ("maxlength", "maxLength")
-    } else {
-        ("minlength", "minLength")
-    };
-    if op == 0 || op == 2 {
-        let ak = v8_str(scope, attr);
-        if let Some(v) = call_method(scope, this, "getAttribute", &[ak.into()]) {
-            if !v.is_null() && !v.is_undefined() {
-                let s = v.to_rust_string_lossy(scope);
-                if let Some(p) = parse_leading_signed_int(&s) {
-                    if (0..=2_147_483_647).contains(&p) {
-                        rv.set(v8::Integer::new(scope, p as i32).into());
-                        return;
-                    }
-                }
-            }
-        }
-        rv.set(v8::Integer::new(scope, -1).into());
-    } else {
-        let cname = get_prop(scope, this, "constructor")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|c| get_prop(scope, c, "name"))
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let prefix = format!("Failed to set the '{prop}' property on '{cname}'");
-        let Some(n) = super::convert::long(scope, args.get(0), &prefix) else {
-            return;
-        };
-        if n < 0 {
-            let msg = format!("{prefix}: The value provided ({n}) is not positive or 0.");
-            throw_dom_exception(scope, &msg, "IndexSizeError");
-            return;
-        }
-        let ak = v8_str(scope, attr);
-        let ns = v8_str(scope, &n.to_string());
-        let _ = call_method(scope, this, "setAttribute", &[ak.into(), ns.into()]);
-    }
 }
 
 // HTMLInputElement accessors:
@@ -684,8 +410,9 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
         }
         5 => {
             let v = args.get(0);
+            let is_fl = is_instance_of_global(scope, global, v, "FileList");
             if input_type(scope, this) != "file" {
-                if !v.is_null() && !v.is_undefined() {
+                if !v.is_null() && !v.is_undefined() && !is_fl {
                     throw_type_error(
                         scope,
                         "Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'.",
@@ -694,7 +421,6 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 return;
             }
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
-            let is_fl = is_instance_of_global(scope, global, v, "FileList");
             let file_is_fn = get_prop(scope, global, "File").is_some_and(|x| x.is_function());
             let is_file = file_is_fn && is_instance_of_global(scope, global, v, "File");
             set_input_files_value(scope, global, this, nid, v, is_fl, is_file);
@@ -912,14 +638,17 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             }
         }
         10 => {
-            let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
-            if let Some(ops) = ops_obj(scope, global) {
-                let c = call_method(scope, ops, "op_get_live_checked", &[nid])
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(-1);
-                if c >= 0 {
-                    rv.set(v8::Boolean::new(scope, c == 1).into());
-                    return;
+            if !is_checked_clean_after_reset(scope, this) {
+                let nid =
+                    get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+                if let Some(ops) = ops_obj(scope, global) {
+                    let c = call_method(scope, ops, "op_get_live_checked", &[nid])
+                        .and_then(|v| v.int32_value(scope))
+                        .unwrap_or(-1);
+                    if c >= 0 {
+                        rv.set(v8::Boolean::new(scope, c == 1).into());
+                        return;
+                    }
                 }
             }
             let ck = v8_str(scope, "checked");
@@ -931,6 +660,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
         11 => {
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
             bump_mutation_epoch(scope, global);
+            set_checked_clean_after_reset(scope, this, false);
             let checked = args.get(0).boolean_value(scope);
             let bv = v8::Boolean::new(scope, checked);
             if let Some(ops) = ops_obj(scope, global) {
@@ -946,6 +676,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                         let fl = v8::Boolean::new(scope, false);
                         for m in super::form_validation_d1k::radio_group_members(scope, this) {
                             if !m.strict_equals(this.into()) {
+                                set_checked_clean_after_reset(scope, m, false);
                                 if let Some(mnid) = get_prop(scope, m, "_nid") {
                                     let _ = call_method(
                                         scope,
@@ -1344,7 +1075,8 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     // HTMLButtonElement / HTMLLabelElement / HTMLFieldSetElement / HTMLDataListElement / HTMLProgressElement
     def_acc(scope, oc, p_btn, "form", form_g, None);
     def_acc(scope, oc, p_btn, "labels", labels_g, None);
-    def_acc(scope, oc, p_lbl, "form", form_g, None);
+    let label_form_g = make_native_fn(scope, cb_label_form, "get form", 0, None).unwrap();
+    def_acc(scope, oc, p_lbl, "form", label_form_g, None);
     let l13 = v8::Integer::new(scope, 13);
     let l14 = v8::Integer::new(scope, 14);
     let l15 = v8::Integer::new(scope, 15);

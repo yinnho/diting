@@ -753,7 +753,12 @@ globalThis.__diting_hitTarget = globalThis.__diting_hitTarget || function(x, y) 
   if (!isFinite(x) || !isFinite(y)) return null;
   var doc = document, ox = 0, oy = 0, el = null;
   for (var depth = 0; depth < 8; depth++) {
-    el = (doc && doc.elementFromPoint) ? doc.elementFromPoint(x - ox, y - oy) : null;
+    var lx = x - ox, ly = y - oy;
+    var cands = (typeof globalThis.__ditingHitCandidates === "function" && doc)
+      ? globalThis.__ditingHitCandidates.call(doc, lx, ly) : null;
+    el = (cands && cands.length)
+      ? cands[0]
+      : ((doc && doc.elementFromPoint) ? doc.elementFromPoint(lx, ly) : null);
     if (!el || el.localName !== "iframe") break;
     var idoc = el._iframeDoc || null;
     if (!idoc || typeof idoc.elementFromPoint !== "function") break;

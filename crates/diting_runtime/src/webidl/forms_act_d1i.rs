@@ -26,6 +26,10 @@ pub(crate) fn forms_act_d1i_external_refs() -> [RawCb; 9] {
     ]
 }
 
+pub(crate) fn forms_act_reset_external_refs() -> [RawCb; 1] {
+    [cb_form_reset_v2]
+}
+
 const LABELABLE_SELECTOR: &str =
     "button,input:not([type=hidden]),meter,output,progress,select,textarea";
 
@@ -93,6 +97,23 @@ fn is_submit_button_impl(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Valu
         return ty == "submit" || ty == "image";
     }
     false
+}
+
+fn is_reset_button_impl(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
+    let Ok(el) = Local::<v8::Object>::try_from(v) else {
+        return false;
+    };
+    if is_form_control_disabled_impl(scope, el) {
+        return false;
+    }
+    let Some(ln_v) = get_prop(scope, el, "localName").filter(|v| v.is_string()) else {
+        return false;
+    };
+    let ln = ln_v.to_rust_string_lossy(scope);
+    let ty = elem_attr(scope, el, "type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    (ln == "button" || ln == "input") && ty == "reset"
 }
 
 fn labeled_control_impl<'s>(
@@ -376,6 +397,9 @@ unsafe extern "C" fn cb_dispatch_trusted_click(info: *const FunctionCallbackInfo
                                     let init = v8::Object::new(tc2);
                                     let t2 = v8::Boolean::new(tc2, true);
                                     set_prop(tc2, init, "bubbles", t2.into());
+                                    if ename == "input" {
+                                        set_prop(tc2, init, "composed", t2.into());
+                                    }
                                     if let Some(ev) =
                                         ev_ctor.new_instance(tc2, &[ek.into(), init.into()])
                                     {
@@ -692,6 +716,9 @@ unsafe extern "C" fn cb_commit_pre_click_flip(info: *const FunctionCallbackInfo)
             let init = v8::Object::new(tc);
             let tr = v8::Boolean::new(tc, true);
             set_prop(tc, init, "bubbles", tr.into());
+            if ename == "input" {
+                set_prop(tc, init, "composed", tr.into());
+            }
             if let Some(ev) = ev_ctor.new_instance(tc, &[ek.into(), init.into()]) {
                 let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
             }
@@ -923,7 +950,173 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
             return;
         }
     }
+    if is_reset_button_impl(scope, el.into()) {
+        let owner_form = get_prop(scope, el, "form")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if let Some(form) = owner_form {
+            if get_prop(scope, form, "reset").is_some_and(|v| v.is_function()) {
+                let _ = call_method(scope, form, "reset", &[]);
+            }
+            let s = v8_str(scope, "reset");
+            ReturnValue::from_function_callback_info(info).set(s.into());
+            return;
+        }
+    }
     ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+}
+
+/// HTML §4.10.18.7 `HTMLFormElement.prototype.reset()`: fires a cancelable
+/// trusted `reset` event and resets every associated control's dirty value,
+/// dirty checkedness, and `<select>` option selectedness flags cleanly.
+pub(crate) unsafe extern "C" fn cb_form_reset_v2(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
+    if elem_tag(scope, this) != "FORM" {
+        super::convert::illegal_invocation(scope);
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(ev_ctor) =
+        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let init = v8::Object::new(scope);
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, init, "bubbles", tr.into());
+    set_prop(scope, init, "cancelable", tr.into());
+    let tv = v8_str(scope, "reset");
+    let Some(ev) = ev_ctor.new_instance(scope, &[tv.into(), init.into()]) else {
+        return;
+    };
+    if let Some(st) = crate::native::event::state_of(scope, ev) {
+        st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+    }
+    let ok = call_method(scope, this, "dispatchEvent", &[ev.into()])
+        .map(|v| v.boolean_value(scope))
+        .unwrap_or(true);
+    if !ok {
+        return;
+    }
+    let Some(els) =
+        get_prop(scope, this, "elements").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = get_prop(scope, els, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let ops = get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let clear_live = |sc: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>| {
+        if let (Some(o), Some(nid)) = (ops, get_prop(sc, obj, "_nid")) {
+            if nid.is_number() {
+                let _ = call_method(sc, o, "op_clear_live_state", &[nid]);
+            }
+        }
+    };
+    let sel_k = v8_str(scope, "_selected");
+    let init_sel_k = v8_str(scope, "_initSelected");
+    for i in 0..len {
+        let Some(f) = els
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if super::face_d1q::is_face(scope, f) {
+            if get_prop(scope, f, "formResetCallback").is_some_and(|v| v.is_function()) {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, f, "formResetCallback", &[]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            continue;
+        }
+        let tag = get_prop(scope, f, "localName")
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if tag == "select" {
+            if let Some(opts) =
+                get_prop(scope, f, "options").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let olen = get_prop(scope, opts, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for j in 0..olen {
+                    if let Some(o) = opts
+                        .get_index(scope, j)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let _ = o.delete(scope, sel_k.into());
+                        let _ = o.delete(scope, init_sel_k.into());
+                        clear_live(scope, o);
+                    }
+                }
+            }
+            super::html_controls_sel_d1n::select_ask_for_reset(scope, global, f);
+            continue;
+        }
+        if tag == "input" {
+            super::html_input_sanitize_d1n::clear_user_edit(scope, global, f);
+            if let Some(dd) = get_prop(scope, global, "_ns_dateDraft")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, dd, "delete", &[f.into()]);
+            }
+            let ftype = elem_attr(scope, f, "type")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if ftype == "file" {
+                if let (Some(fi), Some(nid)) = (
+                    get_prop(scope, global, "_fileInputs")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                    get_prop(scope, f, "_nid"),
+                ) {
+                    let _ = fi.delete(scope, nid);
+                }
+                super::html_input_sanitize_d1n::clear_cached_file_list(scope, global, f);
+            }
+            clear_live(scope, f);
+            if matches!(ftype.as_str(), "checkbox" | "radio") {
+                let ck = v8_str(scope, "checked");
+                let def_checked = call_method(scope, f, "hasAttribute", &[ck.into()])
+                    .is_some_and(|v| v.boolean_value(scope));
+                if let (Some(o), Some(nid)) = (ops, get_prop(scope, f, "_nid")) {
+                    if nid.is_number() {
+                        let bv = v8::Boolean::new(scope, def_checked);
+                        let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);
+                    }
+                }
+                super::html_input_sanitize_d1n::set_checked_clean_after_reset(scope, f, true);
+            }
+            continue;
+        }
+        if tag == "textarea" {
+            super::html_input_sanitize_d1n::clear_user_edit(scope, global, f);
+            clear_live(scope, f);
+            continue;
+        }
+        if tag == "output" {
+            let dv = get_prop(scope, f, "defaultValue")
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            set_prop(scope, f, "_resetOutput", tr.into());
+            let dvs = v8_str(scope, &dv);
+            set_prop(scope, f, "defaultValue", dvs.into());
+        }
+    }
+    let cur_ep = get_prop(scope, global, "_ditingMutationEpoch")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let next_ep = v8::Number::new(scope, cur_ep + 1.0);
+    set_prop(scope, global, "_ditingMutationEpoch", next_ep.into());
 }
 
 pub fn install_form_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

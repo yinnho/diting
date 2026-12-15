@@ -63,7 +63,7 @@ type GeometryCache = std::cell::RefCell<
 pub struct ResourceTimingRecord {
     /// Absolute request URL (the entry's `name`).
     pub name: String,
-    /// W3C initiatorType: "link" (stylesheet) / "script".
+    /// W3C initiatorType: "link" (stylesheet) / "css" (@import) / "script".
     pub initiator: &'static str,
     /// Fetch start as epoch milliseconds (SystemTime), not resource-clock.
     pub start_epoch_ms: f64,
@@ -71,11 +71,54 @@ pub struct ResourceTimingRecord {
     pub duration_ms: f64,
     /// HTTP status (0 = the fetch failed before a response).
     pub status: u16,
-    /// Body byte count (the pipeline stores decoded bodies, so this is
-    /// both encodedBodySize and decodedBodySize).
+    /// Decoded body byte count (`decodedBodySize`).
     pub body_size: usize,
     /// Parser/render-blocking posture for `renderBlockingStatus`.
     pub render_blocking: bool,
+    /// Minimized MIME essence (`contentType`).
+    pub content_type: String,
+    /// Lowercased `Content-Encoding` token (`contentEncoding`).
+    pub content_encoding: String,
+    /// ALPN protocol token (`nextHopProtocol`), e.g. `"http/1.1"`.
+    pub next_hop_protocol: String,
+    /// Whether served from cache (`deliveryType = "cache"`, `transferSize = 0`).
+    pub from_cache: bool,
+    /// Timing-Allow-Origin check result across all redirect hops + final response.
+    pub tao_passed: bool,
+    /// Encoded wire payload size (`encodedBodySize`); defaults to `body_size`.
+    pub encoded_body_size: Option<usize>,
+    /// Redirect start epoch ms (`0.0` when no redirects or TAO fails).
+    pub redirect_start_ms: f64,
+    /// Redirect end epoch ms (`0.0` when no redirects or TAO fails).
+    pub redirect_end_ms: f64,
+    /// Raw `Server-Timing` header value.
+    pub server_timing: String,
+    /// True for cross-origin `no-cors` / opaque responses (`responseStatus = 0`, `contentType = ""`).
+    pub is_opaque_no_cors: bool,
+}
+
+impl Default for ResourceTimingRecord {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            initiator: "other",
+            start_epoch_ms: 0.0,
+            duration_ms: 0.0,
+            status: 0,
+            body_size: 0,
+            render_blocking: false,
+            content_type: String::new(),
+            content_encoding: String::new(),
+            next_hop_protocol: "http/1.1".to_string(),
+            from_cache: false,
+            tao_passed: true,
+            encoded_body_size: None,
+            redirect_start_ms: 0.0,
+            redirect_end_ms: 0.0,
+            server_timing: String::new(),
+            is_opaque_no_cors: false,
+        }
+    }
 }
 
 /// (epoch, layout_rev, root_scroll_x/y, viewport_w/h, scroll_gen) key

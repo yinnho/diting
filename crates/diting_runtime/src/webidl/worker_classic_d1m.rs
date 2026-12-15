@@ -696,9 +696,11 @@ pub(super) fn eval_classic_worker_script<'s>(
     // Compile raw body first so any parse-time SyntaxError is caught before mutating wself_raw.
     let compiled_res: Result<Local<v8::Function>, Option<Local<v8::Value>>> = {
         v8::tc_scope!(let tc, scope);
-        let inst = fn_ctor
-            .new_instance(tc, &raw_fn_args)
-            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok());
+        let inst = crate::vm::with_internal_codegen_allowed(tc, |s| {
+            fn_ctor
+                .new_instance(s, &raw_fn_args)
+                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+        });
         if let Some(f) = inst.filter(|_| !tc.has_caught()) {
             Ok(f)
         } else {
@@ -787,10 +789,11 @@ pub(super) fn eval_classic_worker_script<'s>(
             params.iter().map(|p| v8_str(scope, p).into()).collect();
         inst_args.push(v8_str(scope, &inst_body).into());
         v8::tc_scope!(let tc, scope);
-        if let Some(inst_fn) = fn_ctor
-            .new_instance(tc, &inst_args)
-            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-        {
+        if let Some(inst_fn) = crate::vm::with_internal_codegen_allowed(tc, |s| {
+            fn_ctor
+                .new_instance(s, &inst_args)
+                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+        }) {
             if !tc.has_caught() {
                 func = inst_fn;
             }
@@ -947,10 +950,10 @@ pub(super) fn attach_worker_timers(
                 v8_str(scope, "runCb").into(),
                 v8_str(scope, src).into(),
             ];
-            let Some(f) = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
-            else {
+            let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
+                fc.new_instance(s, &params)
+                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            }) else {
                 return;
             };
             install_hidden_val(scope, global, "__diting_attachWorkerTimers", f.into());

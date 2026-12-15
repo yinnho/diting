@@ -1,0 +1,1142 @@
+//! Split partner for `css_rules_d1m.rs` (god-file ratchet): CSS declaration
+//! value canonicalizers and `CSSKeyframesRule` / `CSSGroupingRule` methods.
+
+use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
+use super::convert::{throw_dom_exception, throw_type_error};
+use super::css_rules_d1m::{
+    build_rule, detach_rule_tree, get_rec, make_decl, mk_rule, notify_sheet_changed,
+    sync_rule_list_wrapper, unpack_op, unpack_slot,
+};
+use super::css_rules_parse_d1m::{scan_css, CssItem};
+use super::finalize_window::RawCb;
+
+pub(super) fn css_rules_keyframes_external_refs() -> [RawCb; 2] {
+    [cb_rule_method, cb_kf_length_get]
+}
+
+// ============================================================================
+// 1. Pure-Rust CSSStyleDeclaration value canonicalizers (moved from css_decl_d1h)
+// ============================================================================
+
+pub(super) fn format_css_color_read_value(name: &str, value: &str) -> String {
+    if value.is_empty() || (name != "color" && !name.ends_with("-color")) {
+        return value.to_string();
+    }
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 8);
+    let mut i = 0;
+    while i < len {
+        let rem = &value[i..];
+        let prefix_len = if rem
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("rgba("))
+        {
+            Some(5)
+        } else if rem.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("rgb(")) {
+            Some(4)
+        } else {
+            None
+        };
+        if let Some(plen) = prefix_len {
+            if let Some(close_rel) = rem[plen..].find(')') {
+                let inner = &rem[plen..plen + close_rel];
+                if inner.contains(',') {
+                    out.push_str(&rem[..plen]);
+                    let mut first = true;
+                    for part in inner.split(',') {
+                        if !first {
+                            out.push_str(", ");
+                        }
+                        first = false;
+                        out.push_str(part.trim());
+                    }
+                    out.push(')');
+                    i += plen + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = rem.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(super) fn split_css_important(raw: &str) -> (&str, bool) {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 {
+        return (trimmed, false);
+    }
+    let tail_start = trimmed.len() - 9;
+    if !trimmed.is_char_boundary(tail_start)
+        || !trimmed[tail_start..].eq_ignore_ascii_case("important")
+    {
+        return (trimmed, false);
+    }
+    let before_kw = trimmed[..tail_start].trim_end_matches(|c: char| c.is_ascii_whitespace());
+    if let Some(val) = before_kw.strip_suffix('!') {
+        (
+            val.trim_end_matches(|c: char| c.is_ascii_whitespace()),
+            true,
+        )
+    } else {
+        (trimmed, false)
+    }
+}
+
+pub(super) fn is_css_wide_keyword(s: &str) -> bool {
+    s.eq_ignore_ascii_case("inherit")
+        || s.eq_ignore_ascii_case("initial")
+        || s.eq_ignore_ascii_case("unset")
+        || s.eq_ignore_ascii_case("revert")
+        || s.eq_ignore_ascii_case("revert-layer")
+}
+
+pub(super) fn contains_var_ci(s: &str) -> bool {
+    s.as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"var("))
+}
+
+fn is_css_value_function(s: &str) -> bool {
+    let Some(open) = s.find('(') else {
+        return false;
+    };
+    if open == 0 || !s.ends_with(')') {
+        return false;
+    }
+    let name = &s[..open];
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let mut depth = 0i32;
+    for b in s[open..].bytes() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+pub(super) fn parse_css_number(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    if bytes[i] == b'+' || bytes[i] == b'-' {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+        if i == frac_start {
+            return None;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    let n = s.parse::<f64>().ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn format_css_number(n: f64) -> String {
+    let norm = if n == 0.0 { 0.0 } else { n };
+    norm.to_string()
+}
+
+fn parse_css_integer(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let start = usize::from(bytes[0] == b'+' || bytes[0] == b'-');
+    if start >= bytes.len() || !bytes[start..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+fn has_top_level_colon(s: &str) -> bool {
+    let mut quote: u8 = 0;
+    let mut paren: i32 = 0;
+    let mut esc = false;
+    for b in s.bytes() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if b == b'\\' {
+            esc = true;
+            continue;
+        }
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = b,
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b':' if paren == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_valid_overflow_kw(s: &str) -> bool {
+    matches!(s, "visible" | "hidden" | "clip" | "scroll" | "auto")
+}
+
+fn is_valid_css_length_or_pct_tok(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    if is_css_value_function(&low) {
+        return true;
+    }
+    if let Some(num) = low.strip_suffix('%') {
+        return parse_css_number(num).is_some();
+    }
+    for unit in [
+        "px", "em", "rem", "vh", "vw", "vmin", "vmax", "svh", "lvh", "dvh", "svw", "lvw", "dvw",
+        "ch", "ex", "cm", "mm", "in", "pt", "pc", "q",
+    ] {
+        if let Some(num) = low.strip_suffix(unit) {
+            return parse_css_number(num).is_some();
+        }
+    }
+    parse_css_number(&low) == Some(0.0)
+}
+
+pub(super) fn canonicalize_overflow_shorthand(trimmed: &str) -> Option<(String, String)> {
+    if is_css_wide_keyword(trimmed) {
+        let kw = trimmed.to_ascii_lowercase();
+        return Some((kw.clone(), kw));
+    }
+    let toks: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    match toks.as_slice() {
+        [a] if is_valid_overflow_kw(a) => Some((a.clone(), a.clone())),
+        [a, b] if is_valid_overflow_kw(a) && is_valid_overflow_kw(b) => {
+            Some((a.clone(), b.clone()))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn canonicalize_flex_shorthand(trimmed: &str) -> Option<(String, String, String)> {
+    if is_css_wide_keyword(trimmed) {
+        let kw = trimmed.to_ascii_lowercase();
+        return Some((kw.clone(), kw.clone(), kw));
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low == "none" {
+        return Some(("0".into(), "0".into(), "auto".into()));
+    }
+    if low == "auto" {
+        return Some(("1".into(), "1".into(), "auto".into()));
+    }
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    let is_basis = |t: &str| {
+        let tl = t.to_ascii_lowercase();
+        matches!(
+            tl.as_str(),
+            "auto" | "content" | "min-content" | "max-content" | "fit-content"
+        ) || is_valid_css_length_or_pct_tok(t)
+    };
+    let fmt_basis = |t: &str| -> String {
+        let tl = t.to_ascii_lowercase();
+        if tl == "0" {
+            "0px".into()
+        } else {
+            tl
+        }
+    };
+    match toks.as_slice() {
+        [a] => {
+            if let Some(g) = parse_css_number(a).filter(|&n| n >= 0.0) {
+                Some((format_css_number(g), "1".into(), "0%".into()))
+            } else if is_basis(a) {
+                Some(("1".into(), "1".into(), fmt_basis(a)))
+            } else {
+                None
+            }
+        }
+        [a, b] => {
+            if let Some(g) = parse_css_number(a).filter(|&n| n >= 0.0) {
+                if let Some(s) = parse_css_number(b).filter(|&n| n >= 0.0) {
+                    Some((format_css_number(g), format_css_number(s), "0%".into()))
+                } else if is_basis(b) {
+                    Some((format_css_number(g), "1".into(), fmt_basis(b)))
+                } else {
+                    None
+                }
+            } else if is_basis(a) {
+                let g = parse_css_number(b).filter(|&n| n >= 0.0)?;
+                Some((format_css_number(g), "1".into(), fmt_basis(a)))
+            } else {
+                None
+            }
+        }
+        [a, b, c] => {
+            if let (Some(g), Some(s)) = (
+                parse_css_number(a).filter(|&n| n >= 0.0),
+                parse_css_number(b).filter(|&n| n >= 0.0),
+            ) {
+                if is_basis(c) {
+                    return Some((format_css_number(g), format_css_number(s), fmt_basis(c)));
+                }
+            }
+            if is_basis(a) {
+                if let (Some(g), Some(s)) = (
+                    parse_css_number(b).filter(|&n| n >= 0.0),
+                    parse_css_number(c).filter(|&n| n >= 0.0),
+                ) {
+                    return Some((format_css_number(g), format_css_number(s), fmt_basis(a)));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn canonicalize_bg_repeat(trimmed: &str) -> Option<String> {
+    if is_css_wide_keyword(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if contains_var_ci(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let mut layers = Vec::new();
+    for layer in trimmed.split(',') {
+        let toks: Vec<String> = layer
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        let is_single_axis = |s: &str| matches!(s, "repeat" | "no-repeat" | "space" | "round");
+        let canon = match toks.as_slice() {
+            [a] if matches!(
+                a.as_str(),
+                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+            ) =>
+            {
+                a.clone()
+            }
+            [x, y] if is_single_axis(x) && is_single_axis(y) => {
+                if x == "repeat" && y == "no-repeat" {
+                    "repeat-x".to_string()
+                } else if x == "no-repeat" && y == "repeat" {
+                    "repeat-y".to_string()
+                } else if x == y {
+                    x.clone()
+                } else {
+                    format!("{x} {y}")
+                }
+            }
+            _ => return None,
+        };
+        layers.push(canon);
+    }
+    (!layers.is_empty()).then(|| layers.join(", "))
+}
+
+fn canonicalize_bg_position(trimmed: &str) -> Option<String> {
+    if is_css_wide_keyword(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if contains_var_ci(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let is_x_kw = |s: &str| matches!(s, "left" | "right");
+    let is_y_kw = |s: &str| matches!(s, "top" | "bottom");
+    let is_len = |s: &str| is_valid_css_length_or_pct_tok(s);
+    let mut layers = Vec::new();
+    for layer in trimmed.split(',') {
+        let toks: Vec<String> = layer
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        let canon = match toks.as_slice() {
+            [a] => {
+                if is_x_kw(a) || is_len(a) {
+                    format!("{a} center")
+                } else if is_y_kw(a) {
+                    format!("center {a}")
+                } else if a == "center" {
+                    "center center".to_string()
+                } else {
+                    return None;
+                }
+            }
+            [a, b] => {
+                if (is_x_kw(a) || a == "center" || is_len(a))
+                    && (is_y_kw(b) || b == "center" || is_len(b))
+                {
+                    format!("{a} {b}")
+                } else if (is_y_kw(a) && (is_x_kw(b) || b == "center"))
+                    || (a == "center" && is_x_kw(b))
+                {
+                    format!("{b} {a}")
+                } else {
+                    return None;
+                }
+            }
+            [a, b, c] => {
+                if (is_x_kw(a) && is_len(b) && (is_y_kw(c) || c == "center"))
+                    || (is_y_kw(a) && is_len(b) && (is_x_kw(c) || c == "center"))
+                    || ((is_x_kw(a) || a == "center") && is_y_kw(b) && is_len(c))
+                    || ((is_y_kw(a) || a == "center") && is_x_kw(b) && is_len(c))
+                {
+                    format!("{a} {b} {c}")
+                } else {
+                    return None;
+                }
+            }
+            [a, b, c, d]
+                if (is_x_kw(a) && is_len(b) && is_y_kw(c) && is_len(d))
+                    || (is_y_kw(a) && is_len(b) && is_x_kw(c) && is_len(d)) =>
+            {
+                format!("{a} {b} {c} {d}")
+            }
+            _ => return None,
+        };
+        layers.push(canon);
+    }
+    (!layers.is_empty()).then(|| layers.join(", "))
+}
+
+fn is_valid_color_token(trimmed: &str) -> bool {
+    if is_css_wide_keyword(trimmed) || contains_var_ci(trimmed) {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "currentcolor"
+            | "transparent"
+            | "canvas"
+            | "canvastext"
+            | "linktext"
+            | "visitedtext"
+            | "activetext"
+            | "buttonface"
+            | "buttontext"
+            | "buttonborder"
+            | "field"
+            | "fieldtext"
+            | "highlight"
+            | "highlighttext"
+            | "mark"
+            | "marktext"
+            | "graytext"
+    ) {
+        return true;
+    }
+    if super::computed_style_norm_d1q::css_computed_color(trimmed).is_some() {
+        return true;
+    }
+    low.starts_with("lab(")
+        || low.starts_with("oklab(")
+        || low.starts_with("lch(")
+        || low.starts_with("oklch(")
+        || low.starts_with("color(")
+        || low.starts_with("color-mix(")
+        || low.starts_with("light-dark(")
+}
+
+pub(super) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<String> {
+    if prop.starts_with("--") {
+        return (!raw.is_empty()).then(|| raw.to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_top_level_colon(trimmed) {
+        return None;
+    }
+    match prop {
+        "all" => {
+            if is_css_wide_keyword(trimmed) {
+                Some(trimmed.to_ascii_lowercase())
+            } else if contains_var_ci(trimmed) {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        }
+        "overflow-x" | "overflow-y" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if contains_var_ci(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let low = trimmed.to_ascii_lowercase();
+            is_valid_overflow_kw(&low).then_some(low)
+        }
+        "background-repeat" => canonicalize_bg_repeat(trimmed),
+        "background-position" => canonicalize_bg_position(trimmed),
+        "color"
+        | "background-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "outline-color" => is_valid_color_token(trimmed).then(|| trimmed.to_string()),
+        "display" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if contains_var_ci(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let low = trimmed.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "block"
+                    | "inline"
+                    | "inline-block"
+                    | "flex"
+                    | "inline-flex"
+                    | "grid"
+                    | "inline-grid"
+                    | "none"
+                    | "contents"
+                    | "flow-root"
+                    | "list-item"
+                    | "table"
+                    | "inline-table"
+                    | "table-row"
+                    | "table-cell"
+                    | "table-row-group"
+                    | "table-header-group"
+                    | "table-footer-group"
+                    | "table-column"
+                    | "table-column-group"
+                    | "table-caption"
+                    | "ruby"
+                    | "ruby-base"
+                    | "ruby-text"
+                    | "-webkit-box"
+                    | "-webkit-inline-box"
+            )
+            .then_some(low)
+        }
+        "position" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if contains_var_ci(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let low = trimmed.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "static" | "relative" | "absolute" | "fixed" | "sticky"
+            )
+            .then_some(low)
+        }
+        "visibility" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if contains_var_ci(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let low = trimmed.to_ascii_lowercase();
+            matches!(low.as_str(), "visible" | "hidden" | "collapse").then_some(low)
+        }
+        "opacity"
+        | "fill-opacity"
+        | "stroke-opacity"
+        | "flood-opacity"
+        | "stop-opacity"
+        | "shape-image-threshold" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if is_css_value_function(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                let n = parse_css_number(pct)?;
+                return Some(format!("{}%", format_css_number(n)));
+            }
+            let n = parse_css_number(trimmed)?;
+            Some(format_css_number(n))
+        }
+        "flex-grow" | "flex-shrink" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if is_css_value_function(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let n = parse_css_number(trimmed)?;
+            (n >= 0.0).then(|| format_css_number(n))
+        }
+        "z-index" => {
+            if trimmed.eq_ignore_ascii_case("auto") || is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if is_css_value_function(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let n = parse_css_integer(trimmed)?;
+            Some(n.to_string())
+        }
+        "order" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if is_css_value_function(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let n = parse_css_integer(trimmed)?;
+            Some(n.to_string())
+        }
+        _ => Some(trimmed.to_string()),
+    }
+}
+
+// ============================================================================
+// 2. CSSKeyframesRule / CSSKeyframeRule / CSSGroupingRule / @import layerName
+// ============================================================================
+
+/// Validate and normalize CSSKeyframes `keyText` (CSS Animations Level 1):
+/// comma-separated `from` / `to` / `<percentage>` in `0%..=100%`.
+pub(super) fn validate_and_norm_key_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split(',') {
+        let s = seg.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if s.eq_ignore_ascii_case("from") {
+            parts.push("0%".to_string());
+        } else if s.eq_ignore_ascii_case("to") {
+            parts.push("100%".to_string());
+        } else {
+            let num_s = s.strip_suffix('%')?;
+            if num_s.bytes().any(|b| b.is_ascii_whitespace()) {
+                return None;
+            }
+            let n = parse_css_number(num_s)?;
+            if !(0.0..=100.0).contains(&n) {
+                return None;
+            }
+            parts.push(format!("{}%", format_css_number(n)));
+        }
+    }
+    (!parts.is_empty()).then(|| super::css_rules_parse_d1m::norm_key_text(&parts.join(", ")))
+}
+
+/// Strictly parse `@import` `layerName`: skips leading `<url>`/`<string>`,
+/// only matches top-level `layer` or `layer(<name>)` BEFORE `supports(...)`
+/// (prevents false-positive `layerName` on `@import url(...) supports(layer(...))`).
+pub(super) fn parse_import_layer_name_strict(rest: &str) -> Option<String> {
+    let s = rest.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let after_url = if bytes[0] == b'"' || bytes[0] == b'\'' {
+        let q = bytes[0];
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        &s[i..]
+    } else if s.len() >= 4 && s[..4].eq_ignore_ascii_case("url(") {
+        let mut depth = 1i32;
+        let mut q: Option<u8> = None;
+        let mut i = 4;
+        while i < bytes.len() && depth > 0 {
+            let b = bytes[i];
+            if let Some(qc) = q {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == qc {
+                    q = None;
+                }
+            } else {
+                match b {
+                    b'"' | b'\'' => q = Some(b),
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        &s[i..]
+    } else {
+        return None;
+    };
+
+    let rem = after_url.trim_start();
+    if rem.len() < 5 || !rem[..5].eq_ignore_ascii_case("layer") {
+        return None;
+    }
+    let after_kw = &rem[5..];
+    if let Some(in_paren) = after_kw.strip_prefix('(') {
+        let mut depth = 1i32;
+        let mut end = None;
+        for (idx, b) in in_paren.bytes().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let inner = in_paren[..end?].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        super::css_rules_parse_d1m::parse_import_layer_name(&rem[..6 + end? + 1])
+    } else if after_kw.is_empty() || after_kw.as_bytes()[0].is_ascii_whitespace() {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+/// Validate & normalize a CSS selector via Rust `op_selector_normalize`.
+pub(super) fn validate_and_norm_selector_via_op(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    raw: &str,
+) -> Option<String> {
+    let Some(ops) =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return super::css_rules_parse_d1m::is_valid_selector_text(raw)
+            .then(|| super::css_rules_parse_d1m::norm_selector(raw));
+    };
+    let sv = v8_str(scope, raw);
+    v8::tc_scope!(let tc, scope);
+    let res = call_method(tc, ops, "op_selector_normalize", &[sv.into()]);
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    res.filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(tc))
+        .filter(|s| !s.is_empty())
+}
+
+/// Sync indexed properties `0..kids.length()` on a `CSSKeyframesRule` instance
+/// so `keyframesRule[i]` works as a live indexed getter.
+pub(super) fn sync_keyframes_indices(
+    scope: &mut v8::PinScope<'_, '_>,
+    kf_rule: Local<'_, v8::Object>,
+    kids: Local<'_, v8::Array>,
+) {
+    let new_len = kids.length();
+    let old_len = get_prop(scope, kf_rule, "_kfSyncedLen")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..new_len {
+        if let Some(el) = kids.get_index(scope, i) {
+            let _ = kf_rule.set_index(scope, i, el);
+        }
+    }
+    for j in new_len..old_len {
+        let _ = kf_rule.delete_index(scope, j);
+    }
+    let lv = v8::Integer::new_from_unsigned(scope, new_len);
+    let lk = v8_str(scope, "_kfSyncedLen");
+    let _ = kf_rule.define_own_property(
+        scope,
+        lk.into(),
+        lv.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
+}
+
+pub(super) fn build_keyframe<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    slot: i32,
+    item: &CssItem,
+    parent: Local<'s, v8::Value>,
+    sheet: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let norm_kt = validate_and_norm_key_text(&item.head)?;
+    let data = v8::Object::new(scope);
+    let kv = v8_str(scope, "keyframe");
+    let kt = v8_str(scope, &norm_kt);
+    let decl_str = scan_css(&item.body)
+        .into_iter()
+        .filter(|y| !y.block)
+        .map(|y| y.head)
+        .collect::<Vec<_>>()
+        .join("; ");
+    set_prop(scope, data, "kind", kv.into());
+    set_prop(scope, data, "keyText", kt.into());
+    set_prop(scope, data, "parent", parent);
+    set_prop(scope, data, "sheet", sheet);
+    let r = mk_rule(scope, global, slot, "CSSKeyframeRule", data)?;
+    if let Some(st) = make_decl(scope, global, &decl_str, r) {
+        set_prop(scope, data, "style", st.into());
+    }
+    Some(r)
+}
+
+fn has_single_clean_block(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut depth = 0i32;
+    let mut saw_open = false;
+    let mut close_pos = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'{' => {
+                if close_pos.is_some() {
+                    return false;
+                }
+                saw_open = true;
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+                if depth == 0 && saw_open {
+                    close_pos = Some(i);
+                }
+            }
+            _ => {
+                if close_pos.is_some() && !b.is_ascii_whitespace() {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    saw_open && depth == 0 && close_pos.is_some()
+}
+
+fn owner_ctor_name(scope: &mut v8::PinScope<'_, '_>, owner: Local<v8::Object>) -> String {
+    get_prop(scope, owner, "constructor")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "name"))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "CSSGroupingRule".to_string())
+}
+
+pub(super) unsafe extern "C" fn cb_kf_length_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let slot = unpack_slot(args.data().int32_value(scope).unwrap_or(0));
+    let global = scope.get_current_context().global(scope);
+    let len = get_rec(scope, global, slot, args.this().into())
+        .and_then(|d| get_prop(scope, d, "children"))
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .map(|a| a.length())
+        .unwrap_or(0);
+    rv.set(v8::Integer::new_from_unsigned(scope, len).into());
+}
+
+// Rule methods:
+// 0: Grouping/Style insertRule(text, index)
+// 1: Grouping/Style deleteRule(index)
+// 2: Keyframes appendRule(text)
+// 3: Keyframes deleteRule(sel)
+// 4: Keyframes findRule(sel)
+pub(super) unsafe extern "C" fn cb_rule_method(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let packed = args.data().int32_value(scope).unwrap_or(0);
+    let slot = unpack_slot(packed);
+    let op = unpack_op(packed);
+    let global = scope.get_current_context().global(scope);
+    let owner = args.this();
+    let Some(d) = get_rec(scope, global, slot, owner.into()) else {
+        return;
+    };
+    let Some(kids) =
+        get_prop(scope, d, "children").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+
+    match op {
+        0 => {
+            if args.length() < 1 {
+                let cname = owner_ctor_name(scope, owner);
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute 'insertRule' on '{cname}': 1 argument required, but only 0 present."
+                    ),
+                );
+                return;
+            }
+            let Some(text_js) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let idx = if args.get(1).is_undefined() {
+                0u32
+            } else {
+                let Some(v) = args.get(1).uint32_value(scope) else {
+                    return;
+                };
+                v
+            };
+            let len = kids.length();
+            if idx > len {
+                let cname = owner_ctor_name(scope, owner);
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute 'insertRule' on '{cname}': The index provided ({idx}) is larger than the maximum index ({len})."
+                    ),
+                    "IndexSizeError",
+                );
+                return;
+            }
+            let text = text_js.to_rust_string_lossy(scope);
+            let items = scan_css(&text);
+            if items.len() != 1 {
+                let cname = owner_ctor_name(scope, owner);
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute 'insertRule' on '{cname}': Failed to parse the rule '{text}'."
+                    ),
+                    "SyntaxError",
+                );
+                return;
+            }
+            let sheet = get_prop(scope, d, "sheet").unwrap_or_else(|| v8::null(scope).into());
+            let Some(r) = build_rule(scope, global, slot, &items[0], owner.into(), sheet) else {
+                let cname = owner_ctor_name(scope, owner);
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute 'insertRule' on '{cname}': Failed to parse the rule '{text}'."
+                    ),
+                    "SyntaxError",
+                );
+                return;
+            };
+            // CSSOM §6.4.1: `@import` and `@namespace` cannot be inserted into a CSSGroupingRule.
+            let new_kind = get_rec(scope, global, slot, r.into())
+                .and_then(|rd| get_prop(scope, rd, "kind"))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if new_kind == "import" || new_kind == "namespace" {
+                let cname = owner_ctor_name(scope, owner);
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute 'insertRule' on '{cname}': Failed to insert the rule."
+                    ),
+                    "HierarchyRequestError",
+                );
+                return;
+            }
+            let iv = v8::Integer::new_from_unsigned(scope, idx);
+            let zv = v8::Integer::new(scope, 0);
+            let _ = call_method(
+                scope,
+                kids.into(),
+                "splice",
+                &[iv.into(), zv.into(), r.into()],
+            );
+            sync_rule_list_wrapper(scope, global, slot, kids);
+            notify_sheet_changed(scope, d);
+            rv.set(iv.into());
+        }
+        1 => {
+            if args.length() < 1 {
+                let cname = owner_ctor_name(scope, owner);
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute 'deleteRule' on '{cname}': 1 argument required, but only 0 present."
+                    ),
+                );
+                return;
+            }
+            let Some(idx) = args.get(0).uint32_value(scope) else {
+                return;
+            };
+            let len = kids.length();
+            if idx >= len {
+                let cname = owner_ctor_name(scope, owner);
+                let raw_idx = args.get(0).to_rust_string_lossy(scope);
+                let max = len as i64 - 1;
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute 'deleteRule' on '{cname}': The index provided ({raw_idx}) is larger than the maximum index ({max})."
+                    ),
+                    "IndexSizeError",
+                );
+                return;
+            }
+            let removed = kids.get_index(scope, idx);
+            let iv = v8::Integer::new_from_unsigned(scope, idx);
+            let one = v8::Integer::new(scope, 1);
+            let _ = call_method(scope, kids.into(), "splice", &[iv.into(), one.into()]);
+            if let Some(r) = removed {
+                detach_rule_tree(scope, global, slot, r, 0);
+            }
+            sync_rule_list_wrapper(scope, global, slot, kids);
+            notify_sheet_changed(scope, d);
+        }
+        2 => {
+            let text = args.get(0).to_rust_string_lossy(scope);
+            if !has_single_clean_block(&text) {
+                return;
+            }
+            let items = scan_css(&text);
+            if items.len() != 1 || !items[0].block {
+                return;
+            }
+            let sheet = get_prop(scope, d, "sheet").unwrap_or_else(|| v8::null(scope).into());
+            if let Some(k) = build_keyframe(scope, global, slot, &items[0], owner.into(), sheet) {
+                let len = kids.length();
+                kids.set_index(scope, len, k.into());
+                sync_rule_list_wrapper(scope, global, slot, kids);
+                sync_keyframes_indices(scope, owner, kids);
+                notify_sheet_changed(scope, d);
+            }
+        }
+        3 | 4 => {
+            let Some(sel) = validate_and_norm_key_text(&args.get(0).to_rust_string_lossy(scope))
+            else {
+                if op == 4 {
+                    rv.set(v8::null(scope).into());
+                }
+                return;
+            };
+            // CSS Animations Level 1: `findRule` and `deleteRule` resolve the
+            // LAST matching keyframe rule (reverse scan).
+            let mut found: Option<(u32, Local<v8::Value>)> = None;
+            for i in (0..kids.length()).rev() {
+                let Some(k) = kids.get_index(scope, i) else {
+                    continue;
+                };
+                if let Some(kd) = get_rec(scope, global, slot, k) {
+                    if get_prop(scope, kd, "keyText").map(|v| v.to_rust_string_lossy(scope))
+                        == Some(sel.clone())
+                    {
+                        found = Some((i, k));
+                        break;
+                    }
+                }
+            }
+            if op == 3 {
+                if let Some((i, removed)) = found {
+                    let iv = v8::Integer::new_from_unsigned(scope, i);
+                    let one = v8::Integer::new(scope, 1);
+                    let _ = call_method(scope, kids.into(), "splice", &[iv.into(), one.into()]);
+                    detach_rule_tree(scope, global, slot, removed, 0);
+                    sync_rule_list_wrapper(scope, global, slot, kids);
+                    sync_keyframes_indices(scope, owner, kids);
+                    notify_sheet_changed(scope, d);
+                }
+            } else if let Some((_, k)) = found {
+                rv.set(k);
+            } else {
+                rv.set(v8::null(scope).into());
+            }
+        }
+        _ => {}
+    }
+}

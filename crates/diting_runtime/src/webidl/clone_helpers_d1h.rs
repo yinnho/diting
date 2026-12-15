@@ -323,9 +323,10 @@ fn transfer_readable_stream<'s>(
             );
             let p1 = v8_str(scope, "RS");
             let p2 = v8_str(scope, "orig");
-            let f = fc
-                .new_instance(scope, &[p1.into(), p2.into(), body.into()])
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+            let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
+                fc.new_instance(s, &[p1.into(), p2.into(), body.into()])
+                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            })?;
             super::v8_util::set_priv_val(scope, global, PRIV_SC_TRANSFER_RS, f.into());
             f
         }

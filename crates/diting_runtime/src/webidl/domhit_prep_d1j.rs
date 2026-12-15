@@ -13,8 +13,10 @@ use super::dom_wrap_sel_d1h::mk_fn;
 pub use super::domhit_d1j::install_domhit;
 use super::domhit_d1j::{cb_hit_candidates, cb_hit_target, cb_point_args};
 use super::finalize_window::{make_native_fn, RawCb};
+use super::geometry_utils_d2::cb_doc_or_sr_from_point;
+use super::svg_values_d1q::{svg_dmth, svg_proto};
 
-pub(crate) fn domhit_prep_d1j_external_refs() -> [RawCb; 13] {
+pub(crate) fn domhit_prep_d1j_external_refs() -> [RawCb; 14] {
     [
         cb_point_args,
         cb_hit_candidates,
@@ -29,7 +31,20 @@ pub(crate) fn domhit_prep_d1j_external_refs() -> [RawCb; 13] {
         cb_fire_link_event_timer,
         cb_sheet_fetch_settled,
         cb_sheet_fetch_rejected,
+        cb_doc_or_sr_from_point,
     ]
+}
+
+fn flush_csp_violations(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if let Some(f) = get_prop(scope, global, "__diting_flushCspViolations")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = f.call(tc, global.into(), &[]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
 }
 
 // =========================================================================
@@ -102,6 +117,7 @@ unsafe extern "C" fn cb_style_load_timer(info: *const FunctionCallbackInfo) {
                 )
             })
             .is_none_or(|v| v.boolean_value(scope));
+        flush_csp_violations(scope, global);
         fire_link_event(scope, global, el, if allowed { "load" } else { "error" });
     }
 }
@@ -627,14 +643,15 @@ fn prepare_stylesheet_link(
         let kv = v8_str(scope, "style");
         let uv_csp = v8_str(scope, &abs);
         let nv_csp = v8_str(scope, &nonce_s);
-        if call_method(
+        let url_blocked = call_method(
             scope,
             ops,
             "op_csp_allows_url",
             &[kv.into(), uv_csp.into(), nv_csp.into()],
         )
-        .is_some_and(|v| !v.boolean_value(scope))
-        {
+        .is_some_and(|v| !v.boolean_value(scope));
+        flush_csp_violations(scope, global);
+        if url_blocked {
             schedule_link_event(scope, global, link, "error");
             return;
         }
@@ -1225,4 +1242,47 @@ pub fn install_insertion_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
         f_lks.into(),
     );
     install_hidden_val(scope, global, "__prepareInsertedSubtree", f_sub.into());
+
+    // Override `Document` and `ShadowRoot` hit-testing with strict half-open
+    // viewport bounds, root-last `documentElement`, and DOM shadow retargeting.
+    if let Some((_, dp)) = svg_proto(scope, global, "Document") {
+        let m0 = v8::Integer::new(scope, 0);
+        let m1 = v8::Integer::new(scope, 1);
+        svg_dmth(
+            scope,
+            dp,
+            "elementFromPoint",
+            2,
+            cb_doc_or_sr_from_point,
+            Some(m0.into()),
+        );
+        svg_dmth(
+            scope,
+            dp,
+            "elementsFromPoint",
+            2,
+            cb_doc_or_sr_from_point,
+            Some(m1.into()),
+        );
+    }
+    if let Some((_, sp)) = svg_proto(scope, global, "ShadowRoot") {
+        let m2 = v8::Integer::new(scope, 2);
+        let m3 = v8::Integer::new(scope, 3);
+        svg_dmth(
+            scope,
+            sp,
+            "elementFromPoint",
+            2,
+            cb_doc_or_sr_from_point,
+            Some(m2.into()),
+        );
+        svg_dmth(
+            scope,
+            sp,
+            "elementsFromPoint",
+            2,
+            cb_doc_or_sr_from_point,
+            Some(m3.into()),
+        );
+    }
 }

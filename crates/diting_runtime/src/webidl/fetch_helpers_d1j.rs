@@ -840,6 +840,22 @@ unsafe extern "C" fn cb_record_fetch_timing(info: *const FunctionCallbackInfo) {
     if init_s == "__skip__" {
         return;
     }
+    if let Some(ex_fn) = get_prop(scope, global, "__diting_recordFetchTimingEx")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let _ = ex_fn.call(
+            scope,
+            global.into(),
+            &[
+                args.get(0),
+                args.get(1),
+                args.get(2),
+                args.get(3),
+                args.get(4),
+            ],
+        );
+        return;
+    }
     let parsed = Local::<v8::Object>::try_from(args.get(3)).ok();
     let opts = Local::<v8::Object>::try_from(args.get(4)).ok();
     let now = call_method(scope, perf, "now", &[])
@@ -984,7 +1000,6 @@ pub(super) fn resolve_fetch_status_text<'s>(
     if let Some(s) = get_prop(scope, parsed, "status_text")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty())
     {
         return v8_str(scope, &s).into();
     }

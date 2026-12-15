@@ -14,8 +14,8 @@ use super::domcore_node_d2::nid_i32;
 use super::finalize_window::RawCb;
 use super::font_presence_d1l::is_iframe_doc_fast;
 use super::intersection_geom::{
-    accum_css_zoom, cs_px, cs_str, has_display_none_in_chain, implicit_root_viewport,
-    query_local_geom_full, rect_nums,
+    cs_px, cs_str, has_display_none_in_chain, implicit_root_viewport, query_local_geom_full,
+    rect_nums,
 };
 use super::svg_values_d1q::{svg_dmth, svg_proto};
 use super::value_families::{is_instance_of_global, parse_optional_dict, require_args};
@@ -302,7 +302,10 @@ fn node_viewport_quads(
     if display == "none" || display == "contents" {
         return (Vec::new(), Affine2D::IDENTITY);
     }
-    let zoom = accum_css_zoom(scope, global, node);
+    let zoom = get_prop(scope, node, "currentCSSZoom")
+        .and_then(|v| v.number_value(scope))
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .unwrap_or(1.0);
     let (dx0, dy0, dx1, dy1) = cs.map_or((0.0, 0.0, 0.0, 0.0), |c| {
         box_insets(scope, c, css_box, zoom)
     });
@@ -385,10 +388,10 @@ fn node_viewport_quads(
             let p3 = map(u1, v1);
             let p4 = map(u0, v1);
             let m = Affine2D {
-                a,
-                b,
-                c,
-                d,
+                a: a * zoom,
+                b: b * zoom,
+                c: c * zoom,
+                d: d * zoom,
                 tx: p1.0,
                 ty: p1.1,
             };
@@ -417,6 +420,8 @@ fn node_viewport_quads(
     };
     let q = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
     let m = Affine2D {
+        a: zoom,
+        d: zoom,
         tx: x0,
         ty: y0,
         ..Affine2D::IDENTITY
@@ -732,4 +737,243 @@ pub fn install_geometry_utils(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
             None,
         );
     }
+}
+
+// ============================================================================
+// Document / ShadowRoot hit-testing with strict viewport bounds, root-last
+// `documentElement`, and DOM shadow-host retargeting.
+// ============================================================================
+
+fn hit_node_root<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    call_method(scope, node, "getRootNode", &[]).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn hit_shadow_host<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if get_prop(scope, root, "nodeType").and_then(|v| v.int32_value(scope)) != Some(11) {
+        return None;
+    }
+    get_prop(scope, root, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn is_shadow_inc_ancestor(
+    scope: &mut v8::PinScope<'_, '_>,
+    root: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur = target;
+    for _ in 0..64 {
+        if cur.strict_equals(root.into()) {
+            return true;
+        }
+        let Some(host) = hit_shadow_host(scope, cur) else {
+            return false;
+        };
+        let Some(next) = hit_node_root(scope, host) else {
+            return false;
+        };
+        cur = next;
+    }
+    false
+}
+
+fn retarget_hit_node<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'s, v8::Object>,
+    target_root: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    let mut a = el;
+    for _ in 0..64 {
+        let Some(a_root) = hit_node_root(scope, a) else {
+            break;
+        };
+        let Some(host) = hit_shadow_host(scope, a_root) else {
+            break;
+        };
+        if is_shadow_inc_ancestor(scope, a_root, target_root) {
+            break;
+        }
+        a = host;
+    }
+    a
+}
+
+fn hit_el_style_check(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    check_pe: bool,
+) -> bool {
+    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return true;
+    };
+    let gpv = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> String {
+        let ks = v8_str(sc, k);
+        call_method(sc, cs, "getPropertyValue", &[ks.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(sc))
+            .unwrap_or_default()
+    };
+    if gpv(scope, "display") == "none" {
+        return false;
+    }
+    if check_pe {
+        if matches!(gpv(scope, "visibility").as_str(), "hidden" | "collapse") {
+            return false;
+        }
+        if gpv(scope, "pointer-events") == "none" {
+            return false;
+        }
+    }
+    true
+}
+
+// mode: 0 = Document.elementFromPoint, 1 = Document.elementsFromPoint,
+//       2 = ShadowRoot.elementFromPoint, 3 = ShadowRoot.elementsFromPoint
+pub(super) unsafe extern "C" fn cb_doc_or_sr_from_point(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let mode = args.data().int32_value(scope).unwrap_or(0);
+    let is_plural = (mode & 1) != 0;
+    let is_sr = (mode & 2) != 0;
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let fn_s = v8_str(
+        scope,
+        if is_plural {
+            "elementsFromPoint"
+        } else {
+            "elementFromPoint"
+        },
+    );
+    let argc_v = v8::Integer::new(scope, args.length());
+    let x_arg = args.get(0);
+    let y_arg = args.get(1);
+    if call_global(
+        scope,
+        global,
+        "__ditingPointArgs",
+        &[fn_s.into(), argc_v.into(), x_arg, y_arg],
+    )
+    .is_none()
+    {
+        return;
+    }
+    let Some(xn) = x_arg.to_number(scope) else {
+        return;
+    };
+    let Some(yn) = y_arg.to_number(scope) else {
+        return;
+    };
+    let (x, y) = (xn.value(), yn.value());
+    let empty_ret = |sc: &mut v8::PinScope<'_, '_>, out: &mut ReturnValue<v8::Value>| {
+        if is_plural {
+            out.set(v8::Array::new(sc, 0).into());
+        } else {
+            out.set_null();
+        }
+    };
+    let doc = if is_sr {
+        let Some(host) =
+            get_prop(scope, this, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            empty_ret(scope, &mut rv);
+            return;
+        };
+        if !get_prop(scope, host, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+            empty_ret(scope, &mut rv);
+            return;
+        }
+        get_prop(scope, host, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .or_else(|| get_prop(scope, global, "document"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .unwrap_or(this)
+    } else {
+        this
+    };
+    let vw = get_prop(scope, global, "innerWidth")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .unwrap_or(1280.0);
+    let vh = get_prop(scope, global, "innerHeight")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .unwrap_or(720.0);
+    if x < 0.0 || y < 0.0 || x >= vw || y >= vh {
+        empty_ret(scope, &mut rv);
+        return;
+    }
+    let doc_el =
+        get_prop(scope, doc, "documentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let Some(root_el) = doc_el else {
+        empty_ret(scope, &mut rv);
+        return;
+    };
+    if !hit_el_style_check(scope, global, root_el, false) {
+        empty_ret(scope, &mut rv);
+        return;
+    }
+    let Some(hc_fn) = get_prop(scope, global, "__ditingHitCandidates")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        empty_ret(scope, &mut rv);
+        return;
+    };
+    let Some(cands_v) = hc_fn.call(scope, doc.into(), &[xn.into(), yn.into()]) else {
+        return;
+    };
+    if cands_v.is_null() {
+        empty_ret(scope, &mut rv);
+        return;
+    }
+    let mut out_els: Vec<Local<v8::Object>> = Vec::new();
+    if let Ok(arr) = Local::<v8::Array>::try_from(cands_v) {
+        for i in 0..arr.length() {
+            if let Some(el) = arr
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let retargeted = retarget_hit_node(scope, el, this);
+                if !out_els.iter().any(|p| p.strict_equals(retargeted.into())) {
+                    out_els.push(retargeted);
+                }
+            }
+        }
+    }
+    let doc_body = get_prop(scope, doc, "body")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .filter(|b| hit_el_style_check(scope, global, *b, true));
+    if !is_plural {
+        if let Some(first) = out_els.first() {
+            rv.set((*first).into());
+        } else if let Some(b) = doc_body {
+            rv.set(b.into());
+        } else {
+            rv.set(root_el.into());
+        }
+        return;
+    }
+    if let Some(b) = doc_body {
+        if !out_els.iter().any(|p| p.strict_equals(b.into())) {
+            out_els.push(b);
+        }
+    }
+    out_els.retain(|p| !p.strict_equals(root_el.into()));
+    out_els.push(root_el);
+    let out = v8::Array::new(scope, out_els.len() as i32);
+    for (i, el) in out_els.into_iter().enumerate() {
+        out.set_index(scope, i as u32, el.into());
+    }
+    rv.set(out.into());
 }

@@ -150,9 +150,10 @@ fn get_or_create_iframe_fn_wrapper<'s>(
         v8_str(scope, "hostGlobal").into(),
         v8_str(scope, src).into(),
     ];
-    let f = fc
-        .new_instance(scope, &params)
-        .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+    let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
+        fc.new_instance(s, &params)
+            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+    })?;
     install_hidden_val(scope, global, "__diting_wrapIframeFn", f.into());
     Some(f)
 }
@@ -262,9 +263,10 @@ fn get_or_create_iframe_globals_installer<'s>(
         v8_str(scope, "wrapFn").into(),
         v8_str(scope, src).into(),
     ];
-    let f = fc
-        .new_instance(scope, &params)
-        .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+    let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
+        fc.new_instance(s, &params)
+            .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+    })?;
     install_hidden_val(scope, global, "__diting_installIframeGlobals", f.into());
     Some(f)
 }
@@ -930,9 +932,12 @@ unsafe extern "C" fn cb_iframe_win_ctor(info: *const FunctionCallbackInfo) {
                     scope,
                     "const p = new Proxy(C, { construct(t, a, nt) { const n = Reflect.construct(t, a, nt === p ? t : nt); od.set(n, w.document); return n; } }); return p;",
                 );
-                let f = fc
-                    .new_instance(scope, &[p_c.into(), p_w.into(), p_od.into(), body.into()])
-                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+                let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
+                    fc.new_instance(s, &[p_c.into(), p_w.into(), p_od.into(), body.into()])
+                        .and_then(|o| {
+                            Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok()
+                        })
+                })?;
                 install_hidden_val(scope, global, "__diting_mkIframeDocCtor", f.into());
                 Some(f)
             });
@@ -1448,10 +1453,10 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         get_prop(scope, global, "Function").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         let body = v8_str(scope, "return async function*(root, selector) {};");
-        if let Some(maker) = fc
-            .new_instance(scope, &[body.into()])
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
+        if let Some(maker) = crate::vm::with_internal_codegen_allowed(scope, |s| {
+            fc.new_instance(s, &[body.into()])
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        }) {
             if let Some(gen_fn) = maker.call(scope, global.into(), &[]) {
                 set_prop(scope, global, "__ariaQuerySelectorAll", gen_fn);
             }

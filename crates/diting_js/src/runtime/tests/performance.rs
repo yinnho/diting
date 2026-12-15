@@ -65,6 +65,7 @@ async fn resource_timing_buffer_carries_real_entries() {
         status: 200,
         body_size: 1024,
         render_blocking: true,
+        ..Default::default()
     }]);
     // The assertions await real fetches, so they ride the
     // callFunctionOn await-promise channel (evaluate is sync-script

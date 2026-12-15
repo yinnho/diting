@@ -25,9 +25,10 @@ use super::font_presence_d1l::{
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth};
 
-pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 20] {
+pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 21] {
     [
         cb_el_geom_get,
+        cb_el_current_css_zoom_get,
         cb_el_scroll_pos_get,
         cb_el_scroll_pos_set,
         cb_fire_scroll_timer,
@@ -48,6 +49,54 @@ pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 20] {
         cb_el_replace_children,
         cb_el_before_after_replace,
     ]
+}
+
+pub(super) fn query_current_css_zoom(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> f64 {
+    let conn = get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    if !conn {
+        return 1.0;
+    }
+    let Some(nid) = nid_i32(scope, el) else {
+        return 1.0;
+    };
+    let raw_opt = {
+        v8::tc_scope!(let tc, scope);
+        let cmd = v8_str(tc, "computed_style");
+        let a1 = v8_str(tc, &nid.to_string());
+        let emp = v8_str(tc, "");
+        let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
+        if tc.has_terminated() || !tc.can_continue() {
+            tc.rethrow();
+            return 1.0;
+        }
+        raw.and_then(|v| Local::<v8::String>::try_from(v).ok())
+            .and_then(|s| v8::json::parse(tc, s))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|o| get_prop(tc, o, "_zoom_accum"))
+            .and_then(|v| v.to_string(tc))
+            .and_then(|s| s.to_rust_string_lossy(tc).parse::<f64>().ok())
+            .filter(|z| z.is_finite() && *z > 0.0)
+    };
+    raw_opt.unwrap_or(1.0)
+}
+
+unsafe extern "C" fn cb_el_current_css_zoom_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let z = query_current_css_zoom(scope, global, this);
+    rv.set(v8::Number::new(scope, z).into());
 }
 
 // ---------- Box & scroll geometry -------------------------------------------
@@ -281,7 +330,13 @@ pub(super) fn el_scroll_extent(
     } else {
         arr.get_index(tc, 1)?.number_value(tc)?
     };
-    Some(chosen.round().max(0.0))
+    let z = query_current_css_zoom(tc, global, el);
+    let unzoomed = if (z - 1.0).abs() > 1e-6 {
+        chosen / z
+    } else {
+        chosen
+    };
+    Some(unzoomed.round().max(0.0))
 }
 
 pub(super) fn win_dim(
@@ -557,7 +612,9 @@ pub(super) fn el_extent(
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 if let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope)) {
-                    return n.round();
+                    let z = query_current_css_zoom(scope, global, el);
+                    let unzoomed = if (z - 1.0).abs() > 1e-6 { n / z } else { n };
+                    return unzoomed.round();
                 }
             }
         }
@@ -565,7 +622,10 @@ pub(super) fn el_extent(
         if let Some((_, _, w, h)) = query_local_rect_fast(scope, global, nid)
             .or_else(|| query_layout_rect_fast(scope, global, nid))
         {
-            return (if axis_w { w } else { h }).round();
+            let raw = if axis_w { w } else { h };
+            let z = query_current_css_zoom(scope, global, el);
+            let unzoomed = if (z - 1.0).abs() > 1e-6 { raw / z } else { raw };
+            return unzoomed.round();
         }
     }
     let eff_fallback = if axis_w
@@ -1075,6 +1135,14 @@ pub(crate) fn install_element_box_and_mutators(
         );
     }
 
+    svg_dacc(
+        scope,
+        ep,
+        "currentCSSZoom",
+        cb_el_current_css_zoom_get,
+        None,
+        None,
+    );
     svg_dmth(scope, ep, "scrollIntoView", 0, cb_el_scroll_into_view, None);
     svg_dmth(scope, ep, "scrollTo", 0, cb_el_scroll_to, None);
     svg_dmth(scope, ep, "scroll", 0, cb_el_scroll_to, None);

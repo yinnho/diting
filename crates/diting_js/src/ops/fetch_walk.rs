@@ -20,6 +20,10 @@ use super::fetch_intercept::{
     apply_page_hop_defaults, apply_sw_initial_hop, filter_hop_custom_headers,
     maybe_intercept_redirect_hop, prune_redirect_headers, RedirectInterceptState,
 };
+use super::fetch_ops::fetch_ops_preload::{
+    build_fetch_walk_json, decompress_wire_body, has_non_identity_encoding, header_present,
+    read_live_response_body, tao_hop_allows, FetchWalkJsonInput, InFlightEntryGuard,
+};
 use super::{fetch_referer, select_request_client, FetchCredentials, FETCH_REDIRECT_LIMIT};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use url::Url;
@@ -30,7 +34,7 @@ use url::Url;
 /// inside the HttpClient.
 enum OpFetchOutcome {
     Live(diting_net::wire::Response),
-    Buffered(diting_net::Response),
+    Buffered(diting_net::Response, diting_net::WireResponseMeta, bool),
 }
 
 /// Network-event payload the walk hands back to its driver, which records it
@@ -123,34 +127,25 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) force_preflight: bool,
 }
 
-/// Drop-remove a pushed in-flight entry — the walk returns from a dozen
-/// paths (redirect hops, fallback escapes, errors); Drop is the only
-/// discipline that keeps the registry honest across all of them (#116).
-struct InFlightEntryGuard {
-    list: std::sync::Arc<std::sync::Mutex<Vec<diting_net::InFlightScripted>>>,
-    pub(crate) url: String,
-    pub(crate) method: String,
-}
-
-impl Drop for InFlightEntryGuard {
-    fn drop(&mut self) {
-        let mut l = self
-            .list
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = l
-            .iter()
-            .position(|f| f.url == self.url && f.method == self.method)
-        {
-            l.remove(pos);
-        }
+impl FetchWalkDeps {
+    fn push_failure(
+        &mut self,
+        method: &str,
+        reason: String,
+        kind: diting_net::NetFailure,
+        final_url: &str,
+        redirects: &[diting_net::RedirectHop],
+    ) {
+        self.failures.push(FetchFailure {
+            url: self.url.clone(),
+            method: method.to_string(),
+            reason,
+            kind,
+            final_url: final_url.to_string(),
+            redirects: redirects.to_vec(),
+            started: self.started_unix,
+        });
     }
-}
-
-/// Case-insensitive header-name membership, shared by the hop-header merge
-/// (custom headers win over browser defaults).
-fn header_present(headers: &HashMap<String, String>, name: &str) -> bool {
-    headers.keys().any(|k| k.eq_ignore_ascii_case(name))
 }
 
 /// The transport half of op_fetch_url, shared verbatim by the deferred async
@@ -224,23 +219,17 @@ pub(crate) async fn fetch_url_walk(
             "Same-origin mode error: cannot fetch cross-origin URL '{}' from origin '{}'",
             url, page_origin
         );
-        deps.failures.push(FetchFailure {
-            url: url.clone(),
-            method: method.clone(),
-            reason: error.clone(),
-            kind: diting_net::NetFailure::Other,
-            final_url: url.clone(),
-            redirects: Vec::new(),
-            started: deps.started_unix,
-        });
+        deps.push_failure(
+            &method,
+            error.clone(),
+            diting_net::NetFailure::Other,
+            &url,
+            &[],
+        );
         return Ok(FetchWalkOutcome {
             json: serde_json::json!({
-                "status": 0,
-                "body": "",
-                "url": url,
-                "headers": {},
-                "blocked": true,
-                "error": error,
+                "status": 0, "body": "", "url": url, "headers": {},
+                "blocked": true, "error": error,
             })
             .to_string(),
             network: None,
@@ -313,6 +302,11 @@ pub(crate) async fn fetch_url_walk(
     // to ANOTHER distinct origin serializes `Origin: null` for all subsequent
     // hops and CORS checks.
     let mut tainted_origin = false;
+    let walk_start = std::time::Instant::now();
+    let mut tao_passed = true;
+    let mut saw_redirect = false;
+    let mut redirect_start_ms: f64 = 0.0;
+    let mut redirect_end_ms: f64 = 0.0;
     let mut manual_redirect_hit = false;
     // #97: the header set of the hop that produced the final response —
     // rebuilt every iteration alongside `hop_headers` (assigned before any
@@ -342,7 +336,12 @@ pub(crate) async fn fetch_url_walk(
     }
 
     let mut response = loop {
-        let mut req = client.request(current_method.clone(), &current_url);
+        let mut req = client
+            .request(current_method.clone(), &current_url)
+            .gzip(false)
+            .deflate(false)
+            .brotli(false)
+            .zstd(false);
 
         // Cross-origin and credentials are per-hop: a redirect can change
         // either answer (upstream b744b9b). Browsers send Origin on every
@@ -470,13 +469,23 @@ pub(crate) async fn fetch_url_walk(
                 }
             }
         }
-        if current_body.is_empty()
-            && matches!(current_method.as_str(), "POST" | "PUT")
-            && !header_present(&hop_headers, "content-length")
-        {
-            hop_headers.insert("Content-Length".into(), "0".to_string());
+        if !header_present(&hop_headers, "accept-encoding") {
+            hop_headers.insert(
+                "Accept-Encoding".into(),
+                diting_net::chrome_headers::ACCEPT_ENCODING.to_string(),
+            );
         }
+        if !header_present(&hop_headers, "content-length") {
+            if !current_body.is_empty() {
+                hop_headers.insert("Content-Length".into(), current_body.len().to_string());
+            } else if matches!(current_method.as_str(), "POST" | "PUT") {
+                hop_headers.insert("Content-Length".into(), "0".to_string());
+            }
+        }
+        let mut orig_map =
+            diting_net::wire::header::OrigHeaderMap::with_capacity(hop_headers.len());
         for (k, v) in &hop_headers {
+            orig_map.insert(k.clone());
             if let Ok(hname) = diting_net::wire::header::HeaderName::from_bytes(k.as_bytes()) {
                 let iso: Vec<u8> = v
                     .chars()
@@ -489,6 +498,7 @@ pub(crate) async fn fetch_url_walk(
             }
             req = req.header(k.as_str(), v.as_str());
         }
+        req = req.orig_headers(orig_map);
         let hop_ctype = hop_headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -550,7 +560,7 @@ pub(crate) async fn fetch_url_walk(
                 Some(hc) => match url::Url::parse(&current_url) {
                     Ok(u) => {
                         let doc_init = (!document_url.is_empty()).then_some(document_url.as_str());
-                        hc.scripted_stealth_single_hop_with_initiator(
+                        hc.scripted_stealth_single_hop_with_meta(
                             &current_method,
                             &u,
                             doc_init,
@@ -567,22 +577,20 @@ pub(crate) async fn fetch_url_walk(
             }
         };
         let hop_outcome = match stealth_hop {
-            Some(Ok(buffered)) => {
+            Some(Ok((buffered, meta, already_dec))) => {
                 drop(_in_flight);
-                OpFetchOutcome::Buffered(buffered)
+                OpFetchOutcome::Buffered(buffered, meta, already_dec)
             }
             Some(Err(e)) => {
                 // #62: a stealth page never swaps TLS stacks mid-session.
                 drop(_in_flight);
-                deps.failures.push(FetchFailure {
-                    url: url.clone(),
-                    method: current_method.as_str().to_string(),
-                    reason: e.to_string(),
-                    kind: e.failure(),
-                    final_url: current_url.clone(),
-                    redirects: redirect_hops.clone(),
-                    started: deps.started_unix,
-                });
+                deps.push_failure(
+                    current_method.as_str(),
+                    e.to_string(),
+                    e.failure(),
+                    &current_url,
+                    &redirect_hops,
+                );
                 return Err(deno_error::JsErrorBox::generic(e.to_string()));
             }
             None => {
@@ -590,15 +598,13 @@ pub(crate) async fn fetch_url_walk(
                     Ok(r) => r,
                     Err(e) => {
                         drop(_in_flight);
-                        deps.failures.push(FetchFailure {
-                            url: url.clone(),
-                            method: current_method.as_str().to_string(),
-                            reason: e.to_string(),
-                            kind: diting_net::classify_transport(&e),
-                            final_url: current_url.clone(),
-                            redirects: redirect_hops.clone(),
-                            started: deps.started_unix,
-                        });
+                        deps.push_failure(
+                            current_method.as_str(),
+                            e.to_string(),
+                            diting_net::classify_transport(&e),
+                            &current_url,
+                            &redirect_hops,
+                        );
                         return Err(deno_error::JsErrorBox::generic(e.to_string()));
                     }
                 };
@@ -635,7 +641,7 @@ pub(crate) async fn fetch_url_walk(
 
         let status_code = match &hop_outcome {
             OpFetchOutcome::Live(resp) => resp.status().as_u16(),
-            OpFetchOutcome::Buffered(buffered) => buffered.status,
+            OpFetchOutcome::Buffered(buffered, _, _) => buffered.status,
         };
         let is_fetch_redirect_status = matches!(status_code, 301 | 302 | 303 | 307 | 308);
         if !is_fetch_redirect_status {
@@ -651,15 +657,13 @@ pub(crate) async fn fetch_url_walk(
         }
         if redirect_mode == "error" {
             let error = format!("Redirect blocked by RequestRedirect 'error' (HTTP {status_code})");
-            deps.failures.push(FetchFailure {
-                url: url.clone(),
-                method: current_method.as_str().to_string(),
-                reason: error.clone(),
-                kind: diting_net::NetFailure::Other,
-                final_url: current_url.clone(),
-                redirects: redirect_hops.clone(),
-                started: deps.started_unix,
-            });
+            deps.push_failure(
+                current_method.as_str(),
+                error.clone(),
+                diting_net::NetFailure::Other,
+                &current_url,
+                &redirect_hops,
+            );
             return Ok(FetchWalkOutcome {
                 json: serde_json::json!({
                     "status": 0,
@@ -681,7 +685,7 @@ pub(crate) async fn fetch_url_walk(
                 .get(diting_net::wire::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string),
-            OpFetchOutcome::Buffered(buffered) => buffered.headers.get("location").cloned(),
+            OpFetchOutcome::Buffered(buffered, _, _) => buffered.headers.get("location").cloned(),
         };
         let Some(location) = location_header else {
             // 3xx without a Location header is not actually a redirect.
@@ -700,15 +704,13 @@ pub(crate) async fn fetch_url_walk(
         // Re-validate every redirect target against the SSRF policy.
         if let Err(reason) = validate_fetch_url(&next_url) {
             let error = format!("Redirect to forbidden URL blocked: {}", reason);
-            deps.failures.push(FetchFailure {
-                url: url.clone(),
-                method: current_method.as_str().to_string(),
-                reason: error.clone(),
-                kind: super::fetch_gate::gate_failure(&next_url),
-                final_url: next_url.to_string(),
-                redirects: redirect_hops.clone(),
-                started: deps.started_unix,
-            });
+            deps.push_failure(
+                current_method.as_str(),
+                error.clone(),
+                super::fetch_gate::gate_failure(&next_url),
+                next_url.as_str(),
+                &redirect_hops,
+            );
             return Ok(FetchWalkOutcome {
                 json: serde_json::json!({
                     "status": 0,
@@ -732,7 +734,7 @@ pub(crate) async fn fetch_url_walk(
                     combined_cors_header_value(resp.headers(), "access-control-allow-origin"),
                     combined_cors_header_value(resp.headers(), "access-control-allow-credentials"),
                 ),
-                OpFetchOutcome::Buffered(buffered) => (
+                OpFetchOutcome::Buffered(buffered, _, _) => (
                     buffered.headers.clone(),
                     if !buffered.request_headers.is_empty() {
                         buffered.request_headers.clone()
@@ -752,6 +754,15 @@ pub(crate) async fn fetch_url_walk(
                 ),
             };
 
+        if !saw_redirect {
+            saw_redirect = true;
+            redirect_start_ms = 0.0;
+        }
+        redirect_end_ms = walk_start.elapsed().as_secs_f64() * 1000.0;
+        if tao_passed && !tao_hop_allows(&current_url, &hop_resp_headers, &page_origin) {
+            tao_passed = false;
+        }
+
         redirect_chain.push(next_url.to_string());
         redirect_hops.push(diting_net::RedirectHop {
             url: next_url.to_string(),
@@ -765,15 +776,13 @@ pub(crate) async fn fetch_url_walk(
         redirects_followed += 1;
         if redirects_followed > FETCH_REDIRECT_LIMIT {
             let error = format!("Too many redirects (>{})", FETCH_REDIRECT_LIMIT);
-            deps.failures.push(FetchFailure {
-                url: url.clone(),
-                method: current_method.as_str().to_string(),
-                reason: error.clone(),
-                kind: diting_net::NetFailure::Other,
-                final_url: next_url.to_string(),
-                redirects: redirect_hops.clone(),
-                started: deps.started_unix,
-            });
+            deps.push_failure(
+                current_method.as_str(),
+                error.clone(),
+                diting_net::NetFailure::Other,
+                next_url.as_str(),
+                &redirect_hops,
+            );
             return Ok(FetchWalkOutcome {
                 json: serde_json::json!({
                     "status": 0,
@@ -805,15 +814,13 @@ pub(crate) async fn fetch_url_walk(
                 "CORS error: redirect to '{}' blocked: Origin '{}' not in Access-Control-Allow-Origin '{}'",
                 next_url, effective_origin, hop_allowed_origin
             );
-            deps.failures.push(FetchFailure {
-                url: url.clone(),
-                method: current_method.as_str().to_string(),
-                reason: error.clone(),
-                kind: diting_net::NetFailure::Other,
-                final_url: current_url.clone(),
-                redirects: redirect_hops.clone(),
-                started: deps.started_unix,
-            });
+            deps.push_failure(
+                current_method.as_str(),
+                error.clone(),
+                diting_net::NetFailure::Other,
+                &current_url,
+                &redirect_hops,
+            );
             return Ok(FetchWalkOutcome {
                 json: serde_json::json!({
                     "status": 0,
@@ -836,15 +843,13 @@ pub(crate) async fn fetch_url_walk(
                 "Same-origin mode error: redirect to cross-origin URL '{}' blocked",
                 next_url
             );
-            deps.failures.push(FetchFailure {
-                url: url.clone(),
-                method: current_method.as_str().to_string(),
-                reason: error.clone(),
-                kind: diting_net::NetFailure::Other,
-                final_url: next_url.to_string(),
-                redirects: redirect_hops.clone(),
-                started: deps.started_unix,
-            });
+            deps.push_failure(
+                current_method.as_str(),
+                error.clone(),
+                diting_net::NetFailure::Other,
+                next_url.as_str(),
+                &redirect_hops,
+            );
             return Ok(FetchWalkOutcome {
                 json: serde_json::json!({
                     "status": 0,
@@ -863,15 +868,13 @@ pub(crate) async fn fetch_url_walk(
         // credentials (`user:pass@`) must fail with a network error.
         if mode == "cors" && (!next_url.username().is_empty() || next_url.password().is_some()) {
             let error = "CORS redirect error: redirect URL contains credentials".to_string();
-            deps.failures.push(FetchFailure {
-                url: url.clone(),
-                method: current_method.as_str().to_string(),
-                reason: error.clone(),
-                kind: diting_net::NetFailure::Other,
-                final_url: next_url.to_string(),
-                redirects: redirect_hops.clone(),
-                started: deps.started_unix,
-            });
+            deps.push_failure(
+                current_method.as_str(),
+                error.clone(),
+                diting_net::NetFailure::Other,
+                next_url.as_str(),
+                &redirect_hops,
+            );
             return Ok(FetchWalkOutcome {
                 json: serde_json::json!({
                     "status": 0,
@@ -940,8 +943,9 @@ pub(crate) async fn fetch_url_walk(
         }
 
         // Fetch §4.4 HTTP-redirect fetch: re-preflight cross-origin or tainted-origin
-        // redirects whenever the target needs a preflight or a preflight already ran.
-        if mode == "cors" && redirect_crosses_origin && (next_is_cross_origin || tainted_origin) {
+        // redirects whenever the redirected target requires a CORS preflight
+        // (including same-cross-origin redirects like B/1 -> B/2).
+        if mode == "cors" && (next_is_cross_origin || tainted_origin) {
             let hop_custom =
                 filter_hop_custom_headers(&custom_headers, strip_credentials, strip_body_headers);
             let hop_unsafe = cors_unsafe_request_header_names(&hop_custom);
@@ -975,26 +979,28 @@ pub(crate) async fn fetch_url_walk(
     // the HttpClient; adopt its final URL so the CORS check and the passive
     // observers below see where the content actually came from.
     let mut wire_request_headers: Option<std::collections::HashMap<String, String>> = None;
-    let (status, resp_headers, buffered_body): (
-        u16,
-        std::collections::HashMap<String, String>,
-        Option<Vec<u8>>,
-    ) = match &response {
-        OpFetchOutcome::Live(r) => {
-            let status = r.status().as_u16();
-            let headers = diting_net::collect_response_headers(r.headers());
-            (status, headers, None)
-        }
-        OpFetchOutcome::Buffered(r) => {
-            current_url = r.url.to_string();
-            // #228: a served Buffered outcome knows its own #97 wire
-            // snapshot — the set the transport actually sent, cookies
-            // included. Prefer it over the walk's reconstruction; the
-            // empty map of a synthesized response falls back below.
-            wire_request_headers = Some(r.request_headers.clone());
-            (r.status, r.headers.clone(), Some(r.body.clone()))
-        }
-    };
+    let (status, resp_headers, wire_meta, buffered_body, from_cache, already_decompressed) =
+        match &response {
+            OpFetchOutcome::Live(r) => {
+                let status = r.status().as_u16();
+                let meta = diting_net::extract_wire_response_meta(r);
+                let headers = diting_net::collect_response_headers(r.headers());
+                (status, headers, meta, None, status == 304, false)
+            }
+            OpFetchOutcome::Buffered(r, meta, already_dec) => {
+                current_url = r.url.to_string();
+                wire_request_headers = Some(r.request_headers.clone());
+                let cached = r.from_cache || *already_dec || r.status == 304;
+                (
+                    r.status,
+                    r.headers.clone(),
+                    meta.clone(),
+                    Some(r.body.clone()),
+                    cached,
+                    r.from_cache || *already_dec,
+                )
+            }
+        };
 
     // #224: a real wire response is never status 0 — that is the client
     // layer's marker for "no servable response" (tracker block, transport
@@ -1005,15 +1011,13 @@ pub(crate) async fn fetch_url_walk(
     // (the doudian broken-pipe retries completed as exactly this shape).
     if status == 0 {
         let error = "request blocked or the transport produced no response (status 0)".to_string();
-        deps.failures.push(FetchFailure {
-            url: url.clone(),
-            method: current_method.as_str().to_string(),
-            reason: error.clone(),
-            kind: diting_net::NetFailure::Other,
-            final_url: current_url.clone(),
-            redirects: redirect_hops.clone(),
-            started: deps.started_unix,
-        });
+        deps.push_failure(
+            current_method.as_str(),
+            error.clone(),
+            diting_net::NetFailure::Other,
+            &current_url,
+            &redirect_hops,
+        );
         return Ok(FetchWalkOutcome {
             json: serde_json::json!({
                 "status": 0,
@@ -1085,15 +1089,13 @@ pub(crate) async fn fetch_url_walk(
                     diting_net::NetFailure::cors_allow_origin(allowed),
                 )
             };
-            deps.failures.push(FetchFailure {
-                url: url.clone(),
-                method: current_method.as_str().to_string(),
-                reason: error.clone(),
+            deps.push_failure(
+                current_method.as_str(),
+                error.clone(),
                 kind,
-                final_url: current_url.clone(),
-                redirects: redirect_hops.clone(),
-                started: deps.started_unix,
-            });
+                &current_url,
+                &redirect_hops,
+            );
             return Ok(FetchWalkOutcome {
                 json: serde_json::json!({
                     "status": 0,
@@ -1120,15 +1122,13 @@ pub(crate) async fn fetch_url_walk(
             if let Err(corp_err) =
                 crate::security::check_corp_headers(&resp_headers, eff_init, &final_parsed)
             {
-                deps.failures.push(FetchFailure {
-                    url: url.clone(),
-                    method: current_method.as_str().to_string(),
-                    reason: corp_err.clone(),
-                    kind: diting_net::NetFailure::Other,
-                    final_url: current_url.clone(),
-                    redirects: redirect_hops.clone(),
-                    started: deps.started_unix,
-                });
+                deps.push_failure(
+                    current_method.as_str(),
+                    corp_err.clone(),
+                    diting_net::NetFailure::Other,
+                    &current_url,
+                    &redirect_hops,
+                );
                 return Ok(FetchWalkOutcome {
                     json: serde_json::json!({
                         "status": 0,
@@ -1146,25 +1146,28 @@ pub(crate) async fn fetch_url_walk(
         }
     }
 
-    // Cap the buffered body (upstream #581): the retained-for-CDP limits
-    // above only gate the cache, never the allocation, and everything
-    // downstream (utf8-lossy, base64) copies the full buffer again.
-    // Content-Length is checked before reading; a lying or absent header
-    // still runs into the per-chunk check while streaming.
-    let body_limit = fetch_body_byte_limit();
-    if let Some(len) = resp_headers
-        .get("content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-    {
-        if len > body_limit {
-            return Err(deno_error::JsErrorBox::generic(format!(
-                "fetch response body too large: content-length {} exceeds limit {} bytes",
-                len, body_limit
-            )));
-        }
+    if tao_passed && !tao_hop_allows(&current_url, &resp_headers, &page_origin) {
+        tao_passed = false;
     }
+    let content_encoding = if !wire_meta.content_encoding.is_empty() {
+        wire_meta.content_encoding.clone()
+    } else {
+        resp_headers
+            .get("content-encoding")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let is_compressed = !already_decompressed && has_non_identity_encoding(&content_encoding);
+    let is_opaque_no_cors = mode == "no-cors" && response_is_cors_tainted;
+    let server_timing = resp_headers
+        .get("server-timing")
+        .cloned()
+        .unwrap_or_default();
+
+    let body_limit = fetch_body_byte_limit();
     if deps.allow_stream
         && buffered_body.is_none()
+        && !is_compressed
         && !manual_redirect_hit
         && (200..300).contains(&status)
     {
@@ -1194,22 +1197,51 @@ pub(crate) async fn fetch_url_walk(
                 intercept_row_id: deps.intercept_row_id.clone(),
                 worker_wid: None,
             });
+            let enc_sz = resp_headers
+                .get("content-length")
+                .and_then(|v| diting_net::parse_content_length_all_str(v))
+                .unwrap_or(0);
             return Ok(FetchWalkOutcome {
-                json: serde_json::json!({
-                    "status": status, "body": "", "bodyBase64": "", "url": url,
-                    "final_url": current_url, "redirected": redirects_followed > 0,
-                    "redirect_chain": redirect_chain, "headers": resp_headers,
-                    "corsTainted": response_is_cors_tainted,
-                })
-                .to_string(),
+                json: build_fetch_walk_json(&FetchWalkJsonInput {
+                    status,
+                    status_text: wire_meta.status_text.as_deref(),
+                    body: "",
+                    body_base64: "",
+                    url: &url,
+                    final_url: &current_url,
+                    redirected: redirects_followed > 0,
+                    redirect_chain: &redirect_chain,
+                    headers: &resp_headers,
+                    response_type: None,
+                    cors_tainted: response_is_cors_tainted,
+                    next_hop_protocol: &wire_meta.next_hop_protocol,
+                    from_cache,
+                    encoded_body_size: enc_sz,
+                    content_encoding: &content_encoding,
+                    redirect_count: redirects_followed,
+                    redirect_start_ms,
+                    redirect_end_ms,
+                    tao_passed,
+                    is_opaque_no_cors,
+                    server_timing: &server_timing,
+                }),
                 network: None,
             });
         }
         unreachable!("buffered bodies never take the streaming path")
     }
-    let resp_bytes: Vec<u8> = match buffered_body {
-        // The fallback pre-buffered its body; the per-chunk cap the
-        // streaming path enforces applies to it as one shot.
+    if let Some(len) = resp_headers
+        .get("content-length")
+        .and_then(|v| diting_net::parse_content_length_all_str(v))
+    {
+        if len > body_limit {
+            return Err(deno_error::JsErrorBox::generic(format!(
+                "fetch response body too large: content-length {} exceeds limit {} bytes",
+                len, body_limit
+            )));
+        }
+    }
+    let raw_bytes: Vec<u8> = match buffered_body {
         Some(bytes) => {
             if bytes.len() > body_limit {
                 return Err(deno_error::JsErrorBox::generic(format!(
@@ -1220,44 +1252,48 @@ pub(crate) async fn fetch_url_walk(
             bytes
         }
         None => {
-            // buffered_body is Some exactly for the Buffered outcome, so
-            // streaming here implies Live.
             let live = match &mut response {
                 OpFetchOutcome::Live(r) => r,
-                OpFetchOutcome::Buffered(_) => {
+                OpFetchOutcome::Buffered(_, _, _) => {
                     unreachable!("buffered bodies never take the streaming path")
                 }
             };
-            let mut bytes: Vec<u8> = Vec::new();
-            loop {
-                let chunk = match live.chunk().await {
-                    Ok(Some(chunk)) => chunk,
-                    Ok(None) => break,
-                    Err(e) => {
-                        // A body that dies mid-stream is a failed request:
-                        // it leaves a row, as every other failure does.
-                        deps.failures.push(FetchFailure {
-                            url: url.clone(),
-                            method: current_method.as_str().to_string(),
-                            reason: e.to_string(),
-                            kind: diting_net::classify_transport(&e),
-                            final_url: current_url.clone(),
-                            redirects: redirect_hops.clone(),
-                            started: deps.started_unix,
-                        });
-                        return Err(deno_error::JsErrorBox::generic(e.to_string()));
-                    }
-                };
-                if bytes.len().saturating_add(chunk.len()) > body_limit {
-                    return Err(deno_error::JsErrorBox::generic(format!(
-                        "fetch response body exceeded limit of {} bytes",
-                        body_limit
-                    )));
+            match read_live_response_body(live, body_limit).await {
+                Ok(bytes) => bytes,
+                Err(Ok(msg)) => return Err(deno_error::JsErrorBox::generic(msg)),
+                Err(Err(e)) => {
+                    deps.push_failure(
+                        current_method.as_str(),
+                        e.to_string(),
+                        diting_net::classify_transport(&e),
+                        &current_url,
+                        &redirect_hops,
+                    );
+                    return Err(deno_error::JsErrorBox::generic(e.to_string()));
                 }
-                bytes.extend_from_slice(&chunk);
             }
-            bytes
         }
+    };
+    let encoded_body_size = wire_meta.encoded_body_size.unwrap_or(raw_bytes.len());
+    let resp_bytes: Vec<u8> = if is_compressed
+        && !raw_bytes.is_empty()
+        && current_method != diting_net::wire::Method::HEAD
+    {
+        match decompress_wire_body(&raw_bytes, &content_encoding, body_limit) {
+            Ok(dec) => dec,
+            Err(reason) => {
+                deps.push_failure(
+                    current_method.as_str(),
+                    reason.clone(),
+                    diting_net::NetFailure::Other,
+                    &current_url,
+                    &redirect_hops,
+                );
+                return Err(deno_error::JsErrorBox::generic(reason));
+            }
+        }
+    } else {
+        raw_bytes
     };
     // Chromium DevTools body policy (Chrome 152 verified, obscura #791): a
     // declared non-UTF-8 charset (GBK) decodes to text with base64Encoded=false;
@@ -1310,38 +1346,49 @@ pub(crate) async fn fetch_url_walk(
         .await;
     }
 
-    if manual_redirect_hit {
-        return Ok(FetchWalkOutcome {
-            json: serde_json::json!({
-                "status": 0,
-                "body": "",
-                "bodyBase64": "",
-                "url": current_url,
-                "final_url": current_url,
-                "redirected": false,
-                "redirect_chain": redirect_chain,
-                "headers": {},
-                "responseType": "opaqueredirect",
-                "corsTainted": response_is_cors_tainted,
-            })
-            .to_string(),
-            network: Some(network),
-        });
-    }
-
+    let empty_hdrs = HashMap::new();
+    let body_text = stored_text.unwrap_or_default();
+    let out_json = build_fetch_walk_json(&FetchWalkJsonInput {
+        status: if manual_redirect_hit { 0 } else { status },
+        status_text: if manual_redirect_hit {
+            Some("")
+        } else {
+            wire_meta.status_text.as_deref()
+        },
+        body: if manual_redirect_hit { "" } else { &body_text },
+        body_base64: if manual_redirect_hit {
+            ""
+        } else {
+            &resp_body_base64
+        },
+        url: if manual_redirect_hit {
+            &current_url
+        } else {
+            &url
+        },
+        final_url: &current_url,
+        redirected: !manual_redirect_hit && redirects_followed > 0,
+        redirect_chain: &redirect_chain,
+        headers: if manual_redirect_hit {
+            &empty_hdrs
+        } else {
+            &resp_headers
+        },
+        response_type: manual_redirect_hit.then_some("opaqueredirect"),
+        cors_tainted: response_is_cors_tainted,
+        next_hop_protocol: &wire_meta.next_hop_protocol,
+        from_cache,
+        encoded_body_size,
+        content_encoding: &content_encoding,
+        redirect_count: redirects_followed,
+        redirect_start_ms,
+        redirect_end_ms,
+        tao_passed,
+        is_opaque_no_cors,
+        server_timing: &server_timing,
+    });
     Ok(FetchWalkOutcome {
-        json: serde_json::json!({
-            "status": status,
-            "body": stored_text.unwrap_or_default(),
-            "bodyBase64": resp_body_base64,
-            "url": url,
-            "final_url": current_url,
-            "redirected": redirects_followed > 0,
-            "redirect_chain": redirect_chain,
-            "headers": resp_headers,
-            "corsTainted": response_is_cors_tainted,
-        })
-        .to_string(),
+        json: out_json,
         network: Some(network),
     })
 }

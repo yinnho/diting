@@ -75,6 +75,90 @@ pub use wreq_client::{
 };
 pub use wreq_client::{CLAIMED_CHROME_MAJOR, DEFAULT_TLS_FINGERPRINT};
 
+/// Per-response wire metadata captured directly from `diting_wire::Response`
+/// before body buffering/decompression, used by Fetch/XHR and Resource Timing.
+#[derive(Debug, Clone, Default)]
+pub struct WireResponseMeta {
+    /// Explicit wire status text (`Some("")` on HTTP/2 or empty H1 reason,
+    /// `Some("UNICORNSWIN")` on custom H1 reason, `None` when synthesized/cached).
+    pub status_text: Option<String>,
+    /// ALPN/HTTP protocol label (`"h2"`, `"http/1.1"`, `"http/1.0"`, `"h3"`, or `""`).
+    pub next_hop_protocol: String,
+    /// Lowercased wire `Content-Encoding` header (before decompression).
+    pub content_encoding: String,
+    /// Raw wire byte length before decompression, when known.
+    pub encoded_body_size: Option<usize>,
+}
+
+/// Map an HTTP `Version` to Resource Timing `nextHopProtocol`.
+pub fn extract_next_hop_protocol(version: diting_wire::Version) -> &'static str {
+    match version {
+        diting_wire::Version::HTTP_2 => "h2",
+        diting_wire::Version::HTTP_11 => "http/1.1",
+        diting_wire::Version::HTTP_10 => "http/1.0",
+        diting_wire::Version::HTTP_3 => "h3",
+        _ => "",
+    }
+}
+
+/// Extract the exact Fetch/XHR `statusText` from a wire response:
+/// - HTTP/2 and HTTP/3 have no reason phrase -> `""`
+/// - HTTP/1.x uses the wire `ReasonPhrase` extension (Latin-1 preserved verbatim,
+///   including an explicit empty reason phrase), falling back to the status
+///   code's canonical reason when wire matched canonical.
+pub fn extract_response_status_text(resp: &diting_wire::Response) -> String {
+    if resp.version() == diting_wire::Version::HTTP_2
+        || resp.version() == diting_wire::Version::HTTP_3
+    {
+        return String::new();
+    }
+    if let Some(rp) = resp
+        .extensions()
+        .get::<diting_wire_proto::ext::ReasonPhrase>()
+    {
+        return rp.as_ref().iter().map(|&b| char::from(b)).collect();
+    }
+    resp.status().canonical_reason().unwrap_or("").to_string()
+}
+
+/// Capture `WireResponseMeta` from a live `diting_wire::Response`.
+pub fn extract_wire_response_meta(resp: &diting_wire::Response) -> WireResponseMeta {
+    let content_encoding = resp
+        .headers()
+        .get_all(diting_wire::header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    WireResponseMeta {
+        status_text: Some(extract_response_status_text(resp)),
+        next_hop_protocol: extract_next_hop_protocol(resp.version()).to_string(),
+        content_encoding,
+        encoded_body_size: None,
+    }
+}
+
+/// Parse a (possibly comma-combined) `Content-Length` header value where
+/// identical duplicate lengths (e.g. `"5, 5"`) are valid per RFC 9110 §8.6.
+pub fn parse_content_length_all_str(val: &str) -> Option<usize> {
+    let mut parsed: Option<usize> = None;
+    for part in val.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n = trimmed.parse::<usize>().ok()?;
+        match parsed {
+            None => parsed = Some(n),
+            Some(prev) if prev == n => {}
+            Some(_) => return None,
+        }
+    }
+    parsed
+}
+
 /// DevTools `Fetch.enable` urlPattern glob: `*` matches zero or more
 /// characters anywhere in the pattern (Chrome also supports `?`, which real
 /// clients rarely use for routing). Multi-star patterns are matched as

@@ -3700,7 +3700,7 @@ fn computed_style_pseudo_element_face() {
             &mut rt,
             "getComputedStyle(document.getElementById('q'),'::fancy').getPropertyValue('content')"
         ),
-        "normal"
+        ""
     );
     // The pseudo generates no box: geometry reads 'auto' instead of the
     // host's bounding rect.
@@ -3711,14 +3711,21 @@ fn computed_style_pseudo_element_face() {
         ),
         "auto"
     );
-    // Junk arguments throw TypeError (CSSOM argument grammar: only the four
-    // legacy single-colon names and `::name` forms are valid). The eval
-    // harness swallows throws to null, so the probe catches in-script.
-    for junk in ["fancy", ":selection"] {
-        let expr = format!(
-            "(function(){{try{{getComputedStyle(document.getElementById('q'),'{}');return 'no-throw';}}catch(e){{return e instanceof TypeError?'TypeError':'other:'+e;}}}})()",
-            junk
-        );
-        assert_eq!(read(&mut rt, &expr), "TypeError", "junk arg {junk}");
-    }
+    // CSSOM §8.2: string pseudoElt never throws TypeError — non-colon strings
+    // are ignored (returning the element's style), while unknown/invalid colon
+    // pseudo-elements return an empty CSSStyleDeclaration.
+    assert_eq!(
+        read(
+            &mut rt,
+            "getComputedStyle(document.getElementById('q'),'fancy').display"
+        ),
+        "inline"
+    );
+    assert_eq!(
+        read(
+            &mut rt,
+            "String(getComputedStyle(document.getElementById('q'),':selection').length)"
+        ),
+        "0"
+    );
 }

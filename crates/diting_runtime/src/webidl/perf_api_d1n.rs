@@ -249,12 +249,25 @@ fn rust_resources<'s>(
     let mut out = Vec::new();
     let raw_s = {
         v8::tc_scope!(let tc, scope);
-        let cmd = v8_str(tc, "resource_timings");
-        let emp = v8_str(tc, "");
-        call_global(tc, global, "_domRaw", &[cmd.into(), emp.into(), emp.into()])
-            .filter(|v| v.boolean_value(tc))
-            .map(|v| v.to_rust_string_lossy(tc))
-            .unwrap_or_else(|| "[]".to_string())
+        let from_op = get_prop(tc, global, "_OPS")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|ops| {
+                get_prop(tc, ops, "op_resource_timings_json")
+                    .filter(|v| v.is_function())
+                    .and_then(|_| call_method(tc, ops, "op_resource_timings_json", &[]))
+            })
+            .filter(|v| v.is_string() && v.boolean_value(tc))
+            .map(|v| v.to_rust_string_lossy(tc));
+        if let Some(s) = from_op {
+            s
+        } else {
+            let cmd = v8_str(tc, "resource_timings");
+            let emp = v8_str(tc, "");
+            call_global(tc, global, "_domRaw", &[cmd.into(), emp.into(), emp.into()])
+                .filter(|v| v.boolean_value(tc))
+                .map(|v| v.to_rust_string_lossy(tc))
+                .unwrap_or_else(|| "[]".to_string())
+        }
     };
     let parsed = {
         v8::tc_scope!(let tc, scope);
@@ -275,49 +288,7 @@ fn rust_resources<'s>(
         else {
             continue;
         };
-        let rec = v8::Object::new(scope);
-        let name = get_prop(scope, r, "name")
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let nv = v8_str(scope, &name);
-        set_prop(scope, rec, "name", nv.into());
-        let start_n = get_prop(scope, r, "start")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
-        let st_v = v8::Number::new(scope, (start_n - to).max(0.0));
-        set_prop(scope, rec, "startTime", st_v.into());
-        let dur_n = get_prop(scope, r, "duration")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0)
-            .max(0.0);
-        let dv = v8::Number::new(scope, dur_n);
-        set_prop(scope, rec, "duration", dv.into());
-        let init = get_prop(scope, r, "initiatorType")
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "other".to_string());
-        let iv = v8_str(scope, &init);
-        set_prop(scope, rec, "initiatorType", iv.into());
-        let bsize = get_prop(scope, r, "bodySize")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
-        let bsv = v8::Number::new(scope, bsize);
-        set_prop(scope, rec, "transferSize", bsv.into());
-        set_prop(scope, rec, "encodedBodySize", bsv.into());
-        set_prop(scope, rec, "decodedBodySize", bsv.into());
-        let status = get_prop(scope, r, "status")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| !n.is_nan())
-            .unwrap_or(0.0);
-        let stsv = v8::Number::new(scope, status);
-        set_prop(scope, rec, "responseStatus", stsv.into());
-        let rb = get_prop(scope, r, "renderBlocking").is_some_and(|v| v.boolean_value(scope));
-        let rbv = v8::Boolean::new(scope, rb);
-        set_prop(scope, rec, "renderBlocking", rbv.into());
+        let rec = super::perf_rt_d2::build_rust_resource_rec(scope, r, to);
         if let Some(entry) = mint_resource(scope, global, st, rec) {
             out.push(entry);
         }
@@ -438,8 +409,8 @@ unsafe extern "C" fn cb_perf_buf_full_timer(info: *const FunctionCallbackInfo) {
             {
                 let ev_name = v8_str(tc, "resourcetimingbufferfull");
                 let init = v8::Object::new(tc);
-                let t = v8::Boolean::new(tc, true);
-                set_prop(tc, init, "bubbles", t.into());
+                let f = v8::Boolean::new(tc, false);
+                set_prop(tc, init, "bubbles", f.into());
                 if let Some(ev) = ev_ctor.new_instance(tc, &[ev_name.into(), init.into()]) {
                     let _ = call_method(tc, this, "dispatchEvent", &[ev.into()]);
                 }
@@ -1021,6 +992,7 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
         let k: Local<v8::Name> = v8_str(scope, "__diting_popups").into();
         let _ = global.define_property(scope, k, &desc);
     }
+    super::perf_rt_d2::install_perf_rt(scope, global);
 }
 
 fn priv_sym<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {

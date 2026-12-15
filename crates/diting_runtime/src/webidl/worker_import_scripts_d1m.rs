@@ -439,7 +439,11 @@ pub(super) unsafe extern "C" fn cb_import_scripts_call(info: *const FunctionCall
         } else if let Some(ev) =
             get_prop(scope, global, "eval").and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
-            if ev.call(scope, global.into(), &[text_v]).is_none() {
+            if crate::vm::with_internal_codegen_allowed(scope, |s| {
+                ev.call(s, global.into(), &[text_v])
+            })
+            .is_none()
+            {
                 return;
             }
         }

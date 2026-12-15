@@ -35,7 +35,7 @@ use entry::{
     deliver_batch, drive_side_es_modules_batch, eval_string_impl, execute_script_impl,
     module_error_to_eval, read_rejection_handler,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::rc::Rc;
@@ -159,6 +159,112 @@ struct RejectionState {
 }
 
 type RejectionSlot = Rc<RefCell<RejectionState>>;
+
+/// Isolate slot counter allowing internal engine shims (`script_prep_d1l`,
+/// `timer_belt_d1n`, `worker_*`) to invoke V8 `eval`/`Function` without
+/// tripping page CSP `'unsafe-eval'` or Trusted Types `'script'` blocks.
+type InternalCodegenBypass = Rc<Cell<u32>>;
+/// Isolate slot counter set by the `Function`/`AsyncFunction`/`GeneratorFunction`
+/// constructor wrapper when every argument is a `TrustedScript` (or 0 args).
+type TrustedFunctionArgs = Rc<Cell<u32>>;
+/// Isolate slot counter distinguishing `Function` constructor from `eval` inside
+/// V8's `ModifyCodeGenerationFromStringsCallback`.
+type InFunctionCtor = Rc<Cell<u32>>;
+
+struct CounterGuard(Option<Rc<Cell<u32>>>);
+
+impl Drop for CounterGuard {
+    fn drop(&mut self) {
+        if let Some(c) = &self.0 {
+            c.set(c.get().saturating_sub(1));
+        }
+    }
+}
+
+fn enter_counter<T: 'static>(
+    scope: &v8::Isolate,
+    extract: impl FnOnce(&T) -> Rc<Cell<u32>>,
+) -> CounterGuard {
+    let cell = scope.get_slot::<T>().map(extract);
+    if let Some(c) = &cell {
+        c.set(c.get().saturating_add(1));
+    }
+    CounterGuard(cell)
+}
+
+#[derive(Clone)]
+struct InternalCodegenBypassSlot(InternalCodegenBypass);
+#[derive(Clone)]
+struct TrustedFunctionArgsSlot(TrustedFunctionArgs);
+#[derive(Clone)]
+struct InFunctionCtorSlot(InFunctionCtor);
+
+pub(crate) fn with_internal_codegen_allowed<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+) -> R {
+    let _guard = enter_counter::<InternalCodegenBypassSlot>(scope, |s| s.0.clone());
+    f(scope)
+}
+
+pub(crate) fn with_trusted_function_args<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+) -> R {
+    let _guard = enter_counter::<TrustedFunctionArgsSlot>(scope, |s| s.0.clone());
+    f(scope)
+}
+
+pub(crate) fn with_in_function_ctor<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+) -> R {
+    let _guard = enter_counter::<InFunctionCtorSlot>(scope, |s| s.0.clone());
+    f(scope)
+}
+
+pub(crate) fn is_internal_codegen_bypass(scope: &v8::Isolate) -> bool {
+    scope
+        .get_slot::<InternalCodegenBypassSlot>()
+        .is_some_and(|s| s.0.get() > 0)
+}
+
+pub(crate) fn is_trusted_function_args(scope: &v8::Isolate) -> bool {
+    scope
+        .get_slot::<TrustedFunctionArgsSlot>()
+        .is_some_and(|s| s.0.get() > 0)
+}
+
+pub(crate) fn is_in_function_ctor(scope: &v8::Isolate) -> bool {
+    scope
+        .get_slot::<InFunctionCtorSlot>()
+        .is_some_and(|s| s.0.get() > 0)
+}
+
+fn modify_code_generation_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: v8::Local<'s, v8::Value>,
+    is_code_like: bool,
+) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
+    if is_internal_codegen_bypass(scope) {
+        return v8::ModifyCodeGenerationFromStringsResult {
+            codegen_allowed: true,
+            modified_source: None,
+        };
+    }
+    crate::webidl::trusted_types_d2::evaluate_codegen_from_strings(scope, source, is_code_like)
+}
+
+unsafe extern "C" fn allow_wasm_code_generation_callback(
+    context: v8::Local<v8::Context>,
+    source: v8::Local<v8::String>,
+) -> bool {
+    v8::callback_scope!(unsafe scope, context);
+    if is_internal_codegen_bypass(scope) {
+        return true;
+    }
+    crate::webidl::trusted_types_d2::evaluate_wasm_codegen(scope, source)
+}
 
 /// The raw V8 promise-reject callback (installed in [`Vm::build`]).
 ///
@@ -465,7 +571,17 @@ impl Vm {
         // Rejection tracking from the first JS on: the raw callback finds
         // its queue through this slot (deno installs both at JsRuntime init).
         isolate.set_slot::<RejectionSlot>(Rc::new(RefCell::new(RejectionState::default())));
+        isolate.set_slot::<InternalCodegenBypassSlot>(InternalCodegenBypassSlot(Rc::new(
+            Cell::new(0),
+        )));
+        isolate.set_slot::<TrustedFunctionArgsSlot>(TrustedFunctionArgsSlot(Rc::new(Cell::new(0))));
+        isolate.set_slot::<InFunctionCtorSlot>(InFunctionCtorSlot(Rc::new(Cell::new(0))));
         isolate.set_promise_reject_callback(promise_reject_callback);
+        if snapshot.is_some() {
+            isolate
+                .set_modify_code_generation_from_strings_callback(modify_code_generation_callback);
+            isolate.set_allow_wasm_code_generation_callback(allow_wasm_code_generation_callback);
+        }
 
         let context = {
             v8::scope!(let scope, &mut isolate);
@@ -473,6 +589,9 @@ impl Vm {
             // context — the dressed shell. On a fresh isolate it is a new
             // context the prelude dresses below.
             let context = v8::Context::new(scope, Default::default());
+            if snapshot.is_some() {
+                context.set_allow_generation_from_strings(false);
+            }
             v8::Global::new(scope, context)
         };
         if snapshot.is_none() {

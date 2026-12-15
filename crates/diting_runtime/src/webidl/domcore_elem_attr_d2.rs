@@ -38,16 +38,34 @@ pub(crate) fn get_element_attr_native<'s>(
     let ops = ops_obj(scope, global)?;
     let nid = nid_val(scope, this);
     let v = call_method(scope, ops, "op_get_attribute", &[nid, n_arg])?;
-    if v.is_null() {
+    let res = if v.is_null() {
         if let Some(ln) = call_global(scope, global, "_htmlAttrName", &[this.into(), n_arg])
             .filter(|x| !x.strict_equals(n_arg))
         {
-            if let Some(v2) = call_method(scope, ops, "op_get_attribute", &[nid, ln]) {
-                return Some(v2);
-            }
+            call_method(scope, ops, "op_get_attribute", &[nid, ln]).unwrap_or(v)
+        } else {
+            v
+        }
+    } else {
+        v
+    };
+    // HTML §2.6.9 cryptographic nonce hiding: connected elements hide their
+    // `nonce` content attribute (returning "") while preserving [[CryptographicNonce]].
+    if !res.is_null_or_undefined()
+        && n_arg
+            .to_string(scope)
+            .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("nonce"))
+    {
+        if super::trusted_types_d2::get_crypto_nonce_slot(scope, this).is_none()
+            && !res.to_rust_string_lossy(scope).is_empty()
+        {
+            super::trusted_types_d2::set_crypto_nonce_slot(scope, this, res);
+        }
+        if get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope)) {
+            return Some(v8::String::empty(scope).into());
         }
     }
-    Some(v)
+    Some(res)
 }
 
 pub(crate) fn has_element_attr_native(
@@ -179,9 +197,39 @@ pub(crate) fn set_element_attr_native(
     let Some((n_v, n_str)) = normalize_html_attr_name(scope, global, this, name_arg) else {
         return;
     };
-    let Some(val_s) = val_arg.to_string(scope) else {
-        return;
+    let val_s = if super::trusted_types_d2::is_skip_attr_tt_check() {
+        let Some(s) = val_arg.to_string(scope) else {
+            return;
+        };
+        s
+    } else {
+        let Some(s) = super::trusted_types_d2::check_element_attribute_tt(
+            scope, global, this, &n_str, None, val_arg,
+        ) else {
+            return;
+        };
+        s
     };
+    let mut dom_val_s = val_s;
+    if n_str == "nonce" {
+        super::trusted_types_d2::set_crypto_nonce_slot(scope, this, val_s.into());
+        if get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope)) {
+            dom_val_s = v8::String::empty(scope);
+        }
+    }
+    if n_str == "style" {
+        let style_s = val_s.to_rust_string_lossy(scope);
+        let _ = super::csp_report_d2::check_element_csp(scope, global, "style-attr", "", &style_s);
+    }
+    if n_str == "href"
+        && get_prop(scope, this, "tagName")
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(scope).eq_ignore_ascii_case("BASE"))
+        && get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
+    {
+        let href_s = val_s.to_rust_string_lossy(scope);
+        let _ = super::csp_report_d2::check_element_csp(scope, global, "base-uri", &href_s, "");
+    }
     let old_input_type = if n_str == "type" {
         normalized_input_type(scope, this)
     } else {
@@ -208,7 +256,7 @@ pub(crate) fn set_element_attr_native(
         scope,
         ops,
         "op_set_attribute",
-        &[nid, n_v.into(), val_s.into(), emp.into()],
+        &[nid, n_v.into(), dom_val_s.into(), emp.into()],
     ) else {
         return;
     };
@@ -341,16 +389,32 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
         return;
     };
     let qn_rust = n_s.to_rust_string_lossy(scope);
-    let Some(v_s) = args.get(2).to_string(scope) else {
-        return;
-    };
-    let Some((norm_ns, _, _)) =
+    let Some((norm_ns, _, local_name)) =
         super::dom_names::validate_and_extract_attr(scope, ns_opt, &qn_rust)
     else {
         return;
     };
     let ns_s = v8_str(scope, norm_ns.as_deref().unwrap_or(""));
     let global = scope.get_current_context().global(scope);
+    let local_lower = local_name.to_ascii_lowercase();
+    let v_s = if super::trusted_types_d2::is_skip_attr_tt_check() {
+        let Some(s) = args.get(2).to_string(scope) else {
+            return;
+        };
+        s
+    } else {
+        let Some(s) = super::trusted_types_d2::check_element_attribute_tt(
+            scope,
+            global,
+            this,
+            &local_lower,
+            norm_ns.as_deref(),
+            args.get(2),
+        ) else {
+            return;
+        };
+        s
+    };
     bump_mutation_epoch(scope, global);
     let Some(ops) = ops_obj(scope, global) else {
         return;
@@ -458,6 +522,13 @@ pub(crate) fn remove_element_attr_native(
                 scope, global, this, &old_t, &new_t,
             );
         }
+    }
+    if n_str == "nonce" {
+        super::trusted_types_d2::set_crypto_nonce_slot(
+            scope,
+            this,
+            v8::String::empty(scope).into(),
+        );
     }
     super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
 }

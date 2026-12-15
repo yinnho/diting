@@ -100,7 +100,18 @@ impl DomTree {
     /// path parks it in [`MatchCacheBox`] with the selector texts — and a
     /// changed rule list re-parses only the selectors it has not seen.
     pub(super) fn compile_rule_index(&self, rule_selectors: &[&str]) -> RuleIndex {
-        self.assemble_rule_index(rule_selectors.iter().map(|s| compile_rule(s)).collect())
+        self.assemble_rule_index(
+            rule_selectors
+                .iter()
+                .map(|s| {
+                    if let Some(rewritten) = super::selector_pseudo::rewrite_host_has_selector(s) {
+                        compile_rule(&rewritten)
+                    } else {
+                        compile_rule(s)
+                    }
+                })
+                .collect(),
+        )
     }
 
     /// Build the buckets and `:has` subject sets over per-rule compiled
@@ -134,6 +145,7 @@ impl DomTree {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (ri, rule) in rules.iter().enumerate() {
             let mut bucketed = false;
+            let mut has_unkeyed = rule.keys.is_empty();
             for key in &rule.keys {
                 match key {
                     Some(RuleKey::Id(id)) => {
@@ -161,10 +173,12 @@ impl DomTree {
                         by_tag.entry(tag.clone()).or_default().push(ri);
                         bucketed = true;
                     }
-                    None => {}
+                    None => {
+                        has_unkeyed = true;
+                    }
                 }
             }
-            if !bucketed {
+            if has_unkeyed || !bucketed {
                 unkeyed.push(ri);
             }
             let d = &rule.deps;
@@ -1167,7 +1181,14 @@ impl DomTree {
             .iter()
             .map(|sel| match old_pos.get(sel) {
                 Some(&i) => old.index.rules[i].clone(),
-                None => compile_rule(sel),
+                None => {
+                    if let Some(rewritten) = super::selector_pseudo::rewrite_host_has_selector(sel)
+                    {
+                        compile_rule(&rewritten)
+                    } else {
+                        compile_rule(sel)
+                    }
+                }
             })
             .collect();
         let index = self.assemble_rule_index(compiled);

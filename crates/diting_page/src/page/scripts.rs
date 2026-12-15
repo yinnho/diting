@@ -138,13 +138,15 @@ impl Page {
             nonce: Option<String>,
             integrity: Option<String>,
             crossorigin: Option<String>,
+            in_head: bool,
+            blocking_render: bool,
         }
 
         let all_scripts = match &self.js {
             Some(js) => {
                 let document_url = self.url_string();
                 js.with_dom(|dom| {
-                    let script_ids = dom.query_selector_all("script").unwrap_or_default();
+                    let script_ids = super::load::collect_script_nodes(dom);
                     // Walk the tree once tracking the <base href> in effect at
                     // each script's encounter position.
                     let mut bases_at_script = std::collections::HashMap::new();
@@ -182,7 +184,7 @@ impl Page {
 
                     for sid in script_ids {
                         if let Some(node) = dom.get_node(sid) {
-                            let src = node.get_attribute("src").map(|s| s.to_string());
+                            let src = super::load::script_external_url(&node);
                             let classified = diting_js::module_loader::classify_script_attributes(
                                 node.get_attribute("type"),
                                 node.get_attribute("language"),
@@ -215,6 +217,16 @@ impl Page {
                                 || src.is_some()
                                 || !inline_code.trim().is_empty()
                             {
+                                let in_head = dom.ancestors(sid).into_iter().any(|anc| {
+                                    dom.get_node(anc).is_some_and(|n| {
+                                        n.as_element().is_some_and(|e| e.local.as_str() == "head")
+                                    })
+                                });
+                                let blocking_render =
+                                    node.get_attribute("blocking").is_some_and(|b| {
+                                        b.split_ascii_whitespace()
+                                            .any(|t| t.eq_ignore_ascii_case("render"))
+                                    });
                                 scripts.push(ScriptInfo {
                                     src,
                                     inline: inline_code,
@@ -231,6 +243,8 @@ impl Page {
                                     crossorigin: node
                                         .get_attribute("crossorigin")
                                         .map(str::to_string),
+                                    in_head,
+                                    blocking_render,
                                 });
                             }
                         }
@@ -255,8 +269,7 @@ impl Page {
         let parser_order: Vec<u32> = match &self.js {
             Some(js) => js
                 .with_dom(|dom| {
-                    dom.query_selector_all("script")
-                        .unwrap_or_default()
+                    super::load::collect_script_nodes(dom)
                         .into_iter()
                         .map(|sid| sid.raw())
                         .collect::<Vec<u32>>()
@@ -527,6 +540,7 @@ impl Page {
         let mut intercept_ids: std::collections::HashMap<usize, String> =
             std::collections::HashMap::new();
         type FailedScriptRow = (String, String, diting_net::NetFailure, Option<String>);
+        let page_url_snap = self.url.clone();
         let decode_wave = |entries: Vec<super::preload::ClassicFetchEntry>,
                            fetched: &mut std::collections::HashMap<
             usize,
@@ -573,16 +587,25 @@ impl Page {
                     }
                     if let Some((start_ms, dur_ms)) = rt {
                         let s = all_to_execute.get(idx);
-                        script_timings.push(diting_js::ops::ResourceTimingRecord {
-                            name: url.clone(),
-                            initiator: "script",
-                            start_epoch_ms: start_ms,
-                            duration_ms: dur_ms,
-                            status: resp.status,
-                            body_size: resp.body.len(),
-                            render_blocking: !s
-                                .is_some_and(|s| s.src.is_some() && (s.is_defer || s.is_async)),
+                        let rb = s.is_some_and(|s| {
+                            s.blocking_render
+                                || (s.src.is_some()
+                                    && s.in_head
+                                    && s.kind == ScriptKind::Classic
+                                    && !s.is_defer
+                                    && !s.is_async)
                         });
+                        let is_cors = s.is_some_and(|s| s.crossorigin.is_some());
+                        script_timings.push(super::load::build_rt_record(
+                            &url,
+                            "script",
+                            &resp,
+                            start_ms,
+                            dur_ms,
+                            rb,
+                            page_url_snap.as_ref(),
+                            is_cors,
+                        ));
                     }
                     if pos + 1 == total_refs {
                         fetched.insert(idx, (url, code, resp));

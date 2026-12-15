@@ -822,7 +822,13 @@ unsafe extern "C" fn cb_worker_ctor(info: *const FunctionCallbackInfo) {
         scope.throw_exception(err);
         return;
     }
-    let Some(url_str) = args.get(0).to_string(scope) else {
+    let Some((url_str, _)) = super::trusted_types_d2::get_trusted_type_compliant_string(
+        scope,
+        global,
+        2,
+        args.get(0),
+        "Worker constructor",
+    ) else {
         return;
     };
     let opt_arg = (args.length() >= 2).then(|| args.get(1));

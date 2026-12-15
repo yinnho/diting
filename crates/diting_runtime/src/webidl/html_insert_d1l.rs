@@ -710,7 +710,10 @@ fn tt_kind_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> 
     v8::Private::for_api(scope, Some(k))
 }
 
-fn read_tt_kind(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<i32> {
+pub(crate) fn read_tt_kind(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<i32> {
     let kpriv = tt_kind_priv(scope);
     let v = obj.get_private(scope, kpriv)?;
     if !v.is_int32() {
@@ -719,7 +722,24 @@ fn read_tt_kind(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) ->
     v.int32_value(scope)
 }
 
-fn make_trusted_value<'s>(
+pub(crate) fn read_tt_val_v8_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Local<'s, v8::String> {
+    let vpriv = tt_val_priv(scope);
+    obj.get_private(scope, vpriv)
+        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .unwrap_or_else(|| v8::String::empty(scope))
+}
+
+pub(crate) fn read_tt_val_string(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> String {
+    read_tt_val_v8_str(scope, obj).to_rust_string_lossy(scope)
+}
+
+pub(crate) fn make_trusted_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     kind: i32,
@@ -842,7 +862,21 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
                 return;
             }
             13..=15 => {
-                // isHTML (13) / isScript (14) / isScriptURL (15)
+                // isHTML (13) / isScript (14) / isScriptURL (15): WebIDL requires 1 arg
+                let mname = match kind {
+                    13 => "isHTML",
+                    14 => "isScript",
+                    _ => "isScriptURL",
+                };
+                if args.length() < 1 {
+                    throw_type_error(
+                        scope,
+                        &format!(
+                            "Failed to execute '{mname}' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present."
+                        ),
+                    );
+                    return;
+                }
                 let want = kind - 13;
                 let ok = Local::<v8::Object>::try_from(args.get(0))
                     .ok()
@@ -860,31 +894,27 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
                     );
                     return;
                 }
-                let attr_ns_ok = args.length() < 4
-                    || args.get(3).is_undefined()
-                    || args.get(3).is_null()
-                    || args.get(3).to_rust_string_lossy(scope).is_empty();
-                let elem_ns_ok = args.length() < 3 || is_html_or_default_ns(scope, args.get(2));
-                if !elem_ns_ok || !attr_ns_ok {
-                    rv.set_null();
-                    return;
-                }
+                let elem_ns = if args.length() < 3 || args.get(2).is_null_or_undefined() {
+                    None
+                } else {
+                    Some(args.get(2).to_rust_string_lossy(scope))
+                };
+                let attr_ns = if args.length() < 4 || args.get(3).is_null_or_undefined() {
+                    None
+                } else {
+                    Some(args.get(3).to_rust_string_lossy(scope))
+                };
                 let tag = args.get(0).to_rust_string_lossy(scope).to_ascii_lowercase();
                 let attr = args.get(1).to_rust_string_lossy(scope).to_ascii_lowercase();
-                let ty = if attr.starts_with("on") {
-                    Some("TrustedScript")
-                } else if tag == "iframe" && attr == "srcdoc" {
-                    Some("TrustedHTML")
-                } else if (tag == "script" && attr == "src")
-                    || (tag == "embed" && attr == "src")
-                    || (tag == "object" && (attr == "data" || attr == "codebase"))
-                {
-                    Some("TrustedScriptURL")
-                } else {
-                    None
-                };
-                match ty {
-                    Some(s) => rv.set(v8_str(scope, s).into()),
+                match super::trusted_types_d2::tt_attr_expected_kind(
+                    &tag,
+                    &attr,
+                    elem_ns.as_deref(),
+                    attr_ns.as_deref(),
+                ) {
+                    Some(k) => {
+                        rv.set(v8_str(scope, super::trusted_types_d2::tt_type_name(k)).into())
+                    }
                     None => rv.set_null(),
                 }
                 return;
@@ -898,25 +928,21 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
                     );
                     return;
                 }
-                let elem_ns_ok = args.length() < 3 || is_html_or_default_ns(scope, args.get(2));
-                if !elem_ns_ok {
-                    rv.set_null();
-                    return;
-                }
+                let elem_ns = if args.length() < 3 || args.get(2).is_null_or_undefined() {
+                    None
+                } else {
+                    Some(args.get(2).to_rust_string_lossy(scope))
+                };
                 let tag = args.get(0).to_rust_string_lossy(scope).to_ascii_lowercase();
                 let prop = args.get(1).to_rust_string_lossy(scope);
-                let ty = match prop.as_str() {
-                    "innerHTML" | "outerHTML" => Some("TrustedHTML"),
-                    "srcdoc" if tag == "iframe" => Some("TrustedHTML"),
-                    "text" | "textContent" | "innerText" if tag == "script" => {
-                        Some("TrustedScript")
+                match super::trusted_types_d2::tt_prop_expected_kind(
+                    &tag,
+                    &prop,
+                    elem_ns.as_deref(),
+                ) {
+                    Some(k) => {
+                        rv.set(v8_str(scope, super::trusted_types_d2::tt_type_name(k)).into())
                     }
-                    "src" if tag == "script" || tag == "embed" => Some("TrustedScriptURL"),
-                    "data" | "codebase" if tag == "object" => Some("TrustedScriptURL"),
-                    _ => None,
-                };
-                match ty {
-                    Some(s) => rv.set(v8_str(scope, s).into()),
                     None => rv.set_null(),
                 }
                 return;
@@ -1369,4 +1395,6 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
             );
         }
     }
+    super::csp_report_d2::install_csp_report(scope, global);
+    super::trusted_types_sinks_d2::install_trusted_types_sinks(scope, global);
 }

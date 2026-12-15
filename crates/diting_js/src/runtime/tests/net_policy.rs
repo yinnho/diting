@@ -533,35 +533,35 @@ async fn same_origin_redirect_keeps_scripted_credentials() {
     let seen = requests.clone();
     std::thread::spawn(move || {
         use std::io::{Read, Write};
-        for _ in 0..3 {
+        for _ in 0..4 {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
             let mut buf = [0u8; 8192];
-            let _ = stream.read(&mut buf);
-            seen.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&buf).to_string());
-            let response = match seen.lock().unwrap().len() {
-                    1 => concat!(
-                        "HTTP/1.1 200 OK\r\n",
-                        "access-control-allow-origin: *\r\n",
-                        "access-control-allow-methods: GET\r\n",
-                        "access-control-allow-headers: authorization\r\n",
-                        "content-length: 0\r\nconnection: close\r\n\r\n",
-                    )
-                    .to_string(),
-                    // The 302 itself carries ACAO because a cors-tainted
-                    // request CORS-checks every response in the chain.
-                    2 => "HTTP/1.1 302 Found\r\naccess-control-allow-origin: *\r\nlocation: /data\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
-                    _ => {
-                        let body = b"done";
-                        format!(
-                            "HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                            body.len()
-                        ) + std::str::from_utf8(body).unwrap()
-                    }
-                };
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let is_options = req_text.starts_with("OPTIONS ");
+            seen.lock().unwrap().push(req_text);
+            let response = if is_options {
+                concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "access-control-allow-origin: *\r\n",
+                    "access-control-allow-methods: GET\r\n",
+                    "access-control-allow-headers: authorization\r\n",
+                    "content-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .to_string()
+            } else if seen.lock().unwrap().len() == 2 {
+                // The 302 itself carries ACAO because a cors-tainted
+                // request CORS-checks every response in the chain.
+                "HTTP/1.1 302 Found\r\naccess-control-allow-origin: *\r\nlocation: /data\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            } else {
+                let body = b"done";
+                format!(
+                    "HTTP/1.1 200 OK\r\naccess-control-allow-origin: *\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                ) + std::str::from_utf8(body).unwrap()
+            };
             stream.write_all(response.as_bytes()).unwrap();
             stream.flush().unwrap();
         }
@@ -602,12 +602,16 @@ async fn same_origin_redirect_keeps_scripted_credentials() {
     );
 
     let hops = requests.lock().unwrap();
-    assert_eq!(hops.len(), 3, "expected preflight + /hop + /data");
-    let data_hop = hops[2].to_ascii_lowercase();
+    assert_eq!(
+        hops.len(),
+        4,
+        "expected preflight(/hop) + GET /hop + preflight(/data) + GET /data"
+    );
+    let data_hop = hops[3].to_ascii_lowercase();
     assert!(
         data_hop.starts_with("get /data"),
-        "third hop must be the redirected GET, got: {}",
-        hops[2].lines().next().unwrap_or("")
+        "fourth hop must be the redirected GET, got: {}",
+        hops[3].lines().next().unwrap_or("")
     );
     assert!(
         data_hop.contains("authorization: bearer token123"),

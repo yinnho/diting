@@ -713,16 +713,15 @@ unsafe extern "C" fn cb_ws_open_kick(info: *const FunctionCallbackInfo) {
     let kv = v8_str(scope, "connect");
     let ev = v8_str(scope, "");
     if !skip_ws_doc_csp {
-        let url_s = url.to_rust_string_lossy(scope);
-        super::worker_csp_d1m::report_doc_csp_report_only(scope, global, ops, "connect", &url_s);
-        if call_method(
+        let allowed = call_method(
             scope,
             ops,
             "op_csp_allows_url",
             &[kv.into(), url, ev.into()],
         )
-        .is_some_and(|v| !v.boolean_value(scope))
-        {
+        .is_none_or(|v| v.boolean_value(scope));
+        super::csp_report_d2::flush_csp_violations(scope, global);
+        if !allowed {
             ws_fail(
                 scope,
                 global,

@@ -186,6 +186,7 @@ impl RuleDeps {
                 | PseudoClass::FocusWithin
                 | PseudoClass::Target
                 | PseudoClass::PopoverOpen
+                | PseudoClass::Modal
                 | PseudoClass::ToolFormActive
                 | PseudoClass::ToolSubmitActive
                 | PseudoClass::Defined
@@ -233,6 +234,11 @@ impl RuleDeps {
                     self.wild = true;
                     self.zone_unsafe = true;
                     self.add_list(list, Side::Descendant);
+                }
+                PseudoClass::HostHas(_) => {
+                    self.structural = true;
+                    self.wild = true;
+                    self.zone_unsafe = true;
                 }
             },
             Component::Scope

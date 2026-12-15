@@ -633,9 +633,10 @@ fn get_or_create_iframe_scope_proxy<'s>(
                 v8_str(scope, "et").into(),
                 v8_str(scope, src).into(),
             ];
-            let f = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+            let f = crate::vm::with_internal_codegen_allowed(scope, |s| {
+                fc.new_instance(s, &params)
+                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            })?;
             install_hidden_val(scope, global, "__diting_mkIframeScopeProxy", f.into());
             f
         }
@@ -949,9 +950,10 @@ pub(super) fn eval_code_in_iframe_window<'s>(
                 )
                 .into(),
             ];
-            let h = fc
-                .new_instance(scope, &params)
-                .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())?;
+            let h = crate::vm::with_internal_codegen_allowed(scope, |s| {
+                fc.new_instance(s, &params)
+                    .and_then(|o| Local::<v8::Function>::try_from(Local::<v8::Value>::from(o)).ok())
+            })?;
             install_hidden_val(scope, global, "__diting_iframeEvalHelper", h.into());
             h
         }

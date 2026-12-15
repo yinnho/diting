@@ -11,9 +11,7 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::worker_classic_d1m::{dispatch_outer_worker_error, extract_data_url_mime};
-use super::worker_csp_d1m::{
-    check_doc_worker_csp, check_worker_csp_rust, report_doc_csp_report_only,
-};
+use super::worker_csp_d1m::{check_doc_worker_csp, check_worker_csp_rust};
 use super::worker_d1m::{call_method, fire_worker_bootstrap_error};
 use super::worker_module_d1m::is_worker_js_mime;
 use super::worker_net_d1m::{close_worker_owned_ports, terminate_child_workers};
@@ -210,11 +208,6 @@ pub(super) fn try_construct_threaded_worker(
         return false;
     };
 
-    if let Some(ops) =
-        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        report_doc_csp_report_only(scope, global, ops, "worker", resolved_url);
-    }
     let csp_allowed = check_doc_worker_csp(scope, global, resolved_url)
         && check_worker_csp_rust(scope, global, "worker", resolved_url);
 

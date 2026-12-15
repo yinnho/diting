@@ -220,6 +220,14 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::webmcp_api::webmcp_external_refs());
     refs.extend(super::live_collections::live_collections_external_refs());
     refs.extend(super::geometry_utils_d2::geometry_utils_external_refs());
+    refs.extend(super::csp_report_d2::csp_report_d2_external_refs());
+    refs.extend(super::trusted_types_sinks_d2::trusted_types_sinks_d2_external_refs());
+    refs.extend(super::perf_rt_d2::perf_rt_d2_external_refs());
+    refs.extend(super::domcore_move_before_d2::domcore_move_before_external_refs());
+    refs.extend(super::collections_static_nl::collections_static_nl_external_refs());
+    refs.extend(super::range_mut_d1n::range_mut_d1n_external_refs());
+    refs.extend(super::html_controls_label_d1n::html_controls_label_d1n_external_refs());
+    refs.extend(super::forms_act_d1i::forms_act_reset_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

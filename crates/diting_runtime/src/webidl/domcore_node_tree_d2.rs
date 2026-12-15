@@ -9,6 +9,11 @@
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
+pub(crate) use super::domcore_move_before_d2::perform_atomic_move_before;
+use super::domcore_move_before_d2::{
+    is_host_including_inclusive_ancestor, notify_frag_insert, opt_dom_node_arg,
+    pre_remove_for_move_or_insert, req_dom_node_arg, validate_fragment_for_doc,
+};
 use super::domcore_node_d2::{
     dom_checked, has_proto_fast, is_native_shadow_root, nid_val, ops_obj, sr_slot_arr, wrap_node,
 };
@@ -130,10 +135,27 @@ pub(crate) fn check_pre_insert_valid(
     is_replace: bool,
     mth: &str,
 ) -> bool {
+    // Step 2: Host-including inclusive ancestor check (BEFORE NotFoundError step 3!).
+    if is_host_including_inclusive_ancestor(scope, parent, node) {
+        svg_throw_dom(
+            scope,
+            &format!(
+                "Failed to execute '{mth}' on 'Node': The new child element contains the parent."
+            ),
+            "HierarchyRequestError",
+        );
+        return false;
+    }
+    // Step 3: If child is non-null and its parent is not parent -> NotFoundError.
+    if let Some(ch) = child_opt {
+        if !check_is_child(scope, global, parent, ch, mth) {
+            return false;
+        }
+    }
     let nt = get_prop(scope, node, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    // Reject Document (9), Attr (2), ShadowRoot, or unknown node types.
+    // Step 4: Reject Document (9), Attr (2), ShadowRoot, or unknown node types.
     if !matches!(nt, 1 | 3 | 4 | 7 | 8 | 10 | 11)
         || (nt == 11 && is_native_shadow_root(scope, global, node.into()))
     {
@@ -145,36 +167,6 @@ pub(crate) fn check_pre_insert_valid(
             "HierarchyRequestError",
         );
         return false;
-    }
-    // Host-including inclusive ancestor check: node cannot equal or contain parent.
-    if node.strict_equals(parent.into()) {
-        svg_throw_dom(
-            scope,
-            &format!(
-                "Failed to execute '{mth}' on 'Node': The new child element contains the parent."
-            ),
-            "HierarchyRequestError",
-        );
-        return false;
-    }
-    if matches!(nt, 1 | 11) {
-        let nnid = nid_val(scope, node);
-        let pnid = nid_val(scope, parent);
-        if nnid.is_int32() && pnid.is_int32() {
-            if let Some(res) = dom_checked(scope, global, "contains", nnid, Some(pnid)) {
-                if res
-                    .to_string(scope)
-                    .is_some_and(|s| s.to_rust_string_lossy(scope) == "true")
-                {
-                    svg_throw_dom(
-                        scope,
-                        &format!("Failed to execute '{mth}' on 'Node': The new child element contains the parent."),
-                        "HierarchyRequestError",
-                    );
-                    return false;
-                }
-            }
-        }
     }
     if parent_is_elem {
         if nt == 10 {
@@ -210,12 +202,20 @@ pub(crate) fn check_pre_insert_valid(
         );
         return false;
     }
+    if nt == 11 {
+        let kids = get_prop(scope, node, "childNodes")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .map(|cn| collect_array_like(scope, cn))
+            .unwrap_or_default();
+        return validate_fragment_for_doc(scope, parent, &kids, child_opt, is_replace, mth);
+    }
     if nt == 1 || nt == 10 {
         let kids = get_prop(scope, parent, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))
             .unwrap_or_default();
         let ref_pos = child_opt.and_then(|ch| kids.iter().position(|k| k.strict_equals(ch.into())));
+        let allow_same = mth == "moveBefore";
         if nt == 1 {
             for (idx, k) in kids.iter().enumerate() {
                 if is_replace && ref_pos == Some(idx) {
@@ -224,7 +224,7 @@ pub(crate) fn check_pre_insert_valid(
                 let kt = get_prop(scope, *k, "nodeType")
                     .and_then(|v| v.int32_value(scope))
                     .unwrap_or(0);
-                if kt == 1 && !k.strict_equals(node.into()) {
+                if kt == 1 && (!allow_same || !k.strict_equals(node.into())) {
                     svg_throw_dom(
                         scope,
                         &format!("Failed to execute '{mth}' on 'Node': Only one element on document allowed."),
@@ -254,7 +254,7 @@ pub(crate) fn check_pre_insert_valid(
                 let kt = get_prop(scope, *k, "nodeType")
                     .and_then(|v| v.int32_value(scope))
                     .unwrap_or(0);
-                if kt == 10 && !k.strict_equals(node.into()) {
+                if kt == 10 && (!allow_same || !k.strict_equals(node.into())) {
                     svg_throw_dom(
                         scope,
                         &format!("Failed to execute '{mth}' on 'Node': Only one doctype on document allowed."),
@@ -282,311 +282,10 @@ pub(crate) fn check_pre_insert_valid(
     true
 }
 
-fn notify_frag_insert(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    parent: Local<'_, v8::Object>,
-    kids: &[Local<'_, v8::Object>],
-) {
-    if kids.is_empty()
-        || !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope))
-    {
-        return;
-    }
-    let added = v8::Array::new(scope, kids.len() as i32);
-    for (i, k) in kids.iter().enumerate() {
-        let kn = nid_val(scope, *k);
-        added.set_index(scope, i as u32, kn);
-    }
-    let empty = v8::Array::new(scope, 0);
-    let nl: Local<v8::Value> = v8::null(scope).into();
-    let prev_nid = get_prop(scope, kids[0], "previousSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| nid_val(scope, o))
-        .unwrap_or(nl);
-    let next_nid = get_prop(scope, kids[kids.len() - 1], "nextSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| nid_val(scope, o))
-        .unwrap_or(nl);
-    let cl = v8_str(scope, "childList");
-    let pnid = nid_val(scope, parent);
-    let _ = call_global(
-        scope,
-        global,
-        "__notifyMutation",
-        &[
-            cl.into(),
-            pnid,
-            added.into(),
-            empty.into(),
-            nl,
-            nl,
-            prev_nid,
-            next_nid,
-        ],
-    );
-}
-
 fn is_iframe_doc_obj(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> bool {
     !nid_val(scope, obj).is_number()
         && get_prop(scope, obj, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9)
         && get_prop(scope, obj, "_iframeEl").is_some_and(|v| !v.is_undefined())
-}
-
-fn validate_fragment_for_doc(
-    scope: &mut v8::PinScope<'_, '_>,
-    parent: Local<'_, v8::Object>,
-    kids: &[Local<'_, v8::Object>],
-    mth: &str,
-) -> bool {
-    if get_prop(scope, parent, "nodeType").and_then(|v| v.int32_value(scope)) != Some(9) {
-        return true;
-    }
-    let mut frag_elems = 0usize;
-    let mut frag_dts = 0usize;
-    let mut saw_elem = false;
-    for &k in kids {
-        let kt = get_prop(scope, k, "nodeType")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        if kt == 1 {
-            frag_elems += 1;
-            saw_elem = true;
-        } else if kt == 10 {
-            frag_dts += 1;
-            if saw_elem {
-                svg_throw_dom(
-                    scope,
-                    &format!(
-                        "Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."
-                    ),
-                    "HierarchyRequestError",
-                );
-                return false;
-            }
-        }
-    }
-    if frag_elems > 1 || frag_dts > 1 {
-        svg_throw_dom(
-            scope,
-            &format!(
-                "Failed to execute '{mth}' on 'Node': Only one element or doctype on document allowed."
-            ),
-            "HierarchyRequestError",
-        );
-        return false;
-    }
-    true
-}
-
-fn pre_remove_for_move_or_insert(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    this: Local<'_, v8::Object>,
-    c: Local<'_, v8::Object>,
-    cnid: Local<'_, v8::Value>,
-    ref_o: Option<Local<'_, v8::Object>>,
-) {
-    if !super::selection_text_d1n::has_live_ranges(scope, global) {
-        return;
-    }
-    let old_p_opt = if cnid.is_int32() {
-        ops_obj(scope, global)
-            .and_then(|ops| call_method(scope, ops, "op_parent_node", &[cnid]))
-            .and_then(|v| v.int32_value(scope))
-            .filter(|&pid| pid >= 0)
-            .and_then(|pid| {
-                let pv = v8::Integer::new(scope, pid);
-                Local::<v8::Object>::try_from(wrap_node(scope, global, pv.into())).ok()
-            })
-    } else {
-        get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    };
-    let this_has_ranges = ref_o.is_some()
-        && super::domcore_node_d2::nid_i32(scope, this).is_some_and(|pid| {
-            super::selection_text_d1n::has_live_ranges_for_nid(scope, global, pid)
-        });
-    if old_p_opt.is_none() && !this_has_ranges {
-        return;
-    }
-    let mut ins_idx = if this_has_ranges {
-        ref_o.map_or(0, |ro| super::range_d1n::rng_node_index(scope, global, ro))
-    } else {
-        0
-    };
-    if let Some(old_p) = old_p_opt {
-        let old_idx = super::range_d1n::rng_node_index(scope, global, c);
-        super::selection_text_d1n::adjust_ranges_for_pre_remove(
-            scope,
-            global,
-            old_p,
-            c,
-            Some(old_idx),
-        );
-        if this_has_ranges && old_p.strict_equals(this.into()) && old_idx < ins_idx {
-            ins_idx -= 1;
-        }
-    }
-    if this_has_ranges {
-        super::selection_text_d1n::adjust_ranges_for_insert(scope, global, this, ins_idx, 1);
-    }
-}
-
-fn invoke_custom_element_move_reactions(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    root: Local<'_, v8::Object>,
-) {
-    let has_ce = get_prop(scope, global, "customElements")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|ce| get_prop(scope, ce, "_registry"))
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        .is_some_and(|m| m.size() > 0);
-    if !has_ce {
-        return;
-    }
-    let mut stack = vec![root];
-    let mut visited = 0usize;
-    while let Some(el) = stack.pop() {
-        visited += 1;
-        if visited > 16_384 {
-            break;
-        }
-        if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
-            let is_custom = get_prop(scope, el, "localName")
-                .filter(|v| v.is_string())
-                .is_some_and(|v| v.to_rust_string_lossy(scope).contains('-'))
-                || get_prop(scope, el, "connectedMoveCallback").is_some_and(|v| v.is_function());
-            if is_custom {
-                if let Some(f) = get_prop(scope, el, "connectedMoveCallback")
-                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                {
-                    v8::tc_scope!(let tc, scope);
-                    let _ = f.call(tc, el.into(), &[]);
-                } else {
-                    if let Some(f) = get_prop(scope, el, "disconnectedCallback")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
-                        v8::tc_scope!(let tc, scope);
-                        let _ = f.call(tc, el.into(), &[]);
-                    }
-                    if let Some(f) = get_prop(scope, el, "connectedCallback")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                    {
-                        v8::tc_scope!(let tc, scope);
-                        let _ = f.call(tc, el.into(), &[]);
-                    }
-                }
-            }
-        }
-        if let Some(ch) =
-            get_prop(scope, el, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let kids = collect_array_like(scope, ch);
-            for k in kids.into_iter().rev() {
-                stack.push(k);
-            }
-        }
-    }
-}
-
-pub(crate) fn perform_atomic_move_before<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    parent: Local<'_, v8::Object>,
-    node: Local<'_, v8::Object>,
-    mut ref_opt: Option<Local<'s, v8::Object>>,
-) -> bool {
-    if ref_opt.is_some_and(|r| r.strict_equals(node.into())) {
-        ref_opt = get_prop(scope, node, "nextSibling")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    }
-    let was_connected =
-        get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope));
-    let old_parent =
-        get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let nl: Local<v8::Value> = v8::null(scope).into();
-    let old_prev = get_prop(scope, node, "previousSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| nid_val(scope, o))
-        .unwrap_or(nl);
-    let old_next = get_prop(scope, node, "nextSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| nid_val(scope, o))
-        .unwrap_or(nl);
-    super::treewalker_api::pre_remove_node_iterators(scope, global, node);
-    let nnid = nid_val(scope, node);
-    pre_remove_for_move_or_insert(scope, global, parent, node, nnid, ref_opt);
-    let hint = nnid.int32_value(scope).map(|id| (id, node));
-    let scan_v = if let Some(ref_o) = ref_opt {
-        let rnid = nid_val(scope, ref_o);
-        super::dom_tokens_life_d1g::run_scan_op(scope, global, 1, nnid, rnid, true, hint)
-    } else {
-        let pnid = nid_val(scope, parent);
-        super::dom_tokens_life_d1g::run_scan_op(scope, global, 0, pnid, nnid, true, hint)
-    };
-    let Some(sv) = scan_v else {
-        return false;
-    };
-    if let Ok(sc) = Local::<v8::Object>::try_from(sv) {
-        if let Some(nd) = get_prop(scope, sc, "nd") {
-            let _ = call_global(scope, global, "_namedDelta", &[nd]);
-        }
-    }
-    if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
-        let cl = v8_str(scope, "childList");
-        let empty = v8::Array::new(scope, 0);
-        let one = v8::Array::new(scope, 1);
-        one.set_index(scope, 0, nnid);
-        if let Some(op) = old_parent {
-            let opn = nid_val(scope, op);
-            let _ = call_global(
-                scope,
-                global,
-                "__notifyMutation",
-                &[
-                    cl.into(),
-                    opn,
-                    empty.into(),
-                    one.into(),
-                    nl,
-                    nl,
-                    old_prev,
-                    old_next,
-                ],
-            );
-        }
-        let new_prev = get_prop(scope, node, "previousSibling")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .map(|o| nid_val(scope, o))
-            .unwrap_or(nl);
-        let new_next = get_prop(scope, node, "nextSibling")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .map(|o| nid_val(scope, o))
-            .unwrap_or(nl);
-        let pnid = nid_val(scope, parent);
-        let _ = call_global(
-            scope,
-            global,
-            "__notifyMutation",
-            &[
-                cl.into(),
-                pnid,
-                one.into(),
-                empty.into(),
-                nl,
-                nl,
-                new_prev,
-                new_next,
-            ],
-        );
-    }
-    super::face_d1q::sync_face_after_dom_mutation(scope, global, node.into());
-    if was_connected && get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope))
-    {
-        invoke_custom_element_move_reactions(scope, global, node);
-    }
-    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -648,18 +347,13 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let c_v = args.get(0);
-    if !c_v.boolean_value(scope) {
-        rv.set(c_v);
-        return;
-    }
-    let Ok(c) = Local::<v8::Object>::try_from(c_v) else {
-        rv.set(c_v);
+    let global = scope.get_current_context().global(scope);
+    let Some(c) = req_dom_node_arg(scope, global, &args, 0, "Node", "appendChild") else {
         return;
     };
+    let c_v: Local<v8::Value> = c.into();
     let this = args.this();
     let batch = args.get(1);
-    let global = scope.get_current_context().global(scope);
     let sr_arr = sr_slot_arr(scope, global);
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
@@ -669,6 +363,18 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
         return;
     }
     if is_iframe_doc_obj(scope, this) {
+        if !check_pre_insert_valid(
+            scope,
+            global,
+            this,
+            c,
+            None,
+            this_is_elem,
+            false,
+            "appendChild",
+        ) {
+            return;
+        }
         let ct = get_prop(scope, c, "nodeType")
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
@@ -722,13 +428,22 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
     let pnid = nid_val(scope, this);
     let c_is_elem = ep.is_some_and(|p| has_proto_fast(scope, c, p));
     if is_unwrappable_fragment(scope, global, c, c_is_elem) {
+        if !check_pre_insert_valid(
+            scope,
+            global,
+            this,
+            c,
+            None,
+            this_is_elem,
+            false,
+            "appendChild",
+        ) {
+            return;
+        }
         let kids = get_prop(scope, c, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))
             .unwrap_or_default();
-        if !validate_fragment_for_doc(scope, this, &kids, "appendChild") {
-            return;
-        }
         for &k in &kids {
             if !check_pre_insert_valid(
                 scope,
@@ -787,16 +502,11 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let c_v = args.get(0);
-    if !c_v.boolean_value(scope) {
-        rv.set(c_v);
-        return;
-    }
-    let Ok(c) = Local::<v8::Object>::try_from(c_v) else {
-        rv.set(c_v);
+    let global = scope.get_current_context().global(scope);
+    let Some(c) = req_dom_node_arg(scope, global, &args, 0, "Node", "removeChild") else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
+    let c_v: Local<v8::Value> = c.into();
     let this = args.this();
     if is_iframe_doc_obj(scope, this) {
         let nl: Local<v8::Value> = v8::null(scope).into();
@@ -906,21 +616,16 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let new_v = args.get(0);
-    let old_v = args.get(1);
-    if !old_v.boolean_value(scope) || !new_v.boolean_value(scope) {
-        rv.set(old_v);
-        return;
-    }
-    let (Ok(new_c), Ok(old_c)) = (
-        Local::<v8::Object>::try_from(new_v),
-        Local::<v8::Object>::try_from(old_v),
-    ) else {
-        rv.set(old_v);
+    let global = scope.get_current_context().global(scope);
+    let Some(new_c) = req_dom_node_arg(scope, global, &args, 0, "Node", "replaceChild") else {
         return;
     };
+    let Some(old_c) = req_dom_node_arg(scope, global, &args, 1, "Node", "replaceChild") else {
+        return;
+    };
+    let new_v: Local<v8::Value> = new_c.into();
+    let old_v: Local<v8::Value> = old_c.into();
     let this = args.this();
-    let global = scope.get_current_context().global(scope);
     let sr_arr = sr_slot_arr(scope, global);
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
@@ -929,22 +634,19 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
     if !check_can_have_children(scope, this, this_is_elem, "replaceChild") {
         return;
     }
-    if !check_is_child(scope, global, this, old_c, "replaceChild") {
+    if !check_pre_insert_valid(
+        scope,
+        global,
+        this,
+        new_c,
+        Some(old_c),
+        this_is_elem,
+        true,
+        "replaceChild",
+    ) {
         return;
     }
     if new_c.strict_equals(old_c.into()) {
-        if !check_pre_insert_valid(
-            scope,
-            global,
-            this,
-            new_c,
-            Some(old_c),
-            this_is_elem,
-            true,
-            "replaceChild",
-        ) {
-            return;
-        }
         super::treewalker_api::pre_remove_node_iterators(scope, global, old_c);
         if super::selection_text_d1n::has_live_ranges(scope, global) {
             let idx = super::range_d1n::rng_node_index(scope, global, old_c);
@@ -966,27 +668,19 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))
             .unwrap_or_default();
-        for k in kids {
-            if call_method(scope, this, "insertBefore", &[k.into(), old_v]).is_none() {
-                return;
-            }
-        }
+        let ref_after = get_prop(scope, old_c, "nextSibling")
+            .filter(|v| v.is_object() && !v.is_null())
+            .unwrap_or_else(|| v8::null(scope).into());
+        // Remove old_c first so Document root replacement with a fragment succeeds.
         if call_method(scope, this, "removeChild", &[old_v]).is_none() {
             return;
         }
+        for k in kids {
+            if call_method(scope, this, "insertBefore", &[k.into(), ref_after]).is_none() {
+                return;
+            }
+        }
         rv.set(old_v);
-        return;
-    }
-    if !check_pre_insert_valid(
-        scope,
-        global,
-        this,
-        new_c,
-        Some(old_c),
-        this_is_elem,
-        true,
-        "replaceChild",
-    ) {
         return;
     }
     let nnid = nid_val(scope, new_c);
@@ -1102,28 +796,17 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let n_v = args.get(0);
-    if !n_v.boolean_value(scope) {
-        rv.set(n_v);
-        return;
-    }
-    let ref_v = args.get(1);
-    let batch = args.get(2);
-    let this = args.this();
-    if !ref_v.boolean_value(scope) {
-        if call_method(scope, this, "appendChild", &[n_v, batch]).is_some() {
-            rv.set(n_v);
-        }
-        return;
-    }
-    let (Ok(n_o), Ok(ref_o)) = (
-        Local::<v8::Object>::try_from(n_v),
-        Local::<v8::Object>::try_from(ref_v),
-    ) else {
-        rv.set(n_v);
+    let global = scope.get_current_context().global(scope);
+    let Some(n_o) = req_dom_node_arg(scope, global, &args, 0, "Node", "insertBefore") else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
+    let Ok(ref_opt) = opt_dom_node_arg(scope, global, &args, 1, "Node", "insertBefore", true)
+    else {
+        return;
+    };
+    let n_v: Local<v8::Value> = n_o.into();
+    let batch = args.get(2);
+    let this = args.this();
     let sr_arr = sr_slot_arr(scope, global);
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
@@ -1132,18 +815,36 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
     if !check_can_have_children(scope, this, this_is_elem, "insertBefore") {
         return;
     }
-    if !check_is_child(scope, global, this, ref_o, "insertBefore") {
+    if !check_pre_insert_valid(
+        scope,
+        global,
+        this,
+        n_o,
+        ref_opt,
+        this_is_elem,
+        false,
+        "insertBefore",
+    ) {
         return;
     }
+    let ref_eff = match ref_opt {
+        Some(ref_o) if n_o.strict_equals(ref_o.into()) => {
+            get_prop(scope, n_o, "nextSibling").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        }
+        other => other,
+    };
+    let Some(ref_o) = ref_eff else {
+        if call_method(scope, this, "appendChild", &[n_v, batch]).is_some() {
+            rv.set(n_v);
+        }
+        return;
+    };
     let n_is_elem = ep.is_some_and(|p| has_proto_fast(scope, n_o, p));
     if is_unwrappable_fragment(scope, global, n_o, n_is_elem) {
         let kids = get_prop(scope, n_o, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))
             .unwrap_or_default();
-        if !validate_fragment_for_doc(scope, this, &kids, "insertBefore") {
-            return;
-        }
         for &k in &kids {
             if !check_pre_insert_valid(
                 scope,
@@ -1178,18 +879,6 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
             post_insert_scan_reactions_ex(scope, global, sr_arr, k_v, scan_v, k_is_elem);
         }
         rv.set(n_v);
-        return;
-    }
-    if !check_pre_insert_valid(
-        scope,
-        global,
-        this,
-        n_o,
-        Some(ref_o),
-        this_is_elem,
-        false,
-        "insertBefore",
-    ) {
         return;
     }
     let nnid = nid_val(scope, n_o);
@@ -1254,16 +943,19 @@ pub(super) unsafe extern "C" fn cb_node_contains(info: *const FunctionCallbackIn
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let o_v = args.get(0);
+    let global = scope.get_current_context().global(scope);
+    let Ok(o_opt) = opt_dom_node_arg(scope, global, &args, 0, "Node", "contains", false) else {
+        return;
+    };
+    let Some(o) = o_opt else {
+        rv.set_bool(false);
+        return;
+    };
+    let o_v: Local<v8::Value> = o.into();
     if o_v.strict_equals(this.into()) {
         rv.set_bool(true);
         return;
     }
-    let Ok(o) = Local::<v8::Object>::try_from(o_v) else {
-        rv.set_bool(false);
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
     if is_iframe_doc_obj(scope, this) {
         if get_prop(scope, this, "_doctype").is_some_and(|d| d.strict_equals(o_v)) {
             rv.set_bool(true);
@@ -1403,11 +1095,12 @@ pub(super) unsafe extern "C" fn cb_node_compare_doc_pos(info: *const FunctionCal
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let other_v = args.get(0);
-    let Ok(other) = Local::<v8::Object>::try_from(other_v) else {
-        rv.set(v8::Integer::new(scope, 0).into());
+    let global = scope.get_current_context().global(scope);
+    let Some(other) = req_dom_node_arg(scope, global, &args, 0, "Node", "compareDocumentPosition")
+    else {
         return;
     };
+    let other_v: Local<v8::Value> = other.into();
     let this = args.this();
     let n1 = nid_val(scope, this);
     let n2 = nid_val(scope, other);
@@ -1415,7 +1108,6 @@ pub(super) unsafe extern "C" fn cb_node_compare_doc_pos(info: *const FunctionCal
         rv.set(v8::Integer::new(scope, 0).into());
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let Some(r1_v) = dom_checked(scope, global, "node_root", n1, None) else {
         return;
     };

@@ -427,7 +427,10 @@ unsafe extern "C" fn cb_tb_str_eval(info: *const FunctionCallbackInfo) {
     if let Some(ev) =
         get_prop(scope, global, "eval").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        let _ = ev.call(scope, global.into(), &[args.data()]);
+        let code = args.data();
+        crate::vm::with_internal_codegen_allowed(scope, |s| {
+            let _ = ev.call(s, global.into(), &[code]);
+        });
     }
 }
 
@@ -602,18 +605,36 @@ unsafe extern "C" fn cb_tb_timer_api(info: *const FunctionCallbackInfo) {
     match op {
         0 | 2 => {
             let fn_arg = args.get(0);
-            let handler: Option<Local<v8::Function>> =
-                if let Ok(f) = Local::<v8::Function>::try_from(fn_arg) {
-                    Some(f)
-                } else {
-                    let Some(s) = fn_arg.to_string(scope) else {
-                        return;
-                    };
-                    make_native_fn(scope, cb_tb_str_eval, "", 0, Some(s.into())).inspect(|f| {
-                        let tr = v8::Boolean::new(scope, true);
-                        set_prop(scope, (*f).into(), "_isTimerStrEval", tr.into());
-                    })
+            let handler: Option<Local<v8::Function>> = if let Ok(f) =
+                Local::<v8::Function>::try_from(fn_arg)
+            {
+                Some(f)
+            } else {
+                let is_window = get_prop(scope, global, "document").is_some_and(|v| v.is_object());
+                let sink = match (is_window, op == 0) {
+                    (true, true) => "Window setTimeout",
+                    (true, false) => "Window setInterval",
+                    (false, true) => "WorkerGlobalScope setTimeout",
+                    (false, false) => "WorkerGlobalScope setInterval",
                 };
+                let Some((s, was_trusted)) =
+                    super::trusted_types_d2::get_trusted_type_compliant_string(
+                        scope, global, 1, fn_arg, sink,
+                    )
+                else {
+                    return;
+                };
+                let code_s = s.to_rust_string_lossy(scope);
+                if !super::csp_report_d2::check_eval_csp(scope, global, false, was_trusted, &code_s)
+                {
+                    rv.set(v8::Integer::new(scope, 0).into());
+                    return;
+                }
+                make_native_fn(scope, cb_tb_str_eval, "", 0, Some(s.into())).inspect(|f| {
+                    let tr = v8::Boolean::new(scope, true);
+                    set_prop(scope, (*f).into(), "_isTimerStrEval", tr.into());
+                })
+            };
             let delay = if args.get(1).is_undefined() {
                 0.0
             } else {
