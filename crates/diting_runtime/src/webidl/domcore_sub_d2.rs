@@ -130,16 +130,16 @@ unsafe extern "C" fn cb_frag_by_id(info: *const FunctionCallbackInfo) {
         }
     }
     while let Some(node) = stack.pop() {
-        if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
-            && get_prop(scope, node, "id")
-                .and_then(|v| v.to_string(scope))
-                .is_some_and(|s| s.to_rust_string_lossy(scope) == needle)
+        let raw = super::dispatch::unwrap_platform_proxy(scope, node).unwrap_or(node);
+        if get_prop(scope, raw, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
+            && super::svg_values_d1q::el_get_attr(scope, raw, "id").as_deref()
+                == Some(needle.as_str())
         {
             rv.set(node.into());
             return;
         }
         if let Some(cn) =
-            get_prop(scope, node, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            get_prop(scope, raw, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let len = get_prop(scope, cn, "length")
                 .and_then(|v| v.uint32_value(scope))

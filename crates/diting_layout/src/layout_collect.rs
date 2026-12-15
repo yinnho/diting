@@ -268,7 +268,7 @@ pub fn layout_collect_with_images(
             // inline above y=0, which Chrome never reports.
             let (_, _, lh) = font_context(tree, *dom, styles, fonts);
             let h = max_y - min_y;
-            if lh - h > 1.0 {
+            if h > 0.0 && lh - h > 1.0 {
                 let grow = (lh - h) / 2.0;
                 min_y -= grow;
                 max_y += grow;

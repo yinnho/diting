@@ -156,3 +156,15 @@ mod wpt_phase8c_csp_tt;
 
 #[cfg(test)]
 mod wpt_phase8d_rt_dom;
+
+#[cfg(test)]
+mod wpt_phase9a_css;
+
+#[cfg(test)]
+mod wpt_phase9b_scripting_dom;
+
+#[cfg(test)]
+mod wpt_phase9c_csp_tt;
+
+#[cfg(test)]
+mod wpt_phase9d_net_rt;

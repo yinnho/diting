@@ -204,6 +204,14 @@ pub(super) fn try_construct_threaded_worker(
     worker_type: &str,
     credentials: &str,
 ) -> bool {
+    // Route ES module DedicatedWorkers through `worker_module_v8_d1m.rs` (real
+    // isolated `v8::Context`) so static imports enforce creator-document CSP
+    // (`worker-src` / `connect-src` for JSON) across redirect hops, dispatch
+    // creator-document `securitypolicyviolation` / `ReportingObserver` reports,
+    // snapshot `blob:` URLs synchronously, and preserve worker-realm `SyntaxError`.
+    if worker_type == "module" {
+        return false;
+    }
     let Some(host) = worker_host_of(scope) else {
         return false;
     };

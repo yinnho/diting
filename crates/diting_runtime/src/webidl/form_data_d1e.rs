@@ -448,11 +448,26 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                             v8_str(scope, "UTF-8")
                         }
                     } else {
-                        get_prop(scope, el, "value")
+                        let raw_val = get_prop(scope, el, "value")
                             .filter(|v| !v.is_null_or_undefined())
-                            .and_then(|v| to_usv_str(scope, v))
-                            .map(|(js, _)| js)
-                            .unwrap_or_else(|| v8_str(scope, ""))
+                            .and_then(|v| to_usv_str(scope, v));
+                        if tag == "TEXTAREA"
+                            && super::svg_values_d1q::el_get_attr(scope, el, "wrap")
+                                .is_some_and(|w| w.eq_ignore_ascii_case("hard"))
+                        {
+                            let s = raw_val.map(|(_, s)| s).unwrap_or_default();
+                            let cols = super::svg_values_d1q::el_get_attr(scope, el, "cols")
+                                .and_then(|c| c.trim().parse::<usize>().ok())
+                                .filter(|&n| n > 0)
+                                .unwrap_or(20);
+                            let wrapped =
+                                super::html_form_submit_d2::hard_wrap_textarea_value(&s, cols);
+                            v8_str(scope, &wrapped)
+                        } else {
+                            raw_val
+                                .map(|(js, _)| js)
+                                .unwrap_or_else(|| v8_str(scope, ""))
+                        }
                     };
                     form_data_push_pair(scope, d, name_v, val_s.into());
                     append_dirname_if_applicable(scope, d, el, &tag, &ty);

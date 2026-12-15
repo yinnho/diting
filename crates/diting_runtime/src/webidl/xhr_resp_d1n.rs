@@ -450,3 +450,424 @@ pub(super) unsafe extern "C" fn cb_xhr_resp_catch(info: *const FunctionCallbackI
         super::iframe_nav_d1n::restore_incumbent_window(scope, global, s);
     }
 }
+
+fn is_http_ws_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' ')
+}
+
+fn is_http_token_char(c: char) -> bool {
+    let u = c as u32;
+    if u > 0x7E {
+        return false;
+    }
+    matches!(
+        u as u8,
+        b'!' | b'#'..=b'\'' | b'*' | b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'^'..=b'z' | b'|' | b'~'
+    )
+}
+
+fn is_http_quoted_string_token_char(c: char) -> bool {
+    let u = c as u32;
+    u == 0x09 || (0x20..=0x7E).contains(&u) || (0x80..=0xFF).contains(&u)
+}
+
+pub(super) struct ParsedMime {
+    pub(super) typ: String,
+    pub(super) subtype: String,
+    pub(super) params: Vec<(String, String)>,
+}
+
+/// WHATWG MIME Sniffing §4.4: Parse a MIME type string.
+pub(super) fn parse_mime_type(input: &str) -> Option<ParsedMime> {
+    let trimmed = input.trim_matches(is_http_ws_char);
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+
+    let type_start = i;
+    while i < len && chars[i] != '/' {
+        i += 1;
+    }
+    if i == type_start || i >= len {
+        return None;
+    }
+    let typ: String = chars[type_start..i].iter().collect();
+    if !typ.chars().all(is_http_token_char) {
+        return None;
+    }
+    i += 1; // skip '/'
+
+    let sub_start = i;
+    while i < len && chars[i] != ';' {
+        i += 1;
+    }
+    let mut sub_end = i;
+    while sub_end > sub_start && is_http_ws_char(chars[sub_end - 1]) {
+        sub_end -= 1;
+    }
+    if sub_end == sub_start {
+        return None;
+    }
+    let subtype: String = chars[sub_start..sub_end].iter().collect();
+    if !subtype.chars().all(is_http_token_char) {
+        return None;
+    }
+
+    let mut params: Vec<(String, String)> = Vec::new();
+    while i < len {
+        // chars[i] == ';'
+        i += 1;
+        while i < len && is_http_ws_char(chars[i]) {
+            i += 1;
+        }
+        let pname_start = i;
+        while i < len && chars[i] != ';' && chars[i] != '=' {
+            i += 1;
+        }
+        let pname: String = chars[pname_start..i]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if i < len {
+            if chars[i] == ';' {
+                continue;
+            }
+            i += 1; // skip '='
+        }
+        if i >= len {
+            break;
+        }
+        let pval = if chars[i] == '"' {
+            i += 1; // skip opening '"'
+            let mut v = String::new();
+            while i < len {
+                let c = chars[i];
+                if c == '"' {
+                    i += 1;
+                    break;
+                }
+                if c == '\\' {
+                    i += 1;
+                    if i >= len {
+                        v.push('\\');
+                        break;
+                    }
+                    v.push(chars[i]);
+                    i += 1;
+                } else {
+                    v.push(c);
+                    i += 1;
+                }
+            }
+            while i < len && chars[i] != ';' {
+                i += 1;
+            }
+            v
+        } else {
+            let pv_start = i;
+            while i < len && chars[i] != ';' {
+                i += 1;
+            }
+            let mut pv_end = i;
+            while pv_end > pv_start && is_http_ws_char(chars[pv_end - 1]) {
+                pv_end -= 1;
+            }
+            if pv_end == pv_start {
+                continue;
+            }
+            chars[pv_start..pv_end].iter().collect()
+        };
+
+        if !pname.is_empty()
+            && pname.chars().all(is_http_token_char)
+            && pval.chars().all(is_http_quoted_string_token_char)
+            && !params.iter().any(|(k, _)| k == &pname)
+        {
+            params.push((pname, pval));
+        }
+    }
+
+    Some(ParsedMime {
+        typ: typ.to_ascii_lowercase(),
+        subtype: subtype.to_ascii_lowercase(),
+        params,
+    })
+}
+
+/// WHATWG MIME Sniffing §4.5: Serialize a parsed MIME type.
+pub(super) fn serialize_mime_type(m: &ParsedMime) -> String {
+    let mut out = format!("{}/{}", m.typ, m.subtype);
+    for (k, v) in &m.params {
+        out.push(';');
+        out.push_str(k);
+        out.push('=');
+        if v.is_empty() || !v.chars().all(is_http_token_char) {
+            out.push('"');
+            for c in v.chars() {
+                if c == '"' || c == '\\' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out.push('"');
+        } else {
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+/// WHATWG XHR §4.7.7: When sending a UTF-8 body (`USVString` / `URLSearchParams` /
+/// `Document`) and an author-set `Content-Type` header is a valid MIME type with
+/// a `charset` parameter whose value is not ASCII case-insensitively `"UTF-8"`,
+/// rewrite that parameter to `"UTF-8"` and re-serialize.
+pub(super) fn rewrite_xhr_content_type_utf8(raw: &str) -> String {
+    let Some(mut parsed) = parse_mime_type(raw) else {
+        return raw.to_string();
+    };
+    let Some((_, cs_val)) = parsed.params.iter_mut().find(|(k, _)| k == "charset") else {
+        return raw.to_string();
+    };
+    if cs_val.eq_ignore_ascii_case("utf-8") {
+        return raw.to_string();
+    }
+    *cs_val = "UTF-8".to_string();
+    serialize_mime_type(&parsed)
+}
+
+/// WHATWG XHR §4.5.3: Parse `overrideMimeType(raw)` via MIME Sniffing §4.4.
+/// Returns `(serialized_mime, raw_charset_param_if_present)`.
+/// Invalid MIME types map to `("application/octet-stream", "")`.
+pub(super) fn parse_override_mime_spec(raw: &str) -> (String, String) {
+    let Some(parsed) = parse_mime_type(raw) else {
+        return ("application/octet-stream".to_string(), String::new());
+    };
+    let cs = parsed
+        .params
+        .iter()
+        .find(|(k, _)| k == "charset")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    (serialize_mime_type(&parsed), cs)
+}
+
+/// WHATWG XHR §4.7.4: Effective Blob MIME type (falling back to `"text/xml"`
+/// when neither `overrideMimeType` nor a valid `Content-Type` header is present).
+pub(super) fn resolve_xhr_blob_mime(override_mime: Option<&str>, content_type: &str) -> String {
+    if let Some(om) = override_mime.map(str::trim).filter(|s| !s.is_empty()) {
+        return om.to_string();
+    }
+    if let Some(parsed) = parse_mime_type(content_type) {
+        return serialize_mime_type(&parsed);
+    }
+    "text/xml".to_string()
+}
+
+/// Split a header value on `,` outside double-quoted strings per Fetch
+/// `get, decode, and split`.
+fn split_header_value_quote_aware(val: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in val.chars() {
+        if in_quotes {
+            if escaped {
+                cur.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            items.push(cur.trim_matches(is_http_ws_char).to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    items.push(cur.trim_matches(is_http_ws_char).to_string());
+    items
+}
+
+/// WHATWG Fetch §2.2.2 forbidden request-header check for `XMLHttpRequest.setRequestHeader`.
+pub(super) fn is_forbidden_xhr_request_header(name: &str, value: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    if low.starts_with("proxy-") || low.starts_with("sec-") {
+        return true;
+    }
+    if matches!(
+        low.as_str(),
+        "accept-charset"
+            | "accept-encoding"
+            | "access-control-request-headers"
+            | "access-control-request-method"
+            | "connection"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "host"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "set-cookie"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "via"
+    ) {
+        return true;
+    }
+    if matches!(
+        low.as_str(),
+        "x-http-method" | "x-http-method-override" | "x-method-override"
+    ) {
+        for tok in split_header_value_quote_aware(value) {
+            if tok.eq_ignore_ascii_case("CONNECT")
+                || tok.eq_ignore_ascii_case("TRACE")
+                || tok.eq_ignore_ascii_case("TRACK")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Patch WebIDL constructor/prototype shapes for XHR, FormData, Fetch `Request`,
+/// and `WebSocket` (run before `apply_ctor_ladders` so subclass reparenting picks
+/// up wrapped `XMLHttpRequestEventTarget`).
+pub(super) fn patch_xhr_and_formdata_idl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let Some(oc) =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+
+    // 1. XMLHttpRequest & XMLHttpRequestUpload -> XMLHttpRequestEventTarget constructor chain.
+    if let Some(et_ctor) = get_prop(scope, global, "XMLHttpRequestEventTarget")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        for sub in ["XMLHttpRequest", "XMLHttpRequestUpload"] {
+            if let Some(sub_ctor) =
+                get_prop(scope, global, sub).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = sub_ctor.set_prototype(tc, et_ctor.into());
+            }
+        }
+    }
+
+    // 2. WebSocket -> EventTarget constructor chain.
+    if let (Some(ws_ctor), Some(ev_ctor)) = (
+        get_prop(scope, global, "WebSocket").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        get_prop(scope, global, "EventTarget").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    ) {
+        v8::tc_scope!(let tc, scope);
+        let _ = ws_ctor.set_prototype(tc, ev_ctor.into());
+    }
+
+    // 3. Request -> Function.prototype constructor chain + Request.length === 1.
+    if let Some(req_ctor) =
+        get_prop(scope, global, "Request").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(fn_proto) = get_prop(scope, global, "Function")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|f| get_prop(scope, f, "prototype"))
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = req_ctor.set_prototype(tc, fn_proto);
+        }
+    }
+
+    // 4. FormData: length=0, non-writable prototype, [Symbol.iterator] === entries, append/set length=2.
+    if let Some(fd_ctor) =
+        get_prop(scope, global, "FormData").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let len_k = v8_str(scope, "length");
+        let len_d = v8::Object::new(scope);
+        let z = v8::Integer::new(scope, 0);
+        set_prop(scope, len_d, "value", z.into());
+        set_prop(scope, len_d, "writable", fv);
+        set_prop(scope, len_d, "enumerable", fv);
+        set_prop(scope, len_d, "configurable", tv);
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(
+                tc,
+                oc,
+                "defineProperty",
+                &[fd_ctor.into(), len_k.into(), len_d.into()],
+            );
+        }
+        if let Some(fd_proto) = get_prop(scope, fd_ctor, "prototype")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let pk = v8_str(scope, "prototype");
+            let pd = v8::Object::new(scope);
+            set_prop(scope, pd, "value", fd_proto.into());
+            set_prop(scope, pd, "writable", fv);
+            set_prop(scope, pd, "enumerable", fv);
+            set_prop(scope, pd, "configurable", fv);
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(
+                    tc,
+                    oc,
+                    "defineProperty",
+                    &[fd_ctor.into(), pk.into(), pd.into()],
+                );
+            }
+            if let Some(entries_fn) =
+                get_prop(scope, fd_proto, "entries").filter(|v| v.is_function())
+            {
+                let sym = v8::Symbol::get_iterator(scope);
+                let id = v8::Object::new(scope);
+                set_prop(scope, id, "value", entries_fn);
+                set_prop(scope, id, "writable", tv);
+                set_prop(scope, id, "enumerable", fv);
+                set_prop(scope, id, "configurable", tv);
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(
+                    tc,
+                    oc,
+                    "defineProperty",
+                    &[fd_proto.into(), sym.into(), id.into()],
+                );
+            }
+            for mname in ["append", "set"] {
+                if let Some(mf) = get_prop(scope, fd_proto, mname)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let md = v8::Object::new(scope);
+                    let two = v8::Integer::new(scope, 2);
+                    set_prop(scope, md, "value", two.into());
+                    set_prop(scope, md, "writable", fv);
+                    set_prop(scope, md, "enumerable", fv);
+                    set_prop(scope, md, "configurable", tv);
+                    v8::tc_scope!(let tc, scope);
+                    let _ = call_method(
+                        tc,
+                        oc,
+                        "defineProperty",
+                        &[mf.into(), len_k.into(), md.into()],
+                    );
+                }
+            }
+        }
+    }
+}

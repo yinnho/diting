@@ -137,6 +137,9 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             set_prop(scope, sz_o, "encodedBodySize", blen);
             set_prop(scope, sz_o, "decodedBodySize", blen);
             set_prop(scope, sz_o, "transferSize", z.into());
+            if let Some(iu) = ctx.get_index(scope, 9).filter(|v| v.is_string()) {
+                set_prop(scope, sz_o, "initiatorUrl", iu);
+            }
             let _ = call_global(
                 scope,
                 global,
@@ -213,7 +216,19 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                     );
                 }
                 let nv: Local<v8::Value> = v8::null(scope).into();
-                let _ = call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
+                if let Some(iu) = ctx.get_index(scope, 5).filter(|v| v.is_string()) {
+                    let opt = v8::Object::new(scope);
+                    set_prop(scope, opt, "initiatorUrl", iu);
+                    let _ = call_global(
+                        scope,
+                        global,
+                        "__recordFetchTiming",
+                        &[t0, uv, init_v, nv, opt.into()],
+                    );
+                } else {
+                    let _ =
+                        call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
+                }
                 let msg = v8_str(scope, "Failed to fetch");
                 let err = v8::Exception::type_error(scope, msg);
                 let _ = rej_f.call(scope, undef, &[err]);
@@ -253,6 +268,9 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             set_prop(scope, sz_o, "encodedBodySize", blen);
             set_prop(scope, sz_o, "decodedBodySize", blen);
             set_prop(scope, sz_o, "transferSize", z.into());
+            if let Some(iu) = ctx.get_index(scope, 9).filter(|v| v.is_string()) {
+                set_prop(scope, sz_o, "initiatorUrl", iu);
+            }
             let _ = call_global(
                 scope,
                 global,
@@ -347,15 +365,22 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             else {
                 return;
             };
-            let _ = call_global(
-                scope,
-                global,
-                "__recordFetchTiming",
-                &[t0, uv, init_v, parsed.into()],
-            );
-            if get_prop(scope, parsed, "blocked").is_some_and(|v| v.boolean_value(scope))
-                || get_prop(scope, parsed, "corsBlocked").is_some_and(|v| v.boolean_value(scope))
-            {
+            if let Some(iu) = ctx.get_index(scope, 11).filter(|v| v.is_string()) {
+                set_prop(scope, parsed, "initiatorUrl", iu);
+            }
+            let is_blocked = get_prop(scope, parsed, "blocked")
+                .is_some_and(|v| v.boolean_value(scope))
+                || get_prop(scope, parsed, "corsBlocked").is_some_and(|v| v.boolean_value(scope));
+            let has_stream_id = get_prop(scope, parsed, "streamId").is_some_and(|v| v.is_number());
+            if is_blocked || !has_stream_id {
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__recordFetchTiming",
+                    &[t0, uv, init_v, parsed.into()],
+                );
+            }
+            if is_blocked {
                 throw_type_error(scope, "Failed to fetch");
                 return;
             }
@@ -409,12 +434,25 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 .is_some_and(|v| v.boolean_value(scope));
             let resp_body =
                 if is_head || matches!(status, 101 | 204 | 205 | 304) || is_null_filtered {
+                    if has_stream_id {
+                        let _ = call_global(
+                            scope,
+                            global,
+                            "__recordFetchTiming",
+                            &[t0, uv, init_v, parsed.into()],
+                        );
+                    }
                     v8::null(scope).into()
                 } else if let Some(sid) =
                     get_prop(scope, parsed, "streamId").filter(|v| v.is_number())
                 {
                     let ops_v = ctx.get_index(scope, 9);
-                    make_streaming_fetch_body(scope, global, ops_v, sid, sig)
+                    let rt_meta = v8::Object::new(scope);
+                    set_prop(scope, rt_meta, "t0", t0);
+                    set_prop(scope, rt_meta, "url", uv);
+                    set_prop(scope, rt_meta, "init", init_v);
+                    set_prop(scope, rt_meta, "parsed", parsed.into());
+                    make_streaming_fetch_body(scope, global, ops_v, sid, sig, Some(rt_meta.into()))
                 } else if let Some(b64) =
                     get_prop(scope, parsed, "bodyBase64").filter(|v| v.boolean_value(scope))
                 {
@@ -502,7 +540,19 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
                 let sf = v8_str(scope, "fthrow");
                 let _ = call_global(scope, global, "_fetchStage", &[sf.into(), fk]);
                 let nv: Local<v8::Value> = v8::null(scope).into();
-                let _ = call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
+                if let Some(iu) = ctx.get_index(scope, 5).filter(|v| v.is_string()) {
+                    let opt = v8::Object::new(scope);
+                    set_prop(scope, opt, "initiatorUrl", iu);
+                    let _ = call_global(
+                        scope,
+                        global,
+                        "__recordFetchTiming",
+                        &[t0, uv, init_v, nv, opt.into()],
+                    );
+                } else {
+                    let _ =
+                        call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
+                }
             }
             scope.throw_exception(args.get(0));
         }

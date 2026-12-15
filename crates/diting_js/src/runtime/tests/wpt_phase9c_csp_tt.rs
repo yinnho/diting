@@ -1,0 +1,843 @@
+//! Phase 9C WPT compliance tests: Worklets (`CSS.{animation,layout,paint}Worklet`,
+//! `AudioWorklet` + `AudioWorkletNode`), Trusted Types sample clipping & Function
+//! family prefix stripping, TT eval mutation throwing `EvalError`, MathML & exact
+//! event-handler allowlist, `createHTML()` 0-arg `TypeError`, unified `javascript:`
+//! navigation (`'unsafe-hashes'`, TT Pre-Navigation Check, disconnect abort),
+//! Module Worker static import CSP & sync `blob:` / JSON `SyntaxError`, Worker
+//! TT SPV microtask ordering, `frame-ancestors` report delivery, and SRI polish.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+use super::common::setup_runtime;
+use crate::runtime::JsRuntime;
+use crate::security::{has_valid_sri_metadata, verify_subresource_integrity, CspPolicyList};
+
+struct AllowPrivateNetGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+impl AllowPrivateNetGuard {
+    fn acquire() -> Self {
+        let _lock = crate::PRIVATE_NET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        Self { _lock }
+    }
+}
+impl Drop for AllowPrivateNetGuard {
+    fn drop(&mut self) {
+        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    }
+}
+
+fn setup_csp_runtime(
+    html: &str,
+    url: &str,
+    enforced: &[&str],
+    report_only: &[&str],
+    reporting_endpoints: &str,
+    report_to: &str,
+) -> JsRuntime {
+    let rt = setup_runtime(html);
+    rt.set_url(url);
+    let mut csp = CspPolicyList::default();
+    for h in enforced {
+        csp.add_header_value(h);
+    }
+    for h in report_only {
+        csp.add_report_only_header_value(h);
+    }
+    if !reporting_endpoints.is_empty() || !report_to.is_empty() {
+        csp.set_reporting_headers(reporting_endpoints.to_string(), report_to.to_string());
+    }
+    rt.set_csp(csp);
+    rt
+}
+
+struct RecordedReq {
+    path: String,
+    headers: String,
+    body: String,
+}
+
+fn spawn_test_server(
+    handler: impl Fn(&str) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
+) -> (u16, Arc<Mutex<Vec<RecordedReq>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = recorded.clone();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let rec = rec_clone.clone();
+            let h = handler.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = raw.lines().next().unwrap_or("");
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let (head, body) = raw
+                    .split_once("\r\n\r\n")
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .unwrap_or((raw.clone(), String::new()));
+                rec.lock().unwrap().push(RecordedReq {
+                    path: path.clone(),
+                    headers: head,
+                    body,
+                });
+                let (status, extra_hdrs, resp_body) = h(&path);
+                let reason = match status {
+                    200 => "OK",
+                    302 => "Found",
+                    404 => "Not Found",
+                    _ => "Status",
+                };
+                let mut out = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    resp_body.len()
+                );
+                for (k, v) in extra_hdrs {
+                    out.push_str(&format!("{k}: {v}\r\n"));
+                }
+                out.push_str("\r\n");
+                out.push_str(&resp_body);
+                let _ = stream.write_all(out.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    (port, recorded)
+}
+
+#[tokio::test]
+async fn worklet_surfaces_csp_redirects_and_audioworklet_eval_tt() {
+    let _net_guard = AllowPrivateNetGuard::acquire();
+
+    // 1. Worklet instances & script-src vs worker-src precedence
+    let mut rt_ws = setup_csp_runtime(
+        "<html><body></body></html>",
+        "https://app.example/",
+        &["worker-src 'none'"],
+        &[],
+        "",
+        "",
+    );
+    let ws_check = rt_ws
+        .evaluate(
+            r#"(() => {
+                globalThis.__animOk = false;
+                globalThis.__layoutOk = false;
+                const isAnim = CSS.animationWorklet instanceof Worklet;
+                const isLayout = CSS.layoutWorklet instanceof Worklet;
+                const isPaint = CSS.paintWorklet instanceof Worklet;
+                CSS.animationWorklet.addModule('data:text/javascript,export default 1;').then(() => { globalThis.__animOk = true; });
+                CSS.layoutWorklet.addModule('data:text/javascript,export default 2;').then(() => { globalThis.__layoutOk = true; });
+                return { isAnim, isLayout, isPaint };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        ws_check,
+        serde_json::json!({ "isAnim": true, "isLayout": true, "isPaint": true })
+    );
+    rt_ws.run_event_loop_until_idle(2000).await;
+    assert_eq!(
+        rt_ws
+            .evaluate("({ a: globalThis.__animOk, l: globalThis.__layoutOk })")
+            .unwrap(),
+        serde_json::json!({ "a": true, "l": true })
+    );
+
+    // 2. Redirect CSP blocking + JSON import connect-src + AudioWorklet eval/TT blocking
+    let (port_other, other_reqs) = spawn_test_server(|_| {
+        (
+            200,
+            vec![
+                ("Content-Type", "application/javascript".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            "export const evil = 1;".into(),
+        )
+    });
+    let (port_main, _) = spawn_test_server(move |path| match path {
+        "/import-redir.js" => (
+            200,
+            vec![
+                ("Content-Type", "application/javascript".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            "import '/redir-to-other.js';".into(),
+        ),
+        "/redir-to-other.js" => (
+            302,
+            vec![
+                ("Location", format!("http://127.0.0.1:{port_other}/evil.js")),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            String::new(),
+        ),
+        "/import-json.js" => (
+            200,
+            vec![
+                ("Content-Type", "application/javascript".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            "import data from '/dummy.json' with { type: 'json' }; export default data;".into(),
+        ),
+        "/dummy.json" => (
+            200,
+            vec![
+                ("Content-Type", "application/json".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            r#"{"ok":true}"#.into(),
+        ),
+        "/worklet-eval.js" => (
+            200,
+            vec![
+                ("Content-Type", "application/javascript".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            r#"class EvalProcessor extends AudioWorkletProcessor {
+                constructor() {
+                    super();
+                    this.port.onmessage = () => {
+                        try { eval('1 + 2 + 3'); this.port.postMessage('eval allowed'); }
+                        catch (e) { this.port.postMessage('eval blocked'); }
+                    };
+                }
+            }
+            registerProcessor('eval-processor', EvalProcessor);"#
+                .into(),
+        ),
+        _ => (404, vec![], "not found".into()),
+    });
+
+    let base_url = format!("http://127.0.0.1:{port_main}/index.html");
+    let mut rt_redir = setup_csp_runtime(
+        "<html><body></body></html>",
+        &base_url,
+        &["script-src 'self' 'unsafe-inline'; connect-src 'none'"],
+        &[],
+        "",
+        "",
+    );
+    rt_redir
+        .evaluate(
+            r#"(() => {
+                globalThis.__spvs = [];
+                globalThis.__reports = [];
+                document.addEventListener('securitypolicyviolation', e => {
+                    globalThis.__spvs.push({ dir: e.effectiveDirective, blocked: e.blockedURI, ref: e.referrer });
+                });
+                new ReportingObserver(rs => {
+                    for (const r of rs) {
+                        globalThis.__reports.push({
+                            dir: r.body.effectiveDirective,
+                            ref: r.body.referrer,
+                            refType: typeof r.body.referrer,
+                            sf: r.body.sourceFile,
+                            ln: r.body.lineNumber,
+                            col: r.body.columnNumber,
+                        });
+                    }
+                }, { types: ['csp-violation'] }).observe();
+                globalThis.__redirErr = '';
+                globalThis.__jsonErr = '';
+                CSS.paintWorklet.addModule('/import-redir.js').catch(e => { globalThis.__redirErr = e.name; });
+                new AudioContext().audioWorklet.addModule('/import-json.js').catch(e => { globalThis.__jsonErr = e.name; });
+            })()"#,
+        )
+        .unwrap();
+    rt_redir.run_event_loop_until_idle(3000).await;
+    let res = rt_redir
+        .evaluate("({ redirErr: globalThis.__redirErr, jsonErr: globalThis.__jsonErr, spvs: globalThis.__spvs, reports: globalThis.__reports })")
+        .unwrap();
+    assert_eq!(res["redirErr"], "AbortError");
+    assert_eq!(res["jsonErr"], "AbortError");
+    // Redirect target must NOT have been fetched!
+    assert_eq!(other_reqs.lock().unwrap().len(), 0);
+    let spvs = res["spvs"].as_array().unwrap();
+    assert!(spvs.iter().any(|s| s["dir"] == "script-src-elem"));
+    assert!(spvs.iter().any(|s| s["dir"] == "connect-src"));
+    let reports = res["reports"].as_array().unwrap();
+    assert!(!reports.is_empty());
+    assert_eq!(reports[0]["ref"], "");
+    assert_eq!(reports[0]["refType"], "string");
+    assert!(reports[0]["sf"].is_null());
+
+    // 3. AudioWorklet eval blocked by CSP (no 'unsafe-eval')
+    let mut rt_aw_csp = setup_csp_runtime(
+        "<html><body></body></html>",
+        &base_url,
+        &["script-src 'self' 'unsafe-inline'; connect-src 'self'"],
+        &[],
+        "",
+        "",
+    );
+    rt_aw_csp
+        .evaluate(
+            r#"(() => {
+                globalThis.__awRes = '';
+                (async () => {
+                    const ctx = new OfflineAudioContext(2, 44100, 44100);
+                    await ctx.audioWorklet.addModule('/worklet-eval.js');
+                    const node = new AudioWorkletNode(ctx, 'eval-processor');
+                    node.port.onmessage = ev => { globalThis.__awRes = ev.data; };
+                    node.port.postMessage('go');
+                })();
+            })()"#,
+        )
+        .unwrap();
+    rt_aw_csp.run_event_loop_until_idle(3000).await;
+    assert_eq!(
+        rt_aw_csp.evaluate("globalThis.__awRes").unwrap(),
+        "eval blocked"
+    );
+
+    // 4. AudioWorklet eval blocked by Trusted Types (even with 'unsafe-eval')
+    let mut rt_aw_tt = setup_csp_runtime(
+        "<html><body></body></html>",
+        &base_url,
+        &["script-src 'self' 'unsafe-inline' 'unsafe-eval'; require-trusted-types-for 'script'; connect-src 'self'"],
+        &[],
+        "",
+        "",
+    );
+    rt_aw_tt
+        .evaluate(
+            r#"(() => {
+                globalThis.__awTtRes = '';
+                (async () => {
+                    const ctx = new OfflineAudioContext(2, 44100, 44100);
+                    await ctx.audioWorklet.addModule('/worklet-eval.js');
+                    const node = new AudioWorkletNode(ctx, 'eval-processor');
+                    node.port.onmessage = ev => { globalThis.__awTtRes = ev.data; };
+                    node.port.postMessage('go');
+                })();
+            })()"#,
+        )
+        .unwrap();
+    rt_aw_tt.run_event_loop_until_idle(3000).await;
+    assert_eq!(
+        rt_aw_tt.evaluate("globalThis.__awTtRes").unwrap(),
+        "eval blocked"
+    );
+}
+
+#[tokio::test]
+async fn trusted_types_sample_clipping_function_prefix_and_eval_mutation() {
+    let mut rt = setup_csp_runtime(
+        "<html><body><div id='d'></div></body></html>",
+        "https://app.example/page.html#frag",
+        &["require-trusted-types-for 'script'"],
+        &[],
+        "",
+        "",
+    );
+    rt.evaluate(
+        r#"(() => {
+            globalThis.__samples = [];
+            globalThis.__sourceFiles = [];
+            document.addEventListener('securitypolicyviolation', e => {
+                globalThis.__samples.push(e.sample);
+                globalThis.__sourceFiles.push(e.sourceFile);
+            });
+            const d = document.getElementById('d');
+            try { d.innerHTML = '1234567890123456789012345678901234567890XXXX'; } catch (_) {}
+            const evalSample = "evil = '1234567890123456789012345678901234567890;'";
+            try { eval(evalSample); } catch (_) {}
+            const body = "return '1234567890123456789012345678901234567890';";
+            const AsyncFunction = async function() {}.constructor;
+            const GeneratorFunction = function*() {}.constructor;
+            const AsyncGeneratorFunction = async function*() {}.constructor;
+            for (const Ctor of [Function, AsyncFunction, GeneratorFunction, AsyncGeneratorFunction]) {
+                try { new Ctor('a', 'b', body); } catch (_) {}
+            }
+            // UTF-16 surrogate pair clipping per WPT `.tentative.html` (CSP issue #704):
+            // 39 ASCII + surrogate pair -> 41 UTF-16 units (keeps whole pair),
+            // 40 ASCII + surrogate pair -> 40 UTF-16 units (drops pair).
+            try { d.innerHTML = 'a'.repeat(39) + '\u{1F600}tail'; } catch (_) {}
+            try { d.innerHTML = 'b'.repeat(40) + '\u{1F600}tail'; } catch (_) {}
+        })()"#,
+    )
+    .unwrap();
+    rt.run_event_loop_until_idle(1500).await;
+    let samples = rt.evaluate("globalThis.__samples").unwrap();
+    let arr = samples.as_array().unwrap();
+    assert_eq!(
+        arr[0],
+        "Element innerHTML|1234567890123456789012345678901234567890"
+    );
+    assert_eq!(arr[1], "eval|evil = '12345678901234567890123456789012");
+    let expected_fn = format!(
+        "Function|{}",
+        &"(a,b\n) {\nreturn '1234567890123456789012345678901234567890';\n}"[..40]
+    );
+    for item in &arr[2..6] {
+        assert_eq!(item.as_str().unwrap(), expected_fn);
+    }
+    assert_eq!(
+        arr[6].as_str().unwrap(),
+        format!("Element innerHTML|{}\u{1F600}", "a".repeat(39))
+    );
+    assert_eq!(
+        arr[7].as_str().unwrap(),
+        format!("Element innerHTML|{}", "b".repeat(40))
+    );
+    // Verify no `#frag` leaked into sourceFile
+    let sfs = rt.evaluate("globalThis.__sourceFiles").unwrap();
+    for sf in sfs.as_array().unwrap() {
+        assert!(!sf.as_str().unwrap_or("").contains('#'));
+    }
+}
+
+#[test]
+fn trusted_types_mathml_allowlist_and_create_zero_args() {
+    let mut rt = setup_csp_runtime(
+        "<html><body></body></html>",
+        "https://app.example/",
+        &["require-trusted-types-for 'script'"],
+        &[],
+        "",
+        "",
+    );
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                const seen = [];
+                const p = trustedTypes.createPolicy('default', {
+                    createHTML: s => s,
+                    createScript: (s, ty, sink) => { seen.push(sink); return 'SAFE'; },
+                    createScriptURL: s => s,
+                });
+                const mrow = document.createElementNS('http://www.w3.org/1998/Math/MathML', 'mrow');
+                mrow.setAttribute('onclick', 'bad()');
+                const div = document.createElement('div');
+                div.setAttribute('onafterprint', 'bad()');
+                div.setAttribute('onwaitingforkey', 'bad()');
+                div.setAttribute('onbegin', 'bad()');
+                // Non-element-handler attributes starting with `on` must NOT invoke default policy
+                div.setAttribute('onreadystatechange', 'raw1');
+                div.setAttribute('onopen', 'raw2');
+                div.setAttribute('onfoo', 'raw3');
+                div.setAttribute('one', 'raw4');
+
+                let html0 = false, script0 = false, url0 = false;
+                try { p.createHTML(); } catch (e) { html0 = e instanceof TypeError; }
+                try { p.createScript(); } catch (e) { script0 = e instanceof TypeError; }
+                try { p.createScriptURL(); } catch (e) { url0 = e instanceof TypeError; }
+                return {
+                    seen,
+                    mrowClick: mrow.getAttribute('onclick'),
+                    divRaw: [
+                        div.getAttribute('onreadystatechange'),
+                        div.getAttribute('onopen'),
+                        div.getAttribute('onfoo'),
+                        div.getAttribute('one'),
+                    ],
+                    html0,
+                    script0,
+                    url0,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        res,
+        serde_json::json!({
+            "seen": [
+                "Element onclick",
+                "Element onafterprint",
+                "Element onwaitingforkey",
+                "Element onbegin",
+            ],
+            "mrowClick": "SAFE",
+            "divRaw": ["raw1", "raw2", "raw3", "raw4"],
+            "html0": true,
+            "script0": true,
+            "url0": true,
+        })
+    );
+}
+
+#[tokio::test]
+async fn unified_javascript_url_navigation_csp_and_tt() {
+    // 1. `<a href="javascript:...">` & `<a target="_blank" rel="opener">` with `'unsafe-hashes'`
+    let mut rt_uh = setup_csp_runtime(
+        "<html><body></body></html>",
+        "https://app.example/",
+        &["script-src 'unsafe-hashes' 'sha256-l0Wxf12cHMZT6UQ2zsQ7AcFSb6Y198d37Ki8zWITecM=' 'sha256-N5bidCKdNO1nSPa1G7MdL6S7Y7MKZ7UMIS/40JBMSe4='"],
+        &[],
+        "",
+        "",
+    );
+    rt_uh
+        .evaluate(
+            r#"(() => {
+                globalThis.__navCount = 0;
+                globalThis.__blocked = [];
+                window.navigated = () => { globalThis.__navCount++; };
+                window.addEventListener('securitypolicyviolation', e => {
+                    globalThis.__blocked.push({ dir: e.violatedDirective, uri: e.blockedURI });
+                });
+                const a1 = document.createElement('a');
+                a1.setAttribute('href', 'javascript:navigated();');
+                document.body.appendChild(a1);
+                a1.click();
+
+                const a2 = document.createElement('a');
+                a2.setAttribute('target', '_blank');
+                a2.setAttribute('rel', 'opener');
+                a2.setAttribute('href', 'javascript:opener.navigated();');
+                document.body.appendChild(a2);
+                a2.click();
+
+                const a3 = document.createElement('a');
+                a3.setAttribute('href', 'javascript:evil();');
+                document.body.appendChild(a3);
+                a3.click();
+            })()"#,
+        )
+        .unwrap();
+    rt_uh.run_event_loop_until_idle(1500).await;
+    assert_eq!(
+        rt_uh
+            .evaluate("({ count: globalThis.__navCount, blocked: globalThis.__blocked })")
+            .unwrap(),
+        serde_json::json!({
+            "count": 2,
+            "blocked": [{ "dir": "script-src-elem", "uri": "inline" }],
+        })
+    );
+
+    // 2. Report-only TT + throwing defaultPolicy on `window.location = "javascript:..."`
+    let mut rt_ro = setup_csp_runtime(
+        "<html><body></body></html>",
+        "https://app.example/",
+        &[],
+        &["require-trusted-types-for 'script'"],
+        "",
+        "",
+    );
+    rt_ro
+        .evaluate(
+            r#"(() => {
+                globalThis.__ran = false;
+                globalThis.__viols = [];
+                window.addEventListener('securitypolicyviolation', e => {
+                    globalThis.__viols.push({ dir: e.violatedDirective, disp: e.disposition, sample: e.sample });
+                });
+                trustedTypes.createPolicy('default', {
+                    createScript: () => { throw new Error('boom'); },
+                });
+                let threw = false;
+                try { window.location = 'javascript:globalThis.__ran = true;'; } catch (_) { threw = true; }
+                globalThis.__threw = threw;
+            })()"#,
+        )
+        .unwrap();
+    rt_ro.run_event_loop_until_idle(1500).await;
+    assert_eq!(
+        rt_ro
+            .evaluate(
+                "({ threw: globalThis.__threw, ran: globalThis.__ran, viols: globalThis.__viols })"
+            )
+            .unwrap(),
+        serde_json::json!({
+            "threw": false,
+            "ran": true,
+            "viols": [{
+                "dir": "require-trusted-types-for",
+                "disp": "report",
+                "sample": "Location href|globalThis.__ran = true;",
+            }],
+        })
+    );
+
+    // 3. `iframe.src = "javascript:..."` disconnect abort inside defaultPolicy (`navigate-to-javascript-url-009.html`)
+    let mut rt_if = setup_csp_runtime(
+        "<html><head></head><body></body></html>",
+        "https://app.example/",
+        &["require-trusted-types-for 'script'"],
+        &[],
+        "",
+        "",
+    );
+    rt_if
+        .evaluate(
+            r#"(() => {
+                globalThis.__ifRan = false;
+                globalThis.__ifLoads = 0;
+                window.execIf = () => { globalThis.__ifRan = true; };
+                const el = document.createElement('iframe');
+                el.addEventListener('load', () => { globalThis.__ifLoads++; });
+                el.src = 'javascript:parent.execIf()';
+                document.head.appendChild(el);
+                trustedTypes.createPolicy('default', {
+                    createScript: s => { el.remove(); return s; },
+                });
+            })()"#,
+        )
+        .unwrap();
+    rt_if.run_event_loop_until_idle(1500).await;
+    assert_eq!(
+        rt_if
+            .evaluate("({ ran: globalThis.__ifRan, loads: globalThis.__ifLoads })")
+            .unwrap(),
+        serde_json::json!({ "ran": false, "loads": 0 })
+    );
+}
+
+#[tokio::test]
+async fn module_worker_static_import_csp_blob_snap_and_json_syntax_error() {
+    let _net_guard = AllowPrivateNetGuard::acquire();
+
+    let (port_other, other_reqs) = spawn_test_server(|_| {
+        (
+            200,
+            vec![
+                ("Content-Type", "application/javascript".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            "export const x = 42;".into(),
+        )
+    });
+    let (port_main, _) = spawn_test_server(move |path| match path {
+        "/worker-imp.js" => (
+            200,
+            vec![
+                ("Content-Type", "application/javascript".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            format!("import 'http://127.0.0.1:{port_other}/cross.js';"),
+        ),
+        "/worker-json-imp.js" => (
+            200,
+            vec![
+                ("Content-Type", "application/javascript".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            "import j from '/data.json' with { type: 'json' }; postMessage(j);".into(),
+        ),
+        "/worker-dyn.js" => (
+            200,
+            vec![
+                ("Content-Type", "application/javascript".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            r#"const b = new Blob(['export const val = 777;'], { type: 'application/javascript' });
+            const u = URL.createObjectURL(b);
+            const p1 = import(u);
+            URL.revokeObjectURL(u);
+            const p2 = import('/bad.json', { with: { type: 'json' } }).then(
+                () => 'unexpected-ok',
+                e => ({ isSyntax: e instanceof SyntaxError, name: e.name })
+            );
+            Promise.all([p1, p2]).then(([m, r2]) => postMessage({ val: m.val, r2 }));"#
+                .into(),
+        ),
+        "/bad.json" => (
+            200,
+            vec![
+                ("Content-Type", "application/json".into()),
+                ("Access-Control-Allow-Origin", "*".into()),
+            ],
+            "{not valid json".into(),
+        ),
+        _ => (404, vec![], "not found".into()),
+    });
+
+    let base_url = format!("http://127.0.0.1:{port_main}/index.html");
+
+    // 1. Static import blocked by creator doc `worker-src 'self'` & JSON import by `connect-src 'none'`
+    let mut rt_csp = setup_csp_runtime(
+        "<html><body></body></html>",
+        &base_url,
+        &["worker-src 'self'; connect-src 'none'"],
+        &[],
+        "",
+        "",
+    );
+    rt_csp
+        .evaluate(
+            r#"(() => {
+                globalThis.__spvs = [];
+                globalThis.__wErr = 0;
+                document.addEventListener('securitypolicyviolation', e => {
+                    globalThis.__spvs.push(e.effectiveDirective);
+                });
+                const w1 = new Worker('/worker-imp.js', { type: 'module' });
+                w1.onerror = () => { globalThis.__wErr++; };
+                const w2 = new Worker('/worker-json-imp.js', { type: 'module' });
+                w2.onerror = () => { globalThis.__wErr++; };
+            })()"#,
+        )
+        .unwrap();
+    rt_csp.run_event_loop_until_idle(3000).await;
+    let res = rt_csp
+        .evaluate("({ spvs: globalThis.__spvs, errs: globalThis.__wErr })")
+        .unwrap();
+    assert_eq!(res["errs"], 2, "res={res}");
+    assert_eq!(other_reqs.lock().unwrap().len(), 0);
+    let spvs = res["spvs"].as_array().unwrap();
+    assert!(spvs.iter().any(|d| d == "worker-src"));
+    assert!(spvs.iter().any(|d| d == "connect-src"));
+
+    // 2. Sync blob: snapshot before revokeObjectURL + invalid JSON rejects with worker realm's SyntaxError
+    let mut rt_dyn = setup_runtime("<html><body></body></html>");
+    rt_dyn.set_url(&base_url);
+    rt_dyn
+        .evaluate(
+            r#"(() => {
+                globalThis.__dynRes = null;
+                const w = new Worker('/worker-dyn.js', { type: 'module' });
+                w.onmessage = e => { globalThis.__dynRes = e.data; };
+            })()"#,
+        )
+        .unwrap();
+    rt_dyn.run_event_loop_until_idle(3000).await;
+    assert_eq!(
+        rt_dyn.evaluate("globalThis.__dynRes").unwrap(),
+        serde_json::json!({
+            "val": 777,
+            "r2": { "isSyntax": true, "name": "SyntaxError" },
+        })
+    );
+}
+
+#[tokio::test]
+async fn frame_ancestors_reports_and_sri_base64_polish() {
+    let _net_guard = AllowPrivateNetGuard::acquire();
+
+    // 1. SRI malformed base64 skip + CORS gate metadata helper
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let body = b"console.log(1);";
+    let good_hash = format!("sha256-{}", STANDARD.encode(Sha256::digest(body)));
+    assert!(verify_subresource_integrity(
+        body,
+        &format!("sha256-!!!invalid!!! {good_hash}")
+    ));
+    assert!(!has_valid_sri_metadata("sha256-!!!invalid!!! sha256-"));
+    assert!(has_valid_sri_metadata(&good_hash));
+
+    // 2. Enforced & report-only `frame-ancestors` report delivery (cookie-less, empty referrer)
+    let (port, recorded) = spawn_test_server(|path| {
+        if path == "/report-enforced" || path == "/report-ro" {
+            return (
+                200,
+                vec![("Content-Type", "text/plain".into())],
+                "ok".into(),
+            );
+        }
+        (404, vec![], "not found".into())
+    });
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{port}/parent.html"));
+    rt.evaluate(&format!(
+        r#"(() => {{
+            const frameUrl = 'http://127.0.0.1:{port}/framed.html';
+            const anc = JSON.stringify(['http://127.0.0.1:{port}']);
+            _OPS.op_csp_report_frame_ancestors(
+                frameUrl,
+                "frame-ancestors 'none'; report-uri /report-ro",
+                '',
+                '',
+                200,
+                anc
+            );
+            const ok = _OPS.op_csp_allows_framing(
+                "frame-ancestors 'none'; report-uri /report-enforced",
+                '',
+                frameUrl,
+                anc
+            );
+            return ok;
+        }})()"#
+    ))
+    .unwrap();
+    // Allow spawned tokio report POSTs to arrive on localhost.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let reqs = recorded.lock().unwrap();
+    let ro = reqs.iter().find(|r| r.path == "/report-ro");
+    let enf = reqs.iter().find(|r| r.path == "/report-enforced");
+    assert!(ro.is_some(), "report-only frame-ancestors report missing");
+    assert!(enf.is_some(), "enforced frame-ancestors report missing");
+    for r in [ro.unwrap(), enf.unwrap()] {
+        assert!(!r.headers.to_ascii_lowercase().contains("\ncookie:"));
+        let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+        assert_eq!(v["csp-report"]["referrer"], "");
+        assert_eq!(v["csp-report"]["effective-directive"], "frame-ancestors");
+    }
+}
+
+#[tokio::test]
+async fn worker_tt_spv_dispatch_and_reporting_observer() {
+    let _net_guard = AllowPrivateNetGuard::acquire();
+    let (port, _) = spawn_test_server(|path| {
+        if path == "/tt-worker.js" {
+            return (
+                200,
+                vec![
+                    ("Content-Type", "application/javascript".into()),
+                    (
+                        "Content-Security-Policy",
+                        "require-trusted-types-for 'script'; connect-src 'none'".into(),
+                    ),
+                ],
+                r#"const seen = [];
+                const hasSpv = typeof SecurityPolicyViolationEvent === 'function';
+                const hasRo = typeof ReportingObserver === 'function';
+                self.addEventListener('securitypolicyviolation', e => {
+                    seen.push({ dir: e.effectiveDirective, sample: e.sample });
+                    if (e.effectiveDirective === 'connect-src') {
+                        postMessage({ hasSpv, hasRo, seen });
+                    }
+                });
+                try { eval('worker_eval_payload'); } catch (_) {}
+                try { new WebSocket('ws://127.0.0.1/blank'); } catch (_) {}"#
+                    .into(),
+            );
+        }
+        (404, vec![], "not found".into())
+    });
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{port}/index.html"));
+    rt.evaluate(
+        r#"(() => {
+            globalThis.__wTt = null;
+            const w = new Worker('/tt-worker.js');
+            w.onmessage = e => { globalThis.__wTt = e.data; };
+        })()"#,
+    )
+    .unwrap();
+    rt.run_event_loop_until_idle(3000).await;
+    let res = rt.evaluate("globalThis.__wTt").unwrap();
+    assert_eq!(res["hasSpv"], true);
+    assert_eq!(res["hasRo"], true);
+    let seen = res["seen"].as_array().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "expected TT SPV before connect-src sentinel: {res}"
+    );
+    assert_eq!(seen[0]["dir"], "require-trusted-types-for");
+    assert_eq!(seen[0]["sample"], "eval|worker_eval_payload");
+    assert_eq!(seen[1]["dir"], "connect-src");
+}

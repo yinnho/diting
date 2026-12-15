@@ -195,6 +195,13 @@ pub(crate) unsafe extern "C" fn cb_rs_reader_ctor(info: *const FunctionCallbackI
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'ReadableStreamDefaultReader': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     if args.length() < 1 {
         throw_type_error(
             scope,
@@ -582,7 +589,7 @@ pub(crate) unsafe extern "C" fn cb_rs_from(info: *const FunctionCallbackInfo) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let raw_iter = args.get(0);
-    if raw_iter.is_null_or_undefined() {
+    if !raw_iter.is_object() && !raw_iter.is_function() {
         throw_type_error(
             scope,
             "Failed to execute 'from' on 'ReadableStream': parameter 1 is not iterable.",
@@ -747,7 +754,11 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 .get_index(scope, 2)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
             if done {
-                let _ = call_method(scope, ctrl, "close", &[]);
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, ctrl, "close", &[]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
                 return None;
             }
             let val_k = v8_str(scope, "value");
@@ -768,7 +779,13 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 let on_val = mk_fn(scope, cb_stream_runtime_cb, "", 1, c6.into());
                 return p_then1(scope, Some(val), on_val).map(Into::into);
             }
-            let _ = call_method(scope, ctrl, "enqueue", &[val]);
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, ctrl, "enqueue", &[val]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
             None
         }
         // 6: sync-iterable yielded thenable resolved -> enqueue(val)

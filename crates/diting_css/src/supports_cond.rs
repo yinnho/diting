@@ -56,17 +56,41 @@ fn eval_supports(condition: &str, depth: u32) -> Option<bool> {
         let results: Option<Vec<bool>> = parts.iter().map(|p| eval_supports(p, depth)).collect();
         return results.map(|rs| rs.iter().all(|&b| b));
     }
-    // Leaf: selector probes. `CSS.supports(':hover')` / `selector(:has(a))`
-    // are true in Chrome for every pseudo this engine matches; an unknown
-    // pseudo fails like a real browser.
+    // Leaf: selector probes.
+    // - `selector(<complex-selector>)` (CSS Conditional Rules 4): validate via
+    //   `diting_dom::selector::supports_selector` (strict, non-forgiving parsing),
+    //   with a narrow bare-pseudo fallback for Chrome-known simple pseudos not yet
+    //   modeled as `PseudoClass` variants (e.g. `:in-range`, `:fullscreen`).
+    // - Bare `:pseudo` (legacy single-pseudo shorthand used in internal probes):
+    //   checked against `supports::pseudo_known`.
     let probe = condition.trim();
-    let selector_probe = strip_prefix_ci(probe, "selector(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .map(str::trim)
-        .unwrap_or(probe);
-    if let Some(pseudo) = selector_probe.strip_prefix(':') {
+    if let Some(rest) = strip_prefix_ci(probe, "selector(") {
+        if let Some(inner) = rest.strip_suffix(')') {
+            if balanced_inner_is_whole(&probe[8..]) {
+                let inner = inner.trim();
+                if diting_dom::selector::supports_selector(inner) {
+                    return Some(true);
+                }
+                if let Some(pseudo) = inner.strip_prefix(':') {
+                    let is_bare_pseudo = !pseudo.contains('(')
+                        && !pseudo.contains(')')
+                        && !pseudo.bytes().any(|b| {
+                            b.is_ascii_whitespace()
+                                || matches!(b, b',' | b'>' | b'+' | b'~' | b'[' | b'.' | b'#')
+                        });
+                    if is_bare_pseudo {
+                        let name = pseudo.trim_start_matches(':').to_ascii_lowercase();
+                        return Some(supports::pseudo_known(&name));
+                    }
+                }
+                return Some(false);
+            }
+        }
+        return Some(false);
+    }
+    if let Some(pseudo) = probe.strip_prefix(':') {
         let head = pseudo.split('(').next().unwrap_or(pseudo);
-        let known = supports::pseudo_known(head.trim_start_matches(':'));
+        let known = supports::pseudo_known(&head.trim_start_matches(':').to_ascii_lowercase());
         return Some(known);
     }
     // Leaf: `(prop: value)` declaration probe.

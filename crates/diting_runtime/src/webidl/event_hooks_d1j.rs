@@ -96,6 +96,9 @@ fn iframe_win_for_target<'s>(
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    if target.strict_equals(global.into()) {
+        return None;
+    }
     let nt = get_prop(scope, target, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -105,7 +108,9 @@ fn iframe_win_for_target<'s>(
         get_prop(scope, target, "ownerDocument")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())?
     } else {
-        return None;
+        get_prop(scope, target, "document")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|d| get_prop(scope, *d, "_iframeEl").is_some_and(|v| !v.is_undefined()))?
     };
     if get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(doc.into())) {
         return None;
@@ -116,6 +121,14 @@ fn iframe_win_for_target<'s>(
         return None;
     }
     get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+pub(crate) fn is_iframe_win_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+) -> bool {
+    iframe_win_for_target(scope, global, target).is_some()
 }
 
 fn is_handler_slot(
@@ -746,7 +759,9 @@ unsafe extern "C" fn cb_eh_handler(info: *const FunctionCallbackInfo) {
         }
     };
     if target.strict_equals(global.into()) {
-        if ev_type == "error" {
+        if ev_type == "error"
+            && get_prop(scope, global, "__diting_reporting").is_some_and(|v| v.boolean_value(scope))
+        {
             return;
         }
         let ks = v8_str(scope, &key);
@@ -817,6 +832,21 @@ unsafe extern "C" fn cb_eh_handler(info: *const FunctionCallbackInfo) {
         }
         return;
     }
+    if let Some(iwin) = iframe_win_for_target(scope, global, target) {
+        if ev_type == "error"
+            && get_prop(scope, iwin, "_ditingIframeReportingError")
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            return;
+        }
+        if let Some(hv) = get_prop(scope, iwin, &key)
+            .filter(|v| v.is_function())
+            .or_else(|| get_prop(scope, target, &key).filter(|v| v.is_function()))
+        {
+            rv.set(hv);
+            return;
+        }
+    }
     if let Some(hv) = get_prop(scope, target, &key) {
         if hv.is_function() && is_handler_slot(scope, global, target, &key) {
             rv.set(hv);
@@ -855,6 +885,9 @@ unsafe extern "C" fn cb_eh_origin(info: *const FunctionCallbackInfo) {
                     ev_st.set_index(scope, crate::native::event::S_TARGET, doc);
                 }
             }
+        }
+        if ev_type == "hashchange" || ev_type == "popstate" {
+            super::html_dialog_d2::expand_details_for_fragment(scope, global);
         }
         return;
     }

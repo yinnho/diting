@@ -14,7 +14,6 @@ use diting_runtime::state::OpState;
 use url::Url;
 
 use super::super::cors::{cors_response_allows, request_origin};
-use super::super::fetch_walk::FetchNetworkEvent;
 use super::super::state::{fetch_body_byte_limit, DocumentPreloadOutcome, DocumentScriptPreload};
 use super::{push_fetch_settlement, record_fetch_network_event, FetchCredentials};
 
@@ -188,6 +187,7 @@ pub(crate) struct FetchWalkJsonInput<'a> {
     pub(crate) cors_tainted: bool,
     pub(crate) next_hop_protocol: &'a str,
     pub(crate) from_cache: bool,
+    pub(crate) revalidated_304: bool,
     pub(crate) encoded_body_size: usize,
     pub(crate) content_encoding: &'a str,
     pub(crate) redirect_count: usize,
@@ -220,6 +220,9 @@ pub(crate) fn build_fetch_walk_json(i: &FetchWalkJsonInput<'_>) -> String {
         serde_json::json!(i.next_hop_protocol),
     );
     map.insert("fromCache".into(), serde_json::json!(i.from_cache));
+    if i.revalidated_304 {
+        map.insert("revalidated304".into(), serde_json::json!(true));
+    }
     map.insert(
         "encodedBodySize".into(),
         serde_json::json!(i.encoded_body_size),
@@ -421,7 +424,8 @@ pub(super) async fn serve_document_script_preload(
         response_type: None,
         cors_tainted: is_cross_origin,
         next_hop_protocol: "",
-        from_cache: resp.from_cache || resp.status == 304,
+        from_cache: resp.from_cache,
+        revalidated_304: false,
         encoded_body_size: resp.body.len(),
         content_encoding: &content_encoding,
         redirect_count,
@@ -457,4 +461,274 @@ pub(crate) async fn read_live_response_body(
         }
         bytes.extend_from_slice(&chunk);
     }
+}
+
+/// Returns `Some((cors_blocked, error_msg))` when a `redirect: "manual"` 3xx
+/// response must fail with a network error under Fetch §4.2 / §4.5.
+#[allow(clippy::too_many_arguments)] // Fetch §4.4 manual-redirect CORS/no-cors gate
+pub(crate) fn check_manual_redirect_gate(
+    mode: &str,
+    cors_tainted: bool,
+    current_is_cross_origin: bool,
+    credentials: FetchCredentials,
+    effective_origin: &str,
+    allowed_origin: &str,
+    allow_credentials: &str,
+    current_url: &str,
+) -> Option<(bool, String)> {
+    if !(cors_tainted || current_is_cross_origin) {
+        return None;
+    }
+    if mode == "no-cors" {
+        return Some((
+            false,
+            format!(
+                "Manual redirect error: cross-origin no-cors redirect from '{current_url}' blocked"
+            ),
+        ));
+    }
+    if mode == "cors"
+        && !cors_response_allows(
+            credentials,
+            effective_origin,
+            allowed_origin,
+            allow_credentials,
+        )
+    {
+        return Some((
+            true,
+            format!(
+                "CORS error: manual redirect from '{current_url}' blocked: Origin '{effective_origin}' not in Access-Control-Allow-Origin '{allowed_origin}'"
+            ),
+        ));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn populate_browser_hop_headers(
+    hop_headers: &mut HashMap<String, String>,
+    http_client: Option<&diting_net::HttpClient>,
+    current_url: &str,
+    current_method: &diting_net::wire::Method,
+    current_body: &[u8],
+    fetch_initiator: &Url,
+    redirect_hops: &[diting_net::RedirectHop],
+    redirects_followed: usize,
+    current_is_cross_origin: bool,
+    tainted_origin: bool,
+    effective_origin: &str,
+    mode: &str,
+    document_url: &str,
+    referrer_policy: &str,
+    referrer_init: &str,
+) {
+    let method_needs_origin = *current_method != diting_net::wire::Method::GET
+        && *current_method != diting_net::wire::Method::HEAD;
+    if ((method_needs_origin && redirects_followed == 0)
+        || current_is_cross_origin
+        || tainted_origin)
+        && !header_present(hop_headers, "origin")
+    {
+        hop_headers.insert("origin".into(), effective_origin.to_string());
+    }
+    const DEFAULT_UA: &str = diting_env::chrome_target::UA_DEFAULT;
+    let ua_override = hop_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, v)| v.clone());
+    let client_ua = match http_client {
+        Some(hc) => hc.user_agent.read().await.clone(),
+        None => DEFAULT_UA.to_string(),
+    };
+    let effective_ua = ua_override.clone().unwrap_or(client_ua);
+    let (sec_ch_ua, sec_ch_ua_platform) = diting_net::client::derive_client_hints(&effective_ua);
+    if ua_override.is_none() {
+        hop_headers.insert("user-agent".into(), effective_ua);
+    }
+    let cur_parsed = Url::parse(current_url).unwrap_or_else(|_| fetch_initiator.clone());
+    let redirect_crossed_site = redirect_hops.iter().any(|h| {
+        Url::parse(&h.url)
+            .ok()
+            .is_some_and(|u| !diting_net::site::is_same_site(&u, &cur_parsed))
+    });
+    let sec_fetch_site = if redirect_crossed_site {
+        "cross-site"
+    } else {
+        diting_net::site::sec_fetch_site(Some(fetch_initiator), &cur_parsed)
+    };
+    let sec_fetch_mode = if mode.is_empty() { "cors" } else { mode };
+    let default_accept_lang = match http_client {
+        Some(hc) => hc.accept_language.read().await.clone(),
+        None => diting_env::locale::default_accept_language(),
+    };
+    for (name, value) in [
+        ("sec-ch-ua", sec_ch_ua),
+        ("sec-ch-ua-mobile", "?0".to_string()),
+        ("sec-ch-ua-platform", sec_ch_ua_platform),
+        ("accept", "*/*".to_string()),
+        ("accept-language", default_accept_lang),
+        ("sec-fetch-site", sec_fetch_site.to_string()),
+        ("sec-fetch-mode", sec_fetch_mode.to_string()),
+        ("sec-fetch-dest", "empty".to_string()),
+    ] {
+        if !header_present(hop_headers, name) {
+            hop_headers.insert(name.to_string(), value);
+        }
+    }
+    if !header_present(hop_headers, "referer")
+        && (!document_url.is_empty() || referrer_init != "about:client")
+    {
+        if let Ok(target) = Url::parse(current_url) {
+            let doc = Url::parse(document_url).unwrap_or_else(|_| target.clone());
+            let ref_val =
+                super::super::fetch_referer(referrer_policy, referrer_init, &doc, &target);
+            if !ref_val.is_empty() {
+                hop_headers.insert("referer".into(), ref_val);
+            }
+        }
+    }
+    if !header_present(hop_headers, "accept-encoding") {
+        hop_headers.insert(
+            "accept-encoding".into(),
+            diting_net::chrome_headers::ACCEPT_ENCODING.to_string(),
+        );
+    }
+    if !header_present(hop_headers, "content-length") {
+        if !current_body.is_empty() {
+            hop_headers.insert("content-length".into(), current_body.len().to_string());
+        } else if matches!(current_method.as_str(), "POST" | "PUT") {
+            hop_headers.insert("content-length".into(), "0".to_string());
+        }
+    }
+}
+
+pub(crate) fn attach_hop_headers_to_req(
+    mut req: diting_net::wire::RequestBuilder,
+    hop_headers: &HashMap<String, String>,
+    has_cookie: bool,
+) -> diting_net::wire::RequestBuilder {
+    let mut orig_map =
+        diting_net::wire::header::OrigHeaderMap::with_capacity(hop_headers.len() + 1);
+    if has_cookie {
+        orig_map.insert("Cookie");
+    }
+    for (k, v) in hop_headers {
+        let wire_k = match k.as_str() {
+            "accept" => "Accept",
+            "accept-language" => "Accept-Language",
+            "accept-encoding" => "Accept-Encoding",
+            "user-agent" => "User-Agent",
+            "referer" => "Referer",
+            "origin" => "Origin",
+            "content-length" => "Content-Length",
+            other => other,
+        };
+        orig_map.insert(wire_k.to_string());
+        if let Ok(hname) = diting_net::wire::header::HeaderName::from_bytes(k.as_bytes()) {
+            let iso: Vec<u8> = v
+                .chars()
+                .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+                .collect();
+            if let Ok(hval) = diting_net::wire::header::HeaderValue::from_bytes(&iso) {
+                req = req.header(hname, hval);
+                continue;
+            }
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    req.orig_headers(orig_map)
+}
+
+/// Network-event payload the walk hands back to its driver, which records it
+/// into OpState (`fetch-{N}` id space, body store, js_network_events) once
+/// the walk returns and OpState is reachable again.
+pub(crate) struct FetchNetworkEvent {
+    pub(crate) url: String,
+    pub(crate) method: String,
+    pub(crate) status: u16,
+    pub(crate) response_headers: HashMap<String, String>,
+    pub(crate) request_headers: HashMap<String, String>,
+    pub(crate) body_size: usize,
+    pub(crate) stored_text: Option<String>,
+    pub(crate) resp_body_base64: String,
+    pub(crate) final_url: String,
+    pub(crate) redirects: Vec<diting_net::RedirectHop>,
+    pub(crate) started: f64,
+    pub(crate) post_data: Option<String>,
+}
+
+/// A walk failure to replay into the network-event log.
+pub(crate) struct FetchFailure {
+    pub(crate) url: String,
+    pub(crate) method: String,
+    pub(crate) reason: String,
+    pub(crate) kind: diting_net::NetFailure,
+    pub(crate) final_url: String,
+    pub(crate) redirects: Vec<diting_net::RedirectHop>,
+    pub(crate) started: f64,
+}
+
+/// What [`super::super::fetch_walk::fetch_url_walk`] produces: the JSON
+/// envelope plus the optional network event to record once OpState is
+/// reachable again.
+pub(crate) struct FetchWalkOutcome {
+    pub(crate) json: String,
+    pub(crate) network: Option<FetchNetworkEvent>,
+}
+
+pub(crate) fn lookup_shared_http_cache(
+    http_client: Option<&diting_net::HttpClient>,
+    url: &str,
+    hop_headers: &HashMap<String, String>,
+) -> Option<(diting_net::Response, diting_net::WireResponseMeta)> {
+    let mut cached = http_client?.fetch_cache_lookup(url, Some(hop_headers))?;
+    cached.from_cache = true;
+    let meta = diting_net::WireResponseMeta {
+        status_text: None,
+        next_hop_protocol: String::new(),
+        content_encoding: cached
+            .header("content-encoding")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase(),
+        encoded_body_size: Some(cached.body.len()),
+    };
+    Some((cached, meta))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_shared_http_cache(
+    http_client: Option<&diting_net::HttpClient>,
+    eff_cache_mode: &str,
+    method: &str,
+    status: u16,
+    content_encoding: &str,
+    url: &str,
+    req_headers: &HashMap<String, String>,
+    resp_headers: &HashMap<String, String>,
+    body: &[u8],
+) {
+    if eff_cache_mode == "no-store"
+        || !method.eq_ignore_ascii_case("GET")
+        || matches!(status, 301 | 302 | 303 | 307 | 308)
+        || !content_encoding.is_empty()
+    {
+        return;
+    }
+    let (Some(hc), Ok(parsed_u)) = (http_client, Url::parse(url)) else {
+        return;
+    };
+    let net_resp = diting_net::Response {
+        url: parsed_u,
+        status,
+        headers: resp_headers.clone(),
+        body: body.to_vec(),
+        redirected_from: Vec::new(),
+        redirect_hops: Vec::new(),
+        request_headers: req_headers.clone(),
+        from_cache: false,
+        via_proxy: false,
+    };
+    hc.fetch_cache_store(url, Some(req_headers), &net_resp);
 }

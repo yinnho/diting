@@ -46,37 +46,39 @@ fn decode_hash_base64(s: &str) -> Option<Vec<u8>> {
     if trimmed.is_empty() {
         return None;
     }
+    let no_pad = trimmed.trim_end_matches('=');
+    if no_pad.is_empty() || trimmed.len() - no_pad.len() > 2 {
+        return None;
+    }
     STANDARD
         .decode(trimmed)
-        .or_else(|_| STANDARD_NO_PAD.decode(trimmed.trim_end_matches('=')))
+        .or_else(|_| STANDARD_NO_PAD.decode(no_pad))
         .or_else(|_| URL_SAFE.decode(trimmed))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed.trim_end_matches('=')))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(no_pad))
         .ok()
 }
 
-/// Verify W3C Subresource Integrity metadata (`integrity="sha256-... sha384-..."`)
-/// against `body`.
-///
-/// Per W3C SRI §3.3–3.4:
-/// - Empty metadata or metadata containing ONLY unrecognized hash functions passes (`true`).
-/// - Among recognized algorithms (`sha512 > sha384 > sha256`), only tokens using the
-///   strongest present algorithm are considered.
-/// - Returns `true` iff at least one strongest-algorithm token matches `body`.
+fn parse_sri_tokens(integrity_metadata: &str) -> Vec<(HashAlgo, Vec<u8>)> {
+    integrity_metadata
+        .split_ascii_whitespace()
+        .filter_map(|raw_tok| {
+            let (alg_str, b64_part) = raw_tok.split('?').next()?.split_once('-')?;
+            Some((
+                HashAlgo::from_prefix(alg_str)?,
+                decode_hash_base64(b64_part)?,
+            ))
+        })
+        .collect()
+}
+
+/// True iff `integrity_metadata` contains at least one valid recognized hash token.
+pub fn has_valid_sri_metadata(integrity_metadata: &str) -> bool {
+    !parse_sri_tokens(integrity_metadata).is_empty()
+}
+
+/// Verify W3C Subresource Integrity metadata (`sha256`/`sha384`/`sha512`) against `body`.
 pub fn verify_subresource_integrity(body: &[u8], integrity_metadata: &str) -> bool {
-    let mut parsed: Vec<(HashAlgo, Option<Vec<u8>>)> = Vec::new();
-    for raw_tok in integrity_metadata.split_ascii_whitespace() {
-        let without_opts = raw_tok.split('?').next().unwrap_or(raw_tok);
-        let Some((alg_str, b64_part)) = without_opts.split_once('-') else {
-            continue;
-        };
-        let Some(algo) = HashAlgo::from_prefix(alg_str) else {
-            continue;
-        };
-        if b64_part.is_empty() {
-            continue;
-        }
-        parsed.push((algo, decode_hash_base64(b64_part)));
-    }
+    let parsed = parse_sri_tokens(integrity_metadata);
     let Some(strongest) = parsed.iter().map(|(a, _)| *a).max() else {
         return true;
     };
@@ -84,7 +86,7 @@ pub fn verify_subresource_integrity(body: &[u8], integrity_metadata: &str) -> bo
     parsed
         .into_iter()
         .filter(|(a, _)| *a == strongest)
-        .any(|(_, expected)| expected.as_deref() == Some(actual.as_slice()))
+        .any(|(_, expected)| expected.as_slice() == actual.as_slice())
 }
 
 /// Enforce Fetch §4.9 `Cross-Origin-Resource-Policy` on cross-origin `no-cors` responses.
@@ -569,7 +571,26 @@ fn directive_has_report_sample(sources: &[SourceExpr]) -> bool {
 }
 
 fn clip_sample(s: &str) -> String {
-    s.chars().take(40).collect()
+    let mut out = String::new();
+    let mut utf16 = 0usize;
+    for ch in s.chars() {
+        if utf16 >= 40 {
+            break;
+        }
+        out.push(ch);
+        utf16 += ch.len_utf16();
+    }
+    out
+}
+
+fn clip_eval_sample(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix("eval|") {
+        format!("eval|{}", clip_sample(rest))
+    } else if let Some(rest) = s.strip_prefix("Function|") {
+        format!("Function|{}", clip_sample(rest))
+    } else {
+        clip_sample(s)
+    }
 }
 
 fn directive_allows_inline(
@@ -887,6 +908,11 @@ fn url_directive_chain(
             &["script-src-elem", "script-src", "default-src"],
             ExternalKind::DynamicScript,
         ),
+        "worklet" => (
+            "script-src-elem",
+            &["script-src-elem", "script-src", "default-src"],
+            ExternalKind::Other,
+        ),
         "style" => (
             "style-src-elem",
             &["style-src-elem", "style-src", "default-src"],
@@ -935,6 +961,11 @@ fn inline_directive_chain(kind: &str) -> Option<(&'static str, &'static [&'stati
             "script-src-elem",
             &["script-src-elem", "script-src", "default-src"],
             false,
+        ),
+        "navigation" => (
+            "script-src-elem",
+            &["script-src-elem", "script-src", "default-src"],
+            true,
         ),
         "script-attr" => (
             "script-src-attr",
@@ -1078,6 +1109,17 @@ impl CspPolicyList {
             .doc_url
             .map(strip_url_for_report)
             .unwrap_or_else(|| ctx.doc_uri.to_string());
+        let source_file = if ctx.source_file.is_empty() {
+            String::new()
+        } else if let Ok(u) = Url::parse(ctx.source_file) {
+            strip_url_for_report(&u)
+        } else {
+            ctx.source_file
+                .split('#')
+                .next()
+                .unwrap_or(ctx.source_file)
+                .to_string()
+        };
         QueuedCspViolation {
             document_uri,
             referrer: ctx.referrer.to_string(),
@@ -1087,7 +1129,7 @@ impl CspPolicyList {
             original_policy: policy.raw_policy.clone(),
             disposition,
             status_code: self.doc_status_code(ctx.doc_url),
-            source_file: ctx.source_file.to_string(),
+            source_file,
             line_number: ctx.line,
             column_number: ctx.col,
             sample,
@@ -1219,7 +1261,7 @@ impl CspPolicyList {
                 return None;
             }
             let sample = if directive_has_report_sample(srcs) {
-                clip_sample(sample_source)
+                clip_eval_sample(sample_source)
             } else {
                 String::new()
             };
@@ -1258,7 +1300,7 @@ impl CspPolicyList {
         sink_name: &str,
         value_sample: &str,
     ) -> bool {
-        let sample = clip_sample(&format!("{sink_name}|{value_sample}"));
+        let sample = format!("{sink_name}|{}", clip_sample(value_sample));
         self.eval_all_policies(ctx, "require-trusted-types-for", |p| {
             p.requires_tt_script
                 .then(|| ("trusted-types-sink".to_string(), sample.clone()))
@@ -1319,38 +1361,23 @@ impl CspPolicyList {
         })
     }
 
-    pub fn allows_external_script(
-        &self,
-        doc_url: Option<&Url>,
-        u: &Url,
-        nonce: Option<&str>,
-    ) -> bool {
-        self.allows_url_kind("script", doc_url, u, nonce)
+    pub fn allows_external_script(&self, doc: Option<&Url>, u: &Url, nonce: Option<&str>) -> bool {
+        self.allows_url_kind("script", doc, u, nonce)
     }
-    pub fn allows_dynamic_script(
-        &self,
-        doc_url: Option<&Url>,
-        u: &Url,
-        nonce: Option<&str>,
-    ) -> bool {
-        self.allows_url_kind("script-dynamic", doc_url, u, nonce)
+    pub fn allows_dynamic_script(&self, doc: Option<&Url>, u: &Url, nonce: Option<&str>) -> bool {
+        self.allows_url_kind("script-dynamic", doc, u, nonce)
     }
-    pub fn allows_external_style(
-        &self,
-        doc_url: Option<&Url>,
-        u: &Url,
-        nonce: Option<&str>,
-    ) -> bool {
-        self.allows_url_kind("style", doc_url, u, nonce)
+    pub fn allows_external_style(&self, doc: Option<&Url>, u: &Url, nonce: Option<&str>) -> bool {
+        self.allows_url_kind("style", doc, u, nonce)
     }
-    pub fn allows_connect(&self, doc_url: Option<&Url>, u: &Url) -> bool {
-        self.allows_url_kind("connect", doc_url, u, None)
+    pub fn allows_connect(&self, doc: Option<&Url>, u: &Url) -> bool {
+        self.allows_url_kind("connect", doc, u, None)
     }
-    pub fn allows_worker(&self, doc_url: Option<&Url>, u: &Url) -> bool {
-        self.allows_url_kind("worker", doc_url, u, None)
+    pub fn allows_worker(&self, doc: Option<&Url>, u: &Url) -> bool {
+        self.allows_url_kind("worker", doc, u, None)
     }
-    pub fn allows_base_uri(&self, doc_url: Option<&Url>, u: &Url) -> bool {
-        self.allows_url_kind("base-uri", doc_url, u, None)
+    pub fn allows_base_uri(&self, doc: Option<&Url>, u: &Url) -> bool {
+        self.allows_url_kind("base-uri", doc, u, None)
     }
     pub fn allows_inline_script(&self, src: &str, nonce: Option<&str>) -> bool {
         const CHAIN: &[&str] = &["script-src-elem", "script-src", "default-src"];
@@ -1394,32 +1421,52 @@ impl CspPolicyList {
         out
     }
 
+    /// Check `frame-ancestors` (NO fallback to `default-src`) and return
+    /// every violating policy so callers can deliver `frame-ancestors` reports.
+    pub fn check_frame_ancestors_violations(
+        &self,
+        frame_url: Option<&Url>,
+        ancestor_origins: &[String],
+    ) -> Vec<CspViolation> {
+        let mut out = Vec::new();
+        for policy in &self.policies {
+            let Some(srcs) = policy.directives.get("frame-ancestors") else {
+                continue;
+            };
+            let violated = if srcs.is_empty() || srcs.iter().all(|s| matches!(s, SourceExpr::None))
+            {
+                true
+            } else {
+                ancestor_origins.iter().any(|anc| {
+                    anc.is_empty()
+                        || anc == "null"
+                        || Url::parse(anc)
+                            .ok()
+                            .is_none_or(|u| !sources_allow_url(srcs, frame_url, &u))
+                })
+            };
+            if violated {
+                out.push(CspViolation {
+                    effective_directive: "frame-ancestors".to_string(),
+                    violated_directive: "frame-ancestors".to_string(),
+                    original_policy: policy.raw_policy.clone(),
+                    report_to: policy.report_to.clone(),
+                    report_uris: policy.report_uris.clone(),
+                    sample: String::new(),
+                });
+            }
+        }
+        out
+    }
+
     /// Check `frame-ancestors` (NO fallback to `default-src`).
     pub fn allows_frame_ancestors(
         &self,
         frame_url: Option<&Url>,
         ancestor_origins: &[String],
     ) -> bool {
-        for policy in &self.policies {
-            let Some(srcs) = policy.directives.get("frame-ancestors") else {
-                continue;
-            };
-            if srcs.is_empty() || srcs.iter().all(|s| matches!(s, SourceExpr::None)) {
-                return false;
-            }
-            for anc in ancestor_origins {
-                if anc.is_empty() || anc == "null" {
-                    return false;
-                }
-                let Ok(anc_url) = Url::parse(anc) else {
-                    return false;
-                };
-                if !sources_allow_url(srcs, frame_url, &anc_url) {
-                    return false;
-                }
-            }
-        }
-        true
+        self.check_frame_ancestors_violations(frame_url, ancestor_origins)
+            .is_empty()
     }
 }
 

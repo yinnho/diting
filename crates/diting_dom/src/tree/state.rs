@@ -12,8 +12,11 @@ use super::{DomTree, DomTreeInner, NodeId};
 /// so `:focus-visible`, keyboard-input heuristic, and `<dialog>:modal` share
 /// the tree's lifetime and node-free cleanup without touching `tree.rs`.
 const KEY_FOCUS_VISIBLE: &str = "\0__diting_focus_visible";
+const KEY_FOCUS_VISIBLE_EXPLICIT_FALSE: &str = "\0__diting_fv_explicit_false";
 const KEY_LAST_INPUT_NOT_KBD: &str = "\0__diting_last_input_not_kbd";
 const KEY_MODAL_DIALOG: &str = "\0__diting_modal_dialog";
+const KEY_USER_INTERACTED: &str = "\0__diting_user_interacted";
+const KEY_XML_DOCUMENT: &str = "\0__diting_xml_document";
 
 fn set_internal_flag(inner: &mut DomTreeInner, id: NodeId, key: &str, on: bool) -> bool {
     if on {
@@ -122,6 +125,7 @@ impl DomTree {
             let doc = inner.document;
             inner.focused_node = id;
             set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE, vis);
+            set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE_EXPLICIT_FALSE, false);
             // A pseudo-state flip changes computed styles (:focus, :focus-within)
             // without touching tree shape, and the style-carrying caches
             // (layout_cache behind computed_style, solved boxes) only re-key
@@ -138,10 +142,24 @@ impl DomTree {
     }
 
     /// True when `id` is the focused node and `:focus-visible` is active.
+    /// Text-entry controls match `:focus-visible` whenever focused unless
+    /// explicitly suppressed via `focus({ focusVisible: false })` (so changing
+    /// `<input type="button">` to `type="text"` while focused enables
+    /// `:focus-visible`, per WPT `focus-visible-027.html`).
     pub fn is_focus_visible(&self, id: NodeId) -> bool {
         let inner = self.inner.borrow();
-        inner.focused_node == Some(id)
-            && has_internal_flag(&inner, inner.document, KEY_FOCUS_VISIBLE)
+        if inner.focused_node != Some(id) {
+            return false;
+        }
+        if has_internal_flag(&inner, inner.document, KEY_FOCUS_VISIBLE) {
+            return true;
+        }
+        !has_internal_flag(&inner, inner.document, KEY_FOCUS_VISIBLE_EXPLICIT_FALSE)
+            && inner
+                .nodes
+                .get(id.index())
+                .and_then(|n| n.as_ref())
+                .is_some_and(crate::selector::is_text_entry_node)
     }
 
     /// Chromium initial-load heuristic: defaults to `true` before any pointer
@@ -160,6 +178,18 @@ impl DomTree {
     /// Atomically update focus target, `:focus-visible` flag, and optionally
     /// the `last_input_was_keyboard` modality tracker.
     pub fn set_focus_visible(&self, id: Option<NodeId>, visible: bool, was_kbd: Option<bool>) {
+        self.set_focus_visible_ex(id, visible, was_kbd, false);
+    }
+
+    /// Like [`Self::set_focus_visible`], with an `explicit_false` marker when
+    /// script explicitly requested `focus({ focusVisible: false })`.
+    pub fn set_focus_visible_ex(
+        &self,
+        id: Option<NodeId>,
+        visible: bool,
+        was_kbd: Option<bool>,
+        explicit_false: bool,
+    ) {
         let changed = {
             let mut inner = self.inner.borrow_mut();
             let doc = inner.document;
@@ -170,7 +200,13 @@ impl DomTree {
             inner.focused_node = id;
             let vis_changed =
                 set_internal_flag(&mut inner, doc, KEY_FOCUS_VISIBLE, id.is_some() && visible);
-            let any = focus_changed || vis_changed;
+            let exp_changed = set_internal_flag(
+                &mut inner,
+                doc,
+                KEY_FOCUS_VISIBLE_EXPLICIT_FALSE,
+                id.is_some() && !visible && explicit_false,
+            );
+            let any = focus_changed || vis_changed || exp_changed;
             if any {
                 inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
                 inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
@@ -182,10 +218,78 @@ impl DomTree {
         }
     }
 
-    /// True when `id` is an open modal `<dialog>` (opened via `showModal()`).
+    /// True when `id` is an open modal `<dialog>` (opened via `showModal()`)
+    /// and still connected to the document.
     pub fn is_modal_dialog(&self, id: NodeId) -> bool {
+        let flag = {
+            let inner = self.inner.borrow();
+            has_internal_flag(&inner, id, KEY_MODAL_DIALOG)
+        };
+        flag && self.is_connected(id)
+    }
+
+    /// True when this tree represents a non-HTML (XML/XHTML/SVG) document,
+    /// where attribute and tag selector names preserve ASCII case.
+    pub fn is_xml_document(&self) -> bool {
         let inner = self.inner.borrow();
-        has_internal_flag(&inner, id, KEY_MODAL_DIALOG)
+        let doc = inner.document;
+        if has_internal_flag(&inner, doc, KEY_XML_DOCUMENT) {
+            return true;
+        }
+        let mut cur = inner
+            .nodes
+            .get(doc.index())
+            .and_then(|s| s.as_ref())
+            .and_then(|n| n.first_child);
+        while let Some(cid) = cur {
+            let Some(node) = inner.nodes.get(cid.index()).and_then(|s| s.as_ref()) else {
+                break;
+            };
+            if let super::NodeData::Element { name, attrs, .. } = &node.data {
+                if name.ns != diting_html5ever::ns!(html) {
+                    return true;
+                }
+                if attrs
+                    .iter()
+                    .any(|a| a.name.ns == diting_html5ever::ns!(xmlns))
+                {
+                    return true;
+                }
+                return false;
+            }
+            cur = node.next_sibling;
+        }
+        false
+    }
+
+    /// Explicit override for XML/XHTML document mode when constructed via DOM APIs.
+    pub fn set_xml_document(&self, is_xml: bool) {
+        let mut inner = self.inner.borrow_mut();
+        let doc = inner.document;
+        set_internal_flag(&mut inner, doc, KEY_XML_DOCUMENT, is_xml);
+    }
+
+    /// Per-element user-interacted bit backing `:user-valid` / `:user-invalid`.
+    pub fn is_user_interacted(&self, id: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        has_internal_flag(&inner, id, KEY_USER_INTERACTED)
+    }
+
+    /// Set or clear the user-interacted bit for `id` (set on user input/change/
+    /// blur/submit; cleared on form reset).
+    pub fn set_user_interacted(&self, id: NodeId, interacted: bool) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let changed = set_internal_flag(&mut inner, id, KEY_USER_INTERACTED, interacted);
+            if changed {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            }
+            changed
+        };
+        if changed {
+            self.note_state_change();
+        }
     }
 
     /// Set or clear `<dialog>:modal` state for `id`.
@@ -619,6 +723,233 @@ impl DomTree {
         is_submittable_or_fs && self.is_disabled_by_fieldset(id)
     }
 
+    fn is_in_datalist(&self, id: NodeId) -> bool {
+        self.ancestors(id).into_iter().any(|a| {
+            self.with_node(a, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("datalist"))
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    fn radio_group_has_checked(&self, id: NodeId, name: &str) -> bool {
+        let form_of = |nid: NodeId| {
+            self.ancestors(nid).into_iter().find(|a| {
+                self.with_node(*a, |n| {
+                    n.as_element()
+                        .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("form"))
+                })
+                .unwrap_or(false)
+            })
+        };
+        let owner = form_of(id);
+        let scope = owner
+            .or_else(|| self.tree_scope_root(id))
+            .unwrap_or_else(|| self.document());
+        self.descendants(scope).into_iter().any(|cand| {
+            let hit = self
+                .with_node(cand, |n| {
+                    n.as_element()
+                        .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("input"))
+                        && n.get_attribute("type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                        && n.get_attribute("name") == Some(name)
+                        && n.live_checked()
+                            .unwrap_or_else(|| n.get_attribute("checked").is_some())
+                })
+                .unwrap_or(false);
+            hit && form_of(cand) == owner
+        })
+    }
+
+    fn is_native_control_candidate(&self, id: NodeId) -> bool {
+        if self.is_control_disabled(id) || self.is_in_datalist(id) {
+            return false;
+        }
+        self.with_node(id, |n| {
+            let Some(e) = n.as_element() else {
+                return false;
+            };
+            match e.local.as_str() {
+                "input" => {
+                    let t = n
+                        .get_attribute("type")
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_else(|| "text".into());
+                    !matches!(t.as_str(), "hidden" | "reset" | "button")
+                        && n.get_attribute("readonly").is_none()
+                }
+                "textarea" => n.get_attribute("readonly").is_none(),
+                "select" => true,
+                _ => false,
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    fn native_constraint_invalid(&self, id: NodeId) -> bool {
+        if self.is_custom_invalid(id) {
+            return true;
+        }
+        enum Check {
+            Ok,
+            Invalid,
+            RadioRequired(String),
+            TextareaRequired,
+            SelectRequired,
+        }
+        let check = self
+            .with_node(id, |n| {
+                let Some(e) = n.as_element() else {
+                    return Check::Ok;
+                };
+                let req = n.get_attribute("required").is_some();
+                match e.local.as_str() {
+                    "input" => {
+                        let t = n
+                            .get_attribute("type")
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_else(|| "text".into());
+                        match t.as_str() {
+                            "checkbox" => {
+                                let checked = n
+                                    .live_checked()
+                                    .unwrap_or_else(|| n.get_attribute("checked").is_some());
+                                if req && !checked {
+                                    Check::Invalid
+                                } else {
+                                    Check::Ok
+                                }
+                            }
+                            "radio" => {
+                                let checked = n
+                                    .live_checked()
+                                    .unwrap_or_else(|| n.get_attribute("checked").is_some());
+                                if !req || checked {
+                                    Check::Ok
+                                } else if let Some(name) =
+                                    n.get_attribute("name").filter(|s| !s.is_empty())
+                                {
+                                    Check::RadioRequired(name.to_string())
+                                } else {
+                                    Check::Invalid
+                                }
+                            }
+                            "submit" | "image" | "range" | "color" => Check::Ok,
+                            _ => {
+                                let val = n
+                                    .live_value()
+                                    .or_else(|| n.get_attribute("value"))
+                                    .unwrap_or("");
+                                if req && val.is_empty() {
+                                    return Check::Invalid;
+                                }
+                                if val.is_empty() {
+                                    return Check::Ok;
+                                }
+                                if t == "email" {
+                                    let multi = n.get_attribute("multiple").is_some();
+                                    let ok = if multi {
+                                        val.split(',').all(|p| is_valid_html_email(p.trim()))
+                                    } else {
+                                        is_valid_html_email(val)
+                                    };
+                                    if !ok {
+                                        return Check::Invalid;
+                                    }
+                                } else if t == "url" {
+                                    if !is_valid_html_url(val) {
+                                        return Check::Invalid;
+                                    }
+                                } else if t == "number" {
+                                    let Ok(num) = val.parse::<f64>() else {
+                                        return Check::Invalid;
+                                    };
+                                    if !num.is_finite() {
+                                        return Check::Invalid;
+                                    }
+                                    if let Some(min) =
+                                        n.get_attribute("min").and_then(|s| s.parse::<f64>().ok())
+                                    {
+                                        if num < min {
+                                            return Check::Invalid;
+                                        }
+                                    }
+                                    if let Some(max) =
+                                        n.get_attribute("max").and_then(|s| s.parse::<f64>().ok())
+                                    {
+                                        if num > max {
+                                            return Check::Invalid;
+                                        }
+                                    }
+                                }
+                                Check::Ok
+                            }
+                        }
+                    }
+                    "textarea" => {
+                        if !req {
+                            return Check::Ok;
+                        }
+                        match n.live_value() {
+                            Some(v) => {
+                                if v.is_empty() {
+                                    Check::Invalid
+                                } else {
+                                    Check::Ok
+                                }
+                            }
+                            None => Check::TextareaRequired,
+                        }
+                    }
+                    "select" => {
+                        if req {
+                            Check::SelectRequired
+                        } else {
+                            Check::Ok
+                        }
+                    }
+                    _ => Check::Ok,
+                }
+            })
+            .unwrap_or(Check::Ok);
+        match check {
+            Check::Ok => false,
+            Check::Invalid => true,
+            Check::RadioRequired(name) => !self.radio_group_has_checked(id, &name),
+            Check::TextareaRequired => self.text_content(id).is_empty(),
+            Check::SelectRequired => {
+                let mut selected_val: Option<String> = None;
+                let mut first_val: Option<String> = None;
+                for cid in self.descendants(id) {
+                    let opt = self.with_node(cid, |n| {
+                        let e = n.as_element()?;
+                        if e.local.as_str() != "option" {
+                            return None;
+                        }
+                        let sel = n
+                            .live_checked()
+                            .unwrap_or_else(|| n.get_attribute("selected").is_some());
+                        let val = n.get_attribute("value").map(str::to_string);
+                        Some((sel, val))
+                    });
+                    if let Some(Some((sel, val_attr))) = opt {
+                        let val = val_attr.unwrap_or_else(|| self.text_content(cid));
+                        if first_val.is_none() {
+                            first_val = Some(val.clone());
+                        }
+                        if sel {
+                            selected_val = Some(val);
+                            break;
+                        }
+                    }
+                }
+                selected_val.or(first_val).is_none_or(|v| v.is_empty())
+            }
+        }
+    }
+
     /// Evaluate `:invalid` for FACE controls, native form controls, and `<form>`.
     pub fn is_element_invalid(&self, id: NodeId) -> bool {
         if self.is_form_associated(id) {
@@ -627,7 +958,6 @@ impl DomTree {
         let tag = self.with_node(id, |n| n.as_element().map(|e| e.local.to_string()));
         match tag.flatten().as_deref() {
             Some("form") => {
-                // Collect descendants of `<form>` and check if any owned control is invalid.
                 let max_steps = self.node_slot_count().saturating_add(16);
                 let mut steps = 0usize;
                 let mut stack = Vec::new();
@@ -645,14 +975,20 @@ impl DomTree {
                     if let Some(fc) = self.with_node(cur, |n| n.first_child).flatten() {
                         stack.push(fc);
                     }
-                    if self.is_custom_invalid(cur) && !self.is_control_disabled(cur) {
+                    if self.is_form_associated(cur) {
+                        if !self.is_control_disabled(cur) && self.is_custom_invalid(cur) {
+                            return true;
+                        }
+                    } else if self.is_native_control_candidate(cur)
+                        && self.native_constraint_invalid(cur)
+                    {
                         return true;
                     }
                 }
                 false
             }
             Some("input" | "select" | "textarea") => {
-                !self.is_control_disabled(id) && self.is_custom_invalid(id)
+                self.is_native_control_candidate(id) && self.native_constraint_invalid(id)
             }
             _ => false,
         }
@@ -667,9 +1003,102 @@ impl DomTree {
         match tag.flatten().as_deref() {
             Some("form") => !self.is_element_invalid(id),
             Some("input" | "select" | "textarea") => {
-                !self.is_control_disabled(id) && !self.is_custom_invalid(id)
+                self.is_native_control_candidate(id) && !self.native_constraint_invalid(id)
             }
             _ => false,
         }
     }
+
+    /// Evaluate `:user-valid` (HTML §4.15.3): matches only form controls (NOT
+    /// `<form>` or `<fieldset>`) after user interaction when valid.
+    pub fn is_element_user_valid(&self, id: NodeId) -> bool {
+        if !self.is_user_interacted(id) {
+            return false;
+        }
+        if self.is_form_associated(id) {
+            return !self.is_control_disabled(id) && !self.is_custom_invalid(id);
+        }
+        let is_ctrl = self
+            .with_node(id, |n| {
+                n.as_element()
+                    .is_some_and(|e| matches!(e.local.as_str(), "input" | "select" | "textarea"))
+            })
+            .unwrap_or(false);
+        is_ctrl && self.is_native_control_candidate(id) && !self.native_constraint_invalid(id)
+    }
+
+    /// Evaluate `:user-invalid` (HTML §4.15.3): matches only form controls (NOT
+    /// `<form>` or `<fieldset>`) after user interaction when invalid.
+    pub fn is_element_user_invalid(&self, id: NodeId) -> bool {
+        if !self.is_user_interacted(id) {
+            return false;
+        }
+        if self.is_form_associated(id) {
+            return !self.is_control_disabled(id) && self.is_custom_invalid(id);
+        }
+        let is_ctrl = self
+            .with_node(id, |n| {
+                n.as_element()
+                    .is_some_and(|e| matches!(e.local.as_str(), "input" | "select" | "textarea"))
+            })
+            .unwrap_or(false);
+        is_ctrl && self.is_native_control_candidate(id) && self.native_constraint_invalid(id)
+    }
+}
+
+fn is_valid_html_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let local_ok = local.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'!'
+                    | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'/'
+                    | b'='
+                    | b'?'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'{'
+                    | b'|'
+                    | b'}'
+                    | b'~'
+                    | b'-'
+            )
+    });
+    if !local_ok {
+        return false;
+    }
+    domain.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && lbl.len() <= 63
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn is_valid_html_url(s: &str) -> bool {
+    let Some((scheme, rest)) = s.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        && !rest.chars().any(|c| c.is_whitespace())
 }

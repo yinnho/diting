@@ -291,7 +291,46 @@ fn css_top_level_tokens(v: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn css_length_value_ok(v: &str) -> bool {
+fn is_non_negative_css_length_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "inline-size"
+            | "block-size"
+            | "min-inline-size"
+            | "min-block-size"
+            | "max-inline-size"
+            | "max-block-size"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "padding-inline"
+            | "padding-inline-start"
+            | "padding-inline-end"
+            | "padding-block"
+            | "padding-block-start"
+            | "padding-block-end"
+            | "border-width"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "gap"
+            | "row-gap"
+            | "column-gap"
+            | "grid-row-gap"
+            | "grid-column-gap"
+    )
+}
+
+fn css_length_value_ok(v: &str, allow_negative: bool) -> bool {
     static RE_KW: OnceLock<Regex> = OnceLock::new();
     static RE_LEN: OnceLock<Regex> = OnceLock::new();
     static RE_NUM: OnceLock<Regex> = OnceLock::new();
@@ -301,7 +340,7 @@ fn css_length_value_ok(v: &str) -> bool {
             .unwrap()
     });
     let len = RE_LEN.get_or_init(|| {
-        Regex::new(r"(?i)^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:px|em|rem|%|vh|vw|vmin|vmax|svh|lvh|dvh|svw|lvw|dvw|ch|ex|q|mm|cm|in|pt|pc)$").unwrap()
+        Regex::new(r"(?i)^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:px|em|rem|%|vh|vw|vi|vb|vmin|vmax|svh|lvh|dvh|svw|lvw|dvw|ch|ex|q|mm|cm|in|pt|pc|lh|rlh)$").unwrap()
     });
     let num =
         RE_NUM.get_or_init(|| Regex::new(r"(?i)^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$").unwrap());
@@ -313,10 +352,22 @@ fn css_length_value_ok(v: &str) -> bool {
         return false;
     }
     toks.iter().all(|t| {
-        kw.is_match(t)
-            || len.is_match(t)
-            || (num.is_match(t) && t.parse::<f64>().ok() == Some(0.0))
-            || fn_re.is_match(t)
+        if kw.is_match(t) || fn_re.is_match(t) {
+            return true;
+        }
+        if len.is_match(t) {
+            if !allow_negative && t.starts_with('-') && !t.ends_with('%') {
+                let num_part: String = t
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E'))
+                    .collect();
+                if num_part.parse::<f64>().is_ok_and(|n| n < 0.0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        num.is_match(t) && t.parse::<f64>().ok() == Some(0.0)
     })
 }
 
@@ -339,7 +390,10 @@ unsafe extern "C" fn cb_css_decl_accepted(info: *const FunctionCallbackInfo) {
     let Some(vs) = args.get(1).to_string(scope) else {
         return;
     };
-    let ok = css_length_value_ok(&vs.to_rust_string_lossy(scope));
+    let ok = css_length_value_ok(
+        &vs.to_rust_string_lossy(scope),
+        !is_non_negative_css_length_prop(&name),
+    );
     rv.set(v8::Boolean::new(scope, ok).into());
 }
 
@@ -422,12 +476,21 @@ unsafe extern "C" fn cb_sp_get(info: *const FunctionCallbackInfo) {
     }
     let ps = p.to_rust_string_lossy(scope);
     if is_digits(&ps) {
+        let lk = v8::String::new(scope, "length").unwrap();
+        let len = t
+            .get(scope, lk.into())
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        let idx = ps.parse::<u32>().unwrap_or(u32::MAX);
+        if idx >= len {
+            rv.set(v8::undefined(scope).into());
+            return;
+        }
         let ik = v8::String::new(scope, "item").unwrap();
         if let Some(itf) = t
             .get(scope, ik.into())
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
-            let idx = ps.parse::<u32>().unwrap_or(u32::MAX);
             let iv = v8::Integer::new_from_unsigned(scope, idx);
             if let Some(v) = itf.call(scope, t.into(), &[iv.into()]) {
                 rv.set(v);

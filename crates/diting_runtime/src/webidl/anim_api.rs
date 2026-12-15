@@ -669,6 +669,7 @@ unsafe extern "C" fn cb_diting_animate(info: *const FunctionCallbackInfo) {
         return;
     };
     let mut composite = "replace".to_string();
+    let mut iter_composite = "replace".to_string();
     let mut pseudo: Option<String> = None;
     let mut id = String::new();
     if let Ok(oo) = Local::<v8::Object>::try_from(opts) {
@@ -683,6 +684,19 @@ unsafe extern "C" fn cb_diting_animate(info: *const FunctionCallbackInfo) {
                 return;
             }
             composite = c;
+        }
+        if let Some(icv) = read_prop(scope, oo, "iterationComposite").filter(|v| !v.is_undefined())
+        {
+            let ic = icv.to_rust_string_lossy(scope);
+            if !matches!(ic.as_str(), "replace" | "accumulate") {
+                fail(
+                    scope,
+                    &format!("The provided value '{ic}' is not a valid enum value of type IterationCompositeOperation."),
+                    Some(&format!("{pre}: Failed to read the 'iterationComposite' property from 'KeyframeAnimationOptions'")),
+                );
+                return;
+            }
+            iter_composite = ic;
         }
         if let Some(pv) =
             read_prop(scope, oo, "pseudoElement").filter(|v| !v.is_null_or_undefined())
@@ -714,6 +728,12 @@ unsafe extern "C" fn cb_diting_animate(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
+    if let Some(es) = actx_obj(scope, actx, 0)
+        .and_then(|wm| wm_get(scope, wm, eff))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        set_str(scope, es, "iterationComposite", &iter_composite);
+    }
     let Some(dt) = document_timeline(scope, actx) else {
         return;
     };
@@ -745,6 +765,13 @@ unsafe extern "C" fn cb_diting_get_animations(info: *const FunctionCallbackInfo)
     let root = args.get(0);
     let subtree = args.get(1).boolean_value(scope);
     let conn_only = args.get(2).is_string() && args.get(2).to_rust_string_lossy(scope) == "doc";
+    let global = scope.get_current_context().global(scope);
+    let target_hint = if conn_only || subtree {
+        None
+    } else {
+        Local::<v8::Object>::try_from(root).ok()
+    };
+    super::anim_interp_d2::flush_pending_transitions(scope, global, target_hint);
     let Some(live) = actx
         .get_index(scope, 5)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -835,6 +862,9 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     actx.set_index(scope, 4, state.into());
     actx.set_index(scope, 5, v8::Array::new(scope, 0).into());
     let actx_slot = alloc_patch_slot(scope, global, actx.into());
+    let ac_k = v8::String::new(scope, "diting:anim_ctx").unwrap();
+    let ac_priv = v8::Private::for_api(scope, Some(ac_k));
+    let _ = global.set_private(scope, ac_priv, actx.into());
 
     install_anim_support(scope, global, actx, actx_slot);
 

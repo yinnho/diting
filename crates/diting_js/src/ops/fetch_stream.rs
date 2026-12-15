@@ -12,7 +12,9 @@ use super::fetch_ops::{
     push_fetch_settlement, record_failed_fetch, record_fetch_network_event, rekey_js_network_row,
 };
 use super::fetch_walk::{FetchFailure, FetchNetworkEvent};
-use super::state::{LiveFetchStream, SharedState};
+use super::state::{
+    LiveFetchStream, SharedState, StreamCacheMeta, StreamChannelState, StreamChunkEvent,
+};
 
 pub(crate) fn announce_worker_request(
     state: &OpState,
@@ -346,6 +348,84 @@ pub(super) fn finish_blocked_fetch(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_live_fetch_stream(
+    mut live: diting_net::wire::Response,
+    body_limit: usize,
+    url: String,
+    method: String,
+    status: u16,
+    response_headers: std::collections::HashMap<String, String>,
+    request_headers: std::collections::HashMap<String, String>,
+    final_url: String,
+    redirects: Vec<diting_net::RedirectHop>,
+    started: f64,
+    post_data: Option<String>,
+    intercept_row_id: Option<String>,
+    http_cache: Option<Arc<std::sync::Mutex<super::http_cache::HttpCache>>>,
+    cache_meta: Option<StreamCacheMeta>,
+) -> LiveFetchStream {
+    let (aborted, mut abort_rx) = tokio::sync::watch::channel(false);
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamChunkEvent>(32);
+    tokio::spawn(async move {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = abort_rx.wait_for(|v| *v) => break,
+                res = live.chunk() => res,
+            };
+            match next {
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if tx
+                        .send(StreamChunkEvent::Chunk(chunk.to_vec()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(StreamChunkEvent::Done).await;
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(StreamChunkEvent::Error(
+                            e.to_string(),
+                            diting_net::classify_transport(&e),
+                        ))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+    LiveFetchStream {
+        channel: tokio::sync::Mutex::new(Some(StreamChannelState { rx, peeked: None })),
+        aborted,
+        recorded: std::sync::atomic::AtomicBool::new(false),
+        bytes: tokio::sync::Mutex::new(Vec::new()),
+        received_bytes: std::sync::atomic::AtomicUsize::new(0),
+        body_limit,
+        url,
+        method,
+        status,
+        response_headers,
+        request_headers,
+        final_url,
+        redirects,
+        started,
+        post_data,
+        intercept_row_id,
+        worker_wid: None,
+        http_cache,
+        cache_meta,
+    }
+}
+
 const MAX_LIVE_FETCH_STREAMS: usize = 64;
 
 pub(crate) fn register_live_stream(
@@ -420,8 +500,8 @@ pub(crate) async fn handle_stream_op(
                     rekey_js_network_row(&state.borrow(), &recorded, pre);
                 }
             }
-            // Drop the underlying HTTP response to close the socket immediately.
-            let mut guard = stream.resp.lock().await;
+            // Drop the channel receiver to stop the background reader task & close the socket.
+            let mut guard = stream.channel.lock().await;
             let _ = guard.take();
         }
         return Ok(r#"{"aborted":true}"#.to_string());
@@ -444,29 +524,49 @@ pub(crate) async fn handle_stream_op(
         return Ok(r#"{"aborted":true}"#.to_string());
     }
 
-    let read_res = {
-        let mut guard = stream.resp.lock().await;
-        let Some(resp) = guard.as_mut() else {
+    let (read_res, coalesced_done) = {
+        let mut guard = stream.channel.lock().await;
+        let Some(ch) = guard.as_mut() else {
             return Ok(r#"{"done":true}"#.to_string());
         };
-        tokio::select! {
-            biased;
-            _ = abort_rx.wait_for(|v| *v) => {
-                *guard = None;
-                Err(None)
-            }
-            res = resp.chunk() => {
-                match res {
-                    Ok(Some(chunk)) => Ok(Some(chunk)),
-                    Ok(None) => {
-                        *guard = None;
-                        Ok(None)
-                    }
-                    Err(e) => {
-                        *guard = None;
-                        Err(Some((e.to_string(), diting_net::classify_transport(&e))))
-                    }
+        let ev = if let Some(p) = ch.peeked.take() {
+            Some(p)
+        } else {
+            tokio::select! {
+                biased;
+                _ = abort_rx.wait_for(|v| *v) => {
+                    *guard = None;
+                    return Ok(r#"{"aborted":true}"#.to_string());
                 }
+                res = ch.rx.recv() => res,
+            }
+        };
+        match ev {
+            Some(StreamChunkEvent::Chunk(chunk)) => {
+                let mut eof_after = false;
+                match ch.rx.try_recv() {
+                    Ok(StreamChunkEvent::Done) => {
+                        eof_after = true;
+                        *guard = None;
+                    }
+                    Ok(other) => {
+                        ch.peeked = Some(other);
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        eof_after = true;
+                        *guard = None;
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                }
+                (Ok(Some(chunk)), eof_after)
+            }
+            Some(StreamChunkEvent::Done) | None => {
+                *guard = None;
+                (Ok(None), true)
+            }
+            Some(StreamChunkEvent::Error(reason, kind)) => {
+                *guard = None;
+                (Err(Some((reason, kind))), false)
             }
         }
     };
@@ -497,48 +597,17 @@ pub(crate) async fn handle_stream_op(
                     acc.extend_from_slice(&chunk[..take]);
                 }
             }
+            if coalesced_done {
+                finalize_completed_stream(state, sid, &stream).await;
+            }
             Ok(serde_json::json!({
-                "done": false,
+                "done": coalesced_done,
                 "bodyBase64": BASE64.encode(&chunk),
             })
             .to_string())
         }
         Ok(None) => {
-            remove_stream(state, sid);
-            if !stream.recorded.swap(true, Ordering::AcqRel) {
-                let bytes = stream.bytes.lock().await;
-                let total_len = stream.received_bytes.load(Ordering::Acquire);
-                let stored_text = diting_net::decode_devtools_body(
-                    &bytes,
-                    stream
-                        .response_headers
-                        .get("content-type")
-                        .map(String::as_str),
-                );
-                let b64 = BASE64.encode(&*bytes);
-                let mut req_headers = stream.request_headers.clone();
-                if let Some(wid) = stream.worker_wid.as_ref() {
-                    req_headers.insert("__diting_worker_wid".to_string(), wid.clone());
-                }
-                let ev = FetchNetworkEvent {
-                    url: stream.url.clone(),
-                    method: stream.method.clone(),
-                    status: stream.status,
-                    response_headers: stream.response_headers.clone(),
-                    request_headers: req_headers,
-                    body_size: total_len,
-                    stored_text,
-                    resp_body_base64: b64,
-                    final_url: stream.final_url.clone(),
-                    redirects: stream.redirects.clone(),
-                    started: stream.started,
-                    post_data: stream.post_data.clone(),
-                };
-                let recorded = record_fetch_network_event(&state.borrow(), &ev);
-                if let Some(pre) = stream.intercept_row_id.as_deref() {
-                    rekey_js_network_row(&state.borrow(), &recorded, pre);
-                }
-            }
+            finalize_completed_stream(state, sid, &stream).await;
             Ok(r#"{"done":true}"#.to_string())
         }
         Err(None) => {
@@ -566,6 +635,91 @@ pub(crate) async fn handle_stream_op(
                 }
             }
             Ok(serde_json::json!({ "error": reason }).to_string())
+        }
+    }
+}
+
+async fn finalize_completed_stream(
+    state: &Rc<RefCell<OpState>>,
+    sid: u64,
+    stream: &LiveFetchStream,
+) {
+    remove_stream(state, sid);
+    let bytes = stream.bytes.lock().await;
+    let total_len = stream.received_bytes.load(Ordering::Acquire);
+    if let (Some(cache_arc), Some(meta)) = (&stream.http_cache, &stream.cache_meta) {
+        if bytes.len() == total_len {
+            if let Ok(mut cache) = cache_arc.lock() {
+                cache.store(
+                    &meta.origin,
+                    &meta.url,
+                    &stream.method,
+                    &meta.effective_mode,
+                    stream.status,
+                    &meta.status_text,
+                    &stream.response_headers,
+                    &meta.req_headers,
+                    &bytes,
+                    total_len,
+                    &meta.content_encoding,
+                    meta.tao_passed,
+                    &meta.next_hop_protocol,
+                );
+            }
+            if meta.effective_mode != "no-store"
+                && stream.method.eq_ignore_ascii_case("GET")
+                && !matches!(stream.status, 301 | 302 | 303 | 307 | 308)
+                && meta.content_encoding.is_empty()
+            {
+                if let (Some(hc), Ok(parsed_u)) =
+                    (meta.http_client.as_ref(), url::Url::parse(&meta.url))
+                {
+                    let net_resp = diting_net::Response {
+                        url: parsed_u,
+                        status: stream.status,
+                        headers: stream.response_headers.clone(),
+                        body: bytes.clone(),
+                        redirected_from: Vec::new(),
+                        redirect_hops: Vec::new(),
+                        request_headers: stream.request_headers.clone(),
+                        from_cache: false,
+                        via_proxy: false,
+                    };
+                    hc.fetch_cache_store(&meta.url, Some(&stream.request_headers), &net_resp);
+                }
+            }
+        }
+    }
+    if !stream.recorded.swap(true, Ordering::AcqRel) {
+        let stored_text = diting_net::decode_devtools_body(
+            &bytes,
+            stream
+                .response_headers
+                .get("content-type")
+                .map(String::as_str),
+        );
+        let b64 = BASE64.encode(&*bytes);
+        let mut req_headers = stream.request_headers.clone();
+        if let Some(wid) = stream.worker_wid.as_ref() {
+            req_headers.insert("__diting_worker_wid".to_string(), wid.clone());
+        }
+        let ev = FetchNetworkEvent {
+            url: stream.url.clone(),
+            method: stream.method.clone(),
+            status: stream.status,
+            response_headers: stream.response_headers.clone(),
+            request_headers: req_headers,
+            body_size: total_len,
+            stored_text,
+            resp_body_base64: b64,
+            final_url: stream.final_url.clone(),
+            redirects: stream.redirects.clone(),
+            started: stream.started,
+            post_data: stream.post_data.clone(),
+        };
+        let recorded = record_fetch_network_event(&state.borrow(), &ev);
+        if let Some(pre) = stream.intercept_row_id.as_deref() {
+            rekey_js_network_row(&state.borrow(), &recorded, pre);
         }
     }
 }

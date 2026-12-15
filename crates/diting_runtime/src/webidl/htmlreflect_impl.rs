@@ -164,12 +164,38 @@ fn by_id<'s>(
     el: Local<v8::Object>,
     id: &str,
 ) -> Local<'s, v8::Value> {
-    let root =
-        call_m(scope, el, "getRootNode", &[]).and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    if let Some(r) = root {
+    if let Some(r) =
+        call_m(scope, el, "getRootNode", &[]).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
         let idv = v8::String::new(scope, id).unwrap();
         if let Some(hit) = call_m(scope, r, "getElementById", &[idv.into()]) {
             return hit;
+        }
+        let idk = v8::String::new(scope, "id").unwrap();
+        let mut stack = vec![r];
+        for _ in 0..4096 {
+            let Some(cur) = stack.pop() else { break };
+            if call_m(scope, cur, "getAttribute", &[idk.into()])
+                .filter(|v| v.is_string())
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == id)
+            {
+                return cur.into();
+            }
+            if let Some(kids) = super::blob_form_d1e::get_prop(scope, cur, "children")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let len = super::blob_form_d1e::get_prop(scope, kids, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in (0..len).rev() {
+                    if let Some(k) = kids
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        stack.push(k);
+                    }
+                }
+            }
         }
     }
     v8::null(scope).into()
@@ -1428,14 +1454,16 @@ fn is_element_being_rendered(
             return false;
         }
         if depth > 0 {
-            if cv.is_empty() {
-                if let Some(st) = get_prop(scope, node, "style")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if let Some(v) = get_prop(scope, st, "contentVisibility") {
-                        cv = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
-                    }
-                }
+            let inline_cv = get_prop(scope, node, "style")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|st| {
+                    call_m(scope, st, "getPropertyValue", &[cv_k.into()])
+                        .or_else(|| get_prop(scope, st, "contentVisibility"))
+                })
+                .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if let Some(icv) = inline_cv {
+                cv = icv;
             }
             if cv == "hidden" {
                 return false;

@@ -343,6 +343,12 @@ pub struct ComputedStyle {
     /// gBCR and hit testing but NOT the layout box (Chrome semantics:
     /// transforms never affect layout).
     pub transform: Option<Transform2D>,
+    /// 3D `transform` column-major 4x4 matrix when the transform list uses 3D
+    /// functions (`perspective`, `rotateX`, `rotateY`, non-planar `matrix3d`).
+    /// Boxed to keep `ComputedStyle` compact on deep recursive layout stacks.
+    pub transform_3d: Option<Box<[f64; 16]>>,
+    /// CSSOM View `scroll-behavior`: `true` = `smooth`, `false` = `auto`.
+    pub scroll_behavior_smooth: bool,
     /// CSS Transforms L2 individual `translate` property (#140): (x, y) with
     /// px/percent/0 slots — percent resolves against the element's own border
     /// box at collect time, same as the transform-list translate. v1 is 2D:
@@ -370,6 +376,10 @@ pub struct ComputedStyle {
     /// and `sample_css_transitions` resolves registered entries against the
     /// virtual clock. Comma lists collapse to the first entry.
     pub transition: Option<TransitionSpec>,
+    /// When the element has an `animation` and also declares `--*` custom
+    /// properties referencing `var(...)`, retain the winning raw token streams
+    /// so post-animation sampling can re-substitute `var(--animated)`.
+    pub raw_custom_with_var: Option<Vec<(String, String)>>,
     /// Uniform circular `border-radius` (batch 6b): ONE length/percentage
     /// applied to all four corners (the 1-value syntax — by far the most
     /// common form). Percentages resolve against the box width. Per-corner
@@ -693,6 +703,7 @@ impl ComputedStyle {
         self.box_decoration_clone = false;
         self.opacity = None;
         self.transform = None;
+        self.transform_3d = None;
         self.translate_prop = None;
         self.rotate_prop = None;
         self.scale_prop = None;
@@ -726,6 +737,7 @@ impl ComputedStyle {
         self.outline_offset = None;
         self.pointer_events_none = false;
         self.custom = Default::default();
+        self.raw_custom_with_var = None;
         if let Some(pair) = self.pseudos.as_mut() {
             if let Some(before) = pair.before.as_mut() {
                 before.strip_paint_for_solve_eq();

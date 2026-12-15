@@ -154,7 +154,11 @@ impl ToV8Object for CompactScanPayload {
             | ((!p.ce.is_empty() as i32) << 7)
             | ((!p.dce.is_empty() as i32) << 8)
             | ((!p.nd.is_empty() as i32) << 9)
-            | (((p.e.len() > 1) as i32) << 10);
+            | (((p.e.len() > 1) as i32) << 10)
+            | ((p.select_parent as i32) << 11)
+            | ((p.has_base as i32) << 12)
+            | ((p.has_dialog as i32) << 13)
+            | ((p.has_link as i32) << 14);
         if bits == 0 && p.e.is_empty() && p.a.is_empty() && p.sc.is_empty() {
             return Ok(v8::Integer::new(scope, 0).into());
         }
@@ -193,7 +197,11 @@ impl ToV8Object for ScanPayload {
             | ((!self.ce.is_empty() as i32) << 7)
             | ((!self.dce.is_empty() as i32) << 8)
             | ((!self.nd.is_empty() as i32) << 9)
-            | (((self.e.len() > 1) as i32) << 10);
+            | (((self.e.len() > 1) as i32) << 10)
+            | ((self.select_parent as i32) << 11)
+            | ((self.has_base as i32) << 12)
+            | ((self.has_dialog as i32) << 13)
+            | ((self.has_link as i32) << 14);
         let kv: v8::Local<v8::Value> = v8::Integer::new(scope, bits).into();
         let cv: v8::Local<v8::Value> = v8::Boolean::new(scope, self.conn).into();
         let mcv: v8::Local<v8::Value> = v8::Boolean::new(scope, self.moved_conn).into();
@@ -384,6 +392,21 @@ fn register_connected_meta_csp(gs: &JsState, dom: &DomTree, parent: NodeId, inse
     }
 }
 
+fn is_select_or_optgroup(dom: &DomTree, nid: NodeId) -> bool {
+    dom.with_node(nid, |n| {
+        n.as_element()
+            .is_some_and(|el| matches!(el.local.as_str(), "select" | "optgroup"))
+    })
+    .unwrap_or(false)
+}
+
+fn is_base_el(dom: &DomTree, nid: NodeId) -> bool {
+    dom.with_node(nid, |n| {
+        n.as_element().is_some_and(|el| el.local.as_str() == "base")
+    })
+    .unwrap_or(false)
+}
+
 fn append_scan_impl(
     gs: &JsState,
     dom: &DomTree,
@@ -429,6 +452,10 @@ fn append_scan_impl(
     };
     payload.mo = mo;
     payload.sc = sc;
+    payload.select_parent = is_select_or_optgroup(dom, parent);
+    if !payload.has_base {
+        payload.has_base = is_base_el(dom, child);
+    }
     payload
 }
 
@@ -485,6 +512,10 @@ fn insert_before_scan_impl(
     };
     payload.mo = mo;
     payload.sc = sc;
+    payload.select_parent = is_select_or_optgroup(dom, parent);
+    if !payload.has_base {
+        payload.has_base = is_base_el(dom, new_node);
+    }
     payload
 }
 
@@ -537,6 +568,7 @@ fn remove_scan_impl(gs: &JsState, dom: &DomTree, child: NodeId, batch: bool) -> 
     let mut payload = scan_removal(dom, child, &nd, &gs.ce_state.borrow());
     payload.mo = mo;
     payload.sc = sc;
+    payload.select_parent = parent_before.is_some_and(|p| is_select_or_optgroup(dom, p));
     payload
 }
 

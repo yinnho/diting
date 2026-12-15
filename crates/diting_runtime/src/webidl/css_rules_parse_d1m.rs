@@ -478,59 +478,6 @@ pub(crate) fn parse_at_head(head: &str) -> Option<(String, String)> {
     Some((name, rest))
 }
 
-pub(crate) fn parse_import_href(rest: &str) -> String {
-    if let Some(pos) = rest.find("url(") {
-        let after = &rest[pos + 4..];
-        if let Some(close) = after.find(')') {
-            let inner = after[..close].trim();
-            return inner.trim_matches(|c| c == '"' || c == '\'').to_string();
-        }
-    }
-    if let Some(s) = extract_first_quoted(rest) {
-        return s;
-    }
-    String::new()
-}
-
-fn extract_first_quoted(s: &str) -> Option<String> {
-    let mut chars = s.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c == '"' || c == '\'' {
-            let start = i + 1;
-            for (j, d) in chars.by_ref() {
-                if d == c {
-                    return Some(s[start..j].to_string());
-                }
-            }
-            return None;
-        }
-    }
-    None
-}
-
-pub(crate) fn parse_namespace(rest: &str) -> (String, String) {
-    let trimmed = rest.trim();
-    // Optional prefix ident followed by whitespace, then url(...) or quoted string
-    let mut prefix = String::new();
-    let mut tail = trimmed;
-    if !trimmed.starts_with("url(") && !trimmed.starts_with('"') && !trimmed.starts_with('\'') {
-        let mut end = 0;
-        for (i, c) in trimmed.char_indices() {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                end = i + c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if end > 0 && trimmed[end..].starts_with(char::is_whitespace) {
-            prefix = trimmed[..end].to_string();
-            tail = trimmed[end..].trim_start();
-        }
-    }
-    let uri = parse_import_href(tail);
-    (prefix, uri)
-}
-
 pub(crate) fn parse_import_layer_name(rest: &str) -> Option<String> {
     let bytes = rest.as_bytes();
     let mut i = 0;
@@ -552,63 +499,6 @@ pub(crate) fn parse_import_layer_name(rest: &str) -> Option<String> {
         i += 1;
     }
     None
-}
-
-pub(crate) fn parse_import_media_text(rest: &str) -> String {
-    // Strip leading url(...)/"..."/'...', optional layer(...)/layer, optional supports(...)
-    let mut s = rest.to_string();
-    // Strip first url(...) or quoted string
-    if let Some(pos) = s.find("url(") {
-        if let Some(close) = s[pos + 4..].find(')') {
-            s.replace_range(pos..pos + 4 + close + 1, "");
-        }
-    } else if let Some(qpos) = s.find(['"', '\'']) {
-        let q = s.as_bytes()[qpos] as char;
-        if let Some(close) = s[qpos + 1..].find(q) {
-            s.replace_range(qpos..qpos + 1 + close + 1, "");
-        }
-    }
-    // Strip \blayer(\([^)]*\))?
-    let bytes = s.as_bytes().to_vec();
-    let mut i = 0;
-    while i + 5 <= bytes.len() {
-        if &bytes[i..i + 5] == b"layer"
-            && (i == 0 || !is_word_byte(bytes[i - 1]))
-            && (i + 5 == bytes.len() || !is_word_byte(bytes[i + 5]))
-        {
-            let end = if i + 5 < bytes.len() && bytes[i + 5] == b'(' {
-                s[i + 6..].find(')').map(|c| i + 6 + c + 1).unwrap_or(i + 5)
-            } else {
-                i + 5
-            };
-            s.replace_range(i..end, "");
-            break;
-        }
-        i += 1;
-    }
-    // Strip \bsupports(...) with 1 level nested parens
-    if let Some(pos) = s.find("supports(") {
-        let prev_ok = pos == 0 || !is_word_byte(s.as_bytes()[pos - 1]);
-        if prev_ok {
-            let mut depth = 0i32;
-            let mut end = pos + 8;
-            for (rel, ch) in s[pos + 8..].char_indices() {
-                if ch == '(' {
-                    depth += 1;
-                } else if ch == ')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = pos + 8 + rel + 1;
-                        break;
-                    }
-                }
-            }
-            if end > pos + 8 {
-                s.replace_range(pos..end, "");
-            }
-        }
-    }
-    s.trim().to_string()
 }
 
 pub(crate) fn parse_container_conditions(cond: &str) -> Vec<(String, String)> {
@@ -831,4 +721,389 @@ pub(crate) fn cs_valid_decl_head(head: &str) -> bool {
     };
     let kebab = k.trim().to_ascii_lowercase();
     cs_validate_descriptor(&kebab, v.trim())
+}
+
+// ============================================================================
+// Phase 9A: strict @import / @namespace / @keyframes / MediaList parsers
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub(crate) struct ImportParts {
+    pub(crate) href: String,
+    pub(crate) layer_name: Option<String>,
+    pub(crate) supports_text: Option<String>,
+    pub(crate) media_text: String,
+}
+
+fn unescape_css_quoted(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Consume a leading `<string>` or `<url>` token from `s`, returning
+/// `(unescaped_url, remaining_slice)`.
+fn consume_css_url_or_string(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'"' || bytes[0] == b'\'' {
+        let q = bytes[0];
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                let raw = &s[1..i];
+                return Some((unescape_css_quoted(raw), &s[i + 1..]));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    if s.len() >= 4 && s[..4].eq_ignore_ascii_case("url(") {
+        let mut i = 4;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let (u, after_q) = consume_css_url_or_string(&s[i..])?;
+            let after_ws = after_q.trim_start();
+            let rest = after_ws.strip_prefix(')')?;
+            return Some((u, rest));
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] != b')' {
+            if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'(' {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let inner = s[start..i].trim();
+        return Some((inner.to_string(), &s[i + 1..]));
+    }
+    None
+}
+
+fn consume_balanced_parens(s: &str) -> Option<(&str, &str)> {
+    let inner_start = s.strip_prefix('(')?;
+    let bytes = inner_start.as_bytes();
+    let mut depth = 1i32;
+    let mut quote = 0u8;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = b,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&inner_start[..i], &inner_start[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strictly parse `@import` prelude into `(href, layer, supports, media)`.
+/// Returns `None` if no valid leading `<url>` or `<string>` is present.
+pub(crate) fn parse_import_parts(rest: &str) -> Option<ImportParts> {
+    let (href, mut rem) = consume_css_url_or_string(rest)?;
+    rem = rem.trim_start();
+    let mut layer_name: Option<String> = None;
+    let mut supports_text: Option<String> = None;
+
+    if rem.len() >= 5 && rem[..5].eq_ignore_ascii_case("layer") {
+        let after = &rem[5..];
+        if after.starts_with('(') {
+            let (inner, tail) = consume_balanced_parens(after)?;
+            let trimmed = inner.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            layer_name = Some(trimmed.to_string());
+            rem = tail.trim_start();
+        } else if after.is_empty() || after.as_bytes()[0].is_ascii_whitespace() {
+            layer_name = Some(String::new());
+            rem = after.trim_start();
+        }
+    }
+
+    if rem.len() >= 9 && rem[..9].eq_ignore_ascii_case("supports(") {
+        let (inner, tail) = consume_balanced_parens(&rem[8..])?;
+        let trimmed = collapse_ws(inner.trim());
+        if trimmed.is_empty() {
+            return None;
+        }
+        supports_text = Some(trimmed);
+        rem = tail.trim_start();
+    }
+
+    let media_text = rem.trim().to_string();
+    Some(ImportParts {
+        href,
+        layer_name,
+        supports_text,
+        media_text,
+    })
+}
+
+/// Strictly parse `@namespace [prefix] (<url> | <string>)`.
+/// Returns `None` if missing URL/string or if trailing tokens follow the URL.
+pub(crate) fn parse_namespace_strict(rest: &str) -> Option<(String, String)> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut prefix = String::new();
+    let mut tail = trimmed;
+    let starts_url = trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+        || (trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("url("));
+    if !starts_url {
+        let mut end = 0;
+        for (i, c) in trimmed.char_indices() {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii() {
+                end = i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end == 0 || !trimmed[end..].starts_with(char::is_whitespace) {
+            return None;
+        }
+        prefix = trimmed[..end].to_string();
+        tail = trimmed[end..].trim_start();
+    }
+    let (uri, after) = consume_css_url_or_string(tail)?;
+    if !after.trim().is_empty() {
+        return None;
+    }
+    Some((prefix, uri))
+}
+
+pub(crate) fn escape_css_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\a "),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn serialize_keyframes_name(name: &str) -> String {
+    let needs_quote = name.is_empty()
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "none" | "default"
+        )
+        || !is_valid_css_ident(name);
+    if needs_quote {
+        format!("\"{}\"", escape_css_string(name))
+    } else {
+        name.to_string()
+    }
+}
+
+fn is_valid_css_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let start_ok = if first == '-' {
+        match chars.next() {
+            Some(c) => c == '-' || c == '_' || c.is_ascii_alphabetic() || !c.is_ascii(),
+            None => false,
+        }
+    } else {
+        first == '_' || first.is_ascii_alphabetic() || !first.is_ascii()
+    };
+    if !start_ok {
+        return false;
+    }
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
+}
+
+fn split_mq_top_tokens(s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut quote = '\0';
+    let mut esc = false;
+    for ch in s.chars() {
+        if quote != '\0' {
+            cur.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == quote {
+                quote = '\0';
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = ch;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '(' {
+            if depth == 0 && !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            depth += 1;
+            cur.push(ch);
+            continue;
+        }
+        if ch == ')' {
+            depth -= 1;
+            if depth < 0 {
+                return None;
+            }
+            cur.push(ch);
+            if depth == 0 {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if depth == 0 && ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if depth != 0 || quote != '\0' {
+        return None;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+fn is_valid_mq_paren(tok: &str) -> bool {
+    let Some(inner) = tok.strip_prefix('(').and_then(|x| x.strip_suffix(')')) else {
+        return false;
+    };
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return false;
+    }
+    !inner
+        .bytes()
+        .any(|b| matches!(b, b'$' | b'{' | b'}' | b';' | b'@' | b'#' | b'!'))
+}
+
+fn is_valid_mq_media_type(tok: &str) -> bool {
+    !matches!(tok, "only" | "not" | "and" | "or" | "layer") && is_valid_css_ident(tok)
+}
+
+/// CSSOM Media Queries 4 parser + canonical serializer for a single media query.
+/// Invalid media queries serialize to `"not all"`.
+pub(crate) fn parse_and_normalize_media_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "not all".to_string();
+    }
+    let norm = norm_condition(trimmed).to_ascii_lowercase();
+    let Some(toks) = split_mq_top_tokens(&norm) else {
+        return "not all".to_string();
+    };
+    if toks.is_empty() {
+        return "not all".to_string();
+    }
+    let mut i = 0usize;
+    let first_is_mod = toks[0] == "not" || toks[0] == "only";
+    if first_is_mod {
+        i = 1;
+        if i >= toks.len() {
+            return "not all".to_string();
+        }
+    }
+    if toks[i].starts_with('(') {
+        // `<media-condition>` (`only (<feat>)` is invalid per MQ4)
+        if toks[0] == "only" || !is_valid_mq_paren(&toks[i]) {
+            return "not all".to_string();
+        }
+        i += 1;
+        while i < toks.len() {
+            if toks[i] != "and" && toks[i] != "or" {
+                return "not all".to_string();
+            }
+            i += 1;
+            if i >= toks.len() || !is_valid_mq_paren(&toks[i]) {
+                return "not all".to_string();
+            }
+            i += 1;
+        }
+        return toks.join(" ");
+    }
+    if !is_valid_mq_media_type(&toks[i]) {
+        return "not all".to_string();
+    }
+    i += 1;
+    while i < toks.len() {
+        if toks[i] != "and" {
+            return "not all".to_string();
+        }
+        i += 1;
+        if i >= toks.len() || !is_valid_mq_paren(&toks[i]) {
+            return "not all".to_string();
+        }
+        i += 1;
+    }
+    toks.join(" ")
+}
+
+/// Parse a comma-separated MediaList string into normalized entries.
+/// Empty/whitespace-only string yields an empty list `[]`.
+pub(crate) fn parse_media_query_list(raw: &str) -> Vec<String> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    split_top(raw, ',')
+        .into_iter()
+        .map(|seg| parse_and_normalize_media_query(&seg))
+        .collect()
 }

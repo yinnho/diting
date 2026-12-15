@@ -169,6 +169,13 @@ pub(crate) fn ctrl_error_impl(
     rec.set_index(scope, 1, empty_q.into());
     rec.set_index(scope, 14, empty_qs.into());
     rec.set_index(scope, 15, zero.into());
+    // WHATWG Streams §4.2.15 ReadableStreamError: reject reader.closed BEFORE pending read requests.
+    if let Some(cbox) = rec
+        .get_index(scope, 8)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        settle_any_box_err(scope, cbox, err_in, true);
+    }
     if let Some(pending) = rec
         .get_index(scope, 6)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -185,12 +192,6 @@ pub(crate) fn ctrl_error_impl(
         }
     }
     reject_pending_byob(scope, rec, err_in);
-    if let Some(cbox) = rec
-        .get_index(scope, 8)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    {
-        settle_any_box_err(scope, cbox, err_in, true);
-    }
 }
 
 pub(crate) fn ctrl_close_impl(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Array>) {
@@ -710,7 +711,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                 let _ = call_method(scope, rc, "error", &[err]);
             }
             if let Some(ws_rec) = ts_get_ws_rec(scope, global, rc_box) {
-                ws_error_stream(scope, ws_rec, err);
+                ws_start_erroring(scope, ws_rec, err);
             }
             ts_reject_backpressure(scope, rc_box, err);
             None
@@ -876,7 +877,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                 if !closing {
                     let msg = v8_str(scope, "TransformStream has been terminated");
                     let err = v8::Exception::type_error(scope, msg);
-                    ws_error_stream(scope, ws_rec, err);
+                    ws_start_erroring(scope, ws_rec, err);
                     ts_reject_backpressure(scope, rc_box, err);
                 }
             }
@@ -1053,6 +1054,13 @@ pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !args.is_construct_call() {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to construct 'TransformStream': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let raw_tf = args.get(0);
@@ -1186,6 +1194,12 @@ pub(crate) unsafe extern "C" fn cb_ts_ctor(info: *const FunctionCallbackInfo) {
     }
 
     let ctrl = v8::Object::new(scope);
+    if let Some(p) = get_prop(scope, global, "TransformStreamDefaultController")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+    {
+        let _ = ctrl.set_prototype(scope, p);
+    }
     let c_enq = mk_cb(scope, rc_box, transformer, 1, "enqueue", 1, None);
     let c_cls = mk_cb(scope, rc_box, transformer, 2, "close", 0, None);
     let c_err = mk_cb(scope, rc_box, transformer, 3, "error", 1, None);

@@ -803,7 +803,43 @@ pub(super) fn sanitize_input_value_mode(
                 "#000000".to_string()
             }
         }
-        "date" | "month" | "week" | "time" | "datetime-local" => {
+        "time" => {
+            let b = raw.as_bytes();
+            let valid_hhmm = b.len() >= 5
+                && b[0].is_ascii_digit()
+                && b[1].is_ascii_digit()
+                && b[2] == b':'
+                && b[3].is_ascii_digit()
+                && b[4].is_ascii_digit()
+                && raw[0..2].parse::<u32>().is_ok_and(|h| h <= 23)
+                && raw[3..5].parse::<u32>().is_ok_and(|m| m <= 59);
+            let ok = if !valid_hhmm {
+                false
+            } else if b.len() == 5 {
+                true
+            } else if b.len() >= 8
+                && b[5] == b':'
+                && b[6].is_ascii_digit()
+                && b[7].is_ascii_digit()
+                && raw[6..8].parse::<u32>().is_ok_and(|s| s <= 59)
+            {
+                if b.len() == 8 {
+                    true
+                } else {
+                    b[8] == b'.'
+                        && matches!(b.len(), 10..=12)
+                        && b[9..].iter().all(|c| c.is_ascii_digit())
+                }
+            } else {
+                false
+            };
+            if ok {
+                raw.to_string()
+            } else {
+                String::new()
+            }
+        }
+        "date" | "month" | "week" | "datetime-local" => {
             let ts = v8_str(scope, eff_type);
             let rs = v8_str(scope, raw);
             let s = call_global(

@@ -1295,8 +1295,10 @@ mod tree_tests {
                 3,
                 "plain + auto_latin + auto_neutral"
             );
-            // Bogus directions are a parse error, not a silent non-match.
-            assert!(crate::selector::parse_selector("div:dir(center)").is_err());
+            // CSS Selectors 4: `:dir(<ident>)` parses any ident validly; unknown
+            // directionalities like `center` simply match no elements.
+            assert!(crate::selector::parse_selector("div:dir(center)").is_ok());
+            assert_eq!(tree.query_selector_all("div:dir(center)").unwrap().len(), 0);
         }
 
         #[test]

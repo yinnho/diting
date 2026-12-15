@@ -46,14 +46,13 @@ pub(crate) fn ws_abort_internal<'s>(
     reason: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let st = ws_state(scope, ws_rec);
-    if st == WS_CLOSED {
+    if st == WS_CLOSED || st == WS_ERRORED {
         return p_to_promise(scope, None).map(Into::into);
     }
-    if st == WS_ERRORED || st == WS_ERRORING {
-        if st == WS_ERRORING
-            && ws_rec
-                .get_index(scope, 3)
-                .is_none_or(|v| v.is_null_or_undefined())
+    if st == WS_ERRORING {
+        if ws_rec
+            .get_index(scope, 3)
+            .is_none_or(|v| v.is_null_or_undefined())
         {
             ws_finish_erroring(scope, ws_rec);
         }
@@ -665,6 +664,13 @@ pub(crate) unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'WritableStream': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some((hwm_opt, size_opt)) =
@@ -793,6 +799,10 @@ pub(crate) unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
         wm_set(scope, wm_ctrl, ctrl.into(), rec.into());
     }
     if let Some(sf) = start_fn {
+        // Mark start as in-flight so synchronous `controller.error(e)` inside `start()`
+        // transitions to `erroring` (not `errored`) until the start promise microtask settles.
+        let in_flight = v8::Boolean::new(scope, true);
+        rec.set_index(scope, 3, in_flight.into());
         let Some(start_ret) = sf.call(scope, sink.into(), &[ctrl.into()]) else {
             return;
         };
@@ -930,6 +940,7 @@ pub(crate) fn install_writable_transform<'s>(
             "WritableStreamDefaultController",
             ctor.into(),
         );
+        super::streams_qs_d1k::seal_ctor_proto(scope, global, ctor.into());
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
     }
 
@@ -948,12 +959,14 @@ pub(crate) fn install_writable_transform<'s>(
         if let Some(st) = super::v8_util::read_slot_arr(scope, global, slot) {
             st.set_index(scope, 4, ctor.into());
         }
+        super::streams_qs_d1k::seal_ctor_proto(scope, global, ctor.into());
         set_prop(scope, global, "WritableStream", ctor.into());
     }
 
     // TransformStream
     if get_prop(scope, global, "TransformStream").is_none_or(|v| v.is_undefined()) {
         let ctor = mk_ctor(scope, cb_ts_ctor, "TransformStream", 0, slot_v);
+        super::streams_qs_d1k::seal_ctor_proto(scope, global, ctor.into());
         set_prop(scope, global, "TransformStream", ctor.into());
     }
 

@@ -1147,12 +1147,15 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     }
 }
 
-fn is_text_entry_element(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+pub(super) fn is_text_entry_element(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
     let tag = get_prop(scope, el, "tagName")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
         .unwrap_or_default();
-    if matches!(tag.as_str(), "textarea" | "select") {
+    if tag == "textarea" {
         return true;
     }
     if tag == "input" {
@@ -1163,7 +1166,16 @@ fn is_text_entry_element(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Obj
             .unwrap_or_else(|| "text".to_string());
         return !matches!(
             t.as_str(),
-            "button" | "submit" | "reset" | "image" | "checkbox" | "radio" | "file" | "hidden"
+            "button"
+                | "submit"
+                | "reset"
+                | "image"
+                | "checkbox"
+                | "radio"
+                | "range"
+                | "color"
+                | "file"
+                | "hidden"
         );
     }
     let ck = v8_str(scope, "contenteditable");
@@ -1193,67 +1205,11 @@ pub(super) unsafe extern "C" fn cb_elem_focus_hook(info: *const FunctionCallback
     else {
         return;
     };
-    let prev_state: (i32, bool, bool) =
-        super::cssom_sheets_d1h::call_dom_state_op(scope, global, "op_get_focus_state", &[])
-            .filter(|v| v.is_string())
-            .map(|v| {
-                let s = v.to_rust_string_lossy(scope);
-                let mut it = s.split(',');
-                let fid = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
-                let vis = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0) != 0;
-                let kbd = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(1) != 0;
-                (fid, vis, kbd)
-            })
-            .unwrap_or((-1, false, true));
-
-    let opt_arg = args.get(0);
-    let explicit_fv = if opt_arg.is_object() && !opt_arg.is_null() {
-        Local::<v8::Object>::try_from(opt_arg)
-            .ok()
-            .and_then(|o| get_prop(scope, o, "focusVisible"))
-            .filter(|v| !v.is_undefined())
-            .map(|v| v.boolean_value(scope))
-    } else {
-        None
-    };
-
     let mut argv = Vec::with_capacity(args.length() as usize);
     for i in 0..args.length() {
         argv.push(args.get(i));
     }
-    if orig.call(scope, this.into(), &argv).is_none() {
-        return;
-    }
-    let Some(nid) = get_prop(scope, this, "_nid").and_then(|v| v.int32_value(scope)) else {
-        return;
-    };
-    let is_now_active = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| get_prop(scope, d, "activeElement"))
-        .is_some_and(|ae| ae.strict_equals(this.into()));
-    if !is_now_active {
-        return;
-    }
-    let visible = match explicit_fv {
-        Some(v) => v,
-        None => {
-            if prev_state.0 == nid {
-                prev_state.1 || is_text_entry_element(scope, this)
-            } else {
-                is_text_entry_element(scope, this) || prev_state.2
-            }
-        }
-    };
-    let nv = v8::Integer::new(scope, nid);
-    let tr = v8::Boolean::new(scope, true);
-    let vv = v8::Boolean::new(scope, visible);
-    let neg1 = v8::Integer::new(scope, -1);
-    let _ = super::cssom_sheets_d1h::call_dom_state_op(
-        scope,
-        global,
-        "op_set_focus_visible",
-        &[nv.into(), tr.into(), vv.into(), neg1.into()],
-    );
+    let _ = orig.call(scope, this.into(), &argv);
 }
 
 pub(super) unsafe extern "C" fn cb_elem_blur_hook(info: *const FunctionCallbackInfo) {

@@ -346,7 +346,11 @@ pub(super) fn computed_style_snapshot_json(
     nid: NodeId,
     arg2: &str,
 ) -> String {
-    let pseudo_kind = match arg2.trim().to_ascii_lowercase().as_str() {
+    let (pseudo_raw, vp_override) = match arg2.split_once("|vp=") {
+        Some((p, vp)) => (p, Some(vp)),
+        None => (arg2, None),
+    };
+    let pseudo_kind = match pseudo_raw.trim().to_ascii_lowercase().as_str() {
         "" => 0u8,
         "::before" | ":before" => 1,
         "::after" | ":after" => 2,
@@ -358,40 +362,75 @@ pub(super) fn computed_style_snapshot_json(
                 .map(|e| e.local.as_str().to_ascii_lowercase())
         })
         .flatten();
+    let mut tree_root = nid;
+    while let Some(p) = dom.get_node(tree_root).and_then(|n| n.parent) {
+        tree_root = p;
+    }
+    // Shadow-DOM nodes stop at their ShadowRoot (`parent == None`) even though
+    // `dom.is_connected(nid)` is true — only treat orphan iframe subtrees (which
+    // also pass `|vp=w,h` from `computed_style_d1q.rs`) as iframe nodes.
+    let is_iframe_node =
+        vp_override.is_some() && !dom.is_connected(nid) && tree_root != dom.document();
     let epoch = dom.layout_epoch();
-    ensure_layout_run_needed(gs, dom, epoch, Some(nid));
-    let viewport = gs.viewport;
-    let style_and_cb = if gs.layout_policy.uses_real_layout() {
-        gs.layout_cache.borrow().as_ref().and_then(|(e, r)| {
-            if *e != epoch {
-                return None;
-            }
-            let (rects, _, styles, _, local_geom, _, _) = r;
-            let style = styles.get(&nid).cloned();
-            let cb = cb_inline_for(dom, rects, styles, nid, 8);
-            let cb_block = cssom_value::content_block_for(dom, rects, styles, nid, 8);
-            let sticky_port =
-                super::layout_run::sticky_scrollport(dom, rects, styles, nid, viewport);
-            let origin_box = local_geom.get(&nid).map(|(b, _)| (b[2], b[3]));
-            let placed = match (
-                local_geom.get(&nid).map(|(b, _)| *b),
-                cssom_value::cb_pad_box(dom, rects, styles, nid, viewport),
-            ) {
-                (Some(border), Some(cb_box)) => Some(cssom_value::PlacedBox { border, cb: cb_box }),
-                _ => None,
-            };
-            style.map(|s| (s, cb, cb_block, origin_box, placed, sticky_port))
-        })
+    let (viewport, style_and_cb) = if is_iframe_node {
+        let (vw, vh) = vp_override
+            .map(super::layout_run::parse_iframe_viewport)
+            .unwrap_or((300.0, 150.0));
+        let run = super::layout_run::iframe_layout_run(gs, dom, tree_root, vw, vh);
+        let (rects, _, styles, _, local_geom, _, _) = &*run;
+        let style = styles.get(&nid).cloned();
+        let cb = cb_inline_for(dom, rects, styles, nid, 8);
+        let cb_block = cssom_value::content_block_for(dom, rects, styles, nid, 8);
+        let sticky_port = super::layout_run::sticky_scrollport(dom, rects, styles, nid, (vw, vh));
+        let origin_box = local_geom.get(&nid).map(|(b, _)| (b[2], b[3]));
+        let placed = match (
+            local_geom.get(&nid).map(|(b, _)| *b),
+            cssom_value::cb_pad_box(dom, rects, styles, nid, (vw, vh)),
+        ) {
+            (Some(border), Some(cb_box)) => Some(cssom_value::PlacedBox { border, cb: cb_box }),
+            _ => None,
+        };
+        (
+            (vw, vh),
+            style.map(|s| (s, cb, cb_block, origin_box, placed, sticky_port)),
+        )
     } else {
-        gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
-            if *e != epoch {
-                return None;
-            }
-            styles
-                .get(&nid)
-                .cloned()
-                .map(|s| (s, None, None, None, None, viewport))
-        })
+        ensure_layout_run_needed(gs, dom, epoch, Some(nid));
+        let vp = gs.viewport;
+        let res = if gs.layout_policy.uses_real_layout() {
+            gs.layout_cache.borrow().as_ref().and_then(|(e, r)| {
+                if *e != epoch {
+                    return None;
+                }
+                let (rects, _, styles, _, local_geom, _, _) = r;
+                let style = styles.get(&nid).cloned();
+                let cb = cb_inline_for(dom, rects, styles, nid, 8);
+                let cb_block = cssom_value::content_block_for(dom, rects, styles, nid, 8);
+                let sticky_port = super::layout_run::sticky_scrollport(dom, rects, styles, nid, vp);
+                let origin_box = local_geom.get(&nid).map(|(b, _)| (b[2], b[3]));
+                let placed = match (
+                    local_geom.get(&nid).map(|(b, _)| *b),
+                    cssom_value::cb_pad_box(dom, rects, styles, nid, vp),
+                ) {
+                    (Some(border), Some(cb_box)) => {
+                        Some(cssom_value::PlacedBox { border, cb: cb_box })
+                    }
+                    _ => None,
+                };
+                style.map(|s| (s, cb, cb_block, origin_box, placed, sticky_port))
+            })
+        } else {
+            gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
+                if *e != epoch {
+                    return None;
+                }
+                styles
+                    .get(&nid)
+                    .cloned()
+                    .map(|s| (s, None, None, None, None, vp))
+            })
+        };
+        (vp, res)
     };
     match style_and_cb {
         Some((s, cb, cb_block, origin_box, placed, sticky_port)) => {
@@ -444,8 +483,17 @@ pub(super) fn computed_style_snapshot_json(
             for (k, v) in target.custom.iter() {
                 obj.insert(k.clone(), serde_json::Value::String(v.clone()));
             }
-            for (k, v) in diting_css::props::missing_initials(&target.custom) {
-                obj.insert(k, serde_json::Value::String(v));
+            if !is_iframe_node {
+                let fctx = diting_css::FontCtx {
+                    own: target.font_size.unwrap_or(16.0),
+                    root: 16.0,
+                    viewport_w: viewport.0,
+                    viewport_h: viewport.1,
+                };
+                for (k, v) in diting_css::props::missing_initials_with_fonts(&target.custom, &fctx)
+                {
+                    obj.insert(k, serde_json::Value::String(v));
+                }
             }
             if pseudo_kind == 0 && has_zoom {
                 obj.insert(

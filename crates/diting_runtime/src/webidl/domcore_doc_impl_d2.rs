@@ -8,7 +8,7 @@ use v8::{
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::domcore_chardata_d2::is_valid_pi_target_str;
+use super::domcore_chardata_d2::is_valid_pi_target_v8;
 use super::domcore_doc_d2::{
     cb_doc_clone_node, cb_doc_create_elem, cb_doc_create_elem_ns, cb_doc_get, cb_doc_loc_get,
     cb_doc_loc_set, cb_doc_query_mth, cb_doc_set, cb_document_ctor,
@@ -41,6 +41,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
     let this_doc = args.this();
     let set_owner = |scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Value>| {
         if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this_doc.into())) {
+            super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
             if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -147,8 +148,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_leaf(info: *const FunctionCallback
             let Some(dat_js) = args.get(1).to_string(scope) else {
                 return;
             };
-            let tgt = tgt_js.to_rust_string_lossy(scope);
-            if !is_valid_pi_target_str(&tgt) {
+            if !is_valid_pi_target_v8(scope, tgt_js) {
                 svg_throw_dom(
                     scope,
                     "Invalid processing instruction target",

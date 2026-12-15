@@ -1284,4 +1284,8 @@ pub(super) fn install_webgaps_core(
             }
         }
     }
+
+    // 11. Align XMLHttpRequestUpload/XMLHttpRequest/WebSocket/Request/FormData IDL chains
+    // after apply_window_faces and before apply_ctor_ladders.
+    super::xhr_resp_d1n::patch_xhr_and_formdata_idl(scope, global);
 }

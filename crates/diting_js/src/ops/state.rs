@@ -184,10 +184,33 @@ pub struct DocumentScriptPreload {
     pub _abort_guard: Option<Arc<AbortOnDrop>>,
 }
 
+pub(crate) enum StreamChunkEvent {
+    Chunk(Vec<u8>),
+    Done,
+    Error(String, diting_net::NetFailure),
+}
+
+pub(crate) struct StreamCacheMeta {
+    pub(crate) origin: String,
+    pub(crate) url: String,
+    pub(crate) effective_mode: String,
+    pub(crate) status_text: String,
+    pub(crate) req_headers: HashMap<String, String>,
+    pub(crate) content_encoding: String,
+    pub(crate) tao_passed: bool,
+    pub(crate) next_hop_protocol: String,
+    pub(crate) http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
+}
+
+pub(crate) struct StreamChannelState {
+    pub(crate) rx: tokio::sync::mpsc::Receiver<StreamChunkEvent>,
+    pub(crate) peeked: Option<StreamChunkEvent>,
+}
+
 /// Live streaming HTTP response body handed back to JS as a `ReadableStream`
-/// when `fetch(url, { signal })` receives a chunked/unbounded response.
+/// when `fetch()` receives a chunked/unbounded or abortable response.
 pub(crate) struct LiveFetchStream {
-    pub(crate) resp: tokio::sync::Mutex<Option<diting_net::wire::Response>>,
+    pub(crate) channel: tokio::sync::Mutex<Option<StreamChannelState>>,
     pub(crate) aborted: tokio::sync::watch::Sender<bool>,
     pub(crate) recorded: std::sync::atomic::AtomicBool,
     pub(crate) bytes: tokio::sync::Mutex<Vec<u8>>,
@@ -204,6 +227,8 @@ pub(crate) struct LiveFetchStream {
     pub(crate) post_data: Option<String>,
     pub(crate) intercept_row_id: Option<String>,
     pub(crate) worker_wid: Option<String>,
+    pub(crate) http_cache: Option<std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>>,
+    pub(crate) cache_meta: Option<StreamCacheMeta>,
 }
 
 pub struct JsState {
@@ -477,6 +502,7 @@ pub struct JsState {
     pub(crate) text_decoders:
         std::cell::RefCell<std::collections::HashMap<u32, diting_net::StreamTextDecoder>>,
     pub(crate) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
+    pub(crate) http_cache: std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>,
     /// Viewport the layout pipeline should anchor the initial containing
     /// block to, published by the JS persona (`__diting_setPersona`) so
     /// getBoundingClientRect agrees with window.innerWidth/innerHeight.
@@ -913,6 +939,9 @@ impl JsState {
             text_decoders: std::cell::RefCell::new(std::collections::HashMap::new()),
             preflight_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 super::cors::CorsPreflightCache::default(),
+            )),
+            http_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                super::http_cache::HttpCache::new(),
             )),
         }
     }

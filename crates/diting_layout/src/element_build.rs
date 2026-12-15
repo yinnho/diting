@@ -429,7 +429,14 @@ fn build_flow_children(
             // breaks nothing and owns no line.
             let line_has_content = run.iter().any(|seg| match seg {
                 RunSeg::Text(t, ..) => !t.trim().is_empty(),
-                RunSeg::Nodes(n) => !n.is_empty(),
+                RunSeg::Nodes(n) => n.iter().any(|&node| {
+                    taffy_tree.get_node_context(node).is_some()
+                        || taffy_tree.children(node).is_ok_and(|c| !c.is_empty())
+                        || taffy_tree.style(node).is_ok_and(|s| {
+                            s.size.width != diting_taffy::prelude::length(0.0)
+                                || s.size.height != diting_taffy::prelude::length(0.0)
+                        })
+                }),
             });
             flush_run(run, direct, taffy_tree, run_wrappers, run_clip.take());
             if !line_has_content && child_display != Some(CssDisplay::None) {
@@ -724,12 +731,24 @@ fn build_flow_children(
                         flattened.insert(child, flat);
                     }
                 } else {
-                    run.push(RunSeg::Nodes(sub_children.clone()));
                     node_map.remove(&sub);
                     let _ = taffy_tree.remove(sub);
                     // Boxless after hoisting — union pass rebuilds the rect.
                     if !sub_children.is_empty() {
+                        run.push(RunSeg::Nodes(sub_children.clone()));
                         flattened.insert(child, sub_children);
+                    } else if let Ok(anchor) = taffy_tree.new_leaf(diting_taffy::prelude::Style {
+                        size: diting_taffy::prelude::Size {
+                            width: diting_taffy::prelude::length(0.0),
+                            height: diting_taffy::prelude::length(0.0),
+                        },
+                        flex_shrink: 0.0,
+                        ..Default::default()
+                    }) {
+                        // CSSOM View: empty inline elements (`<span></span>`) still occupy
+                        // a zero-width inline cursor box for `offsetLeft`/`offsetTop`/GBCR.
+                        run.push(RunSeg::Nodes(vec![anchor]));
+                        flattened.insert(child, vec![anchor]);
                     }
                 }
             }

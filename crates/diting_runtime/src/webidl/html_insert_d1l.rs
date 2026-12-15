@@ -978,6 +978,15 @@ unsafe extern "C" fn cb_tt_create(info: *const FunctionCallbackInfo) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
+    if args.length() < 1 {
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to execute '{method}' on 'TrustedTypePolicy': 1 argument required, but only 0 present."
+            ),
+        );
+        return;
+    }
     let key_s = v8_str(scope, "diting.tt.policy");
     let sym = v8::Symbol::for_key(scope, key_s);
     let rec = this

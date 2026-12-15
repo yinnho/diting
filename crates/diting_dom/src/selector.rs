@@ -144,12 +144,9 @@ pub enum PseudoClass {
     ToolSubmitActive,
     /// HTML Living Standard §4.13.6 `:defined` custom-element state pseudo-class.
     Defined,
-    /// #333: `:dir(rtl)` / `:dir(ltr)` — resolved directionality, not the
-    /// raw attribute (an `ltr` child inside an `rtl` ancestor is `:dir(rtl)`
-    /// until its own `dir` overrides).
-    Dir {
-        rtl: bool,
-    },
+    /// #333: `:dir(<ident>)` — resolved directionality (`ltr`/`rtl` ASCII CI;
+    /// any other valid CSS `<ident>` parses validly and matches nothing).
+    Dir(String),
     /// The element indicated by the document URL's fragment.
     Target,
     /// CSS Selectors Level 4 §14.3.7 / HTML §4.15.3 `:placeholder-shown`.
@@ -169,6 +166,9 @@ pub enum PseudoClass {
     /// HTML §4.15.3 `:valid` / `:invalid`.
     Valid,
     Invalid,
+    /// HTML §4.15.3 / CSS Selectors 4 `:user-valid` / `:user-invalid`.
+    UserValid,
+    UserInvalid,
     /// CSS Selectors 4 §7.2 `:lang(...)`.
     Lang(Vec<String>),
     /// CSS Selectors 4 §14.3.2 `:modal` (`<dialog>` opened via `showModal()`).
@@ -216,8 +216,11 @@ impl ToCss for PseudoClass {
             PseudoClass::ToolFormActive => dest.write_str(":tool-form-active"),
             PseudoClass::ToolSubmitActive => dest.write_str(":tool-submit-active"),
             PseudoClass::Defined => dest.write_str(":defined"),
-            PseudoClass::Dir { rtl: true } => dest.write_str(":dir(rtl)"),
-            PseudoClass::Dir { rtl: false } => dest.write_str(":dir(ltr)"),
+            PseudoClass::Dir(dir) => {
+                dest.write_str(":dir(")?;
+                diting_cssparser::serialize_identifier(dir, dest)?;
+                dest.write_str(")")
+            }
             PseudoClass::Target => dest.write_str(":target"),
             PseudoClass::PlaceholderShown => dest.write_str(":placeholder-shown"),
             PseudoClass::Required => dest.write_str(":required"),
@@ -236,6 +239,8 @@ impl ToCss for PseudoClass {
             }
             PseudoClass::Valid => dest.write_str(":valid"),
             PseudoClass::Invalid => dest.write_str(":invalid"),
+            PseudoClass::UserValid => dest.write_str(":user-valid"),
+            PseudoClass::UserInvalid => dest.write_str(":user-invalid"),
             PseudoClass::Lang(ranges) => crate::selector_lang::write_lang_css(ranges, dest),
             PseudoClass::Modal => dest.write_str(":modal"),
             PseudoClass::HostHas(raw) => {
@@ -309,7 +314,7 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
         &self,
         name: &str,
     ) -> Result<PseudoClass, diting_cssparser::ParseError<Self::Error>> {
-        match name {
+        match name.to_ascii_lowercase().as_str() {
             "hover" => Ok(PseudoClass::Hover),
             "active" => Ok(PseudoClass::Active),
             "focus" => Ok(PseudoClass::Focus),
@@ -337,6 +342,8 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             "default" => Ok(PseudoClass::Default),
             "valid" => Ok(PseudoClass::Valid),
             "invalid" => Ok(PseudoClass::Invalid),
+            "user-valid" => Ok(PseudoClass::UserValid),
+            "user-invalid" => Ok(PseudoClass::UserInvalid),
             "autofill" | "-webkit-autofill" => Ok(PseudoClass::Autofill),
             "modal" => Ok(PseudoClass::Modal),
             // 0.41: the error kind dropped its payload and the trait dropped
@@ -347,10 +354,9 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
         }
     }
 
-    // #333: `:dir(ltr)` / `:dir(rtl)` — the functional pseudo-class. The
-    // argument is a fixed ident (case-insensitive per spec; Chrome takes
-    // lowercase only, so anything else drops the selector, same as Chrome's
-    // parse error).
+    // #333 / Selectors-4: `:dir(<ident>)` accepts any CSS `<ident>`. Only
+    // ASCII case-insensitive `ltr` and `rtl` can match; unknown idents parse
+    // validly and match nothing.
     fn parse_non_ts_functional_pseudo_class(
         &self,
         name: &str,
@@ -363,16 +369,12 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             )?));
         }
         if name.eq_ignore_ascii_case("dir") {
-            let rtl = match parser.expect_ident().map(|i| i.as_ref()) {
-                Ok("ltr") => false,
-                Ok("rtl") => true,
-                _ => {
-                    return Err(diting_cssparser::ParseError::custom(
-                        SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
-                    ));
-                }
-            };
-            return Ok(PseudoClass::Dir { rtl });
+            let ident = parser.expect_ident().map_err(|_| {
+                diting_cssparser::ParseError::custom(
+                    SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+                )
+            })?;
+            return Ok(PseudoClass::Dir(ident.as_ref().to_string()));
         }
         if name.eq_ignore_ascii_case("state") {
             let ident = parser.expect_ident().map_err(|_| {
@@ -397,6 +399,54 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
         Err(diting_cssparser::ParseError::custom(
             SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
         ))
+    }
+}
+
+/// Non-forgiving selector parser used by `CSS.supports("selector(...)")` so
+/// forgiving `:is()` / `:where()` invalid branches return `false` per CSS
+/// Conditional Rules 4.
+pub(crate) struct StrictSelectorParser;
+
+impl<'i> parser::Parser<'i> for StrictSelectorParser {
+    type Impl = DitingSelector;
+    type Error = SelectorParseErrorKind;
+
+    fn parse_has(&self) -> bool {
+        true
+    }
+    fn parse_is_and_where(&self) -> bool {
+        true
+    }
+    fn parse_nth_child_of(&self) -> bool {
+        true
+    }
+    fn parse_host(&self) -> bool {
+        true
+    }
+    fn parse_slotted(&self) -> bool {
+        true
+    }
+    fn parse_part(&self) -> bool {
+        true
+    }
+    fn allow_forgiving_selectors(&self) -> bool {
+        false
+    }
+
+    fn parse_non_ts_pseudo_class(
+        &self,
+        name: &str,
+    ) -> Result<PseudoClass, diting_cssparser::ParseError<Self::Error>> {
+        DitingSelectorParser.parse_non_ts_pseudo_class(name)
+    }
+
+    fn parse_non_ts_functional_pseudo_class(
+        &self,
+        name: &str,
+        parser: &mut diting_cssparser::Parser<'_>,
+        after_part: bool,
+    ) -> Result<PseudoClass, diting_cssparser::ParseError<Self::Error>> {
+        DitingSelectorParser.parse_non_ts_functional_pseudo_class(name, parser, after_part)
     }
 }
 
@@ -476,34 +526,11 @@ impl<'a> DomElement<'a> {
         false
     }
 
-    /// #333: resolved directionality for `:dir()`. The nearest `dir`
-    /// attribute on the self-or-ancestor chain wins; `auto` resolves by the
-    /// first strong-direction character of THAT element's text (no strong
-    /// character = ltr, the HTML directionality rule); invalid values fall
-    /// to ltr; an undirected chain is ltr.
+    /// Resolved directionality for `:dir()` (HTML §3.2.6.4, including `<bdi>`
+    /// implicit `dir="auto"`, `<input type="tel">` implicit `ltr`, and
+    /// `<input>`/`<textarea>` `dir="auto"` value scan).
     fn resolved_dir_rtl(&self) -> bool {
-        let mut cur = Some(self.node_id);
-        while let Some(id) = cur {
-            let (parent, dir) = self
-                .tree
-                .with_node(id, |n| {
-                    (
-                        n.parent,
-                        n.get_attribute("dir")
-                            .map(|d| d.trim().to_ascii_lowercase()),
-                    )
-                })
-                .unwrap_or((None, None));
-            if let Some(d) = dir {
-                return match d.as_str() {
-                    "rtl" => true,
-                    "auto" => first_strong_rtl(self.tree, id).unwrap_or(false),
-                    _ => false,
-                };
-            }
-            cur = parent;
-        }
-        false
+        selector_pseudo::resolved_dir_rtl(self.tree, self.node_id)
     }
 
     /// A radio is :indeterminate when nothing in its group is checked. The
@@ -597,34 +624,6 @@ impl<'a> DomElement<'a> {
     fn is_default_control(&self) -> bool {
         selector_pseudo::is_default_control(self)
     }
-}
-
-/// #333: the first strong-direction character of a subtree's text in tree
-/// order — the HTML directionality algorithm's scan for `dir=auto`.
-/// Some(true) = RTL (Hebrew/Arabic/Syriac/Thaana blocks), Some(false) =
-/// LTR (alphabetic), None = no strong character (digits and punctuation are
-/// directionally neutral, so they never resolve an `auto`).
-fn first_strong_rtl(tree: &DomTree, root: NodeId) -> Option<bool> {
-    tree.descendants(root).into_iter().find_map(|id| {
-        tree.with_node(id, |n| match &n.data {
-            NodeData::Text { contents } => contents.chars().find_map(strong_dir),
-            _ => None,
-        })
-        .flatten()
-    })
-}
-
-/// One character's strong bidi direction, if it has one.
-fn strong_dir(c: char) -> Option<bool> {
-    let cp = c as u32;
-    if matches!(cp, 0x0590..=0x05FF | 0x0600..=0x06FF | 0x0700..=0x074F | 0x0780..=0x07BF) {
-        return Some(true);
-    }
-    if c.is_ascii_alphabetic() || matches!(cp, 0x00C0..=0x024F | 0x0370..=0x03FF | 0x0400..=0x04FF)
-    {
-        return Some(false);
-    }
-    None
 }
 
 impl<'a> std::fmt::Debug for DomElement<'a> {
@@ -732,6 +731,9 @@ impl<'a> Element for DomElement<'a> {
     }
 
     fn is_html_element_in_html_document(&self) -> bool {
+        if self.tree.is_xml_document() {
+            return false;
+        }
         self.tree
             .with_node(self.node_id, |n| {
                 n.as_element()
@@ -844,6 +846,8 @@ impl<'a> Element for DomElement<'a> {
             PseudoClass::State(name) => self.tree.has_custom_state(self.node_id, name),
             PseudoClass::Valid => self.tree.is_element_valid(self.node_id),
             PseudoClass::Invalid => self.tree.is_element_invalid(self.node_id),
+            PseudoClass::UserValid => self.tree.is_element_user_valid(self.node_id),
+            PseudoClass::UserInvalid => self.tree.is_element_user_invalid(self.node_id),
             PseudoClass::Checked => self
                 .tree
                 .with_node(self.node_id, |n| {
@@ -967,10 +971,17 @@ impl<'a> Element for DomElement<'a> {
                     }
                 })
                 .unwrap_or(false),
-            // #333: :dir() matches RESOLVED directionality — the nearest dir
-            // attribute on the self-or-ancestor chain wins, everything under
-            // it inherits (an undirected child inside dir=rtl is :dir(rtl)).
-            PseudoClass::Dir { rtl } => self.resolved_dir_rtl() == *rtl,
+            // #333 / Selectors-4: :dir(<ident>) matches RESOLVED directionality
+            // for `ltr` / `rtl` (ASCII CI); any other ident matches nothing.
+            PseudoClass::Dir(ident) => {
+                if ident.eq_ignore_ascii_case("rtl") {
+                    self.resolved_dir_rtl()
+                } else if ident.eq_ignore_ascii_case("ltr") {
+                    !self.resolved_dir_rtl()
+                } else {
+                    false
+                }
+            }
             PseudoClass::Lang(ranges) => {
                 crate::selector_lang::matches_lang_pseudo(self.tree, self.node_id, ranges)
             }
@@ -1195,7 +1206,7 @@ pub(crate) use match_index::MatchCacheBox;
 pub use match_index::RuleMatchSets;
 pub use query::{parse_selector, CompiledSelector};
 pub(crate) use selector_pseudo::is_text_entry_node;
-pub use selector_pseudo::parse_and_serialize_cssom_selector;
+pub use selector_pseudo::{parse_and_serialize_cssom_selector, supports_selector};
 #[cfg(test)]
 mod invalidation_tests;
 #[cfg(test)]

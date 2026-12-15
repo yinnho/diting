@@ -11,6 +11,239 @@ use super::iframe_runner_d1l::{
     eval_module_in_frame,
 };
 
+/// Return the owning document of a DOM node (`ownerDocument`, or the node itself
+/// when `nodeType === 9`, falling back to `global.document`).
+pub(crate) fn node_owning_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+        return Some(Local::new(scope, node));
+    }
+    get_prop(scope, node, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+}
+
+/// Stamp `_ditingPrepDoc` on a `<script>` element at prepare/parse time
+/// (HTML `#prepare-a-script` preparation-time document).
+pub(crate) fn stamp_script_prep_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script: Local<'_, v8::Object>,
+    doc_opt: Option<Local<'_, v8::Object>>,
+) {
+    if get_prop(scope, script, "_ditingPrepDoc").is_some_and(|v| v.is_object() && !v.is_null()) {
+        return;
+    }
+    let doc = doc_opt
+        .map(|d| Local::new(scope, d))
+        .or_else(|| node_owning_doc(scope, global, script));
+    if let Some(d) = doc {
+        set_prop(scope, script, "_ditingPrepDoc", d.into());
+    }
+}
+
+/// Return `true` if `script` was moved to another document after preparation
+/// (or its current owning document differs from its preparation-time document),
+/// in which case HTML `#execute-the-script-block` step 2 aborts silently.
+pub(crate) fn is_script_moved_from_prep_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script: Local<'_, v8::Object>,
+    expected_doc_opt: Option<Local<'_, v8::Object>>,
+) -> bool {
+    if get_prop(scope, script, "_ditingMovedDoc").is_some_and(|v| v.boolean_value(scope)) {
+        return true;
+    }
+    let prep_doc = get_prop(scope, script, "_ditingPrepDoc")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| expected_doc_opt.map(Local::<v8::Value>::from));
+    if let Some(pd) = prep_doc {
+        if let Some(cur) = node_owning_doc(scope, global, script) {
+            if !cur.strict_equals(pd) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Adopt a subtree across documents (updating `__diting_ownerDocs` so
+/// `ownerDocument` reflects `new_doc`) and stamp `_ditingMovedDoc = true` on
+/// any `<script>` element in the subtree that was already prepared or
+/// parser-owned, so moving it back later still aborts execution.
+pub(crate) fn mark_subtree_moved_between_docs(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    subtree_root: Local<'_, v8::Object>,
+    old_doc: Local<'_, v8::Object>,
+    new_doc: Local<'_, v8::Object>,
+) {
+    if old_doc.strict_equals(new_doc.into()) {
+        return;
+    }
+    super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
+    let od_map = get_prop(scope, global, "__diting_ownerDocs")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            let wm = get_prop(scope, global, "WeakMap")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                .and_then(|c| c.new_instance(scope, &[]))?;
+            set_prop(scope, global, "__diting_ownerDocs", wm.into());
+            Some(wm)
+        });
+    let tr = v8::Boolean::new(scope, true);
+    let mut stack = vec![Local::new(scope, subtree_root)];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        if visited >= 65_536 {
+            break;
+        }
+        visited += 1;
+        if let Some(m) = od_map {
+            let _ = call_method(scope, m, "set", &[cur.into(), new_doc.into()]);
+        }
+        let nt = get_prop(scope, cur, "nodeType")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if nt == 1 {
+            let is_script = get_prop(scope, cur, "localName")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .is_some_and(|s| s.eq_ignore_ascii_case("script"));
+            if is_script {
+                let already_bound = get_prop(scope, cur, "_ditingPrepDoc")
+                    .is_some_and(|v| v.is_object() && !v.is_null())
+                    || get_prop(scope, cur, "_ditingIframeScriptStarted")
+                        .is_some_and(|v| v.boolean_value(scope));
+                if already_bound {
+                    set_prop(scope, cur, "_ditingMovedDoc", tr.into());
+                }
+            }
+        }
+        if let Some(cn) =
+            get_prop(scope, cur, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, cn, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(ch) = cn
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+}
+
+/// Report an uncaught exception originating inside an iframe's realm:
+/// invoke `win.onerror(message, filename, 0, 0, err)` and dispatch an
+/// `ErrorEvent('error', ...)` on `event_target_for_iframe_win(win)`.
+/// NEVER forwards to top-level `global.__diting_reportUncaughtError`.
+pub(super) fn report_iframe_uncaught_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    err: Local<'_, v8::Value>,
+) {
+    if get_prop(scope, win, "_ditingIframeReportingError").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let tr = v8::Boolean::new(scope, true);
+    let fl = v8::Boolean::new(scope, false);
+    set_prop(scope, win, "_ditingIframeReportingError", tr.into());
+    {
+        v8::tc_scope!(let tc, scope);
+        let msg_str = if let Ok(eo) = Local::<v8::Object>::try_from(err) {
+            let name = get_prop(tc, eo, "name")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(tc))
+                .unwrap_or_default();
+            let msg = get_prop(tc, eo, "message")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(tc))
+                .unwrap_or_default();
+            if !name.is_empty() && !msg.is_empty() {
+                format!("Uncaught {name}: {msg}")
+            } else if !msg.is_empty() {
+                format!("Uncaught {msg}")
+            } else {
+                err.to_string(tc)
+                    .map(|s| s.to_rust_string_lossy(tc))
+                    .unwrap_or_else(|| "Script error.".to_string())
+            }
+        } else {
+            err.to_string(tc)
+                .map(|s| s.to_rust_string_lossy(tc))
+                .unwrap_or_else(|| "Script error.".to_string())
+        };
+        let filename = get_prop(tc, win, "_url")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(tc))
+            .unwrap_or_default();
+        let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(tc, global, win);
+        let onerr_fn = get_prop(tc, win, "onerror")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(tc, win_et, "onerror")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            });
+        let msg_v = v8_str(tc, &msg_str);
+        let file_v = v8_str(tc, &filename);
+        let z = v8::Integer::new(tc, 0);
+        let mut handled = false;
+        if let Some(f) = onerr_fn {
+            v8::tc_scope!(let tc2, tc);
+            if let Some(ret) = f.call(
+                tc2,
+                win_et.into(),
+                &[msg_v.into(), file_v.into(), z.into(), z.into(), err],
+            ) {
+                if ret.is_true() {
+                    handled = true;
+                }
+            }
+            if tc2.has_caught() {
+                tc2.reset();
+            }
+        }
+        if let Some(ee_ctor) =
+            get_prop(tc, global, "ErrorEvent").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            v8::tc_scope!(let tc2, tc);
+            let ev_name = v8_str(tc2, "error");
+            let init = v8::Object::new(tc2);
+            set_prop(tc2, init, "message", msg_v.into());
+            set_prop(tc2, init, "filename", file_v.into());
+            set_prop(tc2, init, "lineno", z.into());
+            set_prop(tc2, init, "colno", z.into());
+            set_prop(tc2, init, "error", err);
+            let can = v8::Boolean::new(tc2, true);
+            set_prop(tc2, init, "cancelable", can.into());
+            if let Some(ev) = ee_ctor.new_instance(tc2, &[ev_name.into(), init.into()]) {
+                if handled {
+                    let _ = call_method(tc2, ev, "preventDefault", &[]);
+                }
+                let _ = call_method(tc2, win_et, "dispatchEvent", &[ev.into()]);
+            }
+            if tc2.has_caught() {
+                tc2.reset();
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    set_prop(scope, win, "_ditingIframeReportingError", fl.into());
+}
+
 fn resolve_url_against(spec: &str, base_url: &str) -> String {
     if spec.starts_with("http://")
         || spec.starts_with("https://")
@@ -318,12 +551,16 @@ pub(crate) fn prepare_iframe_dynamic_script(
     script: Local<'_, v8::Object>,
 ) {
     if get_prop(scope, script, "_ditingIframeScriptStarted").is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, script, "_ditingMovedDoc").is_some_and(|v| v.boolean_value(scope))
     {
         return;
     }
     let Some((doc, el, win)) = find_enclosing_iframe_context(scope, script) else {
         return;
     };
+    if is_script_moved_from_prep_doc(scope, global, script, None) {
+        return;
+    }
     if get_prop(scope, doc, "_inDocumentWrite").is_some_and(|v| v.boolean_value(scope)) {
         return;
     }
@@ -361,6 +598,7 @@ pub(crate) fn prepare_iframe_dynamic_script(
     }
     let tr = v8::Boolean::new(scope, true);
     set_prop(scope, script, "_ditingIframeScriptStarted", tr.into());
+    stamp_script_prep_doc(scope, global, script, Some(doc));
     let seq = get_prop(scope, el, "_iframeLoadSeq").unwrap_or_else(|| v8::undefined(scope).into());
     let base = iframe_doc_base_url(scope, global, doc);
     let src_attr = call_method(scope, script, "getAttribute", &[k_src.into()])
@@ -372,10 +610,19 @@ pub(crate) fn prepare_iframe_dynamic_script(
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
         if is_mod {
-            if let Some(mod_p) =
-                eval_module_in_frame(scope, global, -1, el, doc, win, seq, &base, &tc, None)
-            {
-                let _ = attach_iframe_module_error_handler(scope, mod_p, None);
+            let co_k = v8_str(scope, "crossorigin");
+            let cred_inc = call_method(scope, script, "getAttribute", &[co_k.into()])
+                .filter(|v| v.is_string())
+                .is_some_and(|v| {
+                    v.to_rust_string_lossy(scope)
+                        .trim()
+                        .eq_ignore_ascii_case("use-credentials")
+                });
+            if let Some(mod_p) = eval_module_in_frame(
+                scope, global, -1, el, doc, win, seq, &base, &tc, None, cred_inc,
+            ) {
+                let _ =
+                    attach_iframe_module_error_handler(scope, mod_p, win, doc, Some(script), false);
             }
         } else {
             eval_in_frame(scope, global, el, doc, win, seq, script.into(), &tc);
@@ -398,8 +645,23 @@ pub(crate) fn prepare_iframe_dynamic_script(
     let h = v8_str(scope, "{}");
     let b = v8_str(scope, "");
     let ov = v8_str(scope, &orig_s);
-    let mode = v8_str(scope, "no-cors");
-    let cred = v8_str(scope, "include");
+    let co_k = v8_str(scope, "crossorigin");
+    let cred_inc = call_method(scope, script, "getAttribute", &[co_k.into()])
+        .filter(|v| v.is_string())
+        .is_some_and(|v| {
+            v.to_rust_string_lossy(scope)
+                .trim()
+                .eq_ignore_ascii_case("use-credentials")
+        });
+    let mode = v8_str(scope, if is_mod { "cors" } else { "no-cors" });
+    let cred = v8_str(
+        scope,
+        if is_mod && !cred_inc {
+            "same-origin"
+        } else {
+            "include"
+        },
+    );
     let refp = v8_str(scope, "\0about:client");
     let Some(fetch_p) = call_method(
         scope,
@@ -465,7 +727,8 @@ pub(super) fn handle_dyn_iframe_script_fetch(
             ctx.get_index(scope, 3)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
         ) {
-            if is_live(scope, el, seq) {
+            if is_live(scope, el, seq) && !is_script_moved_from_prep_doc(scope, global, s_el, None)
+            {
                 dispatch_script_event(scope, global, s_el, "error");
             }
         }
@@ -484,7 +747,7 @@ pub(super) fn handle_dyn_iframe_script_fetch(
     ) else {
         return;
     };
-    if !is_live(scope, el, seq) {
+    if !is_live(scope, el, seq) || is_script_moved_from_prep_doc(scope, global, s_el, Some(doc)) {
         return;
     }
     let is_mod = ctx
@@ -513,7 +776,12 @@ pub(super) fn handle_dyn_iframe_script_fetch(
                         .map(|v| v.to_rust_string_lossy(tc))
                         .filter(|u| !u.is_empty())
                         .unwrap_or_else(|| abs_url.clone());
-                    Some((body, final_u))
+                    let ct = super::iframe_mod_attrs_d1l::extract_response_content_type(tc, p);
+                    if is_mod && !super::iframe_mod_attrs_d1l::is_iframe_js_mime(&ct) {
+                        None
+                    } else {
+                        Some((body, final_u))
+                    }
                 } else {
                     None
                 }
@@ -521,6 +789,14 @@ pub(super) fn handle_dyn_iframe_script_fetch(
     };
     if let Some((body, final_u)) = fetched {
         if is_mod {
+            let co_k = v8_str(scope, "crossorigin");
+            let cred_inc = call_method(scope, s_el, "getAttribute", &[co_k.into()])
+                .filter(|v| v.is_string())
+                .is_some_and(|v| {
+                    v.to_rust_string_lossy(scope)
+                        .trim()
+                        .eq_ignore_ascii_case("use-credentials")
+                });
             if let Some(mod_p) = eval_module_in_frame(
                 scope,
                 global,
@@ -532,8 +808,10 @@ pub(super) fn handle_dyn_iframe_script_fetch(
                 &final_u,
                 &body,
                 Some(&final_u),
+                cred_inc,
             ) {
-                let _ = attach_iframe_module_error_handler(scope, mod_p, Some(s_el));
+                let _ =
+                    attach_iframe_module_error_handler(scope, mod_p, win, doc, Some(s_el), true);
             } else {
                 dispatch_script_event(scope, global, s_el, "load");
             }
@@ -648,6 +926,10 @@ pub(super) fn run_iframe_close_scripts(
         }
         let tr = v8::Boolean::new(scope, true);
         set_prop(scope, s, "_ditingIframeScriptStarted", tr.into());
+        stamp_script_prep_doc(scope, global, s, Some(doc));
+        if is_script_moved_from_prep_doc(scope, global, s, Some(doc)) {
+            continue;
+        }
         let tc = get_prop(scope, s, "textContent")
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))

@@ -303,6 +303,10 @@ pub fn cascade_element(
     if linked_anchor {
         style.color = Some(Color(0, 0, 238, 255));
     }
+    // UA `:focus-visible { outline: auto; }`: author rules below override.
+    if let Some(st) = crate::ua::ua_focus_visible_outline(tree.is_focus_visible(node_id)) {
+        style.outline_style = Some(st);
+    }
     // UA baseline shifts (Chromium html.css: `sub { vertical-align: sub }`,
     // `sup { vertical-align: super }`); font-size: smaller already rides the
     // ua_font_size table. Author declarations below override.
@@ -609,6 +613,19 @@ pub fn cascade_element(
         style.display_inline_list_item = false;
     }
 
+    if style.animation.is_some() && !raw_custom.is_empty() {
+        let with_var: Vec<(String, String)> = raw_custom
+            .into_iter()
+            .filter(|(_, v)| {
+                v.as_bytes()
+                    .windows(4)
+                    .any(|w| w.eq_ignore_ascii_case(b"var("))
+            })
+            .collect();
+        if !with_var.is_empty() {
+            style.raw_custom_with_var = Some(with_var);
+        }
+    }
     style
 }
 

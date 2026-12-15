@@ -62,6 +62,10 @@ pub(crate) fn collect_form_associated_controls<'s>(
 ) -> Local<'s, v8::Array> {
     let form = super::dispatch::unwrap_platform_proxy(scope, form).unwrap_or(form);
     let form_nid = get_prop(scope, form, "_nid").and_then(|v| v.int32_value(scope));
+    // Guard against re-entrant `_formNamedProxy` lookups on this form while
+    // collecting its associated controls (e.g. `ShadowRoot.getElementById` or
+    // custom element getters touching the form wrapper during traversal).
+    let _px_guard = FormPxGuard::enter(form_nid);
     let root = call_method(scope, form, "getRootNode", &[])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .map(|r| super::dispatch::unwrap_platform_proxy(scope, r).unwrap_or(r))

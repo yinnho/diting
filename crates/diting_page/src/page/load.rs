@@ -554,10 +554,10 @@ pub(super) const PARSER_SUBRESOURCE_BOOT_JS: &str = r#"(function(){
   function resolveU(raw) {
     if (!raw) return '';
     var s = String(raw).trim();
-    if (!s || /^(?:data:|blob:|javascript:|about:)/i.test(s)) return '';
+    if (!s || /^(?:javascript:|about:)/i.test(s)) return '';
     try {
       var u = new URL(s, baseHref);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      if (u.protocol === 'javascript:' || u.protocol === 'about:') return '';
       return u.href;
     } catch (_) { return ''; }
   }
@@ -614,26 +614,32 @@ pub(super) const PARSER_SUBRESOURCE_BOOT_JS: &str = r#"(function(){
         if (u2) items.push({ el: el, url: u2, init: 'input', csp: 'img', rt: 'Image', dest: 'image' });
       } else if (tag === 'audio') {
         var au = el.getAttribute('src');
+        var asrc = null;
         if (!au) {
-          var asrc = el.querySelector && el.querySelector('source[src]');
-          if (asrc) au = asrc.getAttribute('src');
+          asrc = el.querySelector && el.querySelector('source[src]');
+          if (asrc && !asrc._ditingRtBooted) au = asrc.getAttribute('src');
         }
         var u3 = resolveU(au);
-        if (u3) items.push({ el: el, url: u3, init: 'audio', csp: 'media', rt: 'Media', dest: 'audio', isMedia: true });
+        if (u3) items.push({ el: el, errTarget: (!el.getAttribute('src') && asrc) ? asrc : el, url: u3, init: 'audio', csp: 'media', rt: 'Media', dest: 'audio', isMedia: true });
       } else if (tag === 'video') {
         var pu = resolveU(el.getAttribute('poster'));
         if (pu) items.push({ el: el, url: pu, init: 'video', csp: 'img', rt: 'Image', dest: 'image', isPoster: true });
         var vu = el.getAttribute('src');
+        var vsrc = null;
         if (!vu) {
-          var vsrc = el.querySelector && el.querySelector('source[src]');
-          if (vsrc) vu = vsrc.getAttribute('src');
+          vsrc = el.querySelector && el.querySelector('source[src]');
+          if (vsrc && !vsrc._ditingRtBooted) vu = vsrc.getAttribute('src');
         }
         var u4 = resolveU(vu);
         if (u4) {
           var vPreload = (el.getAttribute('preload') || '').trim().toLowerCase();
-          var vAutoFetch = el.hasAttribute('autoplay') || vPreload === 'auto';
-          items.push({ el: el, url: u4, init: 'video', csp: 'media', rt: 'Media', dest: 'video', isMedia: true, cspOnly: !vAutoFetch });
+          var vHasHandler = el.hasAttribute('onloadeddata') || el.hasAttribute('oncanplay') || el.hasAttribute('onloadedmetadata') || el.hasAttribute('onerror') || typeof el.onloadeddata === 'function' || typeof el.onerror === 'function' || (vsrc && (vsrc.hasAttribute('onerror') || typeof vsrc.onerror === 'function'));
+          var vAutoFetch = el.hasAttribute('autoplay') || vPreload === 'auto' || vHasHandler;
+          items.push({ el: el, errTarget: (!el.getAttribute('src') && vsrc) ? vsrc : el, url: u4, init: 'video', csp: 'media', rt: 'Media', dest: 'video', isMedia: true, cspOnly: !vAutoFetch });
         }
+      } else if (tag === 'track') {
+        var tu = resolveU(el.getAttribute('src'));
+        if (tu) items.push({ el: el, errTarget: el, url: tu, init: 'track', csp: 'media', rt: 'Other', dest: 'track', isTrack: true });
       } else if (tag === 'embed') {
         var u5 = resolveU(el.getAttribute('src'));
         if (u5) items.push({ el: el, url: u5, init: 'embed', csp: 'object', rt: 'Other', dest: 'embed' });
@@ -650,17 +656,35 @@ pub(super) const PARSER_SUBRESOURCE_BOOT_JS: &str = r#"(function(){
   for (var k = 0; k < items.length; k++) {
     (function(it){
       it.el._ditingRtBooted = true;
+      var errTgt = it.errTarget || it.el;
+      if (errTgt !== it.el) errTgt._ditingRtBooted = true;
       if (typeof globalThis.__diting_checkElementCsp === 'function') {
         var okCsp = true;
         try { okCsp = !!globalThis.__diting_checkElementCsp(it.csp, it.url); } catch (_) {}
         if (!okCsp) {
           if (!it.isPoster) {
-            try { it.el.dispatchEvent(new Event('error')); } catch (_) {}
+            Promise.resolve().then(function(){
+              try { errTgt.dispatchEvent(new Event('error')); } catch (_) {}
+            });
           }
           return;
         }
       }
       if (it.cspOnly) return;
+      if (/^(?:data:|blob:)/i.test(it.url)) {
+        if (it.isImg && globalThis.__diting_imgState) {
+          var st0 = globalThis.__diting_imgState.get(it.el);
+          if (st0) st0.complete = true;
+        }
+        if (!it.isPoster) {
+          var ev0 = it.isMedia ? 'loadeddata' : 'load';
+          Promise.resolve().then(function(){
+            try { it.el.dispatchEvent(new Event(ev0)); } catch (_) {}
+          });
+        }
+        return;
+      }
+      if (!/^https?:/i.test(it.url)) return;
       var co = it.el.getAttribute ? it.el.getAttribute('crossorigin') : null;
       var isCors = co !== null && co !== undefined;
       var mode = isCors ? 'cors' : 'no-cors';
@@ -672,6 +696,16 @@ pub(super) const PARSER_SUBRESOURCE_BOOT_JS: &str = r#"(function(){
       }).then(function(raw){
         var parsed = null;
         try { parsed = JSON.parse(raw); } catch (_) {}
+        if (parsed && parsed.url && parsed.url !== it.url && typeof globalThis.__diting_checkElementCsp === 'function') {
+          var rOk = true;
+          try { rOk = !!globalThis.__diting_checkElementCsp(it.csp + ':redirect', parsed.url); } catch (_) {}
+          if (!rOk) {
+            if (!it.isPoster) {
+              try { errTgt.dispatchEvent(new Event('error')); } catch (_) {}
+            }
+            return;
+          }
+        }
         var ok = parsed && parsed.status >= 200 && parsed.status <= 299;
         if (parsed && !isCors) {
           try {
@@ -697,12 +731,16 @@ pub(super) const PARSER_SUBRESOURCE_BOOT_JS: &str = r#"(function(){
           }
         }
         if (!it.isPoster) {
-          var evName = ok ? (it.isMedia ? 'loadeddata' : 'load') : 'error';
-          try { it.el.dispatchEvent(new Event(evName)); } catch (_) {}
+          if (ok) {
+            var evName = it.isMedia ? 'loadeddata' : 'load';
+            try { it.el.dispatchEvent(new Event(evName)); } catch (_) {}
+          } else {
+            try { errTgt.dispatchEvent(new Event('error')); } catch (_) {}
+          }
         }
       }, function(){
         if (!it.isPoster) {
-          try { it.el.dispatchEvent(new Event('error')); } catch (_) {}
+          try { errTgt.dispatchEvent(new Event('error')); } catch (_) {}
         }
       });
     })(items[k]);
@@ -778,11 +816,15 @@ pub(super) fn expand_css_imports<'a>(
             }
             if kw.eq_ignore_ascii_case("import") {
                 let (end, term) = scan_css_statement_end(css, kw_end);
-                if term != b';' {
+                if term != b';' && term != 0 {
                     pos = end;
                     continue;
                 }
-                let prelude = &css[kw_end..end - 1];
+                let prelude = if term == b';' {
+                    &css[kw_end..end - 1]
+                } else {
+                    &css[kw_end..end]
+                };
                 pos = end;
                 if import_count >= MAX_CSS_IMPORTS_PER_SHEET {
                     continue;

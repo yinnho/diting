@@ -66,8 +66,8 @@ async fn wpt_phase8d_rt_proto_brand_bufferfull_server_timing_and_tao() {
                 return e instanceof TypeError;
             }
         })();
-        // Surface snapshot guard: tentative initiatorUrl must NOT be added.
-        out.noInitiatorUrl = !("initiatorUrl" in PerformanceResourceTiming.prototype);
+        // Phase 9D: `initiatorUrl` is intentionally exposed on PerformanceResourceTiming.prototype.
+        out.hasInitiatorUrl = "initiatorUrl" in PerformanceResourceTiming.prototype;
 
         // 2. PerformanceServerTiming prototype brand checks
         out.pstProtoThrows = ["name", "duration", "description"].every((p) => {
@@ -162,7 +162,7 @@ async fn wpt_phase8d_rt_proto_brand_bufferfull_server_timing_and_tao() {
 
     assert_eq!(res["prtProtoThrows"], true);
     assert_eq!(res["prtToJsonThrows"], true);
-    assert_eq!(res["noInitiatorUrl"], true);
+    assert_eq!(res["hasInitiatorUrl"], true);
     assert_eq!(res["pstProtoThrows"], true);
     assert_eq!(
         res["cssEntry"],

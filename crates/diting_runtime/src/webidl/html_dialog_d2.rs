@@ -8,13 +8,13 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::{set_bool, set_str};
-use super::finalize_window::RawCb;
+use super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
 use super::htmlelem_core_d2::{def_own_hidden, mint_and_bind};
 use super::svg_values_d1q::{
     el_get_attr, el_has_attr, el_rm_attr, el_set_attr, svg_dacc, svg_dmth, svg_throw_dom,
 };
 
-pub(crate) fn html_dialog_external_refs() -> [RawCb; 10] {
+pub(crate) fn html_dialog_external_refs() -> [RawCb; 11] {
     [
         cb_dialog_open_get,
         cb_dialog_open_set,
@@ -26,7 +26,294 @@ pub(crate) fn html_dialog_external_refs() -> [RawCb; 10] {
         cb_dialog_show_modal,
         cb_dialog_close_mth,
         cb_dialog_timer_fire,
+        cb_dialog_focus_guard,
     ]
+}
+
+fn push_modal_dialog(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    let arr = match get_prop(scope, global, "__diting_modalDialogs")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            def_own_hidden(scope, global, "__diting_modalDialogs", a.into());
+            a
+        }
+    };
+    let len = arr.length();
+    let mut kept = Vec::with_capacity(len as usize + 1);
+    for i in 0..len {
+        if let Some(v) = arr.get_index(scope, i) {
+            if !v.strict_equals(el.into()) {
+                kept.push(v);
+            }
+        }
+    }
+    kept.push(el.into());
+    let next = v8::Array::new(scope, kept.len() as i32);
+    for (i, v) in kept.into_iter().enumerate() {
+        next.set_index(scope, i as u32, v);
+    }
+    def_own_hidden(scope, global, "__diting_modalDialogs", next.into());
+}
+
+fn remove_modal_dialog(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    let Some(arr) = get_prop(scope, global, "__diting_modalDialogs")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = arr.length();
+    if len == 0 {
+        return;
+    }
+    let mut kept = Vec::with_capacity(len as usize);
+    let mut removed = false;
+    for i in 0..len {
+        if let Some(v) = arr.get_index(scope, i) {
+            if v.strict_equals(el.into()) {
+                removed = true;
+            } else {
+                kept.push(v);
+            }
+        }
+    }
+    if removed {
+        let next = v8::Array::new(scope, kept.len() as i32);
+        for (i, v) in kept.into_iter().enumerate() {
+            next.set_index(scope, i as u32, v);
+        }
+        def_own_hidden(scope, global, "__diting_modalDialogs", next.into());
+    }
+}
+
+/// Remove any disconnected modal `<dialog>` from the top-layer modal stack
+/// after a DOM removal so the document is immediately unblocked.
+pub(crate) fn on_dialog_removed_subtree(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let mk = v8::String::new_from_one_byte(
+        scope,
+        b"__diting_modalDialogs",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    let Some(arr) = global
+        .get(scope, mk.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = arr.length();
+    if len == 0 {
+        return;
+    }
+    let mut kept = Vec::with_capacity(len as usize);
+    let mut changed = false;
+    let bf = v8::Boolean::new(scope, false);
+    for i in 0..len {
+        let Some(v) = arr.get_index(scope, i) else {
+            continue;
+        };
+        let Ok(dlg) = Local::<v8::Object>::try_from(v) else {
+            changed = true;
+            continue;
+        };
+        let connected = get_prop(scope, dlg, "isConnected").is_some_and(|x| x.boolean_value(scope));
+        if connected && el_has_attr(scope, dlg, "open") {
+            kept.push(v);
+        } else {
+            changed = true;
+            def_own_hidden(scope, dlg, "_dialogModal", bf.into());
+            sync_modal_dialog_flag(scope, global, dlg, false);
+        }
+    }
+    if changed {
+        let next = v8::Array::new(scope, kept.len() as i32);
+        for (i, v) in kept.into_iter().enumerate() {
+            next.set_index(scope, i as u32, v);
+        }
+        def_own_hidden(scope, global, "__diting_modalDialogs", next.into());
+    }
+}
+
+/// Return `true` if `el` is inert (has an `[inert]` ancestor or lies outside the
+/// document's top-most open modal `<dialog>`).
+pub(crate) fn is_element_inert(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur: Option<Local<v8::Object>> = Some(el);
+    for _ in 0..512 {
+        let Some(o) = cur else {
+            break;
+        };
+        if el_has_attr(scope, o, "inert") {
+            return true;
+        }
+        cur = get_prop(scope, o, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    let Some(arr) = get_prop(scope, global, "__diting_modalDialogs")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let len = arr.length();
+    if len == 0 {
+        return false;
+    }
+    let el_doc = get_prop(scope, el, "ownerDocument");
+    for i in (0..len).rev() {
+        let Some(dlg) = arr
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if !el_has_attr(scope, dlg, "open")
+            || !get_prop(scope, dlg, "isConnected").is_some_and(|v| v.boolean_value(scope))
+        {
+            continue;
+        }
+        let dlg_doc = get_prop(scope, dlg, "ownerDocument");
+        let same_doc = match (el_doc, dlg_doc) {
+            (Some(a), Some(b)) => a.strict_equals(b),
+            _ => true,
+        };
+        if !same_doc {
+            continue;
+        }
+        if el.strict_equals(dlg.into())
+            || call_method(scope, dlg, "contains", &[el.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// HTML §7.4.6.3: when scrolling to a URL fragment, auto-expand any closed
+/// ancestor `<details>` elements (unless the target is inside the `<details>`'s
+/// first direct `<summary>` child).
+pub(crate) fn expand_details_for_fragment(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let Some(hash_s) = get_prop(scope, global, "location")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|l| get_prop(scope, l, "hash"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+    else {
+        return;
+    };
+    let raw_id = hash_s.strip_prefix('#').unwrap_or(&hash_s);
+    if raw_id.is_empty() {
+        return;
+    }
+    let decoded = super::fetch_helpers_d1j::percent_decode_to_bytes(raw_id);
+    let id_str = String::from_utf8_lossy(&decoded).into_owned();
+    let Some(doc) =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let id_v = v8_str(scope, &id_str);
+    let target = call_method(scope, doc, "getElementById", &[id_v.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            let escaped = id_str.replace('\\', "\\\\").replace('"', "\\\"");
+            let sel = v8_str(scope, &format!("a[name=\"{escaped}\"]"));
+            call_method(scope, doc, "querySelector", &[sel.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    let Some(target_el) = target else {
+        return;
+    };
+    let mut cur = target_el;
+    let mut to_open: Vec<Local<v8::Object>> = Vec::new();
+    for _ in 0..512 {
+        let Some(parent) =
+            get_prop(scope, cur, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            break;
+        };
+        let pln = get_prop(scope, parent, "localName")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if pln == "details" && !el_has_attr(scope, parent, "open") {
+            let mut in_first_summary = false;
+            if let Some(kids) = get_prop(scope, parent, "children")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let len = get_prop(scope, kids, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..len {
+                    if let Some(k) = kids
+                        .get_index(scope, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let kln = get_prop(scope, k, "localName")
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        if kln == "summary" {
+                            in_first_summary = k.strict_equals(cur.into());
+                            break;
+                        }
+                    }
+                }
+            }
+            if !in_first_summary {
+                to_open.push(parent);
+            }
+        }
+        cur = parent;
+    }
+    let tr = v8::Boolean::new(scope, true);
+    let opened_any = !to_open.is_empty();
+    for det in to_open.into_iter().rev() {
+        set_prop(scope, det, "open", tr.into());
+    }
+    if opened_any {
+        let _ = call_method(scope, target_el, "scrollIntoView", &[]);
+    }
+}
+
+unsafe extern "C" fn cb_dialog_focus_guard(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if is_element_inert(scope, global, this) {
+        return;
+    }
+    if let Some(orig) =
+        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let mut fwd = Vec::with_capacity(args.length() as usize);
+        for i in 0..args.length() {
+            fwd.push(args.get(i));
+        }
+        let _ = orig.call(scope, this.into(), &fwd);
+    }
 }
 
 fn sync_modal_dialog_flag(
@@ -473,6 +760,7 @@ fn dialog_close_impl(
     el_rm_attr(scope, el, "open");
     let bf = v8::Boolean::new(scope, false);
     def_own_hidden(scope, el, "_dialogModal", bf.into());
+    remove_modal_dialog(scope, global, el);
     sync_modal_dialog_flag(scope, global, el, false);
     if let Some(rs) = coerced_ret {
         set_prop(scope, el, "_returnValue", rs.into());
@@ -507,6 +795,7 @@ unsafe extern "C" fn cb_dialog_open_set(info: *const FunctionCallbackInfo) {
     } else if el_has_attr(scope, this, "open") {
         el_rm_attr(scope, this, "open");
         set_bool(scope, this, "_dialogModal", false);
+        remove_modal_dialog(scope, global, this);
         sync_modal_dialog_flag(scope, global, this, false);
     }
 }
@@ -606,7 +895,14 @@ unsafe extern "C" fn cb_dialog_show_modal(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
     if el_has_attr(scope, this, "open") {
-        svg_throw_dom(scope, "The dialog is already open.", "InvalidStateError");
+        if get_prop(scope, this, "_dialogModal").is_some_and(|v| v.boolean_value(scope)) {
+            return;
+        }
+        svg_throw_dom(
+            scope,
+            "The dialog is already open as a non-modal dialog.",
+            "InvalidStateError",
+        );
         return;
     }
     if !dialog_is_active_doc(scope, this) {
@@ -632,6 +928,7 @@ unsafe extern "C" fn cb_dialog_show_modal(info: *const FunctionCallbackInfo) {
     dialog_save_prev_focus(scope, global, this);
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_dialogModal", bt.into());
+    push_modal_dialog(scope, global, this);
     sync_modal_dialog_flag(scope, global, this, true);
     el_set_attr(scope, this, "open", "");
     dialog_focus_steps(scope, global, this);
@@ -651,7 +948,7 @@ unsafe extern "C" fn cb_dialog_close_mth(info: *const FunctionCallbackInfo) {
         return;
     }
     if !el_has_attr(scope, this, "open")
-        || !get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+        || !dialog_is_active_doc(scope, this)
         || get_prop(scope, this, "_dialogCancelFiring").is_some_and(|v| v.boolean_value(scope))
     {
         return;
@@ -690,10 +987,7 @@ unsafe extern "C" fn cb_dialog_close_mth(info: *const FunctionCallbackInfo) {
         scope.throw_exception(ex);
         return;
     }
-    if !canceled
-        && el_has_attr(scope, this, "open")
-        && get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
-    {
+    if !canceled && el_has_attr(scope, this, "open") && dialog_is_active_doc(scope, this) {
         dialog_close_impl(scope, global, this, args.get(0), true);
     }
 }
@@ -746,5 +1040,34 @@ pub(crate) fn install_html_dialog(scope: &mut v8::PinScope<'_, '_>, global: Loca
             cb_dialog_close_mth,
             Some(m1.into()),
         );
+    }
+    // Wrap focus() so inert elements and elements outside the top-most modal
+    // `<dialog>` cannot receive focus.
+    let fk = v8_str(scope, "focus");
+    for ctor_name in ["HTMLElement", "Element"] {
+        let Some(proto) = get_prop(scope, global, ctor_name)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if !proto.has_own_property(scope, fk.into()).unwrap_or(false) {
+            continue;
+        }
+        let Some(orig_fn) =
+            get_prop(scope, proto, "focus").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let slot = alloc_patch_slot(scope, global, orig_fn.into());
+        let wrapped =
+            super::dom_wrap_sel_d1h::mk_fn(scope, cb_dialog_focus_guard, "focus", 0, slot);
+        let mut desc = v8::PropertyDescriptor::new_from_value_writable(wrapped.into(), true);
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let _ = proto.define_property(scope, fk.into(), &desc);
+        let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
+        break;
     }
 }

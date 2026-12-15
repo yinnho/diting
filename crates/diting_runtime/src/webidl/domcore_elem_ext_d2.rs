@@ -171,7 +171,45 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
             return;
         }
     }
+    let opt_arg = args.get(0);
+    let explicit_fv = if opt_arg.is_object() && !opt_arg.is_null() {
+        Local::<v8::Object>::try_from(opt_arg)
+            .ok()
+            .and_then(|o| get_prop(scope, o, "focusVisible"))
+            .filter(|v| !v.is_undefined())
+            .map(|v| v.boolean_value(scope))
+    } else {
+        None
+    };
+    let prev_state: (i32, bool, bool) =
+        super::cssom_sheets_d1h::call_dom_state_op(scope, global, "op_get_focus_state", &[])
+            .filter(|v| v.is_string())
+            .map(|v| {
+                let s = v.to_rust_string_lossy(scope);
+                let mut it = s.split(',');
+                let fid = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
+                let vis = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(0) != 0;
+                let kbd = it.next().and_then(|x| x.parse::<i32>().ok()).unwrap_or(1) != 0;
+                (fid, vis, kbd)
+            })
+            .unwrap_or((-1, false, true));
+
     if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
+        if let (Some(fv), Some(nid)) = (
+            explicit_fv,
+            get_prop(scope, this, "_nid").and_then(|v| v.int32_value(scope)),
+        ) {
+            let nv = v8::Integer::new(scope, nid);
+            let tr = v8::Boolean::new(scope, true);
+            let vv = v8::Boolean::new(scope, fv);
+            let wk = v8::Integer::new(scope, if !fv { -2 } else { -1 });
+            let _ = super::cssom_sheets_d1h::call_dom_state_op(
+                scope,
+                global,
+                "op_set_focus_visible",
+                &[nv.into(), tr.into(), vv.into(), wk.into()],
+            );
+        }
         return;
     }
     let prev_focused =
@@ -192,6 +230,31 @@ unsafe extern "C" fn cb_el_focus(info: *const FunctionCallbackInfo) {
         "_domRaw",
         &[cmd.into(), ns.into(), s1.into()],
     );
+    // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and
+    // `focusin` so event listeners reading `getComputedStyle(el)` or
+    // `el.matches(":focus-visible")` observe the updated state immediately.
+    if let Some(nid) = get_prop(scope, this, "_nid").and_then(|v| v.int32_value(scope)) {
+        let visible = match explicit_fv {
+            Some(v) => v,
+            None => {
+                if prev_state.0 == nid {
+                    prev_state.1 || super::adopted_sheets_d1h::is_text_entry_element(scope, this)
+                } else {
+                    super::adopted_sheets_d1h::is_text_entry_element(scope, this) || prev_state.2
+                }
+            }
+        };
+        let nv = v8::Integer::new(scope, nid);
+        let tr = v8::Boolean::new(scope, true);
+        let vv = v8::Boolean::new(scope, visible);
+        let wk = v8::Integer::new(scope, if explicit_fv == Some(false) { -2 } else { -1 });
+        let _ = super::cssom_sheets_d1h::call_dom_state_op(
+            scope,
+            global,
+            "op_set_focus_visible",
+            &[nv.into(), tr.into(), vv.into(), wk.into()],
+        );
+    }
 
     if call_global(scope, global, "_ns_isTextEntry", &[this.into()])
         .is_some_and(|v| v.boolean_value(scope))

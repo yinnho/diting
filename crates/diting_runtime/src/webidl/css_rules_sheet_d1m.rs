@@ -10,7 +10,9 @@ use super::css_rules_d1m::{
     wm_get, ST_MEDIALIST_WM, ST_RULELIST_REV_WM, ST_RULELIST_WM, ST_RULES_WM,
 };
 use super::css_rules_keyframes_d1m::{cb_kf_length_get, cb_rule_method};
-use super::css_rules_parse_d1m::{cs_validate_descriptor, is_cs_ident, scan_css, split_top};
+use super::css_rules_parse_d1m::{
+    cs_validate_descriptor, is_cs_ident, parse_media_query_list, scan_css, split_top,
+};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 pub(super) fn sync_media_list_indices(
@@ -55,6 +57,7 @@ const CHAIN_PAIRS: &[(&str, &str)] = &[
     ("CSSKeyframesRule", "CSSRule"),
     ("CSSKeyframeRule", "CSSRule"),
     ("CSSFontFaceRule", "CSSRule"),
+    ("CSSFontFeatureValuesRule", "CSSRule"),
     ("CSSImportRule", "CSSRule"),
     ("CSSNamespaceRule", "CSSRule"),
     ("CSSPropertyRule", "CSSRule"),
@@ -177,6 +180,67 @@ pub(super) unsafe extern "C" fn cb_cs_set(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn serialize_sheet_for_cascade(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    slot: i32,
+    sheet: Local<v8::Object>,
+    depth: u32,
+) -> String {
+    if depth > 16 || get_prop(scope, sheet, "disabled").is_some_and(|v| v.boolean_value(scope)) {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if let Some(rules) =
+        get_prop(scope, sheet, "_rules").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        for i in 0..rules.length() {
+            let Some(r) = rules
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let imp_sheet = get_rec(scope, global, slot, r.into()).and_then(|rd| {
+                let is_imp = get_prop(scope, rd, "kind")
+                    .is_some_and(|v| v.to_rust_string_lossy(scope) == "import");
+                if is_imp {
+                    get_prop(scope, rd, "importSheet")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                } else {
+                    None
+                }
+            });
+            if let Some(ish) = imp_sheet {
+                let mut inner = serialize_sheet_for_cascade(scope, global, slot, ish, depth + 1);
+                if !inner.is_empty() {
+                    if let Some(ln) = get_prop(scope, r, "layerName").filter(|v| v.is_string()) {
+                        let ls = ln.to_rust_string_lossy(scope);
+                        inner = if ls.is_empty() {
+                            format!("@layer {{\n{inner}\n}}")
+                        } else {
+                            format!("@layer {ls} {{\n{inner}\n}}")
+                        };
+                    }
+                    let mt = get_prop(scope, ish, "media")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|m| get_prop(scope, m, "mediaText"))
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    if !mt.is_empty() && !mt.eq_ignore_ascii_case("all") {
+                        inner = format!("@media {mt} {{\n{inner}\n}}");
+                    }
+                    parts.push(inner);
+                }
+            } else if let Some(ct) = get_prop(scope, r, "cssText") {
+                parts.push(ct.to_rust_string_lossy(scope));
+            }
+        }
+    }
+    parts.join("\n")
+}
+
 pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -191,6 +255,21 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
 
     match op {
         0 => {
+            if let Some(parent_sh) = get_prop(scope, this, "parentStyleSheet")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if !parent_sh.strict_equals(this.into()) {
+                    let tr = v8::Boolean::new(scope, true);
+                    super::dom_shims_d1c::install_hidden_val(
+                        scope,
+                        parent_sh,
+                        "_cssomEdited",
+                        tr.into(),
+                    );
+                    let _ = call_method(scope, parent_sh, "_cssomChanged", &[]);
+                }
+            }
             if get_prop(scope, global, "__adoptedResync")
                 .map(|v| v.is_function())
                 .unwrap_or(false)
@@ -223,22 +302,10 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                         let payload = if is_disabled {
                             "\u{0002}".to_string()
                         } else if is_edited {
-                            let mut parts = Vec::new();
-                            if let Some(rules) = get_prop(scope, this, "_rules")
-                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                            {
-                                for i in 0..rules.length() {
-                                    if let Some(r) = rules
-                                        .get_index(scope, i)
-                                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                    {
-                                        if let Some(ct) = get_prop(scope, r, "cssText") {
-                                            parts.push(ct.to_rust_string_lossy(scope));
-                                        }
-                                    }
-                                }
-                            }
-                            format!("\u{0002}{}", parts.join("\n"))
+                            format!(
+                                "\u{0002}{}",
+                                serialize_sheet_for_cascade(scope, global, slot, this, 0)
+                            )
                         } else {
                             String::new()
                         };
@@ -665,11 +732,7 @@ pub(super) unsafe extern "C" fn cb_media_list_op(info: *const FunctionCallbackIn
             } else {
                 args.get(0).to_rust_string_lossy(scope)
             };
-            let new_items: Vec<String> = split_top(&raw, ',')
-                .into_iter()
-                .map(|x| normalize_media_query(&x))
-                .filter(|x| !x.is_empty())
-                .collect();
+            let new_items = parse_media_query_list(&raw);
             let z = v8::Integer::new(scope, 0);
             set_prop(scope, items.into(), "length", z.into());
             for (i, s) in new_items.iter().enumerate() {
@@ -679,10 +742,23 @@ pub(super) unsafe extern "C" fn cb_media_list_op(info: *const FunctionCallbackIn
             sync_media_list_indices(scope, args.this(), items);
         }
         4 => {
-            let norm = normalize_media_query(&args.get(0).to_rust_string_lossy(scope));
-            if norm.is_empty() {
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'appendMedium' on 'MediaList': 1 argument required, but only 0 present.",
+                );
                 return;
             }
+            let raw = args.get(0).to_rust_string_lossy(scope);
+            if raw.trim().is_empty() {
+                return;
+            }
+            // CSSOM §3.2: "parse a media query" returns null if >1 query (comma list) -> no-op.
+            let segs = split_top(&raw, ',');
+            if segs.len() > 1 {
+                return;
+            }
+            let norm = normalize_media_query(&segs[0]);
             // CSSOM §3.2: dedup existing identical media queries on `appendMedium`.
             for i in 0..items.length() {
                 if items
@@ -700,9 +776,21 @@ pub(super) unsafe extern "C" fn cb_media_list_op(info: *const FunctionCallbackIn
             sync_media_list_indices(scope, args.this(), items);
         }
         5 => {
-            let target = normalize_media_query(&args.get(0).to_rust_string_lossy(scope));
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'deleteMedium' on 'MediaList': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let raw = args.get(0).to_rust_string_lossy(scope);
+            let segs = split_top(&raw, ',');
+            if raw.trim().is_empty() || segs.len() > 1 {
+                return;
+            }
+            let target = normalize_media_query(&segs[0]);
             let mut deleted = false;
-            for i in 0..items.length() {
+            for i in (0..items.length()).rev() {
                 if items
                     .get_index(scope, i)
                     .map(|v| v.to_rust_string_lossy(scope))
@@ -712,12 +800,12 @@ pub(super) unsafe extern "C" fn cb_media_list_op(info: *const FunctionCallbackIn
                     let iv = v8::Integer::new_from_unsigned(scope, i);
                     let one = v8::Integer::new(scope, 1);
                     let _ = call_method(scope, items.into(), "splice", &[iv.into(), one.into()]);
-                    sync_media_list_indices(scope, args.this(), items);
                     deleted = true;
-                    break;
                 }
             }
-            if !deleted {
+            if deleted {
+                sync_media_list_indices(scope, args.this(), items);
+            } else {
                 throw_dom_exception(
                     scope,
                     &format!("Failed to execute 'deleteMedium' on 'MediaList': Failed to delete '{target}'."),
@@ -848,6 +936,9 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
                 let cur = cp.get_prototype(scope);
                 if !cur.is_some_and(|x| x.same_value(pp.into())) {
                     let _ = cp.set_prototype(scope, pp.into());
+                }
+                let cur_ctor = c.get_prototype(scope);
+                if !cur_ctor.is_some_and(|x| x.same_value(p.into())) {
                     let _ = c.set_prototype(scope, p.into());
                 }
             }
@@ -998,6 +1089,42 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     def_acc(scope, global, "CSSImportRule", "media", slot, 17, None);
     def_acc(scope, global, "CSSImportRule", "styleSheet", slot, 18, None);
     def_acc(scope, global, "CSSImportRule", "layerName", slot, 19, None);
+    def_acc(
+        scope,
+        global,
+        "CSSImportRule",
+        "supportsText",
+        slot,
+        26,
+        None,
+    );
+    def_acc(
+        scope,
+        global,
+        "CSSFontFeatureValuesRule",
+        "fontFamily",
+        slot,
+        27,
+        Some(4),
+    );
+    for &(prop, op) in &[
+        ("annotation", 28),
+        ("ornaments", 29),
+        ("stylistic", 30),
+        ("swash", 31),
+        ("characterVariant", 32),
+        ("styleset", 33),
+    ] {
+        def_acc(
+            scope,
+            global,
+            "CSSFontFeatureValuesRule",
+            prop,
+            slot,
+            op,
+            None,
+        );
+    }
     def_acc(
         scope,
         global,
@@ -1191,6 +1318,7 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     set_prop(scope, global, "__cssSetRules", f_set.into());
     super::dom_shims_d1c::install_hidden_val(scope, global, "__diting_makeMediaList", f_ml.into());
 
-    // Install strict `CSS.supports` wrapper + Cluster 1 live state hooks.
+    // Install strict `CSS.supports` wrapper + Cluster 1 live state hooks + CSSTransition support.
     super::cssom_sheets_d1h::install_css_and_state_hooks(scope, global);
+    super::anim_interp_d2::install_css_transition_support(scope, global);
 }

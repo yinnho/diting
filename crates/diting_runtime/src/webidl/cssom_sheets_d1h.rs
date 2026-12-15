@@ -150,10 +150,12 @@ fn ss_get_field(
 unsafe extern "C" fn cb_ss_href_get(info: *const FunctionCallbackInfo) {
     ss_get_field(info, "href", None, false);
 }
-pub(super) fn set_sheet_media_internal(
+pub(super) fn set_sheet_import_links(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     sheet: Local<'_, v8::Object>,
+    parent_sheet: Local<'_, v8::Value>,
+    href: Local<'_, v8::Value>,
     media: Local<'_, v8::Value>,
 ) {
     let Some(wm) = get_prop(scope, global, "__diting_ssWm")
@@ -170,7 +172,66 @@ pub(super) fn set_sheet_media_internal(
                 s
             }
         };
+    let null_v = v8::null(scope);
+    let tp = v8_str(scope, "text/css");
+    set_prop(scope, st, "parentStyleSheet", parent_sheet);
+    set_prop(scope, st, "ownerNode", null_v.into());
+    set_prop(scope, st, "href", href);
+    set_prop(scope, st, "type", tp.into());
+    set_prop(scope, st, "title", null_v.into());
     set_prop(scope, st, "media", media);
+}
+
+pub(super) fn clear_sheet_import_links(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sheet: Local<'_, v8::Object>,
+) {
+    let null_v = v8::null(scope);
+    if let Some(wm) =
+        get_prop(scope, global, "__diting_ssWm").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(st) =
+            wm_get(scope, wm, sheet.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            set_prop(scope, st, "parentStyleSheet", null_v.into());
+        }
+    }
+    if let Some(cs) = call_global(scope, global, "__diting_liftSlot", &[sheet.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        set_prop(scope, cs, "ownerRule", null_v.into());
+    }
+}
+
+pub(super) fn detach_link_sheet_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    if let Some(sh) =
+        get_prop(scope, el, "_sheetObj").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(wm) = get_prop(scope, global, "__diting_ssWm")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(st) =
+                wm_get(scope, wm, sh.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let null_v = v8::null(scope);
+                set_prop(scope, st, "ownerNode", null_v.into());
+            }
+        }
+    }
+    let undef = v8::undefined(scope);
+    set_prop(scope, el, "_sheetObj", undef.into());
+    if let Some(nid) = get_prop(scope, el, "_nid").and_then(|v| v.int32_value(scope)) {
+        v8::tc_scope!(let tc, scope);
+        let cmd = v8_str(tc, "ext_sheet_put");
+        let k = v8_str(tc, &format!("\u{0}link:{nid}"));
+        let e = v8_str(tc, "");
+        let _ = call_global(tc, global, "_domRaw", &[cmd.into(), k.into(), e.into()]);
+    }
 }
 
 fn make_real_media_list<'s>(
@@ -257,7 +318,39 @@ unsafe extern "C" fn cb_ss_parent_get(info: *const FunctionCallbackInfo) {
     ss_get_field(info, "parentStyleSheet", None, false);
 }
 unsafe extern "C" fn cb_ss_title_get(info: *const FunctionCallbackInfo) {
-    ss_get_field(info, "title", None, false);
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    if let Some(st) = ss_state(scope, global, slot, args.this(), false) {
+        if let Some(owner) = get_prop(scope, st, "ownerNode")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let tk = v8_str(scope, "title");
+            if let Some(tv) =
+                call_method(scope, owner, "getAttribute", &[tk.into()]).filter(|v| v.is_string())
+            {
+                let s = tv.to_rust_string_lossy(scope);
+                if !s.is_empty() {
+                    ReturnValue::from_function_callback_info(info).set(tv);
+                    return;
+                }
+            }
+            ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+            return;
+        }
+        if let Some(tv) = get_prop(scope, st, "title").filter(|v| v.is_string()) {
+            let s = tv.to_rust_string_lossy(scope);
+            if !s.is_empty() {
+                ReturnValue::from_function_callback_info(info).set(tv);
+                return;
+            }
+        }
+    }
+    ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
 }
 unsafe extern "C" fn cb_ss_type_get(info: *const FunctionCallbackInfo) {
     ss_get_field(info, "type", Some("text/css"), false);
@@ -481,7 +574,6 @@ fn sheet_from_css_text_impl<'s>(
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let media = make_real_media_list(scope, global, &owner_media);
-    let empty = v8_str(scope, "");
 
     if let Some(st) = ss_state(scope, global, wm_slot, sheet, true) {
         let null_v = v8::null(scope);
@@ -490,7 +582,7 @@ fn sheet_from_css_text_impl<'s>(
         set_prop(scope, st, "ownerNode", owner_node);
         set_prop(scope, st, "type", tp.into());
         set_prop(scope, st, "parentStyleSheet", null_v.into());
-        set_prop(scope, st, "title", empty.into());
+        set_prop(scope, st, "title", null_v.into());
         set_prop(scope, st, "media", media);
     }
     Some(sheet)
@@ -648,8 +740,7 @@ unsafe extern "C" fn cb_element_sheet(info: *const FunctionCallbackInfo) {
             ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
             return;
         }
-        let explicitly_enabled =
-            get_prop(scope, el, "_linkExplicitlyEnabled").is_some_and(|v| v.boolean_value(scope));
+        let explicitly_enabled = super::css_state_d2::is_link_explicitly_enabled(scope, global, el);
         let rk = v8_str(scope, "rel");
         let rel = call_method(scope, el, "getAttribute", &[rk.into()])
             .filter(|v| !v.is_null_or_undefined())
@@ -697,9 +788,17 @@ unsafe extern "C" fn cb_element_sheet(info: *const FunctionCallbackInfo) {
         };
         let bodies = ext_sheet_bodies_impl(scope, global, state);
         let abs_v = v8_str(scope, &abs);
-        let body_val = bodies
+        let mut body_val = bodies
             .get(scope, abs_v.into())
             .filter(|v| !v.is_null_or_undefined());
+        if body_val.is_none() {
+            let null_v = v8::null(scope);
+            set_prop(scope, state, "extMap", null_v.into());
+            let refreshed = ext_sheet_bodies_impl(scope, global, state);
+            body_val = refreshed
+                .get(scope, abs_v.into())
+                .filter(|v| !v.is_null_or_undefined());
+        }
         let Some(bv) = body_val else {
             ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
             return;
@@ -989,7 +1088,10 @@ pub(super) fn call_dom_state_op<'s>(
     };
     if matches!(
         op_name,
-        "op_set_modal_dialog" | "op_set_focus_visible" | "op_set_active_node"
+        "op_set_modal_dialog"
+            | "op_set_focus_visible"
+            | "op_set_active_node"
+            | "op_set_user_interacted"
     ) {
         let cur = get_prop(scope, global, "_ditingMutationEpoch")
             .and_then(|v| v.number_value(scope))
@@ -1015,6 +1117,7 @@ unsafe extern "C" fn cb_dispatch_event_state_hook(info: *const FunctionCallbackI
     else {
         return;
     };
+    let mut dispatch_etype = String::new();
     let ev = args.get(0);
     if let Ok(ev_obj) = Local::<v8::Object>::try_from(ev) {
         if !ev.is_null() {
@@ -1022,6 +1125,8 @@ unsafe extern "C" fn cb_dispatch_event_state_hook(info: *const FunctionCallbackI
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
+            super::css_state_d2::on_dispatch_event_pre(scope, global, this, &etype);
+            dispatch_etype = etype.clone();
             match etype.as_str() {
                 "keydown" => {
                     let key = get_prop(scope, ev_obj, "key")
@@ -1084,6 +1189,10 @@ unsafe extern "C" fn cb_dispatch_event_state_hook(info: *const FunctionCallbackI
         argv.push(args.get(i));
     }
     if let Some(res) = orig.call(scope, this.into(), &argv) {
+        if !dispatch_etype.is_empty() {
+            let ok = res.boolean_value(scope);
+            super::css_state_d2::on_dispatch_event_post(scope, global, this, &dispatch_etype, ok);
+        }
         rv.set(res);
     }
 }
@@ -1097,12 +1206,11 @@ unsafe extern "C" fn cb_link_disabled_set_hook(info: *const FunctionCallbackInfo
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let this = args.this();
     let val = args.get(0).boolean_value(scope);
-    if !val {
-        let tr = v8::Boolean::new(scope, true);
-        set_prop(scope, this, "_linkExplicitlyEnabled", tr.into());
-    } else {
-        let undef = v8::undefined(scope);
-        set_prop(scope, this, "_sheetObj", undef.into());
+    let dk = v8_str(scope, "disabled");
+    let had_dis_attr = call_method(scope, this, "hasAttribute", &[dk.into()])
+        .is_some_and(|v| v.boolean_value(scope));
+    if val {
+        detach_link_sheet_obj(scope, global, this);
     }
     if let Some(orig) =
         read_patch_slot(scope, global, slot).and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -1111,6 +1219,18 @@ unsafe extern "C" fn cb_link_disabled_set_hook(info: *const FunctionCallbackInfo
         let _ = orig.call(scope, this.into(), &[bv.into()]);
     }
     if !val {
+        if had_dis_attr {
+            super::css_state_d2::mark_link_explicitly_enabled(scope, global, this);
+            if get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+                super::css_state_d2::unclaim_link_nid(scope, global, this);
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__prepareInsertedStylesheetLink",
+                    &[this.into()],
+                );
+            }
+        }
         if let Some(sh) =
             get_prop(scope, this, "_sheetObj").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -1281,4 +1401,5 @@ pub(super) fn install_css_and_state_hooks(
             }
         }
     }
+    super::css_state_d2::install_phase9a_state_hooks(scope, global);
 }

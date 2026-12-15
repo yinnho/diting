@@ -319,6 +319,19 @@ pub(crate) fn set_element_attr_native(
                     &[this.into(), sd.into()],
                 );
             }
+        } else if n_str == "src" {
+            let is_media_el = get_prop(scope, this, "tagName")
+                .and_then(|v| v.to_string(scope))
+                .is_some_and(|s| {
+                    let tag = s.to_rust_string_lossy(scope);
+                    tag.eq_ignore_ascii_case("VIDEO")
+                        || tag.eq_ignore_ascii_case("AUDIO")
+                        || tag.eq_ignore_ascii_case("SOURCE")
+                        || tag.eq_ignore_ascii_case("TRACK")
+                });
+            if is_media_el && !val_s.to_rust_string_lossy(scope).trim().is_empty() {
+                super::js_nav_d2::schedule_media_src_csp(scope, global, this);
+            }
         }
     }
     if (n_str == "class" || n_str == "style") && attr_result_connected(scope, ar_v) {

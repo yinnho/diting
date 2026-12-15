@@ -19,8 +19,8 @@ use super::streams_pipe_d1k::{
 };
 use super::streams_qs_d1k::{
     compute_chunk_size, convert_queuing_strategy_idl, def_data_prop, extract_high_water_mark,
-    handle_tee_runtime_cb, install_queuing_strategies_on, mk_promise_box, null_proto_obj,
-    p_reject_native, p_then2,
+    handle_tee_runtime_cb, install_queuing_strategies_on, null_proto_obj, p_reject_native, p_then2,
+    seal_ctor_proto,
 };
 use super::streams_reader_d1k::{
     async_iter_priv_key, cb_rs_ctrl_ctor, cb_rs_ctrl_desired, cb_rs_ctrl_method, cb_rs_from,
@@ -114,8 +114,8 @@ fn rs_tee_inner<'s>(
 ) -> Option<Local<'s, v8::Array>> {
     let rs_ctor = st_ctor(scope, global, slot, 3)?;
     let reader = rs_create_reader(scope, global, slot, this, rec, false)?;
-    let cbox = mk_promise_box(scope, global)?;
-    let tee_st = v8::Array::new(scope, 15);
+    let cbox = super::streams_ts_d1k::mk_resolver_box(scope)?;
+    let tee_st = v8::Array::new(scope, 16);
     let nv = v8::null(scope);
     let fv = v8::Boolean::new(scope, false);
     let undef = v8::undefined(scope);
@@ -135,6 +135,7 @@ fn rs_tee_inner<'s>(
     tee_st.set_index(scope, 12, fv.into());
     tee_st.set_index(scope, 13, slot_v.into());
     tee_st.set_index(scope, 14, v8::Boolean::new(scope, clone_branch2).into());
+    tee_st.set_index(scope, 15, rec.into());
     let pair = v8::Array::new(scope, 2);
     for i in 0..2 {
         let sctx = v8::Array::new(scope, 3);
@@ -278,13 +279,55 @@ pub(crate) fn ctrl_enqueue_impl<'s>(
         if let Ok(abv) = Local::<v8::ArrayBufferView>::try_from(chunk) {
             let off = abv.byte_offset();
             let blen = abv.byte_length();
-            if let Some(ab) = abv.buffer(scope) {
-                if let Some(transferred) = call_method(scope, ab.into(), "transfer", &[])
-                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
-                {
-                    if let Some(u8v) = v8::Uint8Array::new(scope, transferred, off, blen) {
+            let Some(ab) = abv.buffer(scope) else {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'enqueue' on 'ReadableByteStreamController': Cannot transfer a SharedArrayBuffer.",
+                );
+                return;
+            };
+            if ab.was_detached() || !ab.is_detachable() {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'enqueue' on 'ReadableByteStreamController': Cannot transfer a detached or non-transferable ArrayBuffer.",
+                );
+                return;
+            }
+            let transferred = {
+                v8::tc_scope!(let tc, scope);
+                let t = call_method(tc, ab.into(), "transfer", &[])
+                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok());
+                if tc.has_caught() {
+                    let ex = tc.exception();
+                    tc.reset();
+                    Err(ex)
+                } else {
+                    Ok(t)
+                }
+            };
+            match transferred {
+                Ok(Some(t_ab)) => {
+                    if let Some(u8v) = v8::Uint8Array::new(scope, t_ab, off, blen) {
                         chunk = u8v.into();
                     }
+                }
+                Ok(None) => {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'enqueue' on 'ReadableByteStreamController': ArrayBuffer is not transferable.",
+                    );
+                    return;
+                }
+                Err(Some(ex)) => {
+                    scope.throw_exception(ex);
+                    return;
+                }
+                Err(None) => {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'enqueue' on 'ReadableByteStreamController': ArrayBuffer is not transferable.",
+                    );
+                    return;
                 }
             }
         }
@@ -630,6 +673,22 @@ pub(crate) unsafe extern "C" fn cb_stream_runtime_cb(info: *const FunctionCallba
                 rs_pull_if_needed(scope, global, rec);
             }
         }
+        24 => {
+            // tee cancel forwarder: ctx = [24, cbox, isErr]
+            if let Some(cbox) = ctx
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                let is_err = ctx
+                    .get_index(scope, 2)
+                    .is_some_and(|v| v.boolean_value(scope));
+                if is_err {
+                    super::streams_ts_d1k::settle_any_box_err(scope, cbox, args.get(0), true);
+                } else {
+                    super::streams_ts_d1k::settle_any_box_ok(scope, cbox, None);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -644,6 +703,13 @@ unsafe extern "C" fn cb_rs_ctor(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if !args.is_construct_call() {
+        throw_type_error(
+            scope,
+            "Failed to construct 'ReadableStream': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some((hwm_opt, size_opt)) =
@@ -1226,6 +1292,7 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             );
         }
         state.set_index(scope, 3, ctor.into());
+        seal_ctor_proto(scope, global, ctor.into());
         set_prop(scope, global, "ReadableStream", ctor.into());
     }
 
@@ -1254,6 +1321,7 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             let f = mk_fn(scope, cb_rs_ctrl_method, name, len, d);
             set_prop(scope, proto, name, f.into());
         }
+        seal_ctor_proto(scope, global, ctor.into());
         set_prop(
             scope,
             global,
@@ -1288,6 +1356,7 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             None,
             Some(slot_v),
         );
+        seal_ctor_proto(scope, global, ctor.into());
         set_prop(scope, global, "ReadableStreamDefaultReader", ctor.into());
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
     }

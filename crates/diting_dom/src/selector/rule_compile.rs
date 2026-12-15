@@ -364,7 +364,7 @@ pub(super) fn rightmost_key(selector: &parser::Selector<DitingSelector>) -> Opti
                 local_name_lower, ..
             } => Some(RuleKey::Attr(local_name_lower.0.to_string())),
             parser::Component::AttributeInNoNamespace { local_name, .. } => {
-                Some(RuleKey::Attr(local_name.0.to_string()))
+                Some(RuleKey::Attr(local_name.0.to_ascii_lowercase().to_string()))
             }
             parser::Component::AttributeOther(attr) => {
                 Some(RuleKey::Attr(attr.local_name_lower.0.to_string()))

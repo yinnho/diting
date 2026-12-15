@@ -113,10 +113,18 @@ fn parse_unit_atom(s: &str, kind: DimKind, fonts: &FontCtx) -> Option<DimVal> {
         "rex" | "rch" => Some(n * fonts.root as f64 * 0.5),
         "lh" => Some(n * fonts.own as f64 * 1.2),
         "rlh" => Some(n * fonts.root as f64 * 1.2),
-        "vw" | "svw" | "lvw" | "dvw" => Some(n * fonts.viewport_w as f64 / 100.0),
-        "vh" | "svh" | "lvh" | "dvh" => Some(n * fonts.viewport_h as f64 / 100.0),
-        "vmin" => Some(n * fonts.viewport_w.min(fonts.viewport_h) as f64 / 100.0),
-        "vmax" => Some(n * fonts.viewport_w.max(fonts.viewport_h) as f64 / 100.0),
+        "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => {
+            Some(n * fonts.viewport_w as f64 / 100.0)
+        }
+        "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => {
+            Some(n * fonts.viewport_h as f64 / 100.0)
+        }
+        "vmin" | "svmin" | "lvmin" | "dvmin" => {
+            Some(n * fonts.viewport_w.min(fonts.viewport_h) as f64 / 100.0)
+        }
+        "vmax" | "svmax" | "lvmax" | "dvmax" => {
+            Some(n * fonts.viewport_w.max(fonts.viewport_h) as f64 / 100.0)
+        }
         _ => None,
     };
     if let Some(px) = len_px {
@@ -494,7 +502,7 @@ fn format_dim(dv: DimVal, kind: DimKind) -> Option<String> {
     }
 }
 
-fn split_top_ws(s: &str) -> Vec<&str> {
+pub(super) fn split_top_ws(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
@@ -629,6 +637,9 @@ fn compute_typed(ty: &str, v: &str, fonts: &FontCtx) -> Option<String> {
             if v.eq_ignore_ascii_case("transparent") {
                 return Some("rgba(0, 0, 0, 0)".to_string());
             }
+            if let Some(c) = eval_contrast_color(v) {
+                return Some(format_color(c));
+            }
             super::parse_color(v).map(format_color)
         }
         "custom-ident" => (is_ident(v) && !is_css_wide(v)).then(|| v.to_string()),
@@ -657,6 +668,30 @@ fn compute_typed(ty: &str, v: &str, fonts: &FontCtx) -> Option<String> {
             Some(out.join(" "))
         }
         _ => None,
+    }
+}
+
+fn eval_contrast_color(v: &str) -> Option<Color> {
+    let t = v.trim();
+    if t.len() < 16 || !t[..15].eq_ignore_ascii_case("contrast-color(") || !t.ends_with(')') {
+        return None;
+    }
+    let inner = t[15..t.len() - 1].trim();
+    let c = super::parse_color(inner)?;
+    let lin = |ch: u8| -> f64 {
+        let s = ch as f64 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * lin(c.0) + 0.7152 * lin(c.1) + 0.0722 * lin(c.2);
+    // Contrast with black (L=0) vs white (L=1): (L+0.05)/0.05 > 1.05/(L+0.05) iff L > sqrt(0.0525)-0.05 ≈ 0.17912878
+    if lum > 0.179_128_784_747_792 {
+        Some(Color(0, 0, 0, 255))
+    } else {
+        Some(Color(255, 255, 255, 255))
     }
 }
 

@@ -15,22 +15,7 @@ use v8::{FunctionCallbackArguments, Local, ReturnValue};
 /// If `raw` cannot be parsed as a valid `type/subtype` MIME type, it overrides
 /// the MIME type to `"application/octet-stream"` with NO charset override.
 pub(super) fn xhr_parse_override_mime(raw: &str) -> (String, String) {
-    let trimmed = raw.trim();
-    let essence = trimmed.split(';').next().unwrap_or("").trim();
-    let valid = essence.split_once('/').is_some_and(|(t, sub)| {
-        let t = t.trim();
-        let sub = sub.trim();
-        !t.is_empty()
-            && !sub.is_empty()
-            && !sub.contains('/')
-            && super::headers_api::is_http_token(t)
-            && super::headers_api::is_http_token(sub)
-    });
-    if !valid {
-        return ("application/octet-stream".to_string(), String::new());
-    }
-    let cs = super::xhr_gate_d1n::extract_charset(trimmed);
-    (trimmed.to_string(), cs)
+    super::xhr_resp_d1n::parse_override_mime_spec(raw)
 }
 
 pub(super) fn effective_xhr_mime(
@@ -86,17 +71,18 @@ pub(super) fn decode_xhr_bytes_with_bom_and_charset<'s>(
         if let Some(b) = bom_label {
             candidates.push(b.to_string());
         } else {
-            if let Some(oc) = bag
+            let override_cs = bag
                 .and_then(|b| get_prop(scope, b, "overrideCharset"))
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if let Some(oc) = override_cs {
                 candidates.push(oc);
-            }
-            let ct_cs = super::xhr_gate_d1n::extract_charset(content_type);
-            if !ct_cs.is_empty() {
-                candidates.push(ct_cs);
+            } else {
+                let ct_cs = super::xhr_gate_d1n::extract_charset(content_type);
+                if !ct_cs.is_empty() {
+                    candidates.push(ct_cs);
+                }
             }
             if candidates.is_empty() {
                 let eff_m = effective_xhr_mime(scope, bag, content_type);
@@ -393,8 +379,13 @@ pub(super) fn parse_xhr_document<'s>(
     };
     let mime_arg = if is_html {
         "text/html"
-    } else {
+    } else if matches!(
+        essence.as_str(),
+        "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml"
+    ) {
         essence.as_str()
+    } else {
+        "application/xml"
     };
     v8::tc_scope!(let tc, scope);
     let Some(dp) = dp_ctor.new_instance(tc, &[]) else {
@@ -1219,6 +1210,9 @@ pub(super) fn xhr_set_request_header_impl(
             "Failed to execute 'setRequestHeader' on 'XMLHttpRequest': Invalid header name or value.",
             "SyntaxError",
         );
+        return;
+    }
+    if super::xhr_resp_d1n::is_forbidden_xhr_request_header(&ks, vs) {
         return;
     }
     if let Some(hdrs) =

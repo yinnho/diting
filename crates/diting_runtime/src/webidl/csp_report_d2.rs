@@ -12,6 +12,7 @@ use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
+pub(crate) use super::trusted_types_d2::format_callsite_sample;
 use super::worker_d1m::call_method;
 use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
@@ -159,7 +160,7 @@ fn build_csp_body_values<'s>(
 
     let items: [Local<v8::Value>; 11] = [
         v8_str(scope, &doc_uri).into(),
-        str_or_null(scope, &referrer),
+        v8_str(scope, &referrer).into(),
         str_or_null(scope, &blocked),
         v8_str(scope, &eff_dir).into(),
         v8_str(scope, &orig_pol).into(),
@@ -551,6 +552,14 @@ pub(crate) fn flush_csp_violations(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
+    flush_csp_violations_with_target(scope, global, None);
+}
+
+pub(crate) fn flush_csp_violations_with_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target_override: Option<Local<'_, v8::Object>>,
+) {
     v8::tc_scope!(let tc, scope);
     let Some(ops) =
         get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -576,6 +585,14 @@ pub(crate) fn flush_csp_violations(
         }
         return;
     };
+    let spv_target = target_override
+        .or_else(|| {
+            get_prop(tc, global, "document").and_then(|d| Local::<v8::Object>::try_from(d).ok())
+        })
+        .or_else(|| {
+            get_prop(tc, global, "self").and_then(|s| Local::<v8::Object>::try_from(s).ok())
+        })
+        .unwrap_or(global);
     for i in 0..parsed.length() {
         let Some(v) = parsed
             .get_index(tc, i)
@@ -584,47 +601,16 @@ pub(crate) fn flush_csp_violations(
             continue;
         };
         push_csp_report_to_observers(tc, global, v);
-        if let Some(cb) = mk_runtime_fn(tc, cb_spv_dispatch_microtask, v.into(), 0) {
+        let pair = v8::Array::new(tc, 2);
+        pair.set_index(tc, 0, v.into());
+        pair.set_index(tc, 1, spv_target.into());
+        if let Some(cb) = mk_runtime_fn(tc, cb_spv_dispatch_microtask, pair.into(), 0) {
             let _ = call_global(tc, global, "queueMicrotask", &[cb.into()]);
         }
         deliver_network_reports(tc, global, v);
     }
     if tc.has_caught() {
         tc.reset();
-    }
-}
-
-pub(crate) fn capture_js_callsite(scope: &mut v8::PinScope<'_, '_>) -> (String, u32, u32) {
-    let Some(trace) = v8::StackTrace::current_stack_trace(scope, 8) else {
-        return (String::new(), 0, 0);
-    };
-    for i in 0..trace.get_frame_count().min(8) {
-        let Some(frame) = trace.get_frame(scope, i) else {
-            continue;
-        };
-        let line = frame.get_line_number();
-        if line == 0 {
-            continue;
-        }
-        let script = frame
-            .get_script_name_or_source_url(scope)
-            .or_else(|| frame.get_script_name(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        if script.is_empty() || script == "<anonymous>" || script == "undefined" {
-            continue;
-        }
-        return (script, line as u32, (frame.get_column() as u32).max(1));
-    }
-    (String::new(), 0, 0)
-}
-
-pub(crate) fn format_callsite_sample(scope: &mut v8::PinScope<'_, '_>, sample: &str) -> String {
-    let (file, line, col) = capture_js_callsite(scope);
-    if file.is_empty() && line == 0 && col == 0 {
-        sample.to_string()
-    } else {
-        format!("\0{file}\0{line}\0{col}\0{sample}")
     }
 }
 
@@ -666,14 +652,26 @@ pub(crate) fn check_element_csp(
     url: &str,
     nonce_or_sample: &str,
 ) -> bool {
+    check_element_csp_target(scope, global, kind, url, nonce_or_sample, None)
+}
+
+pub(crate) fn check_element_csp_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    kind: &str,
+    url: &str,
+    nonce_or_sample: &str,
+    target_override: Option<Local<'_, v8::Object>>,
+) -> bool {
     let Some(ops) =
         get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return true;
     };
+    let framed = format_callsite_sample(scope, nonce_or_sample);
     let kv = v8_str(scope, kind);
     let uv = v8_str(scope, url);
-    let sv = v8_str(scope, nonce_or_sample);
+    let sv = v8_str(scope, &framed);
     let allowed = call_method(
         scope,
         ops,
@@ -681,7 +679,7 @@ pub(crate) fn check_element_csp(
         &[kv.into(), uv.into(), sv.into()],
     )
     .is_none_or(|v| v.boolean_value(scope));
-    flush_csp_violations(scope, global);
+    flush_csp_violations_with_target(scope, global, target_override);
     allowed
 }
 
@@ -1012,10 +1010,23 @@ unsafe extern "C" fn cb_spv_dispatch_microtask(info: *const FunctionCallbackInfo
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let Ok(v) = Local::<v8::Object>::try_from(args.data()) else {
+    let global = scope.get_current_context().global(scope);
+    let (v, explicit_target) = if let Ok(pair) = Local::<v8::Array>::try_from(args.data()) {
+        let Some(vo) = pair
+            .get_index(scope, 0)
+            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+        else {
+            return;
+        };
+        let tgt = pair
+            .get_index(scope, 1)
+            .and_then(|x| Local::<v8::Object>::try_from(x).ok());
+        (vo, tgt)
+    } else if let Ok(vo) = Local::<v8::Object>::try_from(args.data()) {
+        (vo, None)
+    } else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
     let Some(ctor) = get_prop(tc, global, "SecurityPolicyViolationEvent")
         .and_then(|x| Local::<v8::Function>::try_from(x).ok())
@@ -1046,8 +1057,10 @@ unsafe extern "C" fn cb_spv_dispatch_microtask(info: *const FunctionCallbackInfo
     }
     let ty_v = v8_str(tc, "securitypolicyviolation");
     if let Some(ev) = ctor.new_instance(tc, &[ty_v.into(), init.into()]) {
-        let target = get_prop(tc, global, "document")
-            .and_then(|d| Local::<v8::Object>::try_from(d).ok())
+        let target = explicit_target
+            .or_else(|| {
+                get_prop(tc, global, "document").and_then(|d| Local::<v8::Object>::try_from(d).ok())
+            })
             .unwrap_or(global);
         let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
     }
@@ -1419,6 +1432,15 @@ pub fn install_wasm_compile_streaming(
                     wasm.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
             }
         }
+    }
+}
+
+pub(crate) fn install_reporting_interfaces_if_missing(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    if !get_prop(scope, global, "ReportingObserver").is_some_and(|v| v.is_function()) {
+        install_reporting_interfaces(scope, global);
     }
 }
 

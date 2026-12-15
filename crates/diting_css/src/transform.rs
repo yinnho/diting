@@ -497,3 +497,326 @@ pub fn parse_transform_with_fonts(v: &str, fonts: &FontCtx) -> Option<Transform2
     }
     (fn_count > 0).then_some(t)
 }
+
+fn mat4_identity() -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+fn mat4_mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
+    let mut out = [0.0f64; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0;
+            for k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    out
+}
+
+/// Parse a CSS Transforms Level 2 transform list (including 3D functions like
+/// `perspective()`, `rotateX()`, `rotateY()`, `rotate3d()`, `translate3d()`,
+/// `translateZ()`, `scale3d()`, `scaleZ()`, `matrix3d()`) into a column-major
+/// 4x4 matrix. Percentage translations resolve to `0` here (non-percentage
+/// transforms compute exact matrices).
+pub fn parse_transform_3d_mat4(value: &str, fonts: &FontCtx) -> Option<[f64; 16]> {
+    let mut rest = value.trim();
+    if rest.is_empty() || rest.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let mut m = mat4_identity();
+    let mut fn_count = 0usize;
+
+    let parse_len_px = |tok: &str, allow_pct: bool| -> Option<f64> {
+        let s = tok.trim();
+        let l = eval_math_call(s, fonts)
+            .or_else(|| parse_css_length(s).map(|cl| resolve_len(cl, fonts)))?;
+        match l {
+            Length::Px(px) if px.is_finite() => Some(f64::from(px)),
+            Length::Percent(p) if allow_pct && p.is_finite() => Some(0.0),
+            Length::Calc { percent, px } if allow_pct && percent.is_finite() && px.is_finite() => {
+                Some(f64::from(px))
+            }
+            _ => None,
+        }
+    };
+    let parse_ang_rad = |tok: &str| -> Option<f64> {
+        let deg = f64::from(parse_angle_deg(tok)?);
+        Some(deg.to_radians())
+    };
+    let parse_num = |tok: &str| -> Option<f64> {
+        let n = f64::from(tok.trim().css_f32()?);
+        n.is_finite().then_some(n)
+    };
+    let parse_scale = |tok: &str| -> Option<f64> {
+        let s = tok.trim();
+        if let Some(pct) = s.strip_suffix('%') {
+            let p = f64::from(pct.trim().css_f32()?);
+            return p.is_finite().then_some(p / 100.0);
+        }
+        parse_num(s)
+    };
+
+    while !rest.is_empty() {
+        let (raw_name, inner_raw, tail_raw) = next_transform_call(rest)?;
+        let name = raw_name.to_ascii_lowercase();
+        let inner = inner_raw.trim();
+        let tail = tail_raw.trim_start();
+        let mut parts: Vec<&str> = Vec::new();
+        {
+            let mut depth = 0i32;
+            let mut start = 0usize;
+            for (i, b) in inner.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    b',' if depth == 0 => {
+                        parts.push(inner[start..i].trim());
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            parts.push(inner[start..].trim());
+        }
+        if parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        fn_count += 1;
+
+        let step: [f64; 16] = match name.as_str() {
+            "translate" => {
+                let (tx, ty) = match parts.as_slice() {
+                    [x] => (parse_len_px(x, true)?, 0.0),
+                    [x, y] => (parse_len_px(x, true)?, parse_len_px(y, true)?),
+                    _ => return None,
+                };
+                let mut s = mat4_identity();
+                s[12] = tx;
+                s[13] = ty;
+                s
+            }
+            "translatex" => {
+                let [x] = parts.as_slice() else { return None };
+                let mut s = mat4_identity();
+                s[12] = parse_len_px(x, true)?;
+                s
+            }
+            "translatey" => {
+                let [y] = parts.as_slice() else { return None };
+                let mut s = mat4_identity();
+                s[13] = parse_len_px(y, true)?;
+                s
+            }
+            "translatez" => {
+                let [z] = parts.as_slice() else { return None };
+                let mut s = mat4_identity();
+                s[14] = parse_len_px(z, false)?;
+                s
+            }
+            "translate3d" => {
+                let [x, y, z] = parts.as_slice() else {
+                    return None;
+                };
+                let mut s = mat4_identity();
+                s[12] = parse_len_px(x, true)?;
+                s[13] = parse_len_px(y, true)?;
+                s[14] = parse_len_px(z, false)?;
+                s
+            }
+            "scale" => {
+                let (sx, sy) = match parts.as_slice() {
+                    [x] => {
+                        let v = parse_scale(x)?;
+                        (v, v)
+                    }
+                    [x, y] => (parse_scale(x)?, parse_scale(y)?),
+                    _ => return None,
+                };
+                let mut s = mat4_identity();
+                s[0] = sx;
+                s[5] = sy;
+                s
+            }
+            "scalex" => {
+                let [x] = parts.as_slice() else { return None };
+                let mut s = mat4_identity();
+                s[0] = parse_scale(x)?;
+                s
+            }
+            "scaley" => {
+                let [y] = parts.as_slice() else { return None };
+                let mut s = mat4_identity();
+                s[5] = parse_scale(y)?;
+                s
+            }
+            "scalez" => {
+                let [z] = parts.as_slice() else { return None };
+                let mut s = mat4_identity();
+                s[10] = parse_scale(z)?;
+                s
+            }
+            "scale3d" => {
+                let [x, y, z] = parts.as_slice() else {
+                    return None;
+                };
+                let mut s = mat4_identity();
+                s[0] = parse_scale(x)?;
+                s[5] = parse_scale(y)?;
+                s[10] = parse_scale(z)?;
+                s
+            }
+            "rotate" | "rotatez" => {
+                let [a] = parts.as_slice() else { return None };
+                let r = parse_ang_rad(a)?;
+                let (sn, cs) = (r.sin(), r.cos());
+                let mut s = mat4_identity();
+                s[0] = cs;
+                s[1] = sn;
+                s[4] = -sn;
+                s[5] = cs;
+                s
+            }
+            "rotatex" => {
+                let [a] = parts.as_slice() else { return None };
+                let r = parse_ang_rad(a)?;
+                let (sn, cs) = (r.sin(), r.cos());
+                let mut s = mat4_identity();
+                s[5] = cs;
+                s[6] = sn;
+                s[9] = -sn;
+                s[10] = cs;
+                s
+            }
+            "rotatey" => {
+                let [a] = parts.as_slice() else { return None };
+                let r = parse_ang_rad(a)?;
+                let (sn, cs) = (r.sin(), r.cos());
+                let mut s = mat4_identity();
+                s[0] = cs;
+                s[2] = -sn;
+                s[8] = sn;
+                s[10] = cs;
+                s
+            }
+            "rotate3d" => {
+                let [vx, vy, vz, ang] = parts.as_slice() else {
+                    return None;
+                };
+                let (mut x, mut y, mut z) = (parse_num(vx)?, parse_num(vy)?, parse_num(vz)?);
+                let r = parse_ang_rad(ang)?;
+                let len = (x * x + y * y + z * z).sqrt();
+                if len <= 1e-12 {
+                    mat4_identity()
+                } else {
+                    x /= len;
+                    y /= len;
+                    z /= len;
+                    let sn = r.sin();
+                    let cs = r.cos();
+                    let t = 1.0 - cs;
+                    [
+                        t * x * x + cs,
+                        t * x * y + sn * z,
+                        t * x * z - sn * y,
+                        0.0,
+                        t * x * y - sn * z,
+                        t * y * y + cs,
+                        t * y * z + sn * x,
+                        0.0,
+                        t * x * z + sn * y,
+                        t * y * z - sn * x,
+                        t * z * z + cs,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                    ]
+                }
+            }
+            "skew" => {
+                let (ax, ay) = match parts.as_slice() {
+                    [x] => (parse_ang_rad(x)?.tan(), 0.0),
+                    [x, y] => (parse_ang_rad(x)?.tan(), parse_ang_rad(y)?.tan()),
+                    _ => return None,
+                };
+                let mut s = mat4_identity();
+                s[4] = ax;
+                s[1] = ay;
+                s
+            }
+            "skewx" => {
+                let [x] = parts.as_slice() else { return None };
+                let mut s = mat4_identity();
+                s[4] = parse_ang_rad(x)?.tan();
+                s
+            }
+            "skewy" => {
+                let [y] = parts.as_slice() else { return None };
+                let mut s = mat4_identity();
+                s[1] = parse_ang_rad(y)?.tan();
+                s
+            }
+            "perspective" => {
+                let [p] = parts.as_slice() else { return None };
+                if p.eq_ignore_ascii_case("none") {
+                    mat4_identity()
+                } else {
+                    let d = parse_len_px(p, false)?;
+                    if d < 0.0 {
+                        return None;
+                    }
+                    let d_eff = d.max(1.0);
+                    let mut s = mat4_identity();
+                    s[11] = -1.0 / d_eff;
+                    s
+                }
+            }
+            "matrix" => {
+                let [fa, fb, fc, fd, fe, ff] = parts.as_slice() else {
+                    return None;
+                };
+                [
+                    parse_num(fa)?,
+                    parse_num(fb)?,
+                    0.0,
+                    0.0,
+                    parse_num(fc)?,
+                    parse_num(fd)?,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    parse_num(fe)?,
+                    parse_num(ff)?,
+                    0.0,
+                    1.0,
+                ]
+            }
+            "matrix3d" => {
+                if parts.len() != 16 {
+                    return None;
+                }
+                let mut s = [0.0f64; 16];
+                for (i, p) in parts.iter().enumerate() {
+                    s[i] = parse_num(p)?;
+                }
+                s
+            }
+            _ => return None,
+        };
+        m = mat4_mul(&m, &step);
+        rest = tail;
+    }
+    (fn_count > 0 && m.iter().all(|v| v.is_finite())).then_some(m)
+}

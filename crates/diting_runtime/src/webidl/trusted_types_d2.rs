@@ -76,6 +76,144 @@ pub(crate) fn tt_type_name(kind: i32) -> &'static str {
     }
 }
 
+/// Sorted allowlist of HTML/SVG/MathML event handler content attributes
+/// (`GlobalEventHandlers`, `WindowEventHandlers`, `HTMLMediaElement`,
+/// `SVGAnimationElement`, plus `fullscreen` handlers).
+const EVENT_HANDLER_CONTENT_ATTRS: &[&str] = &[
+    "onabort",
+    "onafterprint",
+    "onanimationcancel",
+    "onanimationend",
+    "onanimationiteration",
+    "onanimationstart",
+    "onauxclick",
+    "onbeforeinput",
+    "onbeforematch",
+    "onbeforeprint",
+    "onbeforetoggle",
+    "onbeforeunload",
+    "onbeforexrselect",
+    "onbegin",
+    "onblur",
+    "oncancel",
+    "oncanplay",
+    "oncanplaythrough",
+    "onchange",
+    "onclick",
+    "onclose",
+    "oncommand",
+    "oncontextlost",
+    "oncontextmenu",
+    "oncontextrestored",
+    "oncopy",
+    "oncuechange",
+    "oncut",
+    "ondblclick",
+    "ondrag",
+    "ondragend",
+    "ondragenter",
+    "ondragleave",
+    "ondragover",
+    "ondragstart",
+    "ondrop",
+    "ondurationchange",
+    "onemptied",
+    "onencrypted",
+    "onend",
+    "onended",
+    "onerror",
+    "onfencedtreeclick",
+    "onfocus",
+    "onformdata",
+    "onfullscreenchange",
+    "onfullscreenerror",
+    "ongamepadconnected",
+    "ongamepaddisconnected",
+    "ongotpointercapture",
+    "onhashchange",
+    "oninput",
+    "oninstallresult",
+    "oninvalid",
+    "onkeydown",
+    "onkeypress",
+    "onkeyup",
+    "onlanguagechange",
+    "onload",
+    "onloadeddata",
+    "onloadedmetadata",
+    "onloadstart",
+    "onlostpointercapture",
+    "onmessage",
+    "onmessageerror",
+    "onmousedown",
+    "onmouseenter",
+    "onmouseleave",
+    "onmousemove",
+    "onmouseout",
+    "onmouseover",
+    "onmouseup",
+    "onoffline",
+    "ononline",
+    "onopenerchange",
+    "onoverscrollcancel",
+    "onoverscrollchanging",
+    "onoverscrollend",
+    "onoverscrollstart",
+    "onpagehide",
+    "onpagereveal",
+    "onpageshow",
+    "onpageswap",
+    "onpaste",
+    "onpause",
+    "onplay",
+    "onplaying",
+    "onpopstate",
+    "onportalactivate",
+    "onprogress",
+    "onratechange",
+    "onrejectionhandled",
+    "onrepeat",
+    "onreset",
+    "onresize",
+    "onscroll",
+    "onscrollend",
+    "onsecuritypolicyviolation",
+    "onseeked",
+    "onseeking",
+    "onselect",
+    "onselectionchange",
+    "onselectstart",
+    "onslotchange",
+    "onsnapchanged",
+    "onsnapchanging",
+    "onstalled",
+    "onstorage",
+    "onsubmit",
+    "onsuspend",
+    "ontimeupdate",
+    "ontoggle",
+    "ontouchcancel",
+    "ontouchend",
+    "ontouchmove",
+    "ontouchstart",
+    "ontransitioncancel",
+    "ontransitionend",
+    "ontransitionrun",
+    "ontransitionstart",
+    "onunhandledrejection",
+    "onunload",
+    "onvolumechange",
+    "onwaiting",
+    "onwaitingforkey",
+    "onwheel",
+];
+
+fn is_event_handler_content_attr(attr_lower: &str) -> bool {
+    EVENT_HANDLER_CONTENT_ATTRS
+        .binary_search(&attr_lower)
+        .is_ok()
+}
+
 /// W3C Trusted Types attribute type mapping (single source of truth for
 /// `getAttributeType`, `setAttribute`, `setAttributeNS`, `setAttributeNode`,
 /// and `Attr.prototype.{value,textContent,nodeValue}`).
@@ -90,10 +228,14 @@ pub(crate) fn tt_attr_expected_kind(
         None | Some("") | Some("http://www.w3.org/1999/xhtml")
     );
     let is_svg = elem_ns == Some("http://www.w3.org/2000/svg");
+    let is_mathml = elem_ns == Some("http://www.w3.org/1998/Math/MathML");
     let is_null_attr_ns = matches!(attr_ns, None | Some(""));
     let is_xlink_ns = attr_ns == Some("http://www.w3.org/1999/xlink");
 
-    if (is_html || is_svg) && is_null_attr_ns && attr_lower.starts_with("on") {
+    if (is_html || is_svg || is_mathml)
+        && is_null_attr_ns
+        && is_event_handler_content_attr(attr_lower)
+    {
         return Some(1);
     }
     if is_html && is_null_attr_ns {
@@ -149,11 +291,89 @@ pub(crate) fn tt_sink_flags(
     flags
 }
 
+pub(crate) fn capture_js_callsite(scope: &mut v8::PinScope<'_, '_>) -> (String, u32, u32) {
+    let Some(trace) = v8::StackTrace::current_stack_trace(scope, 8) else {
+        return (String::new(), 0, 0);
+    };
+    for i in 0..trace.get_frame_count().min(8) {
+        let Some(frame) = trace.get_frame(scope, i) else {
+            continue;
+        };
+        let line = frame.get_line_number();
+        if line == 0 {
+            continue;
+        }
+        let mut script = frame
+            .get_script_name_or_source_url(scope)
+            .or_else(|| frame.get_script_name(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if script.is_empty()
+            || script == "<anonymous>"
+            || script == "undefined"
+            || script.starts_with("<subresource-boot")
+            || matches!(
+                script.as_str(),
+                "<iframe-load>"
+                    | "<script-event>"
+                    | "<dcl-events>"
+                    | "<load-events>"
+                    | "<csp-flush>"
+            )
+        {
+            continue;
+        }
+        if script == "<inline>" || script.starts_with("<inline>") {
+            let global = scope.get_current_context().global(scope);
+            script = get_prop(scope, global, "document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| get_prop(scope, d, "URL"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .or_else(|| {
+                    get_prop(scope, global, "location")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|l| get_prop(scope, l, "href"))
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                })
+                .unwrap_or_default();
+        }
+        if let Some(hash) = script.find('#') {
+            script.truncate(hash);
+        }
+        if script.is_empty() {
+            continue;
+        }
+        return (script, line as u32, (frame.get_column() as u32).max(1));
+    }
+    (String::new(), 0, 0)
+}
+
+pub(crate) fn format_callsite_sample(scope: &mut v8::PinScope<'_, '_>, sample: &str) -> String {
+    let (file, line, col) = capture_js_callsite(scope);
+    if file.is_empty() && line == 0 && col == 0 {
+        sample.to_string()
+    } else {
+        format!("\0{file}\0{line}\0{col}\0{sample}")
+    }
+}
+
 pub(crate) fn record_tt_violation_and_flush(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     sink_name: &str,
     val_sample: &str,
+) {
+    record_tt_violation_with_callsite(scope, global, sink_name, val_sample, None);
+}
+
+pub(crate) fn record_tt_violation_with_callsite(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sink_name: &str,
+    val_sample: &str,
+    callsite: Option<(&str, u32, u32)>,
 ) {
     v8::tc_scope!(let tc, scope);
     let Some(ops) =
@@ -161,7 +381,10 @@ pub(crate) fn record_tt_violation_and_flush(
     else {
         return;
     };
-    let (file, line, col) = super::csp_report_d2::capture_js_callsite(tc);
+    let (file, line, col) = match callsite {
+        Some((f, l, c)) => (f.to_string(), l, c),
+        None => capture_js_callsite(tc),
+    };
     let sv = v8_str(tc, sink_name);
     let vv = v8_str(tc, val_sample);
     let fv = v8_str(tc, &file);
@@ -203,7 +426,7 @@ fn find_default_policy_cb<'s>(
     get_prop(scope, rec, slot_k).and_then(|v| Local::<v8::Function>::try_from(v).ok())
 }
 
-fn invoke_default_policy_raw(
+pub(crate) fn invoke_default_policy_raw(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     kind: i32,
@@ -370,7 +593,7 @@ pub(super) fn is_script_element(
         .is_some_and(|v| v.to_rust_string_lossy(scope).eq_ignore_ascii_case("script"))
 }
 
-fn decode_js_url_body(raw_trimmed: &str) -> Option<String> {
+pub(crate) fn decode_js_url_body(raw_trimmed: &str) -> Option<String> {
     if !raw_trimmed.to_ascii_lowercase().starts_with("javascript:") {
         return None;
     }
@@ -392,44 +615,6 @@ fn decode_js_url_body(raw_trimmed: &str) -> Option<String> {
         i += 1;
     }
     Some(String::from_utf8_lossy(&out).into_owned())
-}
-
-pub(super) fn check_javascript_url(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    raw_trimmed: &str,
-    sink_name: &str,
-) -> Option<String> {
-    let body = decode_js_url_body(raw_trimmed)?;
-    let flags = tt_sink_flags(scope, global);
-    let mut final_body = body.clone();
-    if flags != 0 {
-        let enforced = (flags & 1) != 0;
-        let outcome = {
-            v8::tc_scope!(let tc, scope);
-            let r = invoke_default_policy_raw(tc, global, 1, &body, sink_name);
-            if tc.has_caught() {
-                tc.reset();
-                EvalDefaultPolicyResult::Threw
-            } else {
-                r
-            }
-        };
-        match outcome {
-            EvalDefaultPolicyResult::Allowed(new_body) => final_body = new_body,
-            EvalDefaultPolicyResult::Threw => return None,
-            EvalDefaultPolicyResult::Rejected => {
-                record_tt_violation_and_flush(scope, global, sink_name, &body);
-                if enforced {
-                    return None;
-                }
-            }
-        }
-    }
-    if !super::csp_report_d2::check_element_csp(scope, global, "script-attr", "", &final_body) {
-        return None;
-    }
-    Some(format!("javascript:{final_body}"))
 }
 
 // ---- V8 eval / Function / WASM codegen callbacks (called from vm.rs) ----
@@ -468,6 +653,20 @@ fn is_engine_eval_trampoline(scope: &mut v8::PinScope<'_, '_>) -> bool {
         name.to_rust_string_lossy(scope).as_str(),
         "<eval>" | "<eval-remote>" | "<callFnAsync>" | "<callFnRemote>"
     )
+}
+
+fn strip_function_ctor_sample_prefix(src: &str) -> &str {
+    for prefix in [
+        "async function* anonymous",
+        "async function anonymous",
+        "function* anonymous",
+        "function anonymous",
+    ] {
+        if let Some(rest) = src.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    src
 }
 
 pub(crate) fn evaluate_codegen_from_strings<'s>(
@@ -519,33 +718,38 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
     let raw_src = source.to_rust_string_lossy(scope);
     // V8 wraps synthesized `new Function(...)` source in outer `(...)`, while
     // Trusted Types §4.3.2 passes the unwrapped `"function anonymous(\n) {\n...\n}"`
-    // string to `defaultPolicy.createScript` and violation reports.
-    let (wrapped_fn, src_str) = if in_fn_ctor && raw_src.starts_with('(') && raw_src.ends_with(')')
-    {
-        (true, raw_src[1..raw_src.len() - 1].to_string())
+    // string to `defaultPolicy.createScript` and strips the function header
+    // prefix for `Function|...` violation samples.
+    let src_str = if in_fn_ctor && raw_src.starts_with('(') && raw_src.ends_with(')') {
+        raw_src[1..raw_src.len() - 1].to_string()
     } else {
-        (false, raw_src)
+        raw_src
+    };
+    let report_sample = if in_fn_ctor {
+        strip_function_ctor_sample_prefix(&src_str)
+    } else {
+        src_str.as_str()
     };
     let mut is_trusted_script = all_trusted;
-    let mut final_str = src_str.clone();
-    let mut modified_str: Option<String> = None;
 
     if (tt_enforced || tt_ro) && !all_trusted {
         match invoke_default_policy_raw(scope, global, 1, &src_str, sink_name) {
             EvalDefaultPolicyResult::Allowed(out) => {
-                is_trusted_script = true;
                 if out != src_str {
-                    modified_str = Some(if wrapped_fn {
-                        format!("({out})")
-                    } else {
-                        out.clone()
-                    });
+                    // W3C Trusted Types §4.3.2 step 5: `EnsureCSPDoesNotBlockStringCompilation`
+                    // rejects `eval`/`Function` with `EvalError` whenever `defaultPolicy`
+                    // mutates the source string.
+                    record_tt_violation_and_flush(scope, global, sink_name, report_sample);
+                    if tt_enforced {
+                        return deny();
+                    }
+                } else {
+                    is_trusted_script = true;
                 }
-                final_str = out;
             }
             EvalDefaultPolicyResult::Threw => return deny(),
             EvalDefaultPolicyResult::Rejected => {
-                record_tt_violation_and_flush(scope, global, sink_name, &src_str);
+                record_tt_violation_and_flush(scope, global, sink_name, report_sample);
                 if tt_enforced {
                     return deny();
                 }
@@ -553,12 +757,13 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
         }
     }
 
-    if !super::csp_report_d2::check_eval_csp(scope, global, false, is_trusted_script, &final_str) {
+    if !super::csp_report_d2::check_eval_csp(scope, global, false, is_trusted_script, report_sample)
+    {
         return deny();
     }
     v8::ModifyCodeGenerationFromStringsResult {
         codegen_allowed: true,
-        modified_source: modified_str.and_then(|s| v8::String::new(scope, &s)),
+        modified_source: None,
     }
 }
 

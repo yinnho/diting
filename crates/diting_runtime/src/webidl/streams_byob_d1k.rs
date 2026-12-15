@@ -345,6 +345,7 @@ pub(crate) fn try_fill_byob_from_enqueue(
     abv.copy_contents(&mut data);
     let mut pos = 0usize;
     invalidate_byob_request(scope, rec);
+    let mut to_commit: Vec<Local<v8::Array>> = Vec::new();
 
     while pos < data.len() && byob_q.length() > 0 {
         let Some(desc) = byob_q
@@ -393,10 +394,14 @@ pub(crate) fn try_fill_byob_from_enqueue(
         );
         if filled >= min_fill {
             let _ = call_method(scope, byob_q.into(), "shift", &[]);
-            commit_pull_into_descriptor(scope, global, rec, desc, false);
+            to_commit.push(desc);
         } else {
             break;
         }
+    }
+    invalidate_byob_request(scope, rec);
+    for desc in to_commit {
+        commit_pull_into_descriptor(scope, global, rec, desc, false);
     }
 
     if pos < data.len() {
@@ -1025,10 +1030,19 @@ unsafe extern "C" fn cb_byte_ctrl_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             if let Ok(abv) = Local::<v8::ArrayBufferView>::try_from(chunk) {
-                if abv.byte_length() == 0 || abv.buffer(scope).is_none_or(|b| b.was_detached()) {
+                let is_sab = Local::<v8::Object>::try_from(chunk)
+                    .ok()
+                    .and_then(|o| get_prop(scope, o, "buffer"))
+                    .is_some_and(|b| b.is_shared_array_buffer());
+                if is_sab
+                    || abv.byte_length() == 0
+                    || abv
+                        .buffer(scope)
+                        .is_none_or(|b| b.was_detached() || !b.is_detachable())
+                {
                     throw_type_error(
                         scope,
-                        "Failed to execute 'enqueue' on 'ReadableByteStreamController': chunk must be a non-empty non-detached ArrayBufferView.",
+                        "Failed to execute 'enqueue' on 'ReadableByteStreamController': chunk must have a non-empty transferable ArrayBuffer.",
                     );
                     return;
                 }
@@ -1327,6 +1341,7 @@ pub(crate) fn install_byob_interfaces<'s>(
         let proto = get_prop(sc, ctor.into(), "prototype")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .unwrap();
+        super::streams_qs_d1k::seal_ctor_proto(sc, global, ctor.into());
         set_prop(sc, global, name, ctor.into());
         let _ = call_global(sc, global, "_markNativeProto", &[proto.into()]);
         proto

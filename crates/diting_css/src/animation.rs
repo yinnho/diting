@@ -108,60 +108,53 @@ pub(crate) fn parse_keyframes_body(inner: &str) -> Option<Keyframes> {
 pub(crate) fn parse_animation_shorthand(v: &str) -> Option<AnimationSpec> {
     let mut duration: Option<f32> = None;
     let mut delay = 0.0f32;
+    let mut delay_set = false;
     let mut easing: Option<Easing> = None;
     let mut fill_forwards = false;
     let mut iterations = 1.0f32;
+    let mut paused = false;
     let mut name: Option<String> = None;
-    for tok in paren_aware_tokens(v) {
-        let secs = tok
+    let first_entry = crate::split_top_level_commas(v)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    for tok in paren_aware_tokens(&first_entry) {
+        let low = tok.to_ascii_lowercase();
+        let secs = low
             .strip_suffix("ms")
             .and_then(|n| n.css_f32().map(|n| n / 1000.0))
-            .or_else(|| tok.strip_suffix('s').and_then(|n| n.css_f32()));
-        if let Some(s) = secs.filter(|s| s.is_finite() && *s >= 0.0) {
+            .or_else(|| low.strip_suffix('s').and_then(|n| n.css_f32()));
+        if let Some(s) = secs.filter(|s| s.is_finite()) {
             if duration.is_none() {
+                if s < 0.0 {
+                    return None;
+                }
                 duration = Some(s);
-            } else if delay == 0.0 {
+            } else if !delay_set {
                 delay = s;
+                delay_set = true;
             }
             continue;
         }
-        match tok.as_str() {
-            "linear" => easing = Some(Easing::Linear),
-            "ease" => easing = Some(Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)),
-            "ease-in" => easing = Some(Easing::CubicBezier(0.42, 0.0, 1.0, 1.0)),
-            "ease-out" => easing = Some(Easing::CubicBezier(0.0, 0.0, 0.58, 1.0)),
-            "ease-in-out" => easing = Some(Easing::CubicBezier(0.42, 0.0, 0.58, 1.0)),
+        if let Some(e) = crate::transition::parse_easing_token(&tok) {
+            easing = Some(e);
+            continue;
+        }
+        match low.as_str() {
             "forwards" | "both" => fill_forwards = true,
             "infinite" => iterations = f32::INFINITY,
-            "backwards" | "none" | "alternate" | "reverse" | "alternate-reverse" | "running"
-            | "paused" => {}
+            "paused" => paused = true,
+            "running" => paused = false,
+            "backwards" | "none" | "alternate" | "reverse" | "alternate-reverse" => {}
             _ => {
-                if let Some(rest) = tok.strip_prefix("cubic-bezier(") {
-                    let args: Vec<Option<f32>> = rest
-                        .strip_suffix(')')?
-                        .split(',')
-                        .map(|a| a.trim().css_f32())
-                        .collect();
-                    let pts: Option<Vec<f32>> = args.into_iter().collect();
-                    let pts = pts?;
-                    if pts.len() == 4 && pts.iter().all(|p| p.is_finite()) {
-                        easing = Some(Easing::CubicBezier(pts[0], pts[1], pts[2], pts[3]));
-                    } else {
-                        return None;
-                    }
-                } else if tok.contains('(') {
-                    // `steps()` and other timing functions we don't evaluate
-                    // invalidate the whole shorthand — silently dropping the
-                    // token would animate with the wrong easing.
+                if tok.contains('(') {
+                    // Unsupported functional timing function invalidates the shorthand.
                     return None;
                 } else if tok
                     .chars()
                     .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
                     && !tok.is_empty()
                 {
-                    // A bare number token is the iteration count (<number>,
-                    // fractional legal); anything else identifier-shaped is
-                    // the animation name.
                     if tok
                         .chars()
                         .next()
@@ -189,5 +182,6 @@ pub(crate) fn parse_animation_shorthand(v: &str) -> Option<AnimationSpec> {
         easing: easing.unwrap_or(Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)),
         fill_forwards,
         iterations,
+        paused,
     })
 }

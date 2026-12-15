@@ -102,6 +102,103 @@ fn report<'a>(
 /// Run the listeners of `target` registered for the event's type that match
 /// `phase`. `capture_pass`: Some(true) = only capture listeners, Some(false)
 /// = only non-capture, None never happens.
+fn activate_window_user_activation(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+) {
+    let nav_k = s(scope, "navigator");
+    let ua_k = s(scope, "userActivation");
+    let hba_k = s(scope, "_hasBeenActive");
+    let ia_k = s(scope, "_isActive");
+    let par_k = s(scope, "parent");
+    let tr = v8::Boolean::new(scope, true);
+    let mut cur: Option<Local<v8::Object>> =
+        crate::webidl::iframe_scripts_d1l::node_owning_doc(scope, global, target)
+            .and_then(|doc| {
+                let dvk = s(scope, "defaultView");
+                doc.get(scope, dvk.into())
+            })
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or(Some(global));
+    for _ in 0..32 {
+        let Some(win) = cur else {
+            break;
+        };
+        if let Some(ua) = win
+            .get(scope, nav_k.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|nav| nav.get(scope, ua_k.into()))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = ua.set(scope, hba_k.into(), tr.into());
+            let _ = ua.set(scope, ia_k.into(), tr.into());
+        }
+        if win.strict_equals(global.into()) {
+            break;
+        }
+        let next = win
+            .get(scope, par_k.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|p| !p.strict_equals(win.into()));
+        cur = next.or(Some(global));
+    }
+}
+
+fn is_error_event_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    evo: Local<'_, v8::Object>,
+) -> bool {
+    let ek = s(scope, "ErrorEvent");
+    let pk = s(scope, "prototype");
+    let Some(ee_proto) = global
+        .get(scope, ek.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| c.get(scope, pk.into()))
+    else {
+        return false;
+    };
+    let mut cur = evo.get_prototype(scope);
+    for _ in 0..16 {
+        let Some(p) = cur else {
+            break;
+        };
+        if p.strict_equals(ee_proto) {
+            return true;
+        }
+        cur = Local::<v8::Object>::try_from(p)
+            .ok()
+            .and_then(|o| o.get_prototype(scope));
+    }
+    false
+}
+
+fn call_on_error_5args<'s>(
+    tc: &mut v8::PinScope<'s, '_>,
+    handler: Local<'_, v8::Function>,
+    target: Local<'_, v8::Object>,
+    evo: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let mk = s(tc, "message");
+    let fk = s(tc, "filename");
+    let lk = s(tc, "lineno");
+    let ck = s(tc, "colno");
+    let ek = s(tc, "error");
+    let msg = evo.get(tc, mk.into()).unwrap_or_else(|| s(tc, "").into());
+    let file = evo.get(tc, fk.into()).unwrap_or_else(|| s(tc, "").into());
+    let line = evo
+        .get(tc, lk.into())
+        .unwrap_or_else(|| v8::Integer::new(tc, 0).into());
+    let col = evo
+        .get(tc, ck.into())
+        .unwrap_or_else(|| v8::Integer::new(tc, 0).into());
+    let err = evo
+        .get(tc, ek.into())
+        .unwrap_or_else(|| v8::null(tc).into());
+    handler.call(tc, target.into(), &[msg, file, line, col, err])
+}
+
 fn invoke<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     h: Option<Local<'a, v8::Object>>,
@@ -136,8 +233,13 @@ fn invoke<'a>(
     // `(message, source, line, col, error)` and its no-re-entry guard live in
     // the hook. Other targets (e.g. Worker.onerror) use registration-order
     // synced IDL listeners.
-    let legacy_on_handler = ty.to_rust_string_lossy(scope) == "error"
-        && target.strict_equals(scope.get_current_context().global(scope).into());
+    let ty_str = ty.to_rust_string_lossy(scope);
+    let global_for_ty = scope.get_current_context().global(scope);
+    let legacy_on_handler = ty_str == "error" && target.strict_equals(global_for_ty.into());
+    let is_beforeunload = ty_str == "beforeunload";
+    let is_win_error = ty_str == "error"
+        && (target.strict_equals(global_for_ty.into())
+            || crate::webidl::event_hooks_d1j::is_iframe_win_target(scope, global_for_ty, target));
     let has_synced_on_prop = !legacy_on_handler
         && snapshot
             .iter()
@@ -165,15 +267,47 @@ fn invoke<'a>(
                     scope.set_continuation_preserved_embedder_data(inc);
                     (prev_prop, prev_cont)
                 });
+                let use_5args = is_win_error && is_error_event_obj(scope, global, ev.obj);
                 {
                     v8::tc_scope!(let tc, scope);
                     maybe_pause_event_listener(tc, target, ty, handler.into());
-                    let ret = handler.call(tc, target.into(), &[evv]);
-                    // Legacy event-handler semantics: `return false` from an
-                    // on*/inline handler cancels a cancelable event (the inline
-                    // `onclick="...; return false"` contract).
+                    let ret = if use_5args {
+                        call_on_error_5args(tc, handler, target, ev.obj)
+                    } else {
+                        handler.call(tc, target.into(), &[evv])
+                    };
+                    // Legacy event-handler semantics (HTML §8.1.7.2):
+                    // - `window.onerror` with ErrorEvent: `return true` cancels.
+                    // - `beforeunload`: coerce non-null/undefined return value to
+                    //   DOMString while `window.event` is still set.
+                    // - All other `on*`: `return false` cancels cancelable events.
                     if let Some(r) = ret {
-                        if r.is_boolean()
+                        if use_5args {
+                            if r.is_true()
+                                && ev.truthy(tc, S_CANCELABLE)
+                                && !ev.truthy(tc, S_PASSIVE)
+                            {
+                                ev.set_bool(tc, S_PREVENTED, true);
+                            }
+                        } else if is_beforeunload {
+                            if !r.is_null_or_undefined() {
+                                if let Some(coerced) = r.to_string(tc) {
+                                    let rvk = s(tc, "returnValue");
+                                    let cur_rv = ev
+                                        .obj
+                                        .get(tc, rvk.into())
+                                        .filter(|v| v.is_string())
+                                        .map(|v| v.to_rust_string_lossy(tc))
+                                        .unwrap_or_default();
+                                    if cur_rv.is_empty() {
+                                        let _ = ev.obj.set(tc, rvk.into(), coerced.into());
+                                    }
+                                    if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE) {
+                                        ev.set_bool(tc, S_PREVENTED, true);
+                                    }
+                                }
+                            }
+                        } else if r.is_boolean()
                             && !r.is_true()
                             && ev.truthy(tc, S_CANCELABLE)
                             && !ev.truthy(tc, S_PASSIVE)
@@ -251,7 +385,25 @@ fn invoke<'a>(
                 let ret = f.call(tc, recv, &[evv]);
                 if is_on_prop {
                     if let Some(r) = ret {
-                        if r.is_boolean()
+                        if is_beforeunload {
+                            if !r.is_null_or_undefined() {
+                                if let Some(coerced) = r.to_string(tc) {
+                                    let rvk = s(tc, "returnValue");
+                                    let cur_rv = ev
+                                        .obj
+                                        .get(tc, rvk.into())
+                                        .filter(|v| v.is_string())
+                                        .map(|v| v.to_rust_string_lossy(tc))
+                                        .unwrap_or_default();
+                                    if cur_rv.is_empty() {
+                                        let _ = ev.obj.set(tc, rvk.into(), coerced.into());
+                                    }
+                                    if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE) {
+                                        ev.set_bool(tc, S_PREVENTED, true);
+                                    }
+                                }
+                            }
+                        } else if r.is_boolean()
                             && !r.is_true()
                             && ev.truthy(tc, S_CANCELABLE)
                             && !ev.truthy(tc, S_PASSIVE)
@@ -401,6 +553,24 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
         // clobbered, workers never gain `self.event`, and shadow-tree listeners
         // observe `undefined`.
         let global = scope.get_current_context().global(scope);
+        // HTML §6.4.4.1: trusted activation-triggering input events trigger
+        // user activation on the target's owning window and ancestors.
+        if ev.truthy(scope, S_TRUSTED) {
+            let ty_s = ty.to_rust_string_lossy(scope);
+            let is_act_ev = match ty_s.as_str() {
+                "click" | "mousedown" | "pointerdown" | "pointerup" | "keyup" | "touchend" => true,
+                "keydown" => {
+                    let kk = s(scope, "key");
+                    !evo.get(scope, kk.into())
+                        .filter(|v| v.is_string())
+                        .is_some_and(|v| v.to_rust_string_lossy(scope) == "Escape")
+                }
+                _ => false,
+            };
+            if is_act_ev {
+                activate_window_user_activation(scope, global, target);
+            }
+        }
         let wkey = s(scope, "Window");
         let has_win_event = global.has_own_property(scope, wkey.into()) == Some(true);
         let cur_ev_key = private(scope, "diting#current-event");

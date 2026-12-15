@@ -1,8 +1,10 @@
 //! WebIDL 真值电池 knife88-120
 use super::common::setup_runtime;
 
-/// 刀88 — typed-om unit family (Chrome 145 truth: k88-typedom / k88-mini).
-/// The CSS namespace carries the full 69-key surface: 64 unit factories whose
+/// 刀88 — typed-om unit family (Chrome 145 truth: k88-typedom / k88-mini,
+/// plus Phase 9C Houdini `CSS.animationWorklet` / `CSS.layoutWorklet` for
+/// upstream WPT `worklets/`).
+/// The CSS namespace carries the full 71-key surface: 64 unit factories whose
 /// canonical unit is the LOWERCASED factory name (Hz→hz, kHz→khz, Q→q),
 /// each a plain double coercion ("The provided double value is non-finite."
 /// for NaN/'x'/{} — CSS.px(CSS.px(3)) too, 145 has no numeric bypass on the
@@ -63,7 +65,7 @@ async fn knife88_css_unit_family() {
     assert_eq!(
         log,
         serde_json::json!([
-            ["keys", "ok", "69"],
+            ["keys", "ok", "71"],
             ["px", "ok", "1/px"],
             [
                 "px:nan",

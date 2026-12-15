@@ -905,6 +905,7 @@ pub(super) unsafe extern "C" fn cb_doc_clone_node(info: *const FunctionCallbackI
     if let Some(u) = get_prop(scope, this, "URL").filter(|v| v.is_string()) {
         def_own_hidden(scope, cloned, "_docUrl", u);
     }
+    super::domcore_node_d2::copy_cloned_doc_base(scope, global, this, cloned);
     if let Some(cs) = get_prop(scope, this, "characterSet").filter(|v| v.is_string()) {
         def_own_hidden(scope, cloned, "_characterSet", cs);
     }
@@ -1064,6 +1065,7 @@ fn finish_created_elem(
     }
     let is_main = get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(doc.into()));
     if !is_main {
+        super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
         if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -1139,6 +1141,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
         let _ = el_o.set_private(scope, ln_pk, lv.into());
     }
     if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this.into())) {
+        super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
         if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -1205,6 +1208,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem_ns(info: *const FunctionCallb
         let _ = el_o.set_private(scope, ln_pk, lnv.into());
     }
     if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this.into())) {
+        super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
         if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {

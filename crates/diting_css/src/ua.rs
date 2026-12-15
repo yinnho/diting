@@ -4,7 +4,9 @@
 //! names the style keywords those defaults are written in.
 
 use crate::geom::CssLength;
-use crate::style_kw::{BorderStyle, Display, ListStyleType, TextDecorations, WhiteSpace};
+use crate::style_kw::{
+    BorderStyle, Display, ListStyleType, OutlineStyle, TextDecorations, WhiteSpace,
+};
 use crate::text_align::TextAlign;
 
 /// UA defaults per tag — the tiny corner of the upstream ua_style() that our
@@ -259,4 +261,11 @@ pub fn ua_list_style(tag: &str) -> Option<ListStyleType> {
         "ol" => Some(ListStyleType::Decimal),
         _ => None,
     }
+}
+
+/// UA `:focus-visible { outline: auto; }` (Chromium `html.css` / HTML rendering
+/// spec). Applied before author rules so author `outline: none` / `outline: 0`
+/// or custom outlines override it cleanly.
+pub fn ua_focus_visible_outline(is_focus_visible: bool) -> Option<OutlineStyle> {
+    is_focus_visible.then_some(OutlineStyle::Auto)
 }

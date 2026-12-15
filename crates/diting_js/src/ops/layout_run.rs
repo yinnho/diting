@@ -96,6 +96,7 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
     // browser that leaves the sheet empty rather than dropping the page's
     // other styling.
     if let Ok(els) = dom.query_selector_all("style, link") {
+        let mut preferred_title: Option<String> = None;
         for el in els {
             let meta = dom.with_node(el, |n| {
                 let tag = n.as_element()?.local.to_ascii_lowercase();
@@ -111,9 +112,12 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                         .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("all"))
                         .map(|m| m.to_string()),
                     n.get_attribute("nonce").map(|v| v.to_string()),
+                    n.get_attribute("title")
+                        .filter(|t| !t.is_empty())
+                        .map(|t| t.to_string()),
                 ))
             });
-            let Some((tag, rel, href, media, nonce)) = meta.flatten() else {
+            let Some((tag, rel, href, media, nonce, title)) = meta.flatten() else {
                 continue;
             };
             let push_sheet = |out: &mut String, body: &str, media: Option<&str>| {
@@ -130,6 +134,21 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
             };
             match &*tag {
                 "style" => {
+                    if let Some(ref t) = title {
+                        if preferred_title.is_none() {
+                            preferred_title = Some(t.clone());
+                        } else if preferred_title.as_deref() != Some(t.as_str()) {
+                            let edited_opt = gs
+                                .ext_sheets
+                                .borrow()
+                                .get(&format!("\u{0}style:{}", el.raw()))
+                                .and_then(|v| v.strip_prefix('\u{2}'))
+                                .map(str::to_string);
+                            if edited_opt.is_none() {
+                                continue;
+                            }
+                        }
+                    }
                     // A sheet edited through CSSOM (insertRule on style.sheet — how
                     // CSS-in-JS libraries style) overrides the element's text.
                     match gs
@@ -153,12 +172,29 @@ pub(super) fn layout_run_all(gs: &JsState, dom: &DomTree, solve: bool) -> Layout
                     }
                 }
                 "link" => {
-                    let is_sheet = rel.as_deref().is_some_and(|r| {
-                        let has_sheet = r.split_ascii_whitespace().any(|t| t == "stylesheet");
-                        let is_alt = r.split_ascii_whitespace().any(|t| t == "alternate");
-                        has_sheet && !is_alt
-                    });
-                    if !is_sheet {
+                    let has_sheet = rel
+                        .as_deref()
+                        .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "stylesheet"));
+                    if !has_sheet {
+                        continue;
+                    }
+                    let is_alt = rel
+                        .as_deref()
+                        .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "alternate"));
+                    let explicitly_enabled = gs
+                        .ext_sheets
+                        .borrow()
+                        .get(&format!("\u{0}link_en:{}", el.raw()))
+                        .is_some_and(|v| v == "1");
+                    if !is_alt && !explicitly_enabled {
+                        if let Some(ref t) = title {
+                            if preferred_title.is_none() {
+                                preferred_title = Some(t.clone());
+                            } else if preferred_title.as_deref() != Some(t.as_str()) {
+                                continue;
+                            }
+                        }
+                    } else if is_alt && !explicitly_enabled {
                         continue;
                     }
                     if let Some(edited) = gs
@@ -855,6 +891,23 @@ pub(crate) fn iframe_layout_run(
         &[],
         (vw, vh),
     );
+    // Resolve iframe `@property` initial values against the iframe viewport
+    // before restoring the main document's property registry.
+    for cs in styles_map.values_mut() {
+        let fctx = diting_css::FontCtx {
+            own: cs.font_size.unwrap_or(16.0),
+            root: 16.0,
+            viewport_w: vw,
+            viewport_h: vh,
+        };
+        let miss = diting_css::props::missing_initials_with_fonts(&cs.custom, &fctx);
+        if !miss.is_empty() {
+            let map = std::sync::Arc::make_mut(&mut cs.custom);
+            for (k, v) in miss {
+                map.entry(k).or_insert(v);
+            }
+        }
+    }
     diting_css::props::restore_snapshot(&saved_props);
     let fonts = diting_layout::diting_fonts::font_book();
     let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =

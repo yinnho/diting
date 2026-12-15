@@ -147,10 +147,51 @@ fn collect_submit_entries<'s>(
             }
             continue;
         }
-        let val = read_control_val(scope, f, &tag);
+        let mut val = read_control_val(scope, f, &tag);
+        if tag.eq_ignore_ascii_case("textarea")
+            && el_get_attr(scope, f, "wrap").is_some_and(|w| w.eq_ignore_ascii_case("hard"))
+        {
+            let cols = el_get_attr(scope, f, "cols")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(20);
+            val = hard_wrap_textarea_value(&val, cols);
+        }
         entries.push(SubmitEntry::Text(name, val));
     }
     entries
+}
+
+pub(super) fn hard_wrap_textarea_value(val: &str, cols: usize) -> String {
+    if cols == 0 {
+        return val.to_string();
+    }
+    let normalized = super::form_data_d1e::normalize_form_crlf(val);
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in normalized.split("\r\n") {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() <= cols {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let mut pos = 0usize;
+        while pos < chars.len() {
+            let rem = chars.len() - pos;
+            if rem <= cols {
+                out_lines.push(chars[pos..].iter().collect());
+                break;
+            }
+            let end = pos + cols;
+            let break_at = (pos..end)
+                .rev()
+                .find(|&i| chars[i] == ' ' || chars[i] == '\t')
+                .map(|i| i + 1)
+                .unwrap_or(end);
+            out_lines.push(chars[pos..break_at].iter().collect());
+            pos = break_at;
+        }
+    }
+    out_lines.join("\r\n")
 }
 
 fn next_planned_nav_seq(scope: &mut v8::PinScope<'_, '_>, form: Local<'_, v8::Object>) -> u32 {
@@ -436,7 +477,7 @@ pub(crate) fn navigate_form_submit(
                     body.extend_from_slice(b"\r\n");
                 }
                 SubmitEntry::Text(name, val) => {
-                    let eff_val = if name == "_charset_" && val.is_empty() {
+                    let eff_val = if name.eq_ignore_ascii_case("_charset_") && val.is_empty() {
                         charset.to_string()
                     } else {
                         super::form_data_d1e::normalize_form_crlf(&val)
@@ -488,10 +529,32 @@ pub(crate) fn navigate_form_submit(
         return;
     }
 
+    let accept_cs = el_get_attr(scope, el, "accept-charset").unwrap_or_default();
+    let doc_enc = doc_obj
+        .and_then(|d| get_prop(scope, d, "characterSet"))
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            call_global(scope, global, "_docEncoding", &[])
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .unwrap_or_else(|| "UTF-8".to_string());
+    let eff_charset = if accept_cs.trim().is_empty() {
+        doc_enc.clone()
+    } else {
+        super::form_data_d1e::resolve_form_charset(Some(&accept_cs)).to_string()
+    };
     let raw_pairs: Vec<(String, String)> = entries
         .into_iter()
         .map(|entry| match entry {
-            SubmitEntry::Text(k, v) => (k, v),
+            SubmitEntry::Text(k, v) => {
+                if k.eq_ignore_ascii_case("_charset_") && v.is_empty() {
+                    (k, eff_charset.clone())
+                } else {
+                    (k, v)
+                }
+            }
             SubmitEntry::File(k, f) => {
                 let fname = get_prop(scope, f, "name")
                     .and_then(|v| v.to_string(scope))
@@ -557,17 +620,6 @@ pub(crate) fn navigate_form_submit(
         );
         return;
     }
-    let accept_cs = el_get_attr(scope, el, "accept-charset").unwrap_or_default();
-    let doc_enc = doc_obj
-        .and_then(|d| get_prop(scope, d, "characterSet"))
-        .filter(|v| v.is_string() && v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .or_else(|| {
-            call_global(scope, global, "_docEncoding", &[])
-                .filter(|v| v.is_string() && v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-        })
-        .unwrap_or_else(|| "UTF-8".to_string());
     let pairs_arr = v8::Array::new(scope, raw_pairs.len() as i32);
     for (idx, (k, v)) in raw_pairs.iter().enumerate() {
         let pair = v8::Array::new(scope, 2);
@@ -722,6 +774,7 @@ pub(crate) unsafe extern "C" fn cb_form_request_submit(info: *const FunctionCall
                 let init = v8::Object::new(tc);
                 set_bool(tc, init, "bubbles", true);
                 set_bool(tc, init, "cancelable", true);
+                set_bool(tc, init, "composed", true);
                 let sub_init: Local<v8::Value> = if sub.is_undefined() {
                     v8::null(tc).into()
                 } else {

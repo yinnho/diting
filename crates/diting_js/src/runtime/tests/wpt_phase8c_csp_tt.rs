@@ -372,6 +372,8 @@ async fn eval_function_wasm_and_timers_enforce_csp_and_trusted_script() {
     assert_eq!(rt_wasm.evaluate("globalThis.__csOk").unwrap(), true);
 
     // 4. `'trusted-types-eval'` + `require-trusted-types-for 'script'` + defaultPolicy mutation
+    // Per W3C Trusted Types §4.3.2 step 5, mutating eval/Function input via defaultPolicy MUST throw EvalError,
+    // whereas returning the input unchanged allows compilation.
     let mut rt_tte = setup_csp_runtime(
         "<html><body></body></html>",
         "https://app.example/",
@@ -395,10 +397,12 @@ async fn eval_function_wasm_and_timers_enforce_csp_and_trusted_script() {
                         return s.replace('10', '20');
                     },
                 });
-                const mutatedEval = eval('10 + 5');
+                let mutatedEvalThrew = false;
+                try { eval('10 + 5'); } catch (e) { mutatedEvalThrew = e instanceof EvalError; }
+                const unchangedEval = eval('20 + 5');
                 let rejectedEval = false;
                 try { eval('REJECT'); } catch (e) { rejectedEval = e instanceof EvalError; }
-                return { blockedBeforeDef, tsEval, fnTs, mutatedEval, rejectedEval };
+                return { blockedBeforeDef, tsEval, fnTs, mutatedEvalThrew, unchangedEval, rejectedEval };
             })()"#,
         )
         .unwrap();
@@ -408,7 +412,8 @@ async fn eval_function_wasm_and_timers_enforce_csp_and_trusted_script() {
             "blockedBeforeDef": true,
             "tsEval": 7,
             "fnTs": 99,
-            "mutatedEval": 25,
+            "mutatedEvalThrew": true,
+            "unchangedEval": 25,
             "rejectedEval": true,
         })
     );

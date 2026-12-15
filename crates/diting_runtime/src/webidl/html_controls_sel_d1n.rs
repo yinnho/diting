@@ -230,6 +230,14 @@ pub(crate) fn eval_select_selected_options<'s>(
     sel
 }
 
+fn bump_select_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let cur = get_prop(scope, global, "_ditingMutationEpoch")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let nxt = v8::Integer::new(scope, cur.wrapping_add(1));
+    set_prop(scope, global, "_ditingMutationEpoch", nxt.into());
+}
+
 pub(crate) fn sync_option_selected_attr(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -281,6 +289,7 @@ pub(crate) fn sync_option_selected_attr(
             set_prop(scope, p, "_selEmpty", fl.into());
         }
         let _ = call_global(scope, global, "_mirrorSelectLabel", &[p.into()]);
+        bump_select_epoch(scope, global);
     }
 }
 
@@ -347,6 +356,7 @@ pub(crate) fn select_ask_for_reset(
         }
     }
     let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
+    bump_select_epoch(scope, global);
 }
 
 pub(crate) fn sync_select_multiple_removed(
@@ -360,7 +370,112 @@ pub(crate) fn sync_select_multiple_removed(
     if ln != "select" {
         return;
     }
+    // HTML §4.10.7: when `multiple` is removed, if multiple options were
+    // selected, keep the FIRST selected option in tree order and deselect the rest.
+    let opts = eval_select_options(scope, el);
+    let sel: Vec<Local<v8::Object>> = opts
+        .iter()
+        .copied()
+        .filter(|&o| option_raw_selected(scope, o))
+        .collect();
+    if sel.len() > 1 {
+        let fl = v8::Boolean::new(scope, false);
+        set_prop(scope, el, "_selEmpty", fl.into());
+        let sk = v8_str(scope, "_selected");
+        let ops = ops_obj(scope, global);
+        for &o in &sel[1..] {
+            let _ = call_global(scope, global, "__def", &[o.into(), sk.into(), fl.into()]);
+            if let (Some(op), Some(nid)) = (ops, get_prop(scope, o, "_nid")) {
+                let _ = call_method(scope, op, "op_set_live_checked", &[nid, fl.into()]);
+            }
+        }
+        let _ = call_global(scope, global, "_mirrorSelectLabel", &[el.into()]);
+        bump_select_epoch(scope, global);
+        return;
+    }
     select_ask_for_reset(scope, global, el);
+}
+
+/// Fast-path DOM mutation hook called after `appendChild`/`insertBefore`/
+/// `removeChild`/`replaceChild` on `parent`: if `parent` is a `<select>` or an
+/// `<optgroup>` inside a `<select>`, apply HTML §4.10.7 reset semantics.
+pub(crate) fn maybe_ask_select_reset(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    inserted_node: Option<Local<'_, v8::Object>>,
+) {
+    // Fast prototype gate: avoid invoking the `localName` getter / `_OPS` bridge
+    // on every ordinary `appendChild`/`removeChild` (keeps leaf-mutation perf flat).
+    let pk = v8::String::new_from_one_byte(scope, b"prototype", v8::NewStringType::Internalized)
+        .unwrap();
+    let sel_proto =
+        v8::String::new_from_one_byte(scope, b"HTMLSelectElement", v8::NewStringType::Internalized)
+            .and_then(|k| global.get(scope, k.into()))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|c| c.get(scope, pk.into()))
+            .filter(|v| v.is_object());
+    let og_proto = v8::String::new_from_one_byte(
+        scope,
+        b"HTMLOptGroupElement",
+        v8::NewStringType::Internalized,
+    )
+    .and_then(|k| global.get(scope, k.into()))
+    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    .and_then(|c| c.get(scope, pk.into()))
+    .filter(|v| v.is_object());
+    let is_select =
+        sel_proto.is_some_and(|p| super::domcore_node_d2::has_proto_fast(scope, parent, p));
+    let is_optgroup = !is_select
+        && og_proto.is_some_and(|p| super::domcore_node_d2::has_proto_fast(scope, parent, p));
+    if !is_select && !is_optgroup {
+        return;
+    }
+    let select_el = if is_select {
+        parent
+    } else {
+        let Some(p) = get_prop(scope, parent, "parentNode")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return;
+        };
+        if sel_proto.is_some_and(|sp| super::domcore_node_d2::has_proto_fast(scope, p, sp)) {
+            p
+        } else {
+            return;
+        }
+    };
+    if let Some(ins) = inserted_node {
+        let iln = get_prop(scope, ins, "localName")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if iln == "option" && option_raw_selected(scope, ins) {
+            let mk = v8_str(scope, "multiple");
+            let mult = call_method(scope, select_el, "hasAttribute", &[mk.into()])
+                .is_some_and(|v| v.boolean_value(scope));
+            if !mult {
+                let fl = v8::Boolean::new(scope, false);
+                let sk = v8_str(scope, "_selected");
+                let ops = ops_obj(scope, global);
+                for o in eval_select_options(scope, select_el) {
+                    if !o.strict_equals(ins.into()) {
+                        let _ =
+                            call_global(scope, global, "__def", &[o.into(), sk.into(), fl.into()]);
+                        if let (Some(op), Some(nid)) = (ops, get_prop(scope, o, "_nid")) {
+                            let _ =
+                                call_method(scope, op, "op_set_live_checked", &[nid, fl.into()]);
+                        }
+                    }
+                }
+                set_prop(scope, select_el, "_selEmpty", fl.into());
+                let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
+                bump_select_epoch(scope, global);
+                return;
+            }
+        }
+    }
+    select_ask_for_reset(scope, global, select_el);
 }
 
 fn sync_select_after_add(
@@ -595,6 +710,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             let emp_v = v8::Boolean::new(scope, !matched);
             set_prop(scope, this, "_selEmpty", emp_v.into());
             let _ = call_global(scope, global, "_mirrorSelectLabel", &[this.into()]);
+            bump_select_epoch(scope, global);
         }
         4 => {
             if let Some(cached) =
@@ -634,37 +750,28 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 return;
             };
             let wanted = wanted_js.to_rust_string_lossy(scope);
-            let ok = v8_str(scope, "option");
+            let opts = eval_select_options(scope, this);
+            let ops = ops_obj(scope, global);
+            let sk = v8_str(scope, "_selected");
             let mut matched = false;
-            if let Some(opts) = call_method(scope, this, "querySelectorAll", &[ok.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, opts, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                let vk = v8_str(scope, "value");
-                for i in 0..len {
-                    if let Some(opt) = opts
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let opt_val = call_method(scope, opt, "getAttribute", &[vk.into()])
-                            .filter(|v| !v.is_null())
-                            .or_else(|| get_prop(scope, opt, "textContent"))
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        let sel = !matched && opt_val == wanted;
-                        if sel {
-                            matched = true;
-                        }
-                        let eq = v8::Boolean::new(scope, sel);
-                        set_prop(scope, opt, "selected", eq.into());
-                    }
+            for opt in opts {
+                let opt_val = get_prop(scope, opt, "value")
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let sel = !matched && opt_val == wanted;
+                if sel {
+                    matched = true;
+                }
+                let bv = v8::Boolean::new(scope, sel);
+                let _ = call_global(scope, global, "__def", &[opt.into(), sk.into(), bv.into()]);
+                if let (Some(o), Some(nid)) = (ops, get_prop(scope, opt, "_nid")) {
+                    let _ = call_method(scope, o, "op_set_live_checked", &[nid, bv.into()]);
                 }
             }
             let emp_v = v8::Boolean::new(scope, !matched);
             set_prop(scope, this, "_selEmpty", emp_v.into());
             let _ = call_global(scope, global, "_mirrorSelectLabel", &[this.into()]);
+            bump_select_epoch(scope, global);
         }
         7 => {
             let txt = option_text_content(scope, this);
@@ -692,12 +799,10 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
             let _ = call_method(scope, this, "setAttribute", &[vk.into(), sv.into()]);
         }
         11 => {
-            if option_raw_selected(scope, this) {
-                rv.set_bool(true);
-                return;
-            }
-            // HTML §4.10.10: if inside a single-select with display size <= 1
-            // and no option is explicitly selected, the first non-disabled option is selected.
+            // HTML §4.10.10: when inside a `<select>`, selectedness obeys the
+            // select's single/multiple rules (duplicate `<option selected>` in a
+            // single-select only selects the winning option; display size <= 1
+            // defaults to the first enabled option when none explicitly selected).
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
             let sel_parent = ops_obj(scope, global)
                 .and_then(|o| {
@@ -713,12 +818,10 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                 .and_then(|p| Local::<v8::Object>::try_from(p).ok());
             if let Some(p) = sel_parent {
                 let sel = eval_select_selected_options(scope, p);
-                if sel.iter().any(|&o| o.strict_equals(this.into())) {
-                    rv.set_bool(true);
-                    return;
-                }
+                rv.set_bool(sel.iter().any(|&o| o.strict_equals(this.into())));
+                return;
             }
-            rv.set_bool(false);
+            rv.set_bool(option_raw_selected(scope, this));
         }
         12 => {
             let v = args.get(0).boolean_value(scope);
@@ -786,6 +889,7 @@ pub(super) unsafe extern "C" fn cb_select_opt_acc(info: *const FunctionCallbackI
                     let fl = v8::Boolean::new(scope, false);
                     set_prop(scope, p, "_selEmpty", fl.into());
                     let _ = call_global(scope, global, "_mirrorSelectLabel", &[p.into()]);
+                    bump_select_epoch(scope, global);
                 } else {
                     select_ask_for_reset(scope, global, p);
                 }

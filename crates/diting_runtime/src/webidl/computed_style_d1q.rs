@@ -303,10 +303,24 @@ fn refresh_rendered(
         return;
     };
     let nid = nid_v.int32_value(scope).unwrap_or(0);
+    let vp_suffix = get_prop(scope, el_o, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .filter(|d| get_prop(scope, *d, "_iframeEl").is_some_and(|v| v.is_object()))
+        .and_then(|_| call_global(scope, global, "_ditingIframeViewport", &[el]))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|ivp| get_prop(scope, ivp, "arg"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    let arg2_str = match (pseudo_name, vp_suffix) {
+        (Some(p), Some(vp)) => format!("{p}|vp={vp}"),
+        (None, Some(vp)) => format!("|vp={vp}"),
+        (Some(p), None) => p.to_string(),
+        (None, None) => String::new(),
+    };
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "computed_style");
     let ns = v8_str(tc, &nid.to_string());
-    let ps = v8_str(tc, pseudo_name.unwrap_or(""));
+    let ps = v8_str(tc, &arg2_str);
     if let Some(raw_s) = call_global(tc, global, "_domRaw", &[cmd.into(), ns.into(), ps.into()])
         .and_then(|v| Local::<v8::String>::try_from(v).ok())
     {
@@ -431,6 +445,43 @@ pub(super) unsafe extern "C" fn cb_cs_lookup_fn(info: *const FunctionCallbackInf
 
 // `ctx` Array layout: [0: el, 1: target(style), 2: pseudoName_or_null, 3: snapshot, 4: lookup_fn]
 pub(super) fn lookup_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+    raw_prop: &str,
+) -> String {
+    let base = lookup_prop_base(scope, global, ctx, raw_prop);
+    if is_empty_computed_style(scope, ctx) {
+        return base;
+    }
+    let el = ctx
+        .get_index(scope, 0)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let pseudo_opt = ctx
+        .get_index(scope, 2)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    if let Some(snapshot) = ctx
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let kebab = prop_to_kebab(raw_prop);
+        if let Some(anim_v) = super::anim_interp_d2::flush_and_sample(
+            scope,
+            global,
+            el,
+            pseudo_opt.as_deref(),
+            &kebab,
+            &base,
+            snapshot,
+        ) {
+            return anim_v;
+        }
+    }
+    base
+}
+
+fn lookup_prop_base(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     ctx: Local<'_, v8::Array>,

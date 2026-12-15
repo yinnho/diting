@@ -614,6 +614,9 @@ pub(super) fn apply_local_xhr(
     set_prop(scope, extra, "encodedBodySize", lv.into());
     set_prop(scope, extra, "decodedBodySize", lv.into());
     set_prop(scope, extra, "transferSize", z.into());
+    if let Some(iurl) = get_prop(scope, bag, "_initiatorUrl").filter(|v| v.is_string()) {
+        set_prop(scope, extra, "initiatorUrl", iurl);
+    }
     let _ = call_global(
         scope,
         global,
@@ -656,8 +659,9 @@ pub(super) fn apply_local_xhr(
     set_prop(scope, bag, "sent", f.into());
     if is_async {
         set_ready_state(scope, global, xhr, 4);
-        fire_xhr_event(scope, global, xhr, "load");
-        fire_xhr_event(scope, global, xhr, "loadend");
+        fire_xhr_progress_event(scope, global, xhr, "progress", blen, blen, true);
+        fire_xhr_progress_event(scope, global, xhr, "load", blen, blen, true);
+        fire_xhr_progress_event(scope, global, xhr, "loadend", blen, blen, true);
     } else {
         set_ready_state(scope, global, xhr, 4);
         fire_xhr_progress_event(scope, global, xhr, "load", blen, blen, true);
@@ -740,17 +744,19 @@ pub(super) fn send_sync_xhr(
         v8::tc_scope!(let tc, scope);
         let hdrs = v8::Object::new(tc);
         let mut body_str = String::new();
-        let mut body_default_ct: Option<&'static str> = None;
-        let mut blob_bail = false;
+        let mut body_default_ct: Option<String> = None;
+        let mut is_utf8_body = false;
         if !ignore_body && !body.is_null_or_undefined() {
             if let Some((doc_s, doc_ct)) =
                 super::xhr_helpers_d1n::serialize_xhr_document(tc, global, body)
             {
                 body_str = doc_s;
-                body_default_ct = Some(doc_ct);
+                body_default_ct = Some(doc_ct.to_string());
+                is_utf8_body = true;
             } else if body.is_string() {
                 body_str = body.to_rust_string_lossy(tc);
-                body_default_ct = Some("text/plain;charset=UTF-8");
+                body_default_ct = Some("text/plain;charset=UTF-8".to_string());
+                is_utf8_body = true;
             } else if body.is_array_buffer() {
                 if let Some(u8a) = get_prop(tc, global, "Uint8Array")
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -782,32 +788,62 @@ pub(super) fn send_sync_xhr(
                         }
                     }
                 }
-            } else if Local::<v8::Object>::try_from(body).ok().is_some_and(|bo| {
-                get_prop(tc, global, "Blob")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .is_some_and(|bc| bo.instance_of(tc, bc).unwrap_or(false))
-            }) {
-                if let Some(con) = get_prop(tc, global, "console")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let msg = v8_str(tc, "Synchronous XHR does not support Blob bodies");
-                    let _ = call_method(tc, con, "warn", &[msg.into()]);
+            } else if super::value_families::is_instance_of_global(tc, global, body, "Blob") {
+                if let Ok(bo) = Local::<v8::Object>::try_from(body) {
+                    if let Some(bv) = get_prop(tc, bo, "_bytes") {
+                        if let Some(b64) = call_global(tc, global, "_bytesToBase64", &[bv]) {
+                            body_str = b64.to_rust_string_lossy(tc);
+                            let one = v8_str(tc, "1");
+                            set_prop(tc, hdrs, "__diting_body_b64", one.into());
+                        }
+                    }
+                    if let Some(bt) = get_prop(tc, bo, "type")
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(tc))
+                        .filter(|s| !s.is_empty())
+                    {
+                        body_default_ct = Some(bt);
+                    }
                 }
-                let z = v8::Integer::new(tc, 0);
-                let emp = v8_str(tc, "");
-                let s4 = v8::Integer::new(tc, 4);
-                set_prop(tc, xs, "status", z.into());
-                set_prop(tc, xs, "responseText", emp.into());
-                set_prop(tc, xs, "response", emp.into());
-                set_prop(tc, xs, "readyState", s4.into());
-                blob_bail = true;
+            } else if super::value_families::is_instance_of_global(tc, global, body, "FormData") {
+                let base_boundary = format!(
+                    "----ditingFormBoundary{:x}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(1)
+                );
+                let (raw, boundary) = super::fetch_helpers_d1j::serialize_formdata_multipart(
+                    tc,
+                    body,
+                    &base_boundary,
+                );
+                let u8a = super::fetch_helpers_d1j::vec_to_u8_array(tc, &raw);
+                if let Some(b64) = call_global(tc, global, "_bytesToBase64", &[u8a.into()]) {
+                    body_str = b64.to_rust_string_lossy(tc);
+                    let one = v8_str(tc, "1");
+                    set_prop(tc, hdrs, "__diting_body_b64", one.into());
+                }
+                body_default_ct = Some(format!("multipart/form-data; boundary={boundary}"));
+            } else if super::value_families::is_instance_of_global(
+                tc,
+                global,
+                body,
+                "URLSearchParams",
+            ) {
+                if let Ok(uo) = Local::<v8::Object>::try_from(body) {
+                    if let Some(s) = call_method(tc, uo, "toString", &[]) {
+                        body_str = s.to_rust_string_lossy(tc);
+                    }
+                }
+                body_default_ct =
+                    Some("application/x-www-form-urlencoded;charset=UTF-8".to_string());
+                is_utf8_body = true;
             } else {
                 body_str = body.to_rust_string_lossy(tc);
-                body_default_ct = Some("text/plain;charset=UTF-8");
+                body_default_ct = Some("text/plain;charset=UTF-8".to_string());
+                is_utf8_body = true;
             }
-        }
-        if blob_bail {
-            return;
         }
         let mut has_ct = false;
         if let Some(req_hdrs) =
@@ -820,12 +856,18 @@ pub(super) fn send_sync_xhr(
                         if ks.len() >= 9 && ks[..9].eq_ignore_ascii_case("__diting_") {
                             continue;
                         }
-                        if ks.eq_ignore_ascii_case("content-type") {
+                        let is_ct = ks.eq_ignore_ascii_case("content-type");
+                        if is_ct {
                             has_ct = true;
                         }
                         if let Some(v) = req_hdrs.get(tc, k) {
                             let vs = v.to_rust_string_lossy(tc);
-                            let sv = v8_str(tc, &vs);
+                            let out_vs = if is_ct && is_utf8_body {
+                                super::xhr_resp_d1n::rewrite_xhr_content_type_utf8(&vs)
+                            } else {
+                                vs
+                            };
+                            let sv = v8_str(tc, &out_vs);
                             let _ = hdrs.set(tc, k, sv.into());
                         }
                     }
@@ -833,7 +875,7 @@ pub(super) fn send_sync_xhr(
             }
         }
         if !has_ct {
-            if let Some(def_ct) = body_default_ct {
+            if let Some(def_ct) = body_default_ct.as_deref() {
                 let ct = v8_str(tc, def_ct);
                 set_prop(tc, hdrs, "Content-Type", ct.into());
             }
@@ -880,11 +922,21 @@ pub(super) fn send_sync_xhr(
         if let Some(p) = parsed.filter(|_| !tc.has_caught()) {
             let t0v = v8::Number::new(tc, rt_t0);
             let init_v = v8_str(tc, "xmlhttprequest");
+            let sync_extra = v8::Object::new(tc);
+            if let Some(iurl) = get_prop(tc, bag, "_initiatorUrl").filter(|v| v.is_string()) {
+                set_prop(tc, sync_extra, "initiatorUrl", iurl);
+            }
             let _ = call_global(
                 tc,
                 global,
                 "__recordFetchTiming",
-                &[t0v.into(), uv.into(), init_v.into(), p.into()],
+                &[
+                    t0v.into(),
+                    uv.into(),
+                    init_v.into(),
+                    p.into(),
+                    sync_extra.into(),
+                ],
             );
             let rurl = get_prop(tc, p, "final_url")
                 .filter(|v| v.boolean_value(tc))
@@ -1075,14 +1127,14 @@ pub(super) fn abort_xhr_controller(scope: &mut v8::PinScope<'_, '_>, bag: Local<
 }
 
 /// Prepare an async XHR body for `xhr.upload` progress events.
-/// Returns `(effective_body_val, optional_multipart_content_type, total_bytes)`.
+/// Returns `(effective_body_val, optional_default_content_type, total_bytes, is_utf8_body)`.
 pub(super) fn prepare_xhr_upload_body<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     body: Local<'s, v8::Value>,
-) -> (Local<'s, v8::Value>, Option<String>, Option<usize>) {
+) -> (Local<'s, v8::Value>, Option<String>, Option<usize>, bool) {
     if body.is_null_or_undefined() {
-        return (v8::undefined(scope).into(), None, None);
+        return (v8::undefined(scope).into(), None, None, false);
     }
     if let Some((doc_s, doc_ct)) =
         super::xhr_helpers_d1n::serialize_xhr_document(scope, global, body)
@@ -1092,16 +1144,22 @@ pub(super) fn prepare_xhr_upload_body<'s>(
             v8_str(scope, &doc_s).into(),
             Some(doc_ct.to_string()),
             Some(len),
+            true,
         );
     }
     if body.is_string() {
         let s = body.to_rust_string_lossy(scope);
         let len = s.len();
-        return (v8_str(scope, &s).into(), None, Some(len));
+        return (
+            v8_str(scope, &s).into(),
+            Some("text/plain;charset=UTF-8".to_string()),
+            Some(len),
+            true,
+        );
     }
     if body.is_array_buffer() || body.is_array_buffer_view() {
         let len = super::fetch_helpers_d1j::read_bytes_from_val(scope, body).len();
-        return (body, None, Some(len));
+        return (body, None, Some(len), false);
     }
     let is_fd = get_prop(scope, global, "FormData")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1121,7 +1179,7 @@ pub(super) fn prepare_xhr_upload_body<'s>(
         let total = raw.len();
         let u8a = super::fetch_helpers_d1j::vec_to_u8_array(scope, &raw);
         let ct = format!("multipart/form-data; boundary={boundary}");
-        return (u8a.into(), Some(ct), Some(total));
+        return (u8a.into(), Some(ct), Some(total), false);
     }
     let is_blob = get_prop(scope, global, "Blob")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1129,12 +1187,17 @@ pub(super) fn prepare_xhr_upload_body<'s>(
             c.is_function() && super::event_hooks_d1j::is_instance_of_ctor(scope, body, c)
         });
     if is_blob {
-        let len = Local::<v8::Object>::try_from(body)
-            .ok()
+        let bo_opt = Local::<v8::Object>::try_from(body).ok();
+        let len = bo_opt
             .and_then(|bo| get_prop(scope, bo, "size"))
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0) as usize;
-        return (body, None, Some(len));
+        let btype = bo_opt
+            .and_then(|bo| get_prop(scope, bo, "type"))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty());
+        return (body, btype, Some(len), false);
     }
     let is_usp = get_prop(scope, global, "URLSearchParams")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1147,10 +1210,20 @@ pub(super) fn prepare_xhr_upload_body<'s>(
             .and_then(|uo| call_method(scope, uo, "toString", &[]))
             .map(|v| v.to_rust_string_lossy(scope).len())
             .unwrap_or(0);
-        return (body, None, Some(len));
+        return (
+            body,
+            Some("application/x-www-form-urlencoded;charset=UTF-8".to_string()),
+            Some(len),
+            true,
+        );
     }
     let len = body.to_rust_string_lossy(scope).len();
-    (body, None, Some(len))
+    (
+        body,
+        Some("text/plain;charset=UTF-8".to_string()),
+        Some(len),
+        true,
+    )
 }
 
 /// Dispatch `xhr.upload` `loadstart`, `progress`, `load`, `loadend` events.
@@ -1189,28 +1262,38 @@ pub(super) fn dispatch_xhr_upload_events(
 pub(super) fn clone_headers_with_ct<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     hdrs: Local<'_, v8::Object>,
-    multipart_ct: Option<&str>,
+    default_ct: Option<&str>,
+    rewrite_utf8: bool,
 ) -> Local<'s, v8::Object> {
     let out = v8::Object::new(scope);
     let mut has_ct = false;
     if let Some(keys) = hdrs.get_own_property_names(scope, Default::default()) {
         for i in 0..keys.length() {
             if let Some(k) = keys.get_index(scope, i) {
-                if k.to_rust_string_lossy(scope)
-                    .eq_ignore_ascii_case("content-type")
-                {
+                let is_ct = k
+                    .to_rust_string_lossy(scope)
+                    .eq_ignore_ascii_case("content-type");
+                if is_ct {
                     has_ct = true;
                 }
                 if let Some(v) = hdrs.get(scope, k) {
-                    let _ = out.set(scope, k, v);
+                    if is_ct && rewrite_utf8 {
+                        let rw = super::xhr_resp_d1n::rewrite_xhr_content_type_utf8(
+                            &v.to_rust_string_lossy(scope),
+                        );
+                        let sv = v8_str(scope, &rw);
+                        let _ = out.set(scope, k, sv.into());
+                    } else {
+                        let _ = out.set(scope, k, v);
+                    }
                 }
             }
         }
     }
     if !has_ct {
-        if let Some(ct) = multipart_ct {
+        if let Some(ct) = default_ct {
             let ctv = v8_str(scope, ct);
-            set_prop(scope, out, "content-type", ctv.into());
+            set_prop(scope, out, "Content-Type", ctv.into());
         }
     }
     out
@@ -1263,7 +1346,7 @@ pub(super) fn format_all_response_headers(
             }
         }
     }
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs.sort_by_key(|a| a.0.to_ascii_uppercase());
     let mut s = String::new();
     for (k, v) in pairs {
         s.push_str(&k);
@@ -1350,16 +1433,12 @@ fn make_xhr_response_blob<'s>(
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .filter(|s| !s.trim().is_empty());
-    let eff_ct = override_mime.as_deref().unwrap_or(content_type).trim();
-    if eff_ct.is_empty() {
-        ctor.new_instance(scope, &[arr.into()]).map(Into::into)
-    } else {
-        let opts = v8::Object::new(scope);
-        let tv = v8_str(scope, eff_ct);
-        set_prop(scope, opts, "type", tv.into());
-        ctor.new_instance(scope, &[arr.into(), opts.into()])
-            .map(Into::into)
-    }
+    let eff_ct = super::xhr_resp_d1n::resolve_xhr_blob_mime(override_mime.as_deref(), content_type);
+    let opts = v8::Object::new(scope);
+    let tv = v8_str(scope, &eff_ct);
+    set_prop(scope, opts, "type", tv.into());
+    ctor.new_instance(scope, &[arr.into(), opts.into()])
+        .map(Into::into)
 }
 
 pub(super) fn extract_charset(ct: &str) -> String {

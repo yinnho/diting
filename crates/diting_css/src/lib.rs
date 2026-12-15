@@ -52,7 +52,7 @@ mod text_align;
 mod transform;
 mod transition;
 mod ua;
-pub use anim_sample::sample_css_animation;
+pub use anim_sample::{sample_css_animation, sample_css_animation_with_ctx};
 pub use animation::{KeyframeStop, Keyframes, KeyframesMap};
 pub use apply_decl::{apply_declarations, apply_declarations_with, scale_computed_px};
 #[cfg(test)]
@@ -108,9 +108,11 @@ pub use style_kw::{
 pub use supports::supports_declaration;
 pub use supports_cond::supports_condition_applies;
 pub use text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
-pub use transform::{parse_transform, parse_transform_with_fonts, parse_transform_with_vp};
+pub use transform::{
+    parse_transform, parse_transform_3d_mat4, parse_transform_with_fonts, parse_transform_with_vp,
+};
 pub use transition::{
-    parse_easing_token, sample_css_transitions, AnimationSpec, CssTransition, Easing,
+    parse_easing_token, sample_css_transitions, AnimationSpec, CssTransition, Easing, StepPos,
     TransitionSpec, TransitionValue,
 };
 pub use ua::{

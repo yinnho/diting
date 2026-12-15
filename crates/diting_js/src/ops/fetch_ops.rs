@@ -87,6 +87,7 @@ pub(super) struct FetchRequestInit {
     pub(super) intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
     pub(super) cache_disabled: bool,
     pub(super) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
+    pub(super) http_cache: std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>,
 }
 
 /// Shared front half of op_fetch_url and op_fetch_url_sync: the SSRF gate,
@@ -216,6 +217,7 @@ pub(super) fn gather_fetch_parts(
             },
             cache_disabled: gs.cache_disabled.get(),
             preflight_cache: Arc::clone(&gs.preflight_cache),
+            http_cache: Arc::clone(&gs.http_cache),
         };
         (init, blocked_pattern)
     };
@@ -506,7 +508,13 @@ pub(crate) async fn op_fetch_url_body(
         "" => "follow".to_string(),
         other => other.to_string(),
     };
-    let mut allow_stream = referrer_segs.next() == Some("stream");
+    let stream_seg = referrer_segs.next().unwrap_or("");
+    let mut allow_stream = matches!(stream_seg, "stream" | "stream_sig");
+    let has_explicit_signal = stream_seg == "stream_sig";
+    let cache_mode = match referrer_segs.next().unwrap_or("default") {
+        "" => "default".to_string(),
+        other => other.to_string(),
+    };
     // "" = the caller carried no explicit policy (fetch init unset, loaders,
     // XHR): fall back to the document's own policy (Referrer-Policy header or
     // <meta name=referrer>), else fetch_referer applies the spec default.
@@ -550,6 +558,7 @@ pub(crate) async fn op_fetch_url_body(
         intercept_tx,
         cache_disabled,
         preflight_cache,
+        http_cache,
     } = init;
 
     let mut url = url;
@@ -750,6 +759,8 @@ pub(crate) async fn op_fetch_url_body(
         // not by which response landed first.
         started_unix,
         allow_stream,
+        has_explicit_signal,
+        cache_mode,
         live_stream: None,
         intercept_tx,
         intercept_row_id: intercept_row_id.clone(),
@@ -759,6 +770,7 @@ pub(crate) async fn op_fetch_url_body(
         hop_headers_replaced,
         cache_disabled,
         preflight_cache,
+        http_cache,
         force_preflight,
     };
 
@@ -1053,6 +1065,7 @@ pub(super) fn op_fetch_url_sync(
         intercept_tx,
         cache_disabled,
         preflight_cache,
+        http_cache,
     } = init;
     let body_bytes = if body_is_base64 {
         BASE64.decode(&body).unwrap_or_default()
@@ -1129,6 +1142,8 @@ pub(super) fn op_fetch_url_sync(
         // not by which response landed first.
         started_unix,
         allow_stream: false,
+        has_explicit_signal: false,
+        cache_mode: "default".to_string(),
         live_stream: None,
         intercept_tx: intercept_tx.clone(),
         intercept_row_id: intercept_row_id.clone(),
@@ -1138,6 +1153,7 @@ pub(super) fn op_fetch_url_sync(
         hop_headers_replaced: false,
         cache_disabled,
         preflight_cache,
+        http_cache,
         force_preflight,
     };
 

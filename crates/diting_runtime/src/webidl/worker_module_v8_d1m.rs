@@ -475,19 +475,19 @@ pub(crate) fn try_worker_dynamic_import<'s>(
         })
     };
 
-    // Enforce worker response CSP (`script-src-elem`) on dynamic import BEFORE
-    // returning cached modules or issuing network fetches.
+    // Enforce worker response CSP (`script-src-elem` or `connect-src` for JSON)
+    // on dynamic import BEFORE returning cached modules or issuing network fetches.
+    let dyn_csp_kind = if mod_type == RequestedModuleType::Json {
+        "connect"
+    } else {
+        "script-elem"
+    };
     let csp_allowed = {
         v8::scope!(let hs, scope);
         let main_ctx = Local::new(hs, &main_ctx_g);
         let mscope = &mut v8::ContextScope::new(hs, main_ctx);
         let owner_obj = Local::new(mscope, &owner_g);
-        super::worker_csp_d1m::check_worker_csp_rust(
-            mscope,
-            owner_obj,
-            "script-elem",
-            &resolved_url,
-        )
+        super::worker_csp_d1m::check_worker_csp_rust(mscope, owner_obj, dyn_csp_kind, &resolved_url)
     };
     if !csp_allowed {
         let msg = v8_str(
@@ -518,6 +518,15 @@ pub(crate) fn try_worker_dynamic_import<'s>(
         }
     }
 
+    // Synchronously snapshot blob: URL bytes/MIME before async module graph load
+    // so an immediate `URL.revokeObjectURL(url)` does not break `import(url)`.
+    let blob_snap = if resolved_url.to_ascii_lowercase().starts_with("blob:") {
+        let wg = scope.get_current_context().global(scope);
+        snapshot_blob_url_sync(scope, wg, &resolved_url)
+    } else {
+        None
+    };
+
     let resolver_id = {
         let mut borrow = reg.borrow_mut();
         let Some(realm) = borrow.realms.get_mut(&realm_id) else {
@@ -536,6 +545,13 @@ pub(crate) fn try_worker_dynamic_import<'s>(
         let main_ctx = Local::new(hs, main_ctx_g);
         let mscope = &mut v8::ContextScope::new(hs, main_ctx);
         let main_global = Local::new(mscope, main_global_g);
+        let snap = blob_snap.or_else(|| {
+            if resolved_url.to_ascii_lowercase().starts_with("blob:") {
+                snapshot_blob_url_sync(mscope, main_global, &resolved_url)
+            } else {
+                None
+            }
+        });
         let graph_p = ensure_module_graph_opts(
             mscope,
             main_global,
@@ -544,6 +560,7 @@ pub(crate) fn try_worker_dynamic_import<'s>(
             &resolved_url,
             mod_type,
             true,
+            snap,
         );
         if let Some(po) = graph_p.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
             let dctx = v8::Array::new(mscope, 4);
@@ -722,6 +739,59 @@ fn make_global_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) -> v8::Glob
     v8::Global::new(scope, err)
 }
 
+fn snapshot_blob_url_sync(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    blob_url: &str,
+) -> Option<(Vec<u8>, Option<String>)> {
+    let (caller_origin, caller_part) = super::worker_d1m::context_partition_key(scope, global);
+    if let Some(e) = crate::worker_bridge::blob_registry_get_for_context(
+        scope,
+        blob_url,
+        &caller_origin,
+        &caller_part,
+    ) {
+        return Some((e.bytes.to_vec(), Some(e.mime)));
+    }
+    let bo = get_prop(scope, global, "__blobObjs")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|m| get_prop(scope, m, blob_url))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let mime = get_prop(scope, bo, "type")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    let bv = get_prop(scope, bo, "_bytes")?;
+    let view = Local::<v8::ArrayBufferView>::try_from(bv).ok()?;
+    let mut raw = vec![0u8; view.byte_length()];
+    view.copy_contents(&mut raw);
+    Some((raw, mime))
+}
+
+fn check_doc_worker_mod_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    csp_kind: &str,
+    url: &str,
+) -> bool {
+    let Some(ops) =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return true;
+    };
+    let kv = v8_str(scope, csp_kind);
+    let uv = v8_str(scope, url);
+    let emp = v8_str(scope, "");
+    let allowed = call_method(
+        scope,
+        ops,
+        "op_csp_allows_url",
+        &[kv.into(), uv.into(), emp.into()],
+    )
+    .is_none_or(|v| v.boolean_value(scope));
+    super::csp_report_d2::flush_csp_violations(scope, global);
+    allowed
+}
+
 pub(super) fn load_children_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -729,13 +799,26 @@ pub(super) fn load_children_promise<'s>(
     realm_id: u64,
     requests: &[(String, RequestedModuleType, String)],
 ) -> Option<Local<'s, v8::Value>> {
+    load_children_promise_opts(scope, global, reg, realm_id, requests, false)
+}
+
+pub(super) fn load_children_promise_opts<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    reg: &WorkerModuleSlot,
+    realm_id: u64,
+    requests: &[(String, RequestedModuleType, String)],
+    is_dynamic: bool,
+) -> Option<Local<'s, v8::Value>> {
     if requests.is_empty() {
         let u = v8::undefined(scope);
         return promise_resolve(scope, global, u.into());
     }
     let arr = v8::Array::new(scope, requests.len() as i32);
     for (i, (_, dep_type, dep_url)) in requests.iter().enumerate() {
-        let dp = ensure_module_graph(scope, global, reg, realm_id, dep_url, *dep_type)?;
+        let dp = ensure_module_graph_opts(
+            scope, global, reg, realm_id, dep_url, *dep_type, is_dynamic, None,
+        )?;
         arr.set_index(scope, i as u32, dp);
     }
     let pc =
@@ -743,17 +826,7 @@ pub(super) fn load_children_promise<'s>(
     call_method(scope, pc, "all", &[arr.into()])
 }
 
-fn ensure_module_graph<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    reg: &WorkerModuleSlot,
-    realm_id: u64,
-    req_url: &str,
-    mod_type: RequestedModuleType,
-) -> Option<Local<'s, v8::Value>> {
-    ensure_module_graph_opts(scope, global, reg, realm_id, req_url, mod_type, false)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn ensure_module_graph_opts<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -762,6 +835,7 @@ fn ensure_module_graph_opts<'s>(
     req_url: &str,
     mod_type: RequestedModuleType,
     is_dynamic: bool,
+    blob_snap: Option<(Vec<u8>, Option<String>)>,
 ) -> Option<Local<'s, v8::Value>> {
     let (already_loaded, existing_in_flight, creds, root_url, ref_pol) = {
         let borrow = reg.borrow();
@@ -787,8 +861,20 @@ fn ensure_module_graph_opts<'s>(
         return Some(Local::new(scope, p_g).into());
     }
 
+    let doc_csp_kind = if mod_type == RequestedModuleType::Json {
+        "connect"
+    } else {
+        "worker"
+    };
     let lower = req_url.to_ascii_lowercase();
     if lower.starts_with("data:") {
+        if !is_dynamic && !check_doc_worker_mod_csp(scope, global, doc_csp_kind, req_url) {
+            let msg = v8_str(
+                scope,
+                "Refused to load worker script because it violates Content Security Policy.",
+            );
+            return promise_reject(scope, global, v8::Exception::type_error(scope, msg));
+        }
         let dmime = extract_data_url_mime(req_url);
         let mime_ok = match mod_type {
             RequestedModuleType::JavaScript => !dmime.is_empty() && is_worker_js_mime(&dmime),
@@ -815,7 +901,9 @@ fn ensure_module_graph_opts<'s>(
         return match compile_and_register_module(
             scope, reg, realm_id, req_url, req_url, mod_type, &code,
         ) {
-            Ok((_, reqs)) => load_children_promise(scope, global, reg, realm_id, &reqs),
+            Ok((_, reqs)) => {
+                load_children_promise_opts(scope, global, reg, realm_id, &reqs, is_dynamic)
+            }
             Err((ex_g, _)) => {
                 let ex = Local::new(scope, ex_g);
                 promise_reject(scope, global, ex)
@@ -824,49 +912,27 @@ fn ensure_module_graph_opts<'s>(
     }
 
     if lower.starts_with("blob:") {
-        let (caller_origin, caller_part) = super::worker_d1m::context_partition_key(scope, global);
-        let entry_opt = crate::worker_bridge::blob_registry_get_for_context(
-            scope,
-            req_url,
-            &caller_origin,
-            &caller_part,
-        );
-        let mime_opt = entry_opt.as_ref().map(|e| e.mime.clone()).or_else(|| {
-            get_prop(scope, global, "__blobObjs")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|bo| get_prop(scope, bo, req_url))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|b| get_prop(scope, b, "type"))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
+        if !is_dynamic && !check_doc_worker_mod_csp(scope, global, doc_csp_kind, req_url) {
+            let msg = v8_str(
+                scope,
+                "Refused to load worker script because it violates Content Security Policy.",
+            );
+            return promise_reject(scope, global, v8::Exception::type_error(scope, msg));
+        }
+        let snap = blob_snap.or_else(|| snapshot_blob_url_sync(scope, global, req_url));
+        let text_opt = snap.and_then(|(bytes, mime_opt)| {
+            let mime_ok = match mod_type {
+                RequestedModuleType::JavaScript => mime_opt
+                    .as_deref()
+                    .is_none_or(|t| t.trim().is_empty() || is_worker_js_mime(t)),
+                RequestedModuleType::Json => mime_opt
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty() && is_json_mime(t)),
+                RequestedModuleType::Css => false,
+                RequestedModuleType::Text => true,
+            };
+            mime_ok.then(|| crate::modules::decode_utf8_bom_only(&bytes))
         });
-        let mime_ok = match mod_type {
-            RequestedModuleType::JavaScript => mime_opt
-                .as_deref()
-                .is_none_or(|t| t.trim().is_empty() || is_worker_js_mime(t)),
-            RequestedModuleType::Json => mime_opt
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty() && is_json_mime(t)),
-            RequestedModuleType::Css => false,
-            RequestedModuleType::Text => true,
-        };
-        let text_opt = if mime_ok {
-            entry_opt
-                .map(|e| crate::modules::decode_utf8_bom_only(&e.bytes))
-                .or_else(|| {
-                    let bo = get_prop(scope, global, "__blobObjs")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|m| get_prop(scope, m, req_url))
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-                    let bv = get_prop(scope, bo, "_bytes")?;
-                    let view = Local::<v8::ArrayBufferView>::try_from(bv).ok()?;
-                    let mut raw = vec![0u8; view.byte_length()];
-                    view.copy_contents(&mut raw);
-                    Some(crate::modules::decode_utf8_bom_only(&raw))
-                })
-        } else {
-            None
-        };
         let Some(code) = text_opt else {
             let msg = v8_str(
                 scope,
@@ -878,7 +944,9 @@ fn ensure_module_graph_opts<'s>(
         return match compile_and_register_module(
             scope, reg, realm_id, req_url, req_url, mod_type, &code,
         ) {
-            Ok((_, reqs)) => load_children_promise(scope, global, reg, realm_id, &reqs),
+            Ok((_, reqs)) => {
+                load_children_promise_opts(scope, global, reg, realm_id, &reqs, is_dynamic)
+            }
             Err((ex_g, _)) => {
                 let ex = Local::new(scope, ex_g);
                 promise_reject(scope, global, ex)
@@ -887,6 +955,9 @@ fn ensure_module_graph_opts<'s>(
     }
 
     if !lower.starts_with("http:") && !lower.starts_with("https:") {
+        if !is_dynamic {
+            let _ = check_doc_worker_mod_csp(scope, global, doc_csp_kind, req_url);
+        }
         let msg = v8_str(
             scope,
             &format!("Failed to fetch module script: unsupported URL scheme \"{req_url}\"."),
@@ -895,9 +966,83 @@ fn ensure_module_graph_opts<'s>(
         return promise_reject(scope, global, err);
     }
 
+    let uv = v8_str(scope, req_url);
+    let fbox = v8::Array::new(scope, 5);
+    let r_num = v8::Number::new(scope, realm_id as f64);
+    let mt_v = v8::Integer::new(scope, mod_type_code(mod_type));
+    let dyn_b = v8::Boolean::new(scope, is_dynamic);
+    fbox.set_index(scope, 0, r_num.into());
+    fbox.set_index(scope, 1, uv.into());
+    fbox.set_index(scope, 2, mt_v.into());
+    fbox.set_index(scope, 3, uv.into());
+    fbox.set_index(scope, 4, dyn_b.into());
+
+    // Initial static module graph of a Dedicated/Shared Module Worker checks the
+    // creator document's CSP (`worker-src` / `connect-src` for JSON) before the
+    // initial request and before every redirect hop via `op_csp_fetch_url`.
+    if !is_dynamic {
+        if let Some(ops) =
+            get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if get_prop(scope, ops, "op_csp_fetch_url").is_some_and(|v| v.is_function()) {
+                let page_origin = get_prop(scope, global, "location")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|l| get_prop(scope, l, "href"))
+                    .filter(|v| v.is_string())
+                    .and_then(|v| url::Url::parse(&v.to_rust_string_lossy(scope)).ok())
+                    .filter(|u| matches!(u.scheme(), "http" | "https"))
+                    .map(|u| u.origin().ascii_serialization())
+                    .unwrap_or_else(|| "null".to_string());
+                let hdrs_json = match mod_type {
+                    RequestedModuleType::Json => r#"{"Accept":"application/json,*/*;q=0.5"}"#,
+                    RequestedModuleType::Text => r#"{"Accept":"text/plain,*/*;q=0.5"}"#,
+                    _ => "{}",
+                };
+                let ref_pack = if !ref_pol.is_empty() {
+                    format!("{ref_pol}\0{root_url}")
+                } else {
+                    "\0about:client".to_string()
+                };
+                let ck = v8_str(scope, doc_csp_kind);
+                let cr = v8_str(scope, &creds);
+                let hj = v8_str(scope, hdrs_json);
+                let og = v8_str(scope, &page_origin);
+                let rp = v8_str(scope, &ref_pack);
+                if let Some(fp) = call_method(
+                    scope,
+                    ops,
+                    "op_csp_fetch_url",
+                    &[
+                        uv.into(),
+                        ck.into(),
+                        cr.into(),
+                        hj.into(),
+                        og.into(),
+                        rp.into(),
+                    ],
+                )
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let f_ok = mk_step_fn(scope, cb_worker_mod_step, "", 1, 4, fbox.into());
+                    let f_clean = mk_step_fn(scope, cb_worker_mod_step, "", 1, 3, fbox.into());
+                    let p = call_method(scope, fp, "then", &[f_ok.into(), f_clean.into()])?;
+                    if let Ok(p_prom) = Local::<v8::Promise>::try_from(p) {
+                        let mut borrow = reg.borrow_mut();
+                        if let Some(realm) = borrow.realms.get_mut(&realm_id) {
+                            realm.in_flight.insert(
+                                (req_url.to_string(), mod_type),
+                                v8::Global::new(scope, p_prom),
+                            );
+                        }
+                    }
+                    return Some(p);
+                }
+            }
+        }
+    }
+
     // Async HTTP(S) fetch with CORS mode, worker credentials, Referrer-Policy,
     // and opaque-origin enforcement for dynamic imports from data: workers.
-    let uv = v8_str(scope, req_url);
     let init = v8::Object::new(scope);
     let cors_s = v8_str(scope, "cors");
     let creds_s = v8_str(scope, &creds);
@@ -926,14 +1071,6 @@ fn ensure_module_graph_opts<'s>(
     }
     let fp = call_global(scope, global, "fetch", &[uv.into(), init.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-
-    let fbox = v8::Array::new(scope, 4);
-    let r_num = v8::Number::new(scope, realm_id as f64);
-    let mt_v = v8::Integer::new(scope, mod_type_code(mod_type));
-    fbox.set_index(scope, 0, r_num.into());
-    fbox.set_index(scope, 1, uv.into());
-    fbox.set_index(scope, 2, mt_v.into());
-    fbox.set_index(scope, 3, uv.into()); // slot 3 updated to effective final URL
 
     let f_chk = mk_step_fn(scope, cb_worker_mod_step, "", 1, 1, fbox.into());
     let f_comp = mk_step_fn(scope, cb_worker_mod_step, "", 1, 2, fbox.into());

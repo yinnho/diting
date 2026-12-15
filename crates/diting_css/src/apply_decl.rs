@@ -271,6 +271,7 @@ css_wide_longhands! {
     "mix-blend-mode" => mix_blend_mode, false;
     "opacity" => opacity, false;
     "transform" => transform, false;
+    "scroll-behavior" => scroll_behavior_smooth, false;
     "translate" => translate_prop, false;
     "rotate" => rotate_prop, false;
     "scale" => scale_prop, false;

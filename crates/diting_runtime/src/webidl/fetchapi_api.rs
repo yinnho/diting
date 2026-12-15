@@ -328,21 +328,20 @@ unsafe extern "C" fn cb_req_ctor_ext(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info_ref);
     let fctx =
         read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok());
-    let from_rec = fctx
-        .and_then(|fc| {
-            let input = args.get(0);
-            input
-                .is_object()
-                .then(|| ctx_obj(scope, fc, 0))
-                .flatten()
-                .and_then(|wm| wm_get(scope, wm, input))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })
-        .and_then(|slot| {
-            let rk = v8::String::new(scope, "rec").unwrap();
-            slot.get(scope, rk.into())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        });
+    let from_slot = fctx.and_then(|fc| {
+        let input = args.get(0);
+        input
+            .is_object()
+            .then(|| ctx_obj(scope, fc, 0))
+            .flatten()
+            .and_then(|wm| wm_get(scope, wm, input))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    });
+    let from_rec = from_slot.and_then(|slot| {
+        let rk = v8::String::new(scope, "rec").unwrap();
+        slot.get(scope, rk.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    });
     let uk = v8::String::new(scope, "used").unwrap();
     let was_used = from_rec
         .and_then(|r| r.get(scope, uk.into()))
@@ -359,6 +358,44 @@ unsafe extern "C" fn cb_req_ctor_ext(info: *const FunctionCallbackInfo) {
         }
     };
     if threw {
+        return;
+    }
+    let init_obj = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let eff_cache = init_obj
+        .and_then(|o| {
+            let k = v8::String::new(scope, "cache").unwrap();
+            o.get(scope, k.into()).filter(|v| !v.is_undefined())
+        })
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| from_slot.map(|s| get_str(scope, s, "cache")))
+        .unwrap_or_else(|| "default".to_string());
+    let eff_mode = init_obj
+        .and_then(|o| {
+            let k = v8::String::new(scope, "mode").unwrap();
+            o.get(scope, k.into()).filter(|v| !v.is_undefined())
+        })
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            from_slot.map(|s| {
+                let m = get_str(scope, s, "mode");
+                if m == "navigate" {
+                    "same-origin".to_string()
+                } else {
+                    m
+                }
+            })
+        })
+        .unwrap_or_else(|| "cors".to_string());
+    if eff_cache == "only-if-cached" && eff_mode != "same-origin" {
+        if let Some(fr) = from_rec.filter(|_| !was_used) {
+            let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+            fr.set(scope, uk.into(), fv);
+        }
+        fail(
+            scope,
+            "'only-if-cached' can be set only with 'same-origin' mode",
+            Some("Failed to construct 'Request'"),
+        );
         return;
     }
     req_ctor_post_fixup(scope, args.get(1), from_rec, was_used);

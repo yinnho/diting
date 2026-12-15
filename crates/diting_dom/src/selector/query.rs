@@ -31,7 +31,7 @@ const MAX_SELECTOR_NESTING_DEPTH: usize = 64;
 /// Reject pathologically nested selectors (e.g. `:is(:is(...))` × 4000) before
 /// entering `diting_selectors`'s recursive `parse_nested_block` parser so
 /// untrusted JS/CSS cannot overflow the native call stack.
-fn selector_exceeds_depth_limit(selector: &str) -> bool {
+pub(super) fn selector_exceeds_depth_limit(selector: &str) -> bool {
     let bytes = selector.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;

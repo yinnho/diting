@@ -4036,7 +4036,9 @@ fn animation_shorthand_time_order_keywords_and_bezier() {
     assert_eq!(a.delay, 0.0);
     assert!(!a.fill_forwards);
     assert_eq!(parse_animation_shorthand("none"), None);
-    assert_eq!(parse_animation_shorthand("1s steps(3) x"), None);
+    assert_eq!(parse_animation_shorthand("1s steps(0) x"), None);
+    let st = parse_animation_shorthand("1s steps(3) x").unwrap();
+    assert_eq!(st.easing, Easing::Steps(3, StepPos::End));
 }
 
 #[test]
@@ -4162,9 +4164,14 @@ fn transition_shorthand_and_longhands_parse() {
     let mut s = ComputedStyle::default();
     assert!(!apply_declarations(
         &mut s,
-        "transition: opacity 1s steps(4)"
+        "transition: opacity 1s steps(0)"
     ));
     assert!(s.transition.is_none());
+    let s_steps = animated_style("transition: opacity 1s steps(4, start)");
+    assert_eq!(
+        s_steps.transition.unwrap().easing,
+        Easing::Steps(4, StepPos::Start)
+    );
 
     // Longhands re-create the spec with the initial values for the
     // parts they don't carry (property "all", 0s delay, `ease`).

@@ -446,7 +446,21 @@ fn compute_styles_impl(
         T_CASCADE.with(|c| c.set(c.get() + t_c.elapsed().as_nanos() as u64));
         // The memo holds raw cascade output; everything after it (animation
         // sample, counters, pseudos, zoom) re-runs each pass.
-        diting_css::sample_css_animation(&mut cs, keyframes, css_time);
+        if cs.animation.is_some() {
+            let anim_fonts = diting_css::FontCtx {
+                own: cs.font_size.unwrap_or(root_fs),
+                root: root_fs,
+                viewport_w: viewport.0,
+                viewport_h: viewport.1,
+            };
+            diting_css::sample_css_animation_with_ctx(
+                &mut cs,
+                keyframes,
+                css_time,
+                parent,
+                &anim_fonts,
+            );
+        }
         let my_version = memo.as_mut().map(|m| m.record(tree, &key, fresh, &cs));
         // #120 zoom: this node's accumulated factor — ancestors' product
         // times THIS element's own declaration (`zoom_declared`, never the

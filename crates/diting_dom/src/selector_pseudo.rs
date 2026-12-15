@@ -3,23 +3,26 @@
 //! Split out of `selector.rs` (god-file ratchet).
 
 use diting_cssparser::ToCss;
+use diting_html5ever::ns;
 use diting_selectors::matching::{
     matches_selector_list, MatchingContext, MatchingForInvalidation, MatchingMode,
     NeedsSelectorFlags,
 };
-use diting_selectors::Element as _;
+use diting_selectors::parser::ParseRelative;
+use diting_selectors::{Element as _, SelectorList};
 
-use super::{parse_selector, DomElement};
-use crate::tree::{DomTree, Node, NodeId};
+use super::{parse_selector, DitingSelector, DomElement, StrictSelectorParser};
+use crate::tree::{DomTree, Node, NodeData, NodeId};
 
-/// Chrome's `:focus-visible` text-entry family: `<textarea>`, `<select>`,
-/// text-like `<input>`, or `[contenteditable]` host.
+/// Chrome's `:focus-visible` text-entry family: `<textarea>`, text-like `<input>`,
+/// or `[contenteditable]` host. Non-text inputs (`button`, `submit`, `reset`,
+/// `image`, `checkbox`, `radio`, `range`, `color`, `file`, `hidden`) are excluded.
 pub(crate) fn is_text_entry_node(n: &Node) -> bool {
     let Some(e) = n.as_element() else {
         return false;
     };
     let local = e.local.to_ascii_lowercase();
-    if matches!(local.as_str(), "textarea" | "select") {
+    if local.as_str() == "textarea" {
         return true;
     }
     if local.as_str() == "input" {
@@ -29,7 +32,16 @@ pub(crate) fn is_text_entry_node(n: &Node) -> bool {
             .unwrap_or_else(|| "text".into());
         return !matches!(
             t.as_str(),
-            "button" | "submit" | "reset" | "image" | "checkbox" | "radio" | "file" | "hidden"
+            "button"
+                | "submit"
+                | "reset"
+                | "image"
+                | "checkbox"
+                | "radio"
+                | "range"
+                | "color"
+                | "file"
+                | "hidden"
         );
     }
     n.get_attribute("contenteditable").is_some_and(|v| {
@@ -38,6 +50,190 @@ pub(crate) fn is_text_entry_node(n: &Node) -> bool {
             "" | "true" | "plaintext-only"
         )
     })
+}
+
+/// HTML §3.2.6.4 directionality resolution for `:dir()`:
+/// - `dir="rtl"` / `dir="ltr"` (ASCII CI) resolve directly.
+/// - `dir="auto"` resolves from value (for `<input>`/`<textarea>`) or first
+///   strong-direction character in tree order (skipping `<bdi>`, `<script>`,
+///   `<style>`, `<textarea>`, and descendants with a valid `dir` attr).
+/// - `<bdi>` without a valid `dir` attr implicitly behaves as `dir="auto"`.
+/// - `<input type="tel">` without a valid `dir` attr implicitly resolves to `ltr`.
+/// - Invalid `dir` values on other elements are ignored and inherit from parent.
+pub(super) fn resolved_dir_rtl(tree: &DomTree, node_id: NodeId) -> bool {
+    let mut cur = Some(node_id);
+    let mut hops = 0usize;
+    while let Some(id) = cur {
+        hops += 1;
+        if hops > 4096 {
+            break;
+        }
+        enum Step {
+            Rtl,
+            Ltr,
+            AutoSubtree,
+            AutoTextarea,
+            Next(Option<NodeId>),
+        }
+        let step = tree
+            .with_node(id, |n| {
+                let parent = n.parent;
+                let (is_html, local) = match n.as_element() {
+                    Some(e) => (e.ns == ns!(html), e.local.as_str()),
+                    None => return Step::Next(parent),
+                };
+                if let Some(d) = n.get_attribute("dir") {
+                    if d.eq_ignore_ascii_case("rtl") {
+                        return Step::Rtl;
+                    }
+                    if d.eq_ignore_ascii_case("ltr") {
+                        return Step::Ltr;
+                    }
+                    if d.eq_ignore_ascii_case("auto") {
+                        if is_html && local == "input" {
+                            let val = n
+                                .live_value()
+                                .or_else(|| n.get_attribute("value"))
+                                .unwrap_or("");
+                            return if first_strong_str(val).unwrap_or(false) {
+                                Step::Rtl
+                            } else {
+                                Step::Ltr
+                            };
+                        }
+                        if is_html && local == "textarea" {
+                            if let Some(lv) = n.live_value() {
+                                return if first_strong_str(lv).unwrap_or(false) {
+                                    Step::Rtl
+                                } else {
+                                    Step::Ltr
+                                };
+                            }
+                            return Step::AutoTextarea;
+                        }
+                        return Step::AutoSubtree;
+                    }
+                }
+                if is_html && local == "bdi" {
+                    return Step::AutoSubtree;
+                }
+                if is_html
+                    && local == "input"
+                    && n.get_attribute("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("tel"))
+                {
+                    return Step::Ltr;
+                }
+                Step::Next(parent)
+            })
+            .unwrap_or(Step::Ltr);
+        match step {
+            Step::Rtl => return true,
+            Step::Ltr => return false,
+            Step::AutoSubtree => return first_strong_rtl_subtree(tree, id).unwrap_or(false),
+            Step::AutoTextarea => {
+                let tc = tree.text_content(id);
+                return first_strong_str(&tc).unwrap_or(false);
+            }
+            Step::Next(parent) => {
+                cur = parent.or_else(|| tree.shadow_host(id));
+            }
+        }
+    }
+    false
+}
+
+fn first_strong_str(s: &str) -> Option<bool> {
+    s.chars().find_map(strong_dir)
+}
+
+fn first_strong_rtl_subtree(tree: &DomTree, root: NodeId) -> Option<bool> {
+    let mut stack = Vec::new();
+    let mut child = tree.with_node(root, |n| n.first_child).flatten();
+    let mut rev = Vec::new();
+    while let Some(cid) = child {
+        rev.push(cid);
+        child = tree.with_node(cid, |n| n.next_sibling).flatten();
+    }
+    stack.extend(rev.into_iter().rev());
+    let mut visited = 0usize;
+    while let Some(id) = stack.pop() {
+        visited += 1;
+        if visited > 16_384 {
+            break;
+        }
+        enum Visit {
+            Found(bool),
+            Skip,
+            Descend(Option<NodeId>),
+        }
+        let v = tree
+            .with_node(id, |n| match &n.data {
+                NodeData::Text { contents } => match first_strong_str(contents) {
+                    Some(b) => Visit::Found(b),
+                    None => Visit::Skip,
+                },
+                NodeData::Element { name, .. } => {
+                    if name.ns == ns!(html)
+                        && matches!(name.local.as_str(), "bdi" | "script" | "style" | "textarea")
+                    {
+                        return Visit::Skip;
+                    }
+                    if let Some(d) = n.get_attribute("dir") {
+                        if d.eq_ignore_ascii_case("ltr")
+                            || d.eq_ignore_ascii_case("rtl")
+                            || d.eq_ignore_ascii_case("auto")
+                        {
+                            return Visit::Skip;
+                        }
+                    }
+                    Visit::Descend(n.first_child)
+                }
+                _ => Visit::Skip,
+            })
+            .unwrap_or(Visit::Skip);
+        match v {
+            Visit::Found(b) => return Some(b),
+            Visit::Skip => {}
+            Visit::Descend(first_child) => {
+                let mut children = Vec::new();
+                let mut cur = first_child;
+                while let Some(cid) = cur {
+                    children.push(cid);
+                    cur = tree.with_node(cid, |n| n.next_sibling).flatten();
+                }
+                stack.extend(children.into_iter().rev());
+            }
+        }
+    }
+    None
+}
+
+/// One character's strong bidi direction (`Some(true)` = RTL, `Some(false)` = LTR).
+fn strong_dir(c: char) -> Option<bool> {
+    let cp = c as u32;
+    if matches!(
+        cp,
+        0x0590..=0x05FF
+            | 0x0600..=0x06FF
+            | 0x0700..=0x074F
+            | 0x0750..=0x077F
+            | 0x0780..=0x07BF
+            | 0x07C0..=0x07FF
+            | 0x0800..=0x08FF
+            | 0x200F
+            | 0xFB1D..=0xFDFF
+            | 0xFE70..=0xFEFC
+    ) {
+        return Some(true);
+    }
+    if c.is_ascii_alphabetic()
+        || cp == 0x200E
+        || matches!(cp, 0x00C0..=0x024F | 0x0370..=0x03FF | 0x0400..=0x04FF)
+    {
+        return Some(false);
+    }
+    None
 }
 
 /// `:read-write` matching helper (editable controls + contenteditable chain).
@@ -682,4 +878,37 @@ pub fn parse_and_serialize_cssom_selector(sel: &str) -> Option<String> {
         out_parts.push(s);
     }
     Some(out_parts.join(", "))
+}
+
+/// Strict (non-forgiving) single complex-selector validation for
+/// `CSS.supports("selector(...)")` and `@supports selector(...)` (CSS
+/// Conditional Rules 4). Rejects forgiving recovery inside `:is()`/`:where()`,
+/// invalid nested `:has(:is(:has(*)))`, invalid `:host(:is(div .foo))`,
+/// comma-separated selector lists, and unknown pseudos.
+pub fn supports_selector(sel: &str) -> bool {
+    let trimmed = sel.trim();
+    if trimmed.is_empty() || super::query::selector_exceeds_depth_limit(trimmed) {
+        return false;
+    }
+    if trimmed.to_ascii_lowercase().contains(":__diting-host-has") {
+        return false;
+    }
+    // `selector(<complex-selector>)` takes a single complex selector, not a list.
+    if split_top_level_commas(trimmed).len() != 1 {
+        return false;
+    }
+    let (base, pe_opt) = strip_cssom_pseudo_element(trimmed);
+    let base_trimmed = base.trim();
+    if base_trimmed.is_empty() {
+        return pe_opt.is_some();
+    }
+    let mut parser = diting_cssparser::Parser::new(base_trimmed);
+    match SelectorList::<DitingSelector>::parse(
+        &StrictSelectorParser,
+        &mut parser,
+        ParseRelative::No,
+    ) {
+        Ok(list) => list.slice().len() == 1 && parser.expect_exhausted().is_ok(),
+        Err(_) => false,
+    }
 }

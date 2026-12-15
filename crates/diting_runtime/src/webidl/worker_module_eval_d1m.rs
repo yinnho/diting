@@ -6,6 +6,8 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 use crate::modules::RequestedModuleType;
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
+use super::crypto_keys_d1p::b64_decode_std;
+use super::csp_report_d2::flush_csp_violations;
 use super::worker_classic_d1m::{report_worker_exception, stamp_err_loc};
 use super::worker_d1m::{
     call_method, drain_worker_pending_messages, fire_worker_bootstrap_error, fire_worker_error,
@@ -13,7 +15,7 @@ use super::worker_d1m::{
 };
 use super::worker_module_d1m::is_worker_js_mime;
 use super::worker_module_v8_d1m::{
-    apply_redirect_fragment, compile_and_register_module, is_json_mime, load_children_promise,
+    apply_redirect_fragment, compile_and_register_module, is_json_mime, load_children_promise_opts,
     mod_type_from_code, realm_id_for_global, registry_from_scope, worker_module_resolve_callback,
     WorkerModKind, WorkerModuleSlot,
 };
@@ -63,7 +65,34 @@ fn settle_dyn_resolver(
     if ok {
         let _ = res.resolve(wscope, val);
     } else {
-        let _ = res.reject(wscope, val);
+        // Ensure rejections created in the main realm (TypeError / SyntaxError)
+        // are materialized as errors from the worker realm's own intrinsics.
+        let mut rej_val = val;
+        if let Ok(err_obj) = Local::<v8::Object>::try_from(val) {
+            let wglobal = wctx.global(wscope);
+            let is_worker_err = get_prop(wscope, wglobal, "Error")
+                .and_then(|e| Local::<v8::Object>::try_from(e).ok())
+                .and_then(|e| err_obj.instance_of(wscope, e))
+                .unwrap_or(false);
+            if !is_worker_err {
+                let ename = get_prop(wscope, err_obj, "name")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(wscope))
+                    .unwrap_or_default();
+                let emsg = get_prop(wscope, err_obj, "message")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(wscope))
+                    .unwrap_or_default();
+                if ename == "SyntaxError" {
+                    let ms = v8_str(wscope, &emsg);
+                    rej_val = v8::Exception::syntax_error(wscope, ms);
+                } else if ename == "TypeError" {
+                    let ms = v8_str(wscope, &emsg);
+                    rej_val = v8::Exception::type_error(wscope, ms);
+                }
+            }
+        }
+        let _ = res.reject(wscope, rej_val);
     }
 }
 
@@ -274,10 +303,38 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
             let eff_url = apply_redirect_fragment(&req_url, &resp_url);
+            if eff_url != req_url {
+                let owner_g = reg
+                    .borrow()
+                    .realms
+                    .get(&realm_id)
+                    .map(|realm| realm.owner.clone());
+                if let Some(og) = owner_g {
+                    let owner_obj = Local::new(scope, og);
+                    let csp_k = if mod_type == RequestedModuleType::Json {
+                        "connect"
+                    } else {
+                        "script-elem"
+                    };
+                    if !super::worker_csp_d1m::check_worker_csp_rust(
+                        scope, owner_obj, csp_k, &eff_url,
+                    ) {
+                        if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
+                            realm.in_flight.remove(&(req_url.clone(), mod_type));
+                        }
+                        let msg = v8_str(
+                            scope,
+                            &format!("Refused to load module '{eff_url}' because it violates Content Security Policy."),
+                        );
+                        scope.throw_exception(v8::Exception::type_error(scope, msg));
+                        return;
+                    }
+                }
+            }
             let eff_v = v8_str(scope, &eff_url);
             fbox.set_index(scope, 3, eff_v.into());
-            if let Some(tp) = call_method(scope, r, "text", &[]) {
-                rv.set(tp);
+            if let Some(abp) = call_method(scope, r, "arrayBuffer", &[]) {
+                rv.set(abp);
             }
         }
         2 => {
@@ -301,15 +358,30 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                 .get_index(scope, 3)
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_else(|| req_url.clone());
+            let is_dynamic = fbox
+                .get_index(scope, 4)
+                .is_some_and(|v| v.boolean_value(scope));
             if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
                 realm.in_flight.remove(&(req_url.clone(), mod_type));
             }
-            let code = args.get(0).to_rust_string_lossy(scope);
+            let raw_arg = args.get(0);
+            let code = if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(raw_arg) {
+                let bs = ab.get_backing_store();
+                let mut bytes = vec![0u8; bs.byte_length()];
+                for (dst, src) in bytes.iter_mut().zip(bs.iter()) {
+                    *dst = src.get();
+                }
+                crate::modules::decode_utf8_bom_only(&bytes)
+            } else {
+                raw_arg.to_rust_string_lossy(scope)
+            };
             match compile_and_register_module(
                 scope, &reg, realm_id, &req_url, &eff_url, mod_type, &code,
             ) {
                 Ok((_, reqs)) => {
-                    if let Some(p) = load_children_promise(scope, global, &reg, realm_id, &reqs) {
+                    if let Some(p) =
+                        load_children_promise_opts(scope, global, &reg, realm_id, &reqs, is_dynamic)
+                    {
                         rv.set(p);
                     }
                 }
@@ -320,6 +392,7 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
             }
         }
         3 => {
+            flush_csp_violations(scope, global);
             if let Ok(fbox) = Local::<v8::Array>::try_from(payload) {
                 let realm_id = fbox
                     .get_index(scope, 0)
@@ -339,6 +412,96 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                 }
             }
             scope.throw_exception(args.get(0));
+        }
+        4 => {
+            flush_csp_violations(scope, global);
+            let Ok(fbox) = Local::<v8::Array>::try_from(payload) else {
+                return;
+            };
+            let realm_id = fbox
+                .get_index(scope, 0)
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0) as u64;
+            let req_url = fbox
+                .get_index(scope, 1)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let mod_type = fbox
+                .get_index(scope, 2)
+                .and_then(|v| v.int32_value(scope))
+                .map(mod_type_from_code)
+                .unwrap_or(RequestedModuleType::JavaScript);
+            if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
+                realm.in_flight.remove(&(req_url.clone(), mod_type));
+            }
+            let raw_s = args.get(0).to_rust_string_lossy(scope);
+            let parsed_obj = {
+                v8::tc_scope!(let tc, scope);
+                let sv = v8_str(tc, &raw_s);
+                let p = v8::json::parse(tc, sv).and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                if tc.has_caught() {
+                    tc.reset();
+                }
+                p
+            };
+            let Some(res) = parsed_obj else {
+                let msg = v8_str(scope, &format!("Failed to fetch module script: {req_url}"));
+                scope.throw_exception(v8::Exception::type_error(scope, msg));
+                return;
+            };
+            let ok = get_prop(scope, res, "ok").is_some_and(|v| v.boolean_value(scope));
+            let csp_blocked =
+                get_prop(scope, res, "cspBlocked").is_some_and(|v| v.boolean_value(scope));
+            if !ok || csp_blocked {
+                let msg = v8_str(scope, &format!("Failed to fetch module script: {req_url}"));
+                scope.throw_exception(v8::Exception::type_error(scope, msg));
+                return;
+            }
+            let ct = get_prop(scope, res, "contentType")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let mime_ok = match mod_type {
+                RequestedModuleType::JavaScript => !ct.trim().is_empty() && is_worker_js_mime(&ct),
+                RequestedModuleType::Json => !ct.trim().is_empty() && is_json_mime(&ct),
+                RequestedModuleType::Css => false,
+                RequestedModuleType::Text => true,
+            };
+            if !mime_ok {
+                let msg = v8_str(
+                    scope,
+                    &format!("Failed to load module script: unsupported MIME type \"{ct}\"."),
+                );
+                scope.throw_exception(v8::Exception::type_error(scope, msg));
+                return;
+            }
+            let resp_url = get_prop(scope, res, "url")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let eff_url = apply_redirect_fragment(&req_url, &resp_url);
+            let b64 = get_prop(scope, res, "bodyBase64")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let Some(bytes) = b64_decode_std(&b64) else {
+                let msg = v8_str(scope, &format!("Failed to decode module script: {req_url}"));
+                scope.throw_exception(v8::Exception::type_error(scope, msg));
+                return;
+            };
+            let code = crate::modules::decode_utf8_bom_only(&bytes);
+            match compile_and_register_module(
+                scope, &reg, realm_id, &req_url, &eff_url, mod_type, &code,
+            ) {
+                Ok((_, reqs)) => {
+                    if let Some(p) =
+                        load_children_promise_opts(scope, global, &reg, realm_id, &reqs, false)
+                    {
+                        rv.set(p);
+                    }
+                }
+                Err((ex_g, _)) => {
+                    let ex = Local::new(scope, ex_g);
+                    scope.throw_exception(ex);
+                }
+            }
         }
         10 => {
             let Ok(bctx) = Local::<v8::Array>::try_from(payload) else {

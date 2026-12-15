@@ -322,16 +322,21 @@ fn resolve_any_js_globals(tokens: &[String]) -> Vec<String> {
                 add("worker", &mut set);
             }
             "window" => add("window", &mut set),
+            "window-module" => add("window-module", &mut set),
             "worker" | "dedicatedworker" => add("worker", &mut set),
             "sharedworker" => add("sharedworker", &mut set),
             "serviceworker" => add("serviceworker", &mut set),
-            "dedicatedworker-module" => add("worker", &mut set),
-            "sharedworker-module" => add("sharedworker", &mut set),
-            "serviceworker-module" => add("serviceworker", &mut set),
+            "dedicatedworker-module" => add("worker-module", &mut set),
+            "sharedworker-module" => add("sharedworker-module", &mut set),
+            "serviceworker-module" => add("serviceworker-module", &mut set),
             "!window" => remove("window", &mut set),
+            "!window-module" => remove("window-module", &mut set),
             "!worker" | "!dedicatedworker" => remove("worker", &mut set),
             "!sharedworker" => remove("sharedworker", &mut set),
             "!serviceworker" => remove("serviceworker", &mut set),
+            "!dedicatedworker-module" => remove("worker-module", &mut set),
+            "!sharedworker-module" => remove("sharedworker-module", &mut set),
+            "!serviceworker-module" => remove("serviceworker-module", &mut set),
             "!default" => {
                 remove("window", &mut set);
                 remove("worker", &mut set);
@@ -408,13 +413,25 @@ fn expand_upstream_source_file(
         for g in globals {
             let (html_path, global_label, force_https) = match g.as_str() {
                 "window" => (format!("/{stem}.any.html"), "window", false),
+                "window-module" => (format!("/{stem}.any.window-module.html"), "window", false),
                 "worker" => (format!("/{stem}.any.worker.html"), "worker", false),
+                "worker-module" => (format!("/{stem}.any.worker-module.html"), "worker", false),
                 "sharedworker" => (
                     format!("/{stem}.any.sharedworker.html"),
                     "sharedworker",
                     false,
                 ),
+                "sharedworker-module" => (
+                    format!("/{stem}.any.sharedworker-module.html"),
+                    "sharedworker",
+                    false,
+                ),
                 "serviceworker" => (format!("/{stem}.any.serviceworker.html"), "window", true),
+                "serviceworker-module" => (
+                    format!("/{stem}.any.serviceworker-module.html"),
+                    "window",
+                    true,
+                ),
                 _ => continue,
             };
             for var in &variants {
@@ -852,5 +869,76 @@ mod tests {
             req_fallback.url,
             "https://localhost:8443/dom/status.h2.any.html"
         );
+    }
+
+    #[test]
+    fn discovery_maps_worker_module_globals_to_wptserve_module_urls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "diting_wpt_worker_module_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let suite = tmp.join("scripting");
+        std::fs::create_dir_all(&suite).unwrap();
+
+        std::fs::write(
+            suite.join("eval-order.any.js"),
+            "// META: global=dedicatedworker-module,sharedworker-module\nimport './x.js';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            suite.join("import-meta.any.js"),
+            "// META: global=dedicatedworker-module,sharedworker-module,serviceworker-module\n",
+        )
+        .unwrap();
+        std::fs::write(
+            suite.join("blob-url.any.js"),
+            "// META: global=window,dedicatedworker,sharedworker,dedicatedworker-module,sharedworker-module\n",
+        )
+        .unwrap();
+
+        let res = discover_upstream_wpt_cases_with_stats(&UpstreamDiscoveryOptions {
+            wpt_root: tmp.clone(),
+            suites: vec!["scripting".to_string()],
+            case_substring_filter: None,
+            max_per_suite: None,
+            include_tentative: false,
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let ids: Vec<&str> = res.cases.iter().map(|c| c.plan.test.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "scripting/blob-url.any.html",
+                "scripting/blob-url.any.worker.html",
+                "scripting/blob-url.any.sharedworker.html",
+                "scripting/blob-url.any.worker-module.html",
+                "scripting/blob-url.any.sharedworker-module.html",
+                "scripting/eval-order.any.worker-module.html",
+                "scripting/eval-order.any.sharedworker-module.html",
+                "scripting/import-meta.any.worker-module.html",
+                "scripting/import-meta.any.sharedworker-module.html",
+                "scripting/import-meta.any.serviceworker-module.html",
+            ]
+        );
+        let sw_mod = res
+            .cases
+            .iter()
+            .find(|c| c.plan.test.id == "scripting/import-meta.any.serviceworker-module.html")
+            .unwrap();
+        assert!(sw_mod.https);
+        let dw_mod = res
+            .cases
+            .iter()
+            .find(|c| c.plan.test.id == "scripting/eval-order.any.worker-module.html")
+            .unwrap();
+        assert_eq!(dw_mod.plan.test.global, "worker");
+        assert!(!dw_mod.https);
     }
 }

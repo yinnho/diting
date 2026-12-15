@@ -91,7 +91,11 @@ pub(crate) fn parse_pipe_options<'s>(
         v
     };
     let signal = if let Some(sv) = sig_val.filter(|v| !v.is_undefined()) {
-        let is_sig = super::value_families::is_instance_of_global(scope, global, sv, "AbortSignal");
+        let is_sig = Local::<v8::Object>::try_from(sv).ok().is_some_and(|so| {
+            let ak = v8_str(scope, "_aborted");
+            super::value_families::is_instance_of_global(scope, global, sv, "AbortSignal")
+                && so.has_own_property(scope, ak.into()) == Some(true)
+        });
         if !is_sig {
             let msg = v8_str(
                 scope,
@@ -363,9 +367,36 @@ fn pipe_do_shutdown_action<'s>(
 
     let action_p = match action {
         ACT_CLOSE => {
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            enqueue_ws_op(scope, global, ws_rec, true, undef)
-                .and_then(|v| p_to_promise(scope, Some(v)))
+            // WHATWG Streams §4.3.7 WritableStreamDefaultWriterCloseWithErrorPropagation:
+            // closed/closing resolves undefined (waiting for in-flight close if closing);
+            // errored/erroring rejects with storedError.
+            let st = super::streams_ts_d1k::ws_state(scope, ws_rec);
+            if st == super::streams_ts_d1k::WS_CLOSED {
+                p_to_promise(scope, None)
+            } else if st == super::streams_ts_d1k::WS_ERRORED
+                || st == super::streams_ts_d1k::WS_ERRORING
+            {
+                let err = ws_rec
+                    .get_index(scope, 4)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                p_reject_native(scope, err)
+            } else if ws_rec
+                .get_index(scope, 15)
+                .is_some_and(|v| v.boolean_value(scope))
+            {
+                if let Some(tail) = ws_rec
+                    .get_index(scope, 3)
+                    .filter(|v| !v.is_null_or_undefined())
+                {
+                    p_to_promise(scope, Some(tail))
+                } else {
+                    p_to_promise(scope, None)
+                }
+            } else {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                enqueue_ws_op(scope, global, ws_rec, true, undef)
+                    .and_then(|v| p_to_promise(scope, Some(v)))
+            }
         }
         ACT_ABORT => ws_abort_internal(scope, global, ws_rec, orig_err)
             .and_then(|v| p_to_promise(scope, Some(v))),
@@ -522,6 +553,8 @@ fn pipe_pump_step(
         let Some(read_p) = rs_read_internal_null_proto(scope, global, rec) else {
             return;
         };
+        let tv = v8::Boolean::new(scope, true);
+        pst.set_index(scope, 16, tv.into());
         let ok_cb = mk_pipe_cb(scope, 1, pst, None, None, None, 1);
         let er_cb = mk_pipe_cb(scope, 9, pst, None, None, None, 1);
         attach_handled_then2(scope, read_p, ok_cb, er_cb);
@@ -584,7 +617,7 @@ pub(crate) fn rs_pipe_to_start<'s>(
     let outer_res = v8::PromiseResolver::new(scope)?;
     let out_p = outer_res.get_promise(scope);
 
-    let pst = v8::Array::new(scope, 16);
+    let pst = v8::Array::new(scope, 18);
     pst.set_index(scope, 0, v8::Integer::new(scope, slot).into());
     pst.set_index(scope, 1, source.into());
     pst.set_index(scope, 2, rec.into());
@@ -609,6 +642,8 @@ pub(crate) fn rs_pipe_to_start<'s>(
     pst.set_index(scope, 13, nv.into());
     pst.set_index(scope, 14, outer_res.into());
     pst.set_index(scope, 15, fv.into());
+    pst.set_index(scope, 16, fv.into());
+    pst.set_index(scope, 17, fv.into());
 
     // Step 13: AbortSignal handling.
     if let Some(sig) = opts.signal {
@@ -768,6 +803,8 @@ pub(crate) fn handle_pipe_runtime_cb<'s>(
         0 => pipe_pump_step(scope, global, pst),
         // 1: read resolved({ value, done })
         1 => {
+            let fv = v8::Boolean::new(scope, false);
+            pst.set_index(scope, 16, fv.into());
             if pst
                 .get_index(scope, 12)
                 .is_some_and(|v| v.boolean_value(scope))
@@ -804,6 +841,18 @@ pub(crate) fn handle_pipe_runtime_cb<'s>(
                 let clear_cb = mk_pipe_cb(scope, 2, pst, Some(wp.into()), None, None, 0);
                 attach_handled_then2(scope, wp, clear_cb, clear_cb);
             }
+            if pst
+                .get_index(scope, 17)
+                .is_some_and(|v| v.boolean_value(scope))
+            {
+                pst.set_index(scope, 17, fv.into());
+                let prevent_close = pst
+                    .get_index(scope, 7)
+                    .is_some_and(|v| v.boolean_value(scope));
+                let act = if prevent_close { ACT_NONE } else { ACT_CLOSE };
+                pipe_shutdown_with_action(scope, global, pst, act, false, undef);
+                return;
+            }
             // Continue pumping (or wait for backpressure inside pipe_pump_step).
             pipe_pump_step(scope, global, pst);
         }
@@ -831,6 +880,14 @@ pub(crate) fn handle_pipe_runtime_cb<'s>(
                 let act = if prevent_abort { ACT_NONE } else { ACT_ABORT };
                 pipe_shutdown_with_action(scope, global, pst, act, true, args.get(0));
             } else {
+                if pst
+                    .get_index(scope, 16)
+                    .is_some_and(|v| v.boolean_value(scope))
+                {
+                    let tv = v8::Boolean::new(scope, true);
+                    pst.set_index(scope, 17, tv.into());
+                    return;
+                }
                 let prevent_close = pst
                     .get_index(scope, 7)
                     .is_some_and(|v| v.boolean_value(scope));

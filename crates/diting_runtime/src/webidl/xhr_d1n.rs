@@ -271,7 +271,7 @@ pub(super) use super::xhr_helpers_d1n::xhr_query_in_doc_charset;
 unsafe extern "C" fn cb_xhret_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     v8::callback_scope!(unsafe scope, info);
-    let _ = scope;
+    super::convert::throw_type_error(scope, "Illegal constructor");
 }
 
 unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
@@ -279,6 +279,13 @@ unsafe extern "C" fn cb_xhr_ctor(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    if !args.is_construct_call() {
+        super::convert::throw_type_error(
+            scope,
+            "Failed to construct 'XMLHttpRequest': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let Some(wm) = read_wm(scope, global, args.data()) else {
         return;
@@ -447,6 +454,9 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             }
             let t_sent = v8::Boolean::new(scope, true);
             set_prop(scope, bag, "sent", t_sent.into());
+            let iurl = super::perf_rt_d2::capture_initiator_url(scope, global);
+            let iurl_v = v8_str(scope, &iurl);
+            set_prop(scope, bag, "_initiatorUrl", iurl_v.into());
             let Some(xs) = lift_slot(scope, global, this) else {
                 return;
             };
@@ -581,6 +591,13 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
             if url.starts_with("data:") || url.starts_with("blob:") {
                 let rt_t0 = perf_now(scope, global);
                 if is_async {
+                    fire_xhr_event(scope, global, this, "loadstart");
+                    if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
+                        || get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope))
+                            != Some(cur_seq)
+                    {
+                        return;
+                    }
                     let cfg = v8::Array::new(scope, 5);
                     cfg.set_index(scope, 0, this.into());
                     cfg.set_index(scope, 1, bag.into());
@@ -606,7 +623,7 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 return;
             }
 
-            let (eff_body, multipart_ct, upload_total) =
+            let (eff_body, default_ct, upload_total, is_utf8_body) =
                 prepare_xhr_upload_body(scope, global, body);
             let upload_has_listeners =
                 super::xhr_helpers_d1n::xhr_upload_has_listeners(scope, global, this);
@@ -618,12 +635,17 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 set_prop(scope, bag, "uploadTotal", tv.into());
             }
             fire_xhr_event(scope, global, this, "loadstart");
-            if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope)) {
+            if get_prop(scope, bag, "aborted").is_some_and(|v| v.boolean_value(scope))
+                || get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope)) != Some(cur_seq)
+            {
                 return;
             }
             if upload_active {
                 if let Some(total) = upload_total {
-                    if !dispatch_xhr_upload_events(scope, global, this, bag, total) {
+                    if !dispatch_xhr_upload_events(scope, global, this, bag, total)
+                        || get_prop(scope, bag, "seq").and_then(|v| v.int32_value(scope))
+                            != Some(cur_seq)
+                    {
                         return;
                     }
                 }
@@ -684,7 +706,8 @@ unsafe extern "C" fn cb_xhr_method(info: *const FunctionCallbackInfo) {
                 if let Some(h) = get_prop(scope, bag, "headers")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
-                    let hdrs_for_fetch = clone_headers_with_ct(scope, h, multipart_ct.as_deref());
+                    let hdrs_for_fetch =
+                        clone_headers_with_ct(scope, h, default_ct.as_deref(), is_utf8_body);
                     set_prop(scope, opts, "headers", hdrs_for_fetch.into());
                 }
                 set_prop(scope, opts, "body", eff_body);
@@ -1135,4 +1158,5 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
         def_ev_handler(scope, proto, "onreadystatechange", true);
         let _ = call_global(scope, global, "_markNative", &[ctor.into()]);
     }
+    super::xhr_resp_d1n::patch_xhr_and_formdata_idl(scope, global);
 }

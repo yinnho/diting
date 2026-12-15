@@ -30,14 +30,25 @@ pub struct AnimationSpec {
     /// per-iteration (easing restarts each cycle) and the after-phase fill
     /// holds the fractional-final-iteration state.
     pub iterations: f32,
+    pub paused: bool,
 }
 
-/// Timing functions the sampler evaluates. Keywords map to their canonical
-/// cubic-bezier control points; `steps()` invalidates the declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepPos {
+    Start,
+    End,
+    JumpStart,
+    JumpEnd,
+    JumpNone,
+    JumpBoth,
+}
+
+/// Timing functions the sampler evaluates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Easing {
     Linear,
     CubicBezier(f32, f32, f32, f32),
+    Steps(u32, StepPos),
 }
 
 /// One comma entry of the `transition` shorthand, shared shape with
@@ -50,62 +61,104 @@ pub struct TransitionSpec {
     pub duration: f32,
     pub delay: f32,
     pub easing: Easing,
+    pub behavior_allow_discrete: bool,
 }
 
-/// `linear` / `ease` family keywords and `cubic-bezier(...)`. `steps()` and
-/// other timing functions we don't evaluate return None (the caller
-/// invalidates the whole declaration rather than animating with the wrong
-/// curve). Shared by the animation and transition shorthands, and by the
-/// `add_css_transition` op (the JS face passes the easing token through).
+/// `linear` / `ease` family keywords, `cubic-bezier(...)`, and `steps(...)`.
 pub fn parse_easing_token(tok: &str) -> Option<Easing> {
-    match tok {
+    let low = tok.trim().to_ascii_lowercase();
+    match low.as_str() {
         "linear" => Some(Easing::Linear),
         "ease" => Some(Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)),
         "ease-in" => Some(Easing::CubicBezier(0.42, 0.0, 1.0, 1.0)),
         "ease-out" => Some(Easing::CubicBezier(0.0, 0.0, 0.58, 1.0)),
         "ease-in-out" => Some(Easing::CubicBezier(0.42, 0.0, 0.58, 1.0)),
+        "step-start" => Some(Easing::Steps(1, StepPos::JumpStart)),
+        "step-end" => Some(Easing::Steps(1, StepPos::JumpEnd)),
         _ => {
-            let rest = tok.strip_prefix("cubic-bezier(")?;
-            let args: Vec<Option<f32>> = rest
-                .strip_suffix(')')?
-                .split(',')
-                .map(|a| a.trim().css_f32())
-                .collect();
-            let pts: Option<Vec<f32>> = args.into_iter().collect();
-            let pts = pts?;
-            if pts.len() == 4 && pts.iter().all(|p| p.is_finite()) {
-                Some(Easing::CubicBezier(pts[0], pts[1], pts[2], pts[3]))
-            } else {
-                None
+            if let Some(rest) = low.strip_prefix("cubic-bezier(") {
+                let args: Vec<Option<f32>> = rest
+                    .strip_suffix(')')?
+                    .split(',')
+                    .map(|a| a.trim().css_f32())
+                    .collect();
+                let pts: Option<Vec<f32>> = args.into_iter().collect();
+                let pts = pts?;
+                if pts.len() == 4 && pts.iter().all(|p| p.is_finite()) {
+                    return Some(Easing::CubicBezier(pts[0], pts[1], pts[2], pts[3]));
+                }
+                return None;
             }
+            if let Some(rest) = low.strip_prefix("steps(") {
+                let inner = rest.strip_suffix(')')?;
+                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                if parts.is_empty() || parts.len() > 2 {
+                    return None;
+                }
+                let n: u32 = parts[0].parse().ok()?;
+                let pos = match parts.get(1).copied() {
+                    None | Some("end") => StepPos::End,
+                    Some("start") => StepPos::Start,
+                    Some("jump-start") => StepPos::JumpStart,
+                    Some("jump-end") => StepPos::JumpEnd,
+                    Some("jump-none") => StepPos::JumpNone,
+                    Some("jump-both") => StepPos::JumpBoth,
+                    Some(_) => return None,
+                };
+                let min_n = if pos == StepPos::JumpNone { 2 } else { 1 };
+                if n < min_n {
+                    return None;
+                }
+                return Some(Easing::Steps(n, pos));
+            }
+            None
         }
     }
 }
 
-/// `transition` shorthand: `<property> <duration> <easing> <delay>` in any
-/// order, times by position (first time = duration, second = delay).
-/// `transition-property: none` disables the entry (returns None); `steps()`
-/// invalidates the whole shorthand. Comma lists collapse to the first entry.
+/// `transition` shorthand: `<property> <duration> <easing> <delay> <behavior>`
+/// in any order, times by position (first time = duration >= 0, second = delay
+/// which may be negative). `transition-property: none` disables the entry
+/// (returns None). Comma lists collapse to the first entry.
 pub(crate) fn parse_transition_shorthand(v: &str) -> Option<TransitionSpec> {
     let mut duration: Option<f32> = None;
     let mut delay = 0.0f32;
+    let mut delay_set = false;
     let mut easing: Option<Easing> = None;
     let mut property: Option<String> = None;
-    for tok in paren_aware_tokens(v) {
-        let secs = tok
+    let mut behavior_allow_discrete = false;
+    let first_entry = crate::split_top_level_commas(v)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    for tok in paren_aware_tokens(&first_entry) {
+        let low = tok.to_ascii_lowercase();
+        let secs = low
             .strip_suffix("ms")
             .and_then(|n| n.css_f32().map(|n| n / 1000.0))
-            .or_else(|| tok.strip_suffix('s').and_then(|n| n.css_f32()));
-        if let Some(s) = secs.filter(|s| s.is_finite() && *s >= 0.0) {
+            .or_else(|| low.strip_suffix('s').and_then(|n| n.css_f32()));
+        if let Some(s) = secs.filter(|s| s.is_finite()) {
             if duration.is_none() {
+                if s < 0.0 {
+                    return None;
+                }
                 duration = Some(s);
-            } else if delay == 0.0 {
+            } else if !delay_set {
                 delay = s;
+                delay_set = true;
             }
             continue;
         }
         if let Some(e) = parse_easing_token(&tok) {
             easing = Some(e);
+            continue;
+        }
+        if low == "allow-discrete" {
+            behavior_allow_discrete = true;
+            continue;
+        }
+        if low == "normal" {
+            behavior_allow_discrete = false;
             continue;
         }
         if tok.contains('(') {
@@ -117,8 +170,10 @@ pub(crate) fn parse_transition_shorthand(v: &str) -> Option<TransitionSpec> {
             && !tok.is_empty()
         {
             match property {
-                None if tok == "none" => return None,
-                None => property = Some(tok),
+                None if low == "none" => return None,
+                None => {
+                    property = Some(if tok.starts_with("--") { tok } else { low });
+                }
                 _ => {}
             }
         }
@@ -128,6 +183,7 @@ pub(crate) fn parse_transition_shorthand(v: &str) -> Option<TransitionSpec> {
         duration: duration.unwrap_or(0.0),
         delay,
         easing: easing.unwrap_or(Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)),
+        behavior_allow_discrete,
     })
 }
 
@@ -277,6 +333,19 @@ impl Easing {
                     }
                 }
                 bezier(t.clamp(0.0, 1.0), y1, y2)
+            }
+            Easing::Steps(n, pos) => {
+                let nf = n as f32;
+                let mut k = (p.clamp(0.0, 1.0) * nf).floor();
+                if matches!(pos, StepPos::Start | StepPos::JumpStart | StepPos::JumpBoth) {
+                    k += 1.0;
+                }
+                let jumps = match pos {
+                    StepPos::JumpBoth => nf + 1.0,
+                    StepPos::JumpNone => (nf - 1.0).max(1.0),
+                    _ => nf,
+                };
+                (k / jumps).clamp(0.0, 1.0)
             }
         }
     }

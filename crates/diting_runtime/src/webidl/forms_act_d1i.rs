@@ -748,6 +748,37 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
         return;
     }
     let tag = elem_tag(scope, el);
+    // HTML §4.11.1: a `<details>` element with no direct `<summary>` child uses
+    // an implicit UA-generated summary; clicking the `<details>` toggles `open`.
+    if tag == "DETAILS" {
+        let mut has_direct_summary = false;
+        if let Some(kids) =
+            get_prop(scope, el, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, kids, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(k) = kids
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if elem_tag(scope, k) == "SUMMARY" {
+                        has_direct_summary = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !has_direct_summary {
+            let cur_open = get_prop(scope, el, "open").is_some_and(|v| v.boolean_value(scope));
+            let next_open = v8::Boolean::new(scope, !cur_open);
+            set_prop(scope, el, "open", next_open.into());
+            let s = v8_str(scope, "summary");
+            ReturnValue::from_function_callback_info(info).set(s.into());
+            return;
+        }
+    }
     // HTML §4.10.4: walk from target up to nearest <label>; if any element
     // on the path (including target, excluding the <label> itself) is interactive
     // content, do not activate the <label>'s control.

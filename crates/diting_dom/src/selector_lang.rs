@@ -171,7 +171,7 @@ pub(crate) fn rfc4647_extended_match(elem_lang: &str, range: &str) -> bool {
         .split('-')
         .map(|s| s.to_ascii_lowercase())
         .collect();
-    if r_subs.iter().any(|s| s.is_empty()) || l_subs.iter().any(|s| s.is_empty()) {
+    if r_subs.iter().any(|s| s.is_empty()) || l_subs.iter().any(|s| s.is_empty() || s.len() > 8) {
         return false;
     }
     if r_subs[0] != "*" && r_subs[0] != l_subs[0] {

@@ -32,6 +32,9 @@ pub(crate) fn for_each_element_hash(dom: &DomTree, nid: NodeId, mut f: impl FnMu
         if let Some(attrs) = n.attrs() {
             for attr in attrs {
                 f(attr.name.local.precomputed_hash());
+                if attr.name.local.bytes().any(|b| b.is_ascii_uppercase()) {
+                    f(LocalName::from(attr.name.local.to_ascii_lowercase()).precomputed_hash());
+                }
                 match attr.name.local.as_ref() {
                     "id" => f(djb2_hash(attr.value.as_bytes())),
                     "class" => {

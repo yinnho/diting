@@ -39,6 +39,7 @@ mod fetch_intercept;
 mod fetch_stream;
 mod fetch_walk;
 mod fonts;
+pub(crate) mod http_cache;
 mod mo;
 mod named_reg;
 mod node_order;
@@ -158,9 +159,12 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom_state::op_set_modal_dialog(),
         dom_state::op_set_focus_visible(),
         dom_state::op_get_focus_state(),
+        dom_state::op_set_user_interacted(),
         dom_state::op_set_active_node(),
         dom_state::op_selector_valid(),
         dom_state::op_selector_normalize(),
+        dom_state::op_registered_prop_info(),
+        dom_state::op_registered_prop_names(),
         webmcp::op_set_tool_active(),
         dom::op_get_scroll_x(),
         dom::op_get_scroll_y(),
@@ -287,6 +291,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         security_ops::op_csp_tt_sink_violation(),
         security_ops::op_csp_tt_policy_check(),
         security_ops::op_csp_allows_framing(),
+        security_ops::op_csp_report_frame_ancestors(),
+        security_ops::op_csp_fetch_url_decl(),
         security_ops::op_csp_check_policy(),
         security_ops::op_csp_doc_report_only_check(),
         security_ops::op_sri_verify(),

@@ -459,6 +459,12 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
                 .get(scope, psk.into())
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope));
+            let ick = v8::String::new(scope, "iterationComposite").unwrap();
+            let src_ic = src
+                .get(scope, ick.into())
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "replace".to_string());
             if let Some(eff) = new_effect(
                 scope,
                 actx,
@@ -469,6 +475,13 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
                 &src_cm,
                 src_ps.as_deref(),
             ) {
+                if let Some(es) = actx_obj(scope, actx, 0)
+                    .and_then(|wm| wm_get(scope, wm, eff))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let sv: Local<v8::Value> = v8::String::new(scope, &src_ic).unwrap().into();
+                    es.set(scope, ick.into(), sv);
+                }
                 ReturnValue::from_function_callback_info(info).set(eff);
             }
             return;
@@ -489,6 +502,7 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     let mut composite = "replace".to_string();
+    let mut iter_composite = "replace".to_string();
     let mut pseudo: Option<String> = None;
     if let Ok(oo) = Local::<v8::Object>::try_from(opts) {
         let ck = v8::String::new(scope, "composite").unwrap();
@@ -508,6 +522,24 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
                 return;
             }
             composite = c;
+        }
+        let ick = v8::String::new(scope, "iterationComposite").unwrap();
+        let Some(icv) = oo.get(scope, ick.into()) else {
+            return;
+        };
+        if !icv.is_undefined() {
+            let Some(ic) = dom_string(scope, icv, kpre) else {
+                return;
+            };
+            if !matches!(ic.as_str(), "replace" | "accumulate") {
+                fail(
+                    scope,
+                    &format!("The provided value '{ic}' is not a valid enum value of type IterationCompositeOperation."),
+                    Some(&format!("{kpre}: Failed to read the 'iterationComposite' property from 'KeyframeEffectOptions'")),
+                );
+                return;
+            }
+            iter_composite = ic;
         }
         let pk = v8::String::new(scope, "pseudoElement").unwrap();
         let Some(pv) = oo.get(scope, pk.into()) else {
@@ -530,6 +562,14 @@ unsafe extern "C" fn cb_ke_ctor(info: *const FunctionCallbackInfo) {
         &composite,
         pseudo.as_deref(),
     ) {
+        if let Some(es) = actx_obj(scope, actx, 0)
+            .and_then(|wm| wm_get(scope, wm, eff))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let ick = v8::String::new(scope, "iterationComposite").unwrap();
+            let sv: Local<v8::Value> = v8::String::new(scope, &iter_composite).unwrap().into();
+            es.set(scope, ick.into(), sv);
+        }
         ReturnValue::from_function_callback_info(info).set(eff);
     }
 }

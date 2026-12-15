@@ -568,7 +568,18 @@ unsafe extern "C" fn cb_doc_adopt_node(info: *const FunctionCallbackInfo) {
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let out = super::face_d1q::adopt_node_impl(scope, global, args.this(), args.get(0));
+    let target_doc = args.this();
+    let node_arg = args.get(0);
+    if let Ok(no) = Local::<v8::Object>::try_from(node_arg) {
+        if let Some(old_doc) = super::iframe_scripts_d1l::node_owning_doc(scope, global, no) {
+            if !old_doc.strict_equals(target_doc.into()) {
+                super::iframe_scripts_d1l::mark_subtree_moved_between_docs(
+                    scope, global, no, old_doc, target_doc,
+                );
+            }
+        }
+    }
+    let out = super::face_d1q::adopt_node_impl(scope, global, target_doc, node_arg);
     rv.set(out);
 }
 

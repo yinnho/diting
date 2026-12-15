@@ -251,8 +251,39 @@ pub(crate) fn install_queuing_strategies_on(
             ctor.into(),
             PropertyAttribute::DONT_ENUM,
         );
+        seal_ctor_proto(scope, host_global, ctor.into());
         let _ = call_global(scope, host_global, "_markNativeProto", &[proto.into()]);
     }
+}
+
+/// Seal `ctor.prototype` as `{ writable: false, enumerable: false, configurable: false }` per WebIDL.
+pub(crate) fn seal_ctor_proto(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctor: Local<'_, v8::Object>,
+) {
+    let Some(proto) = get_prop(scope, ctor, "prototype") else {
+        return;
+    };
+    let Some(oc) =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let desc = v8::Object::new(scope);
+    let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    super::blob_form_d1e::set_prop(scope, desc, "value", proto);
+    super::blob_form_d1e::set_prop(scope, desc, "writable", fv);
+    super::blob_form_d1e::set_prop(scope, desc, "enumerable", fv);
+    super::blob_form_d1e::set_prop(scope, desc, "configurable", fv);
+    let pk = v8_str(scope, "prototype");
+    v8::tc_scope!(let tc, scope);
+    let _ = super::blob_form_d1e::call_method(
+        tc,
+        oc,
+        "defineProperty",
+        &[ctor.into(), pk.into(), desc.into()],
+    );
 }
 
 /// Convert a WebIDL `QueuingStrategy` dictionary (IDL layer ONLY: reads
@@ -496,6 +527,7 @@ pub(crate) fn settle_box_err(
 
 fn tee_pull_step<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
     ts: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Value>> {
     if ts
@@ -506,14 +538,23 @@ fn tee_pull_step<'s>(
         ts.set_index(scope, 4, tv.into());
         return p_to_promise(scope, None).map(Into::into);
     }
-    let reader = ts
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let tv = v8::Boolean::new(scope, true);
     let fv = v8::Boolean::new(scope, false);
     ts.set_index(scope, 3, tv.into());
     ts.set_index(scope, 4, fv.into());
-    let rp = super::blob_form_d1e::call_method(scope, reader, "read", &[])?;
+    // Use internal null-prototype read so patched Object.prototype.then / Promise.prototype.then
+    // are never invoked during tee() (WHATWG Streams non-observability).
+    let rp: Local<v8::Value> = if let Some(rec) = ts
+        .get_index(scope, 15)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        super::streams_reader_d1k::rs_read_internal_null_proto(scope, global, rec)?.into()
+    } else {
+        let reader = ts
+            .get_index(scope, 0)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        super::blob_form_d1e::call_method(scope, reader, "read", &[])?
+    };
     let c_ok = v8::Array::new(scope, 2);
     let k16 = v8::Integer::new(scope, 16);
     c_ok.set_index(scope, 0, k16.into());
@@ -570,7 +611,7 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
         .get_index(scope, 1)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
     match kind {
-        15 => tee_pull_step(scope, ts),
+        15 => tee_pull_step(scope, global, ts),
         16 => {
             let fv = v8::Boolean::new(scope, false);
             let was_read_again = ts
@@ -615,7 +656,7 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                         .get_index(scope, 9)
                         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                     {
-                        settle_box_ok(scope, cbox, None);
+                        super::streams_ts_d1k::settle_any_box_ok(scope, cbox, None);
                     }
                 }
             } else {
@@ -654,7 +695,7 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                                 .is_some_and(|p| p.length() > 0)
                     });
                     if still_demanded {
-                        let _ = tee_pull_step(scope, ts);
+                        let _ = tee_pull_step(scope, global, ts);
                     }
                 }
             }
@@ -703,20 +744,49 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                     .unwrap_or_else(|| v8::undefined(scope).into());
                 reasons.set_index(scope, 0, r1);
                 reasons.set_index(scope, 1, r2);
-                if let (Some(reader), Some(cbox)) = (
-                    ts.get_index(scope, 0)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-                    ts.get_index(scope, 9)
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-                ) {
-                    if let (Some(cp), Some(res_f), Some(rej_f)) = (
-                        call_method(scope, reader, "cancel", &[reasons.into()]),
-                        cbox.get_index(scope, 1)
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                        cbox.get_index(scope, 2)
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-                    ) {
-                        let _ = p_then2(scope, Some(cp), res_f, rej_f);
+                if let Some(cbox) = ts
+                    .get_index(scope, 9)
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    let cp_opt = if let Some(rec) = ts
+                        .get_index(scope, 15)
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    {
+                        super::streams_d1k::rs_cancel_impl(scope, global, rec, reasons.into())
+                    } else if let Some(reader) = ts
+                        .get_index(scope, 0)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        call_method(scope, reader, "cancel", &[reasons.into()])
+                    } else {
+                        None
+                    };
+                    if let Some(cp) = cp_opt {
+                        let ok_c = v8::Array::new(scope, 3);
+                        ok_c.set_index(scope, 0, v8::Integer::new(scope, 24).into());
+                        ok_c.set_index(scope, 1, cbox.into());
+                        ok_c.set_index(scope, 2, v8::Boolean::new(scope, false).into());
+                        let er_c = v8::Array::new(scope, 3);
+                        er_c.set_index(scope, 0, v8::Integer::new(scope, 24).into());
+                        er_c.set_index(scope, 1, cbox.into());
+                        er_c.set_index(scope, 2, v8::Boolean::new(scope, true).into());
+                        let ok_f = super::dom_wrap_sel_d1h::mk_fn(
+                            scope,
+                            super::streams_d1k::cb_stream_runtime_cb,
+                            "",
+                            0,
+                            ok_c.into(),
+                        );
+                        let er_f = super::dom_wrap_sel_d1h::mk_fn(
+                            scope,
+                            super::streams_d1k::cb_stream_runtime_cb,
+                            "",
+                            1,
+                            er_c.into(),
+                        );
+                        if let Some(p) = p_then2(scope, Some(cp), ok_f, er_f) {
+                            p.mark_as_handled();
+                        }
                     }
                 }
             }
@@ -875,6 +945,7 @@ pub(crate) fn install_ws_writer<'s>(
         let kv: Local<v8::Value> = v8::Integer::new(scope, mk).into();
         def_acc_data(scope, proto, name, cb_ws_writer_member, None, Some(kv));
     }
+    seal_ctor_proto(scope, global, ctor.into());
     super::blob_form_d1e::set_prop(scope, global, "WritableStreamDefaultWriter", ctor.into());
     let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
 }

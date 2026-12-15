@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::rc::Rc;
 
@@ -14,6 +14,85 @@ use diting_runtime::modules::RequestedModuleType;
 use url::Url as ModuleSpecifier;
 
 use crate::import_map::ImportMap;
+
+#[derive(Clone, Debug)]
+struct ActiveScriptMeta {
+    base_url: String,
+    nonce: Option<String>,
+}
+
+#[derive(Default)]
+struct ActiveScriptRegistry {
+    stack: Vec<ActiveScriptMeta>,
+    by_referrer: HashMap<String, ActiveScriptMeta>,
+    doc_base_override: Option<String>,
+}
+
+thread_local! {
+    static ACTIVE_SCRIPT_REGISTRIES: RefCell<HashMap<usize, ActiveScriptRegistry>> =
+        RefCell::new(HashMap::new());
+}
+
+fn import_map_key(import_map: &Rc<RefCell<ImportMap>>) -> usize {
+    Rc::as_ptr(import_map) as usize
+}
+
+pub fn script_ctx_push(import_map: &Rc<RefCell<ImportMap>>, base_url: &str, nonce: &str) {
+    let key = import_map_key(import_map);
+    let meta = ActiveScriptMeta {
+        base_url: base_url.to_string(),
+        nonce: (!nonce.is_empty()).then(|| nonce.to_string()),
+    };
+    ACTIVE_SCRIPT_REGISTRIES.with(|map| {
+        let mut regs = map.borrow_mut();
+        let reg = regs.entry(key).or_default();
+        if reg.stack.len() < 256 {
+            reg.stack.push(meta);
+        }
+    });
+}
+
+pub fn script_ctx_pop(import_map: &Rc<RefCell<ImportMap>>) {
+    let key = import_map_key(import_map);
+    ACTIVE_SCRIPT_REGISTRIES.with(|map| {
+        let mut regs = map.borrow_mut();
+        if let Some(reg) = regs.get_mut(&key) {
+            reg.stack.pop();
+        }
+    });
+}
+
+pub fn script_ctx_reg(
+    import_map: &Rc<RefCell<ImportMap>>,
+    referrer: &str,
+    base_url: &str,
+    nonce: &str,
+) {
+    if referrer.is_empty() {
+        return;
+    }
+    let key = import_map_key(import_map);
+    let meta = ActiveScriptMeta {
+        base_url: base_url.to_string(),
+        nonce: (!nonce.is_empty()).then(|| nonce.to_string()),
+    };
+    ACTIVE_SCRIPT_REGISTRIES.with(|map| {
+        let mut regs = map.borrow_mut();
+        let reg = regs.entry(key).or_default();
+        if reg.by_referrer.len() < 4096 {
+            reg.by_referrer.insert(referrer.to_string(), meta);
+        }
+    });
+}
+
+pub fn script_ctx_set_doc_base(import_map: &Rc<RefCell<ImportMap>>, doc_base: &str) {
+    let key = import_map_key(import_map);
+    ACTIVE_SCRIPT_REGISTRIES.with(|map| {
+        let mut regs = map.borrow_mut();
+        let reg = regs.entry(key).or_default();
+        reg.doc_base_override = (!doc_base.is_empty()).then(|| doc_base.to_string());
+    });
+}
 
 #[derive(Clone, Debug)]
 pub struct CachedModuleEntry {
@@ -149,6 +228,21 @@ pub struct DitingModuleLoader {
     blocked_urls: RefCell<Vec<String>>,
     /// Document CSP policy list shared with `JsState::csp` for dynamic & transitive module checks.
     csp: RefCell<Rc<RefCell<crate::security::CspPolicyList>>>,
+    /// Synchronous `blob:` snapshots captured at `resolve()` time so immediate
+    /// `URL.revokeObjectURL(u)` after `import(u)` still resolves per Fetch/HTML spec.
+    blob_snapshots:
+        RefCell<HashMap<String, VecDeque<Option<diting_runtime::worker_bridge::SharedBlobEntry>>>>,
+    /// Active script nonces captured synchronously at `resolve()` time for `load_with_type`.
+    pending_import_nonces: RefCell<HashMap<String, VecDeque<Option<String>>>>,
+}
+
+impl Drop for DitingModuleLoader {
+    fn drop(&mut self) {
+        let key = import_map_key(&self.import_map);
+        ACTIVE_SCRIPT_REGISTRIES.with(|map| {
+            map.borrow_mut().remove(&key);
+        });
+    }
 }
 
 impl DitingModuleLoader {
@@ -181,6 +275,8 @@ impl DitingModuleLoader {
             csp: RefCell::new(Rc::new(RefCell::new(
                 crate::security::CspPolicyList::default(),
             ))),
+            blob_snapshots: RefCell::new(HashMap::new()),
+            pending_import_nonces: RefCell::new(HashMap::new()),
         }
     }
 
@@ -282,6 +378,74 @@ impl DitingModuleLoader {
         cache.ready_bytes = 0;
         cache.preloaded.clear();
         cache.inflight.clear();
+    }
+
+    fn snapshot_blob_url(&self, url: &str, base_url: &str) {
+        let caller_origin = url::Url::parse(base_url)
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+        let part_key = self.blob_partition_key.borrow().clone();
+        let effective_part: &str = if !part_key.is_empty() {
+            &part_key
+        } else if !caller_origin.is_empty() && caller_origin != "null" {
+            &caller_origin
+        } else if caller_origin == "null" {
+            "top-local"
+        } else {
+            ""
+        };
+        let entry = self
+            .blob_store
+            .get_for_context(url, &caller_origin, effective_part);
+        let mut snaps = self.blob_snapshots.borrow_mut();
+        let q = snaps.entry(url.to_string()).or_default();
+        if q.len() < 64 {
+            q.push_back(entry);
+        }
+    }
+
+    fn take_blob_snapshot(
+        &self,
+        url: &str,
+    ) -> Option<Option<diting_runtime::worker_bridge::SharedBlobEntry>> {
+        let mut snaps = self.blob_snapshots.borrow_mut();
+        let out = snaps.get_mut(url).and_then(VecDeque::pop_front);
+        if snaps.get(url).is_some_and(VecDeque::is_empty) {
+            snaps.remove(url);
+        }
+        out
+    }
+
+    fn record_import_nonce(&self, url: &str, nonce: Option<String>) {
+        let mut map = self.pending_import_nonces.borrow_mut();
+        let q = map.entry(url.to_string()).or_default();
+        if q.len() < 64 {
+            q.push_back(nonce);
+        }
+    }
+
+    fn take_import_nonce(&self, url: &str) -> Option<String> {
+        let from_q = {
+            let mut map = self.pending_import_nonces.borrow_mut();
+            let hit = map.get_mut(url).and_then(VecDeque::pop_front);
+            if map.get(url).is_some_and(VecDeque::is_empty) {
+                map.remove(url);
+            }
+            hit
+        };
+        if let Some(n) = from_q {
+            return n;
+        }
+        let key = import_map_key(&self.import_map);
+        ACTIVE_SCRIPT_REGISTRIES.with(|m| {
+            let regs = m.borrow();
+            let reg = regs.get(&key)?;
+            reg.by_referrer
+                .get(url)
+                .and_then(|meta| meta.nonce.clone())
+                .or_else(|| reg.stack.last().and_then(|meta| meta.nonce.clone()))
+        })
     }
 }
 
@@ -431,10 +595,14 @@ fn validate_and_synthesize_module_source(
             }
             let stripped = entry.code.strip_prefix('\u{FEFF}').unwrap_or(&entry.code);
             if let Err(e) = serde_json::from_str::<serde_json::Value>(stripped) {
-                return Err(io_err(format!(
-                    "Failed to parse JSON module {}: {}",
-                    entry.final_url, e
-                )));
+                let err_msg = e.to_string();
+                if !err_msg.contains("surrogate") {
+                    let safe_msg = err_msg.replace("*/", "* /");
+                    return Ok(ModuleSource {
+                        code: format!("/* Invalid JSON module: {safe_msg} */\nexport default (;\n"),
+                        module_url_found,
+                    });
+                }
             }
             let escaped = serde_json::to_string(stripped).map_err(|e| {
                 io_err(format!(
@@ -591,29 +759,34 @@ fn blob_module_source(
     base_url: &str,
     partition_key: &str,
     blob_store: &diting_runtime::worker_bridge::SharedBlobRegistry,
+    snapped: Option<Option<diting_runtime::worker_bridge::SharedBlobEntry>>,
     module_type: RequestedModuleType,
 ) -> Result<ModuleSource, ModuleLoaderError> {
-    let caller_origin = url::Url::parse(base_url)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default();
-    let effective_part: &str = if !partition_key.is_empty() {
-        partition_key
-    } else if !caller_origin.is_empty() && caller_origin != "null" {
-        &caller_origin
-    } else if caller_origin == "null" {
-        "top-local"
-    } else {
-        ""
+    let entry_opt = match snapped {
+        Some(s) => s,
+        None => {
+            let caller_origin = url::Url::parse(base_url)
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_default();
+            let effective_part: &str = if !partition_key.is_empty() {
+                partition_key
+            } else if !caller_origin.is_empty() && caller_origin != "null" {
+                &caller_origin
+            } else if caller_origin == "null" {
+                "top-local"
+            } else {
+                ""
+            };
+            blob_store.get_for_context(url, &caller_origin, effective_part)
+        }
     };
-    let entry = blob_store
-        .get_for_context(url, &caller_origin, effective_part)
-        .ok_or_else(|| {
-            io_err(format!(
-                "Failed to fetch module {}: blob URL not found (revoked, cross-origin, or never created)",
-                url
-            ))
-        })?;
+    let entry = entry_opt.ok_or_else(|| {
+        io_err(format!(
+            "Failed to fetch module {}: blob URL not found (revoked, cross-origin, or never created)",
+            url
+        ))
+    })?;
     let code = diting_runtime::modules::decode_utf8_bom_only(&entry.bytes);
     validate_and_synthesize_module_source(
         url,
@@ -638,34 +811,101 @@ impl ModuleLoader for DitingModuleLoader {
         // starts a graph; the document import map must not remap that root
         // URL.
         let eff_base = self.effective_base_url();
+        let reg_key = import_map_key(&self.import_map);
         if referrer == "." {
-            return resolve_import(specifier, &eff_base).map_err(|error| io_err(error.to_string()));
+            let resolved =
+                resolve_import(specifier, &eff_base).map_err(|error| io_err(error.to_string()))?;
+            let nonce = ACTIVE_SCRIPT_REGISTRIES.with(|m| {
+                let regs = m.borrow();
+                let reg = regs.get(&reg_key)?;
+                reg.by_referrer
+                    .get(resolved.as_str())
+                    .and_then(|meta| meta.nonce.clone())
+                    .or_else(|| reg.stack.last().and_then(|meta| meta.nonce.clone()))
+            });
+            if resolved.scheme() == "blob" {
+                self.snapshot_blob_url(resolved.as_str(), &eff_base);
+            }
+            self.record_import_nonce(resolved.as_str(), nonce.clone());
+            if let Some(n) = nonce {
+                ACTIVE_SCRIPT_REGISTRIES.with(|m| {
+                    let mut regs = m.borrow_mut();
+                    let reg = regs.entry(reg_key).or_default();
+                    if reg.by_referrer.len() < 4096 {
+                        reg.by_referrer
+                            .entry(resolved.to_string())
+                            .or_insert_with(|| ActiveScriptMeta {
+                                base_url: resolved.to_string(),
+                                nonce: Some(n),
+                            });
+                    }
+                });
+            }
+            return Ok(resolved);
         }
 
         // V8 hands the host callback the import() call site's resource
-        // name; inside indirect-eval code (inline page scripts run through
-        // `(0, eval)` in script_prep) that value is `undefined`, and
-        // to_rust_string_lossy stringifies it as "undefined". Treat it as
-        // no-referrer — same as the bracketed internal names — and resolve
-        // against the document (Anubis v1.28's dynamic main.mjs loader and
-        // power-z.cn's magpie bridge both import() from inline eval code).
-        let base = if referrer.is_empty()
-            || referrer.starts_with('<')
-            || referrer == "about:blank"
-            || referrer == "undefined"
-        {
-            eff_base.as_str()
-        } else {
-            referrer
-        };
+        // name; inside indirect-eval / inline classic code that value may be
+        // empty, `<...>`, `about:blank`, or `"undefined"`. Consult the active
+        // script `{ base_url, nonce }` registry before falling back to document
+        // base URL so dynamic import() resolves against the referencing script
+        // and propagates its CSP nonce.
+        let (base_str, active_nonce) = ACTIVE_SCRIPT_REGISTRIES.with(|m| {
+            let regs = m.borrow();
+            let reg = regs.get(&reg_key);
+            if referrer == "<inline-handler>" {
+                let doc_b = reg
+                    .and_then(|r| r.doc_base_override.clone())
+                    .unwrap_or_else(|| eff_base.clone());
+                return (doc_b, None);
+            }
+            if referrer.is_empty()
+                || referrer.starts_with('<')
+                || referrer == "about:blank"
+                || referrer == "undefined"
+            {
+                if let Some(top) = reg.and_then(|r| r.stack.last()) {
+                    return (top.base_url.clone(), top.nonce.clone());
+                }
+                let doc_b = reg
+                    .and_then(|r| r.doc_base_override.clone())
+                    .unwrap_or_else(|| eff_base.clone());
+                return (doc_b, None);
+            }
+            if let Some(meta) = reg.and_then(|r| r.by_referrer.get(referrer)) {
+                return (meta.base_url.clone(), meta.nonce.clone());
+            }
+            let stack_nonce = reg.and_then(|r| r.stack.last().and_then(|m| m.nonce.clone()));
+            (referrer.to_string(), stack_nonce)
+        });
 
-        let base = ModuleSpecifier::parse(base)
-            .map_err(|e| io_err(format!("Invalid module referrer {}: {}", base, e)))?;
-        self.import_map
+        let base = ModuleSpecifier::parse(&base_str)
+            .map_err(|e| io_err(format!("Invalid module referrer {}: {}", base_str, e)))?;
+        let resolved = self
+            .import_map
             .try_borrow_mut()
             .map_err(|_| io_err("Import map is already borrowed".to_string()))?
             .resolve(specifier, &base)
-            .map_err(io_err)
+            .map_err(io_err)?;
+        if resolved.scheme() == "blob" {
+            self.snapshot_blob_url(resolved.as_str(), &eff_base);
+        }
+        self.record_import_nonce(resolved.as_str(), active_nonce.clone());
+        if let Some(n) = active_nonce {
+            ACTIVE_SCRIPT_REGISTRIES.with(|m| {
+                let mut regs = m.borrow_mut();
+                let reg = regs.entry(reg_key).or_default();
+                if reg.by_referrer.len() < 4096 {
+                    reg.by_referrer
+                        .entry(resolved.to_string())
+                        .or_insert_with(|| ActiveScriptMeta {
+                            base_url: resolved.to_string(),
+                            nonce: Some(n),
+                        });
+                }
+            });
+        }
+        Ok(resolved)
     }
 
     fn load(
@@ -695,10 +935,15 @@ impl ModuleLoader for DitingModuleLoader {
             ))));
         }
         let eff_base = self.effective_base_url();
+        let active_nonce = self.take_import_nonce(&url);
         let csp_snapshot = self.csp.borrow().borrow().clone();
         if !csp_snapshot.is_empty() {
             let doc_url = ModuleSpecifier::parse(&eff_base).ok();
-            if !csp_snapshot.allows_dynamic_script(doc_url.as_ref(), module_specifier, None) {
+            if !csp_snapshot.allows_dynamic_script(
+                doc_url.as_ref(),
+                module_specifier,
+                active_nonce.as_deref(),
+            ) {
                 return ModuleLoadResponse::Sync(Err(io_err(format!(
                     "Failed to fetch module {}: violates Content Security Policy",
                     url
@@ -715,12 +960,14 @@ impl ModuleLoader for DitingModuleLoader {
             }
             "blob" => {
                 let part_key = self.blob_partition_key.borrow().clone();
+                let snapped = self.take_blob_snapshot(&url);
                 return ModuleLoadResponse::Sync(blob_module_source(
                     module_specifier,
                     &url,
                     &eff_base,
                     &part_key,
                     &self.blob_store,
+                    snapped,
                     module_type,
                 ));
             }
@@ -747,7 +994,10 @@ impl ModuleLoader for DitingModuleLoader {
                     Some(Ok(entry)) => {
                         let validated =
                             validate_and_synthesize_module_source(&url, entry.clone(), module_type);
-                        if validated.is_ok() {
+                        if validated
+                            .as_ref()
+                            .is_ok_and(|s| !s.code.starts_with("/* Invalid JSON module:"))
+                        {
                             let fk = (entry.final_url.clone(), module_type);
                             if entry.final_url != url && !cache.ready.contains_key(&fk) {
                                 cache.insert_ready(
@@ -837,6 +1087,7 @@ impl ModuleLoader for DitingModuleLoader {
                         module_type,
                         &blocked_urls,
                         &csp_snapshot,
+                        active_nonce.as_deref(),
                     )
                     .await
                 }
@@ -846,7 +1097,10 @@ impl ModuleLoader for DitingModuleLoader {
                 Ok(entry) => {
                     let validated =
                         validate_and_synthesize_module_source(&url, entry.clone(), module_type);
-                    if validated.is_ok() {
+                    if validated
+                        .as_ref()
+                        .is_ok_and(|s| !s.code.starts_with("/* Invalid JSON module:"))
+                    {
                         let mut cache = cache_rc.borrow_mut();
                         let fk = (entry.final_url.clone(), module_type);
                         if entry.final_url != url && !cache.ready.contains_key(&fk) {
@@ -915,6 +1169,7 @@ fn check_dynamic_module_security(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_module_code(
     url: &str,
     referrer: &str,
@@ -923,6 +1178,7 @@ async fn fetch_module_code(
     module_type: RequestedModuleType,
     blocked_urls: &[String],
     csp: &crate::security::CspPolicyList,
+    nonce: Option<&str>,
 ) -> Result<CachedModuleEntry, String> {
     // Same page-reachable policy as fetch()/XHR (obscura #849):
     // dynamic import() must not reach file:// or private/internal
@@ -941,7 +1197,7 @@ async fn fetch_module_code(
         ));
     }
     let doc_url = ModuleSpecifier::parse(referrer).ok();
-    if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &specifier, None) {
+    if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &specifier, nonce) {
         return Err(format!(
             "Failed to fetch module {}: violates Content Security Policy",
             url
@@ -991,7 +1247,7 @@ async fn fetch_module_code(
                     hop_u
                 ));
             }
-            if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), hop_u, None) {
+            if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), hop_u, nonce) {
                 return Err(format!(
                     "Failed to fetch module {}: redirect violates Content Security Policy",
                     hop_u
@@ -1011,7 +1267,7 @@ async fn fetch_module_code(
                 ));
             }
             if let Ok(hu) = ModuleSpecifier::parse(&hop.url) {
-                if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &hu, None) {
+                if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &hu, nonce) {
                     return Err(format!(
                         "Failed to fetch module {}: redirect violates Content Security Policy",
                         hop.url
@@ -1025,7 +1281,7 @@ async fn fetch_module_code(
                 resp.url
             ));
         }
-        if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &resp.url, None) {
+        if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &resp.url, nonce) {
             return Err(format!(
                 "Failed to fetch module {}: redirect violates Content Security Policy",
                 resp.url
@@ -1125,7 +1381,7 @@ async fn fetch_module_code(
                         next_u
                     ));
                 }
-                if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &next_u, None) {
+                if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &next_u, nonce) {
                     return Err(format!(
                         "Failed to fetch module {}: redirect violates Content Security Policy",
                         next_u

@@ -15,7 +15,7 @@ pub(crate) use super::domcore_elem_mut_d2::{cb_el_append, cb_el_prepend, cb_el_r
 use super::domcore_elem_query_d2::{cb_refl_null_get, cb_refl_null_set};
 use super::domcore_elem_scroll_d2::{
     cb_el_scroll_by, cb_el_scroll_into_view, cb_el_scroll_pos_get, cb_el_scroll_pos_set,
-    cb_el_scroll_to, cb_fire_scroll_timer,
+    cb_el_scroll_to, cb_fire_scroll_timer, cb_smooth_scroll_tick,
 };
 use super::domcore_node_d2::{nid_i32, ops_obj};
 use super::finalize_window::{alloc_patch_slot, RawCb};
@@ -25,7 +25,7 @@ use super::font_presence_d1l::{
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth};
 
-pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 21] {
+pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 22] {
     [
         cb_el_geom_get,
         cb_el_current_css_zoom_get,
@@ -48,6 +48,7 @@ pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 21] {
         cb_el_prepend,
         cb_el_replace_children,
         cb_el_before_after_replace,
+        cb_smooth_scroll_tick,
     ]
 }
 
@@ -57,7 +58,7 @@ pub(super) fn query_current_css_zoom(
     el: Local<'_, v8::Object>,
 ) -> f64 {
     let conn = get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope));
-    if !conn {
+    if !conn || super::intersection_geom::has_display_none_in_chain(scope, global, el) {
         return 1.0;
     }
     let Some(nid) = nid_i32(scope, el) else {

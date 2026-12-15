@@ -323,9 +323,145 @@ fn extract_scheme_and_origin(
     (scheme, String::new())
 }
 
+fn is_http_url(s: &str) -> bool {
+    s.len() > 7
+        && (s
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || s.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+}
+
+/// Capture the initiating script/document URL for `PerformanceResourceTiming.initiatorUrl`.
+///
+/// Follows the bottom-most user JS frame on V8's stack (so library helpers like
+/// `loading-resource-lib.js` attribute to their caller), falling back to
+/// `document.currentScript.src` for `<script src=...>` executed under generic
+/// script names, and finally to `document.URL` / `location.href`.
+pub(crate) fn capture_initiator_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> String {
+    if let Some(st) = v8::StackTrace::current_stack_trace(scope, 32) {
+        let count = st.get_frame_count();
+        if count > 0 {
+            if let Some(bottom) = st.get_frame(scope, count - 1) {
+                if let Some(sn) = bottom.get_script_name(scope) {
+                    let s = sn.to_rust_string_lossy(scope);
+                    if is_http_url(&s) {
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(doc) =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(cs) = get_prop(scope, doc, "currentScript")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(src) = get_prop(scope, cs, "src")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| is_http_url(s))
+            {
+                return src;
+            }
+        }
+        if let Some(doc_url) = get_prop(scope, doc, "URL")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty() && s != "about:blank")
+        {
+            return doc_url;
+        }
+    }
+    let (_, page_href) = page_origin_and_href(scope, global);
+    if !page_href.is_empty() && page_href != "about:blank" {
+        return page_href;
+    }
+    String::new()
+}
+
+/// For CSS-initiated static resources (`@import`, `@font-face`, `background-image`),
+/// find the owning external stylesheet `href` if any loaded sheet references this URL.
+fn find_css_initiator_href(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    res_url: &str,
+) -> Option<String> {
+    let needle = res_url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(res_url);
+    let doc =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let sheets =
+        get_prop(scope, doc, "styleSheets").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let len = get_prop(scope, sheets, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    for i in 0..len.min(64) {
+        let Some(sheet) = sheets
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(href) = get_prop(scope, sheet, "href")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| is_http_url(s))
+        else {
+            continue;
+        };
+        if href == res_url {
+            continue;
+        }
+        v8::tc_scope!(let tc, scope);
+        if let Some(rules) =
+            get_prop(tc, sheet, "cssRules").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let rlen = get_prop(tc, rules, "length")
+                .and_then(|v| v.uint32_value(tc))
+                .unwrap_or(0);
+            for j in 0..rlen.min(256) {
+                if let Some(rule) = rules
+                    .get_index(tc, j)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if let Some(txt) = get_prop(tc, rule, "cssText")
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(tc))
+                    {
+                        if txt.contains(needle) || txt.contains(res_url) {
+                            return Some(href);
+                        }
+                    }
+                    if let Some(rhref) = get_prop(tc, rule, "href")
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(tc))
+                    {
+                        if res_url.ends_with(&rhref) || rhref.contains(needle) {
+                            return Some(href);
+                        }
+                    }
+                }
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    None
+}
+
 fn compute_transfer_size(
     tao_passed: bool,
     from_cache: bool,
+    revalidated_304: bool,
     scheme: &str,
     status: i32,
     encoded_body_size: usize,
@@ -333,7 +469,7 @@ fn compute_transfer_size(
     if !tao_passed || from_cache || matches!(scheme, "data" | "blob" | "about") || status == 0 {
         return 0;
     }
-    if status == 304 || encoded_body_size == 0 {
+    if status == 304 || revalidated_304 || encoded_body_size == 0 {
         300
     } else {
         encoded_body_size.saturating_add(300)
@@ -443,6 +579,12 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
         .is_some_and(|v| v.boolean_value(scope))
         || opts
             .and_then(|op| get_prop(scope, op, "fromCache"))
+            .is_some_and(|v| v.boolean_value(scope));
+    let revalidated_304 = parsed
+        .and_then(|p| get_prop(scope, p, "revalidated304"))
+        .is_some_and(|v| v.boolean_value(scope))
+        || opts
+            .and_then(|op| get_prop(scope, op, "revalidated304"))
             .is_some_and(|v| v.boolean_value(scope));
 
     // Determine TAO pass/fail.
@@ -599,6 +741,22 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
     set_prop(scope, o, "responseStatus", rsv.into());
     set_prop(scope, o, "responseEnd", rev.into());
 
+    let init_url_s = opts
+        .and_then(|op| get_prop(scope, op, "initiatorUrl"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            parsed
+                .and_then(|p| get_prop(scope, p, "initiatorUrl"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| capture_initiator_url(scope, global));
+    let iuv = v8_str(scope, &init_url_s);
+    set_prop(scope, o, "initiatorUrl", iuv.into());
+
     let z = v8::Number::new(scope, 0.0);
     let emp = v8_str(scope, "");
 
@@ -679,7 +837,14 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
         let int_v = v8::Number::new(scope, interim);
         set_prop(scope, o, "firstInterimResponseStart", int_v.into());
 
-        let xfer = compute_transfer_size(true, from_cache, &scheme, raw_status, encoded_size);
+        let xfer = compute_transfer_size(
+            true,
+            from_cache,
+            revalidated_304,
+            &scheme,
+            raw_status,
+            encoded_size,
+        );
         let xv = v8::Number::new(scope, xfer as f64);
         let ev = v8::Number::new(scope, encoded_size as f64);
         let dv = v8::Number::new(scope, decoded_size as f64);
@@ -815,6 +980,29 @@ pub(super) fn build_rust_resource_rec<'s>(
     let iv = v8_str(scope, &init);
     set_prop(scope, rec, "initiatorType", iv.into());
 
+    let global = scope.get_current_context().global(scope);
+    let init_url_s = get_prop(scope, r, "initiatorUrl")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if init == "css" {
+                find_css_initiator_href(scope, global, &name)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            let (_, page_href) = page_origin_and_href(scope, global);
+            if !page_href.is_empty() && page_href != "about:blank" {
+                page_href
+            } else {
+                String::new()
+            }
+        });
+    let iuv = v8_str(scope, &init_url_s);
+    set_prop(scope, rec, "initiatorUrl", iuv.into());
+
     let rb = get_prop(scope, r, "renderBlocking").is_some_and(|v| v.boolean_value(scope));
     let rbv = v8::Boolean::new(scope, rb);
     set_prop(scope, rec, "renderBlocking", rbv.into());
@@ -836,6 +1024,14 @@ pub(super) fn build_rust_resource_rec<'s>(
         .split_once(':')
         .map(|(s, _)| s.to_ascii_lowercase())
         .unwrap_or_default();
+    let init_url_s = get_prop(scope, r, "initiatorUrl")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| capture_initiator_url(scope, global));
+    let iuv = v8_str(scope, &init_url_s);
+    set_prop(scope, rec, "initiatorUrl", iuv.into());
+
     let z = v8::Number::new(scope, 0.0);
     let emp = v8_str(scope, "");
 
@@ -879,7 +1075,7 @@ pub(super) fn build_rust_resource_rec<'s>(
             .filter(|n| n.is_finite() && *n >= 0.0)
             .map(|n| n as usize)
             .unwrap_or(decoded);
-        let xfer = compute_transfer_size(true, from_cache, &scheme, raw_status, encoded);
+        let xfer = compute_transfer_size(true, from_cache, false, &scheme, raw_status, encoded);
         let xv = v8::Number::new(scope, xfer as f64);
         let ebs = v8::Number::new(scope, encoded as f64);
         let dbs = v8::Number::new(scope, decoded as f64);
@@ -986,4 +1182,5 @@ pub(super) fn install_perf_rt(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
     // install its delegating trampoline to `globalThis.__diting_recordFetchTimingEx`.
     install_hidden_val(scope, global, "__recordFetchTiming", f_ex.into());
     super::domcore_move_before_d2::install_domcore_overrides(scope, global);
+    super::ws_stream_d2::install_ws_stream(scope, global);
 }

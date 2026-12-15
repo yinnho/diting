@@ -499,6 +499,113 @@ unsafe extern "C" fn cb_node_is_connected_get(info: *const FunctionCallbackInfo)
     rv.set_bool(ok);
 }
 
+/// Compute the HTML §2.5.4 document base URL for a Document (including
+/// detached/XML/DOMParser documents): only an HTML-namespace `<base href>`
+/// element contributes, `data:`/`javascript:` resolved bases are ignored, and
+/// cloned documents preserve `_clonedBaseUrl` when no `<base>` is present.
+pub(crate) fn compute_doc_base_uri<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> Local<'s, v8::String> {
+    let fallback = get_prop(scope, doc, "_clonedBaseUrl")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            get_prop(scope, doc, "_fallbackBaseUrl")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            get_prop(scope, doc, "URL")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            get_prop(scope, doc, "_url")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "about:blank".to_string());
+    let doc_url = get_prop(scope, doc, "URL")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            get_prop(scope, doc, "_url")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| fallback.clone());
+    let sel = v8_str(scope, "base[href]");
+    if let Some(list) = call_method(scope, doc, "querySelectorAll", &[sel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let len = get_prop(scope, list, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        let hk = v8_str(scope, "href");
+        for i in 0..len {
+            let Some(b) = list
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let is_html_ns = get_prop(scope, b, "namespaceURI")
+                .filter(|v| v.is_string())
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
+            if !is_html_ns {
+                continue;
+            }
+            let Some(href) = call_method(scope, b, "getAttribute", &[hk.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+            else {
+                continue;
+            };
+            let trimmed = href.trim();
+            let base_ref = if doc_url == "about:blank" || doc_url == "about:srcdoc" {
+                &fallback
+            } else {
+                &doc_url
+            };
+            if let Some(resolved) = super::htmlelem_form_iframe_d2::resolve_url_against(
+                scope, global, trimmed, base_ref,
+            ) {
+                let low = resolved.to_ascii_lowercase();
+                if !low.starts_with("data:") && !low.starts_with("javascript:") {
+                    return v8_str(scope, &resolved);
+                }
+            }
+            break;
+        }
+    }
+    v8_str(scope, &fallback)
+}
+
+/// Preserve the cloned document's base URL & fallback URL on `dst` when
+/// cloning a `Document` (`Document.prototype.cloneNode`).
+pub(crate) fn copy_cloned_doc_base(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    src: Local<'_, v8::Object>,
+    dst: Local<'_, v8::Object>,
+) {
+    let bu = get_prop(scope, src, "baseURI")
+        .filter(|v| v.is_string())
+        .unwrap_or_else(|| compute_doc_base_uri(scope, global, src).into());
+    def_own_hidden(scope, dst, "_clonedBaseUrl", bu);
+    if let Some(fb) = get_prop(scope, src, "_fallbackBaseUrl").filter(|v| v.is_string()) {
+        def_own_hidden(scope, dst, "_fallbackBaseUrl", fb);
+    }
+}
+
 unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -515,30 +622,7 @@ unsafe extern "C" fn cb_node_base_uri_get(info: *const FunctionCallbackInfo) {
                 .filter(|od| get_prop(tc, *od, "_detachedDoc").is_some_and(|v| v.boolean_value(tc)))
         };
     if let Some(dd) = detached_doc {
-        let bk = v8_str(tc, "base[href]");
-        let base_href = call_method(tc, dd, "querySelector", &[bk.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|b| {
-                let hk = v8_str(tc, "href");
-                call_method(tc, b, "getAttribute", &[hk.into()])
-            })
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(tc))
-            .filter(|s| !s.is_empty());
-        let doc_url = get_prop(tc, dd, "URL")
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(tc))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "about:blank".to_string());
-        if let Some(href) = base_href {
-            if let Some(resolved) =
-                super::htmlelem_form_iframe_d2::resolve_url_against(tc, global, &href, &doc_url)
-            {
-                rv.set(v8_str(tc, &resolved).into());
-                return;
-            }
-        }
-        rv.set(v8_str(tc, &doc_url).into());
+        rv.set(compute_doc_base_uri(tc, global, dd).into());
         return;
     }
     if let Some(od) = resolve_foreign_owner_doc(tc, global, args.this()) {

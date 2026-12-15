@@ -180,6 +180,14 @@ pub(crate) struct ScanPayload {
     pub dce: Vec<i32>,
     pub nd: Vec<String>,
     pub sc: Vec<i32>,
+    /// Parent of the mutation is `<select>` or `<optgroup>` (bit 0x800).
+    pub select_parent: bool,
+    /// Mutated node/subtree includes a `<base>` element (bit 0x1000).
+    pub has_base: bool,
+    /// Removed subtree includes a `<dialog>` element (bit 0x2000).
+    pub has_dialog: bool,
+    /// Removed subtree includes a `<link>` element (bit 0x4000).
+    pub has_link: bool,
 }
 
 pub(crate) type SlotSnapshot = Vec<(NodeId, Vec<(NodeId, Vec<NodeId>)>)>;
@@ -292,6 +300,7 @@ pub(crate) fn scan_families(
     // allocations per large insertion for a walk that consumes every node
     // anyway. Order is the proven-identical preorder.
     let mut all: Vec<i32> = Vec::new();
+    let mut has_base = false;
     for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
         dom.with_node(nid, |node| {
             all.push(nid.raw() as i32);
@@ -310,6 +319,7 @@ pub(crate) fn scan_families(
                 "link" => links.push(nid.raw() as i32),
                 "style" => styles.push(nid.raw() as i32),
                 "iframe" | "frame" => iframes.push(nid.raw() as i32),
+                "base" => has_base = true,
                 _ => {}
             }
         });
@@ -339,6 +349,10 @@ pub(crate) fn scan_families(
         dce,
         nd: nd.touched.clone(),
         sc: Vec::new(),
+        select_parent: false,
+        has_base,
+        has_dialog: false,
+        has_link: false,
     }
 }
 
@@ -355,14 +369,23 @@ pub(crate) fn scan_removal(
 ) -> ScanPayload {
     let mut elements: Vec<i32> = Vec::new();
     let mut all: Vec<i32> = Vec::new();
+    let mut has_base = false;
+    let mut has_dialog = false;
+    let mut has_link = false;
     for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
         let Some(node) = dom.get_node(nid) else {
             continue;
         };
         all.push(nid.raw() as i32);
-        let NodeData::Element { .. } = &node.data else {
+        let NodeData::Element { name, .. } = &node.data else {
             continue;
         };
+        match name.local.as_str() {
+            "base" => has_base = true,
+            "dialog" => has_dialog = true,
+            "link" => has_link = true,
+            _ => {}
+        }
         // `e` is live (the cancellation passes iterate it); the named
         // quadruples that used to ride alongside were dead — the registry
         // untrack is Rust-internal since Phase 1.
@@ -374,6 +397,9 @@ pub(crate) fn scan_removal(
         e: elements,
         a: all,
         nd: nd.touched.clone(),
+        has_base,
+        has_dialog,
+        has_link,
         ..ScanPayload::default()
     }
 }

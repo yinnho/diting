@@ -317,13 +317,22 @@ pub(super) fn attach_worker_network_wrappers(
                         if (!new.target) return OrigWorker.apply(this, arguments);
                         const args = Array.prototype.slice.call(arguments);
                         if (args.length >= 1) {
-                            const wb = workerBase();
-                            const raw = String(args[0]);
-                            if (wb && typeof URLCtor === 'function') {
-                                try {
-                                    args[0] = new URLCtor(raw, wb).href;
-                                } catch (_) {
-                                    args[0] = raw;
+                            const isTtUrl = typeof globalThis.trustedTypes === 'object'
+                                && globalThis.trustedTypes
+                                && typeof globalThis.trustedTypes.isScriptURL === 'function'
+                                && globalThis.trustedTypes.isScriptURL(args[0]);
+                            const ttActive = globalThis._OPS
+                                && typeof globalThis._OPS.op_csp_tt_sink_required === 'function'
+                                && globalThis._OPS.op_csp_tt_sink_required() !== 0;
+                            if (!isTtUrl && !ttActive) {
+                                const wb = workerBase();
+                                const raw = String(args[0]);
+                                if (wb && typeof URLCtor === 'function') {
+                                    try {
+                                        args[0] = new URLCtor(raw, wb).href;
+                                    } catch (_) {
+                                        args[0] = raw;
+                                    }
                                 }
                             }
                         }

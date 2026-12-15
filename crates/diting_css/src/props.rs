@@ -28,8 +28,11 @@ pub(super) enum Alt {
 struct RegProp {
     /// `None` = universal syntax (`*`).
     alts: Option<Vec<Alt>>,
+    raw_syntax: String,
     inherits: bool,
     initial: Option<String>,
+    raw_initial: Option<String>,
+    has_vp_unit: bool,
 }
 
 #[derive(Default)]
@@ -127,10 +130,13 @@ pub(super) fn split_num(s: &str) -> Option<(&str, &str)> {
 }
 
 const ABS_LEN: &[&str] = &["px", "cm", "mm", "q", "in", "pt", "pc"];
-const REL_LEN: &[&str] = &[
-    "em", "rem", "ex", "rex", "cap", "rcap", "ch", "rch", "ic", "ric", "lh", "rlh", "vw", "vh",
-    "vi", "vb", "vmin", "vmax", "svw", "svh", "lvw", "lvh", "dvw", "dvh", "cqw", "cqh", "cqi",
-    "cqb", "cqmin", "cqmax",
+const FONT_CONTAINER_LEN: &[&str] = &[
+    "em", "rem", "ex", "rex", "cap", "rcap", "ch", "rch", "ic", "ric", "lh", "rlh", "cqw", "cqh",
+    "cqi", "cqb", "cqmin", "cqmax",
+];
+const VIEWPORT_LEN: &[&str] = &[
+    "vw", "vh", "vi", "vb", "vmin", "vmax", "svw", "svh", "svi", "svb", "svmin", "svmax", "lvw",
+    "lvh", "lvi", "lvb", "lvmin", "lvmax", "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
 ];
 
 fn is_math_fn(v: &str) -> bool {
@@ -162,7 +168,8 @@ fn type_matches(ty: &str, v: &str) -> bool {
                 Some((n, u)) => {
                     let ul = u.to_ascii_lowercase();
                     ABS_LEN.contains(&ul.as_str())
-                        || REL_LEN.contains(&ul.as_str())
+                        || FONT_CONTAINER_LEN.contains(&ul.as_str())
+                        || VIEWPORT_LEN.contains(&ul.as_str())
                         || (u.is_empty()
                             && n.trim_start_matches(['+', '-'])
                                 .chars()
@@ -189,6 +196,12 @@ fn type_matches(ty: &str, v: &str) -> bool {
             super::parse_color(v).is_some()
                 || v.eq_ignore_ascii_case("currentcolor")
                 || v.eq_ignore_ascii_case("transparent")
+                || (v.ends_with(')') && {
+                    let l = v.to_ascii_lowercase();
+                    l.starts_with("contrast-color(")
+                        || l.starts_with("color-mix(")
+                        || l.starts_with("light-dark(")
+                })
         }
         "custom-ident" => is_ident(v) && !is_css_wide(v),
         "url" => v.to_ascii_lowercase().starts_with("url(") && v.ends_with(')'),
@@ -287,44 +300,60 @@ fn alts_match(alts: &[Alt], value: &str) -> bool {
         Alt::Literal(l) => value == l,
         Alt::Typed { ty, mult: ' ' } => type_matches(ty, value),
         Alt::Typed { ty, mult: '+' } => {
-            let items: Vec<&str> = value.split_whitespace().collect();
+            let items = super::props_compute::split_top_ws(value);
             !items.is_empty() && items.iter().all(|i| type_matches(ty, i))
         }
-        Alt::Typed { ty, .. } => value.split(',').all(|i| type_matches(ty, i)),
+        Alt::Typed { ty, .. } => {
+            let items = super::split_top_level_commas(value);
+            !items.is_empty() && items.iter().all(|i| type_matches(ty, i.trim()))
+        }
     })
 }
 
-/// An initial value must parse for the syntax and not depend on its
-/// environment (relative lengths, `var()`).
+fn contains_unit_in(v: &str, units: &[&str]) -> bool {
+    v.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '+' | '*' | '/'))
+        .any(|tok| {
+            split_num(tok).is_some_and(|(_, u)| units.contains(&u.to_ascii_lowercase().as_str()))
+        })
+}
+
+/// An initial value must parse for the syntax and be computationally
+/// independent (no font-relative / container-relative lengths, no `var()`).
+/// Viewport units (`vw`, `vh`, `vi`, `vb`, `sv*`, `lv*`, `dv*`) ARE
+/// computationally independent per CSS Properties & Values 1.
 fn initial_ok(alts: &[Alt], v: &str) -> bool {
     if is_css_wide(v) || v.to_ascii_lowercase().contains("var(") || !alts_match(alts, v) {
         return false;
     }
-    !v.split(|c: char| c.is_whitespace() || c == ',').any(|tok| {
-        split_num(tok).is_some_and(|(_, u)| REL_LEN.contains(&u.to_ascii_lowercase().as_str()))
-    })
+    !contains_unit_in(v, FONT_CONTAINER_LEN)
 }
 
 fn build(syntax: &str, inherits: bool, initial: Option<&str>) -> Option<RegProp> {
     let alts = parse_syntax(syntax)?;
-    let mut initial = initial.map(|s| s.trim().to_string());
+    let raw_initial = initial.map(|s| s.trim().to_string());
+    let mut computed_initial = raw_initial.clone();
+    let mut has_vp_unit = false;
     // Guard form can't host the `?` (and edition 2021 has no let-chains to
     // collapse the nesting); the universal-`*` arm must not return None.
     if let Some(a) = &alts {
-        let iv = initial.as_deref()?;
+        let iv = raw_initial.as_deref()?;
         if !initial_ok(a, iv) {
             return None;
         }
+        has_vp_unit = contains_unit_in(iv, VIEWPORT_LEN);
         if let Some(norm) =
             super::props_compute::compute_registered_value(a, iv, &super::FontCtx::default())
         {
-            initial = Some(norm);
+            computed_initial = Some(norm);
         }
     }
     Some(RegProp {
         alts,
+        raw_syntax: syntax.trim().to_string(),
         inherits,
-        initial,
+        initial: computed_initial,
+        raw_initial,
+        has_vp_unit,
     })
 }
 
@@ -482,13 +511,55 @@ pub(crate) fn compute_registered(
     })
 }
 
+fn resolve_initial(p: &RegProp, fonts: &super::FontCtx) -> Option<String> {
+    if p.has_vp_unit {
+        if let (Some(alts), Some(raw)) = (&p.alts, &p.raw_initial) {
+            if let Some(norm) = super::props_compute::compute_registered_value(alts, raw, fonts) {
+                return Some(norm);
+            }
+        }
+    }
+    p.initial.clone()
+}
+
 /// The value `var(name)` sees: the element's own/inherited value, else the
-/// registered initial value.
-pub(crate) fn lookup(custom: &HashMap<String, String>, name: &str) -> Option<String> {
+/// registered initial value resolved against `fonts`.
+pub(crate) fn lookup_with_fonts(
+    custom: &HashMap<String, String>,
+    name: &str,
+    fonts: &super::FontCtx,
+) -> Option<String> {
     if let Some(v) = custom.get(name) {
         return Some(v.clone());
     }
-    ACTIVE.with(|r| r.borrow().map.get(name).and_then(|p| p.initial.clone()))
+    ACTIVE.with(|r| {
+        r.borrow()
+            .map
+            .get(name)
+            .and_then(|p| resolve_initial(p, fonts))
+    })
+}
+
+/// The value `var(name)` sees: the element's own/inherited value, else the
+/// registered initial value.
+pub(crate) fn lookup(custom: &HashMap<String, String>, name: &str) -> Option<String> {
+    lookup_with_fonts(custom, name, &super::FontCtx::default())
+}
+
+/// Look up registered metadata `(raw_syntax, inherits, initial)` for `name`.
+pub fn registered_info(name: &str) -> Option<(String, bool, Option<String>)> {
+    ACTIVE.with(|r| {
+        r.borrow()
+            .map
+            .get(name)
+            .map(|p| (p.raw_syntax.clone(), p.inherits, p.initial.clone()))
+    })
+}
+
+/// All currently registered custom property names (both `@property` and
+/// `CSS.registerProperty`).
+pub fn registered_prop_names() -> Vec<String> {
+    ACTIVE.with(|r| r.borrow().map.keys().cloned().collect())
 }
 
 /// The custom-property map a child starts from: the parent's, minus the
@@ -510,15 +581,24 @@ pub(crate) fn inherit_custom(
 }
 
 /// Registered initial values for names the element's map does not carry —
-/// the computed-style snapshot adds them so `getComputedStyle(el)
-/// .getPropertyValue('--x')` sees what `var(--x)` sees.
-pub fn missing_initials(custom: &HashMap<String, String>) -> Vec<(String, String)> {
+/// resolving viewport-unit initials against `fonts`.
+pub fn missing_initials_with_fonts(
+    custom: &HashMap<String, String>,
+    fonts: &super::FontCtx,
+) -> Vec<(String, String)> {
     ACTIVE.with(|r| {
         r.borrow()
             .map
             .iter()
             .filter(|(n, _)| !custom.contains_key(*n))
-            .filter_map(|(n, p)| p.initial.clone().map(|i| (n.clone(), i)))
+            .filter_map(|(n, p)| resolve_initial(p, fonts).map(|i| (n.clone(), i)))
             .collect()
     })
+}
+
+/// Registered initial values for names the element's map does not carry —
+/// the computed-style snapshot adds them so `getComputedStyle(el)
+/// .getPropertyValue('--x')` sees what `var(--x)` sees.
+pub fn missing_initials(custom: &HashMap<String, String>) -> Vec<(String, String)> {
+    missing_initials_with_fonts(custom, &super::FontCtx::default())
 }

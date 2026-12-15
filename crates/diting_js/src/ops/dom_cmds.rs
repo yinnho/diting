@@ -1457,6 +1457,23 @@ pub(crate) fn dom_cmd_create(
             }
             cur.raw().to_string()
         }
+        "script_ctx_push" => {
+            crate::module_loader::script_ctx_push(&gs.import_map, &arg1, &arg2);
+            String::new()
+        }
+        "script_ctx_pop" => {
+            crate::module_loader::script_ctx_pop(&gs.import_map);
+            String::new()
+        }
+        "script_ctx_reg" => {
+            let (base, nonce) = arg2.split_once('\0').unwrap_or((&arg2, ""));
+            crate::module_loader::script_ctx_reg(&gs.import_map, &arg1, base, nonce);
+            String::new()
+        }
+        "script_ctx_sync_doc_base" => {
+            crate::module_loader::script_ctx_set_doc_base(&gs.import_map, &arg1);
+            String::new()
+        }
         _ => return Err((arg1, arg2)),
     })
 }

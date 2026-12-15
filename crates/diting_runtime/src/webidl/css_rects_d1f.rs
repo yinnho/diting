@@ -58,14 +58,19 @@ fn syntax_matchers() -> &'static CssSyntaxMatchers {
             number: Regex::new(&format!("^(?i){num}$")).unwrap(),
             integer: Regex::new(r"^[+-]?\d+$").unwrap(),
             percentage: Regex::new(&format!("^(?i){num}%$")).unwrap(),
-            length: Regex::new(&format!("^(?i)(?:{num}(?:px|cm|mm|q|in|pt|pc)|0)$")).unwrap(),
-            length_percentage: Regex::new(&format!("^(?i)(?:{num}(?:px|cm|mm|q|in|pt|pc|%)|0)$"))
-                .unwrap(),
+            length: Regex::new(&format!(
+                "^(?i)(?:{num}(?:px|cm|mm|q|in|pt|pc|vw|vh|vi|vb|vmin|vmax|svw|svh|svi|svb|svmin|svmax|lvw|lvh|lvi|lvb|lvmin|lvmax|dvw|dvh|dvi|dvb|dvmin|dvmax)|0)$"
+            ))
+            .unwrap(),
+            length_percentage: Regex::new(&format!(
+                "^(?i)(?:{num}(?:px|cm|mm|q|in|pt|pc|vw|vh|vi|vb|vmin|vmax|svw|svh|svi|svb|svmin|svmax|lvw|lvh|lvi|lvb|lvmin|lvmax|dvw|dvh|dvi|dvb|dvmin|dvmax|%)|0)$"
+            ))
+            .unwrap(),
             angle: Regex::new(&format!("^(?i)(?:{num}(?:deg|grad|rad|turn)|0)$")).unwrap(),
             time: Regex::new(&format!("^(?i){num}(?:s|ms)$")).unwrap(),
             resolution: Regex::new(&format!("^(?i){num}(?:dpi|dpcm|dppx|x)$")).unwrap(),
             color: Regex::new(
-                r"^(?i)(?:#[0-9a-f]{3,8}|[a-z]+|(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color)a?\(.*\))$",
+                r"^(?i)(?:#[0-9a-f]{3,8}|[a-z]+|(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color|contrast-color|color-mix|light-dark)a?\(.*\))$",
             )
             .unwrap(),
             image: Regex::new(
@@ -76,7 +81,7 @@ fn syntax_matchers() -> &'static CssSyntaxMatchers {
             transform_fn: Regex::new(r"^(?i)[a-z0-9]+\(.*\)$").unwrap(),
             transform_list: Regex::new(r"^(?i)(?:[a-z0-9]+\(.*\)\s*)+$").unwrap(),
             rel_unit: Regex::new(
-                r"(?i)(?:^|[\d.])(?:em|rem|ex|rex|cap|rcap|ch|rch|ic|ric|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh)$",
+                r"(?i)(?:^|[\d.])(?:em|rem|ex|rex|cap|rcap|ch|rch|ic|ric|lh|rlh|cqw|cqh|cqi|cqb|cqmin|cqmax)(?:$|[^a-z0-9_-])",
             )
             .unwrap(),
             css_wide: Regex::new(r"^(?i)(?:initial|inherit|unset|revert|revert-layer)$").unwrap(),
@@ -187,6 +192,56 @@ fn parse_syntax(s: &str) -> Option<ParsedSyntax<'_>> {
     Some(ParsedSyntax::Alts(alts))
 }
 
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].trim());
+    out
+}
+
+fn split_top_level_ws(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start: Option<usize> = None;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => {
+                depth += 1;
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+            ')' => depth = (depth - 1).max(0),
+            c if depth == 0 && c.is_whitespace() => {
+                if let Some(st) = start.take() {
+                    out.push(&s[st..i]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(st) = start {
+        out.push(&s[st..]);
+    }
+    out
+}
+
 fn matches_syntax(alts: &[SyntaxAlt<'_>], value: &str) -> bool {
     let m = syntax_matchers();
     alts.iter().any(|a| match a {
@@ -195,9 +250,17 @@ fn matches_syntax(alts: &[SyntaxAlt<'_>], value: &str) -> bool {
             if mult.is_empty() {
                 type_test(ty, value) || m.calc_re.is_match(value)
             } else if *mult == "#" {
-                value.split(',').all(|it| type_test(ty, it.trim()))
+                let items = split_top_level_commas(value);
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|it| type_test(ty, it) || m.calc_re.is_match(it))
             } else {
-                value.split_whitespace().all(|it| type_test(ty, it.trim()))
+                let items = split_top_level_ws(value);
+                !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|it| type_test(ty, it) || m.calc_re.is_match(it))
             }
         }
     })
@@ -397,6 +460,9 @@ unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo)
 
 pub fn install_css_register(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let reg = v8::Map::new(scope);
+    let pk = v8_str(scope, "diting:css_reg_map");
+    let pkey = v8::Private::for_api(scope, Some(pk));
+    let _ = global.set_private(scope, pkey, reg.into());
     let reg_slot = alloc_patch_slot(scope, global, reg.into());
     let reg_smi = v8::Integer::new(scope, reg_slot);
 

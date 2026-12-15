@@ -92,6 +92,78 @@
     return new Promise((resolve) => setTimeout(resolve, delay));
   }
 
+  function triggerUserActivation(win) {
+    let cur = win || global;
+    for (let depth = 0; cur && depth < 16; depth++) {
+      try {
+        const ua = cur.navigator && cur.navigator.userActivation;
+        if (ua) {
+          ua._hasBeenActive = true;
+          ua._isActive = true;
+        }
+      } catch (_) {}
+      let next = null;
+      try {
+        if (cur.parent && cur.parent !== cur) next = cur.parent;
+      } catch (_) {}
+      cur = next;
+    }
+  }
+
+  function topMostModalDialog(doc) {
+    if (!doc) return null;
+    try {
+      const stack = global.__diting_modalDialogs;
+      if (Array.isArray(stack)) {
+        for (let i = stack.length - 1; i >= 0; i--) {
+          const d = stack[i];
+          if (d && d.isConnected && d.ownerDocument === doc && d.hasAttribute && d.hasAttribute("open")) {
+            return d;
+          }
+        }
+      }
+    } catch (_) {}
+    try {
+      if (typeof doc.querySelectorAll === "function") {
+        const dlgs = doc.querySelectorAll("dialog[open]");
+        for (let i = dlgs.length - 1; i >= 0; i--) {
+          const d = dlgs[i];
+          if (d && ((typeof d.matches === "function" && d.matches(":modal")) || d._dialogModal)) {
+            return d;
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function isElementInertForHit(doc, el) {
+    if (!el || el.nodeType !== 1) return false;
+    try {
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        if (cur.hasAttribute && cur.hasAttribute("inert")) return true;
+        cur = cur.parentElement || (cur.parentNode && cur.parentNode.host) || null;
+      }
+    } catch (_) {}
+    const topModal = topMostModalDialog(doc);
+    if (topModal && el !== topModal) {
+      try {
+        let cur = el;
+        let inside = false;
+        while (cur) {
+          if (cur === topModal) {
+            inside = true;
+            break;
+          }
+          cur = cur.parentNode || cur.host || null;
+        }
+        if (!inside) return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
   // ---------------------------------------------------------------------------
   // Cookie helpers (CDP Network.* primary, document.cookie JS fallback)
   // ---------------------------------------------------------------------------
@@ -549,6 +621,7 @@
         hit = doc.elementFromPoint(x, y);
       } catch (_) {}
     }
+    let resolved = hit;
     if (originEl && originEl.isConnected && originEl.ownerDocument === doc) {
       if (!hit || hit === doc.documentElement || hit === doc.body) {
         try {
@@ -556,14 +629,18 @@
           const noLayout = r.width === 0 && r.height === 0;
           const inside = x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1;
           if (noLayout || inside) {
-            return originEl;
+            resolved = originEl;
           }
         } catch (_) {
-          return originEl;
+          resolved = originEl;
         }
       }
     }
-    return hit || originEl || doc.body || doc.documentElement;
+    const candidate = resolved || originEl || doc.body || doc.documentElement;
+    if (candidate && isElementInertForHit(doc, candidate)) {
+      return doc;
+    }
+    return candidate;
   }
 
   function makePointerInit(win, ps, mods, act, extra) {
@@ -825,6 +902,9 @@
     }
     const target = getActiveTarget(doc);
     if (!target) return;
+    if (info.key !== "Escape") {
+      triggerUserActivation(win);
+    }
     const KE = winCtor(win, "KeyboardEvent");
     const evInit = {
       key: info.key,
@@ -843,6 +923,9 @@
       metaKey: inputState.modifiers.metaKey,
     };
     const kdOk = KE ? target.dispatchEvent(new KE("keydown", evInit)) : true;
+    if (info.key === " ") {
+      inputState.spaceDownTarget = kdOk ? target : null;
+    }
     if (!kdOk) return;
 
     if (info.printable && KE) {
@@ -919,8 +1002,9 @@
     const target = getActiveTarget(doc);
     if (!target) return;
     const KE = winCtor(win, "KeyboardEvent");
+    let kuOk = true;
     if (KE) {
-      target.dispatchEvent(
+      kuOk = target.dispatchEvent(
         new KE("keyup", {
           key: info.key,
           code: info.code,
@@ -937,6 +1021,16 @@
           metaKey: inputState.modifiers.metaKey,
         })
       );
+    }
+    if (info.key === " ") {
+      const armed = inputState.spaceDownTarget;
+      inputState.spaceDownTarget = null;
+      if (kuOk && armed === target && !isTextControl(target)) {
+        const tag = String(target.tagName || "").toUpperCase();
+        if ((tag === "BUTTON" || tag === "SUMMARY") && typeof target.click === "function") {
+          target.click();
+        }
+      }
     }
   }
 
@@ -988,6 +1082,7 @@
       const targetDoc =
         (ps.originHint && ps.originHint.isConnected && ps.originHint.ownerDocument) || doc;
       const targetWin = (targetDoc && targetDoc.defaultView) || win;
+      triggerUserActivation(targetWin);
       const target = hitTestElement(targetDoc, ps.x, ps.y, ps.originHint);
       if (target !== ps.lastTarget) {
         dispatchHoverTransition(targetWin, ps, mods, ps.lastTarget, target);
@@ -1037,6 +1132,7 @@
       const targetDoc =
         (ps.originHint && ps.originHint.isConnected && ps.originHint.ownerDocument) || doc;
       const targetWin = (targetDoc && targetDoc.defaultView) || win;
+      triggerUserActivation(targetWin);
       const target = hitTestElement(targetDoc, ps.x, ps.y, ps.originHint);
       const init = makePointerInit(targetWin, ps, mods, act, {
         button: btn,
@@ -1217,6 +1313,7 @@
     }
     const win = resolveContextWin(null, element);
     const doc = element.ownerDocument || win.document;
+    triggerUserActivation(win);
     if (typeof element.scrollIntoView === "function") {
       try {
         element.scrollIntoView({ block: "center", inline: "center" });

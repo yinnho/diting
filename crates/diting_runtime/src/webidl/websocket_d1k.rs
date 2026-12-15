@@ -708,31 +708,72 @@ unsafe extern "C" fn cb_ws_open_kick(info: *const FunctionCallbackInfo) {
     let url = rec
         .get_index(scope, 0)
         .unwrap_or_else(|| v8_str(scope, "").into());
+    let url_s = url.to_rust_string_lossy(scope);
+    let iwin = ctx
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let skip_ws_doc_csp =
         super::v8_util::get_priv_bool(scope, ws, super::v8_util::PRIV_WS_WORKER_FLAG);
-    let kv = v8_str(scope, "connect");
-    let ev = v8_str(scope, "");
+    let mut pjson_v = pjson;
     if !skip_ws_doc_csp {
-        let allowed = call_method(
-            scope,
-            ops,
-            "op_csp_allows_url",
-            &[kv.into(), url, ev.into()],
-        )
-        .is_none_or(|v| v.boolean_value(scope));
-        super::csp_report_d2::flush_csp_violations(scope, global);
-        if !allowed {
-            ws_fail(
-                scope,
-                global,
-                ws,
-                rec,
-                "Refused to connect because it violates Content Security Policy",
-            );
-            return;
+        match super::ws_stream_d2::check_ws_iframe_csp(scope, global, iwin, &url_s) {
+            Some(false) => {
+                ws_fail(
+                    scope,
+                    global,
+                    ws,
+                    rec,
+                    "Refused to connect because it violates Content Security Policy",
+                );
+                return;
+            }
+            Some(true) => {
+                let mut ps = pjson.to_rust_string_lossy(scope);
+                if !ps.contains("skipDocCsp") {
+                    if ps.starts_with('[') {
+                        ps = format!("{{\"protocols\":{ps},\"skipDocCsp\":true}}");
+                    } else if ps.ends_with('}') {
+                        ps.pop();
+                        ps.push_str(",\"skipDocCsp\":true}");
+                    }
+                    pjson_v = v8_str(scope, &ps).into();
+                }
+            }
+            None => {
+                let kv = v8_str(scope, "connect");
+                let ev = v8_str(scope, "");
+                let allowed = call_method(
+                    scope,
+                    ops,
+                    "op_csp_allows_url",
+                    &[kv.into(), url, ev.into()],
+                )
+                .is_none_or(|v| v.boolean_value(scope));
+                super::csp_report_d2::flush_csp_violations(scope, global);
+                if !allowed {
+                    ws_fail(
+                        scope,
+                        global,
+                        ws,
+                        rec,
+                        "Refused to connect because it violates Content Security Policy",
+                    );
+                    return;
+                }
+            }
         }
     }
-    let Some(op_p) = call_method(scope, ops, "op_ws_open", &[url, pjson])
+    if super::ws_stream_d2::is_ws_mixed_content_blocked(scope, global, iwin, &url_s) {
+        ws_fail(
+            scope,
+            global,
+            ws,
+            rec,
+            "Mixed Content: An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.",
+        );
+        return;
+    }
+    let Some(op_p) = call_method(scope, ops, "op_ws_open", &[url, pjson_v])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
@@ -788,11 +829,17 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let base = get_prop(scope, global, "location")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|l| get_prop(scope, l, "href"))
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    let iwin = super::iframe_nav_d1n::active_incumbent_window(scope, global);
+    let base_s = super::iframe_nav_d1n::window_base_url(scope, global, iwin);
+    let base: Local<v8::Value> = if base_s.contains("://") {
+        v8_str(scope, &base_s).into()
+    } else {
+        get_prop(scope, global, "location")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|l| get_prop(scope, l, "href"))
+            .filter(|v| v.boolean_value(scope))
+            .unwrap_or_else(|| v8::undefined(scope).into())
+    };
     let parsed_opt = {
         v8::tc_scope!(let tc, scope);
         if base.is_undefined() {
@@ -834,10 +881,10 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
         throw_dom_exception(scope, &msg, "SyntaxError");
         return;
     }
-    let hash = get_prop(scope, parsed, "hash")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    if !hash.is_empty() {
+    if super::ws_stream_d2::has_ws_url_fragment(scope, &url_s, parsed) {
+        let hash = get_prop(scope, parsed, "hash")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
         let frag = hash.strip_prefix('#').unwrap_or(&hash);
         let msg = format!(
             "Failed to construct 'WebSocket': The URL contains a fragment identifier ('{frag}'). Fragment identifiers are not allowed in WebSocket URLs."
@@ -847,6 +894,7 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     }
 
     let mut list: Vec<String> = Vec::new();
+    let mut target_addr_space: Option<String> = None;
     let protos_arg = args.get(1);
     if !protos_arg.is_undefined() {
         let mut used_iter = false;
@@ -875,7 +923,15 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
                     list.extend(items);
                     used_iter = true;
                 } else {
-                    // WebSocketInit option bag: { protocols?: sequence<DOMString> | DOMString }
+                    // WebSocketInit option bag: { protocols?: ..., targetAddressSpace?: ... }
+                    let Ok(tas) = super::ws_stream_d2::validate_ws_target_address_space(
+                        scope,
+                        obj,
+                        "WebSocket",
+                    ) else {
+                        return;
+                    };
+                    target_addr_space = tas;
                     if let Some(p_val) = get_prop(scope, obj, "protocols") {
                         if !p_val.is_undefined() {
                             let mut bag_iter = false;
@@ -994,7 +1050,7 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
     {
         wm_set(scope, wm, this.into(), rec.into());
     }
-    if let Some(iwin) = super::iframe_nav_d1n::active_incumbent_window(scope, global) {
+    if let Some(iwin) = iwin {
         let list = match get_prop(scope, iwin, "_ownedWebSockets")
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
@@ -1035,15 +1091,9 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
         p2,
     );
 
-    let l_arr = v8::Array::new(scope, list.len() as i32);
-    for (i, p) in list.iter().enumerate() {
-        let pv = v8_str(scope, p);
-        l_arr.set_index(scope, i as u32, pv.into());
-    }
-    let pjson = get_prop(scope, global, "JSON")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|j| call_method(scope, j, "stringify", &[l_arr.into()]))
-        .unwrap_or_else(|| v8_str(scope, "[]").into());
+    let pjson_s =
+        super::ws_stream_d2::encode_ws_open_payload(&list, target_addr_space.as_deref(), false);
+    let pjson: Local<v8::Value> = v8_str(scope, &pjson_s).into();
 
     if let Some(pctor) =
         get_prop(scope, global, "Promise").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1051,10 +1101,14 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
         if let Some(pr) = call_method(scope, pctor, "resolve", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let kctx = v8::Array::new(scope, 3);
+            let kctx = v8::Array::new(scope, 4);
             kctx.set_index(scope, 0, this.into());
             kctx.set_index(scope, 1, rec.into());
             kctx.set_index(scope, 2, pjson);
+            let iw_v: Local<v8::Value> = iwin
+                .map(Into::into)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            kctx.set_index(scope, 3, iw_v);
             let kfn = mk_fn(scope, cb_ws_open_kick, "", 0, kctx.into());
             let _ = call_method(scope, pr, "then", &[kfn.into()]);
         }
@@ -1404,10 +1458,15 @@ pub fn install_websocket(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
             v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE,
         );
     }
-    let f_close = mk_fn(scope, cb_ws_close, "close", 2, slot_v);
+    let f_close = mk_fn(scope, cb_ws_close, "close", 0, slot_v);
     let f_send = mk_fn(scope, cb_ws_send, "send", 1, slot_v);
     set_prop(scope, proto, "close", f_close.into());
     set_prop(scope, proto, "send", f_send.into());
+    if let Some(et_ctor) =
+        get_prop(scope, global, "EventTarget").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let _ = ctor.set_prototype(scope, et_ctor.into());
+    }
     let wk = v8_str(scope, "WebSocket");
     let _ = global.define_own_property(
         scope,

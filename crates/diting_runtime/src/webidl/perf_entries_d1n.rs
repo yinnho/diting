@@ -676,10 +676,28 @@ unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
             rv.set(v8_str(scope, &s).into());
         }
         1 => {
-            let s = get_prop(scope, prt, "nextHopProtocol")
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
+            let raw = get_prop(scope, prt, "nextHopProtocol");
+            let s = if let Some(v) = raw.filter(|v| !v.is_undefined()) {
+                if v.boolean_value(scope) {
+                    v.to_rust_string_lossy(scope)
+                } else {
+                    String::new()
+                }
+            } else {
+                let name_s = get_prop(scope, bag, "name")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let st_code = get_prop(scope, prt, "responseStatus")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                if (name_s.starts_with("http://") || name_s.starts_with("https://")) && st_code > 0
+                {
+                    "http/1.1".to_string()
+                } else {
+                    String::new()
+                }
+            };
             rv.set(v8_str(scope, &s).into());
         }
         2 => {
@@ -797,6 +815,13 @@ unsafe extern "C" fn cb_prt_acc(info: *const FunctionCallbackInfo) {
                 .unwrap_or_default();
             rv.set(v8_str(scope, &s).into());
         }
+        29 => {
+            let s = get_prop(scope, prt, "initiatorUrl")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            rv.set(v8_str(scope, &s).into());
+        }
         _ => {}
     }
 }
@@ -831,12 +856,15 @@ fn prt_to_json_obj<'s>(
         "workerCacheLookupStart",
         "workerMatchedSourceType",
         "workerFinalSourceType",
+        "workerMatchedRouterSource",
+        "workerFinalRouterSource",
         "renderBlockingStatus",
         "responseStatus",
         "firstInterimResponseStart",
         "finalResponseHeadersStart",
         "contentEncoding",
         "contentType",
+        "initiatorUrl",
     ] {
         if let Some(v) = get_prop(scope, this, k) {
             set_prop(scope, o, k, v);
@@ -1211,7 +1239,7 @@ pub(super) fn install_perf_entries<'s>(
         cb_prt_ctor,
         Some(slot),
     ) {
-        let getters: [(&str, i32); 29] = [
+        let getters: [(&str, i32); 32] = [
             ("initiatorType", 0),
             ("nextHopProtocol", 1),
             ("renderBlockingStatus", 2),
@@ -1236,11 +1264,14 @@ pub(super) fn install_perf_entries<'s>(
             ("workerCacheLookupStart", 21),
             ("workerMatchedSourceType", 22),
             ("workerFinalSourceType", 23),
+            ("workerMatchedRouterSource", 22),
+            ("workerFinalRouterSource", 23),
             ("responseStatus", 24),
             ("finalResponseHeadersStart", 25),
             ("firstInterimResponseStart", 26),
             ("contentEncoding", 27),
             ("contentType", 28),
+            ("initiatorUrl", 29),
         ];
         for (name, op) in getters {
             let os = mk_op(scope, global, slot, op);

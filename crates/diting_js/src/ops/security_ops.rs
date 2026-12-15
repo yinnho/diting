@@ -4,18 +4,39 @@
 //! `sendBeacon`, dynamic `<script>`, `<link>`, `<style>`, `<iframe>`, `<meta>`,
 //! `eval`/`Function`/`WebAssembly`, and `trustedTypes`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use diting_ops::diting_op;
+use diting_runtime::op_glue::{to_i32_option, to_string};
+use diting_runtime::op_reg::{OpCtx, OpDecl};
+use diting_runtime::spawn_async_op;
 use diting_runtime::state::OpState;
 use url::Url;
 
+use super::cors::{combined_cors_header_value, cors_response_allows};
+use super::fetch_client::select_request_client;
+use super::fetch_gate::validate_fetch_url;
+use super::fetch_ops::{FetchCredentials, FETCH_REDIRECT_LIMIT};
+use super::referrer::fetch_referer;
 use super::SharedState;
 use crate::security::{
-    check_x_frame_options, verify_subresource_integrity, CspPolicyList, ViolationCtx,
+    check_x_frame_options, strip_url_for_report, verify_subresource_integrity, CspPolicyList,
+    CspViolation, ViolationCtx,
 };
 
 const MAX_CSP_META_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    /// Short-lived metadata cache populated by iframe fetch completion so
+    /// `op_csp_allows_framing` can deliver `report-to` and exact `statusCode`
+    /// for enforced `frame-ancestors` violations without changing its signature.
+    static FRAME_REPORT_META: RefCell<HashMap<String, (String, String, u16)>> =
+        RefCell::new(HashMap::new());
+}
 
 /// Optional leading `\0file\0line\0col\0rest` callsite framing used by V8
 /// callbacks and Trusted Types wrappers to pass JS stack locations without
@@ -184,7 +205,7 @@ pub(super) fn op_csp_check_element(
     let mut csp = gs.csp.borrow_mut();
     if matches!(
         kind.as_str(),
-        "script-attr" | "style-attr" | "inline-script" | "inline-style"
+        "script-attr" | "style-attr" | "inline-script" | "inline-style" | "navigation"
     ) {
         let inline_kind = match kind.as_str() {
             "inline-script" => "script",
@@ -438,8 +459,219 @@ pub(super) fn op_csp_doc_report_only_check(
     .to_string()
 }
 
+fn resolve_frame_report_to_endpoint(
+    ep_name: &str,
+    reporting_endpoints: &str,
+    report_to_hdr: &str,
+    base_url: Option<&Url>,
+) -> Option<String> {
+    if ep_name.is_empty() {
+        return None;
+    }
+    let resolve = |raw: &str| -> Option<String> {
+        let u = Url::parse(raw)
+            .ok()
+            .or_else(|| base_url.and_then(|b| b.join(raw).ok()))?;
+        matches!(u.scheme(), "http" | "https").then(|| u.to_string())
+    };
+    for part in reporting_endpoints.split(',') {
+        if let Some((k, rest)) = part.trim().split_once('=') {
+            if k.trim() == ep_name {
+                if let Some(after_q) = rest.trim().strip_prefix('"') {
+                    if let Some(end_q) = after_q.find('"') {
+                        if let Some(u) = resolve(&after_q[..end_q]) {
+                            return Some(u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !report_to_hdr.trim().is_empty() {
+        let wrapped = format!("[{report_to_hdr}]");
+        if let Ok(serde_json::Value::Array(groups)) = serde_json::from_str(&wrapped) {
+            for grp in groups {
+                if grp.get("group").and_then(|v| v.as_str()) != Some(ep_name) {
+                    continue;
+                }
+                if let Some(url_s) = grp
+                    .get("endpoints")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|e| e.get("url"))
+                    .and_then(|v| v.as_str())
+                {
+                    if let Some(u) = resolve(url_s) {
+                        return Some(u);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Deliver `frame-ancestors` CSP reports asynchronously WITHOUT parent cookies
+/// and with an empty `referrer` (CSP3 §5.3 + §6.1.4).
+#[allow(clippy::too_many_arguments)]
+fn deliver_frame_ancestors_reports(
+    proxy_url: Option<String>,
+    frame_url: Option<&Url>,
+    frame_url_str: &str,
+    status_code: u16,
+    disposition: &'static str,
+    reporting_endpoints: &str,
+    report_to_hdr: &str,
+    violations: &[CspViolation],
+) {
+    if violations.is_empty() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let doc_uri = frame_url
+        .map(strip_url_for_report)
+        .unwrap_or_else(|| frame_url_str.to_string());
+    let mut posts: Vec<(String, &'static str, String)> = Vec::new();
+    for v in violations {
+        if let Some(ep_name) = v.report_to.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(ep_url) = resolve_frame_report_to_endpoint(
+                ep_name,
+                reporting_endpoints,
+                report_to_hdr,
+                frame_url,
+            ) {
+                let payload = serde_json::json!([{
+                    "age": 0,
+                    "type": "csp-violation",
+                    "url": doc_uri,
+                    "user_agent": "",
+                    "body": {
+                        "documentURL": doc_uri,
+                        "referrer": "",
+                        "blockedURL": doc_uri,
+                        "effectiveDirective": "frame-ancestors",
+                        "originalPolicy": v.original_policy,
+                        "sourceFile": serde_json::Value::Null,
+                        "sample": "",
+                        "disposition": disposition,
+                        "statusCode": status_code,
+                        "lineNumber": serde_json::Value::Null,
+                        "columnNumber": serde_json::Value::Null,
+                    }
+                }])
+                .to_string();
+                posts.push((ep_url, "application/reports+json", payload));
+                continue;
+            }
+        }
+        if v.report_uris.is_empty() {
+            continue;
+        }
+        let payload = serde_json::json!({
+            "csp-report": {
+                "document-uri": doc_uri,
+                "referrer": "",
+                "violated-directive": "frame-ancestors",
+                "effective-directive": "frame-ancestors",
+                "original-policy": v.original_policy,
+                "disposition": disposition,
+                "blocked-uri": doc_uri,
+                "status-code": status_code,
+                "script-sample": "",
+            }
+        })
+        .to_string();
+        for raw in &v.report_uris {
+            let resolved = Url::parse(raw)
+                .ok()
+                .or_else(|| frame_url.and_then(|b| b.join(raw).ok()));
+            if let Some(u) = resolved.filter(|u| matches!(u.scheme(), "http" | "https")) {
+                posts.push((u.to_string(), "application/csp-report", payload.clone()));
+            }
+        }
+    }
+    for (ep_url, content_type, body) in posts {
+        let proxy = proxy_url.clone();
+        handle.spawn(async move {
+            let Ok(parsed) = Url::parse(&ep_url) else {
+                return;
+            };
+            if validate_fetch_url(&parsed).is_err() {
+                return;
+            }
+            let Ok(client) = select_request_client(&ep_url, proxy.as_deref()).await else {
+                return;
+            };
+            let _ = client
+                .post(ep_url.as_str())
+                .header("Content-Type", content_type)
+                .body(body)
+                .send()
+                .await;
+        });
+    }
+}
+
+#[diting_op]
+pub(super) fn op_csp_report_frame_ancestors(
+    state: &OpState,
+    #[string] frame_url: String,
+    #[string] csp_ro_header: String,
+    #[string] reporting_endpoints: String,
+    #[string] report_to_hdr: String,
+    status_code: u32,
+    #[string] ancestors_json: String,
+) {
+    let status = (status_code & 0xFFFF) as u16;
+    if !frame_url.is_empty()
+        && (!reporting_endpoints.is_empty() || !report_to_hdr.is_empty() || status != 200)
+    {
+        FRAME_REPORT_META.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if map.len() >= 32 {
+                map.clear();
+            }
+            map.insert(
+                frame_url.clone(),
+                (reporting_endpoints.clone(), report_to_hdr.clone(), status),
+            );
+        });
+    }
+    if csp_ro_header.trim().is_empty() {
+        return;
+    }
+    let frame_u = Url::parse(&frame_url).ok();
+    let ancestors: Vec<String> = serde_json::from_str(&ancestors_json).unwrap_or_default();
+    let mut csp_ro = CspPolicyList::default();
+    csp_ro.add_header_value(&csp_ro_header);
+    let violations = csp_ro.check_frame_ancestors_violations(frame_u.as_ref(), &ancestors);
+    if violations.is_empty() {
+        return;
+    }
+    let proxy_url = {
+        let shared = state.borrow::<SharedState>().clone();
+        let gs = shared.borrow();
+        gs.http_client
+            .as_ref()
+            .and_then(|c| c.proxy_url().map(str::to_string))
+    };
+    deliver_frame_ancestors_reports(
+        proxy_url,
+        frame_u.as_ref(),
+        &frame_url,
+        if status == 0 { 200 } else { status },
+        "report",
+        &reporting_endpoints,
+        &report_to_hdr,
+        &violations,
+    );
+}
+
 #[diting_op]
 pub(super) fn op_csp_allows_framing(
+    state: &OpState,
     #[string] csp_header: String,
     #[string] xfo_header: String,
     #[string] frame_url: String,
@@ -447,10 +679,31 @@ pub(super) fn op_csp_allows_framing(
 ) -> bool {
     let frame_u = Url::parse(&frame_url).ok();
     let ancestors: Vec<String> = serde_json::from_str(&ancestors_json).unwrap_or_default();
+    let meta = FRAME_REPORT_META.with(|cell| cell.borrow_mut().remove(&frame_url));
     if !csp_header.trim().is_empty() {
         let mut csp = CspPolicyList::default();
         csp.add_header_value(&csp_header);
-        if !csp.allows_frame_ancestors(frame_u.as_ref(), &ancestors) {
+        let violations = csp.check_frame_ancestors_violations(frame_u.as_ref(), &ancestors);
+        if !violations.is_empty() {
+            let proxy_url = {
+                let shared = state.borrow::<SharedState>().clone();
+                let gs = shared.borrow();
+                gs.http_client
+                    .as_ref()
+                    .and_then(|c| c.proxy_url().map(str::to_string))
+            };
+            let (rep_ep, rep_to, status) =
+                meta.unwrap_or_else(|| (String::new(), String::new(), 200));
+            deliver_frame_ancestors_reports(
+                proxy_url,
+                frame_u.as_ref(),
+                &frame_url,
+                if status == 0 { 200 } else { status },
+                "enforce",
+                &rep_ep,
+                &rep_to,
+                &violations,
+            );
             return false;
         }
         // CSP3 §6.1.4.2: when a CSP `frame-ancestors` directive is present,
@@ -463,6 +716,290 @@ pub(super) fn op_csp_allows_framing(
         return check_x_frame_options(&xfo_header, frame_u.as_ref(), &ancestors);
     }
     true
+}
+
+/// Redirect-safe CORS fetch for Worklet modules and Module Worker static imports.
+/// Evaluates creator document CSP BEFORE the initial network request AND BEFORE
+/// following every 3xx redirect hop (so blocked `swap-origin` redirects never
+/// reach the blocked target URL).
+#[allow(clippy::too_many_arguments)]
+async fn op_csp_fetch_url_body(
+    state: Rc<RefCell<OpState>>,
+    url: String,
+    csp_kind: String,
+    credentials: String,
+    headers_json: String,
+    origin: String,
+    referrer_pack: String,
+) -> Result<String, String> {
+    let fail_json = |csp_blocked: bool, status: u16, err: &str, final_url: &str| {
+        Ok(serde_json::json!({
+            "ok": false,
+            "cspBlocked": csp_blocked,
+            "status": status,
+            "url": final_url,
+            "contentType": "",
+            "bodyBase64": "",
+            "headers": {},
+            "error": err,
+        })
+        .to_string())
+    };
+    let Ok(mut current_url) = Url::parse(&url) else {
+        return fail_json(false, 0, "Invalid URL", &url);
+    };
+    let (doc_url_str, doc_referrer, proxy_url, cookie_jar, blocked_urls) = {
+        let st = state.borrow();
+        let shared = st.borrow::<SharedState>().clone();
+        let gs = shared.borrow();
+        let doc_u = gs.document.url();
+        let doc_r = gs.document.referrer();
+        let proxy = gs
+            .http_client
+            .as_ref()
+            .and_then(|c| c.proxy_url().map(str::to_string));
+        let jar = gs.cookie_jar.clone();
+        let blocked = gs.blocked_urls.clone();
+        if !csp_kind.is_empty() && !gs.csp.borrow().is_empty() {
+            let parsed_doc = Url::parse(&doc_u).ok();
+            let ctx = ViolationCtx::simple(parsed_doc.as_ref(), &doc_u, &doc_r);
+            let allowed =
+                gs.csp
+                    .borrow_mut()
+                    .check_url_and_record(ctx, &csp_kind, &current_url, None, false);
+            if !allowed {
+                return fail_json(
+                    true,
+                    0,
+                    "Blocked by Content Security Policy",
+                    current_url.as_str(),
+                );
+            }
+        }
+        (doc_u, doc_r, proxy, jar, blocked)
+    };
+    let doc_url = Url::parse(&doc_url_str).ok();
+    let page_origin = if !origin.is_empty() {
+        origin
+    } else {
+        doc_url
+            .as_ref()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|| "null".to_string())
+    };
+    let creds = match credentials.as_str() {
+        "omit" => FetchCredentials::Omit,
+        "include" => FetchCredentials::Include,
+        _ => FetchCredentials::SameOrigin,
+    };
+    let mut ref_segs = referrer_pack.split('\0');
+    let ref_policy = ref_segs.next().unwrap_or("").to_string();
+    let ref_init = ref_segs.next().unwrap_or("about:client").to_string();
+    let extra_headers: HashMap<String, String> =
+        serde_json::from_str(&headers_json).unwrap_or_default();
+    let client = match select_request_client(current_url.as_str(), proxy_url.as_deref()).await {
+        Ok(c) => c,
+        Err(e) => return fail_json(false, 0, &e, current_url.as_str()),
+    };
+
+    let mut effective_origin = page_origin.clone();
+    let mut cors_tainted = effective_origin == "null"
+        || current_url.origin().ascii_serialization() != effective_origin;
+
+    for _hop in 0..=FETCH_REDIRECT_LIMIT {
+        if !matches!(current_url.scheme(), "http" | "https")
+            || validate_fetch_url(&current_url).is_err()
+            || blocked_urls
+                .iter()
+                .any(|pat| diting_net::url_pattern_matches(pat, current_url.as_str()))
+        {
+            return fail_json(false, 0, "Request URL blocked", current_url.as_str());
+        }
+        let mut req = client.get(current_url.as_str());
+        for (k, v) in &extra_headers {
+            if !k.starts_with("__diting_") {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        req = req.header("Sec-Fetch-Mode", "cors");
+        let cur_origin = current_url.origin().ascii_serialization();
+        let is_cross = effective_origin == "null" || cur_origin != effective_origin;
+        if is_cross {
+            cors_tainted = true;
+        }
+        req = req.header("Origin", effective_origin.as_str());
+        if let Some(du) = doc_url.as_ref() {
+            let r = fetch_referer(&ref_policy, &ref_init, du, &current_url);
+            if !r.is_empty() {
+                req = req.header("Referer", r);
+            }
+        }
+        let send_creds = match creds {
+            FetchCredentials::Omit => false,
+            FetchCredentials::Include => true,
+            FetchCredentials::SameOrigin => {
+                effective_origin != "null" && cur_origin == effective_origin
+            }
+        };
+        if send_creds {
+            if let Some(jar) = cookie_jar.as_ref() {
+                let cookie_hdr = jar.get_cookie_header(&current_url);
+                if !cookie_hdr.is_empty() {
+                    req = req.header("Cookie", cookie_hdr);
+                }
+            }
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return fail_json(
+                    false,
+                    0,
+                    &format!("Network error: {e}"),
+                    current_url.as_str(),
+                )
+            }
+        };
+        let status = resp.status().as_u16();
+        let resp_headers = diting_net::collect_response_headers(resp.headers());
+        let acao = combined_cors_header_value(resp.headers(), "access-control-allow-origin");
+        let acac = combined_cors_header_value(resp.headers(), "access-control-allow-credentials");
+
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty()) {
+                if cors_tainted && !cors_response_allows(creds, &effective_origin, &acao, &acac) {
+                    return fail_json(false, 0, "CORS error on redirect", current_url.as_str());
+                }
+                let Ok(next_url) = current_url.join(loc) else {
+                    return fail_json(false, 0, "Invalid redirect Location", current_url.as_str());
+                };
+                if !next_url.username().is_empty() || next_url.password().is_some() {
+                    return fail_json(
+                        false,
+                        0,
+                        "CORS redirect contains credentials",
+                        next_url.as_str(),
+                    );
+                }
+                if !csp_kind.is_empty() {
+                    let allowed = {
+                        let st = state.borrow();
+                        let shared = st.borrow::<SharedState>().clone();
+                        let gs = shared.borrow();
+                        if gs.csp.borrow().is_empty() {
+                            true
+                        } else {
+                            let ctx =
+                                ViolationCtx::simple(doc_url.as_ref(), &doc_url_str, &doc_referrer);
+                            gs.csp
+                                .borrow_mut()
+                                .check_url_and_record(ctx, &csp_kind, &next_url, None, true)
+                        }
+                    };
+                    if !allowed {
+                        return fail_json(
+                            true,
+                            0,
+                            "Redirect blocked by Content Security Policy",
+                            next_url.as_str(),
+                        );
+                    }
+                }
+                let next_origin = next_url.origin().ascii_serialization();
+                if next_origin != cur_origin {
+                    if cors_tainted && next_origin != effective_origin {
+                        effective_origin = "null".to_string();
+                    }
+                    cors_tainted = true;
+                }
+                current_url = next_url;
+                continue;
+            }
+        }
+
+        if cors_tainted && !cors_response_allows(creds, &effective_origin, &acao, &acac) {
+            return fail_json(false, 0, "CORS error", current_url.as_str());
+        }
+        let ct = resp_headers
+            .get("content-type")
+            .cloned()
+            .unwrap_or_default();
+        let bytes = match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => {
+                return fail_json(
+                    false,
+                    status,
+                    &format!("Body read error: {e}"),
+                    current_url.as_str(),
+                )
+            }
+        };
+        return Ok(serde_json::json!({
+            "ok": (200..=299).contains(&status),
+            "cspBlocked": false,
+            "status": status,
+            "url": current_url.as_str(),
+            "contentType": ct,
+            "bodyBase64": BASE64.encode(&bytes),
+            "headers": resp_headers,
+            "error": "",
+        })
+        .to_string());
+    }
+    fail_json(false, 0, "Too many redirects", current_url.as_str())
+}
+
+fn op_csp_fetch_url_impl(info: *const v8::FunctionCallbackInfo) -> usize {
+    let info = unsafe { &*info };
+    let parts: v8::FunctionCallbackInfoParts<'_> = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&parts.isolate) };
+    let mut scope_store = unsafe { v8::CallbackScope::new(info) };
+    let scope = unsafe { std::pin::Pin::new_unchecked(&mut scope_store) };
+    let mut scope = scope.init();
+    let promise_id = to_i32_option(&args.get(0)).unwrap_or_default();
+    let url = to_string(&mut scope, &args.get(1));
+    let csp_kind = to_string(&mut scope, &args.get(2));
+    let credentials = to_string(&mut scope, &args.get(3));
+    let headers_json = to_string(&mut scope, &args.get(4));
+    let origin = to_string(&mut scope, &args.get(5));
+    let referrer_pack = to_string(&mut scope, &args.get(6));
+    let opctx = unsafe {
+        &*(v8::Local::<v8::External>::cast_unchecked(args.data()).value() as *const OpCtx)
+    };
+    let state = opctx.state.clone();
+    let fut = async move {
+        op_csp_fetch_url_body(
+            state,
+            url,
+            csp_kind,
+            credentials,
+            headers_json,
+            origin,
+            referrer_pack,
+        )
+        .await
+    };
+    spawn_async_op(isolate, promise_id, fut);
+    0
+}
+
+unsafe extern "C" fn op_csp_fetch_url_entry(info: *const v8::FunctionCallbackInfo) {
+    op_csp_fetch_url_impl(info);
+}
+
+pub(super) fn op_csp_fetch_url_decl() -> OpDecl {
+    let mut decl = OpDecl::new(
+        "op_csp_fetch_url",
+        6,
+        op_csp_fetch_url_entry as _,
+        op_csp_fetch_url_impl,
+    );
+    decl.is_async = true;
+    decl
 }
 
 #[diting_op]

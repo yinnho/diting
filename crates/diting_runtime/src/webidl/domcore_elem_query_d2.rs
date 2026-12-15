@@ -927,18 +927,42 @@ pub(super) unsafe extern "C" fn cb_resolve_inline_handler(info: *const FunctionC
             return;
         }
     }
+    if let Some(ops) =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(doc_base) = get_prop(scope, global, "document")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|d| get_prop(scope, d, "baseURI"))
+            .filter(|v| v.is_string())
+        {
+            let cmd = v8_str(scope, "script_ctx_sync_doc_base");
+            let em = v8_str(scope, "");
+            let _ = call_method(scope, ops, "op_dom", &[cmd.into(), doc_base, em.into()]);
+        }
+    }
     let mut compile_err: Option<Local<v8::Value>> = None;
     let fn_val = {
         v8::tc_scope!(let tc, scope);
+        let raw_src = src_v.to_rust_string_lossy(tc);
+        let wrapped = format!("(function(event){{\n{raw_src}\n}})");
         let compiled = crate::vm::with_internal_codegen_allowed(tc, |s| {
-            get_prop(s, global, "Function")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|fc| {
-                    let ev_p = v8_str(s, "event");
-                    fc.new_instance(s, &[ev_p.into(), src_v])
-                })
-        })
-        .map(|o| o.into());
+            let src_s = v8_str(s, &wrapped);
+            let name_s = v8_str(s, "<inline-handler>");
+            let origin = v8::ScriptOrigin::new(
+                s,
+                name_s.into(),
+                0,
+                0,
+                false,
+                -1,
+                None,
+                false,
+                false,
+                false,
+                None,
+            );
+            v8::Script::compile(s, src_s, Some(&origin)).and_then(|sc| sc.run(s))
+        });
         if tc.has_caught() {
             compile_err = tc.exception();
             tc.reset();

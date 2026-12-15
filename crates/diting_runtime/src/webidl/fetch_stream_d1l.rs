@@ -35,6 +35,7 @@ pub(super) fn make_streaming_fetch_body<'s>(
     ops_arg: Option<Local<'_, v8::Value>>,
     stream_id: Local<'_, v8::Value>,
     signal: Option<Local<'_, v8::Value>>,
+    rt_meta: Option<Local<'_, v8::Value>>,
 ) -> Local<'s, v8::Value> {
     let factory = match get_prop(scope, global, "__diting_mkFetchStreamBody")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -50,7 +51,23 @@ pub(super) fn make_streaming_fetch_body<'s>(
                 const ops = opsArg || globalThis._OPS || (globalThis.Deno && globalThis.Deno.core && globalThis.Deno.core.ops);
                 const sid = String(streamId);
                 let ended = false;
+                let rtRecorded = false;
+                let totalBytes = 0;
                 let ctrlRef = null;
+                const recordRtOnce = () => {
+                    if (rtRecorded || !rtMeta) return;
+                    rtRecorded = true;
+                    try {
+                        const p = rtMeta.parsed;
+                        if (p) {
+                            p.decodedBodySize = totalBytes;
+                            if (!p.encodedBodySize) p.encodedBodySize = totalBytes;
+                        }
+                        if (typeof globalThis.__recordFetchTiming === 'function') {
+                            globalThis.__recordFetchTiming(rtMeta.t0, rtMeta.url, rtMeta.init, p);
+                        }
+                    } catch (_) {}
+                };
                 const abortReason = () => {
                     if (signal && signal.reason !== undefined) return signal.reason;
                     return new DOMException('The operation was aborted.', 'AbortError');
@@ -58,6 +75,7 @@ pub(super) fn make_streaming_fetch_body<'s>(
                 const fireAbortOp = () => {
                     if (ended) return;
                     ended = true;
+                    recordRtOnce();
                     if (ops && typeof ops.op_fetch_url === 'function') {
                         try {
                             const p = ops.op_fetch_url(sid, '__DITING_STREAM_ABORT', '{}', '', '', '', '', '');
@@ -91,6 +109,7 @@ pub(super) fn make_streaming_fetch_body<'s>(
                         }
                         if (!ops || typeof ops.op_fetch_url !== 'function') {
                             ended = true;
+                            recordRtOnce();
                             ctrl.close();
                             return;
                         }
@@ -106,27 +125,31 @@ pub(super) fn make_streaming_fetch_body<'s>(
                                 if (signal && typeof signal.removeEventListener === 'function') {
                                     signal.removeEventListener('abort', onAbort);
                                 }
+                                recordRtOnce();
                                 ctrl.error(new TypeError(msg.error));
                                 return;
+                            }
+                            if (msg.bodyBase64) {
+                                const chunk = globalThis._base64ToUint8Array(msg.bodyBase64);
+                                totalBytes += chunk.byteLength;
+                                ctrl.enqueue(chunk);
                             }
                             if (msg.done) {
                                 ended = true;
                                 if (signal && typeof signal.removeEventListener === 'function') {
                                     signal.removeEventListener('abort', onAbort);
                                 }
+                                recordRtOnce();
                                 ctrl.close();
                                 return;
                             }
-                            const chunk = msg.bodyBase64
-                                ? globalThis._base64ToUint8Array(msg.bodyBase64)
-                                : new Uint8Array(0);
-                            ctrl.enqueue(chunk);
                         }, (e) => {
                             if (ended) return;
                             ended = true;
                             if (signal && typeof signal.removeEventListener === 'function') {
                                 signal.removeEventListener('abort', onAbort);
                             }
+                            recordRtOnce();
                             ctrl.error(e);
                         });
                     },
@@ -136,12 +159,13 @@ pub(super) fn make_streaming_fetch_body<'s>(
                         }
                         fireAbortOp();
                     },
-                }, { highWaterMark: 0 });
+                }, { highWaterMark: 1 });
             "#;
-            let params: [Local<v8::Value>; 4] = [
+            let params: [Local<v8::Value>; 5] = [
                 v8_str(scope, "opsArg").into(),
                 v8_str(scope, "streamId").into(),
                 v8_str(scope, "signal").into(),
+                v8_str(scope, "rtMeta").into(),
                 v8_str(scope, src).into(),
             ];
             let Some(f) = crate::vm::with_internal_codegen_allowed(scope, |s| {
@@ -156,8 +180,9 @@ pub(super) fn make_streaming_fetch_body<'s>(
     };
     let ops_v = ops_arg.unwrap_or_else(|| v8::undefined(scope).into());
     let sig_v = signal.unwrap_or_else(|| v8::undefined(scope).into());
+    let rt_v = rt_meta.unwrap_or_else(|| v8::undefined(scope).into());
     factory
-        .call(scope, global.into(), &[ops_v, stream_id, sig_v])
+        .call(scope, global.into(), &[ops_v, stream_id, sig_v, rt_v])
         .unwrap_or_else(|| v8::null(scope).into())
 }
 

@@ -3,9 +3,6 @@
 #[cfg(feature = "screenshot")]
 use std::collections::HashMap;
 
-#[cfg(not(feature = "screenshot"))]
-use diting_dom::DomTree;
-#[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
 
 #[cfg(feature = "screenshot")]
@@ -183,10 +180,17 @@ pub(crate) fn dom_cmd_sheets(
             const MAX_EXT_SHEETS: usize = 2048;
             const MAX_EXT_SHEET_BYTES: usize = 8 * 1024 * 1024;
             const MAX_EXT_SHEETS_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+            if let Some(rest) = arg1.strip_prefix("\u{0}link_unclaim:") {
+                if let Ok(raw) = rest.parse::<u32>() {
+                    gs.sheet_link_claims.borrow_mut().remove(&NodeId::new(raw));
+                }
+                return Ok("null".to_string());
+            }
             if arg2.is_empty()
                 && (arg1.starts_with("\u{0}adopted_shadow:")
                     || arg1.starts_with("\u{0}style:")
-                    || arg1.starts_with("\u{0}link:"))
+                    || arg1.starts_with("\u{0}link:")
+                    || arg1.starts_with("\u{0}link_en:"))
             {
                 gs.ext_sheets.borrow_mut().remove(&arg1);
             } else if arg2.len() <= MAX_EXT_SHEET_BYTES {

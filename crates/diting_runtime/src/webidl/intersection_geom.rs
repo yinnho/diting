@@ -278,15 +278,16 @@ pub(super) fn elem_overflow_clip_box(
         if let Some(g) =
             super::domcore_elem_box_d2::query_client_offset_geom(scope, global, el, false)
         {
+            let z = super::domcore_elem_box_d2::query_current_css_zoom(scope, global, el);
             return Some(ClipBox {
                 pos_fixed,
                 ox_clips,
                 oy_clips,
                 is_scroll_container,
-                x: bx + g[1],
-                y: by + g[0],
-                w: g[2],
-                h: g[3],
+                x: bx + g[1] * z,
+                y: by + g[0] * z,
+                w: g[2] * z,
+                h: g[3] * z,
             });
         }
     }
@@ -432,6 +433,7 @@ pub(super) fn snap_margin_collapse(lo: f64, hi: f64) -> (f64, f64) {
 
 pub(super) struct RootClipContext<'s> {
     pub root_el: Option<Local<'s, v8::Object>>,
+    pub root_has_box: bool,
     /// `rootBounds` after `rootMargin` (reported on `IntersectionObserverEntry.rootBounds`).
     pub rb_x0: f64,
     pub rb_y0: f64,
@@ -457,6 +459,7 @@ pub(super) struct TargetGeom {
     pub ih: f64,
     pub overlaps: bool,
     pub ratio: f64,
+    pub zero_root_bounds: bool,
 }
 
 pub(super) fn evaluate_target_intersection(
@@ -479,6 +482,7 @@ pub(super) fn evaluate_target_intersection(
             ih: 0.0,
             overlaps: false,
             ratio: 0.0,
+            zero_root_bounds: true,
         };
     }
 
@@ -487,11 +491,34 @@ pub(super) fn evaluate_target_intersection(
         .unwrap_or_else(|| make_rect_init(scope, 0.0, 0.0, 0.0, 0.0));
     let (rx, ry, rw, rh) = rect_nums(scope, r_obj);
 
+    if super::intersection_proj_d2::needs_iframe_projection(scope, global, root_ctx, to) {
+        return super::intersection_proj_d2::evaluate_iframe_chain_projection(
+            scope, global, root_ctx, to, rx, ry, rw, rh,
+        );
+    }
+
     let in_root_tree = root_ctx
         .root_el
         .is_none_or(|r| is_shadow_including_descendant(scope, to, r));
-    let has_box = !has_display_none_in_chain(scope, global, to);
+    let has_box = root_ctx.root_has_box && !has_display_none_in_chain(scope, global, to);
     if !in_root_tree || !has_box {
+        return TargetGeom {
+            active: true,
+            rx: if has_box { rx } else { 0.0 },
+            ry: if has_box { ry } else { 0.0 },
+            rw: if has_box { rw } else { 0.0 },
+            rh: if has_box { rh } else { 0.0 },
+            ix0: 0.0,
+            iy0: 0.0,
+            iw: 0.0,
+            ih: 0.0,
+            overlaps: false,
+            ratio: 0.0,
+            zero_root_bounds: !has_box,
+        };
+    }
+
+    if super::intersection_proj_d2::has_degenerate_3d_transform(scope, global, to) {
         return TargetGeom {
             active: true,
             rx,
@@ -504,6 +531,7 @@ pub(super) fn evaluate_target_intersection(
             ih: 0.0,
             overlaps: false,
             ratio: 0.0,
+            zero_root_bounds: false,
         };
     }
 
@@ -511,6 +539,15 @@ pub(super) fn evaluate_target_intersection(
     let mut iy0 = ry.max(root_ctx.clip_y0);
     let mut ix1 = (rx + rw).min(root_ctx.clip_x1);
     let mut iy1 = (ry + rh).min(root_ctx.clip_y1);
+
+    if let Some((px0, py0, px1, py1)) =
+        super::intersection_proj_d2::elem_clip_path_bbox(scope, global, to, rx, ry, rw, rh)
+    {
+        ix0 = ix0.max(px0);
+        iy0 = iy0.max(py0);
+        ix1 = ix1.min(px1);
+        iy1 = iy1.min(py1);
+    }
 
     let target_fixed = elem_overflow_clip_box(scope, global, to).is_some_and(|c| c.pos_fixed);
     if !target_fixed || root_ctx.root_el.is_some() {
@@ -527,22 +564,50 @@ pub(super) fn evaluate_target_intersection(
             {
                 break;
             }
+            if super::intersection_proj_d2::has_degenerate_3d_transform(scope, global, anc) {
+                ix1 = ix0 - 1.0;
+                break;
+            }
             if let Some(cb) = elem_overflow_clip_box(scope, global, anc) {
-                let (smt, smr, smb, sml) = if cb.is_scroll_container {
-                    parse_margin_px(&root_ctx.scroll_margin, cb.w, cb.h)
-                } else {
-                    (0.0, 0.0, 0.0, 0.0)
-                };
-                if cb.ox_clips {
-                    let (cx0, cx1) = snap_margin_collapse(cb.x - sml, cb.x + cb.w + smr);
-                    ix0 = ix0.max(cx0);
-                    ix1 = ix1.min(cx1);
+                let (mut cx0, mut cy0, mut cx1, mut cy1) = (
+                    if cb.ox_clips { cb.x } else { f64::NEG_INFINITY },
+                    if cb.oy_clips { cb.y } else { f64::NEG_INFINITY },
+                    if cb.ox_clips {
+                        cb.x + cb.w
+                    } else {
+                        f64::INFINITY
+                    },
+                    if cb.oy_clips {
+                        cb.y + cb.h
+                    } else {
+                        f64::INFINITY
+                    },
+                );
+                if let Some((px0, py0, px1, py1)) = super::intersection_proj_d2::elem_clip_path_bbox(
+                    scope, global, anc, cb.x, cb.y, cb.w, cb.h,
+                ) {
+                    cx0 = cx0.max(px0);
+                    cy0 = cy0.max(py0);
+                    cx1 = cx1.min(px1);
+                    cy1 = cy1.min(py1);
                 }
-                if cb.oy_clips {
-                    let (cy0, cy1) = snap_margin_collapse(cb.y - smt, cb.y + cb.h + smb);
-                    iy0 = iy0.max(cy0);
-                    iy1 = iy1.min(cy1);
+                if cb.is_scroll_container {
+                    let (smt, smr, smb, sml) = parse_margin_px(&root_ctx.scroll_margin, cb.w, cb.h);
+                    if cx0.is_finite() {
+                        let (nx0, nx1) = snap_margin_collapse(cx0 - sml, cx1 + smr);
+                        cx0 = nx0;
+                        cx1 = nx1;
+                    }
+                    if cy0.is_finite() {
+                        let (ny0, ny1) = snap_margin_collapse(cy0 - smt, cy1 + smb);
+                        cy0 = ny0;
+                        cy1 = ny1;
+                    }
                 }
+                ix0 = ix0.max(cx0);
+                iy0 = iy0.max(cy0);
+                ix1 = ix1.min(cx1);
+                iy1 = iy1.min(cy1);
                 if cb.pos_fixed && root_ctx.root_el.is_none() {
                     break;
                 }
@@ -580,6 +645,7 @@ pub(super) fn evaluate_target_intersection(
         ih,
         overlaps,
         ratio,
+        zero_root_bounds: false,
     }
 }
 
@@ -720,6 +786,24 @@ pub(super) fn build_root_clip_context<'s>(
         .get(scope, root_k.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .filter(|o| is_instance_of_global(scope, global, (*o).into(), "Element"));
+    let root_has_box = root_el.is_none_or(|el| {
+        is_target_in_active_document(scope, el) && !has_display_none_in_chain(scope, global, el)
+    });
+    if !root_has_box {
+        return RootClipContext {
+            root_el,
+            root_has_box: false,
+            rb_x0: 0.0,
+            rb_y0: 0.0,
+            rb_x1: 0.0,
+            rb_y1: 0.0,
+            clip_x0: 0.0,
+            clip_y0: 0.0,
+            clip_x1: 0.0,
+            clip_y1: 0.0,
+            scroll_margin: String::new(),
+        };
+    }
     let root_cb = root_el.and_then(|el| elem_overflow_clip_box(scope, global, el));
     let (rb_x, rb_y, rb_w, rb_h) = root_cb
         .map(|cb| (cb.x, cb.y, cb.w, cb.h))
@@ -730,8 +814,18 @@ pub(super) fn build_root_clip_context<'s>(
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let (mt, mr, mb, ml) = parse_margin_px(&rm_str, rb_w, rb_h);
-    let (rb_x0, rb_x1) = snap_margin_collapse(rb_x - ml, rb_x + rb_w + mr);
-    let (rb_y0, rb_y1) = snap_margin_collapse(rb_y - mt, rb_y + rb_h + mb);
+    let (mut rb_x0, mut rb_x1) = snap_margin_collapse(rb_x - ml, rb_x + rb_w + mr);
+    let (mut rb_y0, mut rb_y1) = snap_margin_collapse(rb_y - mt, rb_y + rb_h + mb);
+    if let Some(el) = root_el {
+        if let Some((px0, py0, px1, py1)) = super::intersection_proj_d2::elem_clip_path_bbox(
+            scope, global, el, rb_x, rb_y, rb_w, rb_h,
+        ) {
+            rb_x0 = rb_x0.max(px0 - ml);
+            rb_x1 = rb_x1.min(px1 + mr);
+            rb_y0 = rb_y0.max(py0 - mt);
+            rb_y1 = rb_y1.min(py1 + mb);
+        }
+    }
 
     let smk = v8::String::new(scope, "scrollMargin").unwrap();
     let sm_str = st
@@ -749,6 +843,7 @@ pub(super) fn build_root_clip_context<'s>(
     };
     RootClipContext {
         root_el,
+        root_has_box: true,
         rb_x0,
         rb_y0,
         rb_x1,
@@ -1026,8 +1121,8 @@ pub(super) fn measure_resize_target(
     .map_or((0.0, 0.0), |g| {
         let inner_w = (bw - bl - br).max(0.0);
         let inner_h = (bh - bt - bb).max(0.0);
-        let dx = inner_w - g[2] / zoom;
-        let dy = inner_h - g[3] / zoom;
+        let dx = inner_w - g[2];
+        let dy = inner_h - g[3];
         (
             if dx > 1.5 { dx } else { 0.0 },
             if dy > 1.5 { dy } else { 0.0 },

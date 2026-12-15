@@ -193,6 +193,8 @@ impl RuleDeps {
                 | PseudoClass::State(_)
                 | PseudoClass::Valid
                 | PseudoClass::Invalid
+                | PseudoClass::UserValid
+                | PseudoClass::UserInvalid
                 | PseudoClass::Autofill => self.state = true,
                 PseudoClass::Enabled
                 | PseudoClass::Disabled
@@ -223,7 +225,7 @@ impl RuleDeps {
                 // directionality, `:read-only` editability): an attr write
                 // on E can flip these on E's whole subtree, so they re-match
                 // there, not at the element alone.
-                PseudoClass::Dir { .. }
+                PseudoClass::Dir(_)
                 | PseudoClass::Lang(_)
                 | PseudoClass::ReadOnly
                 | PseudoClass::ReadWrite => {

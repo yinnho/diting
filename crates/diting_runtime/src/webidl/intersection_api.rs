@@ -190,7 +190,7 @@ fn fire_observer(
         let Some(entry) = object_create(scope, ep) else {
             continue;
         };
-        let root_b = if tg.active {
+        let root_b = if tg.active && !tg.zero_root_bounds {
             make_rect_init(
                 scope,
                 root_ctx.rb_x0,
@@ -1005,7 +1005,7 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
         scope,
         global,
         "IntersectionObserverEntry",
-        0,
+        1,
         cb_ioe_illegal_ctor,
         None,
     ) else {

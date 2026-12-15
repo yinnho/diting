@@ -49,6 +49,7 @@ pub(super) fn op_set_focus_visible(
     visible: bool,
     was_kbd: i32,
 ) {
+    let explicit_false = was_kbd == -2;
     let wk_opt = if was_kbd < 0 {
         None
     } else {
@@ -85,7 +86,24 @@ pub(super) fn op_set_focus_visible(
             None
         };
         drop_layout_for_node(&gs, dom, target);
-        dom.set_focus_visible(target, visible, wk_opt);
+        dom.set_focus_visible_ex(target, visible, wk_opt, explicit_false);
+    }
+}
+
+#[diting_op]
+pub(super) fn op_set_user_interacted(state: &OpState, nid: i32, interacted: bool) {
+    if nid < 0 {
+        return;
+    }
+    let id = NodeId::new(nid as u32);
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    if let Some(dom) = &gs.dom {
+        if interacted && !dom.has_node(id) {
+            return;
+        }
+        drop_layout_for_node(&gs, dom, Some(id));
+        dom.set_user_interacted(id, interacted);
     }
 }
 
@@ -132,4 +150,47 @@ pub(super) fn op_selector_valid(#[string] sel: String) -> bool {
 #[string]
 pub(super) fn op_selector_normalize(#[string] sel: String) -> String {
     diting_dom::selector::parse_and_serialize_cssom_selector(&sel).unwrap_or_default()
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_registered_prop_info(state: &mut OpState, #[string] name: String) -> String {
+    #[cfg(feature = "screenshot")]
+    {
+        let shared = state.borrow::<SharedState>().clone();
+        let gs = shared.borrow();
+        if let Some(dom) = gs.dom.as_ref() {
+            let epoch = dom.layout_epoch();
+            super::layout_run::ensure_styles_needed(&gs, dom, epoch, None);
+        }
+    }
+    #[cfg(not(feature = "screenshot"))]
+    let _ = state;
+    match diting_css::props::registered_info(&name) {
+        Some((syntax, inherits, initial)) => serde_json::json!({
+            "syntax": syntax,
+            "inherits": inherits,
+            "initial": initial.unwrap_or_default(),
+        })
+        .to_string(),
+        None => String::new(),
+    }
+}
+
+#[diting_op]
+#[string]
+pub(super) fn op_registered_prop_names(state: &mut OpState) -> String {
+    #[cfg(feature = "screenshot")]
+    {
+        let shared = state.borrow::<SharedState>().clone();
+        let gs = shared.borrow();
+        if let Some(dom) = gs.dom.as_ref() {
+            let epoch = dom.layout_epoch();
+            super::layout_run::ensure_styles_needed(&gs, dom, epoch, None);
+        }
+    }
+    #[cfg(not(feature = "screenshot"))]
+    let _ = state;
+    let names = diting_css::props::registered_prop_names();
+    serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string())
 }

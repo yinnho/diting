@@ -7,10 +7,10 @@ use super::domcore_node_d2::{nid_val, ops_obj};
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::html_insert_d1l::{read_tt_kind, read_tt_val_v8_str};
 use super::trusted_types_d2::{
-    check_element_attribute_tt, check_javascript_url, get_crypto_nonce_slot,
-    get_trusted_type_compliant_string, get_trusted_type_compliant_string_ex, is_script_element,
-    is_skip_attr_tt_check, priv_key, set_crypto_nonce_slot, tt_sink_flags, with_skip_attr_tt_check,
-    PRIV_SCRIPT_TEXT, PRIV_SVG_SCRIPT_HREF,
+    check_element_attribute_tt, get_crypto_nonce_slot, get_trusted_type_compliant_string,
+    get_trusted_type_compliant_string_ex, is_script_element, is_skip_attr_tt_check, priv_key,
+    set_crypto_nonce_slot, tt_sink_flags, with_skip_attr_tt_check, PRIV_SCRIPT_TEXT,
+    PRIV_SVG_SCRIPT_HREF,
 };
 use super::worker_d1m::call_method;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
@@ -311,7 +311,7 @@ unsafe extern "C" fn cb_tt_js_url_wrap(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let sink = cfg
+    let _sink = cfg
         .get_index(scope, 1)
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -323,16 +323,14 @@ unsafe extern "C" fn cb_tt_js_url_wrap(info: *const FunctionCallbackInfo) {
         .is_some_and(|v| v.boolean_value(scope));
 
     let this = args.this();
-    let mut arg0 = args.get(0);
+    let arg0 = args.get(0);
     if let Some(s) = arg0.to_string(scope) {
         let raw = s.to_rust_string_lossy(scope);
         let trimmed = raw.trim_start_matches(|c: char| c <= '\u{0020}');
         let low = trimmed.to_ascii_lowercase();
-        if low.starts_with("javascript:") && is_immediate_nav {
-            let Some(new_url) = check_javascript_url(scope, global, trimmed, &sink) else {
-                return;
-            };
-            arg0 = v8_str(scope, &new_url).into();
+        if low.starts_with("javascript:") && is_immediate_nav && !is_iframe_src {
+            super::js_nav_d2::schedule_js_url_nav_current(scope, global, trimmed);
+            return;
         } else if is_iframe_src
             && !trimmed.is_empty()
             && low != "about:blank"
@@ -1111,7 +1109,7 @@ pub fn install_trusted_types_sinks(
     }
     if let Some(if_p) = get_proto_obj(scope, global, "HTMLIFrameElement") {
         wrap_accessor_setter(scope, global, if_p, "src", cb_tt_js_url_wrap, |s, orig| {
-            wrap_js_url_cfg(s, orig, "HTMLIFrameElement src", true, true)
+            wrap_js_url_cfg(s, orig, "HTMLIFrameElement src", true, false)
         });
     }
 
@@ -1177,4 +1175,6 @@ pub fn install_trusted_types_sinks(
             |_, o| o.into(),
         );
     }
+    super::worklet_d2::install_worklets(scope, global);
+    super::js_nav_d2::install_js_nav(scope, global);
 }

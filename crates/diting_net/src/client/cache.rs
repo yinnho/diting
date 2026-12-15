@@ -481,6 +481,30 @@ impl HttpClient {
             .get(url)
             .or_else(|| self.http_cache.get(url))
     }
+
+    /// Context-shared HTTP cache lookup for scripted `fetch()` / XHR (honors
+    /// per-target `cache_disabled` and promotes shared hits into `memory_cache`).
+    pub fn fetch_cache_lookup(
+        &self,
+        url: &str,
+        req_headers: Option<&HashMap<String, String>>,
+    ) -> Option<Response> {
+        match self.cache_lookup(url, req_headers, ResourceType::Fetch) {
+            CacheLookup::Fresh(resp) => Some(resp),
+            _ => None,
+        }
+    }
+
+    /// Store a scripted `fetch()` GET response in both the shared context HTTP
+    /// cache and this client's target-local `memory_cache`.
+    pub fn fetch_cache_store(
+        &self,
+        url: &str,
+        req_headers: Option<&HashMap<String, String>>,
+        response: &Response,
+    ) {
+        self.cache_store(url, req_headers, response, ResourceType::Fetch);
+    }
 }
 
 fn unix_now_secs() -> u64 {

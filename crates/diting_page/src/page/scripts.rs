@@ -79,6 +79,106 @@ impl Page {
         dropped
     }
 
+    fn script_moved_from_prep_doc(&mut self, nid: u32) -> bool {
+        self.js.as_mut().is_some_and(|js| {
+            let code = format!("(function(){{var e=typeof _wrapEl==='function'?_wrapEl({nid}):null;return !!(e&&(e._ditingMovedDoc||(e._ditingPrepDoc&&e.ownerDocument&&e.ownerDocument!==e._ditingPrepDoc)));}})()");
+            js.evaluate(&code)
+                .is_ok_and(|v| v == serde_json::Value::Bool(true))
+        })
+    }
+
+    fn set_script_ctx(&mut self, op: u8, base: &str, nonce: Option<&str>, rfr: Option<&str>) {
+        // op: 0 = pop, 1 = push (+ optional reg), 2 = reg only
+        let Some(js) = &mut self.js else { return };
+        let j = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+        let src = if op == 0 {
+            "globalThis._OPS&&_OPS.op_dom('script_ctx_pop','','');".to_string()
+        } else {
+            let mut s = if op == 1 {
+                format!(
+                    "globalThis._OPS&&_OPS.op_dom('script_ctx_push',{},{});",
+                    j(base),
+                    j(nonce.unwrap_or(""))
+                )
+            } else {
+                String::new()
+            };
+            if let Some(r) = rfr.filter(|x| !x.is_empty()) {
+                let p = format!("{base}\0{}", nonce.unwrap_or(""));
+                s.push_str(&format!(
+                    "globalThis._OPS&&_OPS.op_dom('script_ctx_reg',{},{});",
+                    j(r),
+                    j(&p)
+                ));
+            }
+            s
+        };
+        if !src.is_empty() {
+            let _ = js.execute_script("<script-ctx>", &src);
+        }
+    }
+
+    fn handle_module_graph_err(&mut self, nid: u32, err: &str, filename: &str, is_external: bool) {
+        if self.script_moved_from_prep_doc(nid) {
+            return;
+        }
+        if err.contains("SyntaxError") {
+            if let Some(js) = &mut self.js {
+                let m = serde_json::to_string(err).unwrap_or_else(|_| "\"SyntaxError\"".into());
+                let f = serde_json::to_string(filename).unwrap_or_else(|_| "\"\"".into());
+                let _ = js.execute_script(
+                    "<module-syntax-err>",
+                    &format!("globalThis.__diting_reportUncaughtError&&__diting_reportUncaughtError(new SyntaxError({m}),{f});"),
+                );
+            }
+            if is_external {
+                self.fire_parser_script_event(nid, "load");
+            }
+        } else {
+            self.fire_parser_script_event(nid, "error");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_classic_with_ctx(
+        &mut self,
+        idx: usize,
+        is_ext: bool,
+        inline: &str,
+        nid: u32,
+        base_url: &str,
+        ceiling: i64,
+        deadline_ms: u64,
+        sec: ClassicScriptSecurity<'_>,
+        fetched: &mut std::collections::HashMap<usize, (String, String, diting_net::Response)>,
+        intercept_ids: &std::collections::HashMap<usize, String>,
+    ) {
+        if self.script_moved_from_prep_doc(nid) {
+            return;
+        }
+        let (cb, cr) = if is_ext {
+            fetched
+                .get(&idx)
+                .map(|(u, _, r)| (r.url.to_string(), Some(u.clone())))
+                .unwrap_or_else(|| (base_url.to_string(), None))
+        } else {
+            (base_url.to_string(), None)
+        };
+        self.set_script_ctx(1, &cb, sec.nonce, cr.as_deref());
+        self.run_classic_script_item(
+            idx,
+            is_ext,
+            inline,
+            nid,
+            ceiling,
+            deadline_ms,
+            sec,
+            fetched,
+            intercept_ids,
+        );
+        self.set_script_ctx(0, "", None, None);
+    }
+
     pub(super) async fn execute_scripts(
         &mut self,
         nav_deadline: tokio::time::Instant,
@@ -559,20 +659,23 @@ impl Page {
                     Err((err_msg, mut failure)) => {
                         if matches!(failure, diting_net::NetFailure::Other) {
                             let low = err_msg.to_ascii_lowercase();
-                            if low.contains("blockedbyclient") {
-                                failure = diting_net::NetFailure::BlockedByClient;
-                            } else if low.contains("aborted") {
-                                failure = diting_net::NetFailure::Aborted;
-                            } else if low.contains("internetdisconnected") {
-                                failure = diting_net::NetFailure::InternetDisconnected;
-                            } else if low.contains("connectionrefused") {
-                                failure = diting_net::NetFailure::ConnectionRefused;
-                            } else if low.contains("connectionreset") {
-                                failure = diting_net::NetFailure::ConnectionReset;
-                            } else if low.contains("namenotresolved") {
-                                failure = diting_net::NetFailure::NameNotResolved;
-                            } else if low.contains("timedout") {
-                                failure = diting_net::NetFailure::TimedOut;
+                            const MAP: &[(&str, diting_net::NetFailure)] = &[
+                                ("blockedbyclient", diting_net::NetFailure::BlockedByClient),
+                                ("aborted", diting_net::NetFailure::Aborted),
+                                (
+                                    "internetdisconnected",
+                                    diting_net::NetFailure::InternetDisconnected,
+                                ),
+                                (
+                                    "connectionrefused",
+                                    diting_net::NetFailure::ConnectionRefused,
+                                ),
+                                ("connectionreset", diting_net::NetFailure::ConnectionReset),
+                                ("namenotresolved", diting_net::NetFailure::NameNotResolved),
+                                ("timedout", diting_net::NetFailure::TimedOut),
+                            ];
+                            if let Some((_, nf)) = MAP.iter().find(|(k, _)| low.contains(k)) {
+                                failure = nf.clone();
                             }
                         }
                         failed_rows.push((url, err_msg, failure, intercept_id));
@@ -706,7 +809,8 @@ impl Page {
                     &format!(
                         "globalThis.__parserScriptOrder={o};\
                          globalThis.__parserScriptIdx=new Map(globalThis.__parserScriptOrder.map(function(n,i){{return[n,i];}}));\
-                         globalThis.__parserScriptCeiling=-1;",
+                         globalThis.__parserScriptCeiling=-1;\
+                         if(typeof _wrapEl==='function'){{for(var __pi=0;__pi<globalThis.__parserScriptOrder.length;__pi++){{var __se=_wrapEl(globalThis.__parserScriptOrder[__pi]);if(__se&&!__se._ditingPrepDoc)__se._ditingPrepDoc=document;}}}}",
                         o = order
                     ),
                 );
@@ -759,15 +863,13 @@ impl Page {
                 );
                 break;
             }
-            let ceiling = parser_idx
-                .get(&script.nid)
-                .map(|idx| *idx as i64)
-                .unwrap_or(-1);
-            self.run_classic_script_item(
+            let ceiling = parser_idx.get(&script.nid).map(|x| *x as i64).unwrap_or(-1);
+            self.run_classic_with_ctx(
                 i,
                 script.src.is_some(),
                 &script.inline,
                 script.nid,
+                &script.base_url,
                 ceiling,
                 script_deadline_ms,
                 ClassicScriptSecurity {
@@ -1035,117 +1137,86 @@ impl Page {
         } else {
             self.preloaded_module_graph = None;
         }
-        enum PlannedModuleScript {
-            External { full_url: String, nid: u32 },
-            Inline,
-            FailedExternal { nid: u32 },
+        enum PlannedMod {
+            Ext(String, u32, Option<String>),
+            Inl(u32, String, Option<String>),
+            Fail(u32),
         }
         let mut batch_roots: Vec<(String, Option<String>)> = Vec::new();
         let mut batch_idx_by_url: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        let mut planned_by_mod: Vec<Option<(Option<usize>, PlannedModuleScript)>> =
+        let mut planned_by_mod: Vec<Option<(Option<usize>, PlannedMod)>> =
             Vec::with_capacity(module_scripts.len());
-        for module_script in &module_scripts {
-            if let Some(ref src) = module_script.src {
-                let full_url = resolve_module_specifier(src, &module_script.base_url);
+        for ms in &module_scripts {
+            if let Some(ref src) = ms.src {
+                let full_url = resolve_module_specifier(src, &ms.base_url);
                 tracing::info!("Loading ES module: {}", full_url);
-                let Some(source) = module_sources.get(&full_url) else {
-                    tracing::warn!(
-                        "ES module skipped ({}): not downloaded before the fetch deadline",
-                        full_url
-                    );
-                    planned_by_mod.push(Some((
-                        None,
-                        PlannedModuleScript::FailedExternal {
-                            nid: module_script.nid,
-                        },
-                    )));
-                    continue;
-                };
-                match source {
-                    Ok(entry) => {
-                        if let Some(integ) = module_script
+                let ok_entry = match module_sources.get(&full_url) {
+                    Some(Ok(entry)) => {
+                        let sri_ok = ms
                             .integrity
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                        {
-                            if !diting_js::security::verify_subresource_integrity(
-                                &entry.raw_bytes,
-                                integ,
-                            ) {
-                                tracing::warn!(
-                                    "Refused to execute module {}: Subresource Integrity check failed",
-                                    entry.final_url
-                                );
-                                planned_by_mod.push(Some((
-                                    None,
-                                    PlannedModuleScript::FailedExternal {
-                                        nid: module_script.nid,
-                                    },
-                                )));
-                                continue;
-                            }
-                        }
-                        if !diting_js::module_loader::is_javascript_mime_essence(
+                            .is_none_or(|i| {
+                                diting_js::security::verify_subresource_integrity(
+                                    &entry.raw_bytes,
+                                    i,
+                                )
+                            });
+                        let mime_ok = diting_js::module_loader::is_javascript_mime_essence(
                             &entry.content_type,
-                        ) {
+                        );
+                        if !sri_ok || !mime_ok {
                             tracing::warn!(
-                                "Refused to execute module {}: MIME type ({}) is not a JavaScript MIME type",
+                                "Refused module {} (sri_ok={sri_ok}, mime={})",
                                 entry.final_url,
                                 entry.content_type
                             );
-                            planned_by_mod.push(Some((
-                                None,
-                                PlannedModuleScript::FailedExternal {
-                                    nid: module_script.nid,
-                                },
-                            )));
-                            continue;
+                            None
+                        } else {
+                            Some(entry)
                         }
-                        let idx = *batch_idx_by_url
-                            .entry(entry.final_url.clone())
-                            .or_insert_with(|| {
-                                let i = batch_roots.len();
-                                batch_roots
-                                    .push((entry.final_url.clone(), Some(entry.code.clone())));
-                                i
-                            });
-                        planned_by_mod.push(Some((
-                            Some(idx),
-                            PlannedModuleScript::External {
-                                full_url,
-                                nid: module_script.nid,
-                            },
-                        )));
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         tracing::warn!("ES module error ({}): {}", full_url, e);
-                        planned_by_mod.push(Some((
-                            None,
-                            PlannedModuleScript::FailedExternal {
-                                nid: module_script.nid,
-                            },
-                        )));
+                        None
                     }
+                    None => {
+                        tracing::warn!("ES module skipped ({}): fetch deadline", full_url);
+                        None
+                    }
+                };
+                if let Some(entry) = ok_entry {
+                    let final_u = entry.final_url.clone();
+                    let idx = *batch_idx_by_url.entry(final_u.clone()).or_insert_with(|| {
+                        let i = batch_roots.len();
+                        batch_roots.push((final_u.clone(), Some(entry.code.clone())));
+                        i
+                    });
+                    self.set_script_ctx(2, &final_u, ms.nonce.as_deref(), Some(&final_u));
+                    planned_by_mod.push(Some((
+                        Some(idx),
+                        PlannedMod::Ext(final_u, ms.nid, ms.nonce.clone()),
+                    )));
+                } else {
+                    planned_by_mod.push(Some((None, PlannedMod::Fail(ms.nid))));
                 }
-            } else if !module_script.inline.is_empty() {
+            } else if !ms.inline.is_empty() {
                 if let Some(js) = self.js.as_mut() {
-                    if !js.csp_allows_inline_script(
-                        &module_script.inline,
-                        module_script.nonce.as_deref(),
-                    ) {
-                        tracing::info!(
-                            "Blocked inline module script [nid {}] by CSP",
-                            module_script.nid
-                        );
+                    if !js.csp_allows_inline_script(&ms.inline, ms.nonce.as_deref()) {
+                        tracing::info!("Blocked inline module script [nid {}] by CSP", ms.nid);
                         planned_by_mod.push(None);
                         continue;
                     }
-                    let specifier = js.next_inline_module_specifier(&module_script.base_url);
+                    let spec = js.next_inline_module_specifier(&ms.base_url);
                     let idx = batch_roots.len();
-                    batch_roots.push((specifier, Some(module_script.inline.clone())));
-                    planned_by_mod.push(Some((Some(idx), PlannedModuleScript::Inline)));
+                    batch_roots.push((spec.clone(), Some(ms.inline.clone())));
+                    self.set_script_ctx(2, &ms.base_url, ms.nonce.as_deref(), Some(&spec));
+                    planned_by_mod.push(Some((
+                        Some(idx),
+                        PlannedMod::Inl(ms.nid, ms.base_url.clone(), ms.nonce.clone()),
+                    )));
                 } else {
                     planned_by_mod.push(None);
                 }
@@ -1223,11 +1294,12 @@ impl Page {
                 match item {
                     PostParseItem::Classic(c_idx) => {
                         let script = &all_to_execute[c_idx];
-                        self.run_classic_script_item(
+                        self.run_classic_with_ctx(
                             c_idx,
                             script.src.is_some(),
                             &script.inline,
                             script.nid,
+                            &script.base_url,
                             -1,
                             script_deadline_ms,
                             ClassicScriptSecurity {
@@ -1245,80 +1317,79 @@ impl Page {
                         else {
                             continue;
                         };
-                        if let PlannedModuleScript::FailedExternal { nid } = plan {
-                            self.fire_parser_script_event(nid, "error");
+                        if let PlannedMod::Fail(nid) = plan {
+                            if !self.script_moved_from_prep_doc(nid) {
+                                self.fire_parser_script_event(nid, "error");
+                            }
                             continue;
                         }
-                        let Some(batch_idx) = batch_idx_opt else {
+                        let (Some(bi), Some(graph_res)) = (
+                            batch_idx_opt,
+                            batch_idx_opt.and_then(|i| loaded_graphs.get(i)),
+                        ) else {
                             continue;
                         };
-                        let Some(graph_res) = loaded_graphs.get(batch_idx) else {
-                            continue;
-                        };
-                        let per_mod_budget_ms =
-                            module_eval_budget_ms().min(rem_before(300).max(50));
+                        let budget = module_eval_budget_ms().min(rem_before(300).max(50));
                         match (plan, graph_res) {
-                            (PlannedModuleScript::External { full_url, nid }, Ok(module_id)) => {
-                                if !evaluated_modules.insert(batch_idx) {
-                                    // ES modules evaluate at most once per realm; duplicate
-                                    // `<script type="module">` tags still fire their `load` event.
+                            (PlannedMod::Ext(url, nid, nonce), Ok(mid)) => {
+                                if self.script_moved_from_prep_doc(nid) {
+                                    continue;
+                                }
+                                if !evaluated_modules.insert(bi) {
                                     self.fire_parser_script_event(nid, "load");
                                     continue;
                                 }
-                                let eval_res = match self.js.as_mut() {
-                                    Some(js) => {
+                                self.set_script_ctx(1, &url, nonce.as_deref(), Some(&url));
+                                let res = match self.js.as_mut() {
+                                    Some(js) => Some(
                                         js.evaluate_loaded_module(
-                                            *module_id,
-                                            per_mod_budget_ms,
-                                            &format!("Module {}", full_url),
+                                            *mid,
+                                            budget,
+                                            &format!("Module {url}"),
                                         )
-                                        .await
-                                    }
-                                    None => continue,
+                                        .await,
+                                    ),
+                                    None => None,
                                 };
-                                match eval_res {
-                                    Ok(()) => {
-                                        tracing::info!("ES module loaded: {}", full_url);
-                                        self.record_network_event(
-                                            &full_url,
-                                            "GET",
-                                            "Script",
-                                            200,
-                                            &std::collections::HashMap::new(),
-                                            &std::collections::HashMap::new(),
-                                            0,
-                                        );
-                                        self.fire_parser_script_event(nid, "load");
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!("ES module error ({}): {}", full_url, e);
-                                        self.fire_parser_script_event(nid, "load");
-                                    }
+                                self.set_script_ctx(0, "", None, None);
+                                if let Some(Ok(())) = res {
+                                    let em = std::collections::HashMap::new();
+                                    self.record_network_event(
+                                        &url, "GET", "Script", 200, &em, &em, 0,
+                                    );
+                                    self.fire_parser_script_event(nid, "load");
+                                } else if let Some(Err(e)) = res {
+                                    tracing::warn!("ES module error ({}): {}", url, e);
+                                    self.fire_parser_script_event(nid, "load");
                                 }
                             }
-                            (PlannedModuleScript::External { full_url, nid }, Err(e)) => {
-                                tracing::warn!("ES module error ({}): {}", full_url, e);
-                                self.fire_parser_script_event(nid, "error");
+                            (PlannedMod::Ext(url, nid, _), Err(e)) => {
+                                tracing::warn!("ES module error ({}): {}", url, e);
+                                self.handle_module_graph_err(nid, e, &url, true);
                             }
-                            (PlannedModuleScript::Inline, Ok(module_id)) => {
+                            (PlannedMod::Inl(nid, base, nonce), Ok(mid)) => {
+                                if self.script_moved_from_prep_doc(nid) {
+                                    continue;
+                                }
+                                self.set_script_ctx(1, &base, nonce.as_deref(), None);
                                 if let Some(js) = self.js.as_mut() {
                                     if let Err(e) = js
-                                        .evaluate_loaded_module(
-                                            *module_id,
-                                            per_mod_budget_ms,
-                                            "Inline module",
-                                        )
+                                        .evaluate_loaded_module(*mid, budget, "Inline module")
                                         .await
                                     {
                                         tracing::warn!("Inline ES module error: {}", e);
                                     }
                                 }
+                                self.set_script_ctx(0, "", None, None);
                             }
-                            (PlannedModuleScript::Inline, Err(e)) => {
+                            (PlannedMod::Inl(nid, base, _), Err(e)) => {
                                 tracing::warn!("Inline ES module error: {}", e);
+                                self.handle_module_graph_err(nid, e, &base, false);
                             }
-                            (PlannedModuleScript::FailedExternal { nid }, _) => {
-                                self.fire_parser_script_event(nid, "error");
+                            (PlannedMod::Fail(nid), _) => {
+                                if !self.script_moved_from_prep_doc(nid) {
+                                    self.fire_parser_script_event(nid, "error");
+                                }
                             }
                         }
                     }

@@ -384,6 +384,36 @@ pub(super) fn continue_network_fetch<'s>(
         })
         .unwrap_or_default();
 
+    let fetch_cache = get_prop(scope, init, "cache")
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            req_obj
+                .and_then(|r| get_prop(scope, r, "cache"))
+                .filter(|v| !v.is_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .unwrap_or_else(|| "default".to_string());
+    if !matches!(
+        fetch_cache.as_str(),
+        "default" | "no-store" | "reload" | "no-cache" | "force-cache" | "only-if-cached"
+    ) {
+        return p_reject_type_err(
+            scope,
+            global,
+            &format!(
+                "Failed to execute 'fetch': '{fetch_cache}' is not a valid RequestCache value"
+            ),
+        );
+    }
+    if fetch_cache == "only-if-cached" && fetch_mode != "same-origin" {
+        return p_reject_type_err(
+            scope,
+            global,
+            "Failed to execute 'fetch': 'only-if-cached' can be set only with 'same-origin' mode",
+        );
+    }
+
     let inc_win = super::iframe_nav_d1n::active_incumbent_window(scope, global);
     let page_origin = super::iframe_nav_d1n::window_origin(scope, global, inc_win, "");
     let inc_val: Local<v8::Value> = inc_win
@@ -408,14 +438,27 @@ pub(super) fn continue_network_fetch<'s>(
     let crv = v8_str(scope, &fetch_creds);
     let explicit_sig = rt_init == "xmlhttprequest"
         || super::v8_util::get_priv_bool(scope, init, super::v8_util::PRIV_FETCH_EXPLICIT_SIGNAL);
-    let st_flag = if explicit_sig && signal.is_some() && fetch_integrity.trim().is_empty() {
-        "\0stream"
+    let st_flag = if explicit_sig
+        && signal.is_some()
+        && fetch_integrity.trim().is_empty()
+        && fetch_redirect != "manual"
+    {
+        "stream_sig"
+    } else if rt_init != "xmlhttprequest"
+        && rt_init != "beacon"
+        && fetch_integrity.trim().is_empty()
+        && fetch_redirect != "manual"
+        && !method.eq_ignore_ascii_case("HEAD")
+    {
+        "stream"
     } else {
         ""
     };
     let ref_pack = v8_str(
         scope,
-        &format!("{fetch_ref_pol}\0{fetch_ref}\0{fk_s}\0{fetch_redirect}{st_flag}"),
+        &format!(
+            "{fetch_ref_pol}\0{fetch_ref}\0{fk_s}\0{fetch_redirect}\0{st_flag}\0{fetch_cache}"
+        ),
     );
 
     let op_call = call_method(
@@ -493,7 +536,13 @@ pub(super) fn continue_network_fetch<'s>(
         outer
     };
 
-    let res_ctx = v8::Array::new(scope, 11);
+    let init_url_v = super::v8_util::get_priv_val(scope, init, "diting:fetch_initiator_url")
+        .filter(|v| v.is_string())
+        .unwrap_or_else(|| {
+            let s = super::perf_rt_d2::capture_initiator_url(scope, global);
+            v8_str(scope, &s).into()
+        });
+    let res_ctx = v8::Array::new(scope, 12);
     let k4 = v8::Integer::new(scope, 4);
     let t0_v = v8::Number::new(scope, rt_t0);
     let init_v = v8_str(scope, rt_init);
@@ -512,15 +561,17 @@ pub(super) fn continue_network_fetch<'s>(
     }
     res_ctx.set_index(scope, 9, ops.into());
     res_ctx.set_index(scope, 10, is_head_v.into());
+    res_ctx.set_index(scope, 11, init_url_v);
     let on_res = mk_fn(scope, cb_fetch_step, "", 1, res_ctx.into());
 
-    let thr_ctx = v8::Array::new(scope, 5);
+    let thr_ctx = v8::Array::new(scope, 6);
     let k5 = v8::Integer::new(scope, 5);
     thr_ctx.set_index(scope, 0, k5.into());
     thr_ctx.set_index(scope, 1, fk_v.into());
     thr_ctx.set_index(scope, 2, t0_v.into());
     thr_ctx.set_index(scope, 3, uv.into());
     thr_ctx.set_index(scope, 4, init_v.into());
+    thr_ctx.set_index(scope, 5, init_url_v);
     let on_thr = mk_fn(scope, cb_fetch_step, "", 1, thr_ctx.into());
 
     if let (Ok(pr), Ok(f1), Ok(f2)) = (
@@ -555,6 +606,24 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
+    let this_v = args.this();
+    let this_ok = this_v.is_null_or_undefined()
+        || this_v.strict_equals(global.into())
+        || get_prop(scope, global, "window").is_some_and(|w| this_v.strict_equals(w))
+        || super::iframe_nav_d1n::active_incumbent_window(scope, global)
+            .is_some_and(|iw| this_v.strict_equals(iw.into()))
+        || get_prop(scope, this_v, "_frameEl").is_some_and(|v| !v.is_null_or_undefined())
+        || get_prop(scope, this_v, "_iframeEl").is_some_and(|v| !v.is_null_or_undefined())
+        || get_prop(scope, this_v, "_url")
+            .filter(|v| v.is_string())
+            .is_some()
+            && get_prop(scope, this_v, "document").is_some_and(|v| v.is_object());
+    if !this_ok {
+        reject_type_err(scope, global, &mut rv, "Illegal invocation");
+        return;
+    }
+    let captured_init_url = super::perf_rt_d2::capture_initiator_url(scope, global);
+    let captured_init_url_v: Local<v8::Value> = v8_str(scope, &captured_init_url).into();
     if args.length() < 1 {
         reject_type_err(
             scope,
@@ -615,6 +684,12 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         };
         (input, io, orig_is_req, ro, orig_is_req && !orig_has_body)
     };
+    super::v8_util::set_priv_val(
+        scope,
+        init,
+        "diting:fetch_initiator_url",
+        captured_init_url_v,
+    );
 
     // URL resolution & validation gate — rejects returned Promise per Fetch §5.5
     let url_res = {
@@ -767,7 +842,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         let Some(p) = pctor.new_instance(scope, &[exec.into()]) else {
             return;
         };
-        let task_ctx = v8::Array::new(scope, 9);
+        let task_ctx = v8::Array::new(scope, 10);
         let k0 = v8::Integer::new(scope, 0);
         let uv = v8_str(scope, &url);
         let t0v = v8::Number::new(scope, rt_t0);
@@ -789,6 +864,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         if let Some(sig_v) = signal {
             task_ctx.set_index(scope, 8, sig_v);
         }
+        task_ctx.set_index(scope, 9, captured_init_url_v);
         let task_fn = mk_fn(scope, cb_fetch_step, "", 0, task_ctx.into());
         let z = v8::Integer::new(scope, 0);
         let _ = call_global(
@@ -859,7 +935,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         let Some(p) = pctor.new_instance(scope, &[exec.into()]) else {
             return;
         };
-        let task_ctx = v8::Array::new(scope, 9);
+        let task_ctx = v8::Array::new(scope, 10);
         let k1 = v8::Integer::new(scope, 1);
         let uv = v8_str(scope, &url);
         let t0v = v8::Number::new(scope, rt_t0);
@@ -880,6 +956,7 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         if let Some(sig_v) = signal {
             task_ctx.set_index(scope, 8, sig_v);
         }
+        task_ctx.set_index(scope, 9, captured_init_url_v);
         let task_fn = mk_fn(scope, cb_fetch_step, "", 0, task_ctx.into());
         let z = v8::Integer::new(scope, 0);
         let _ = call_global(

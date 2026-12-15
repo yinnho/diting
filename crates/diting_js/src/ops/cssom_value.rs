@@ -68,6 +68,16 @@ pub(super) fn easing_cssom(e: diting_css::Easing) -> String {
             format_number(c),
             format_number(d)
         ),
+        Easing::Steps(n, pos) => {
+            use diting_css::StepPos;
+            match pos {
+                StepPos::End | StepPos::JumpEnd => format!("steps({n})"),
+                StepPos::Start => format!("steps({n}, start)"),
+                StepPos::JumpStart => format!("steps({n}, jump-start)"),
+                StepPos::JumpNone => format!("steps({n}, jump-none)"),
+                StepPos::JumpBoth => format!("steps({n}, jump-both)"),
+            }
+        }
     }
 }
 
@@ -236,6 +246,8 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "transition-duration",
     "transition-delay",
     "transition-timing-function",
+    "transition-behavior",
+    "scroll-behavior",
 ];
 
 /// elements) they keep the declared spelling.
@@ -1141,9 +1153,8 @@ fn computed_flex_grid(
         // box — a used value this snapshot layer has no box for — so those
         // stay absent and the JS inline chain answers instead of a wrong
         // matrix (GSAP writes inline, so tween state always reflects).
-        "transform" => match &s.transform {
-            None => Some("none".into()),
-            Some(t) => match (t.tx, t.ty) {
+        "transform" => match (&s.transform, &s.transform_3d) {
+            (Some(t), _) => match (t.tx, t.ty) {
                 (Length::Px(tx), Length::Px(ty)) => Some(format!(
                     "matrix({}, {}, {}, {}, {}, {})",
                     format_number(t.a),
@@ -1155,6 +1166,17 @@ fn computed_flex_grid(
                 )),
                 _ => None,
             },
+            (None, Some(m)) => {
+                let parts: Vec<String> = m
+                    .iter()
+                    .map(|&v| {
+                        let clean = if v.abs() < 1e-12 { 0.0 } else { v };
+                        format_number(clean as f32)
+                    })
+                    .collect();
+                Some(format!("matrix3d({})", parts.join(", ")))
+            }
+            (None, None) => Some("none".into()),
         },
         _ => return None,
     })
@@ -1248,6 +1270,22 @@ fn computed_transform_motion(
                 .map(|t| t.easing)
                 .unwrap_or(Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)),
         )),
+        "transition-behavior" => Some(
+            if s.transition
+                .as_ref()
+                .is_some_and(|t| t.behavior_allow_discrete)
+            {
+                "allow-discrete"
+            } else {
+                "normal"
+            }
+            .into(),
+        ),
+        "scroll-behavior" => Some(if s.scroll_behavior_smooth {
+            "smooth".into()
+        } else {
+            "auto".into()
+        }),
         _ => return None,
     })
 }

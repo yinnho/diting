@@ -282,6 +282,72 @@ pub(crate) fn check_pre_insert_valid(
     true
 }
 
+#[inline]
+fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
+    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
+}
+
+#[inline]
+fn scan_has_bit(scope: &mut v8::PinScope<'_, '_>, scan_v: Local<'_, v8::Value>, mask: i32) -> bool {
+    Local::<v8::Object>::try_from(scan_v)
+        .ok()
+        .and_then(|o| scan_bits_of(scope, o))
+        .is_some_and(|b| (b & mask) != 0)
+}
+
+pub(super) fn mark_foreign_doc_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let k = istr(scope, b"__diting_hasForeignDoc");
+    let tr = v8::Boolean::new(scope, true);
+    let _ =
+        global.define_own_property(scope, k.into(), tr.into(), v8::PropertyAttribute::DONT_ENUM);
+}
+
+fn note_cross_doc_move_before_reparent(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+) {
+    let k_fd = istr(scope, b"__diting_hasForeignDoc");
+    let k_ic = istr(scope, b"__diting_iframeDocCount");
+    let has_multi_doc = global.get(scope, k_fd.into()).is_some_and(|v| v.is_true())
+        || global
+            .get(scope, k_ic.into())
+            .and_then(|v| v.int32_value(scope))
+            .is_some_and(|n| n > 0);
+    if !has_multi_doc {
+        return;
+    }
+    let Some(old_doc) = super::iframe_scripts_d1l::node_owning_doc(scope, global, child) else {
+        return;
+    };
+    let Some(dest_doc) = super::iframe_scripts_d1l::node_owning_doc(scope, global, parent) else {
+        return;
+    };
+    if !old_doc.strict_equals(dest_doc.into()) {
+        super::iframe_scripts_d1l::mark_subtree_moved_between_docs(
+            scope, global, child, old_doc, dest_doc,
+        );
+    }
+}
+
+fn sync_doc_base_uri(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if let (Some(ops), Some(doc_base)) = (
+        ops_obj(scope, global),
+        get_prop(scope, global, "document")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|d| get_prop(scope, d, "baseURI"))
+            .filter(|v| v.is_string()),
+    ) {
+        let cmd = v8_str(scope, "script_ctx_sync_doc_base");
+        let em = v8_str(scope, "");
+        let _ = call_method(scope, ops, "op_dom", &[cmd.into(), doc_base, em.into()]);
+    }
+}
+
 fn is_iframe_doc_obj(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> bool {
     !nid_val(scope, obj).is_number()
         && get_prop(scope, obj, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9)
@@ -330,6 +396,7 @@ fn append_child_single(
             super::selection_text_d1n::adjust_ranges_for_pre_remove(scope, global, old_p, c, None);
         }
     }
+    note_cross_doc_move_before_reparent(scope, global, this, c);
     let hint = cnid.int32_value(scope).map(|id| (id, c));
     let Some(scan_v) =
         super::dom_tokens_life_d1g::run_scan_op(scope, global, 0, pnid, cnid, is_batch, hint)
@@ -338,6 +405,12 @@ fn append_child_single(
     };
     let c_v: Local<v8::Value> = c.into();
     post_insert_scan_reactions_ex(scope, global, sr_arr, c_v, scan_v, c_is_elem);
+    if scan_has_bit(scope, scan_v, 0x800) {
+        super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, Some(c));
+    }
+    if scan_has_bit(scope, scan_v, 0x1000) {
+        sync_doc_base_uri(scope, global);
+    }
     true
 }
 
@@ -463,6 +536,7 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
         for &k in &kids {
             let k_is_elem = ep.is_some_and(|p| has_proto_fast(scope, k, p));
             let knid = nid_val(scope, k);
+            note_cross_doc_move_before_reparent(scope, global, this, k);
             pre_remove_for_move_or_insert(scope, global, this, k, knid, None);
             let hint = knid.int32_value(scope).map(|id| (id, k));
             let Some(scan_v) =
@@ -473,8 +547,22 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
             inserted.push((k.into(), scan_v, k_is_elem));
         }
         notify_frag_insert(scope, global, this, &kids);
+        let mut need_sel_reset = false;
+        let mut need_base_sync = false;
         for (k_v, scan_v, k_is_elem) in inserted {
+            if scan_has_bit(scope, scan_v, 0x800) {
+                need_sel_reset = true;
+            }
+            if scan_has_bit(scope, scan_v, 0x1000) {
+                need_base_sync = true;
+            }
             post_insert_scan_reactions_ex(scope, global, sr_arr, k_v, scan_v, k_is_elem);
+        }
+        if need_sel_reset {
+            super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, None);
+        }
+        if need_base_sync {
+            sync_doc_base_uri(scope, global);
         }
         rv.set(c_v);
         return;
@@ -585,6 +673,7 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
             let _ = call_global(scope, global, "__disconnectCustomElementsIn", &[c_v, nv]);
         }
         super::face_d1q::sync_face_after_dom_mutation(scope, global, c_v);
+        super::html_dialog_d2::on_dialog_removed_subtree(scope, global);
         rv.set(c_v);
         return;
     }
@@ -607,6 +696,19 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         let _ = call_global(scope, global, "__moArm", &[]);
     }
     post_remove_scan_reactions_ex(scope, global, sr_arr, c_v, scan_ok, bits, c_is_elem);
+    super::html_dialog_d2::on_dialog_removed_subtree(scope, global);
+    if (bits & 0x800) != 0 {
+        super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, None);
+    }
+    if (bits & 0x1000) != 0 {
+        sync_doc_base_uri(scope, global);
+    }
+    if (bits & 0x2000) != 0 {
+        super::css_state_d2::clear_modal_if_dialog(scope, global, c);
+    }
+    if (bits & 0x4000) != 0 {
+        super::css_state_d2::on_link_removed(scope, global, c);
+    }
     rv.set(c_v);
 }
 
@@ -722,6 +824,7 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
         );
         super::selection_text_d1n::adjust_ranges_for_insert(scope, global, this, target_idx, 1);
     }
+    note_cross_doc_move_before_reparent(scope, global, this, new_c);
     let hint = nnid.int32_value(scope).map(|id| (id, new_c));
     let Some(in_scan) =
         super::dom_tokens_life_d1g::run_scan_op(scope, global, 1, nnid, onid, true, hint)
@@ -787,6 +890,19 @@ pub(super) unsafe extern "C" fn cb_node_replace_child(info: *const FunctionCallb
         );
     }
     post_insert_scan_reactions_ex(scope, global, sr_arr, new_v, in_scan, new_is_elem);
+    super::html_dialog_d2::on_dialog_removed_subtree(scope, global);
+    if scan_has_bit(scope, in_scan, 0x800) || scan_has_bit(scope, out_scan, 0x800) {
+        super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, Some(new_c));
+    }
+    if scan_has_bit(scope, in_scan, 0x1000) || scan_has_bit(scope, out_scan, 0x1000) {
+        sync_doc_base_uri(scope, global);
+    }
+    if scan_has_bit(scope, out_scan, 0x2000) {
+        super::css_state_d2::clear_modal_if_dialog(scope, global, old_c);
+    }
+    if scan_has_bit(scope, out_scan, 0x4000) {
+        super::css_state_d2::on_link_removed(scope, global, old_c);
+    }
     rv.set(old_v);
 }
 
@@ -865,6 +981,7 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
         for &k in &kids {
             let k_is_elem = ep.is_some_and(|p| has_proto_fast(scope, k, p));
             let knid = nid_val(scope, k);
+            note_cross_doc_move_before_reparent(scope, global, this, k);
             pre_remove_for_move_or_insert(scope, global, this, k, knid, Some(ref_o));
             let hint = knid.int32_value(scope).map(|id| (id, k));
             let Some(scan_v) =
@@ -875,8 +992,22 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
             inserted.push((k.into(), scan_v, k_is_elem));
         }
         notify_frag_insert(scope, global, this, &kids);
+        let mut need_sel_reset = false;
+        let mut need_base_sync = false;
         for (k_v, scan_v, k_is_elem) in inserted {
+            if scan_has_bit(scope, scan_v, 0x800) {
+                need_sel_reset = true;
+            }
+            if scan_has_bit(scope, scan_v, 0x1000) {
+                need_base_sync = true;
+            }
             post_insert_scan_reactions_ex(scope, global, sr_arr, k_v, scan_v, k_is_elem);
+        }
+        if need_sel_reset {
+            super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, None);
+        }
+        if need_base_sync {
+            sync_doc_base_uri(scope, global);
         }
         rv.set(n_v);
         return;
@@ -925,6 +1056,7 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
             }
         }
     }
+    note_cross_doc_move_before_reparent(scope, global, this, n_o);
     let hint = nnid.int32_value(scope).map(|id| (id, n_o));
     let is_batch = batch.boolean_value(scope);
     let Some(scan_v) =
@@ -933,6 +1065,12 @@ pub(super) unsafe extern "C" fn cb_node_insert_before(info: *const FunctionCallb
         return;
     };
     post_insert_scan_reactions_ex(scope, global, sr_arr, n_v, scan_v, n_is_elem);
+    if scan_has_bit(scope, scan_v, 0x800) {
+        super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, Some(n_o));
+    }
+    if scan_has_bit(scope, scan_v, 0x1000) {
+        sync_doc_base_uri(scope, global);
+    }
     rv.set(n_v);
 }
 

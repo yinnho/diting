@@ -784,41 +784,89 @@ unsafe extern "C" fn cb_pi_target_get(info: *const FunctionCallbackInfo) {
     }
 }
 
-pub(crate) fn is_valid_pi_target_str(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let start_ok = |c: char| -> bool {
-        let u = c as u32;
-        c.is_ascii_alphabetic()
-            || c == '_'
-            || c == ':'
-            || (0x00C0..=0x00D6).contains(&u)
-            || (0x00D8..=0x00F6).contains(&u)
-            || (0x00F8..=0x02FF).contains(&u)
-            || (0x0370..=0x037D).contains(&u)
-            || (0x037F..=0x1FFF).contains(&u)
-            || (0x200C..=0x200D).contains(&u)
-            || (0x2070..=0x218F).contains(&u)
-            || (0x2C00..=0x2FEF).contains(&u)
-            || (0x3001..=0xD7FF).contains(&u)
-            || (0xF900..=0xFDCF).contains(&u)
-            || (0xFDF0..=0xFFFD).contains(&u)
-    };
-    if !start_ok(first) {
+fn is_xml_name_start_char(c: char) -> bool {
+    let u = c as u32;
+    c.is_ascii_alphabetic()
+        || c == '_'
+        || c == ':'
+        || (0x00C0..=0x00D6).contains(&u)
+        || (0x00D8..=0x00F6).contains(&u)
+        || (0x00F8..=0x02FF).contains(&u)
+        || (0x0370..=0x037D).contains(&u)
+        || (0x037F..=0x1FFF).contains(&u)
+        || (0x200C..=0x200D).contains(&u)
+        || (0x2070..=0x218F).contains(&u)
+        || (0x2C00..=0x2FEF).contains(&u)
+        || (0x3001..=0xD7FF).contains(&u)
+        || (0xF900..=0xFDCF).contains(&u)
+        || (0xFDF0..=0xFFFD).contains(&u)
+        || (0x10000..=0xEFFFF).contains(&u)
+}
+
+fn is_xml_name_char(c: char) -> bool {
+    let u = c as u32;
+    is_xml_name_start_char(c)
+        || c.is_ascii_digit()
+        || c == '.'
+        || c == '-'
+        || u == 0x00B7
+        || (0x0300..=0x036F).contains(&u)
+        || (0x203F..=0x2040).contains(&u)
+}
+
+/// Validate a V8 string as an XML 1.0 (5th Ed.) `Name` for
+/// `Document.createProcessingInstruction`, rejecting lone UTF-16 surrogates
+/// (which `to_rust_string_lossy` would replace with valid `U+FFFD`).
+pub(crate) fn is_valid_pi_target_v8(
+    scope: &mut v8::PinScope<'_, '_>,
+    js_str: Local<'_, v8::String>,
+) -> bool {
+    let len = js_str.length();
+    if len == 0 {
         return false;
     }
-    chars.all(|c| {
-        let u = c as u32;
-        start_ok(c)
-            || c.is_ascii_digit()
-            || c == '.'
-            || c == '-'
-            || u == 0x00B7
-            || (0x0300..=0x036F).contains(&u)
-            || (0x203F..=0x2040).contains(&u)
-    })
+    let mut buf = vec![0u16; len];
+    js_str.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+    let mut iter = std::char::decode_utf16(buf.iter().copied());
+    let Some(Ok(first)) = iter.next() else {
+        return false;
+    };
+    if !is_xml_name_start_char(first) {
+        return false;
+    }
+    for res in iter {
+        match res {
+            Ok(c) if is_xml_name_char(c) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub(crate) fn validate_pi_args_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target_arg: Local<'_, v8::Value>,
+    data_arg: Local<'_, v8::Value>,
+) -> Option<(Local<'s, v8::String>, Local<'s, v8::String>)> {
+    let tv = target_arg.to_string(scope)?;
+    let sv = data_arg.to_string(scope)?;
+    if !is_valid_pi_target_v8(scope, tv) {
+        svg_throw_dom(
+            scope,
+            "Invalid processing instruction target",
+            "InvalidCharacterError",
+        );
+        return None;
+    }
+    if sv.to_rust_string_lossy(scope).contains("?>") {
+        svg_throw_dom(
+            scope,
+            "Processing instruction data must not contain '?>'",
+            "InvalidCharacterError",
+        );
+        return None;
+    }
+    Some((tv, sv))
 }
 
 unsafe extern "C" fn cb_is_valid_pi_target(info: *const FunctionCallbackInfo) {
@@ -834,7 +882,7 @@ unsafe extern "C" fn cb_is_valid_pi_target(info: *const FunctionCallbackInfo) {
     }
     let ok = arg
         .to_string(scope)
-        .is_some_and(|s| is_valid_pi_target_str(&s.to_rust_string_lossy(scope)));
+        .is_some_and(|s| is_valid_pi_target_v8(scope, s));
     rv.set_bool(ok);
 }
 

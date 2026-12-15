@@ -535,10 +535,30 @@ unsafe extern "C" fn cb_perf_acc(info: *const FunctionCallbackInfo) {
         return;
     }
     let Some(ps) = perf_slot(scope, global, args.this()) else {
+        throw_type_err(scope, "Illegal invocation");
         return;
     };
+    if !get_prop(scope, ps, "_resources").is_some_and(|v| v.is_array()) {
+        throw_type_err(scope, "Illegal invocation");
+        return;
+    }
     let op = args.data().int32_value(scope).unwrap_or(-1);
     match op {
+        5 => {
+            let v = get_prop(scope, ps, "_onRtBufFull")
+                .filter(|v| v.is_function())
+                .unwrap_or_else(|| v8::null(scope).into());
+            rv.set(v);
+        }
+        6 => {
+            let v = args.get(0);
+            let stored: Local<v8::Value> = if v.is_function() {
+                v
+            } else {
+                v8::null(scope).into()
+            };
+            set_prop(scope, ps, "_onRtBufFull", stored);
+        }
         0 => {
             if let Some(v) = get_prop(scope, ps, "_timeOrigin") {
                 rv.set(v);
@@ -849,6 +869,11 @@ unsafe extern "C" fn cb_perf_method(info: *const FunctionCallbackInfo) {
             if !get_prop(scope, o, "name").is_some_and(|v| v.is_string()) {
                 return;
             }
+            if get_prop(scope, o, "initiatorUrl").is_none_or(|v| v.is_undefined()) {
+                let iu = super::perf_rt_d2::capture_initiator_url(scope, global);
+                let iuv = v8_str(scope, &iu);
+                set_prop(scope, o, "initiatorUrl", iuv.into());
+            }
             let Some(re) = mint_resource(scope, global, st, o) else {
                 return;
             };
@@ -928,6 +953,33 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
             if let Some(gf) = make_native_fn(scope, cb_perf_acc, &gn, 0, Some(ov.into())) {
                 def_acc_on(scope, global, proto, name, gf, None);
             }
+        }
+        let g_ov = v8::Integer::new(scope, 5);
+        let s_ov = v8::Integer::new(scope, 6);
+        if let (Some(gf), Some(sf)) = (
+            make_native_fn(
+                scope,
+                cb_perf_acc,
+                "get onresourcetimingbufferfull",
+                0,
+                Some(g_ov.into()),
+            ),
+            make_native_fn(
+                scope,
+                cb_perf_acc,
+                "set onresourcetimingbufferfull",
+                1,
+                Some(s_ov.into()),
+            ),
+        ) {
+            def_acc_on(
+                scope,
+                global,
+                proto,
+                "onresourcetimingbufferfull",
+                gf,
+                Some(sf),
+            );
         }
         for (name, len, op, attr) in [
             ("now", 0, 0, PropertyAttribute::NONE),

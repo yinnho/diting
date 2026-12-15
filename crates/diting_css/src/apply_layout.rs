@@ -20,7 +20,9 @@ use crate::style_kw::{
     BoxSizing, ClearSide, FloatSide, ObjectFit, ObjectPositionPart, Overflow, PositionMode,
     TextOverflow, WhiteSpace,
 };
-use crate::transform::{parse_transform_origin, parse_transform_with_fonts};
+use crate::transform::{
+    parse_transform_3d_mat4, parse_transform_origin, parse_transform_with_fonts,
+};
 use crate::transition::{
     parse_easing_token, parse_rotate_prop, parse_scale_prop, parse_transition_shorthand,
     parse_translate_prop, Easing, TransitionSpec,
@@ -278,12 +280,29 @@ pub(crate) fn apply_effects(
             };
             true
         }
+        "scroll-behavior" => match v.trim() {
+            "smooth" => {
+                style.scroll_behavior_smooth = true;
+                true
+            }
+            "auto" => {
+                style.scroll_behavior_smooth = false;
+                true
+            }
+            _ => false,
+        },
         "transform" => {
             if v.eq_ignore_ascii_case("none") {
                 style.transform = None;
+                style.transform_3d = None;
                 true
             } else if let Some(t) = parse_transform_with_fonts(v, fonts) {
                 style.transform = Some(t);
+                style.transform_3d = None;
+                true
+            } else if let Some(m) = parse_transform_3d_mat4(v, fonts) {
+                style.transform = None;
+                style.transform_3d = Some(Box::new(m));
                 true
             } else {
                 false
@@ -494,28 +513,36 @@ pub(crate) fn apply_logical_motion(
                     duration: 0.0,
                     delay: 0.0,
                     easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
+                    behavior_allow_discrete: false,
                 });
-                spec.property = Some(tok.to_ascii_lowercase());
+                spec.property = Some(if tok.starts_with("--") {
+                    tok.to_string()
+                } else {
+                    tok.to_ascii_lowercase()
+                });
                 true
             } else {
                 false
             }
         }
         "transition-duration" | "transition-delay" => {
-            // First comma entry; ms folds to seconds. Negative times are
-            // invalid here (the sampler never sees a phase offset).
+            // First comma entry; ms folds to seconds. Duration must be >= 0;
+            // delay may be negative (starts mid-transition).
             let t = v.split(',').next().unwrap_or("").trim();
-            let secs = t
+            let low = t.to_ascii_lowercase();
+            let secs = low
                 .strip_suffix("ms")
                 .and_then(|n| n.css_f32().map(|n| n / 1000.0))
-                .or_else(|| t.strip_suffix('s').and_then(|n| n.css_f32()));
-            match secs {
-                Some(s) if s.is_finite() && s >= 0.0 => {
+                .or_else(|| low.strip_suffix('s').and_then(|n| n.css_f32()));
+            let ok = secs.filter(|s| s.is_finite() && (name == "transition-delay" || *s >= 0.0));
+            match ok {
+                Some(s) => {
                     let spec = style.transition.get_or_insert(TransitionSpec {
                         property: None,
                         duration: 0.0,
                         delay: 0.0,
                         easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
+                        behavior_allow_discrete: false,
                     });
                     if name == "transition-duration" {
                         spec.duration = s;
@@ -528,20 +555,46 @@ pub(crate) fn apply_logical_motion(
             }
         }
         "transition-timing-function" => {
-            // Keyword or cubic-bezier(); steps() and other curves we do
-            // not evaluate invalidate the declaration, same rule as the
-            // shorthand.
-            match parse_easing_token(v.trim()) {
+            let first = crate::split_top_level_commas(v)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            match parse_easing_token(first.trim()) {
                 Some(e) => {
-                    style.transition.get_or_insert(TransitionSpec {
+                    let spec = style.transition.get_or_insert(TransitionSpec {
                         property: None,
                         duration: 0.0,
                         delay: 0.0,
                         easing: e,
+                        behavior_allow_discrete: false,
                     });
+                    spec.easing = e;
                     true
                 }
                 None => false,
+            }
+        }
+        "transition-behavior" => {
+            let tok = v
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match tok.as_str() {
+                "normal" | "allow-discrete" => {
+                    let allow = tok == "allow-discrete";
+                    let spec = style.transition.get_or_insert(TransitionSpec {
+                        property: None,
+                        duration: 0.0,
+                        delay: 0.0,
+                        easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
+                        behavior_allow_discrete: allow,
+                    });
+                    spec.behavior_allow_discrete = allow;
+                    true
+                }
+                _ => false,
             }
         }
         "border-radius" => {

@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 
 use diting_dom::DomTree;
-use diting_js::security::{check_corp_headers, verify_subresource_integrity, CspPolicyList};
+use diting_js::security::{
+    check_corp_headers, has_valid_sri_metadata, verify_subresource_integrity, CspPolicyList,
+};
 use url::Url;
 
 use super::Page;
@@ -260,8 +262,9 @@ pub(super) fn subresource_passes_corp_and_sri(
         } else {
             // `no-cors` subresource fetch: enforce Cross-Origin-Resource-Policy.
             check_corp_headers(&resp.headers, &doc_origin, &resp.url)?;
-            // W3C SRI §3.5: cross-origin `no-cors` (opaque) responses fail non-empty SRI.
-            if integrity.map(str::trim).is_some_and(|i| !i.is_empty()) {
+            // W3C SRI §3.5: cross-origin `no-cors` (opaque) responses fail only when
+            // `integrity` contains at least one valid recognized hash token.
+            if integrity.map(str::trim).is_some_and(has_valid_sri_metadata) {
                 return Err(format!(
                     "Subresource Integrity requires 'crossorigin' attribute for cross-origin resource {}",
                     resp.url

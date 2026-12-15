@@ -117,6 +117,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         // is what fingerprinters read.
         "text-wrap",
         "accent-color",
+        "scroll-behavior",
     ];
     if name.is_empty() || name != name.trim() {
         return false;
@@ -129,6 +130,9 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
     }
     if name_l.starts_with("--") {
         return !value.is_empty();
+    }
+    if has_unescaped_bang(value) {
+        return false;
     }
     if CHROME_EXTRA_PROPS.contains(&name_l.as_str()) && !SUPPORTED.contains(&name_l.as_str()) {
         // Parsed-and-ignored properties: true for any sane value (never
@@ -281,8 +285,15 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             Ok(n) => n.is_finite() && (0.0..=1.0).contains(&n),
             Err(_) => false,
         },
+        "scroll-behavior" => matches!(value.trim(), "auto" | "smooth"),
         "transform" => {
-            value.trim().eq_ignore_ascii_case("none") || parse_transform(value).is_some()
+            value.trim().eq_ignore_ascii_case("none")
+                || parse_transform(value).is_some()
+                || crate::transform::parse_transform_3d_mat4(
+                    value,
+                    &crate::geom::FontCtx::default(),
+                )
+                .is_some()
         }
         "translate" => {
             value.trim().eq_ignore_ascii_case("none")
@@ -384,6 +395,7 @@ pub(crate) fn pseudo_known(head: &str) -> bool {
             | "popover-open"
             | "tool-form-active"
             | "tool-submit-active"
+            | "state"
             | "modal"
             | "fullscreen"
             | "host"
@@ -978,3 +990,29 @@ pub(super) const CHROME_EXTRA_PROPS: &[&str] = &[
     "-webkit-user-select",
     "-webkit-writing-mode",
 ];
+
+/// True when `value` contains an unescaped `!` outside quoted strings — invalid
+/// in CSS declaration values for `CSS.supports(prop, val)` (e.g. `"!invalid"`).
+fn has_unescaped_bang(value: &str) -> bool {
+    let mut quote: Option<u8> = None;
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'!' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}

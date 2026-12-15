@@ -449,13 +449,18 @@ fn resolve_one_custom(
             } => {
                 let out = value
                     .clone()
-                    .or_else(|| super::props::lookup(&HashMap::new(), name));
+                    .or_else(|| super::props::lookup_with_fonts(&HashMap::new(), name, ctx.fonts));
                 return (out, *chain_depth, false, *in_cycle);
             }
         }
     }
     let Some(raw) = ctx.raw_custom.get(name) else {
-        return (super::props::lookup(ctx.base_custom, name), 0, false, false);
+        return (
+            super::props::lookup_with_fonts(ctx.base_custom, name, ctx.fonts),
+            0,
+            false,
+            false,
+        );
     };
     if ctx.steps_left == 0 {
         return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, false, false);
@@ -553,7 +558,7 @@ fn resolve_one_custom(
         },
     );
     (
-        stored.or_else(|| super::props::lookup(&HashMap::new(), name)),
+        stored.or_else(|| super::props::lookup_with_fonts(&HashMap::new(), name, ctx.fonts)),
         chain_depth,
         false,
         in_cycle,

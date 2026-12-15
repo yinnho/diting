@@ -446,6 +446,10 @@ unsafe extern "C" fn cb_dp_doc_getter(info: *const FunctionCallbackInfo) {
                 get_prop(scope, args.this(), "_docType").unwrap_or_else(|| v8::null(scope).into()),
             );
         }
+        // 19: baseURI
+        19 => {
+            rv.set(super::domcore_node_d2::compute_doc_base_uri(scope, global, args.this()).into());
+        }
         _ => {}
     }
 }
@@ -796,27 +800,11 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
         }
         // 16: createProcessingInstruction
         16 => {
-            let t = args.get(0).to_rust_string_lossy(scope);
-            let s = args.get(1).to_rust_string_lossy(scope);
-            let tv = v8_str(scope, &t);
-            let valid = call_global(scope, global, "_isValidPITarget", &[tv.into()])
-                .is_some_and(|v| v.boolean_value(scope));
-            if !valid {
-                throw_dom_exception(
-                    scope,
-                    "Invalid processing instruction target",
-                    "InvalidCharacterError",
-                );
+            let Some((tv, sv)) =
+                super::domcore_chardata_d2::validate_pi_args_v8(scope, args.get(0), args.get(1))
+            else {
                 return;
-            }
-            if s.contains("?>") {
-                throw_dom_exception(
-                    scope,
-                    "Processing instruction data must not contain '?>'",
-                    "InvalidCharacterError",
-                );
-                return;
-            }
+            };
             if let (Some(ops), Some(ctor)) = (
                 get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
                 super::dom_wrap_sel_d1h::intrinsic_dom_ctor(
@@ -826,7 +814,6 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                     "ProcessingInstruction",
                 ),
             ) {
-                let sv = v8_str(scope, &s);
                 if let Some(nid) = call_method(
                     scope,
                     ops,
@@ -1003,8 +990,14 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                         v8_str(scope, "").into()
                     };
                     if let Some(res) = call_method(scope, dp, "parseFromString", &[oh, mime]) {
-                        if !deep || root.is_none() {
-                            if let Ok(doc_o) = Local::<v8::Object>::try_from(res) {
+                        if let Ok(doc_o) = Local::<v8::Object>::try_from(res) {
+                            super::domcore_node_d2::copy_cloned_doc_base(
+                                scope,
+                                global,
+                                args.this(),
+                                doc_o,
+                            );
+                            if !deep || root.is_none() {
                                 if let Some(de) = get_prop(scope, doc_o, "documentElement")
                                     .filter(|v| v.is_object())
                                 {
@@ -1064,6 +1057,7 @@ fn stamp_owner_doc(
     if let Some(wm) = od_map {
         let _ = call_method(scope, wm, "set", &[root_el.into(), doc_node.into()]);
     }
+    super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
 }
 
 unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
@@ -1318,7 +1312,7 @@ unsafe extern "C" fn cb_dp_parse(info: *const FunctionCallbackInfo) {
         ("childNodes", 6),
         ("URL", 7),
         ("documentURI", 7),
-        ("baseURI", 7),
+        ("baseURI", 19),
         ("compatMode", 8),
         ("characterSet", 9),
         ("charset", 9),

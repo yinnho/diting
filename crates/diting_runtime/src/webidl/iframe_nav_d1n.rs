@@ -325,6 +325,41 @@ fn frame_loc_navigate(
         .and_then(|u| get_prop(scope, u, "href"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| raw.to_string());
+    // HTML §7.4.2.2: fire cancelable `beforeunload` on the iframe window before
+    // navigating to a different document (e.g. `iframe.contentWindow.location.href = ...`).
+    if let Some(ev_ctor) = get_prop(scope, global, "BeforeUnloadEvent")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        })
+    {
+        let win_et = super::iframe_proxy_d1n::event_target_for_iframe_win(scope, global, win);
+        let saved_inc = swap_incumbent_window(scope, global, win.into());
+        {
+            v8::tc_scope!(let tc, scope);
+            let ty = v8_str(tc, "beforeunload");
+            let init = v8::Object::new(tc);
+            let tr = v8::Boolean::new(tc, true);
+            set_prop(tc, init, "cancelable", tr.into());
+            let ev_opt = ev_ctor
+                .new_instance(tc, &[ty.into(), init.into()])
+                .or_else(|| {
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                    get_prop(tc, global, "Event")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        .and_then(|ec| ec.new_instance(tc, &[ty.into(), init.into()]))
+                });
+            if let Some(ev) = ev_opt {
+                let _ = call_method(tc, win_et, "dispatchEvent", &[ev.into()]);
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+        restore_incumbent_window(scope, global, saved_inc);
+    }
     let has_loader = get_prop(scope, global, "__diting_loadIframeSrc")
         .map(|v| v.is_function())
         .unwrap_or(false);

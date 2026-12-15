@@ -24,6 +24,13 @@ use tokio::sync::mpsc;
 
 use super::ops::SharedState;
 
+#[path = "ws_helpers.rs"]
+mod ws_helpers;
+use ws_helpers::{
+    b64_encode, classify_ip_address_space, parse_proxy_endpoint, parse_ws_open_options,
+    strip_ws_userinfo, ws_basic_auth_header, AddressSpace, UpgradeHeaderCaser,
+};
+
 /// Sockets a single page realm may hold. A page that leaks sockets (or
 /// `close()`s during CONNECTING, where the IO task lingers up to the connect
 /// timeout) hits this instead of growing without bound.
@@ -174,6 +181,7 @@ struct WsConnectJob {
     cookie_jar: Option<Arc<diting_net::cookies::CookieJar>>,
     translated_url: Option<url::Url>,
     cross_site: bool,
+    target_address_space: Option<AddressSpace>,
 }
 
 enum WsStream {
@@ -215,109 +223,6 @@ impl AsyncWrite for WsStream {
         match &mut *self {
             WsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             WsStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-        }
-    }
-}
-
-/// Canonicalizes HTTP/1.1 header field names on the opening WebSocket upgrade
-/// request (`http::HeaderName` lowercases custom headers like `User-Agent`,
-/// `Origin`, `Cookie`, and `Sec-WebSocket-Protocol` before `tokio_tungstenite`
-/// serializes them). Exact 1:1 ASCII length preservation keeps partial-write
-/// byte counts aligned across arbitrary chunk boundaries.
-#[derive(Clone, Default)]
-struct UpgradeHeaderCaser {
-    phase: HeaderCasePhase,
-    name_prefix: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum HeaderCasePhase {
-    #[default]
-    RequestLine,
-    HeaderNameStart,
-    HeaderName,
-    HeaderValue,
-    EndCr,
-    Done,
-}
-
-impl UpgradeHeaderCaser {
-    fn is_done(&self) -> bool {
-        self.phase == HeaderCasePhase::Done
-    }
-
-    fn transform_byte(&mut self, b: u8) -> u8 {
-        match self.phase {
-            HeaderCasePhase::Done => b,
-            HeaderCasePhase::RequestLine => {
-                if b == b'\n' {
-                    self.phase = HeaderCasePhase::HeaderNameStart;
-                }
-                b
-            }
-            HeaderCasePhase::HeaderNameStart => {
-                if b == b'\r' {
-                    self.phase = HeaderCasePhase::EndCr;
-                    b
-                } else if b == b'\n' {
-                    self.phase = HeaderCasePhase::Done;
-                    b
-                } else {
-                    self.name_prefix.clear();
-                    self.name_prefix.push(b.to_ascii_lowercase());
-                    self.phase = HeaderCasePhase::HeaderName;
-                    b.to_ascii_uppercase()
-                }
-            }
-            HeaderCasePhase::HeaderName => {
-                if b == b':' {
-                    self.phase = HeaderCasePhase::HeaderValue;
-                    b
-                } else if b == b'\n' {
-                    self.phase = HeaderCasePhase::HeaderNameStart;
-                    b
-                } else {
-                    let prev_hyphen = self.name_prefix.last() == Some(&b'-');
-                    let is_websocket_s =
-                        b.eq_ignore_ascii_case(&b's') && self.name_prefix == b"sec-web";
-                    let out = if prev_hyphen || is_websocket_s {
-                        b.to_ascii_uppercase()
-                    } else {
-                        b
-                    };
-                    if self.name_prefix.len() < 32 {
-                        self.name_prefix.push(b.to_ascii_lowercase());
-                    }
-                    out
-                }
-            }
-            HeaderCasePhase::HeaderValue => {
-                if b == b'\n' {
-                    self.phase = HeaderCasePhase::HeaderNameStart;
-                }
-                b
-            }
-            HeaderCasePhase::EndCr => {
-                self.phase = HeaderCasePhase::Done;
-                b
-            }
-        }
-    }
-
-    fn rewrite(&mut self, src: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(src.len());
-        for &b in src {
-            out.push(self.transform_byte(b));
-        }
-        out
-    }
-
-    fn advance(&mut self, src: &[u8]) {
-        for &b in src {
-            let _ = self.transform_byte(b);
-            if self.is_done() {
-                break;
-            }
         }
     }
 }
@@ -402,33 +307,6 @@ fn deliver(
     }
 }
 
-struct ProxyEndpoint {
-    host: String,
-    port: u16,
-    auth: Option<(String, String)>,
-}
-
-/// Parse `scheme://[user[:pass]@]host[:port][/...]` into dialable `(host, port)`
-/// plus optional percent-decoded `(username, password)` credentials.
-fn parse_proxy_endpoint(proxy: &str, default_port: u16) -> Result<ProxyEndpoint, String> {
-    let parsed = url::Url::parse(proxy).map_err(|e| format!("invalid proxy URL '{proxy}': {e}"))?;
-    let host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| format!("proxy URL '{proxy}' has no host"))?
-        .to_string();
-    let port = parsed.port().unwrap_or(default_port);
-    let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
-        Some((
-            diting_env::percent_decode_utf8(parsed.username()),
-            diting_env::percent_decode_utf8(parsed.password().unwrap_or("")),
-        ))
-    } else {
-        None
-    };
-    Ok(ProxyEndpoint { host, port, auth })
-}
-
 impl WsConnectJob {
     /// Hostname stripped of IPv6 URL brackets (`[::1]` → `::1`) for OS DNS,
     /// SOCKS5 target addresses, and TLS SNI/IP verification. HTTP `CONNECT`
@@ -495,7 +373,7 @@ impl WsConnectJob {
             ));
         }
         let allow = self.allow_private || diting_net::client::env_allows_private_network();
-        let targets: Vec<std::net::SocketAddr> = if allow {
+        let mut targets: Vec<std::net::SocketAddr> = if allow {
             addrs
         } else {
             let mut allowed = Vec::new();
@@ -513,6 +391,16 @@ impl WsConnectJob {
             }
             allowed
         };
+        if let Some(expected_space) = self.target_address_space {
+            targets.retain(|sa| classify_ip_address_space(sa.ip()) == expected_space);
+            if targets.is_empty() {
+                return Err(format!(
+                    "targetAddressSpace mismatch: '{}' did not resolve to '{}' address space",
+                    self.host,
+                    expected_space.as_str()
+                ));
+            }
+        }
 
         let mut last_err = String::new();
         let mut connected = None;
@@ -851,11 +739,6 @@ async fn tls_upgrade(
 // op_fetch_url; the two sync ops only touch channels.
 // ---------------------------------------------------------------------------
 
-fn b64_encode(data: &[u8]) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD.encode(data)
-}
-
 fn ws_error_json(message: &str) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("error".into(), message.into());
@@ -905,6 +788,8 @@ pub(crate) async fn op_ws_open_body(
         }
     }
 
+    let open_opts = parse_ws_open_options(&protocols_json);
+
     // setBlockedURLs & CSP connect-src parity with fetch: match normalized URL
     // so case/dot-segment/default-port variations cannot bypass blocks, and
     // enforce CSP in Rust so direct `_OPS.op_ws_open` cannot bypass connect-src.
@@ -923,21 +808,20 @@ pub(crate) async fn op_ws_open_body(
                 "blocked by Network.setBlockedURLs pattern: {pattern}"
             ));
         }
-        let doc_url_parsed = url::Url::parse(&gs.document.url()).ok();
-        if !gs
-            .csp
-            .borrow()
-            .allows_connect(doc_url_parsed.as_ref(), &parsed)
-        {
-            return ws_error_json("blocked by Content-Security-Policy connect-src");
+        if !open_opts.skip_doc_csp {
+            let doc_url_parsed = url::Url::parse(&gs.document.url()).ok();
+            if !gs
+                .csp
+                .borrow()
+                .allows_connect(doc_url_parsed.as_ref(), &parsed)
+            {
+                return ws_error_json("blocked by Content-Security-Policy connect-src");
+            }
         }
     }
 
-    let mut protocols: Vec<String> =
-        serde_json::from_str::<Vec<String>>(&protocols_json).unwrap_or_default();
-    if protocols.len() > 64 {
-        protocols.truncate(64);
-    }
+    let protocols = open_opts.protocols;
+    let target_address_space = open_opts.target_address_space;
 
     let (http_client, cookie_jar, cookie_header, origin) = {
         let gs = gs_cell.borrow();
@@ -1009,9 +893,12 @@ pub(crate) async fn op_ws_open_body(
         }
     }
 
+    let basic_auth = ws_basic_auth_header(&parsed);
+    let has_basic_auth = basic_auth.is_some();
+    let clean_uri = strip_ws_userinfo(&parsed);
     let mut builder = http::Request::builder()
         .method("GET")
-        .uri(parsed.as_str())
+        .uri(&clean_uri)
         .header("Host", http_host(&parsed))
         .header("Upgrade", "websocket")
         .header("Connection", "Upgrade");
@@ -1019,6 +906,9 @@ pub(crate) async fn op_ws_open_body(
     builder = builder
         .header("Sec-WebSocket-Version", "13")
         .header("Sec-WebSocket-Key", key);
+    if let Some(auth) = basic_auth {
+        builder = builder.header("Authorization", auth);
+    }
     if !origin.is_empty() {
         builder = builder.header("Origin", origin);
     }
@@ -1052,7 +942,8 @@ pub(crate) async fn op_ws_open_body(
                 | "origin"
                 | "cookie"
                 | "user-agent"
-        ) || lower.starts_with("__diting_")
+        ) || (has_basic_auth && lower == "authorization")
+            || lower.starts_with("__diting_")
         {
             continue;
         }
@@ -1074,6 +965,7 @@ pub(crate) async fn op_ws_open_body(
         cookie_jar,
         translated_url: translate_ws_url(&parsed),
         cross_site: ws_cross_site,
+        target_address_space,
     };
 
     let id = {

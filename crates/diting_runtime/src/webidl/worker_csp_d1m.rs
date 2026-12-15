@@ -204,11 +204,18 @@ pub(super) fn install_worker_csp_checker(
                     try {
                         ev = new SpvCtor('securitypolicyviolation', fields);
                     } catch (_) { return; }
-                    try {
-                        if (target && typeof target.dispatchEvent === 'function') {
-                            target.dispatchEvent(ev);
-                        }
-                    } catch (_) {}
+                    const deliver = function() {
+                        try {
+                            if (target && typeof target.dispatchEvent === 'function') {
+                                target.dispatchEvent(ev);
+                            }
+                        } catch (_) {}
+                    };
+                    if (typeof globalThis.queueMicrotask === 'function') {
+                        globalThis.queueMicrotask(deliver);
+                    } else {
+                        deliver();
+                    }
                 }
                 function sendReportUri(reportUris, docUri, blockedUri, v, disposition) {
                     const origFetch = globalThis.fetch;
@@ -425,6 +432,7 @@ pub(super) fn install_worker_csp_and_timers(
     resp_ep: &str,
     resp_rt: &str,
 ) {
+    super::csp_report_d2::install_reporting_interfaces_if_missing(scope, global);
     super::csp_report_d2::install_wasm_compile_streaming(scope, global);
     if !resp_csp.is_empty() || !resp_csp_ro.is_empty() || !resp_ep.is_empty() || !resp_rt.is_empty()
     {

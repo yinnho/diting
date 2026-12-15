@@ -494,6 +494,13 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             ) else {
                 return;
             };
+            if n.is_infinite() {
+                throw_type_error(
+                    scope,
+                    "Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite.",
+                );
+                return;
+            }
             let t = input_type(scope, this);
             let ok = get_prop(scope, global, "_INPUT_NUM_TYPES")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -511,13 +518,6 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             if n.is_nan() {
                 let empty = v8_str(scope, "");
                 set_prop(scope, this, "value", empty.into());
-                return;
-            }
-            if !n.is_finite() {
-                throw_type_error(
-                    scope,
-                    "Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite.",
-                );
                 return;
             }
             let ts = v8_str(scope, &t);

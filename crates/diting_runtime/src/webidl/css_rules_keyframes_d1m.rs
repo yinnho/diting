@@ -628,6 +628,16 @@ pub(super) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
             let n = parse_css_integer(trimmed)?;
             Some(n.to_string())
         }
+        "scroll-behavior" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if contains_var_ci(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let low = trimmed.to_ascii_lowercase();
+            matches!(low.as_str(), "auto" | "smooth").then_some(low)
+        }
         "order" => {
             if is_css_wide_keyword(trimmed) {
                 return Some(trimmed.to_ascii_lowercase());
@@ -639,6 +649,274 @@ pub(super) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
             Some(n.to_string())
         }
         _ => Some(trimmed.to_string()),
+    }
+}
+
+/// Constituent longhands for expanded box/gap shorthands.
+pub(super) fn shorthand_longhands(prop: &str) -> Option<&'static [&'static str]> {
+    match prop {
+        "overflow" => Some(&["overflow-x", "overflow-y"]),
+        "flex" => Some(&["flex-grow", "flex-shrink", "flex-basis"]),
+        "padding" => Some(&[
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ]),
+        "margin" => Some(&["margin-top", "margin-right", "margin-bottom", "margin-left"]),
+        "inset" => Some(&["top", "right", "bottom", "left"]),
+        "gap" => Some(&["row-gap", "column-gap"]),
+        "border-width" => Some(&[
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+        ]),
+        "border-style" => Some(&[
+            "border-top-style",
+            "border-right-style",
+            "border-bottom-style",
+            "border-left-style",
+        ]),
+        "border-color" => Some(&[
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ]),
+        _ => None,
+    }
+}
+
+fn split_ws_respecting_parens(raw: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in raw.chars() {
+        if ch == '(' || ch == '[' {
+            depth += 1;
+            cur.push(ch);
+        } else if ch == ')' || ch == ']' {
+            depth -= 1;
+            if depth < 0 {
+                return None;
+            }
+            cur.push(ch);
+        } else if depth == 0 && ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+fn is_valid_length_or_pct_tok(
+    tok: &str,
+    allow_neg: bool,
+    allow_auto: bool,
+    allow_bw_kw: bool,
+) -> bool {
+    let low = tok.to_ascii_lowercase();
+    if allow_auto && low == "auto" {
+        return true;
+    }
+    if allow_bw_kw && matches!(low.as_str(), "thin" | "medium" | "thick") {
+        return true;
+    }
+    if is_css_value_function(tok) {
+        return true;
+    }
+    if let Ok(n) = tok.parse::<f64>() {
+        return n == 0.0;
+    }
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    if bytes.first().is_some_and(|&b| b == b'+' || b == b'-') {
+        i = 1;
+    }
+    let num_start = 0;
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return false;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            i = j;
+        }
+    }
+    let Ok(num) = tok[num_start..i].parse::<f64>() else {
+        return false;
+    };
+    if !allow_neg && num < 0.0 {
+        return false;
+    }
+    let unit = tok[i..].to_ascii_lowercase();
+    matches!(
+        unit.as_str(),
+        "px" | "em"
+            | "rem"
+            | "%"
+            | "vh"
+            | "vw"
+            | "vi"
+            | "vb"
+            | "vmin"
+            | "vmax"
+            | "svh"
+            | "lvh"
+            | "dvh"
+            | "svw"
+            | "lvw"
+            | "dvw"
+            | "ch"
+            | "ex"
+            | "q"
+            | "mm"
+            | "cm"
+            | "in"
+            | "pt"
+            | "pc"
+            | "lh"
+            | "rlh"
+    )
+}
+
+fn is_valid_border_style_tok(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "none"
+            | "hidden"
+            | "dotted"
+            | "dashed"
+            | "solid"
+            | "double"
+            | "groove"
+            | "ridge"
+            | "inset"
+            | "outset"
+    )
+}
+
+/// Expand `padding`, `margin`, `inset`, `gap`, `border-width`, `border-style`,
+/// `border-color` into `(longhand, value)` pairs. Returns `Some(None)` if `prop`
+/// is one of those shorthands and `raw_val` is INVALID; `None` if `prop` is not
+/// handled here.
+pub(super) fn expand_box_shorthand(
+    prop: &str,
+    raw_val: &str,
+) -> Option<Option<Vec<(&'static str, String)>>> {
+    let longhands = match prop {
+        "padding" | "margin" | "inset" | "gap" | "border-width" | "border-style"
+        | "border-color" => shorthand_longhands(prop)?,
+        _ => return None,
+    };
+    let trimmed = raw_val.trim();
+    if trimmed.is_empty() {
+        return Some(None);
+    }
+    if is_css_wide_keyword(trimmed) {
+        let low = trimmed.to_ascii_lowercase();
+        return Some(Some(
+            longhands.iter().map(|&lh| (lh, low.clone())).collect(),
+        ));
+    }
+    let Some(toks) = split_ws_respecting_parens(trimmed) else {
+        return Some(None);
+    };
+    if toks.is_empty() || toks.len() > longhands.len() {
+        return Some(None);
+    }
+    let valid_tok = |t: &str| -> bool {
+        match prop {
+            "padding" => is_valid_length_or_pct_tok(t, false, false, false),
+            "margin" | "inset" => is_valid_length_or_pct_tok(t, true, true, false),
+            "gap" => {
+                t.eq_ignore_ascii_case("normal")
+                    || is_valid_length_or_pct_tok(t, false, false, false)
+            }
+            "border-width" => is_valid_length_or_pct_tok(t, false, false, true),
+            "border-style" => is_valid_border_style_tok(t),
+            "border-color" => !t.is_empty() && !t.contains(';'),
+            _ => false,
+        }
+    };
+    if !toks.iter().all(|t| valid_tok(t)) {
+        return Some(None);
+    }
+    let norm_tok = |t: &str| -> String {
+        if t.parse::<f64>().ok() == Some(0.0) && !t.contains('(') {
+            "0px".to_string()
+        } else if prop == "border-style" {
+            t.to_ascii_lowercase()
+        } else {
+            t.to_string()
+        }
+    };
+    if longhands.len() == 2 {
+        let a = norm_tok(&toks[0]);
+        let b = norm_tok(toks.get(1).unwrap_or(&toks[0]));
+        return Some(Some(vec![(longhands[0], a), (longhands[1], b)]));
+    }
+    let t = norm_tok(&toks[0]);
+    let r = norm_tok(toks.get(1).unwrap_or(&toks[0]));
+    let b = norm_tok(toks.get(2).unwrap_or(&toks[0]));
+    let l = norm_tok(toks.get(3).or_else(|| toks.get(1)).unwrap_or(&toks[0]));
+    Some(Some(vec![
+        (longhands[0], t),
+        (longhands[1], r),
+        (longhands[2], b),
+        (longhands[3], l),
+    ]))
+}
+
+pub(super) fn reconstruct_box_shorthand(vals: &[&str]) -> String {
+    if vals.len() == 2 {
+        if vals[0] == vals[1] {
+            vals[0].to_string()
+        } else {
+            format!("{} {}", vals[0], vals[1])
+        }
+    } else if vals.len() == 4 {
+        let (t, r, b, l) = (vals[0], vals[1], vals[2], vals[3]);
+        if t == r && r == b && b == l {
+            t.to_string()
+        } else if t == b && r == l {
+            format!("{t} {r}")
+        } else if r == l {
+            format!("{t} {r} {b}")
+        } else {
+            format!("{t} {r} {b} {l}")
+        }
+    } else {
+        vals.join(" ")
     }
 }
 
