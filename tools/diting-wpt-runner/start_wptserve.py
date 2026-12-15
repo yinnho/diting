@@ -9,12 +9,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import signal
 import socket
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -105,163 +102,12 @@ TESTHARNESSREPORT_JS = b"""(function (global) {
 })(typeof window !== "undefined" ? window : globalThis);
 """
 
-TESTDRIVER_VENDOR_JS = b"""(function (global) {
-  "use strict";
-  if (!global.test_driver_internal) {
-    global.test_driver_internal = {};
-  }
-  const internal = global.test_driver_internal;
-  internal.in_automation = true;
 
-  internal.click = async function (element) {
-    if (!element) {
-      throw new Error("test_driver.click: missing element");
-    }
-    if (typeof element.scrollIntoView === "function") {
-      element.scrollIntoView({ block: "center", inline: "center" });
-    }
-    const rect = typeof element.getBoundingClientRect === "function"
-      ? element.getBoundingClientRect()
-      : { left: 0, top: 0, width: 10, height: 10 };
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const init = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
-    if (typeof PointerEvent === "function") {
-      element.dispatchEvent(new PointerEvent("pointerdown", init));
-    }
-    element.dispatchEvent(new MouseEvent("mousedown", init));
-    if (typeof element.focus === "function") {
-      element.focus();
-    }
-    if (typeof PointerEvent === "function") {
-      element.dispatchEvent(new PointerEvent("pointerup", Object.assign({}, init, { buttons: 0 })));
-    }
-    element.dispatchEvent(new MouseEvent("mouseup", Object.assign({}, init, { buttons: 0 })));
-    if (typeof element.click === "function") {
-      element.click();
-    } else {
-      element.dispatchEvent(new MouseEvent("click", Object.assign({}, init, { buttons: 0, detail: 1 })));
-    }
-  };
-
-  internal.send_keys = async function (element, keys) {
-    if (!element) {
-      throw new Error("test_driver.send_keys: missing element");
-    }
-    if (typeof element.focus === "function") {
-      element.focus();
-    }
-    const text = String(keys == null ? "" : keys);
-    for (const ch of text) {
-      const evInit = { key: ch, bubbles: true, cancelable: true, composed: true };
-      const kd = element.dispatchEvent(new KeyboardEvent("keydown", evInit));
-      element.dispatchEvent(new KeyboardEvent("keypress", evInit));
-      if (kd && "value" in element) {
-        element.value = String(element.value || "") + ch;
-        if (typeof InputEvent === "function") {
-          element.dispatchEvent(new InputEvent("input", { data: ch, inputType: "insertText", bubbles: true, composed: true }));
-        } else {
-          element.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-      }
-      element.dispatchEvent(new KeyboardEvent("keyup", evInit));
-    }
-    if ("value" in element) {
-      element.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-  };
-
-  internal.bless = async function (_intent, action) {
-    if (global.document && global.document.body) {
-      global.document.body.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    }
-    if (typeof action === "function") {
-      return await action();
-    }
-    return undefined;
-  };
-
-  internal.set_permission = async function () {
-    return undefined;
-  };
-
-  function expireDocCookies(doc) {
-    if (!doc) return;
-    let raw = "";
-    try { raw = String(doc.cookie || ""); } catch (_) { return; }
-    if (!raw) return;
-    let pathname = "/";
-    let host = "";
-    let secure = false;
-    try {
-      const loc = doc.location || (doc.defaultView && doc.defaultView.location);
-      if (loc) {
-        pathname = String(loc.pathname || "/");
-        host = String(loc.hostname || "");
-        secure = loc.protocol === "https:" || host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1";
-      }
-    } catch (_) {}
-    const paths = new Set(["/"]);
-    const segs = pathname.split("/");
-    for (let i = 1; i < segs.length; i++) {
-      const p = "/" + segs.slice(1, i + 1).join("/");
-      paths.add(p);
-      if (p.length > 1 && p.endsWith("/")) paths.add(p.slice(0, -1));
-    }
-    const domains = [""];
-    if (host) {
-      domains.push("; Domain=" + host);
-      const parts = host.split(".");
-      if (parts.length > 1) {
-        for (let i = 1; i < parts.length; i++) {
-          domains.push("; Domain=" + parts.slice(i).join("."));
-        }
-      }
-    }
-    const items = raw.split(";");
-    for (const item of items) {
-      const trimmed = item.trim();
-      if (!trimmed) continue;
-      const eq = trimmed.indexOf("=");
-      const prefix = eq >= 0 ? trimmed.slice(0, eq).trim() + "=" : "=x";
-      // Also expire nameless form if a cookie value itself contained '=' (e.g. `=test=2` -> `test=2`).
-      const prefixes = eq >= 0 ? [prefix, "=x"] : [prefix];
-      for (const pf of prefixes) {
-        for (const p of paths) {
-          for (const d of domains) {
-            try {
-              doc.cookie = pf + "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=" + p + d;
-              if (secure) {
-                doc.cookie = pf + "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=" + p + d + "; Secure";
-              }
-            } catch (_) {}
-          }
-        }
-      }
-    }
-  }
-
-  internal.delete_all_cookies = async function (context) {
-    const wins = [];
-    if (context && context.document) wins.push(context);
-    if (global && global.document && wins.indexOf(global) < 0) wins.push(global);
-    try {
-      const topWin = global.top;
-      if (topWin && topWin.document && wins.indexOf(topWin) < 0) wins.push(topWin);
-    } catch (_) {}
-    for (const w of wins) {
-      try { expireDocCookies(w.document); } catch (_) {}
-      try {
-        const frames = w.document && w.document.querySelectorAll ? w.document.querySelectorAll("iframe") : [];
-        for (const f of frames) {
-          try { if (f.contentDocument) expireDocCookies(f.contentDocument); } catch (_) {}
-        }
-      } catch (_) {}
-    }
-    return undefined;
-  };
-})(typeof window !== "undefined" ? window : globalThis);
-"""
+def load_testdriver_vendor_js() -> bytes:
+    vendor_path = Path(__file__).resolve().parent / "testdriver-vendor.js"
+    if vendor_path.is_file():
+        return vendor_path.read_bytes()
+    return b"(function(g){g.test_driver_internal=g.test_driver_internal||{};g.test_driver_internal.in_automation=true;})(typeof window!=='undefined'?window:globalThis);\n"
 
 
 def alloc_free_ports(count: int) -> list[int]:
@@ -286,6 +132,28 @@ def ensure_tls_cert(wpt_root: Path) -> tuple[Path, Path]:
             f"missing upstream WPT certs under {wpt_root / 'tools' / 'certs'}"
         )
     return key_file, cert_file
+
+
+def check_h2_support(wpt_server) -> tuple[bool, str]:
+    try:
+        import h2  # type: ignore  # noqa: F401
+        import hpack  # type: ignore  # noqa: F401
+        import hyperframe  # type: ignore  # noqa: F401
+    except Exception as exc:
+        return False, f"python h2 stack unavailable: {exc}"
+
+    if not hasattr(wpt_server, "Http2WebTestRequestHandler"):
+        return False, "wptserve.server.Http2WebTestRequestHandler unavailable"
+
+    try:
+        from wptserve.utils import http2_compatible  # type: ignore
+
+        if not http2_compatible():
+            return False, "OpenSSL environment reports http2_compatible() == False"
+    except Exception as exc:
+        return False, f"http2_compatible check failed: {exc}"
+
+    return True, "ok"
 
 
 def main() -> int:
@@ -344,8 +212,16 @@ def main() -> int:
     if not logger.handlers:
         logger.addHandler(logging.NullHandler())
 
-    p_http1, p_http2, p_https1, p_https2, p_ws, p_wss = alloc_free_ports(6)
+    testdriver_vendor_js = load_testdriver_vendor_js()
+    p_http1, p_http2, p_https1, p_https2, p_h2, p_ws, p_wss = alloc_free_ports(7)
     key_file, cert_file = ensure_tls_cert(wpt_root)
+
+    h2_supported, h2_reason = check_h2_support(wpt_server)
+    if not h2_supported:
+        sys.stderr.write(
+            f"warning: HTTP/2 (h2) server disabled ({h2_reason}); falling back to HTTPS/1.1\n"
+        )
+    configured_h2_port = p_h2 if h2_supported else p_https1
 
     raw_cfg = {
         "browser_host": "localhost",
@@ -359,7 +235,7 @@ def main() -> int:
             "https": [p_https1, p_https2],
             "https-local": [p_https1],
             "https-public": [p_https1],
-            "h2": [p_https1],
+            "h2": [configured_h2_port],
             "ws": [p_ws],
             "wss": [p_wss],
             "websocket-h3-https": [p_https1],
@@ -384,7 +260,7 @@ def main() -> int:
     def serve_testdriver_vendor(request, response):
         response.headers.set(b"Content-Type", b"application/javascript; charset=utf-8")
         response.headers.set(b"Cache-Control", b"no-store")
-        return TESTDRIVER_VENDOR_JS
+        return testdriver_vendor_js
 
     if wpt_serve is not None:
         rb = wpt_serve.RoutesBuilder()
@@ -408,6 +284,7 @@ def main() -> int:
 
     subdomains = getattr(wpt_serve, "_subdomains", {"www", "www1", "www2"})
     not_subdomains = getattr(wpt_serve, "_not_subdomains", {"nonexistent"})
+    ws_handlers_root = wpt_root / "websockets" / "handlers"
 
     with wpt_stash.StashServer():
         with wpt_config.ConfigBuilder(
@@ -433,7 +310,35 @@ def main() -> int:
                     start_httpd(httpd)
                     started_servers.append(httpd)
 
-            ws_handlers_root = wpt_root / "websockets" / "handlers"
+            active_h2_port: int | None = None
+            if h2_supported:
+                try:
+                    h2_kwargs = {
+                        "host": "127.0.0.1",
+                        "port": p_h2,
+                        "handler_cls": wpt_server.Http2WebTestRequestHandler,
+                        "doc_root": str(wpt_root),
+                        "routes": custom_routes,
+                        "rewrites": rewrites,
+                        "config": cfg,
+                        "use_ssl": True,
+                        "key_file": str(key_file),
+                        "certificate": str(cert_file),
+                        "http2": True,
+                    }
+                    init_params = inspect.signature(wpt_server.WebTestHttpd.__init__).parameters
+                    if "ws_doc_root" in init_params and ws_handlers_root.is_dir():
+                        h2_kwargs["ws_doc_root"] = str(ws_handlers_root)
+                    h2_httpd = wpt_server.WebTestHttpd(**h2_kwargs)
+                    start_httpd(h2_httpd)
+                    started_servers.append(h2_httpd)
+                    active_h2_port = p_h2
+                except Exception as exc:
+                    sys.stderr.write(
+                        f"warning: HTTP/2 (h2) server failed to start ({exc}); continuing without h2\n"
+                    )
+                    active_h2_port = None
+
             if wpt_serve is not None and ws_handlers_root.is_dir():
                 try:
                     ws_daemon = wpt_serve.WebSocketDaemon(
@@ -469,6 +374,7 @@ def main() -> int:
                 "http_alt_port": p_http2,
                 "https_port": p_https1,
                 "https_alt_port": p_https2,
+                "h2_port": active_h2_port,
                 "ws_port": p_ws,
                 "wss_port": p_wss,
                 "wpt_root": str(wpt_root),

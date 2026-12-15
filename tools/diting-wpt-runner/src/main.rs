@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::process::CommandExt;
@@ -12,10 +12,15 @@ use anyhow::{Context, Result, anyhow};
 use diting_wpt_runner::{
     WPT_REPORT_COMPLETE_EXPRESSION, WptActualStatus, WptCasePlan, WptCasePlanAction,
     WptCaseRequest, WptCaseRun, WptFixtureServer, WptManifestAction, WptPageReport, WptRunCategory,
-    WptSuiteReport, WptWaitUntil, case_request, collect_wpt_report_snapshot_expression,
-    completed_case_plan_from_report, decode_page_report_value,
-    load_all_case_plans_including_excluded, load_selected_case_plans, prepare_case_plan,
-    upstream::{UpstreamDiscoveryOptions, UpstreamServerHandle, discover_upstream_wpt_cases},
+    WptSuiteReport, WptWaitUntil,
+    bridge::{WPT_BRIDGE_BINDING_NAME, cdp_cookie_to_webdriver, extract_bridge_binding_payload},
+    case_request, collect_wpt_report_snapshot_expression, completed_case_plan_from_report,
+    decode_page_report_value, load_all_case_plans_including_excluded, load_selected_case_plans,
+    prepare_case_plan,
+    upstream::{
+        UpstreamDiscoveryOptions, UpstreamServerHandle, discover_upstream_wpt_cases_with_stats,
+    },
+    upstream_filter::UpstreamDiscoveryStats,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -177,6 +182,7 @@ struct DitingWorker {
     next_id: u64,
     cases_run_since_spawn: usize,
     recycle_every: usize,
+    pending_bridge_calls: VecDeque<String>,
 }
 
 impl DitingWorker {
@@ -188,11 +194,13 @@ impl DitingWorker {
             next_id: 1,
             cases_run_since_spawn: 0,
             recycle_every,
+            pending_bridge_calls: VecDeque::new(),
         }
     }
 
     fn kill_child(&mut self) {
         self.ws = None;
+        self.pending_bridge_calls.clear();
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as i32;
             if pid > 0 {
@@ -286,6 +294,7 @@ impl DitingWorker {
             .ok_or_else(|| anyhow!("CDP socket not connected"))?;
         ws.send(Message::Text(msg.to_string())).await?;
 
+        let pending_bridge = &mut self.pending_bridge_calls;
         let fut = async {
             loop {
                 let Some(frame) = ws.next().await else {
@@ -302,11 +311,153 @@ impl DitingWorker {
                     }
                     return Ok(val.get("result").cloned().unwrap_or(Value::Null));
                 }
+                if let Some(payload) = extract_bridge_binding_payload(&val) {
+                    pending_bridge.push_back(payload);
+                }
             }
         };
         tokio::time::timeout(timeout, fut)
             .await
             .with_context(|| format!("CDP {method} timed out after {:?}", timeout))?
+    }
+
+    async fn drain_ws_events(&mut self, wait: Duration) {
+        let Some(ws) = self.ws.as_mut() else {
+            tokio::time::sleep(wait).await;
+            return;
+        };
+        let deadline = Instant::now() + wait;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, ws.next()).await {
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&txt)
+                        && let Some(payload) = extract_bridge_binding_payload(&val)
+                    {
+                        self.pending_bridge_calls.push_back(payload);
+                        break;
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+            }
+        }
+    }
+
+    async fn process_bridge_calls(&mut self, session_id: &str) {
+        while let Some(raw_payload) = self.pending_bridge_calls.pop_front() {
+            let Ok(req) = serde_json::from_str::<Value>(&raw_payload) else {
+                continue;
+            };
+            let Some(req_id) = req.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+            let call_timeout = Duration::from_secs(5);
+            let outcome: Result<Value> = match cmd {
+                "delete_all_cookies" => self
+                    .cdp_call(
+                        "Network.clearBrowserCookies",
+                        json!({}),
+                        Some(session_id),
+                        call_timeout,
+                    )
+                    .await
+                    .map(|_| json!(true)),
+                "get_all_cookies" => {
+                    let url = req
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let res = if let Some(u) = url {
+                        self.cdp_call(
+                            "Network.getCookies",
+                            json!({ "urls": [u] }),
+                            Some(session_id),
+                            call_timeout,
+                        )
+                        .await
+                    } else {
+                        self.cdp_call(
+                            "Network.getAllCookies",
+                            json!({}),
+                            Some(session_id),
+                            call_timeout,
+                        )
+                        .await
+                    };
+                    res.map(|v| {
+                        let mapped: Vec<Value> = v
+                            .get("cookies")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().map(cdp_cookie_to_webdriver).collect())
+                            .unwrap_or_default();
+                        Value::Array(mapped)
+                    })
+                }
+                "get_named_cookie" => {
+                    let target_name = req.get("name").and_then(Value::as_str).unwrap_or("");
+                    let url = req
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let res = if let Some(u) = url {
+                        self.cdp_call(
+                            "Network.getCookies",
+                            json!({ "urls": [u] }),
+                            Some(session_id),
+                            call_timeout,
+                        )
+                        .await
+                    } else {
+                        self.cdp_call(
+                            "Network.getAllCookies",
+                            json!({}),
+                            Some(session_id),
+                            call_timeout,
+                        )
+                        .await
+                    };
+                    res.map(|v| {
+                        v.get("cookies")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find(|c| {
+                                        c.get("name").and_then(Value::as_str) == Some(target_name)
+                                    })
+                                    .map(cdp_cookie_to_webdriver)
+                            })
+                            .unwrap_or(Value::Null)
+                    })
+                }
+                other => Err(anyhow!("unsupported WPT bridge command: {other}")),
+            };
+            let (err_lit, val_lit) = match outcome {
+                Ok(val) => (
+                    "null".to_string(),
+                    serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string()),
+                ),
+                Err(err) => (
+                    serde_json::to_string(&err.to_string()).unwrap_or_else(|_| "\"error\"".into()),
+                    "null".to_string(),
+                ),
+            };
+            let resolve_expr = format!(
+                "window.__ditingWptBridgeResolve && window.__ditingWptBridgeResolve({req_id}, {err_lit}, {val_lit})"
+            );
+            let _ = self
+                .cdp_call(
+                    "Runtime.evaluate",
+                    json!({ "expression": resolve_expr }),
+                    Some(session_id),
+                    call_timeout,
+                )
+                .await;
+        }
     }
 
     async fn run_one_case(
@@ -414,10 +565,19 @@ impl DitingWorker {
             .ok_or_else(|| anyhow!("missing sessionId"))?
             .to_string();
 
+        self.pending_bridge_calls.clear();
         self.cdp_call("Page.enable", json!({}), Some(&session_id), cmd_timeout)
             .await?;
         self.cdp_call("Runtime.enable", json!({}), Some(&session_id), cmd_timeout)
             .await?;
+        let _ = self
+            .cdp_call(
+                "Runtime.addBinding",
+                json!({ "name": WPT_BRIDGE_BINDING_NAME }),
+                Some(&session_id),
+                cmd_timeout,
+            )
+            .await;
         self.cdp_call(
             "Security.setIgnoreCertificateErrors",
             json!({ "ignore": true }),
@@ -504,6 +664,7 @@ impl DitingWorker {
         };
         let deadline = Instant::now() + timeout.max(Duration::from_secs(5));
         while Instant::now() < deadline {
+            self.process_bridge_calls(session_id).await;
             let res = self
                 .cdp_call(
                     "Runtime.evaluate",
@@ -520,7 +681,7 @@ impl DitingWorker {
             {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.drain_ws_events(Duration::from_millis(20)).await;
         }
         anyhow::bail!("timed out waiting for {:?}", wait_until)
     }
@@ -724,11 +885,12 @@ impl DitingWorker {
             let deadline = Instant::now() + timeout;
             let mut completed = false;
             while Instant::now() < deadline {
+                self.process_bridge_calls(session_id).await;
                 if self.eval_report_complete(session_id).await.unwrap_or(false) {
                     completed = true;
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                self.drain_ws_events(Duration::from_millis(20)).await;
             }
             if completed {
                 if let Some(rep) = self.current_snapshot(session_id).await {
@@ -852,31 +1014,38 @@ async fn main() -> Result<()> {
     }
 
     let is_upstream_mode = args.upstream_wpt_dir.is_some();
+    let mut discovery_stats: Option<UpstreamDiscoveryStats> = None;
     let (active_server, total_plans, mut final_runs, work_queue, mode_banner) =
         if let Some(wpt_dir) = &args.upstream_wpt_dir {
-            let (commit, discovered) = discover_upstream_wpt_cases(&UpstreamDiscoveryOptions {
+            let discovered = discover_upstream_wpt_cases_with_stats(&UpstreamDiscoveryOptions {
                 wpt_root: wpt_dir.clone(),
                 suites: args.upstream_suites.clone(),
                 case_substring_filter: args.upstream_filter.clone(),
                 max_per_suite: args.max_per_suite,
                 include_tentative: args.include_tentative,
             })?;
+            discovery_stats = Some(discovered.stats);
             let server = UpstreamServerHandle::spawn(wpt_dir, args.native_server)
                 .await
                 .context("failed to spawn upstream WPT server")?;
             let backend = server.backend_name();
-            let total = discovered.len();
+            let h2_label = match server.h2_port() {
+                Some(p) => format!("h2={p}"),
+                None => "h2=off".to_string(),
+            };
+            let total = discovered.cases.len();
             let runs = vec![None; total];
             let mut q = Vec::with_capacity(total);
-            for (idx, item) in discovered.into_iter().enumerate() {
+            for (idx, item) in discovered.cases.into_iter().enumerate() {
                 let req = server.build_request(&item);
                 q.push((idx, item.plan, req));
             }
             let banner = format!(
-                "official upstream WPT @ {} ({}, backend={})",
-                commit,
+                "official upstream WPT @ {} ({}, backend={}, {})",
+                discovered.commit,
                 wpt_dir.display(),
-                backend
+                backend,
+                h2_label
             );
             (ActiveServer::Upstream(server), total, runs, q, banner)
         } else {
@@ -910,14 +1079,31 @@ async fn main() -> Result<()> {
         };
 
     let exec_total = work_queue.len();
-    println!(
-        "Starting {} on {} (total={} executable={} jobs={})...",
-        mode_banner,
-        args.binary.display(),
-        total_plans,
-        exec_total,
-        args.jobs
-    );
+    if let Some(st) = discovery_stats {
+        println!(
+            "Starting {} on {} (total={} executable={} excluded_non_testharness={} [reftest={}, crashtest={}, print_or_ref={}, manual_or_visual={}, no_testharness={}] jobs={})...",
+            mode_banner,
+            args.binary.display(),
+            total_plans,
+            exec_total,
+            st.excluded_non_testharness,
+            st.excluded_reftest,
+            st.excluded_crashtest,
+            st.excluded_print_or_ref,
+            st.excluded_manual_or_visual,
+            st.excluded_missing_testharness,
+            args.jobs
+        );
+    } else {
+        println!(
+            "Starting {} on {} (total={} executable={} jobs={})...",
+            mode_banner,
+            args.binary.display(),
+            total_plans,
+            exec_total,
+            args.jobs
+        );
+    }
 
     let started = Instant::now();
     let cursor = Arc::new(AtomicUsize::new(0));
@@ -1101,7 +1287,7 @@ async fn main() -> Result<()> {
     } else {
         0.0
     };
-    let summary_json = json!({
+    let mut summary_json = json!({
         "mode": mode_banner,
         "binary": args.binary.display().to_string(),
         "include_excluded": args.include_excluded,
@@ -1131,6 +1317,9 @@ async fn main() -> Result<()> {
         "by_module": module_rows,
         "failure_samples_by_module": failure_samples,
     });
+    if let (Some(st), Some(map)) = (discovery_stats, summary_json.as_object_mut()) {
+        map.insert("discovery_exclusions".to_string(), json!(st));
+    }
     std::fs::write(
         args.out_dir.join("summary.json"),
         serde_json::to_string_pretty(&summary_json)? + "\n",
@@ -1159,6 +1348,17 @@ async fn main() -> Result<()> {
         "Subtests: {} / {} ({:.2}%)",
         total_sub_pass, total_sub_all, sub_pass_rate
     );
+    if let Some(st) = discovery_stats {
+        println!(
+            "Excluded non-testharness: {} (reftest={}, crashtest={}, print_or_ref={}, manual_or_visual={}, no_testharness={})",
+            st.excluded_non_testharness,
+            st.excluded_reftest,
+            st.excluded_crashtest,
+            st.excluded_print_or_ref,
+            st.excluded_manual_or_visual,
+            st.excluded_missing_testharness,
+        );
+    }
     println!("Reports written to: {}", args.out_dir.display());
     Ok(())
 }

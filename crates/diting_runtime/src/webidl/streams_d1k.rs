@@ -50,9 +50,23 @@ pub(crate) fn streams_d1k_external_refs() -> [RawCb; 16] {
 // 2: ws_state WeakMap (WritableStream -> Array[0:sink, 1:locked, 2:controller, 3:tail, 4:err, 5:abortCtrl, 6:hwm, 7:sizeFn, 8:queueTotal, 9:readyBox, 10:backpressure, 11:closed])
 
 pub(crate) use super::streams_ts_d1k::{
-    ctrl_close_impl, ctrl_error_impl, init_reader_closed_resolver, rs_cancel_impl, rs_desired_size,
+    ctrl_close_impl, ctrl_error_impl, init_reader_closed_resolver, rs_desired_size,
     rs_finalize_close,
 };
+
+/// WHATWG Streams §4.3.7 `ReadableStreamCancel(stream, reason)`:
+/// Step 1 marks `stream.[[disturbed]]` as `true` before checking whether the
+/// stream is already closed or errored.
+pub(crate) fn rs_cancel_impl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    rec: Local<'_, v8::Array>,
+    reason: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let tv = v8::Boolean::new(scope, true);
+    rec.set_index(scope, 10, tv.into());
+    super::streams_ts_d1k::rs_cancel_impl(scope, global, rec, reason)
+}
 
 fn rs_rec_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8_str(scope, "diting:rs_rec");

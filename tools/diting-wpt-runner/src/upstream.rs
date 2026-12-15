@@ -6,26 +6,20 @@ use crate::manifest::{
     ExpectedStatus, WptExpectation, WptManifestOrigin, WptManifestSource, WptManifestSuite,
     WptManifestTest,
 };
-use crate::meta::extract_wpt_meta_script_references;
 use crate::runner::{WptCasePlan, WptCaseRequest, WptWaitUntil};
-use anyhow::{Context, Result, anyhow};
-use axum::{
-    Router,
-    body::Body,
-    extract::{Query, State},
-    http::{HeaderName, HeaderValue, StatusCode, Uri, header::CONTENT_TYPE},
-    response::{IntoResponse, Response},
-    routing::any,
+use crate::upstream_filter::{
+    NonTestharnessReason, UpstreamDiscoveryStats, classify_non_testharness_html, extract_html_attr,
+    is_html_like_path, is_manual_or_visual_path, is_print_or_ref_path,
 };
+pub(crate) use crate::upstream_native::build_self_signed_acceptor;
+use crate::upstream_native::spawn_native_upstream;
+use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -79,123 +73,6 @@ pub const DEFAULT_UPSTREAM_CORE_SUITES: &[&str] = &[
     "webmcp",
 ];
 
-const UPSTREAM_GENERATE_TESTS_SHIM: &str = r#"
-;(function (global) {
-  if (typeof global.generate_tests !== "function" && typeof global.test === "function") {
-    global.generate_tests = function generate_tests(func, args, properties) {
-      const isArray = Array.isArray(properties);
-      Array.prototype.forEach.call(args, function (x, i) {
-        global.test(
-          function () {
-            func.apply(this, x.slice(1));
-          },
-          x[0],
-          isArray ? properties[i] : properties
-        );
-      });
-    };
-  }
-})(typeof globalThis !== "undefined" ? globalThis : self);
-"#;
-
-const UPSTREAM_TESTHARNESSREPORT_JS: &str = r#"(function (global) {
-  "use strict";
-  if (typeof global.generate_tests !== "function" && typeof global.test === "function") {
-    global.generate_tests = function generate_tests(func, args, properties) {
-      const isArray = Array.isArray(properties);
-      Array.prototype.forEach.call(args, function (x, i) {
-        global.test(
-          function () {
-            func.apply(this, x.slice(1));
-          },
-          x[0],
-          isArray ? properties[i] : properties
-        );
-      });
-    };
-  }
-  const SUBTEST_STATUS = { 0: "PASS", 1: "FAIL", 2: "TIMEOUT", 3: "NOTRUN", 4: "PRECONDITION_FAILED" };
-  const HARNESS_STATUS = { 0: "OK", 1: "ERROR", 2: "TIMEOUT", 3: "PRECONDITION_FAILED" };
-  global.__moliWptReport = { complete: false, status: { status: "PENDING", message: "" }, tests: [] };
-  function cleanStr(v) {
-    const s = String(v == null ? "" : v);
-    return typeof s.toWellFormed === "function" ? s.toWellFormed() : s;
-  }
-  function normSub(r) {
-    return (typeof r === "number" && Object.prototype.hasOwnProperty.call(SUBTEST_STATUS, r))
-      ? SUBTEST_STATUS[r]
-      : cleanStr(r || "NOTRUN");
-  }
-  function normHar(r) {
-    return (typeof r === "number" && Object.prototype.hasOwnProperty.call(HARNESS_STATUS, r))
-      ? HARNESS_STATUS[r]
-      : cleanStr(r || "ERROR");
-  }
-  function mapTest(t) {
-    return { name: cleanStr(t && t.name), status: normSub(t && t.status), message: cleanStr(t && t.message) };
-  }
-  if (typeof global.add_result_callback === "function") {
-    global.add_result_callback(function (t) { global.__moliWptReport.tests.push(mapTest(t)); });
-  }
-  if (typeof global.add_completion_callback === "function") {
-    global.add_completion_callback(function (tests, status) {
-      global.__moliWptReport.tests = Array.from(tests || [], mapTest);
-      global.__moliWptReport.status = {
-        status: normHar(status && status.status),
-        message: cleanStr(status && status.message),
-      };
-      global.__moliWptReport.complete = true;
-      if (global.document && global.document.documentElement) {
-        global.document.documentElement.dataset.moliWptDone = "true";
-      }
-    });
-  }
-})(typeof window !== "undefined" ? window : globalThis);
-"#;
-
-const UPSTREAM_TESTDRIVER_VENDOR_JS: &str = r#"(function (global) {
-  "use strict";
-  if (!global.test_driver_internal) global.test_driver_internal = {};
-  const internal = global.test_driver_internal;
-  internal.in_automation = true;
-  internal.click = async function (el) {
-    if (!el) throw new Error("test_driver.click: missing element");
-    if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center", inline: "center" });
-    const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : { left: 0, top: 0, width: 10, height: 10 };
-    const init = { bubbles: true, cancelable: true, composed: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, buttons: 1 };
-    if (typeof PointerEvent === "function") el.dispatchEvent(new PointerEvent("pointerdown", init));
-    el.dispatchEvent(new MouseEvent("mousedown", init));
-    if (typeof el.focus === "function") el.focus();
-    if (typeof PointerEvent === "function") el.dispatchEvent(new PointerEvent("pointerup", Object.assign({}, init, { buttons: 0 })));
-    el.dispatchEvent(new MouseEvent("mouseup", Object.assign({}, init, { buttons: 0 })));
-    if (typeof el.click === "function") el.click();
-    else el.dispatchEvent(new MouseEvent("click", Object.assign({}, init, { buttons: 0, detail: 1 })));
-  };
-  internal.send_keys = async function (el, keys) {
-    if (!el) throw new Error("test_driver.send_keys: missing element");
-    if (typeof el.focus === "function") el.focus();
-    for (const ch of String(keys == null ? "" : keys)) {
-      const evInit = { key: ch, bubbles: true, cancelable: true, composed: true };
-      const kd = el.dispatchEvent(new KeyboardEvent("keydown", evInit));
-      el.dispatchEvent(new KeyboardEvent("keypress", evInit));
-      if (kd && "value" in el) {
-        el.value = String(el.value || "") + ch;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-      el.dispatchEvent(new KeyboardEvent("keyup", evInit));
-    }
-    if ("value" in el) el.dispatchEvent(new Event("change", { bubbles: true }));
-  };
-  internal.bless = async function (_intent, action) {
-    if (global.document && global.document.body) {
-      global.document.body.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    }
-    return typeof action === "function" ? await action() : undefined;
-  };
-  internal.set_permission = async function () { return undefined; };
-})(typeof window !== "undefined" ? window : globalThis);
-"#;
-
 #[derive(Debug, Clone)]
 pub struct UpstreamDiscoveryOptions {
     pub wpt_root: PathBuf,
@@ -210,7 +87,15 @@ pub struct DiscoveredUpstreamCase {
     pub plan: WptCasePlan,
     pub url_path_and_query: String,
     pub https: bool,
+    pub h2: bool,
     pub suite_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpstreamDiscoveryResult {
+    pub commit: String,
+    pub cases: Vec<DiscoveredUpstreamCase>,
+    pub stats: UpstreamDiscoveryStats,
 }
 
 pub fn git_head_commit(dir: &Path) -> String {
@@ -233,6 +118,13 @@ pub fn git_head_commit(dir: &Path) -> String {
 pub fn discover_upstream_wpt_cases(
     opts: &UpstreamDiscoveryOptions,
 ) -> Result<(String, Vec<DiscoveredUpstreamCase>)> {
+    let res = discover_upstream_wpt_cases_with_stats(opts)?;
+    Ok((res.commit, res.cases))
+}
+
+pub fn discover_upstream_wpt_cases_with_stats(
+    opts: &UpstreamDiscoveryOptions,
+) -> Result<UpstreamDiscoveryResult> {
     let root = opts.wpt_root.canonicalize().with_context(|| {
         format!(
             "failed to canonicalize WPT root {}",
@@ -259,6 +151,7 @@ pub fn discover_upstream_wpt_cases(
 
     let mut all_cases = Vec::new();
     let mut seen_urls = BTreeSet::new();
+    let mut stats = UpstreamDiscoveryStats::default();
 
     for suite in &suites {
         let suite_path = root.join(suite.trim_matches('/'));
@@ -284,7 +177,8 @@ pub fn discover_upstream_wpt_cases(
             if !opts.include_tentative && rel.contains(".tentative.") {
                 continue;
             }
-            let expanded = expand_upstream_source_file(&file_path, &rel, suite, &commit)?;
+            let expanded =
+                expand_upstream_source_file(&file_path, &rel, suite, &commit, &mut stats)?;
             for item in expanded {
                 if let Some(needle) = &opts.case_substring_filter
                     && !item.plan.test.id.contains(needle)
@@ -312,7 +206,11 @@ pub fn discover_upstream_wpt_cases(
             root.display()
         );
     }
-    Ok((commit, all_cases))
+    Ok(UpstreamDiscoveryResult {
+        commit,
+        cases: all_cases,
+        stats,
+    })
 }
 
 fn is_skipped_dir_name(name: &str) -> bool {
@@ -326,30 +224,12 @@ fn is_skipped_dir_name(name: &str) -> bool {
                 | "interfaces"
                 | "images"
                 | "fonts"
-                | "ref"
-                | "references"
-                | "crashtests"
                 | "css21"
         )
 }
 
 fn is_skipped_file_name(name: &str) -> bool {
-    name.starts_with('.')
-        || name.starts_with('_')
-        || name.contains("-manual.")
-        || name.ends_with("-manual.html")
-        || name.ends_with("-manual.htm")
-        || name.contains("-ref.")
-        || name.ends_with("-ref.html")
-        || name.ends_with("-ref.htm")
-        || name.ends_with("-ref.xhtml")
-        || name.ends_with("-ref.svg")
-        || name.contains("-notref.")
-        || name.ends_with("-notref.html")
-        || name.contains("-print.")
-        || name.contains("-visual.")
-        || name.contains("-crash.")
-        || name.ends_with("-crash.html")
+    name.starts_with('.') || name.starts_with('_')
 }
 
 fn collect_suite_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -494,78 +374,30 @@ fn parse_html_variants_and_timeout(source: &str) -> (Vec<String>, bool) {
     (variants, long_timeout)
 }
 
-fn extract_html_attr(tag_attrs: &str, attr_name: &str) -> Option<String> {
-    let bytes = tag_attrs.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        if i == name_start {
-            break;
-        }
-        let name = &tag_attrs[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut val = String::new();
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let vstart = i;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                val = tag_attrs[vstart..i].to_string();
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                let vstart = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
-                    i += 1;
-                }
-                val = tag_attrs[vstart..i].to_string();
-            }
-        }
-        if name.eq_ignore_ascii_case(attr_name) {
-            return Some(val);
-        }
-    }
-    None
-}
-
-fn is_html_reftest(source: &str) -> bool {
-    let lower = source.to_ascii_lowercase();
-    lower.contains("rel=\"match\"")
-        || lower.contains("rel='match'")
-        || lower.contains("rel=match")
-        || lower.contains("rel=\"mismatch\"")
-        || lower.contains("rel='mismatch'")
-        || lower.contains("rel=mismatch")
-}
-
 fn expand_upstream_source_file(
     fs_path: &Path,
     rel_path: &str,
     suite_name: &str,
     commit: &str,
+    stats: &mut UpstreamDiscoveryStats,
 ) -> Result<Vec<DiscoveredUpstreamCase>> {
     let mut out = Vec::new();
-    let file_https = rel_path.contains(".https.") || rel_path.contains(".h2.");
+    let html_like = is_html_like_path(rel_path);
+    if is_manual_or_visual_path(rel_path) {
+        if html_like {
+            stats.record(NonTestharnessReason::ManualOrVisual);
+        }
+        return Ok(out);
+    }
+    if is_print_or_ref_path(rel_path) {
+        if html_like {
+            stats.record(NonTestharnessReason::PrintOrReference);
+        }
+        return Ok(out);
+    }
+
+    let file_h2 = rel_path.contains(".h2.");
+    let file_https = rel_path.contains(".https.") || file_h2;
 
     if let Some(stem) = rel_path.strip_suffix(".any.js") {
         let Ok(source) = std::fs::read_to_string(fs_path) else {
@@ -594,6 +426,7 @@ fn expand_upstream_source_file(
                     global_label,
                     timeout_ms,
                     file_https || force_https,
+                    file_h2,
                     commit,
                 ));
             }
@@ -610,7 +443,7 @@ fn expand_upstream_source_file(
         for var in &variants {
             let url_path = format!("/{stem}.window.html{var}");
             out.push(make_discovered_case(
-                &url_path, rel_path, suite_name, "window", timeout_ms, file_https, commit,
+                &url_path, rel_path, suite_name, "window", timeout_ms, file_https, file_h2, commit,
             ));
         }
         return Ok(out);
@@ -625,21 +458,18 @@ fn expand_upstream_source_file(
         for var in &variants {
             let url_path = format!("/{stem}.worker.html{var}");
             out.push(make_discovered_case(
-                &url_path, rel_path, suite_name, "worker", timeout_ms, file_https, commit,
+                &url_path, rel_path, suite_name, "worker", timeout_ms, file_https, file_h2, commit,
             ));
         }
         return Ok(out);
     }
 
-    let is_html_like = rel_path.ends_with(".html")
-        || rel_path.ends_with(".htm")
-        || rel_path.ends_with(".xhtml")
-        || rel_path.ends_with(".svg");
-    if is_html_like {
+    if html_like {
         let Ok(source) = std::fs::read_to_string(fs_path) else {
             return Ok(out);
         };
-        if !source.contains("testharness.js") || is_html_reftest(&source) {
+        if let Some(reason) = classify_non_testharness_html(rel_path, &source) {
+            stats.record(reason);
             return Ok(out);
         }
         let (variants, long_timeout) = parse_html_variants_and_timeout(&source);
@@ -652,7 +482,7 @@ fn expand_upstream_source_file(
         for var in &variants {
             let url_path = format!("/{rel_path}{var}");
             let mut item = make_discovered_case(
-                &url_path, rel_path, suite_name, "window", timeout_ms, file_https, commit,
+                &url_path, rel_path, suite_name, "window", timeout_ms, file_https, file_h2, commit,
             );
             item.plan.test.test_type = test_type.to_string();
             out.push(item);
@@ -662,6 +492,7 @@ fn expand_upstream_source_file(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_discovered_case(
     url_path_and_query: &str,
     rel_source_path: &str,
@@ -669,6 +500,7 @@ fn make_discovered_case(
     global_label: &str,
     timeout_ms: u64,
     https: bool,
+    h2: bool,
     commit: &str,
 ) -> DiscoveredUpstreamCase {
     let id = url_path_and_query.trim_start_matches('/').to_string();
@@ -712,6 +544,7 @@ fn make_discovered_case(
         plan,
         url_path_and_query: url_path_and_query.to_string(),
         https,
+        h2,
         suite_name: suite_name.to_string(),
     }
 }
@@ -720,6 +553,8 @@ fn make_discovered_case(
 struct WptserveReadyInfo {
     http_port: u16,
     https_port: u16,
+    #[serde(default)]
+    h2_port: Option<u16>,
 }
 
 pub enum UpstreamServerHandle {
@@ -727,6 +562,7 @@ pub enum UpstreamServerHandle {
         child: Child,
         http_port: u16,
         https_port: u16,
+        h2_port: Option<u16>,
     },
     NativeRust {
         http_port: u16,
@@ -755,40 +591,28 @@ impl UpstreamServerHandle {
         }
     }
 
+    pub fn h2_port(&self) -> Option<u16> {
+        match self {
+            Self::Wptserve { h2_port, .. } => *h2_port,
+            Self::NativeRust { .. } => None,
+        }
+    }
+
     pub fn build_request(&self, item: &DiscoveredUpstreamCase) -> WptCaseRequest {
-        const INSECURE_HOST: &str = "0.0.0.0";
-        let (http_port, https_port) = match self {
+        let (http_port, https_port, h2_port) = match self {
             Self::Wptserve {
                 http_port,
                 https_port,
+                h2_port,
                 ..
-            }
-            | Self::NativeRust {
+            } => (*http_port, *https_port, *h2_port),
+            Self::NativeRust {
                 http_port,
                 https_port,
                 ..
-            } => (*http_port, *https_port),
+            } => (*http_port, *https_port, None),
         };
-        let host = if !item.https
-            && item
-                .url_path_and_query
-                .starts_with("/WebCryptoAPI/historical.any.")
-        {
-            INSECURE_HOST
-        } else {
-            "localhost"
-        };
-        let url = if item.https {
-            format!("https://{host}:{https_port}{}", item.url_path_and_query)
-        } else {
-            format!("http://{host}:{http_port}{}", item.url_path_and_query)
-        };
-        WptCaseRequest {
-            url,
-            wait_until: WptWaitUntil::Load,
-            timeout: Duration::from_millis(item.plan.test.timeout_ms),
-            actions: Vec::new(),
-        }
+        build_upstream_case_request(item, http_port, https_port, h2_port)
     }
 
     fn spawn_wptserve(wpt_root: &Path) -> Result<Self> {
@@ -848,75 +672,17 @@ impl UpstreamServerHandle {
             child,
             http_port: info.http_port,
             https_port: info.https_port,
+            h2_port: info.h2_port,
         })
     }
 
     async fn spawn_native_rust(wpt_root: &Path) -> Result<Self> {
-        let mut fallback_roots = Vec::new();
-        if let Some(parent) = wpt_root.parent()
-            && parent.join("resources/testharness.js").is_file()
-        {
-            fallback_roots.push(parent.to_path_buf());
-        }
-        let l_http1 = TcpListener::bind("127.0.0.1:0").await?;
-        let p_http1 = l_http1.local_addr()?;
-        let l_http2 = TcpListener::bind("127.0.0.1:0").await?;
-        let p_http2 = l_http2.local_addr()?;
-        let l_https1 = TcpListener::bind("127.0.0.1:0").await?;
-        let p_https1 = l_https1.local_addr()?;
-        let l_https2 = TcpListener::bind("127.0.0.1:0").await?;
-        let p_https2 = l_https2.local_addr()?;
-
-        let tls = build_self_signed_acceptor()?;
-        let state = Arc::new(NativeUpstreamState {
-            wpt_root: wpt_root.to_path_buf(),
-            fallback_roots,
-            http_primary: p_http1,
-            http_alt: p_http2,
-            https_primary: p_https1,
-            https_alt: p_https2,
-        });
-
-        let app = Router::new()
-            .route("/", any(serve_native_upstream))
-            .route("/*path", any(serve_native_upstream))
-            .with_state(state);
-
-        let (tx1, rx1) = oneshot::channel();
-        let (tx2, rx2) = oneshot::channel();
-        let (tx3, rx3) = oneshot::channel();
-        let (tx4, rx4) = oneshot::channel();
-
-        let app1 = app.clone();
-        let t1 = tokio::spawn(async move {
-            let _ = axum::serve(l_http1, app1)
-                .with_graceful_shutdown(async {
-                    let _ = rx1.await;
-                })
-                .await;
-        });
-        let app2 = app.clone();
-        let t2 = tokio::spawn(async move {
-            let _ = axum::serve(l_http2, app2)
-                .with_graceful_shutdown(async {
-                    let _ = rx2.await;
-                })
-                .await;
-        });
-        let app3 = app.clone();
-        let tls3 = tls.clone();
-        let t3 = tokio::spawn(async move {
-            serve_native_https(l_https1, tls3, app3, rx3).await;
-        });
-        let t4 = tokio::spawn(async move {
-            serve_native_https(l_https2, tls, app, rx4).await;
-        });
-
+        let handle = spawn_native_upstream(wpt_root).await?;
         Ok(Self::NativeRust {
-            http_port: p_http1.port(),
-            https_port: p_https1.port(),
-            shutdown_txs: vec![tx1, tx2, tx3, tx4],
-            tasks: vec![t1, t2, t3, t4],
+            http_port: handle.http_port,
+            https_port: handle.https_port,
+            shutdown_txs: handle.shutdown_txs,
+            tasks: handle.tasks,
         })
     }
 
@@ -951,577 +717,140 @@ impl Drop for UpstreamServerHandle {
     }
 }
 
-struct NativeUpstreamState {
-    wpt_root: PathBuf,
-    fallback_roots: Vec<PathBuf>,
-    http_primary: SocketAddr,
-    http_alt: SocketAddr,
-    https_primary: SocketAddr,
-    https_alt: SocketAddr,
-}
-
-pub(crate) fn build_self_signed_acceptor() -> Result<Arc<btls::ssl::SslAcceptor>> {
-    use btls::{
-        asn1::Asn1Time,
-        hash::MessageDigest,
-        pkey::PKey,
-        rsa::Rsa,
-        ssl::{SslAcceptor, SslMethod},
-        x509::{X509, X509NameBuilder, extension::SubjectAlternativeName},
-    };
-    let rsa = Rsa::generate(2048)?;
-    let pkey = PKey::from_rsa(rsa)?;
-    let mut name = X509NameBuilder::new()?;
-    name.append_entry_by_text("CN", "localhost")?;
-    let name = name.build();
-
-    let mut cert = X509::builder()?;
-    cert.set_version(2)?;
-    cert.set_subject_name(&name)?;
-    cert.set_issuer_name(&name)?;
-    cert.set_pubkey(&pkey)?;
-    let not_before = Asn1Time::days_from_now(0)?;
-    let not_after = Asn1Time::days_from_now(7)?;
-    cert.set_not_before(&not_before)?;
-    cert.set_not_after(&not_after)?;
-    let san = SubjectAlternativeName::new()
-        .dns("localhost")
-        .dns("localhost.")
-        .ip("127.0.0.1")
-        .build(&cert.x509v3_context(None, None))?;
-    cert.append_extension(&san)?;
-    cert.sign(&pkey, MessageDigest::sha256())?;
-    let cert = cert.build();
-
-    let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
-    b.set_private_key(&pkey)?;
-    b.set_certificate(&cert)?;
-    b.set_alpn_protos(b"\x08http/1.1").ok();
-    Ok(Arc::new(b.build()))
-}
-
-async fn serve_native_https(
-    listener: TcpListener,
-    acceptor: Arc<btls::ssl::SslAcceptor>,
-    app: Router,
-    mut shutdown_rx: oneshot::Receiver<()>,
-) {
-    use hyper::server::conn::http1;
-    use hyper_util::rt::TokioIo;
-    use hyper_util::service::TowerToHyperService;
-
-    loop {
-        tokio::select! {
-            _ = &mut shutdown_rx => break,
-            accepted = listener.accept() => {
-                let Ok((tcp, _)) = accepted else { continue };
-                let acceptor = acceptor.clone();
-                let svc = app.clone();
-                tokio::spawn(async move {
-                    let Ok(ssl) = btls::ssl::Ssl::new(acceptor.context()) else { return };
-                    let Ok(mut tls_stream) = tokio_btls::SslStream::new(ssl, tcp) else { return };
-                    if std::pin::Pin::new(&mut tls_stream).accept().await.is_err() { return }
-                    let io = TokioIo::new(tls_stream);
-                    let _ = http1::Builder::new()
-                        .serve_connection(io, TowerToHyperService::new(svc))
-                        .with_upgrades()
-                        .await;
-                });
-            }
-        }
-    }
-}
-
-fn try_serve_native_py_handler(
-    clean_rel: &str,
-    query: &HashMap<String, String>,
-) -> Option<Response> {
-    match clean_rel {
-        "common/redirect.py" | "workers/modules/resources/redirect.py" => {
-            let loc = query.get("location")?;
-            Some(axum::response::Redirect::temporary(loc).into_response())
-        }
-        "service-workers/service-worker/resources/redirect.py" => {
-            let loc = query.get("Redirect")?;
-            Some(axum::response::Redirect::temporary(loc).into_response())
-        }
-        "workers/support/nosiniff-error-worker.py" => {
-            let mut r = typed_response(Vec::new(), "text/html");
-            r.headers_mut().insert(
-                HeaderName::from_static("x-content-type-options"),
-                HeaderValue::from_static("nosniff"),
-            );
-            Some(r)
-        }
-        "workers/support/imported_script.py" => {
-            let Some(mime) = query.get("mime") else {
-                return Some((StatusCode::BAD_REQUEST, "missing mime query").into_response());
-            };
-            let Ok(hv) = HeaderValue::from_str(mime) else {
-                return Some((StatusCode::BAD_REQUEST, "invalid mime query").into_response());
-            };
-            let mut r = Body::empty().into_response();
-            r.headers_mut().insert(CONTENT_TYPE, hv);
-            Some(r)
-        }
-        "workers/interfaces/WorkerGlobalScope/location/helper-redirect.py" => {
-            Some(axum::response::Redirect::temporary("post-location-members.js?a").into_response())
-        }
-        "workers/modules/resources/export-on-load-script.py" => {
-            let mut r = typed_response(
-                b"export const importedModules = ['export-on-load-script.js'];".to_vec(),
-                "text/javascript",
-            );
-            r.headers_mut().insert(
-                HeaderName::from_static("access-control-allow-origin"),
-                HeaderValue::from_static("*"),
-            );
-            r.headers_mut().insert(
-                HeaderName::from_static("access-control-allow-headers"),
-                HeaderValue::from_static("Service-Worker"),
-            );
-            Some(r)
-        }
-        "workers/baseurl/beta/import.py" => {
-            Some(axum::response::Redirect::temporary("../gamma/import.js").into_response())
-        }
-        "workers/baseurl/beta/importScripts.py" => {
-            Some(axum::response::Redirect::temporary("../gamma/importScripts.js").into_response())
-        }
-        "workers/baseurl/beta/sharedworker.py" => {
-            Some(axum::response::Redirect::temporary("../gamma/sharedworker.js").into_response())
-        }
-        "workers/baseurl/beta/worker.py" => {
-            Some(axum::response::Redirect::temporary("../gamma/worker.js").into_response())
-        }
-        "workers/baseurl/beta/xhr.py" => {
-            Some(axum::response::Redirect::temporary("../gamma/xhr.js").into_response())
-        }
-        "workers/baseurl/beta/xhr-worker.py" => {
-            Some(axum::response::Redirect::temporary("../gamma/xhr-worker.js").into_response())
-        }
-        _ => None,
-    }
-}
-
-async fn serve_native_upstream(
-    uri: Uri,
-    Query(query): Query<HashMap<String, String>>,
-    State(state): State<Arc<NativeUpstreamState>>,
-) -> Response {
-    let raw_path = uri.path();
-    if raw_path == "/resources/testharnessreport.js" {
-        return typed_response(
-            UPSTREAM_TESTHARNESSREPORT_JS.as_bytes().to_vec(),
-            "application/javascript; charset=utf-8",
-        );
-    }
-    if raw_path == "/resources/testdriver-vendor.js" {
-        return typed_response(
-            UPSTREAM_TESTDRIVER_VENDOR_JS.as_bytes().to_vec(),
-            "application/javascript; charset=utf-8",
-        );
-    }
-    if raw_path == "/common/blank.html" {
-        return typed_response(
-            b"<!doctype html><title></title>".to_vec(),
-            "text/html; charset=utf-8",
-        );
-    }
-    if raw_path == "/common/redirect.py"
-        && let Some(loc) = query.get("location")
+pub(crate) fn build_upstream_case_request(
+    item: &DiscoveredUpstreamCase,
+    http_port: u16,
+    https_port: u16,
+    h2_port: Option<u16>,
+) -> WptCaseRequest {
+    const INSECURE_HOST: &str = "0.0.0.0";
+    let host = if !item.https
+        && item
+            .url_path_and_query
+            .starts_with("/WebCryptoAPI/historical.any.")
     {
-        return axum::response::Redirect::temporary(loc).into_response();
-    }
-
-    let clean_rel = match sanitize_rel_path(raw_path) {
-        Some(p) => p,
-        None => return (StatusCode::BAD_REQUEST, "invalid path").into_response(),
-    };
-    if let Some(py_resp) = try_serve_native_py_handler(&clean_rel, &query) {
-        return py_resp;
-    }
-    let raw_query = uri.query().unwrap_or("");
-
-    // Multi-global WPT synthetic HTML/worker wrappers
-    if let Some(resp) =
-        try_serve_synthetic_multi_global(&clean_rel, raw_query, &query, &state).await
-    {
-        return resp;
-    }
-
-    let Some(fs_path) = resolve_fs_file(&state, &clean_rel) else {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
-    };
-
-    let ctype = guess_content_type(&fs_path, &clean_rel);
-    let mut resp = if (ctype.starts_with("text/")
-        && clean_rel != "workers/worker-url-encoding.html")
-        || ctype.contains("javascript")
-        || ctype.contains("json")
-        || ctype.contains("xml")
-        || clean_rel.contains(".sub.")
-    {
-        match tokio::fs::read_to_string(&fs_path).await {
-            Ok(text) => {
-                let mut text = if clean_rel.contains(".sub.")
-                    || query
-                        .get("pipe")
-                        .is_some_and(|p| p.split('|').any(|s| s.trim() == "sub"))
-                {
-                    substitute_wpt_vars(&clean_rel, text, &state, &query)
-                } else {
-                    text
-                };
-                if clean_rel == "resources/testharness.js" {
-                    text.push_str(UPSTREAM_GENERATE_TESTS_SHIM);
-                }
-                typed_response(text.into_bytes(), ctype)
-            }
-            Err(_) => match tokio::fs::read(&fs_path).await {
-                Ok(bytes) => typed_response(bytes, ctype),
-                Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),
-            },
-        }
+        INSECURE_HOST
     } else {
-        match tokio::fs::read(&fs_path).await {
-            Ok(bytes) => typed_response(bytes, ctype),
-            Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),
-        }
+        "localhost"
     };
-
-    apply_headers_sidecar(&mut resp, &fs_path).await;
-    apply_pipe_query(&mut resp, &query);
-    resp
-}
-
-async fn try_serve_synthetic_multi_global(
-    clean_rel: &str,
-    raw_query: &str,
-    query: &HashMap<String, String>,
-    state: &NativeUpstreamState,
-) -> Option<Response> {
-    let q_suffix = if raw_query.is_empty() {
-        String::new()
+    let url = if item.h2 {
+        let port = h2_port.unwrap_or(https_port);
+        format!("https://{host}:{port}{}", item.url_path_and_query)
+    } else if item.https {
+        format!("https://{host}:{https_port}{}", item.url_path_and_query)
     } else {
-        format!("?{raw_query}")
+        format!("http://{host}:{http_port}{}", item.url_path_and_query)
     };
+    WptCaseRequest {
+        url,
+        wait_until: WptWaitUntil::Load,
+        timeout: Duration::from_millis(item.plan.test.timeout_ms),
+        actions: Vec::new(),
+    }
+}
 
-    if let Some(stem) = clean_rel.strip_suffix(".any.html") {
-        let js_rel = format!("{stem}.any.js");
-        let fs_js = resolve_fs_file(state, &js_rel)?;
-        let src = tokio::fs::read_to_string(&fs_js).await.ok()?;
-        let scripts = build_meta_script_tags(&js_rel, &src);
-        let html = format!(
-            "<!doctype html><meta charset=\"utf-8\"><script src=\"/resources/testharness.js\"></script><script src=\"/resources/testharnessreport.js\"></script><body><div id=\"log\"></div>{scripts}<script src=\"/{js_rel}{q_suffix}\"></script>"
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_excludes_non_testharness_with_honest_counts_and_routes_h2() {
+        let tmp = std::env::temp_dir().join(format!(
+            "diting_wpt_discovery_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let suite = tmp.join("dom");
+        std::fs::create_dir_all(suite.join("crashtests")).unwrap();
+        std::fs::create_dir_all(suite.join("reference")).unwrap();
+
+        // Valid testharness HTML
+        std::fs::write(
+            suite.join("ok.html"),
+            r#"<!doctype html><script src="/resources/testharness.js"></script><script>test(()=>{});</script>"#,
+        )
+        .unwrap();
+        // Crashtest WITH testharness.js -> kept
+        std::fs::write(
+            suite.join("keep-crash.html"),
+            r#"<!doctype html><script src="/resources/testharness.js"></script><script>test(()=>{});</script>"#,
+        )
+        .unwrap();
+        // Pure reftest -> excluded
+        std::fs::write(
+            suite.join("visual-box.html"),
+            r#"<!doctype html><link rel="match" href="visual-box-ref.html"><div></div>"#,
+        )
+        .unwrap();
+        // Reference file -> excluded
+        std::fs::write(
+            suite.join("visual-box-ref.html"),
+            "<!doctype html><div></div>",
+        )
+        .unwrap();
+        std::fs::write(
+            suite.join("reference/other.html"),
+            "<!doctype html><div></div>",
+        )
+        .unwrap();
+        // Print reftest -> excluded
+        std::fs::write(suite.join("page-print.html"), "<!doctype html><div></div>").unwrap();
+        // Crashtests without testharness -> excluded
+        std::fs::write(
+            suite.join("crashtests/oom.html"),
+            "<!doctype html><div></div>",
+        )
+        .unwrap();
+        std::fs::write(suite.join("bad-crash.html"), "<!doctype html><div></div>").unwrap();
+        // Manual test -> excluded
+        std::fs::write(
+            suite.join("click-manual.html"),
+            r#"<script src="/resources/testharness.js"></script>"#,
+        )
+        .unwrap();
+        // Prose HTML -> excluded
+        std::fs::write(suite.join("README.html"), "<p>Uses testharness.js</p>").unwrap();
+        // .h2.any.js -> included with h2 = true and https = true
+        std::fs::write(suite.join("status.h2.any.js"), "// META: global=window\n").unwrap();
+
+        let res = discover_upstream_wpt_cases_with_stats(&UpstreamDiscoveryOptions {
+            wpt_root: tmp.clone(),
+            suites: vec!["dom".to_string()],
+            case_substring_filter: None,
+            max_per_suite: None,
+            include_tentative: false,
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let ids: Vec<&str> = res.cases.iter().map(|c| c.plan.test.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "dom/keep-crash.html",
+                "dom/ok.html",
+                "dom/status.h2.any.html"
+            ]
         );
-        return Some(typed_response(
-            html.into_bytes(),
-            "text/html; charset=utf-8",
-        ));
-    }
-    if let Some(stem) = clean_rel.strip_suffix(".window.html") {
-        let js_rel = format!("{stem}.window.js");
-        let fs_js = resolve_fs_file(state, &js_rel)?;
-        let src = tokio::fs::read_to_string(&fs_js).await.ok()?;
-        let scripts = build_meta_script_tags(&js_rel, &src);
-        let html = format!(
-            "<!doctype html><meta charset=\"utf-8\"><script src=\"/resources/testharness.js\"></script><script src=\"/resources/testharnessreport.js\"></script><body><div id=\"log\"></div>{scripts}<script src=\"/{js_rel}{q_suffix}\"></script>"
+        assert_eq!(res.stats.excluded_reftest, 1);
+        assert_eq!(res.stats.excluded_crashtest, 2);
+        assert_eq!(res.stats.excluded_print_or_ref, 3);
+        assert_eq!(res.stats.excluded_manual_or_visual, 1);
+        assert_eq!(res.stats.excluded_missing_testharness, 1);
+        assert_eq!(res.stats.excluded_non_testharness, 8);
+
+        let h2_case = res.cases.iter().find(|c| c.h2).unwrap();
+        assert!(h2_case.https);
+        let req_h2 = build_upstream_case_request(h2_case, 8000, 8443, Some(9000));
+        assert_eq!(req_h2.url, "https://localhost:9000/dom/status.h2.any.html");
+        let req_fallback = build_upstream_case_request(h2_case, 8000, 8443, None);
+        assert_eq!(
+            req_fallback.url,
+            "https://localhost:8443/dom/status.h2.any.html"
         );
-        return Some(typed_response(
-            html.into_bytes(),
-            "text/html; charset=utf-8",
-        ));
     }
-    if let Some(stem) = clean_rel.strip_suffix(".worker.html") {
-        if let Some(any_stem) = stem.strip_suffix(".any") {
-            let worker_url = format!("/{any_stem}.any.worker.js{q_suffix}");
-            let html = format!(
-                "<!doctype html><meta charset=\"utf-8\"><script src=\"/resources/testharness.js\"></script><script src=\"/resources/testharnessreport.js\"></script><body><div id=\"log\"></div><script>fetch_tests_from_worker(new Worker({}));</script>",
-                serde_json::to_string(&worker_url).unwrap()
-            );
-            return Some(typed_response(
-                html.into_bytes(),
-                "text/html; charset=utf-8",
-            ));
-        }
-        let js_rel = format!("{stem}.worker.js");
-        if resolve_fs_file(state, &js_rel).is_some() {
-            let worker_url = format!("/{js_rel}{q_suffix}");
-            let html = format!(
-                "<!doctype html><meta charset=\"utf-8\"><script src=\"/resources/testharness.js\"></script><script src=\"/resources/testharnessreport.js\"></script><body><div id=\"log\"></div><script>fetch_tests_from_worker(new Worker({}));</script>",
-                serde_json::to_string(&worker_url).unwrap()
-            );
-            return Some(typed_response(
-                html.into_bytes(),
-                "text/html; charset=utf-8",
-            ));
-        }
-    }
-    if let Some(stem) = clean_rel.strip_suffix(".any.sharedworker.html") {
-        let worker_url = format!("/{stem}.any.worker.js{q_suffix}");
-        let html = format!(
-            "<!doctype html><meta charset=\"utf-8\"><script src=\"/resources/testharness.js\"></script><script src=\"/resources/testharnessreport.js\"></script><body><div id=\"log\"></div><script>fetch_tests_from_worker(new SharedWorker({}));</script>",
-            serde_json::to_string(&worker_url).unwrap()
-        );
-        return Some(typed_response(
-            html.into_bytes(),
-            "text/html; charset=utf-8",
-        ));
-    }
-    if let Some(stem) = clean_rel
-        .strip_suffix(".any.worker.js")
-        .or_else(|| clean_rel.strip_suffix(".any.sharedworker.js"))
-    {
-        let js_rel = format!("{stem}.any.js");
-        let fs_js = resolve_fs_file(state, &js_rel)?;
-        let src = tokio::fs::read_to_string(&fs_js).await.ok()?;
-        let src = if js_rel.contains(".sub.") {
-            substitute_wpt_vars(&js_rel, src, state, query)
-        } else {
-            src
-        };
-        let mut body = String::from(
-            "self.GLOBAL = { isWindow: () => false, isWorker: () => true, isShadowRealm: () => false };\nimportScripts(\"/resources/testharness.js\");\n",
-        );
-        for r in extract_wpt_meta_script_references(&src) {
-            let resolved = resolve_script_ref(&js_rel, &r);
-            body.push_str(&format!(
-                "importScripts({});\n",
-                serde_json::to_string(&resolved).unwrap()
-            ));
-        }
-        body.push_str(&format!(
-            "importScripts({});\n",
-            serde_json::to_string(&format!("/{js_rel}{q_suffix}")).unwrap()
-        ));
-        return Some(typed_response(
-            body.into_bytes(),
-            "application/javascript; charset=utf-8",
-        ));
-    }
-    None
-}
-
-fn build_meta_script_tags(js_rel: &str, src: &str) -> String {
-    let mut tags = String::new();
-    for r in extract_wpt_meta_script_references(src) {
-        let resolved = resolve_script_ref(js_rel, &r);
-        let escaped = resolved
-            .replace('&', "&amp;")
-            .replace('"', "&quot;")
-            .replace('<', "&lt;");
-        tags.push_str(&format!("<script src=\"{escaped}\"></script>"));
-    }
-    tags
-}
-
-fn resolve_script_ref(base_js_rel: &str, reference: &str) -> String {
-    if reference.starts_with('/')
-        || reference.starts_with("http://")
-        || reference.starts_with("https://")
-    {
-        return reference.to_string();
-    }
-    let parent = Path::new(base_js_rel)
-        .parent()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default();
-    if parent.is_empty() {
-        format!("/{reference}")
-    } else {
-        format!("/{parent}/{reference}")
-    }
-}
-
-fn resolve_fs_file(state: &NativeUpstreamState, clean_rel: &str) -> Option<PathBuf> {
-    let primary = state.wpt_root.join(clean_rel);
-    if primary.is_file() {
-        return Some(primary);
-    }
-    for fb in &state.fallback_roots {
-        let cand = fb.join(clean_rel);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-fn sanitize_rel_path(raw: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for comp in Path::new(raw.trim_start_matches('/')).components() {
-        match comp {
-            Component::Normal(s) => parts.push(s.to_str()?.to_string()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                parts.pop()?;
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
-}
-
-fn substitute_wpt_vars(
-    clean_rel: &str,
-    source: String,
-    state: &NativeUpstreamState,
-    query: &HashMap<String, String>,
-) -> String {
-    let p_http1 = state.http_primary.port().to_string();
-    let p_http2 = state.http_alt.port().to_string();
-    let p_https1 = state.https_primary.port().to_string();
-    let p_https2 = state.https_alt.port().to_string();
-
-    let mut out = String::with_capacity(source.len());
-    let mut rest = source.as_str();
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let tok = after[..end].trim();
-        let rep = match tok {
-            "host" | "browser_host" | "location[hostname]" => Some("localhost".to_string()),
-            "location[scheme]" => Some("http".to_string()),
-            "location[port]" | "ports[http][0]" => Some(p_http1.clone()),
-            "ports[http][1]" => Some(p_http2.clone()),
-            "ports[https][0]" => Some(p_https1.clone()),
-            "ports[https][1]" => Some(p_https2.clone()),
-            "location[host]" => Some(format!("localhost:{p_http1}")),
-            "location[origin]" | "location[server]" => Some(format!("http://localhost:{p_http1}")),
-            "location[path]" => Some(format!("/{clean_rel}")),
-            _ if tok.starts_with("GET[") && tok.ends_with(']') => {
-                let k = &tok[4..tok.len() - 1];
-                Some(query.get(k).cloned().unwrap_or_default())
-            }
-            _ if tok.starts_with("domains[") || tok.starts_with("hosts[") => {
-                if tok.contains("nonexistent") {
-                    Some("nonexistent.localhost".to_string())
-                } else if tok.contains("alt") && tok.contains("www2") {
-                    Some("localhost.".to_string())
-                } else if tok.contains("alt") || tok.contains("www1") {
-                    Some("127.0.0.1".to_string())
-                } else {
-                    Some("localhost".to_string())
-                }
-            }
-            _ => None,
-        };
-        if let Some(v) = rep {
-            out.push_str(&v);
-        } else {
-            out.push_str("{{");
-            out.push_str(&after[..end]);
-            out.push_str("}}");
-        }
-        rest = &after[end + 2..];
-    }
-    out.push_str(rest);
-    out
-}
-
-async fn apply_headers_sidecar(resp: &mut Response, fs_path: &Path) {
-    let sidecar = PathBuf::from(format!("{}.headers", fs_path.display()));
-    let Ok(text) = tokio::fs::read_to_string(&sidecar).await else {
-        return;
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.trim().as_bytes()),
-                HeaderValue::from_str(v.trim()),
-            )
-        {
-            resp.headers_mut().append(hn, hv);
-        }
-    }
-}
-
-fn apply_pipe_query(resp: &mut Response, query: &HashMap<String, String>) {
-    let Some(pipe) = query.get("pipe") else {
-        return;
-    };
-    for cmd in pipe.split('|').map(str::trim) {
-        if let Some(inner) = cmd
-            .strip_prefix("status(")
-            .and_then(|s| s.strip_suffix(')'))
-            && let Ok(code) = inner.trim().parse::<u16>()
-            && let Ok(sc) = StatusCode::from_u16(code)
-        {
-            *resp.status_mut() = sc;
-        } else if let Some(inner) = cmd
-            .strip_prefix("header(")
-            .and_then(|s| s.strip_suffix(')'))
-            && let Some((k, v)) = inner.split_once(',')
-            && let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.trim().as_bytes()),
-                HeaderValue::from_str(v.trim()),
-            )
-        {
-            resp.headers_mut().append(hn, hv);
-        }
-    }
-}
-
-fn is_extensionless_worker_script(clean_rel: &str) -> bool {
-    matches!(
-        clean_rel,
-        "workers/constructors/Worker/1"
-            | "workers/constructors/Worker/Infinity"
-            | "workers/constructors/Worker/NaN"
-            | "workers/constructors/Worker/null"
-            | "workers/constructors/Worker/undefined"
-            | "workers/constructors/SharedWorker/1"
-            | "workers/constructors/SharedWorker/Infinity"
-            | "workers/constructors/SharedWorker/NaN"
-            | "workers/constructors/SharedWorker/null"
-            | "workers/constructors/SharedWorker/undefined"
-            | "workers/interfaces/WorkerUtils/importScripts/1"
-            | "workers/interfaces/WorkerUtils/importScripts/Infinity"
-            | "workers/interfaces/WorkerUtils/importScripts/NaN"
-            | "workers/interfaces/WorkerUtils/importScripts/null"
-            | "workers/interfaces/WorkerUtils/importScripts/undefined"
-    )
-}
-
-fn guess_content_type(path: &Path, clean_rel: &str) -> &'static str {
-    if clean_rel == "workers/worker-url-encoding.html" {
-        return "text/html";
-    }
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("xhtml") => "application/xhtml+xml; charset=utf-8",
-        Some("svg") => "image/svg+xml; charset=utf-8",
-        Some("js" | "mjs") => "application/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("json") => "application/json; charset=utf-8",
-        Some("xml") => "application/xml; charset=utf-8",
-        Some("idl" | "txt") => "text/plain; charset=utf-8",
-        Some("wasm") => "application/wasm",
-        Some("png") => "image/png",
-        Some("gif") => "image/gif",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("woff2") => "font/woff2",
-        None if is_extensionless_worker_script(clean_rel) => "application/javascript",
-        _ => "application/octet-stream",
-    }
-}
-
-fn typed_response(bytes: Vec<u8>, content_type: &'static str) -> Response {
-    let mut r = Body::from(bytes).into_response();
-    r.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    r
 }

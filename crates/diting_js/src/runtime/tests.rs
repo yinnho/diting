@@ -128,6 +128,9 @@ mod workers;
 mod workers_threaded;
 
 #[cfg(test)]
+mod wpt_p1_fetch_streams;
+
+#[cfg(test)]
 mod wpt_phase4;
 
 #[cfg(test)]

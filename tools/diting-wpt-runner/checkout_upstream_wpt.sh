@@ -20,6 +20,20 @@ git sparse-checkout set \
   common \
   interfaces \
   images \
+  css/support \
+  html/resources \
+  html/semantics/resources \
+  html/semantics/popovers/resources \
+  html/browsers/browsing-the-web/remote-context-helper/resources \
+  html/browsers/browsing-the-web/back-forward-cache/resources \
+  html/anonymous-iframe/resources \
+  html/cross-origin-embedder-policy/credentialless/resources \
+  close-watcher/resources \
+  editing/include \
+  reporting/resources \
+  storage/buckets/resources \
+  service-workers/service-worker/resources \
+  pointerevents \
   tools/wptserve \
   tools/serve \
   tools/manifest \

@@ -5,12 +5,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+pub mod bridge;
 pub mod manifest;
 mod meta;
 pub mod report;
 pub mod runner;
 pub mod server;
 pub mod upstream;
+pub mod upstream_filter;
+mod upstream_native;
 
 pub fn resolve_wpt_fixture_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
