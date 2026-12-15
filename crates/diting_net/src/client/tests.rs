@@ -1815,3 +1815,239 @@ async fn round65_scripted_stealth_single_hop_does_not_follow_redirects() {
     );
     srv.abort();
 }
+
+fn build_deflate_zlib_zero_bomb(repeats: usize) -> Vec<u8> {
+    let gz = build_gzip_zero_bomb(repeats);
+    // Strip 10-byte RFC 1952 gzip header and 8-byte CRC32+ISIZE trailer to get raw deflate stream.
+    let deflate = &gz[10..gz.len() - 8];
+    let total_len = 1 + repeats * 258;
+    let s1 = 1u32;
+    let s2 = (total_len % 65_521) as u32;
+    let adler32 = (s2 << 16) | s1;
+    let mut out = Vec::with_capacity(2 + deflate.len() + 4);
+    out.extend_from_slice(&[0x78, 0x01]);
+    out.extend_from_slice(deflate);
+    out.extend_from_slice(&adler32.to_be_bytes());
+    out
+}
+
+fn build_zstd_rle_zero_bomb() -> Vec<u8> {
+    // Valid RFC 8878 frame: 17 bytes -> 256 KiB (2 x 128 KiB RLE zero blocks).
+    let mut out = Vec::with_capacity(17);
+    out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]); // Zstd magic
+    out.push(0xA0); // FHD: 4-byte FCS + Single_Segment_Flag
+    out.extend_from_slice(&(262_144u32).to_le_bytes());
+    let blk1 = (131_072u32 << 3) | (1 << 1); // Last=0, Type=RLE(1), Size=128 KiB
+    out.extend_from_slice(&blk1.to_le_bytes()[..3]);
+    out.push(0x00);
+    let blk2 = (131_072u32 << 3) | (1 << 1) | 1; // Last=1, Type=RLE(1), Size=128 KiB
+    out.extend_from_slice(&blk2.to_le_bytes()[..3]);
+    out.push(0x00);
+    out
+}
+
+#[tokio::test]
+async fn decompression_bombs_deflate_br_zstd_and_content_encoding_chain_cap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Valid RFC 7932 Brotli frame: 14 bytes -> 256 KiB of zeros.
+    const BROTLI_256K_ZERO_BOMB: &[u8] = &[
+        0x5f, 0xff, 0xff, 0x83, 0x7f, 0x02, 0x20, 0x1e, 0x0b, 0x04, 0x72, 0xef, 0x07, 0x00,
+    ];
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("gzip", build_gzip_zero_bomb(1000)),
+        ("deflate", build_deflate_zlib_zero_bomb(1000)),
+        ("br", BROTLI_256K_ZERO_BOMB.to_vec()),
+        ("zstd", build_zstd_rle_zero_bomb()),
+    ];
+
+    let raw_client = diting_wire::Client::builder().build().unwrap();
+    for (enc, payload) in cases {
+        assert!(
+            payload.len() < 2048,
+            "{enc} bomb must be compact on wire ({} bytes)",
+            payload.len()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let enc_s = enc.to_string();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: {enc_s}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&payload).await;
+            }
+        });
+        let resp = raw_client
+            .get(format!("http://{addr}/bomb-{enc}"))
+            .send()
+            .await
+            .unwrap();
+        let res = crate::pipeline::read_response_body_capped(resp, 4096).await;
+        assert!(
+            matches!(
+                res,
+                Err(crate::pipeline::BodyReadError::TooLarge { limit: 4096 })
+            ),
+            "{enc} decompression bomb must fail cleanly with TooLarge"
+        );
+        srv.abort();
+    }
+
+    // Stacked Content-Encoding chain (> 4 non-identity layers) must fail cleanly before reading body.
+    let mut hdrs_ok = HeaderMap::new();
+    hdrs_ok.insert(
+        diting_wire::header::CONTENT_ENCODING,
+        HeaderValue::from_static("gzip, identity, deflate, br, zstd"),
+    );
+    assert_eq!(
+        crate::pipeline::validate_content_encoding_layers(&hdrs_ok),
+        Ok(4)
+    );
+    let mut hdrs_bad = HeaderMap::new();
+    hdrs_bad.insert(
+        diting_wire::header::CONTENT_ENCODING,
+        HeaderValue::from_static("gzip, gzip, gzip, gzip, gzip"),
+    );
+    assert_eq!(
+        crate::pipeline::validate_content_encoding_layers(&hdrs_bad),
+        Err(5)
+    );
+
+    let chain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chain_addr = chain_listener.local_addr().unwrap();
+    let chain_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = chain_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, gzip, gzip, gzip, gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let resp = raw_client
+        .get(format!("http://{chain_addr}/stacked"))
+        .send()
+        .await
+        .unwrap();
+    let err = crate::pipeline::read_response_body_capped(resp, 4096).await;
+    assert!(
+        matches!(
+            err,
+            Err(crate::pipeline::BodyReadError::ExcessiveContentEncoding { layers: 5, max: 4 })
+        ),
+        "5 nested Content-Encoding layers must be rejected"
+    );
+    chain_srv.abort();
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_strips_credentials_and_caps_hops() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Origin B captures the headers it receives after a cross-origin 302 from Origin A.
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let cap_srv = captured.clone();
+    let target_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = target_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            cap_srv
+                .lock()
+                .await
+                .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+
+    // Origin A (different port = different origin) redirects to Origin B, plus a /loop endpoint.
+    let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.starts_with("GET /loop") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{origin_addr}/loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/land\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut extra = HashMap::new();
+    extra.insert("Authorization".to_string(), "Bearer top-secret".to_string());
+    extra.insert(
+        "Proxy-Authorization".to_string(),
+        "Basic c2VjcmV0".to_string(),
+    );
+    extra.insert("Cookie".to_string(), "manual_sid=leakme".to_string());
+    extra.insert("X-Keep-Me".to_string(), "ok".to_string());
+
+    // 1. Plain HttpClient
+    let hc = HttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+    hc.set_extra_headers(extra.clone()).await;
+    let start_url = Url::parse(&format!("http://{origin_addr}/redir")).unwrap();
+    let r1 = hc.fetch(&start_url).await.unwrap();
+    assert_eq!(r1.status, 200);
+
+    // 2. StealthHttpClient
+    let sc = crate::StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None);
+    sc.allow_private_network
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    sc.set_extra_headers(extra).await;
+    let r2 = sc.fetch(&start_url).await.unwrap();
+    assert_eq!(r2.status, 200);
+
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 2);
+    for (idx, req_text) in reqs.iter().enumerate() {
+        assert!(
+            !req_text.contains("authorization:"),
+            "client #{idx} leaked Authorization across cross-origin redirect: {req_text}"
+        );
+        assert!(
+            !req_text.contains("proxy-authorization:"),
+            "client #{idx} leaked Proxy-Authorization across cross-origin redirect: {req_text}"
+        );
+        assert!(
+            !req_text.contains("manual_sid=leakme"),
+            "client #{idx} leaked extra Cookie across cross-origin redirect: {req_text}"
+        );
+        assert!(
+            req_text.contains("x-keep-me: ok"),
+            "client #{idx} must keep non-sensitive extra headers: {req_text}"
+        );
+    }
+
+    // 3. Infinite redirect loop stops at 20 hops with TooManyRedirects.
+    let loop_url = Url::parse(&format!("http://{origin_addr}/loop")).unwrap();
+    let loop_err = hc.fetch(&loop_url).await.unwrap_err();
+    assert!(
+        matches!(loop_err, NetError::TooManyRedirects(_)),
+        "expected TooManyRedirects, got {loop_err:?}"
+    );
+
+    origin_srv.abort();
+    target_srv.abort();
+}

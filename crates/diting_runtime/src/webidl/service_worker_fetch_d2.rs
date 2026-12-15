@@ -32,6 +32,9 @@ pub(crate) fn service_worker_fetch_d2_external_refs() -> [RawCb; 10] {
     ]
 }
 
+const MAX_SW_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SW_REGISTRATIONS: usize = 64;
+
 fn finish_sw_register<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -59,6 +62,29 @@ fn finish_sw_register<'s>(
             !e.get_index(scope, RE_UNREGISTERED)
                 .is_some_and(|v| v.boolean_value(scope))
         });
+    if code.len() > MAX_SW_SCRIPT_BYTES {
+        settle_ready_waiters_if_possible(scope, global, st);
+        throw_type_error(
+            scope,
+            "Failed to register a ServiceWorker: script exceeds maximum size limit.",
+        );
+        return None;
+    }
+    if existing_entry.is_none() {
+        let reg_count = st
+            .get_index(scope, ST_REGS)
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            .map(|m| m.size())
+            .unwrap_or(0);
+        if reg_count >= MAX_SW_REGISTRATIONS {
+            settle_ready_waiters_if_possible(scope, global, st);
+            throw_type_error(
+                scope,
+                "Failed to register a ServiceWorker: registration quota exceeded.",
+            );
+            return None;
+        }
+    }
     let reuse_reg = existing_entry.and_then(|e| {
         e.get_index(scope, RE_REG_OBJ)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -533,8 +559,13 @@ unsafe extern "C" fn cb_sw_fetch_ok(info: *const FunctionCallbackInfo) {
                                 {
                                     v8::tc_scope!(let tc, scope);
                                     if let Some(cloned_h) = hctor.new_instance(tc, &[hv]) {
-                                        let ak = v8_str(tc, "authorization");
-                                        let _ = call_method(tc, cloned_h, "delete", &[ak.into()]);
+                                        for sens in
+                                            ["authorization", "proxy-authorization", "cookie"]
+                                        {
+                                            let sk = v8_str(tc, sens);
+                                            let _ =
+                                                call_method(tc, cloned_h, "delete", &[sk.into()]);
+                                        }
                                         set_prop(tc, follow_init, "headers", cloned_h.into());
                                     }
                                     if tc.has_caught() {
@@ -926,7 +957,11 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
                 )
             } else {
                 let val = args.get(0).to_rust_string_lossy(scope);
-                if val.contains('\r') || val.contains('\n') || val.contains('\0') {
+                if val.len() > 8192
+                    || val.contains('\r')
+                    || val.contains('\n')
+                    || val.contains('\0')
+                {
                     reject_type_err(
                         scope,
                         global,
@@ -974,14 +1009,22 @@ unsafe extern "C" fn cb_sw_mgr_method(info: *const FunctionCallbackInfo) {
                 )
             } else {
                 let tag = args.get(0).to_rust_string_lossy(scope);
-                if let Ok(set) = Local::<v8::Set>::try_from(state) {
-                    let tv = v8_str(scope, &tag);
-                    if set.has(scope, tv.into()).unwrap_or(false) || set.size() < 256 {
-                        let _ = set.add(scope, tv.into());
+                if tag.len() > 4096 {
+                    reject_type_err(
+                        scope,
+                        global,
+                        "Failed to execute 'register': Sync tag exceeds maximum length.",
+                    )
+                } else {
+                    if let Ok(set) = Local::<v8::Set>::try_from(state) {
+                        let tv = v8_str(scope, &tag);
+                        if set.has(scope, tv.into()).unwrap_or(false) || set.size() < 256 {
+                            let _ = set.add(scope, tv.into());
+                        }
                     }
+                    let u = v8::undefined(scope);
+                    promise_resolve(scope, global, u.into())
                 }
-                let u = v8::undefined(scope);
-                promise_resolve(scope, global, u.into())
             }
         }
         // SyncManager.getTags() / PeriodicSyncManager.getTags()
@@ -1109,5 +1152,111 @@ pub(super) fn attach_sw_reg_managers<'s>(
     }
     if let Some(f) = mk_mgr_fn(scope, "showNotification", 1, 11, undef) {
         def_own_val(scope, reg_obj, "showNotification", f.into(), true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Vm;
+
+    #[test]
+    fn sw_registration_and_manager_caps_enforced() {
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let reg = v8::Object::new(scope);
+            attach_sw_reg_managers(scope, global, reg);
+            set_prop(scope, global, "__reg", reg.into());
+
+            // 1. NavigationPreloadManager.setHeaderValue > 8 KiB rejects, valid header resolves.
+            let np_res = vm_eval(
+                scope,
+                r#"
+                (async () => {
+                    let ok = false, rej = false;
+                    await __reg.navigationPreload.setHeaderValue('ok');
+                    ok = (await __reg.navigationPreload.getState()).headerValue === 'ok';
+                    try {
+                        await __reg.navigationPreload.setHeaderValue('a'.repeat(8193));
+                    } catch (e) {
+                        rej = e instanceof TypeError;
+                    }
+                    return ok && rej;
+                })()
+                "#,
+            );
+            assert_eq!(np_res, Some(true));
+
+            // 2. SyncManager.register > 4 KiB tag rejects, and tag count caps at 256.
+            let sync_res = vm_eval(
+                scope,
+                r#"
+                (async () => {
+                    let rej = false;
+                    try {
+                        await __reg.sync.register('t'.repeat(4097));
+                    } catch (e) {
+                        rej = e instanceof TypeError;
+                    }
+                    for (let i = 0; i < 300; i++) {
+                        await __reg.sync.register('tag-' + i);
+                    }
+                    const tags = await __reg.sync.getTags();
+                    return rej && tags.length === 256;
+                })()
+                "#,
+            );
+            assert_eq!(sync_res, Some(true));
+
+            // 3. finish_sw_register rejects scripts > MAX_SW_SCRIPT_BYTES and > MAX_SW_REGISTRATIONS.
+            let st = ensure_sw_state(scope, global);
+            let regs = st
+                .get_index(scope, ST_REGS)
+                .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                .expect("SW state map initialized");
+            let oversized = "x".repeat(MAX_SW_SCRIPT_BYTES + 1);
+            {
+                v8::tc_scope!(let tc, scope);
+                assert!(finish_sw_register(
+                    tc,
+                    global,
+                    "https://example.com/",
+                    "https://example.com/sw.js",
+                    &oversized,
+                )
+                .is_none());
+                assert!(tc.has_caught());
+                tc.reset();
+            }
+            for i in 0..MAX_SW_REGISTRATIONS {
+                let k = v8_str(scope, &format!("https://example.com/s{i}/"));
+                let v = v8::Array::new(scope, 1);
+                let _ = regs.set(scope, k.into(), v.into());
+            }
+            {
+                v8::tc_scope!(let tc, scope);
+                assert!(finish_sw_register(
+                    tc,
+                    global,
+                    "https://example.com/overflow/",
+                    "https://example.com/sw.js",
+                    "",
+                )
+                .is_none());
+                assert!(tc.has_caught());
+                tc.reset();
+            }
+        });
+    }
+
+    fn vm_eval(scope: &mut v8::PinScope<'_, '_>, code: &str) -> Option<bool> {
+        let src = v8_str(scope, code);
+        let script = v8::Script::compile(scope, src, None)?;
+        let val = script.run(scope)?;
+        scope.perform_microtask_checkpoint();
+        let prom = Local::<v8::Promise>::try_from(val).ok()?;
+        (prom.state() == v8::PromiseState::Fulfilled)
+            .then(|| prom.result(scope).boolean_value(scope))
     }
 }

@@ -171,15 +171,57 @@ pub fn response_body_byte_limit() -> usize {
         .unwrap_or(64 * 1024 * 1024)
 }
 
+/// Maximum nested `Content-Encoding` layers accepted on a single HTTP response.
+/// Rejects multi-layer compression chains (`gzip, gzip, gzip, gzip, gzip`) that
+/// can amplify decompression work or hide bombs behind stacked decoders.
+pub const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
+
+/// Count non-identity `Content-Encoding` tokens across all response headers and
+/// reject chains exceeding [`MAX_CONTENT_ENCODING_LAYERS`].
+pub(crate) fn validate_content_encoding_layers(headers: &HeaderMap) -> Result<usize, usize> {
+    let mut layers = 0usize;
+    for val in headers.get_all(diting_wire::header::CONTENT_ENCODING) {
+        let Ok(s) = val.to_str() else {
+            return Err(MAX_CONTENT_ENCODING_LAYERS + 1);
+        };
+        for tok in s.split(',') {
+            let enc = tok.trim();
+            if enc.is_empty() || enc.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            layers = layers.saturating_add(1);
+            if layers > MAX_CONTENT_ENCODING_LAYERS {
+                return Err(layers);
+            }
+        }
+    }
+    Ok(layers)
+}
+
+/// Headers that carry origin-bound credentials and must never ride a
+/// cross-origin redirect hop from `extra_headers`.
+pub(crate) fn is_cross_origin_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+}
+
 pub(crate) enum BodyReadError {
     Transport(diting_wire::Error),
     TooLarge { limit: usize },
+    ExcessiveContentEncoding { layers: usize, max: usize },
 }
 
 pub(crate) async fn read_response_body_capped(
     mut resp: diting_wire::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BodyReadError> {
+    if let Err(layers) = validate_content_encoding_layers(resp.headers()) {
+        return Err(BodyReadError::ExcessiveContentEncoding {
+            layers,
+            max: MAX_CONTENT_ENCODING_LAYERS,
+        });
+    }
     if let Some(cl) = resp.content_length() {
         if cl > max_bytes as u64 {
             return Err(BodyReadError::TooLarge { limit: max_bytes });
@@ -241,6 +283,9 @@ where
                 Ok((v, None))
             }
             Err(BodyReadError::TooLarge { limit }) => Err(BodyReadError::TooLarge { limit }),
+            Err(BodyReadError::ExcessiveContentEncoding { layers, max }) => {
+                Err(BodyReadError::ExcessiveContentEncoding { layers, max })
+            }
             Err(BodyReadError::Transport(e)) => {
                 if !via_proxy && has_auto_proxy {
                     if let Some(h) = url.host_str() {
@@ -264,6 +309,9 @@ where
         return match res {
             Ok(v) => Ok((v, None)),
             Err(BodyReadError::TooLarge { limit }) => Err(BodyReadError::TooLarge { limit }),
+            Err(BodyReadError::ExcessiveContentEncoding { layers, max }) => {
+                Err(BodyReadError::ExcessiveContentEncoding { layers, max })
+            }
             Err(e1) => {
                 if let Some(h) = url.host_str() {
                     diting_env::route_table::note_direct(h, false);
@@ -292,6 +340,9 @@ where
                 Ok((v, None))
             }
             Err(BodyReadError::TooLarge { limit }) => Err(BodyReadError::TooLarge { limit }),
+            Err(BodyReadError::ExcessiveContentEncoding { layers, max }) => {
+                Err(BodyReadError::ExcessiveContentEncoding { layers, max })
+            }
             Err(e1) => {
                 if let Some(h) = url.host_str() {
                     diting_env::route_table::note_direct(h, false);
@@ -330,6 +381,9 @@ where
                     Ok((v, None))
                 }
                 Err(BodyReadError::TooLarge { limit }) => Err(BodyReadError::TooLarge { limit }),
+            Err(BodyReadError::ExcessiveContentEncoding { layers, max }) => {
+                Err(BodyReadError::ExcessiveContentEncoding { layers, max })
+            }
                 Err(e1) => {
                     if let Some(h) = url.host_str() {
                         diting_env::route_table::note_direct(h, false);

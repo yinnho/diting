@@ -12,8 +12,8 @@ use crate::font_shorthand::{
     parse_font_shorthand, parse_font_stretch_val, parse_font_style_val, parse_font_weight,
 };
 use crate::geom::{
-    parse_css_length, parse_line_height, resolve_len, Color, CssLength, FontCtx, Length,
-    LineHeightRaw, LineHeightSpec, Sides, SvgPaint,
+    clamp_finite_px, parse_css_length, parse_line_height, resolve_len, Color, CssLength, FontCtx,
+    Length, LineHeightRaw, LineHeightSpec, Sides, SvgPaint,
 };
 use crate::len_parse::{
     css_box_offset, css_len, css_len_sizing, expand_sides, parse_font_size_len, set_side,
@@ -28,6 +28,121 @@ use crate::style_kw::{
 };
 use crate::text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
 use crate::ua::parse_list_style_type;
+
+/// Cap multi-entry CSS image/gradient lists (`background-image`, `mask-image`,
+/// `background`, `mask`) so adversarial 10,000-layer or 10,000-stop gradients
+/// cannot blow up memory or CPU during CSSOM color rewriting or paint.
+const MAX_IMAGE_LAYERS: usize = 128;
+const MAX_GRADIENT_ARGS: usize = 257; // 256 color stops + optional direction/position
+const MAX_IMAGE_PAREN_DEPTH: usize = 32;
+
+fn valid_image_list(v: &str) -> bool {
+    let bytes = v.as_bytes();
+    let mut i = 0usize;
+    let mut layers = 1usize;
+    let mut depth = 0usize;
+    // Stack tracking (paren_depth, comma_count) for active `*-gradient(` calls.
+    let mut grad_stack: Vec<(usize, usize)> = Vec::new();
+    let mut quote: Option<u8> = None;
+    let mut ident_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                ident_start = None;
+                quote = Some(b);
+                i += 1;
+            }
+            b'(' => {
+                let fn_name = ident_start.map(|s| &v[s..i]).unwrap_or("");
+                ident_start = None;
+                // Skip unquoted `url(...)` payloads verbatim so commas inside
+                // data URIs never count as layer or gradient separators.
+                if fn_name.eq_ignore_ascii_case("url") {
+                    i += 1;
+                    let mut uq: Option<u8> = None;
+                    while i < bytes.len() {
+                        let c = bytes[i];
+                        if let Some(q) = uq {
+                            if c == b'\\' {
+                                i += 2;
+                                continue;
+                            }
+                            if c == q {
+                                uq = None;
+                            }
+                        } else if c == b'"' || c == b'\'' {
+                            uq = Some(c);
+                        } else if c == b')' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                depth += 1;
+                if depth > MAX_IMAGE_PAREN_DEPTH {
+                    return false;
+                }
+                if fn_name.len() >= 8
+                    && fn_name[fn_name.len() - 8..].eq_ignore_ascii_case("gradient")
+                {
+                    grad_stack.push((depth, 1));
+                }
+                i += 1;
+            }
+            b')' => {
+                ident_start = None;
+                if grad_stack.last().is_some_and(|&(gd, _)| gd == depth) {
+                    grad_stack.pop();
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' => {
+                ident_start = None;
+                if depth == 0 {
+                    layers += 1;
+                    if layers > MAX_IMAGE_LAYERS {
+                        return false;
+                    }
+                } else if let Some(top) = grad_stack.last_mut() {
+                    if top.0 == depth {
+                        top.1 += 1;
+                        if top.1 > MAX_GRADIENT_ARGS {
+                            return false;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            c if c.is_ascii_alphanumeric() || c == b'-' || c == b'_' => {
+                if ident_start.is_none() {
+                    ident_start = Some(i);
+                }
+                i += 1;
+            }
+            _ => {
+                ident_start = None;
+                i += 1;
+            }
+        }
+    }
+    true
+}
 
 /// One parenthesis-aware token, lowercased. A second token rejects the
 /// longhand (`outline-style: dotted solid` is invalid).
@@ -365,8 +480,8 @@ pub(crate) fn apply_paint_text(
             }
             true
         }
-        "stroke-width" => match v.parse::<f32>() {
-            Ok(w) if w.is_finite() && w >= 0.0 => {
+        "stroke-width" => match v.css_f32() {
+            Some(w) if w >= 0.0 => {
                 style.svg_stroke_width = Some(w);
                 true
             }
@@ -394,8 +509,8 @@ pub(crate) fn apply_paint_text(
                 false
             }
         }
-        "stroke-dashoffset" => match v.parse::<f32>() {
-            Ok(n) if n.is_finite() => {
+        "stroke-dashoffset" => match v.css_f32() {
+            Some(n) => {
                 style.svg_dashoffset = Some(n);
                 true
             }
@@ -477,6 +592,9 @@ pub(crate) fn apply_font_image(
         // Raw passthrough: no parsed form, no layout effect — the CSSOM
         // layer reports it verbatim (var() already substituted upstream).
         "background-image" => {
+            if !valid_image_list(v) {
+                return Some(false);
+            }
             style.background_image = Some(v.to_string());
             true
         }
@@ -484,6 +602,9 @@ pub(crate) fn apply_font_image(
         // #17 stop re-serialization over it, so only sane image grammars
         // should land in the slot (#22).
         "mask-image" => {
+            if !valid_image_list(v) {
+                return Some(false);
+            }
             let lower = v.to_ascii_lowercase();
             if v.eq_ignore_ascii_case("none")
                 || lower.contains("gradient(")
@@ -538,12 +659,18 @@ pub(crate) fn apply_font_image(
         // expands eight longhands; only the image one is modeled, #22).
         // Shorthand resets first like every CSS shorthand.
         "mask" => {
+            if !valid_image_list(v) {
+                return Some(false);
+            }
             style.mask_image = None;
             let mut layers: Vec<&str> = Vec::new();
             let mut applied = false;
             for tok in split_sides(v) {
                 let t = tok.trim_end_matches(',');
                 if t.to_ascii_lowercase().contains("gradient(") || t.starts_with("url(") {
+                    if layers.len() >= MAX_IMAGE_LAYERS {
+                        return Some(false);
+                    }
                     layers.push(t);
                     applied = true;
                 } else if t.eq_ignore_ascii_case("none") {
@@ -576,6 +703,9 @@ pub(crate) fn apply_font_image(
         // `background: none` after `background-color: red` clears the
         // color (css-backgrounds-3 §3).
         "background" => {
+            if !valid_image_list(v) {
+                return Some(false);
+            }
             style.background_image = None;
             style.background_color = None;
             style.background_color_modern = None;
@@ -956,28 +1086,36 @@ pub(crate) fn apply_text_sizing(
             .map(|raw| {
                 style.line_height = Some(match raw {
                     LineHeightRaw::Normal => LineHeightSpec::Normal,
-                    LineHeightRaw::Number(n) => LineHeightSpec::Number(n),
-                    LineHeightRaw::Len(CssLength::Px(px)) => LineHeightSpec::Px(px),
+                    LineHeightRaw::Number(n) => LineHeightSpec::Number(clamp_finite_px(n)),
+                    LineHeightRaw::Len(CssLength::Px(px)) => {
+                        LineHeightSpec::Px(clamp_finite_px(px))
+                    }
                     // em/rem fold against the element's OWN font-size (the
                     // cascade's FontCtx carries it); % behaves like a number.
-                    LineHeightRaw::Len(CssLength::Em(n)) => LineHeightSpec::Px(n * fonts.own),
-                    LineHeightRaw::Len(CssLength::Rem(n)) => LineHeightSpec::Px(n * fonts.root),
-                    LineHeightRaw::Len(CssLength::Percent(p)) => LineHeightSpec::Number(p / 100.0),
+                    LineHeightRaw::Len(CssLength::Em(n)) => {
+                        LineHeightSpec::Px(clamp_finite_px(n * fonts.own))
+                    }
+                    LineHeightRaw::Len(CssLength::Rem(n)) => {
+                        LineHeightSpec::Px(clamp_finite_px(n * fonts.root))
+                    }
+                    LineHeightRaw::Len(CssLength::Percent(p)) => {
+                        LineHeightSpec::Number(clamp_finite_px(p / 100.0))
+                    }
                     LineHeightRaw::Len(CssLength::Vw(n)) => {
-                        LineHeightSpec::Px(n * fonts.viewport_w / 100.0)
+                        LineHeightSpec::Px(clamp_finite_px(n * fonts.viewport_w / 100.0))
                     }
                     LineHeightRaw::Len(CssLength::Vh(n)) => {
-                        LineHeightSpec::Px(n * fonts.viewport_h / 100.0)
+                        LineHeightSpec::Px(clamp_finite_px(n * fonts.viewport_h / 100.0))
                     }
-                    LineHeightRaw::Len(CssLength::Vmin(n)) => {
-                        LineHeightSpec::Px(n * fonts.viewport_w.min(fonts.viewport_h) / 100.0)
-                    }
-                    LineHeightRaw::Len(CssLength::Vmax(n)) => {
-                        LineHeightSpec::Px(n * fonts.viewport_w.max(fonts.viewport_h) / 100.0)
-                    }
+                    LineHeightRaw::Len(CssLength::Vmin(n)) => LineHeightSpec::Px(clamp_finite_px(
+                        n * fonts.viewport_w.min(fonts.viewport_h) / 100.0,
+                    )),
+                    LineHeightRaw::Len(CssLength::Vmax(n)) => LineHeightSpec::Px(clamp_finite_px(
+                        n * fonts.viewport_w.max(fonts.viewport_h) / 100.0,
+                    )),
                     // ch/ex fold at the same 0.5em fallback as resolve_len.
                     LineHeightRaw::Len(CssLength::Ch(n)) | LineHeightRaw::Len(CssLength::Ex(n)) => {
-                        LineHeightSpec::Px(n * 0.5 * fonts.own)
+                        LineHeightSpec::Px(clamp_finite_px(n * 0.5 * fonts.own))
                     }
                 })
             })

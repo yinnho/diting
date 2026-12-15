@@ -138,6 +138,41 @@ pub(crate) fn apply_effects(
         // absolute descendants to this containing block; the raw string is
         // kept as-is for the computed-style echo.
         "filter" | "perspective" => {
+            if name.eq_ignore_ascii_case("filter") && !v.eq_ignore_ascii_case("none") {
+                const MAX_FILTER_FUNCS: usize = 128;
+                const MAX_FILTER_DEPTH: usize = 32;
+                let mut depth = 0usize;
+                let mut funcs = 0usize;
+                let mut in_tok = false;
+                for b in v.bytes() {
+                    match b {
+                        b'(' => {
+                            depth += 1;
+                            if depth > MAX_FILTER_DEPTH {
+                                return Some(false);
+                            }
+                            in_tok = true;
+                        }
+                        b')' => {
+                            depth = depth.saturating_sub(1);
+                        }
+                        c if c.is_ascii_whitespace() => {
+                            if depth == 0 && in_tok {
+                                in_tok = false;
+                            }
+                        }
+                        _ => {
+                            if depth == 0 && !in_tok {
+                                funcs += 1;
+                                if funcs > MAX_FILTER_FUNCS {
+                                    return Some(false);
+                                }
+                                in_tok = true;
+                            }
+                        }
+                    }
+                }
+            }
             let raw = if v.eq_ignore_ascii_case("none") {
                 None
             } else {

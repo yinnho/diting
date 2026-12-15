@@ -6485,3 +6485,115 @@ fn round58_css_extreme_values_and_deep_custom_chain_bounds() {
     scale_computed_px(&mut zs, f32::INFINITY);
     assert!(zs.font_size.unwrap().is_finite());
 }
+
+#[test]
+fn extreme_css_values_and_list_caps_stay_bounded() {
+    let fonts = FontCtx {
+        own: 10_000.0,
+        root: 10_000.0,
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+    };
+
+    // 1. Grid repeat(999999, 1px) is rejected cleanly; repeat(1000, 1px) works.
+    let mut gs = ComputedStyle::default();
+    assert!(!apply_one(
+        &mut gs,
+        "grid-template-columns",
+        "repeat(999999, 1px)",
+        &fonts
+    ));
+    assert!(gs.grid_template_columns.is_none());
+    assert!(apply_one(
+        &mut gs,
+        "grid-template-columns",
+        "repeat(1000, 1px)",
+        &fonts
+    ));
+    assert_eq!(gs.grid_template_columns.as_ref().unwrap().len(), 1000);
+
+    // 2. Grid line indices clamp safely to [-10_000, 10_000].
+    let mut ga = ComputedStyle::default();
+    assert!(apply_one(
+        &mut ga,
+        "grid-area",
+        "999999999 / -999999999 / span 999999999 / span 500000",
+        &fonts
+    ));
+    assert_eq!(ga.grid_row_start.as_deref(), Some("10000"));
+    assert_eq!(ga.grid_column_start.as_deref(), Some("-10000"));
+    assert_eq!(ga.grid_row_end.as_deref(), Some("span 10000"));
+    assert_eq!(ga.grid_column_end.as_deref(), Some("span 10000"));
+
+    // 3. Multi-entry image/gradient/filter lists reject > cap cleanly without OOM.
+    let mut img = ComputedStyle::default();
+    let many_bg_layers = vec!["linear-gradient(red, blue)"; 200].join(", ");
+    assert!(!apply_one(
+        &mut img,
+        "background-image",
+        &many_bg_layers,
+        &fonts
+    ));
+    let many_radial_stops = format!("radial-gradient({})", vec!["red"; 1000].join(", "));
+    assert!(!apply_one(
+        &mut img,
+        "background-image",
+        &many_radial_stops,
+        &fonts
+    ));
+    let many_conic_stops = format!("conic-gradient({})", vec!["blue"; 1000].join(", "));
+    assert!(!apply_one(
+        &mut img,
+        "mask-image",
+        &many_conic_stops,
+        &fonts
+    ));
+    let many_filters = "blur(1px) ".repeat(500);
+    assert!(!apply_one(&mut img, "filter", &many_filters, &fonts));
+    // Valid multi-layer background and url() with embedded commas still pass.
+    assert!(apply_one(
+        &mut img,
+        "background-image",
+        "url(data:image/png;base64,a,b,c,d), linear-gradient(red, blue)",
+        &fonts
+    ));
+
+    // 4. Unclosed nested color-fn strings in computed_image_text stay linear-time (no O(N^2)).
+    let unclosed = "rgb(".repeat(4000);
+    let rewritten = crate::color_modern::computed_image_text(&unclosed);
+    assert_eq!(rewritten, unclosed);
+
+    // 5. Extreme numeric values clamp cleanly to LayoutUnit bounds (no Inf / NaN).
+    let mut ex = ComputedStyle::default();
+    assert!(apply_one(&mut ex, "font-size", "1e30px", &fonts));
+    assert!(ex.font_size.unwrap().is_finite() && ex.font_size.unwrap() <= 10_000.0);
+    assert!(apply_one(
+        &mut ex,
+        "line-height",
+        "99999999999999999999999999999999999999",
+        &fonts
+    ));
+    match ex.line_height {
+        Some(LineHeightSpec::Number(n)) => assert!(n.is_finite() && n <= 33_554_432.0),
+        other => panic!("unexpected line-height: {other:?}"),
+    }
+    assert!(apply_one(&mut ex, "width", "33554432em", &fonts));
+    match ex.width {
+        Some(Length::Px(px)) => assert!(px.is_finite() && px <= 33_554_432.0),
+        other => panic!("unexpected width: {other:?}"),
+    }
+    assert!(apply_one(&mut ex, "width", "calc(1e30 * 1px)", &fonts));
+    match ex.width {
+        Some(Length::Px(px)) => assert!(px.is_finite() && px <= 33_554_432.0),
+        other => panic!("unexpected calc width: {other:?}"),
+    }
+    assert!(apply_one(&mut ex, "stroke-width", "1e30", &fonts));
+    assert!(ex.svg_stroke_width.unwrap() <= 33_554_432.0);
+    assert!(apply_one(&mut ex, "border-radius", "1e30px", &fonts));
+    assert!(apply_one(&mut ex, "word-spacing", "1e30em", &fonts));
+    assert!(ex.word_spacing.unwrap().is_finite() && ex.word_spacing.unwrap() <= 33_554_432.0);
+
+    // 6. calc() argument count cap rejects thousands of min() args cleanly.
+    let many_min = format!("min({})", vec!["1px"; 2000].join(", "));
+    assert!(crate::calc::eval_math_call(&many_min, &fonts).is_none());
+}

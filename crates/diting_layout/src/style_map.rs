@@ -826,6 +826,7 @@ fn auto_repeat(css: Option<&str>) -> bool {
 }
 
 fn grid_line(v: &Option<String>) -> GridPlacement<String> {
+    const MAX_GRID_LINE: i32 = 10_000;
     let Some(v) = v else {
         return GridPlacement::Auto;
     };
@@ -833,16 +834,16 @@ fn grid_line(v: &Option<String>) -> GridPlacement<String> {
         return GridPlacement::Auto;
     }
     if let Some(rest) = v.strip_prefix("span ") {
-        if let Ok(n) = rest.parse::<u16>() {
+        if let Ok(n) = rest.parse::<u32>() {
             if n > 0 {
-                return span(n);
+                return span(n.min(MAX_GRID_LINE as u32) as u16);
             }
         }
         return GridPlacement::NamedSpan(rest.to_string(), 1);
     }
-    if let Ok(n) = v.parse::<i16>() {
+    if let Ok(n) = v.parse::<i32>() {
         if n != 0 {
-            return line(n);
+            return line(n.clamp(-MAX_GRID_LINE, MAX_GRID_LINE) as i16);
         }
     }
     GridPlacement::NamedLine(v.clone(), 1)

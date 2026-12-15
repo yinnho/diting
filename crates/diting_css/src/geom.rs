@@ -4,7 +4,7 @@
 //! names the calc parser and the number gate a length token goes through.
 
 use crate::calc;
-use crate::len_parse::CssF32;
+use crate::len_parse::{CssF32, MAX_CSS_ABS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color(pub u8, pub u8, pub u8, pub u8);
@@ -149,7 +149,8 @@ pub(crate) fn parse_line_height(v: &str) -> Option<LineHeightRaw> {
         let numeric_shape = v
             .chars()
             .all(|c| c.is_ascii_digit() || c == '.' || c == '-');
-        return (n.is_finite() && n > 0.0 && numeric_shape).then_some(LineHeightRaw::Number(n));
+        return (n.is_finite() && n > 0.0 && numeric_shape)
+            .then_some(LineHeightRaw::Number(n.min(MAX_CSS_ABS)));
     }
     parse_css_length(v).map(LineHeightRaw::Len)
 }
@@ -185,24 +186,37 @@ impl Default for FontCtx {
 /// against this pair (matches the screenshot default width).
 pub const DEFAULT_VIEWPORT: (f32, f32) = (1280.0, 720.0);
 
+#[inline]
+pub(crate) fn clamp_finite_px(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-MAX_CSS_ABS, MAX_CSS_ABS)
+    } else {
+        0.0
+    }
+}
+
 pub(crate) fn resolve_len(l: CssLength, fonts: &FontCtx) -> Length {
     match l {
-        CssLength::Px(x) => Length::Px(x),
-        CssLength::Em(n) => Length::Px(n * fonts.own),
-        CssLength::Rem(n) => Length::Px(n * fonts.root),
+        CssLength::Px(x) => Length::Px(clamp_finite_px(x)),
+        CssLength::Em(n) => Length::Px(clamp_finite_px(n * fonts.own)),
+        CssLength::Rem(n) => Length::Px(clamp_finite_px(n * fonts.root)),
         // ch/ex (#138): the spec's mandated fallback when the '0'/'x'
         // advance can't be determined — 0.5em. Font selection happens per
         // text run in layout, so the element's actual font isn't known at
         // cascade fold time; measuring real advances is a layout-metrics
         // follow-up. Before this arm `4ch` failed the parse and the whole
         // declaration was dropped — worse than any approximation.
-        CssLength::Ch(n) => Length::Px(n * 0.5 * fonts.own),
-        CssLength::Ex(n) => Length::Px(n * 0.5 * fonts.own),
-        CssLength::Percent(p) => Length::Percent(p),
-        CssLength::Vw(n) => Length::Px(n * fonts.viewport_w / 100.0),
-        CssLength::Vh(n) => Length::Px(n * fonts.viewport_h / 100.0),
-        CssLength::Vmin(n) => Length::Px(n * fonts.viewport_w.min(fonts.viewport_h) / 100.0),
-        CssLength::Vmax(n) => Length::Px(n * fonts.viewport_w.max(fonts.viewport_h) / 100.0),
+        CssLength::Ch(n) => Length::Px(clamp_finite_px(n * 0.5 * fonts.own)),
+        CssLength::Ex(n) => Length::Px(clamp_finite_px(n * 0.5 * fonts.own)),
+        CssLength::Percent(p) => Length::Percent(clamp_finite_px(p)),
+        CssLength::Vw(n) => Length::Px(clamp_finite_px(n * fonts.viewport_w / 100.0)),
+        CssLength::Vh(n) => Length::Px(clamp_finite_px(n * fonts.viewport_h / 100.0)),
+        CssLength::Vmin(n) => Length::Px(clamp_finite_px(
+            n * fonts.viewport_w.min(fonts.viewport_h) / 100.0,
+        )),
+        CssLength::Vmax(n) => Length::Px(clamp_finite_px(
+            n * fonts.viewport_w.max(fonts.viewport_h) / 100.0,
+        )),
     }
 }
 

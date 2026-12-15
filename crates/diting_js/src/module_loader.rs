@@ -569,8 +569,17 @@ fn blob_module_source(
         .ok()
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_default();
+    let effective_part: &str = if !partition_key.is_empty() {
+        partition_key
+    } else if !caller_origin.is_empty() && caller_origin != "null" {
+        &caller_origin
+    } else if caller_origin == "null" {
+        "top-local"
+    } else {
+        ""
+    };
     let entry = blob_store
-        .get_for_context(url, &caller_origin, partition_key)
+        .get_for_context(url, &caller_origin, effective_part)
         .ok_or_else(|| {
             io_err(format!(
                 "Failed to fetch module {}: blob URL not found (revoked, cross-origin, or never created)",

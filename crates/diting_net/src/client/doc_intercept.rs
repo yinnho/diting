@@ -142,6 +142,7 @@ impl HttpClient {
         let mut current_url = url.clone();
         let mut redirects: Vec<Url> = Vec::new();
         let mut redirect_hops: Vec<RedirectHop> = Vec::new();
+        let mut redirect_crossed_origin = false;
         if let Ok(mut slot) = self.last_failed_redirects.lock() {
             slot.clear();
         }
@@ -154,6 +155,9 @@ impl HttpClient {
 
         for _redirect_count in 0..20 {
             let mut override_headers: Option<HashMap<String, String>> = None;
+            let redirect_crossed_site = redirects
+                .iter()
+                .any(|u| !crate::site::is_same_site(u, &current_url));
             let (_, pre_via_proxy) = self.get_client_for(&current_url).await;
             let (pre_hdr_map, _) = self
                 .build_doc_hop_headers(
@@ -169,6 +173,8 @@ impl HttpClient {
                     fetch_mode,
                     None,
                     None,
+                    redirect_crossed_origin,
+                    redirect_crossed_site,
                 )
                 .await;
             let pause_headers = crate::pipeline::snapshot_wire_headers(&pre_hdr_map);
@@ -269,6 +275,8 @@ impl HttpClient {
                         fetch_mode,
                         override_headers.as_ref(),
                         auth_header.as_deref(),
+                        redirect_crossed_origin,
+                        redirect_crossed_site,
                     )
                     .await;
 
@@ -328,6 +336,12 @@ impl HttpClient {
                         crate::pipeline::BodyReadError::TooLarge { limit } => NetError::Network(
                             format!("Response body exceeded maximum allowed size ({limit} bytes)"),
                         ),
+                        crate::pipeline::BodyReadError::ExcessiveContentEncoding {
+                            layers,
+                            max,
+                        } => NetError::Network(format!(
+                            "Response Content-Encoding exceeded maximum allowed layers ({layers} > {max})"
+                        )),
                         crate::pipeline::BodyReadError::Transport(e) => NetError::Transport {
                             kind: crate::classify_transport(&e),
                             message: format!("Failed to read body: {e}"),
@@ -424,6 +438,9 @@ impl HttpClient {
                         .as_deref()
                         .filter(|b| !b.is_empty())
                         .map(|b| String::from_utf8_lossy(b).into_owned());
+                }
+                if current_url.origin() != redirect.next_url.origin() {
+                    redirect_crossed_origin = true;
                 }
                 current_url = redirect.next_url;
                 if redirect.downgrade_to_get {
@@ -542,6 +559,8 @@ impl HttpClient {
         fetch_mode: &'static str,
         override_headers: Option<&HashMap<String, String>>,
         auth_header: Option<&str>,
+        redirect_crossed_origin: bool,
+        redirect_crossed_site: bool,
     ) -> (HeaderMap, crate::cookies::SendContext) {
         let ua = self.user_agent.read().await.clone();
         let (sec_ch_ua, platform) = derive_client_hints(&ua);
@@ -587,9 +606,14 @@ impl HttpClient {
             HeaderName::from_static("sec-fetch-mode"),
             HeaderValue::from_static(fetch_mode),
         );
+        let sfs = if redirect_crossed_site {
+            "cross-site"
+        } else {
+            crate::site::sec_fetch_site(initiator, current_url)
+        };
         headers.insert(
             HeaderName::from_static("sec-fetch-site"),
-            HeaderValue::from_str(crate::site::sec_fetch_site(initiator, current_url)).unwrap(),
+            HeaderValue::from_str(sfs).unwrap(),
         );
         headers.insert(
             HeaderName::from_static("sec-fetch-user"),
@@ -618,9 +642,10 @@ impl HttpClient {
                 }
             }
         }
-        let cross_site = initiator
-            .map(|i| !crate::site::is_same_site(i, current_url))
-            .unwrap_or(false);
+        let cross_site = redirect_crossed_site
+            || initiator
+                .map(|i| !crate::site::is_same_site(i, current_url))
+                .unwrap_or(false);
         let cookie_ctx = crate::cookies::SendContext::navigation(
             cross_site,
             *method == Method::GET || *method == Method::HEAD,
@@ -635,6 +660,10 @@ impl HttpClient {
             let Some(wire_k) = super::metadata::extra_header_wire_name(k, true) else {
                 continue;
             };
+            if redirect_crossed_origin && crate::pipeline::is_cross_origin_sensitive_header(wire_k)
+            {
+                continue;
+            }
             if let (Ok(name), Ok(val)) = (
                 HeaderName::from_bytes(wire_k.as_bytes()),
                 HeaderValue::from_str(v),

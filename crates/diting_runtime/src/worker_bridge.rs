@@ -33,6 +33,7 @@ static NEXT_REALM_BUS_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_BLOB_ENTRIES: usize = 512;
 const MAX_BLOB_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BLOB_META_BYTES: usize = 4096;
 pub const MAX_OPFS_ORIGINS: usize = 64;
 pub const MAX_OPFS_DIRS_PER_ORIGIN: usize = 4096;
 pub const MAX_OPFS_FILES_PER_ORIGIN: usize = 4096;
@@ -41,7 +42,9 @@ pub const MAX_CHANNEL_MESSAGES: usize = 4096;
 pub const MAX_CHANNEL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BC_SUBSCRIBERS: usize = 512;
 const MAX_BC_BUCKETS_PER_REALM: usize = 4096;
+const MAX_BC_BUCKET_KEY_BYTES: usize = 64 * 1024;
 const MAX_REMOTE_PORTS_PER_REALM: usize = 4096;
+const MAX_CHILD_WORKERS_PER_REALM: usize = 256;
 pub const MAX_INITIAL_PORT_QUEUE: usize = 4096;
 pub const MAX_PARENT_STAGING: usize = 4096;
 
@@ -53,6 +56,15 @@ pub struct SharedBlobEntry {
     pub partition_key: String,
 }
 
+impl SharedBlobEntry {
+    fn footprint(&self, url_len: usize) -> usize {
+        self.bytes
+            .len()
+            .saturating_add(self.mime.len())
+            .saturating_add(url_len)
+    }
+}
+
 /// True when a caller with `(caller_origin, caller_part)` is allowed to read or
 /// revoke a `blob:` URL registered under `(entry_origin, entry_part)`.
 pub fn blob_access_allowed(
@@ -61,7 +73,7 @@ pub fn blob_access_allowed(
     caller_origin: &str,
     caller_part: &str,
 ) -> bool {
-    if !caller_origin.is_empty() && !entry_origin.is_empty() && entry_origin != caller_origin {
+    if (!entry_origin.is_empty() || !caller_origin.is_empty()) && entry_origin != caller_origin {
         return false;
     }
     if (entry_part.starts_with("opaque:") || caller_part.starts_with("opaque:"))
@@ -69,7 +81,7 @@ pub fn blob_access_allowed(
     {
         return false;
     }
-    if !caller_part.is_empty() && !entry_part.is_empty() && entry_part != caller_part {
+    if !entry_part.is_empty() && entry_part != caller_part {
         return false;
     }
     true
@@ -110,8 +122,18 @@ impl SharedBlobRegistry {
         origin: String,
         partition_key: String,
     ) -> bool {
+        if url.len() > MAX_BLOB_META_BYTES
+            || mime.len() > MAX_BLOB_META_BYTES
+            || origin.len() > MAX_BLOB_META_BYTES
+            || partition_key.len() > MAX_BLOB_META_BYTES
+        {
+            return false;
+        }
         let bytes: Arc<[u8]> = bytes.into();
-        let entry_len = bytes.len();
+        let entry_len = bytes
+            .len()
+            .saturating_add(mime.len())
+            .saturating_add(url.len());
         // Reject a single blob exceeding the registry byte ceiling instead of
         // evicting every entry and still exceeding MAX_BLOB_TOTAL_BYTES.
         if entry_len > MAX_BLOB_TOTAL_BYTES {
@@ -121,7 +143,7 @@ impl SharedBlobRegistry {
             return false;
         };
         if let Some(prev) = g.entries.remove(&url) {
-            g.total_bytes = g.total_bytes.saturating_sub(prev.bytes.len());
+            g.total_bytes = g.total_bytes.saturating_sub(prev.footprint(url.len()));
             g.fifo.retain(|k| k != &url);
         }
         while !g.fifo.is_empty()
@@ -133,7 +155,9 @@ impl SharedBlobRegistry {
                 break;
             };
             if let Some(evicted) = g.entries.remove(&evicted_key) {
-                g.total_bytes = g.total_bytes.saturating_sub(evicted.bytes.len());
+                g.total_bytes = g
+                    .total_bytes
+                    .saturating_sub(evicted.footprint(evicted_key.len()));
             }
         }
         g.total_bytes = g.total_bytes.saturating_add(entry_len);
@@ -181,7 +205,7 @@ impl SharedBlobRegistry {
             return false;
         };
         if let Some(prev) = g.entries.remove(url) {
-            g.total_bytes = g.total_bytes.saturating_sub(prev.bytes.len());
+            g.total_bytes = g.total_bytes.saturating_sub(prev.footprint(url.len()));
             g.fifo.retain(|k| k != url);
             true
         } else {
@@ -203,7 +227,7 @@ impl SharedBlobRegistry {
             return false;
         }
         if let Some(prev) = g.entries.remove(url) {
-            g.total_bytes = g.total_bytes.saturating_sub(prev.bytes.len());
+            g.total_bytes = g.total_bytes.saturating_sub(prev.footprint(url.len()));
             g.fifo.retain(|k| k != url);
             true
         } else {
@@ -484,6 +508,9 @@ impl SharedBroadcastBus {
     }
 
     pub fn subscribe_bucket(&self, realm_id: u64, bucket_key: &str) {
+        if bucket_key.len() > MAX_BC_BUCKET_KEY_BYTES {
+            return;
+        }
         if let Ok(mut subs) = self.subscribers.lock() {
             if let Some(sub) = subs.get_mut(&realm_id) {
                 if sub.buckets.contains_key(bucket_key)
@@ -797,7 +824,9 @@ impl RealmBridgeState {
 
     pub fn register_child_worker(&self, ctrl: Arc<ThreadedWorkerControl>) {
         if let Ok(mut g) = self.child_workers.lock() {
-            g.insert(ctrl.wid.clone(), ctrl);
+            if g.contains_key(&ctrl.wid) || g.len() < MAX_CHILD_WORKERS_PER_REALM {
+                g.insert(ctrl.wid.clone(), ctrl);
+            }
         }
     }
 
@@ -1368,5 +1397,69 @@ mod tests {
         ctrl.terminate_now();
         assert_eq!(ctrl.inbound_bytes.load(Ordering::Relaxed), 0);
         assert_eq!(ctrl.outbound_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn blob_access_fail_closed_metadata_caps_and_bc_bucket_key_cap() {
+        // Empty caller origin or empty caller partition against a partitioned
+        // entry must fail closed (cannot bypass origin/partition isolation).
+        assert!(!blob_access_allowed(
+            "https://a.test",
+            "https://a.test",
+            "",
+            "https://a.test"
+        ));
+        assert!(!blob_access_allowed(
+            "https://a.test",
+            "https://top-a.test",
+            "https://a.test",
+            ""
+        ));
+        assert!(blob_access_allowed(
+            "https://a.test",
+            "",
+            "https://a.test",
+            ""
+        ));
+        assert!(blob_access_allowed(
+            "https://a.test",
+            "https://a.test",
+            "https://a.test",
+            "https://a.test"
+        ));
+
+        // Oversized metadata (mime/url) is rejected without polluting the registry.
+        let reg = SharedBlobRegistry::new();
+        assert!(!reg.insert_with_partition(
+            "blob:https://a.test/bigmime".to_string(),
+            vec![1u8],
+            "x".repeat(MAX_BLOB_META_BYTES + 1),
+            "https://a.test".to_string(),
+            "https://a.test".to_string(),
+        ));
+        assert!(reg.is_empty());
+
+        // Entry-count FIFO cap (MAX_BLOB_ENTRIES = 512) bounds table size.
+        for i in 0..(MAX_BLOB_ENTRIES + 32) {
+            assert!(reg.insert_with_partition(
+                format!("blob:https://a.test/{i}"),
+                vec![0u8; 8],
+                "text/plain".to_string(),
+                "https://a.test".to_string(),
+                "https://a.test".to_string(),
+            ));
+        }
+        assert_eq!(reg.len(), MAX_BLOB_ENTRIES);
+        assert!(reg
+            .get_for_context("blob:https://a.test/0", "https://a.test", "https://a.test")
+            .is_none());
+
+        // Oversized BroadcastChannel bucket key (> 64 KiB) is dropped cleanly.
+        let bus = SharedBroadcastBus::new();
+        let sender = bus.attach_realm();
+        let recv = bus.attach_realm();
+        let huge_key = "k".repeat(MAX_BC_BUCKET_KEY_BYTES + 1);
+        bus.subscribe_bucket(recv.realm_id, &huge_key);
+        assert!(!bus.has_remote_subscribers(sender.realm_id, &huge_key));
     }
 }

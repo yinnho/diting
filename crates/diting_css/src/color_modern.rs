@@ -1253,6 +1253,7 @@ fn parse_with_scheme_depth(
 /// positions/angles/functions pass through verbatim. `var()` is already
 /// substituted by the time the cascade stores the string.
 pub fn computed_image_text(v: &str) -> String {
+    const MAX_COMPUTED_IMAGE_BYTES: usize = 256 * 1024;
     const FNS: &[&str] = &[
         "rgb",
         "rgba",
@@ -1267,9 +1268,12 @@ pub fn computed_image_text(v: &str) -> String {
         "color-mix",
     ];
     let bytes = v.as_bytes();
-    let mut out = String::with_capacity(v.len() + 16);
+    let mut out = String::with_capacity(v.len().min(MAX_COMPUTED_IMAGE_BYTES) + 16);
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() > MAX_COMPUTED_IMAGE_BYTES {
+            return v.to_string();
+        }
         let b = bytes[i];
         if b == b'#' {
             // Hex literal: 3/4/6/8 digits.
@@ -1302,6 +1306,34 @@ pub fn computed_image_text(v: &str) -> String {
             }
             let word = &v[start..i];
             let lower = word.to_ascii_lowercase();
+            // Skip `url(...)` payloads verbatim so data-URI blobs are never scanned
+            // for color keywords or amplified.
+            if lower == "url" && bytes.get(i) == Some(&b'(') {
+                let url_start = start;
+                i += 1;
+                let mut uq: Option<u8> = None;
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if let Some(q) = uq {
+                        if c == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if c == q {
+                            uq = None;
+                        }
+                    } else if c == b'"' || c == b'\'' {
+                        uq = Some(c);
+                    } else if c == b')' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                let end = i.min(bytes.len());
+                out.push_str(&v[url_start..end]);
+                continue;
+            }
             if FNS.contains(&lower.as_str()) && v[i..].trim_start().starts_with('(') {
                 if let Some(close) = find_balanced(v, i) {
                     let expr = &v[start..=close];
@@ -1406,12 +1438,21 @@ fn rest_is_url_paren(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bo
 
 /// Index just past the `)` closing the paren that opens at/after `from`.
 fn find_balanced(v: &str, from: usize) -> Option<usize> {
-    let mut depth = 0i32;
+    const MAX_COLOR_EXPR_BYTES: usize = 4096;
+    let mut depth = 0usize;
     for (j, c) in v[from..].char_indices() {
+        if j > MAX_COLOR_EXPR_BYTES {
+            return None;
+        }
         match c {
-            '(' => depth += 1,
+            '(' => {
+                depth += 1;
+                if depth > MAX_COLOR_DEPTH {
+                    return None;
+                }
+            }
             ')' => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return Some(from + j);
                 }

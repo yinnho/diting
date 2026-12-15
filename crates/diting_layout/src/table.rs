@@ -154,6 +154,13 @@ fn build_table_rows(
     row_wrappers: &mut Vec<(usize, diting_taffy::tree::NodeId, Vec<CellSlot>)>,
     span_cells: &mut Vec<SpanCell>,
 ) {
+    // Per-table caps on total rowspan placeholders and occupied slot cells so
+    // an adversarial N-row × M-cell `rowspan="65534"` table cannot allocate
+    // millions of phantom taffy nodes or hundreds of MB of occupancy vectors.
+    const MAX_TABLE_PLACEHOLDERS: usize = 32_768;
+    const MAX_TABLE_OCCUPIED_CELLS: usize = 250_000;
+    let mut total_placeholders = 0usize;
+    let mut total_occupied_cells = 0usize;
     for (row_idx, row_src) in rows.iter().enumerate() {
         // An anonymous row has no DOM node: its members are the table's own
         // children, and font context inherits from the table itself.
@@ -204,7 +211,7 @@ fn build_table_rows(
                 RowItem::Cell(cid) => (*cid, span_attr(*cid, "colspan").min(1000), false),
                 RowItem::Anon(group) => (group[0], 1, true),
             };
-            let row_span = if anon {
+            let mut row_span = if anon {
                 1
             } else {
                 span_attr(cell_dom, "rowspan")
@@ -238,6 +245,13 @@ fn build_table_rows(
                 break;
             }
             col_span = col_span.min(MAX_TABLE_COLS - col).max(1);
+            if row_span > 1 {
+                let rem_ph = MAX_TABLE_PLACEHOLDERS.saturating_sub(total_placeholders);
+                row_span = row_span.min(rem_ph.saturating_add(1));
+                let rem_occ = MAX_TABLE_OCCUPIED_CELLS.saturating_sub(total_occupied_cells);
+                let max_rows_for_occ = (rem_occ / col_span.max(1)).max(1);
+                row_span = row_span.min(max_rows_for_occ);
+            }
             let Some(cell_node) = (match &item {
                 RowItem::Cell(cid) => build_element(
                     tree,
@@ -398,10 +412,16 @@ fn build_table_rows(
             }
             // Claim the slots in this row and (for a rowspan) the rows below.
             for occ in &mut occupied[row_idx..row_idx + row_span] {
-                if occ.len() < col + col_span {
-                    occ.resize(col + col_span, false);
+                let target_len = col + col_span;
+                if occ.len() < target_len {
+                    let grow = target_len - occ.len();
+                    if total_occupied_cells.saturating_add(grow) > MAX_TABLE_OCCUPIED_CELLS {
+                        break;
+                    }
+                    total_occupied_cells = total_occupied_cells.saturating_add(grow);
+                    occ.resize(target_len, false);
                 }
-                occ[col..col + col_span].fill(true);
+                occ[col..target_len].fill(true);
             }
             if row_span > 1 {
                 // Lift the cell out of the flow: an invisible placeholder
@@ -431,7 +451,11 @@ fn build_table_rows(
                         anon,
                     });
                     for pend in &mut pend_ph[row_idx + 1..row_idx + row_span] {
+                        if total_placeholders >= MAX_TABLE_PLACEHOLDERS {
+                            break;
+                        }
                         if let Ok(ph) = taffy_tree.new_leaf(Style::default()) {
+                            total_placeholders += 1;
                             pend.push((ph, cell_dom, col, col_span));
                         }
                     }

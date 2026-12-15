@@ -3951,4 +3951,80 @@ mod css_cascade_via_layout_tests {
             [255, 0, 0, 255]
         );
     }
+
+    #[test]
+    fn extreme_css_grid_table_spans_and_deep_inline_flex_grid_nesting_layout_safely() {
+        let fonts = crate::diting_fonts::font_book();
+
+        // 1. 2,500 nested <span> elements wrapping a <div> previously stack-overflowed
+        //    `text_run::blockifies_for_block_child` <-> `block_level_child`.
+        let deep_spans = format!(
+            "<!doctype html><html><body>{}<div>leaf</div>{}</body></html>",
+            "<span>".repeat(2_500),
+            "</span>".repeat(2_500),
+        );
+        let stree = diting_dom::tree_sink::parse_html(&deep_spans);
+        let sstyles = crate::compute_styles(&stree, &[], (1280.0, 720.0));
+        let (srects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &stree, &sstyles, &fonts, 1280.0, 720.0, None, None,
+        );
+        assert!(!srects.is_empty());
+
+        // 2. 2,000 nested flex / grid / table containers lay out cleanly without stack overflow.
+        let deep_flex = format!(
+            "<!doctype html><html><body>{}x{}</body></html>",
+            "<div style='display:flex'>".repeat(2_000),
+            "</div>".repeat(2_000),
+        );
+        let ftree = diting_dom::tree_sink::parse_html(&deep_flex);
+        let fstyles = crate::compute_styles(&ftree, &[], (1280.0, 720.0));
+        let (frects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &ftree, &fstyles, &fonts, 1280.0, 720.0, None, None,
+        );
+        assert!(!frects.is_empty());
+
+        // 3. Adversarial CSS Grid repeat(999999, 1px), huge grid-area lines, 10,000 shadows/stops,
+        //    and extreme font-size / line-height / border-radius / blur lay out with finite rects.
+        let huge_shadows = vec!["1px 1px 1e30px red"; 5_000].join(", ");
+        let huge_grad = format!("linear-gradient({})", vec!["red"; 5_000].join(", "));
+        let extreme_html = format!(
+            "<!doctype html><html><body style='margin:0'>\
+             <div style='display:grid;grid-template-columns:repeat(999999,1px);width:1e30px'>\
+               <div style='grid-area:999999999 / 999999999 / span 999999999 / span 999999999;\
+                           font-size:1e30px;line-height:99999999999999999999999999999999999999;\
+                           border-radius:1e30px;backdrop-filter:blur(1e30px);\
+                           box-shadow:{huge_shadows};background-image:{huge_grad}'>boom</div>\
+             </div></body></html>"
+        );
+        let etree = diting_dom::tree_sink::parse_html(&extreme_html);
+        let estyles = crate::compute_styles(&etree, &[], (1280.0, 720.0));
+        let (erects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &etree, &estyles, &fonts, 1280.0, 720.0, None, None,
+        );
+        assert!(!erects.is_empty());
+        for r in erects.values() {
+            assert!(
+                r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite(),
+                "extreme CSS produced non-finite rect: {r:?}"
+            );
+        }
+
+        // 4. Adversarial table rowspan="65534" placeholder bomb (400 rows × 300 rowspan cells
+        //    would otherwise create 120,000+ phantom taffy leaves) stays bounded & fast.
+        let mut tbl = String::from("<!doctype html><html><body><table><tr>");
+        for _ in 0..300 {
+            tbl.push_str("<td rowspan='65534' colspan='999999'>x</td>");
+        }
+        tbl.push_str("</tr>");
+        for _ in 0..400 {
+            tbl.push_str("<tr><td>y</td></tr>");
+        }
+        tbl.push_str("</table></body></html>");
+        let ttree = diting_dom::tree_sink::parse_html(&tbl);
+        let tstyles = crate::compute_styles(&ttree, &[], (1280.0, 720.0));
+        let (trects, _, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &ttree, &tstyles, &fonts, 1280.0, 720.0, None, None,
+        );
+        assert!(!trects.is_empty());
+    }
 }

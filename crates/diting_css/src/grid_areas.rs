@@ -821,6 +821,7 @@ fn parse_grid_line(part: &str) -> Option<String> {
 }
 
 fn grid_line_number(tok: &str) -> Option<i32> {
+    const MAX_GRID_LINE: i32 = 10_000;
     let digits = tok.strip_prefix('+').unwrap_or(tok);
     if digits.is_empty() || digits == "-" {
         return None;
@@ -834,5 +835,6 @@ fn grid_line_number(tok: &str) -> Option<i32> {
     if n == 0 {
         return None;
     }
-    Some(if neg { -n } else { n })
+    let clamped = n.min(MAX_GRID_LINE);
+    Some(if neg { -clamped } else { clamped })
 }

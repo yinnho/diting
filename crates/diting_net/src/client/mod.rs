@@ -754,6 +754,7 @@ impl HttpClient {
         // body itself is a borrow of the caller's buffer.
         let mut body_override: Option<Vec<u8>> = None;
         let mut redirect_pinned_proxy = false;
+        let mut redirect_crossed_origin = false;
         let mut ever_cross_origin = false;
         let mut tainted_origin = false;
         for _redirect_count in 0..max_redirects {
@@ -936,6 +937,14 @@ impl HttpClient {
                 let Some(wire_k) = metadata::extra_header_wire_name(k, is_navigation) else {
                     continue;
                 };
+                if redirect_crossed_origin
+                    && crate::pipeline::is_cross_origin_sensitive_header(wire_k)
+                {
+                    continue;
+                }
+                if omit_cookies && wire_k.eq_ignore_ascii_case("cookie") {
+                    continue;
+                }
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(wire_k.as_bytes()),
                     HeaderValue::from_str(v),
@@ -1215,6 +1224,9 @@ impl HttpClient {
                         .map(|b| String::from_utf8_lossy(b).into_owned());
                 }
                 redirect_pinned_proxy |= actual_via_proxy;
+                if current_url.origin() != redirect.next_url.origin() {
+                    redirect_crossed_origin = true;
+                }
                 if current_url.origin() != redirect.next_url.origin()
                     && initiator
                         .as_ref()
@@ -1240,6 +1252,11 @@ impl HttpClient {
                 crate::pipeline::BodyReadError::TooLarge { limit } => NetError::Network(format!(
                     "Response body exceeded maximum allowed size ({limit} bytes)"
                 )),
+                crate::pipeline::BodyReadError::ExcessiveContentEncoding { layers, max } => {
+                    NetError::Network(format!(
+                        "Response Content-Encoding exceeded maximum allowed layers ({layers} > {max})"
+                    ))
+                }
                 crate::pipeline::BodyReadError::Transport(e) => {
                     tracing::warn!(
                         "body read failed for {}: {} (status={}, ctype={:?})",

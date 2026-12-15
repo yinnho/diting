@@ -140,48 +140,51 @@ pub(crate) fn effective_line_height(
     font_size: f32,
     bold: bool,
 ) -> f32 {
-    match spec {
+    const MAX_LINE_HEIGHT_PX: f32 = 33_554_432.0;
+    let raw = match spec {
         Some(diting_css::LineHeightSpec::Number(n)) => font_size * n,
         Some(diting_css::LineHeightSpec::Px(px)) => *px,
         Some(diting_css::LineHeightSpec::Normal) | None => {
             fonts.normal_line_height(font_size, bold)
         }
+    };
+    if raw.is_finite() {
+        raw.clamp(0.0, MAX_LINE_HEIGHT_PX)
+    } else {
+        fonts.normal_line_height(font_size, bold)
     }
 }
 
-/// Whether `cid` acts as an in-flow block-level ELEMENT child toward its
-/// parent — the trigger half of the block-in-inline split (CSS2.1 §9.2.1.1).
-/// An inline child that itself carries a block child counts too: it
-/// blockifies (see [`blockifies_for_block_child`]) and presents block-level
-/// outward — how the spec's split propagates through nested inlines.
-/// Replaced children never trigger — they stay atomic run members either
-/// way (Chrome does not split an inline around
-/// an inline-level replaced box). Floats and out-of-flow boxes are
-/// excluded v1: they ride the float-zone/reparent machinery, not the split.
-pub(super) fn block_level_child(
+enum InlineChildKind {
+    Block,
+    Inline,
+    Other,
+}
+
+fn classify_inline_child(
     tree: &DomTree,
     cid: NodeId,
     styles: &HashMap<NodeId, ComputedStyle>,
-) -> bool {
+) -> InlineChildKind {
     if tree.with_node(cid, |n| n.is_text()).unwrap_or(false) {
-        return false;
+        return InlineChildKind::Other;
     }
     let tag = tree
         .with_node(cid, |n| n.as_element().map(|e| e.local.to_string()))
         .flatten()
         .unwrap_or_default();
     if is_replaced_tag(&tag) {
-        return false;
+        return InlineChildKind::Other;
     }
     let Some(cs) = styles.get(&cid) else {
-        return false;
+        return InlineChildKind::Other;
     };
     if matches!(
         cs.position,
         Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
     ) || cs.float_side.is_some()
     {
-        return false;
+        return InlineChildKind::Other;
     }
     match cs.display {
         // Unset display follows the same Block default the attach sites use.
@@ -189,31 +192,46 @@ pub(super) fn block_level_child(
         | Some(CssDisplay::Block)
         | Some(CssDisplay::Flex)
         | Some(CssDisplay::Grid)
-        | Some(CssDisplay::Table) => true,
-        Some(CssDisplay::Inline) => blockifies_for_block_child(tree, cid, styles),
-        _ => false,
+        | Some(CssDisplay::Table) => InlineChildKind::Block,
+        Some(CssDisplay::Inline) => InlineChildKind::Inline,
+        _ => InlineChildKind::Other,
     }
 }
 
 /// Whether an inline element has an in-flow block-level element child —
-/// the block-in-inline shape. The spec answer splits the inline into
-/// anonymous blocks around it; our approximation blockifies the element
-/// whole (element granularity, one box). Left as the IFC flex-row
-/// stand-in, the block child becomes a shrink-to-fit ROW item: the
-/// shobserver export pages (#186) had ARTICLE inside inline A#source
-/// measure itself to 1092px inside a 740px .container and clip the
-/// article's right edge off-viewport.
+/// the block-in-inline shape. Uses an iterative depth- and node-bounded walk
+/// so thousands of nested `<span>` elements cannot overflow the native stack.
 pub(crate) fn blockifies_for_block_child(
     tree: &DomTree,
     id: NodeId,
     styles: &HashMap<NodeId, ComputedStyle>,
 ) -> bool {
+    const MAX_BLOCKIFY_DEPTH: usize = 256;
+    const MAX_BLOCKIFY_VISITED: usize = 4096;
     if styles.get(&id).and_then(|s| s.display) != Some(CssDisplay::Inline) {
         return false;
     }
-    render_children(tree, id)
-        .into_iter()
-        .any(|cid| block_level_child(tree, cid, styles))
+    let mut stack: Vec<(NodeId, usize)> = Vec::new();
+    for cid in render_children(tree, id) {
+        stack.push((cid, 1));
+    }
+    let mut visited = 0usize;
+    while let Some((cid, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_BLOCKIFY_VISITED {
+            return false;
+        }
+        match classify_inline_child(tree, cid, styles) {
+            InlineChildKind::Block => return true,
+            InlineChildKind::Inline if depth < MAX_BLOCKIFY_DEPTH => {
+                for gc in render_children(tree, cid) {
+                    stack.push((gc, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The #220 flex-basis content-box carry-over. flex-basis measures along
@@ -283,6 +301,10 @@ pub(crate) fn fix_flex_basis_carry(
 /// (diting_css border-radius expand). The ratio is invariant under diagonal
 /// affine scaling, so clamping pre- or post-prebake is equivalent.
 pub(crate) fn clamp_corner_radii(radii: [(f32, f32); 4], w: f32, h: f32) -> [(f32, f32); 4] {
+    let sanitize = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let radii = radii.map(|(rx, ry)| (sanitize(rx), sanitize(ry)));
+    let w = sanitize(w);
+    let h = sanitize(h);
     let mut f = 1.0f32;
     let edges = [
         (w, radii[0].0 + radii[1].0), // top: TL.x + TR.x
@@ -292,13 +314,16 @@ pub(crate) fn clamp_corner_radii(radii: [(f32, f32); 4], w: f32, h: f32) -> [(f3
     ];
     for (edge, sum) in edges {
         if sum > 0.0 {
-            f = f.min(edge / sum);
+            let ratio = if sum.is_finite() { edge / sum } else { 0.0 };
+            if ratio.is_finite() {
+                f = f.min(ratio);
+            }
         }
     }
     if f >= 1.0 {
         return radii;
     }
-    radii.map(|(rx, ry)| (rx * f, ry * f))
+    radii.map(|(rx, ry)| (sanitize(rx * f), sanitize(ry * f)))
 }
 
 /// Effective font context for a text leaf: nearest ancestor's font-size /

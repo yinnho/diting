@@ -2,7 +2,7 @@
 //!
 //! This module names the length parser and the number gate a term resolves through.
 
-use crate::geom::{parse_css_length, resolve_len, CssLength, FontCtx, Length};
+use crate::geom::{clamp_finite_px, parse_css_length, resolve_len, CssLength, FontCtx, Length};
 use crate::len_parse::CssF32;
 
 /// A calc() intermediate value: a plain number (only legal as a `*`/`/`
@@ -72,9 +72,12 @@ fn calcval_to_length(v: CalcVal) -> Option<Length> {
         // A bare number is not a length; `calc(0)` has no unit context here.
         CalcVal::Number(_) => None,
         CalcVal::Len { px, percent } if !px.is_finite() || !percent.is_finite() => None,
-        CalcVal::Len { px, percent: 0.0 } => Some(Length::Px(px)),
-        CalcVal::Len { px: 0.0, percent } => Some(Length::Percent(percent)),
-        CalcVal::Len { px, percent } => Some(Length::Calc { percent, px }),
+        CalcVal::Len { px, percent: 0.0 } => Some(Length::Px(clamp_finite_px(px))),
+        CalcVal::Len { px: 0.0, percent } => Some(Length::Percent(clamp_finite_px(percent))),
+        CalcVal::Len { px, percent } => Some(Length::Calc {
+            percent: clamp_finite_px(percent),
+            px: clamp_finite_px(px),
+        }),
         // A squared dimension is not a length — `calc(16px * 4px)` drops,
         // same as Chrome (#334).
         CalcVal::Squared { .. } => None,
@@ -357,8 +360,12 @@ impl CalcParser<'_> {
     /// past the function name's `(`): sum (`,` sum)* `)`, one or more for
     /// min/max, exactly three for clamp.
     fn math_args_value(&mut self, f: MathFn) -> Option<CalcVal> {
+        const MAX_CALC_ARGS: usize = 1024;
         let mut args = Vec::new();
         loop {
+            if args.len() >= MAX_CALC_ARGS {
+                return None;
+            }
             args.push(self.expr_value()?);
             if !self.eat(b',') {
                 break;
@@ -525,8 +532,12 @@ fn angle_radians(tok: &str) -> Option<f32> {
 impl CalcParser<'_> {
     /// Comma-separated sums up to the closing `)` (cursor just past `name(`).
     fn call_args(&mut self) -> Option<Vec<CalcVal>> {
+        const MAX_CALC_ARGS: usize = 1024;
         let mut args = Vec::new();
         loop {
+            if args.len() >= MAX_CALC_ARGS {
+                return None;
+            }
             args.push(self.expr_value()?);
             if !self.eat(b',') {
                 break;

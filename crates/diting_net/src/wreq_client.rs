@@ -762,6 +762,7 @@ impl StealthHttpClient {
         let mut body = body;
         let mut content_type = content_type;
         let mut redirect_pinned_proxy = false;
+        let mut redirect_crossed_origin = false;
         let mut ever_cross_origin = false;
         let mut tainted_origin = false;
 
@@ -998,6 +999,14 @@ impl StealthHttpClient {
                 else {
                     continue;
                 };
+                if redirect_crossed_origin
+                    && crate::pipeline::is_cross_origin_sensitive_header(wire_k)
+                {
+                    continue;
+                }
+                if (!include_cookies || omit_cookies) && wire_k.eq_ignore_ascii_case("cookie") {
+                    continue;
+                }
                 if !request_local(wire_k) {
                     req = req.header(wire_k, v.as_str());
                 }
@@ -1235,6 +1244,9 @@ impl StealthHttpClient {
                 }
                 tracing::info!("stealth redirect {} -> {}", current_url, redirect.next_url);
                 redirect_pinned_proxy |= actual_via_proxy;
+                if current_url.origin() != redirect.next_url.origin() {
+                    redirect_crossed_origin = true;
+                }
                 if current_url.origin() != redirect.next_url.origin()
                     && parsed_initiator
                         .as_ref()
@@ -1317,6 +1329,11 @@ impl StealthHttpClient {
                 Err(crate::pipeline::BodyReadError::TooLarge { limit }) => {
                     return Err(NetError::Network(format!(
                         "Response body exceeded maximum allowed size ({limit} bytes)"
+                    )));
+                }
+                Err(crate::pipeline::BodyReadError::ExcessiveContentEncoding { layers, max }) => {
+                    return Err(NetError::Network(format!(
+                        "Response Content-Encoding exceeded maximum allowed layers ({layers} > {max})"
                     )));
                 }
                 Err(crate::pipeline::BodyReadError::Transport(e))

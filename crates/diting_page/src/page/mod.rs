@@ -25,6 +25,7 @@ mod markdown_disclosures;
 mod markdown_live_dom;
 mod markdown_visibility;
 mod navigate;
+mod navigate_commit;
 mod net;
 pub mod net_watch;
 mod parser_park;

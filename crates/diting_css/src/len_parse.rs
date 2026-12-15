@@ -83,7 +83,7 @@ pub(crate) fn parse_aspect_ratio(v: &str) -> Option<f32> {
 /// margins sum to inf in the taffy solve and line-height:3e37 × font-size
 /// overflows at the product, whose inf−inf paint centering collapses boxes
 /// to NaN geometry (the #129 class through a different door).
-const MAX_CSS_ABS: f32 = 33_554_432.0; // 2^25 = LayoutUnit saturation
+pub(crate) const MAX_CSS_ABS: f32 = 33_554_432.0; // 2^25 = LayoutUnit saturation
 pub(super) fn css_f32(s: &str) -> Option<f32> {
     // NB: this body must stay on `.parse()` directly — routing through the
     // trait method below is mutual recursion (the sed that rewrote the forty
