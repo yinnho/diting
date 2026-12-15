@@ -985,14 +985,18 @@ fn ensure_module_graph_opts<'s>(
             get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             if get_prop(scope, ops, "op_csp_fetch_url").is_some_and(|v| v.is_function()) {
-                let page_origin = get_prop(scope, global, "location")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|l| get_prop(scope, l, "href"))
-                    .filter(|v| v.is_string())
-                    .and_then(|v| url::Url::parse(&v.to_rust_string_lossy(scope)).ok())
-                    .filter(|u| matches!(u.scheme(), "http" | "https"))
-                    .map(|u| u.origin().ascii_serialization())
-                    .unwrap_or_else(|| "null".to_string());
+                let page_origin = if root_url.to_ascii_lowercase().starts_with("data:") {
+                    "null".to_string()
+                } else {
+                    get_prop(scope, global, "location")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|l| get_prop(scope, l, "href"))
+                        .filter(|v| v.is_string())
+                        .and_then(|v| url::Url::parse(&v.to_rust_string_lossy(scope)).ok())
+                        .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        .map(|u| u.origin().ascii_serialization())
+                        .unwrap_or_else(|| "null".to_string())
+                };
                 let hdrs_json = match mod_type {
                     RequestedModuleType::Json => r#"{"Accept":"application/json,*/*;q=0.5"}"#,
                     RequestedModuleType::Text => r#"{"Accept":"text/plain,*/*;q=0.5"}"#,

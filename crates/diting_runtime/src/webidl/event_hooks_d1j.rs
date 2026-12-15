@@ -834,8 +834,10 @@ unsafe extern "C" fn cb_eh_handler(info: *const FunctionCallbackInfo) {
     }
     if let Some(iwin) = iframe_win_for_target(scope, global, target) {
         if ev_type == "error"
-            && get_prop(scope, iwin, "_ditingIframeReportingError")
+            && (get_prop(scope, global, "__diting_reporting")
                 .is_some_and(|v| v.boolean_value(scope))
+                || get_prop(scope, iwin, "_ditingIframeReportingError")
+                    .is_some_and(|v| v.boolean_value(scope)))
         {
             return;
         }

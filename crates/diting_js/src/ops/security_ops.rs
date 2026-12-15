@@ -748,16 +748,14 @@ async fn op_csp_fetch_url_body(
     let Ok(mut current_url) = Url::parse(&url) else {
         return fail_json(false, 0, "Invalid URL", &url);
     };
-    let (doc_url_str, doc_referrer, proxy_url, cookie_jar, blocked_urls) = {
+    let (doc_url_str, doc_referrer, http_client, proxy_url, cookie_jar, blocked_urls) = {
         let st = state.borrow();
         let shared = st.borrow::<SharedState>().clone();
         let gs = shared.borrow();
         let doc_u = gs.document.url();
         let doc_r = gs.document.referrer();
-        let proxy = gs
-            .http_client
-            .as_ref()
-            .and_then(|c| c.proxy_url().map(str::to_string));
+        let hc = gs.http_client.clone();
+        let proxy = hc.as_ref().and_then(|c| c.proxy_url().map(str::to_string));
         let jar = gs.cookie_jar.clone();
         let blocked = gs.blocked_urls.clone();
         if !csp_kind.is_empty() && !gs.csp.borrow().is_empty() {
@@ -776,7 +774,7 @@ async fn op_csp_fetch_url_body(
                 );
             }
         }
-        (doc_u, doc_r, proxy, jar, blocked)
+        (doc_u, doc_r, hc, proxy, jar, blocked)
     };
     let doc_url = Url::parse(&doc_url_str).ok();
     let page_origin = if !origin.is_empty() {
@@ -798,10 +796,6 @@ async fn op_csp_fetch_url_body(
     let ref_init = ref_segs.next().unwrap_or("about:client").to_string();
     let extra_headers: HashMap<String, String> =
         serde_json::from_str(&headers_json).unwrap_or_default();
-    let client = match select_request_client(current_url.as_str(), proxy_url.as_deref()).await {
-        Ok(c) => c,
-        Err(e) => return fail_json(false, 0, &e, current_url.as_str()),
-    };
 
     let mut effective_origin = page_origin.clone();
     let mut cors_tainted = effective_origin == "null"
@@ -816,6 +810,13 @@ async fn op_csp_fetch_url_body(
         {
             return fail_json(false, 0, "Request URL blocked", current_url.as_str());
         }
+        let client = match &http_client {
+            Some(hc) => hc.request_client(current_url.as_str()).await,
+            None => match select_request_client(current_url.as_str(), proxy_url.as_deref()).await {
+                Ok(c) => c,
+                Err(e) => return fail_json(false, 0, &e, current_url.as_str()),
+            },
+        };
         let mut req = client.get(current_url.as_str());
         for (k, v) in &extra_headers {
             if !k.starts_with("__diting_") {
