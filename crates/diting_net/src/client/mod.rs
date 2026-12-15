@@ -546,6 +546,51 @@ impl HttpClient {
         .await
     }
 
+    /// Like [`fetch_with_callbacks`], with optional request header overrides
+    /// (e.g. `Accept` for JSON/CSS/Text ES module requests).
+    pub async fn fetch_with_headers(
+        &self,
+        url: &Url,
+        override_headers: Option<&HashMap<String, String>>,
+        callbacks: Option<&CallbackRegistry>,
+        resource_type: ResourceType,
+        referrer: Option<&str>,
+    ) -> Result<Response, NetError> {
+        if self.is_offline() && url.scheme() != "file" && url.scheme() != "data" {
+            return Err(NetError::Transport {
+                kind: crate::NetFailure::InternetDisconnected,
+                message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
+            });
+        }
+        if self.rides_stealth && url.scheme() != "file" {
+            return self
+                .fetch_via_stealth(
+                    Method::GET,
+                    url,
+                    None,
+                    None,
+                    override_headers,
+                    callbacks,
+                    resource_type,
+                    referrer,
+                    None,
+                )
+                .await;
+        }
+        self.fetch_with_method_traced_inner(
+            Method::GET,
+            url,
+            None,
+            None,
+            override_headers,
+            callbacks,
+            resource_type,
+            referrer,
+            None,
+        )
+        .await
+    }
+
     /// Like [`fetch_with_callbacks`], attaching a pre-minted `request_id` to
     /// any CDP `Fetch.requestPaused` event so the caller can pair the pause
     /// with its recorded network row.

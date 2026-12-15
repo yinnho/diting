@@ -1,5 +1,6 @@
 pub mod export;
 pub mod selector;
+mod selector_lang;
 pub mod serialize;
 pub mod tree;
 pub mod tree_sink;

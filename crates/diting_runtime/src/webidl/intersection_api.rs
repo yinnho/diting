@@ -1,19 +1,20 @@
 //! Native WebIDL `IntersectionObserver` & `IntersectionObserverEntry` (Phase C3b).
 //! Replaces `platform/intersection.impl.js`.
 
-use super::convert::{boolean, dom_string, double, fail, illegal_invocation, throw_dom_exception};
+use super::convert::{fail, illegal_invocation};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
     wm_set, RawCb,
 };
+use super::intersection_geom::{
+    build_root_clip_context, evaluate_target_intersection, make_rect_init, parse_io_init, ro_rect,
+};
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create,
     parse_optional_dict, reflect_construct, require_args, require_new, seal_iface,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
 
 pub(crate) fn intersection_external_refs() -> [RawCb; 12] {
     [
@@ -56,191 +57,10 @@ const IO_PROPS: &[&str] = &[
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn is_margin_token(t: &str) -> bool {
-    let num = if let Some(r) = t.strip_suffix("px") {
-        r
-    } else if let Some(r) = t.strip_suffix('%') {
-        r
-    } else {
-        return false;
-    };
-    let num = num.strip_prefix('-').unwrap_or(num);
-    let b = num.as_bytes();
-    if b.is_empty() {
-        return false;
-    }
-    let mut i = 0;
-    let mut has_digit = false;
-    while i < b.len() && b[i].is_ascii_digit() {
-        has_digit = true;
-        i += 1;
-    }
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        let frac = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            has_digit = true;
-            i += 1;
-        }
-        if !has_digit || (frac == 1 && i == frac) {
-            return false;
-        }
-    }
-    has_digit && i == b.len()
-}
-
-fn parse_margin(scope: &mut v8::PinScope<'_, '_>, raw: &str, pre: &str) -> Option<String> {
-    let toks: Vec<&str> = raw.split_whitespace().collect();
-    if toks.is_empty() {
-        return Some("0px 0px 0px 0px".to_string());
-    }
-    if toks.len() > 4 || !toks.iter().all(|t| is_margin_token(t)) {
-        throw_dom_exception(
-            scope,
-            &format!("{pre}: rootMargin must be specified in absolute length units or percent."),
-            "SyntaxError",
-        );
-        return None;
-    }
-    let t = toks[0];
-    let r = toks.get(1).copied().unwrap_or(t);
-    let b = toks.get(2).copied().unwrap_or(t);
-    let l = toks.get(3).copied().unwrap_or(r);
-    Some(format!("{t} {r} {b} {l}"))
-}
-
-fn throw_enumerable_range_error(scope: &mut v8::PinScope<'_, '_>, pre: &str, msg: &str) {
-    let m = v8::String::new(scope, msg).unwrap();
-    let e = v8::Exception::range_error(scope, m);
-    if let Ok(obj) = Local::<v8::Object>::try_from(e) {
-        let mk = v8::String::new(scope, "message").unwrap();
-        let full = v8::String::new(scope, &format!("{pre}: {msg}")).unwrap();
-        let _ = obj.define_own_property(scope, mk.into(), full.into(), PropertyAttribute::NONE);
-    }
-    scope.throw_exception(e);
-}
-
-fn ro_rect<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    rect: Local<'_, v8::Value>,
-) -> Local<'s, v8::Value> {
-    if rect.is_null_or_undefined() {
-        return v8::null(scope).into();
-    }
-    let dk = v8::String::new(scope, "DOMRectReadOnly").unwrap();
-    global
-        .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| call_method(scope, c, "fromRect", &[rect]))
-        .unwrap_or_else(|| v8::null(scope).into())
-}
-
-fn make_rect_init<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-) -> Local<'s, v8::Object> {
-    let o = v8::Object::new(scope);
-    for (k, v) in [("x", x), ("y", y), ("width", w), ("height", h)] {
-        let ks = v8::String::new(scope, k).unwrap();
-        let _ = o.set(scope, ks.into(), v8::Number::new(scope, v).into());
-    }
-    o
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FireMode {
     Initial,
-    Burst,
     ChangedOnly,
-}
-
-fn parse_margin_px(raw: &str, vw: f64, vh: f64) -> (f64, f64, f64, f64) {
-    let mut vals = [0.0f64; 4];
-    for (i, tok) in raw.split_whitespace().take(4).enumerate() {
-        let base = if i == 0 || i == 2 { vh } else { vw };
-        if let Some(n) = tok.strip_suffix("px").and_then(|s| s.parse::<f64>().ok()) {
-            vals[i] = n;
-        } else if let Some(p) = tok.strip_suffix('%').and_then(|s| s.parse::<f64>().ok()) {
-            vals[i] = base * (p / 100.0);
-        }
-    }
-    (vals[0], vals[1], vals[2], vals[3])
-}
-
-fn rect_nums(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>) -> (f64, f64, f64, f64) {
-    let xk = v8::String::new(scope, "x").unwrap();
-    let yk = v8::String::new(scope, "y").unwrap();
-    let wk = v8::String::new(scope, "width").unwrap();
-    let hk = v8::String::new(scope, "height").unwrap();
-    let x = obj
-        .get(scope, xk.into())
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
-    let y = obj
-        .get(scope, yk.into())
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
-    let w = obj
-        .get(scope, wk.into())
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
-    let h = obj
-        .get(scope, hk.into())
-        .and_then(|v| v.number_value(scope))
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
-    (x, y, w, h)
-}
-
-fn elem_overflow_clip_box(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    el: Local<v8::Object>,
-) -> Option<(bool, bool, bool, f64, f64, f64, f64)> {
-    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
-    let cs = global
-        .get(scope, gcs_k.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|f| f.call(scope, global.into(), &[el.into()]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let prop_str = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> String {
-        let ks = v8::String::new(sc, k).unwrap();
-        cs.get(sc, ks.into())
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(sc))
-            .unwrap_or_default()
-    };
-    let pos_fixed = prop_str(scope, "position") == "fixed";
-    let ox = prop_str(scope, "overflowX");
-    let oy = prop_str(scope, "overflowY");
-    let ox_clips = !ox.is_empty() && ox != "visible";
-    let oy_clips = !oy.is_empty() && oy != "visible";
-    let bcr = call_method(scope, el, "getBoundingClientRect", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let (bx, by, bw, bh) = rect_nums(scope, bcr);
-    if ox_clips || oy_clips {
-        if let Some(g) =
-            super::domcore_elem_box_d2::query_client_offset_geom(scope, global, el, false)
-        {
-            return Some((
-                pos_fixed,
-                ox_clips,
-                oy_clips,
-                bx + g[1],
-                by + g[0],
-                g[2],
-                g[3],
-            ));
-        }
-    }
-    Some((pos_fixed, ox_clips, oy_clips, bx, by, bw, bh))
 }
 
 fn fire_observer(
@@ -253,8 +73,6 @@ fn fire_observer(
     mode: FireMode,
 ) {
     let is_initial = mode == FireMode::Initial;
-    let is_burst = mode == FireMode::Burst;
-    let changed_only = mode == FireMode::ChangedOnly;
     let ck = v8::String::new(scope, "connected").unwrap();
     if !st
         .get(scope, ck.into())
@@ -262,16 +80,6 @@ fn fire_observer(
         || targets.is_empty()
     {
         return;
-    }
-    if is_burst {
-        let bmk = v8::String::new(scope, "burstMutated").unwrap();
-        let mutated = st
-            .get(scope, bmk.into())
-            .is_some_and(|v| v.boolean_value(scope));
-        if !mutated {
-            return;
-        }
-        let _ = st.set(scope, bmk.into(), v8::Boolean::new(scope, false).into());
     }
     let fk = v8::String::new(scope, "fires").unwrap();
     let fires = st
@@ -299,38 +107,7 @@ fn fire_observer(
         return;
     };
 
-    let iwk = v8::String::new(scope, "innerWidth").unwrap();
-    let ihk = v8::String::new(scope, "innerHeight").unwrap();
-    let vw = global
-        .get(scope, iwk.into())
-        .and_then(|v| v.number_value(scope))
-        .filter(|&n| n != 0.0 && !n.is_nan())
-        .unwrap_or(1280.0);
-    let vh = global
-        .get(scope, ihk.into())
-        .and_then(|v| v.number_value(scope))
-        .filter(|&n| n != 0.0 && !n.is_nan())
-        .unwrap_or(720.0);
-
-    let root_k = v8::String::new(scope, "root").unwrap();
-    let root_el = st
-        .get(scope, root_k.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|o| is_instance_of_global(scope, global, (*o).into(), "Element"));
-    let (rb_x, rb_y, rb_w, rb_h) = root_el
-        .and_then(|el| elem_overflow_clip_box(scope, global, el))
-        .map(|(_, _, _, x, y, w, h)| (x, y, w, h))
-        .unwrap_or((0.0, 0.0, vw, vh));
-    let rmk = v8::String::new(scope, "rootMargin").unwrap();
-    let rm_str = st
-        .get(scope, rmk.into())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let (mt, mr, mb, ml) = parse_margin_px(&rm_str, rb_w, rb_h);
-    let clip_x0 = rb_x - ml;
-    let clip_y0 = rb_y - mt;
-    let clip_x1 = rb_x + rb_w + mr;
-    let clip_y1 = rb_y + rb_h + mb;
+    let root_ctx = build_root_clip_context(scope, global, st);
 
     let mut thresholds: Vec<f64> = Vec::new();
     let thk = v8::String::new(scope, "thresholds").unwrap();
@@ -360,7 +137,6 @@ fn fire_observer(
 
     let records = v8::Array::new(scope, 0);
     let mut rec_count = 0u32;
-    let conn_k = v8::String::new(scope, "isConnected").unwrap();
 
     let tvk = v8::String::new(scope, "trackVisibility").unwrap();
     let is_vis = st
@@ -368,93 +144,36 @@ fn fire_observer(
         .is_some_and(|v| v.boolean_value(scope));
 
     for &target in targets {
-        let is_connected = Local::<v8::Object>::try_from(target)
-            .ok()
-            .and_then(|to| to.get(scope, conn_k.into()))
-            .is_none_or(|v| v.boolean_value(scope));
-        let r_obj: Local<v8::Object> = if let Ok(to) = Local::<v8::Object>::try_from(target) {
-            call_method(scope, to, "getBoundingClientRect", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .unwrap_or_else(|| make_rect_init(scope, 0.0, 0.0, 100.0, 20.0))
-        } else {
-            make_rect_init(scope, 0.0, 0.0, 100.0, 20.0)
+        let Ok(to) = Local::<v8::Object>::try_from(target) else {
+            continue;
         };
-        let (rx, ry, rw, rh) = rect_nums(scope, r_obj);
-        let mut ix0 = rx.max(clip_x0);
-        let mut iy0 = ry.max(clip_y0);
-        let mut ix1 = (rx + rw).min(clip_x1);
-        let mut iy1 = (ry + rh).min(clip_y1);
-        if is_connected {
-            if let Ok(to) = Local::<v8::Object>::try_from(target) {
-                let target_fixed =
-                    elem_overflow_clip_box(scope, global, to).is_some_and(|(pf, ..)| pf);
-                if !target_fixed {
-                    let pe_k = v8::String::new(scope, "parentElement").unwrap();
-                    let mut cur = to
-                        .get(scope, pe_k.into())
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                    while let Some(anc) = cur {
-                        if root_el.is_some_and(|r| anc.strict_equals(r.into()))
-                            || (root_el.is_none()
-                                && super::domcore_elem_box_d2::is_viewport_root(scope, anc))
-                        {
-                            break;
-                        }
-                        if let Some((anc_fixed, ox_c, oy_c, cx, cy, cw, ch)) =
-                            elem_overflow_clip_box(scope, global, anc)
-                        {
-                            if ox_c {
-                                ix0 = ix0.max(cx);
-                                ix1 = ix1.min(cx + cw);
-                            }
-                            if oy_c {
-                                iy0 = iy0.max(cy);
-                                iy1 = iy1.min(cy + ch);
-                            }
-                            if anc_fixed {
-                                break;
-                            }
-                        }
-                        cur = anc
-                            .get(scope, pe_k.into())
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                    }
-                }
-            }
-        }
-        let overlaps = is_connected && ix0 <= ix1 && iy0 <= iy1;
-        let iw = if overlaps { (ix1 - ix0).max(0.0) } else { 0.0 };
-        let ih = if overlaps { (iy1 - iy0).max(0.0) } else { 0.0 };
-        let area = rw * rh;
-        let ratio = if !overlaps {
-            0.0
-        } else if area <= 0.0 {
-            1.0
-        } else {
-            ((iw * ih) / area).clamp(0.0, 1.0)
-        };
-        let min_th = thresholds.first().copied().unwrap_or(0.0);
-        let is_intersecting = if min_th > 0.0 {
-            overlaps && ratio >= min_th
-        } else {
-            overlaps
-        };
-        if is_burst && !is_intersecting {
+        let prev_key = wm_get(scope, sent_wm, target)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope));
+        let tg = evaluate_target_intersection(scope, global, &root_ctx, to);
+        if !tg.active && prev_key.is_none() {
+            // W3C IO §3.2.8: do not emit an initial notification while the
+            // target is disconnected or in a detached document.
             continue;
         }
+        let min_th = thresholds.first().copied().unwrap_or(0.0);
+        let is_intersecting = if !tg.active {
+            false
+        } else if min_th > 0.0 {
+            tg.overlaps && tg.ratio >= min_th
+        } else {
+            tg.overlaps
+        };
         let mut crossed = 0usize;
-        if overlaps {
+        if tg.active && tg.overlaps {
             for &th in &thresholds {
-                if th == 0.0 || ratio >= th {
+                if th == 0.0 || tg.ratio >= th {
                     crossed += 1;
                 }
             }
         }
         let key_str = format!("{}:{}", u8::from(is_intersecting), crossed);
-        if changed_only
-            && wm_get(scope, sent_wm, target)
-                .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == key_str)
-        {
+        if !is_initial && prev_key.as_deref() == Some(key_str.as_str()) {
             continue;
         }
         let kv: Local<v8::Value> = v8::String::new(scope, &key_str).unwrap().into();
@@ -463,11 +182,26 @@ fn fire_observer(
         let Some(entry) = object_create(scope, ep) else {
             continue;
         };
-        let root_b = make_rect_init(scope, rb_x, rb_y, rb_w, rb_h);
+        let root_b = if tg.active {
+            make_rect_init(
+                scope,
+                root_ctx.rb_x0,
+                root_ctx.rb_y0,
+                (root_ctx.rb_x1 - root_ctx.rb_x0).max(0.0),
+                (root_ctx.rb_y1 - root_ctx.rb_y0).max(0.0),
+            )
+        } else {
+            make_rect_init(scope, 0.0, 0.0, 0.0, 0.0)
+        };
         let root_ro = ro_rect(scope, global, root_b.into());
-        let bcr_ro = ro_rect(scope, global, r_obj.into());
-        let ir_init = if overlaps {
-            make_rect_init(scope, ix0, iy0, iw, ih)
+        let bcr_init = if tg.active {
+            make_rect_init(scope, tg.rx, tg.ry, tg.rw, tg.rh)
+        } else {
+            make_rect_init(scope, 0.0, 0.0, 0.0, 0.0)
+        };
+        let bcr_ro = ro_rect(scope, global, bcr_init.into());
+        let ir_init = if tg.active && tg.overlaps {
+            make_rect_init(scope, tg.ix0, tg.iy0, tg.iw, tg.ih)
         } else {
             make_rect_init(scope, 0.0, 0.0, 0.0, 0.0)
         };
@@ -484,7 +218,7 @@ fn fire_observer(
             5,
             v8::Boolean::new(scope, is_vis && is_intersecting).into(),
         );
-        vals.set_index(scope, 6, v8::Number::new(scope, ratio).into());
+        vals.set_index(scope, 6, v8::Number::new(scope, tg.ratio).into());
         vals.set_index(scope, 7, target);
         wm_set(scope, eslots, entry.into(), vals.into());
         records.set_index(scope, rec_count, entry.into());
@@ -536,16 +270,25 @@ fn ensure_mo_wired(
         return;
     };
     let dk = v8::String::new(scope, "document").unwrap();
+    let dek = v8::String::new(scope, "documentElement").unwrap();
     let bk = v8::String::new(scope, "body").unwrap();
-    let Some(body) = global
+    let Some(doc) = global
         .get(scope, dk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| d.get(scope, bk.into()))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
-    if wm_get(scope, wired_wm, body.into()).is_some_and(|v| !v.is_undefined()) {
+    let Some(root_node) = doc
+        .get(scope, dek.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            doc.get(scope, bk.into())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+    else {
+        return;
+    };
+    if wm_get(scope, wired_wm, root_node.into()).is_some_and(|v| !v.is_undefined()) {
         return;
     }
     let mok = v8::String::new(scope, "MutationObserver").unwrap();
@@ -568,12 +311,14 @@ fn ensure_mo_wired(
     };
     let opts = v8::Object::new(tc);
     let cl = v8::String::new(tc, "childList").unwrap();
+    let at = v8::String::new(tc, "attributes").unwrap();
     let sub = v8::String::new(tc, "subtree").unwrap();
     let t: Local<v8::Value> = v8::Boolean::new(tc, true).into();
     let _ = opts.set(tc, cl.into(), t);
+    let _ = opts.set(tc, at.into(), t);
     let _ = opts.set(tc, sub.into(), t);
-    let _ = call_method(tc, mo, "observe", &[body.into(), opts.into()]);
-    wm_set(tc, wired_wm, body.into(), t);
+    let _ = call_method(tc, mo, "observe", &[root_node.into(), opts.into()]);
+    wm_set(tc, wired_wm, root_node.into(), t);
 }
 
 // ---------------------------------------------------------------------------
@@ -664,125 +409,15 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
     };
     let global = scope.get_current_context().global(scope);
 
-    let mut delay = 0.0_f64;
-    let mut root: Local<v8::Value> = v8::null(scope).into();
-    let mut root_margin = "0px 0px 0px 0px".to_string();
-    let mut scroll_margin = "0px 0px 0px 0px".to_string();
-    let mut thresholds: Vec<f32> = vec![0.0];
-    let mut track_visibility = false;
-
-    if let Some(o) = opt {
-        let rd = |k: &str| {
-            format!("{PRE}: Failed to read the '{k}' property from 'IntersectionObserverInit'")
-        };
-        let k = v8::String::new(scope, "delay").unwrap();
-        let Some(v) = o.get(scope, k.into()) else {
-            return;
-        };
-        if !v.is_undefined() {
-            let Some(n) = double(scope, v, &rd("delay")) else {
-                return;
-            };
-            delay = n;
-        }
-        let k = v8::String::new(scope, "root").unwrap();
-        let Some(v) = o.get(scope, k.into()) else {
-            return;
-        };
-        if !v.is_null_or_undefined() {
-            if !is_instance_of_global(scope, global, v, "Element")
-                && !is_instance_of_global(scope, global, v, "Document")
-            {
-                fail(
-                    scope,
-                    "The provided value is not of type '(Document or Element)'.",
-                    Some(&rd("root")),
-                );
-                return;
-            }
-            root = v;
-        }
-        let k = v8::String::new(scope, "rootMargin").unwrap();
-        let Some(v) = o.get(scope, k.into()) else {
-            return;
-        };
-        if !v.is_undefined() {
-            let Some(s) = dom_string(scope, v, &rd("rootMargin")) else {
-                return;
-            };
-            let Some(m) = parse_margin(scope, &s, PRE) else {
-                return;
-            };
-            root_margin = m;
-        }
-        let k = v8::String::new(scope, "scrollMargin").unwrap();
-        let Some(v) = o.get(scope, k.into()) else {
-            return;
-        };
-        if !v.is_undefined() {
-            let Some(s) = dom_string(scope, v, &rd("scrollMargin")) else {
-                return;
-            };
-            let Some(m) = parse_margin(scope, &s, PRE) else {
-                return;
-            };
-            scroll_margin = m;
-        }
-        let k = v8::String::new(scope, "threshold").unwrap();
-        let Some(v) = o.get(scope, k.into()) else {
-            return;
-        };
-        if !v.is_undefined() {
-            let raw_list: Vec<Local<v8::Value>> =
-                if v.is_object() && !v.is_null() && !v.is_function() {
-                    let is_iter = Local::<v8::Object>::try_from(v)
-                        .ok()
-                        .and_then(|vo| {
-                            let sym = v8::Symbol::get_iterator(scope);
-                            vo.get(scope, sym.into())
-                        })
-                        .is_some_and(|f| f.is_function());
-                    if is_iter {
-                        let Some(out) = super::blob_form_d1e::collect_iterable(scope, v) else {
-                            return;
-                        };
-                        out
-                    } else {
-                        vec![v]
-                    }
-                } else {
-                    vec![v]
-                };
-            let tp = rd("threshold");
-            let mut parsed = Vec::with_capacity(raw_list.len());
-            for el in raw_list {
-                let Some(n) = double(scope, el, &tp) else {
-                    return;
-                };
-                if !(0.0..=1.0).contains(&n) {
-                    throw_enumerable_range_error(
-                        scope,
-                        PRE,
-                        "Threshold values must be numbers between 0 and 1",
-                    );
-                    return;
-                }
-                parsed.push(n as f32);
-            }
-            parsed.sort_by(|a, b| a.total_cmp(b));
-            if parsed.is_empty() {
-                parsed.push(0.0);
-            }
-            thresholds = parsed;
-        }
-        let k = v8::String::new(scope, "trackVisibility").unwrap();
-        let Some(v) = o.get(scope, k.into()) else {
-            return;
-        };
-        if !v.is_undefined() {
-            track_visibility = boolean(scope, v);
-        }
-    }
+    let Some(init) = parse_io_init(scope, global, opt, PRE) else {
+        return;
+    };
+    let delay = init.delay;
+    let root = init.root;
+    let root_margin = init.root_margin;
+    let scroll_margin = init.scroll_margin;
+    let thresholds = init.thresholds;
+    let track_visibility = init.track_visibility;
 
     let Some(self_v) = reflect_construct(scope, global, "Object", &[], args.new_target()) else {
         return;
@@ -1050,7 +685,15 @@ unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    fire_observer(scope, global, ctx_arr, obs, st, &targets, FireMode::Burst);
+    fire_observer(
+        scope,
+        global,
+        ctx_arr,
+        obs,
+        st,
+        &targets,
+        FireMode::ChangedOnly,
+    );
 }
 
 unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
@@ -1134,26 +777,6 @@ unsafe extern "C" fn cb_io_mo_cb(info: *const FunctionCallbackInfo) {
     let Ok(ctx_arr) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
-    if let (Some(slots_wm), Some(live_arr)) = (
-        ctx_arr
-            .get_index(scope, 0)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-        ctx_arr
-            .get_index(scope, 1)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
-    ) {
-        let bmk = v8::String::new(scope, "burstMutated").unwrap();
-        let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-        for i in 0..live_arr.length() {
-            if let Some(obs) = live_arr.get_index(scope, i) {
-                if let Some(st) =
-                    wm_get(scope, slots_wm, obs).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let _ = st.set(scope, bmk.into(), tr);
-                }
-            }
-        }
-    }
     schedule_io_refire(scope, ctx_arr);
 }
 
@@ -1274,24 +897,6 @@ unsafe extern "C" fn cb_io_observe(info: *const FunctionCallbackInfo) {
                 .build(scope)
             {
                 let _ = resolver.get_promise(scope).then(scope, cb);
-            }
-        }
-    }
-
-    let bsk = v8::String::new(scope, "burstScheduled").unwrap();
-    let burst_scheduled = st
-        .get(scope, bsk.into())
-        .is_some_and(|v| v.boolean_value(scope));
-    if !burst_scheduled {
-        let _ = st.set(scope, bsk.into(), v8::Boolean::new(scope, true).into());
-        for delay in [120, 500] {
-            if let Some(cb) = v8::Function::builder_raw(cb_io_fire_burst)
-                .data(payload.into())
-                .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(scope)
-            {
-                let dv: Local<v8::Value> = v8::Integer::new(scope, delay).into();
-                let _ = call_method(scope, global, "setTimeout", &[cb.into(), dv]);
             }
         }
     }
@@ -1458,4 +1063,5 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
         define_method_on(scope, ip, "unobserve", 1, cb_io_unobserve, Some(slots_slot));
         seal_iface(scope, ctor, ip);
     }
+    super::geometry_utils_d2::install_geometry_utils(scope, global);
 }

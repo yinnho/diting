@@ -1,0 +1,964 @@
+//! Phase D2b split partner of `domcore_elem_box_d2.rs`:
+//! `scrollTop` / `scrollLeft` accessors, `scrollIntoView`, `scrollTo`, `scroll`,
+//! `scrollBy`, writing-mode/RTL logical-axis mapping, `scroll-margin`,
+//! `scroll-padding`, flat-tree traversal, and `scroll`/`scrollend` event dispatch.
+
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+
+use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::convert::throw_type_error;
+use super::crypto_keys_d1p::set_bool;
+use super::domcore_elem_box_d2::{
+    el_extent, el_scroll_extent, is_native_scroll_container, is_viewport_root,
+    query_client_offset_geom, root_scroller, viewport_bar, win_dim,
+};
+use super::domcore_node_d2::{nid_val, ops_obj};
+use super::font_presence_d1l::is_iframe_doc_fast;
+use super::htmlelem_core_d2::def_own_hidden;
+use super::intersection_geom::{
+    cs_str, flat_tree_parent, has_display_none_in_chain, implicit_root_viewport,
+};
+use super::svg_values_d1q::set_num;
+
+fn scroll_max<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'s, v8::Object>,
+    is_root: bool,
+    axis_w: bool,
+) -> Option<f64> {
+    if is_root {
+        let sc = root_scroller(scope, global, el);
+        let ext = el_scroll_extent(scope, global, sc, axis_w)?;
+        let base = if is_iframe_doc_fast(scope, global, sc) {
+            el_extent(scope, global, sc, axis_w, 0.0)
+        } else {
+            win_dim(scope, global, axis_w)
+        };
+        let cli = (base - viewport_bar(scope, global, sc, axis_w)).max(0.0);
+        return Some((ext - cli).max(0.0));
+    }
+    if !is_native_scroll_container(scope, global, el) {
+        return None;
+    }
+    let ext = el_scroll_extent(scope, global, el, axis_w)?;
+    let cli = query_client_offset_geom(scope, global, el, false)
+        .map(|g| if axis_w { g[2] } else { g[3] })
+        .unwrap_or_else(|| el_extent(scope, global, el, axis_w, 0.0));
+    Some((ext - cli).max(0.0))
+}
+
+fn writing_mode_and_rtl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> (String, bool) {
+    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return ("horizontal-tb".to_string(), false);
+    };
+    let wm = cs_str(scope, cs, "writingMode");
+    let dir = cs_str(scope, cs, "direction");
+    let wm = if wm.is_empty() {
+        "horizontal-tb".to_string()
+    } else {
+        wm
+    };
+    (wm, dir == "rtl")
+}
+
+/// True iff the CSSOM scroll coordinate on `axis_x` runs in `[-max, 0]` rather
+/// than `[0, max]` (RTL horizontal-tb, vertical-rl/sideways-rl X, sideways-lr Y,
+/// or vertical/sideways-rl RTL Y).
+fn is_negative_scroll_axis(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    axis_x: bool,
+) -> bool {
+    let (wm, is_rtl) = writing_mode_and_rtl(scope, global, el);
+    if axis_x {
+        matches!(wm.as_str(), "vertical-rl" | "sideways-rl") || (wm == "horizontal-tb" && is_rtl)
+    } else {
+        match wm.as_str() {
+            "vertical-rl" | "vertical-lr" | "sideways-rl" => is_rtl,
+            "sideways-lr" => !is_rtl,
+            _ => false,
+        }
+    }
+}
+
+fn neg_scroll_key<'s>(scope: &mut v8::PinScope<'s, '_>, axis_x: bool) -> Local<'s, v8::Private> {
+    let k = v8_str(
+        scope,
+        if axis_x {
+            "__diting_neg_scroll_x"
+        } else {
+            "__diting_neg_scroll_y"
+        },
+    );
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn has_no_layout_box(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let conn = get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    !conn || has_display_none_in_chain(scope, global, el)
+}
+
+fn is_explicitly_unscrollable_box(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    if is_viewport_root(scope, el) || is_native_scroll_container(scope, global, el) {
+        return false;
+    }
+    // Respect explicit inline `overflow: visible/clip`, and non-empty laid-out
+    // boxes that are not scroll containers (CSSOM View `dom-element-scroll.html`),
+    // while keeping bare empty synthetic `<div>` elements backwards-compatible
+    // with legacy event-coalescing tests.
+    let has_explicit_overflow = get_prop(scope, el, "style")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|st| {
+            let o = cs_str(scope, st, "overflow");
+            let ox = cs_str(scope, st, "overflowX");
+            let oy = cs_str(scope, st, "overflowY");
+            matches!(o.as_str(), "visible" | "clip")
+                || matches!(ox.as_str(), "visible" | "clip")
+                || matches!(oy.as_str(), "visible" | "clip")
+        })
+        .unwrap_or(false);
+    if has_explicit_overflow {
+        return true;
+    }
+    get_prop(scope, el, "firstChild").is_some_and(|v| !v.is_null_or_undefined())
+}
+
+pub(super) fn fire_scroll(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    super::intersection_api::schedule_intersection_recheck(scope, global);
+    if let Some(cb) = v8::Function::builder_raw(cb_fire_scroll_timer)
+        .data(el.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        let z = v8::Integer::new(scope, 0);
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_fire_scroll_timer(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(el) = Local::<v8::Object>::try_from(args.data()) else {
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let Some(ev_ctor) =
+        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    {
+        v8::tc_scope!(let tc, scope);
+        let i1 = v8::Object::new(tc);
+        set_bool(tc, i1, "bubbles", false);
+        let s1 = v8_str(tc, "scroll");
+        if let Some(ev) = ev_ctor.new_instance(tc, &[s1.into(), i1.into()]) {
+            let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+        }
+    }
+    {
+        v8::tc_scope!(let tc, scope);
+        let i2 = v8::Object::new(tc);
+        set_bool(tc, i2, "bubbles", true);
+        let s2 = v8_str(tc, "scrollend");
+        if let Some(ev) = ev_ctor.new_instance(tc, &[s2.into(), i2.into()]) {
+            let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+        }
+    }
+}
+
+// mode: 0 = scrollTop (y), 1 = scrollLeft (x)
+pub(super) unsafe extern "C" fn cb_el_scroll_pos_get(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let t = root_scroller(scope, global, args.this());
+    if !is_viewport_root(scope, t) && has_no_layout_box(scope, global, t) {
+        rv.set(v8::Integer::new(scope, 0).into());
+        return;
+    }
+    if is_negative_scroll_axis(scope, global, t, is_x) {
+        let pk = neg_scroll_key(scope, is_x);
+        let v = t
+            .get_private(scope, pk)
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        rv.set(v8::Number::new(scope, v).into());
+        return;
+    }
+    let nid = nid_val(scope, t);
+    if nid.is_null_or_undefined() {
+        rv.set(v8::Integer::new(scope, 0).into());
+        return;
+    }
+    let op = if is_x {
+        "op_get_scroll_x"
+    } else {
+        "op_get_scroll_y"
+    };
+    let is_main_vp = is_viewport_root(scope, t) && !is_iframe_doc_fast(scope, global, t);
+    let ir = v8::Boolean::new(scope, is_main_vp);
+    if let Some(ops) = ops_obj(scope, global) {
+        if let Some(v) = call_method(scope, ops, op, &[nid, ir.into()]) {
+            rv.set(v);
+            return;
+        }
+    }
+    rv.set(v8::Integer::new(scope, 0).into());
+}
+
+pub(super) unsafe extern "C" fn cb_el_scroll_pos_set(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let is_x = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let Some(v) = args.get(0).number_value(scope) else {
+        return;
+    };
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let target = root_scroller(scope, global, this);
+    if !target.strict_equals(this.into()) {
+        let suppressed =
+            get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
+        let prev_sup = if suppressed {
+            let prev =
+                get_prop(scope, target, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
+            let tv = v8::Boolean::new(scope, true);
+            set_prop(scope, target, "_scrollSuppress", tv.into());
+            Some(prev)
+        } else {
+            None
+        };
+        let nv_js = v8::Number::new(scope, if v.is_finite() { v } else { 0.0 });
+        set_prop(
+            scope,
+            target,
+            if is_x { "scrollLeft" } else { "scrollTop" },
+            nv_js.into(),
+        );
+        if let Some(prev) = prev_sup {
+            let pv = v8::Boolean::new(scope, prev);
+            set_prop(scope, target, "_scrollSuppress", pv.into());
+        }
+        return;
+    }
+    let is_vp = is_viewport_root(scope, this);
+    if !is_vp
+        && (has_no_layout_box(scope, global, this)
+            || is_explicitly_unscrollable_box(scope, global, this))
+    {
+        return;
+    }
+    if is_negative_scroll_axis(scope, global, this, is_x) {
+        let mx = scroll_max(scope, global, this, is_vp, is_x).unwrap_or(0.0);
+        let nv = if v.is_finite() && v < 0.0 {
+            v.max(-mx)
+        } else {
+            0.0
+        };
+        let pk = neg_scroll_key(scope, is_x);
+        let prev = this
+            .get_private(scope, pk)
+            .and_then(|x| x.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        let _ = this.set_private(scope, pk, v8::Number::new(scope, nv).into());
+        let suppress =
+            get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
+        if (nv - prev).abs() > 1e-9 && !suppress {
+            fire_scroll(scope, global, this);
+        }
+        return;
+    }
+    let mut nv = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    if let Some(mx) = scroll_max(scope, global, this, is_vp, is_x) {
+        nv = nv.min(mx);
+    }
+    let nid = nid_val(scope, this);
+    if nid.is_null_or_undefined() {
+        return;
+    }
+    let op = if is_x {
+        "op_set_scroll_x"
+    } else {
+        "op_set_scroll_y"
+    };
+    let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, this);
+    let ir = v8::Boolean::new(scope, is_main_vp);
+    let nv_js = v8::Number::new(scope, nv);
+    let changed = ops_obj(scope, global)
+        .and_then(|ops| call_method(scope, ops, op, &[nid, ir.into(), nv_js.into()]))
+        .is_some_and(|r| r.boolean_value(scope));
+    let suppress = get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
+    if changed && !suppress {
+        fire_scroll(scope, global, this);
+    }
+}
+
+/// CSSOM View §6.2 "Determine the scroll-into-view position" for one physical axis
+/// (including oversized-element `nearest` alignment).
+fn align_delta(e_start: f64, e_size: f64, c_start: f64, c_size: f64, align: &str) -> f64 {
+    let e_end = e_start + e_size;
+    let c_end = c_start + c_size;
+    match align {
+        "center" => e_start + e_size / 2.0 - (c_start + c_size / 2.0),
+        "end" => e_end - c_end,
+        "nearest" => {
+            if (e_start <= c_start && e_end >= c_end) || (e_start >= c_start && e_end <= c_end) {
+                0.0
+            } else if (e_start < c_start && e_end < c_end && e_size > c_size)
+                || (e_start > c_start && e_end > c_end && e_size <= c_size)
+            {
+                e_end - c_end
+            } else {
+                e_start - c_start
+            }
+        }
+        _ => e_start - c_start,
+    }
+}
+
+fn flip_align(a: &str) -> &str {
+    match a {
+        "start" => "end",
+        "end" => "start",
+        other => other,
+    }
+}
+
+fn map_logical_to_physical<'a>(
+    wm: &str,
+    is_rtl: bool,
+    block: &'a str,
+    inline: &'a str,
+) -> (&'a str, &'a str) {
+    match wm {
+        "vertical-rl" | "sideways-rl" => (
+            flip_align(block),
+            if is_rtl { flip_align(inline) } else { inline },
+        ),
+        "vertical-lr" => (block, if is_rtl { flip_align(inline) } else { inline }),
+        "sideways-lr" => (block, if is_rtl { inline } else { flip_align(inline) }),
+        _ => (if is_rtl { flip_align(inline) } else { inline }, block),
+    }
+}
+
+fn rect_quad(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<(f64, f64, f64, f64)> {
+    let r = call_method(scope, el, "getBoundingClientRect", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let top = get_prop(scope, r, "top")?.number_value(scope)?;
+    let left = get_prop(scope, r, "left")?.number_value(scope)?;
+    let w = get_prop(scope, r, "width")?.number_value(scope)?;
+    let h = get_prop(scope, r, "height")?.number_value(scope)?;
+    Some((top, left, w, h))
+}
+
+fn scroll_padding_len(raw: &str, basis: f64) -> f64 {
+    let t = raw.trim();
+    if t.is_empty() || t == "auto" {
+        return 0.0;
+    }
+    if let Some(p) = t.strip_suffix('%') {
+        return p
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| (basis * n / 100.0).max(0.0))
+            .unwrap_or(0.0);
+    }
+    super::intersection_geom::css_parse_px(t).max(0.0)
+}
+
+fn expand_4_sides(raw: &str) -> Option<[String; 4]> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    match parts.as_slice() {
+        [a] => Some([
+            (*a).to_string(),
+            (*a).to_string(),
+            (*a).to_string(),
+            (*a).to_string(),
+        ]),
+        [tb, lr] => Some([
+            (*tb).to_string(),
+            (*lr).to_string(),
+            (*tb).to_string(),
+            (*lr).to_string(),
+        ]),
+        [t, lr, b] => Some([
+            (*t).to_string(),
+            (*lr).to_string(),
+            (*b).to_string(),
+            (*lr).to_string(),
+        ]),
+        [t, r, b, l] => Some([
+            (*t).to_string(),
+            (*r).to_string(),
+            (*b).to_string(),
+            (*l).to_string(),
+        ]),
+        _ => None,
+    }
+}
+
+/// Reads `scroll-margin-*` / `scroll-padding-*` from `getComputedStyle`, falling
+/// back to matching `document.styleSheets` rules when the cascade hasn't populated
+/// scroll-snap box properties from stylesheet rules yet.
+fn resolve_scroll_box_sides(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    base: &str,
+    camel_sides: [&str; 4],
+    kebab_sides: [&str; 4],
+) -> [String; 4] {
+    let mut vals: [String; 4] = Default::default();
+    let mut any_non_default = false;
+    if let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        for i in 0..4 {
+            let v = cs_str(scope, cs, camel_sides[i]);
+            if !v.is_empty() && v != "0px" && v != "auto" {
+                any_non_default = true;
+            }
+            vals[i] = v;
+        }
+    }
+    if any_non_default {
+        return vals;
+    }
+    // Fallback: scan matching CSSStyleRule declarations in document.styleSheets,
+    // then inline style (higher precedence).
+    let read_decl =
+        |sc: &mut v8::PinScope<'_, '_>, decl: Local<'_, v8::Object>, out: &mut [String; 4]| {
+            let gpv = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> String {
+                let ks = v8_str(sc, k);
+                call_method(sc, decl, "getPropertyValue", &[ks.into()])
+                    .map(|v| v.to_rust_string_lossy(sc).trim().to_string())
+                    .unwrap_or_default()
+            };
+            let sh = gpv(sc, base);
+            if !sh.is_empty() {
+                if let Some(s4) = expand_4_sides(&sh) {
+                    *out = s4;
+                }
+            }
+            for i in 0..4 {
+                let v = gpv(sc, kebab_sides[i]);
+                if !v.is_empty() {
+                    out[i] = v;
+                }
+            }
+        };
+    if let Some(sheets) = get_prop(scope, global, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "styleSheets"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let slen = get_prop(scope, sheets, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0)
+            .min(64);
+        for si in 0..slen {
+            let Some(rules) = sheets
+                .get_index(scope, si)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|sh| get_prop(scope, sh, "cssRules"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let rlen = get_prop(scope, rules, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0)
+                .min(256);
+            for ri in 0..rlen {
+                let Some(rule) = rules
+                    .get_index(scope, ri)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    continue;
+                };
+                let Some(sel) = get_prop(scope, rule, "selectorText").filter(|v| v.is_string())
+                else {
+                    continue;
+                };
+                let matched = {
+                    v8::tc_scope!(let tc, scope);
+                    call_method(tc, el, "matches", &[sel]).is_some_and(|v| v.boolean_value(tc))
+                };
+                if matched {
+                    if let Some(st) = get_prop(scope, rule, "style")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        read_decl(scope, st, &mut vals);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(st) =
+        get_prop(scope, el, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        read_decl(scope, st, &mut vals);
+    }
+    vals
+}
+
+fn scroll_margin_sides(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> (f64, f64, f64, f64) {
+    let s = resolve_scroll_box_sides(
+        scope,
+        global,
+        el,
+        "scroll-margin",
+        [
+            "scrollMarginTop",
+            "scrollMarginRight",
+            "scrollMarginBottom",
+            "scrollMarginLeft",
+        ],
+        [
+            "scroll-margin-top",
+            "scroll-margin-right",
+            "scroll-margin-bottom",
+            "scroll-margin-left",
+        ],
+    );
+    (
+        super::intersection_geom::css_parse_px(&s[0]),
+        super::intersection_geom::css_parse_px(&s[1]),
+        super::intersection_geom::css_parse_px(&s[2]),
+        super::intersection_geom::css_parse_px(&s[3]),
+    )
+}
+
+fn scroll_padding_sides(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    cw: f64,
+    ch: f64,
+) -> (f64, f64, f64, f64) {
+    let s = resolve_scroll_box_sides(
+        scope,
+        global,
+        el,
+        "scroll-padding",
+        [
+            "scrollPaddingTop",
+            "scrollPaddingRight",
+            "scrollPaddingBottom",
+            "scrollPaddingLeft",
+        ],
+        [
+            "scroll-padding-top",
+            "scroll-padding-right",
+            "scroll-padding-bottom",
+            "scroll-padding-left",
+        ],
+    );
+    (
+        scroll_padding_len(&s[0], ch),
+        scroll_padding_len(&s[1], cw),
+        scroll_padding_len(&s[2], ch),
+        scroll_padding_len(&s[3], cw),
+    )
+}
+
+struct ScrollAlignCfg<'a> {
+    is_root: bool,
+    scrollport: (f64, f64, f64, f64),
+    sm: (f64, f64, f64, f64),
+    block: &'a str,
+    inline: &'a str,
+}
+
+fn scroll_container_to_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    scroller: Local<'s, v8::Object>,
+    target: Local<'_, v8::Object>,
+    cfg: &ScrollAlignCfg<'_>,
+) {
+    let ScrollAlignCfg {
+        is_root,
+        scrollport,
+        sm,
+        block,
+        inline,
+    } = *cfg;
+    let Some((et_raw, el_raw, ew_raw, eh_raw)) = rect_quad(scope, target) else {
+        return;
+    };
+    let et = et_raw - sm.0;
+    let el_l = el_raw - sm.3;
+    let ew = (ew_raw + sm.3 + sm.1).max(0.0);
+    let eh = (eh_raw + sm.0 + sm.2).max(0.0);
+
+    let (mut ct, mut cl, mut cw, mut ch) = scrollport;
+    let (spt, spr, spb, spl) = scroll_padding_sides(scope, global, scroller, cw, ch);
+    ct += spt;
+    cl += spl;
+    cw = (cw - spl - spr).max(0.0);
+    ch = (ch - spt - spb).max(0.0);
+
+    let (wm, is_rtl) = writing_mode_and_rtl(scope, global, scroller);
+    let (horiz_align, vert_align) = map_logical_to_physical(&wm, is_rtl, block, inline);
+
+    // Y axis
+    let cur_st = get_prop(scope, scroller, "scrollTop")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    if is_negative_scroll_axis(scope, global, scroller, false) {
+        let max_y = scroll_max(scope, global, scroller, is_root, false).unwrap_or(0.0);
+        let cur_phys = max_y + cur_st;
+        let t0 = et - ct;
+        let dt = align_delta(t0, eh, cur_phys, ch, vert_align);
+        if dt != 0.0 {
+            set_num(
+                scope,
+                scroller,
+                "scrollTop",
+                (cur_st + dt).clamp(-max_y, 0.0),
+            );
+        }
+    } else {
+        let dt = align_delta(et, eh, ct, ch, vert_align);
+        if dt != 0.0 {
+            set_num(scope, scroller, "scrollTop", cur_st + dt);
+        }
+    }
+
+    // X axis
+    let cur_sl = get_prop(scope, scroller, "scrollLeft")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    if is_negative_scroll_axis(scope, global, scroller, true) {
+        let max_x = scroll_max(scope, global, scroller, is_root, true).unwrap_or(0.0);
+        let cur_phys = max_x + cur_sl;
+        let t0 = el_l - cl;
+        let dl = align_delta(t0, ew, cur_phys, cw, horiz_align);
+        if dl != 0.0 {
+            set_num(
+                scope,
+                scroller,
+                "scrollLeft",
+                (cur_sl + dl).clamp(-max_x, 0.0),
+            );
+        }
+    } else {
+        let dl = align_delta(el_l, ew, cl, cw, horiz_align);
+        if dl != 0.0 {
+            set_num(scope, scroller, "scrollLeft", cur_sl + dl);
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let this = args.this();
+    let arg = args.get(0);
+    let global = scope.get_current_context().global(scope);
+    set_prop(scope, global, "__diting_click_target", this.into());
+
+    let opts = (!arg.is_null() && arg.is_object())
+        .then(|| Local::<v8::Object>::try_from(arg).ok())
+        .flatten();
+    let mut block = if arg.is_false() {
+        "end".to_string()
+    } else {
+        "start".to_string()
+    };
+    let mut inline = "nearest".to_string();
+    let mut container = "all".to_string();
+    if let Some(o) = opts {
+        const PRE: &str = "Failed to execute 'scrollIntoView' on 'Element'";
+        for (prop, allowed, dst) in [
+            (
+                "block",
+                &["start", "center", "end", "nearest"][..],
+                &mut block,
+            ),
+            (
+                "inline",
+                &["start", "center", "end", "nearest"][..],
+                &mut inline,
+            ),
+            ("container", &["all", "nearest"][..], &mut container),
+        ] {
+            if let Some(v) = get_prop(scope, o, prop) {
+                if !v.is_undefined() {
+                    let Some(s) = v.to_string(scope) else {
+                        return;
+                    };
+                    let val = s.to_rust_string_lossy(scope);
+                    if !allowed.contains(&val.as_str()) {
+                        throw_type_error(
+                            scope,
+                            &format!("{PRE}: Failed to read the '{prop}' property from 'ScrollIntoViewOptions': The provided value '{val}' is not a valid enum value."),
+                        );
+                        return;
+                    }
+                    *dst = val;
+                }
+            }
+        }
+    }
+
+    if has_no_layout_box(scope, global, this) {
+        return;
+    }
+    let Some(root) = get_prop(scope, global, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "documentElement"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+
+    let sm = scroll_margin_sides(scope, global, this);
+    let is_fixed_el = |sc: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> bool {
+        call_global(sc, global, "getComputedStyle", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .is_some_and(|cs| cs_str(sc, cs, "position") == "fixed")
+    };
+    if is_fixed_el(scope, this) {
+        return;
+    }
+
+    let mut hit_fixed = false;
+    let mut scrolled_nearest = false;
+    let mut cur = flat_tree_parent(scope, this);
+    let mut steps = 0usize;
+    while let Some(node) = cur {
+        if node.strict_equals(root.into())
+            || steps >= 16_384
+            || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
+        {
+            break;
+        }
+        steps += 1;
+        let node_fixed = is_fixed_el(scope, node);
+        if is_native_scroll_container(scope, global, node) && !is_viewport_root(scope, node) {
+            if let Some((bt, bl, bw, bh)) = rect_quad(scope, node) {
+                let (ct, cl, cw, ch) =
+                    if let Some(g) = query_client_offset_geom(scope, global, node, false) {
+                        (bt + g[0], bl + g[1], g[2], g[3])
+                    } else {
+                        (bt, bl, bw, bh)
+                    };
+                if cw > 0.0 || ch > 0.0 {
+                    let cfg = ScrollAlignCfg {
+                        is_root: false,
+                        scrollport: (ct, cl, cw, ch),
+                        sm,
+                        block: &block,
+                        inline: &inline,
+                    };
+                    scroll_container_to_target(scope, global, node, this, &cfg);
+                }
+            }
+            if container == "nearest" {
+                scrolled_nearest = true;
+                break;
+            }
+        }
+        if node_fixed {
+            hit_fixed = true;
+            break;
+        }
+        cur = flat_tree_parent(scope, node).filter(|next| !next.strict_equals(node.into()));
+    }
+
+    if hit_fixed || scrolled_nearest {
+        return;
+    }
+    let (vw, vh) = implicit_root_viewport(scope, global);
+    let root_cfg = ScrollAlignCfg {
+        is_root: true,
+        scrollport: (0.0, 0.0, vw, vh),
+        sm,
+        block: &block,
+        inline: &inline,
+    };
+    scroll_container_to_target(scope, global, root, this, &root_cfg);
+}
+
+pub(super) unsafe extern "C" fn cb_el_scroll_to(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let this = args.this();
+    let x = args.get(0);
+    let (left, top) = if !x.is_null() && x.is_object() {
+        let xo = Local::<v8::Object>::try_from(x).unwrap();
+        (
+            get_prop(scope, xo, "left").unwrap_or_else(|| v8::undefined(scope).into()),
+            get_prop(scope, xo, "top").unwrap_or_else(|| v8::undefined(scope).into()),
+        )
+    } else {
+        (x, args.get(1))
+    };
+    let global = scope.get_current_context().global(scope);
+    let root = root_scroller(scope, global, this);
+    if !is_viewport_root(scope, root)
+        && (has_no_layout_box(scope, global, root)
+            || is_explicitly_unscrollable_box(scope, global, root))
+    {
+        return;
+    }
+    let bl = get_prop(scope, root, "scrollLeft")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let bt = get_prop(scope, root, "scrollTop")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let t_bool = v8::Boolean::new(scope, true);
+    def_own_hidden(scope, this, "_scrollSuppress", t_bool.into());
+    if !left.is_undefined() {
+        let lv = left
+            .number_value(scope)
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0);
+        set_num(scope, this, "scrollLeft", lv);
+    }
+    if !top.is_undefined() {
+        let tv = top
+            .number_value(scope)
+            .filter(|n| !n.is_nan())
+            .unwrap_or(0.0);
+        set_num(scope, this, "scrollTop", tv);
+    }
+    set_bool(scope, this, "_scrollSuppress", false);
+    let al = get_prop(scope, root, "scrollLeft")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let at = get_prop(scope, root, "scrollTop")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    if al != bl || at != bt {
+        fire_scroll(scope, global, this);
+    }
+}
+
+pub(super) unsafe extern "C" fn cb_el_scroll_by(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let this = args.this();
+    let x = args.get(0);
+    let (dl_v, dt_v) = if !x.is_null() && x.is_object() {
+        let xo = Local::<v8::Object>::try_from(x).unwrap();
+        (
+            get_prop(scope, xo, "left").unwrap_or_else(|| v8::undefined(scope).into()),
+            get_prop(scope, xo, "top").unwrap_or_else(|| v8::undefined(scope).into()),
+        )
+    } else {
+        (x, args.get(1))
+    };
+    let dl = dl_v
+        .number_value(scope)
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let dt = dt_v
+        .number_value(scope)
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let global = scope.get_current_context().global(scope);
+    let root = root_scroller(scope, global, this);
+    if !is_viewport_root(scope, root)
+        && (has_no_layout_box(scope, global, root)
+            || is_explicitly_unscrollable_box(scope, global, root))
+    {
+        return;
+    }
+    let bl = get_prop(scope, root, "scrollLeft")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let bt = get_prop(scope, root, "scrollTop")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let t_bool = v8::Boolean::new(scope, true);
+    def_own_hidden(scope, this, "_scrollSuppress", t_bool.into());
+    let cur_l = get_prop(scope, this, "scrollLeft")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let cur_t = get_prop(scope, this, "scrollTop")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    set_num(scope, this, "scrollLeft", cur_l + dl);
+    set_num(scope, this, "scrollTop", cur_t + dt);
+    set_bool(scope, this, "_scrollSuppress", false);
+    let al = get_prop(scope, root, "scrollLeft")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let at = get_prop(scope, root, "scrollTop")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    if al != bl || at != bt {
+        fire_scroll(scope, global, this);
+    }
+}

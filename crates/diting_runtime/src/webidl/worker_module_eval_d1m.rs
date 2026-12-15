@@ -218,6 +218,10 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
             let Ok(r) = Local::<v8::Object>::try_from(args.get(0)) else {
                 return;
             };
+            let realm_id = fbox
+                .get_index(scope, 0)
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0) as u64;
             let req_url = fbox
                 .get_index(scope, 1)
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -228,6 +232,9 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                 .map(mod_type_from_code)
                 .unwrap_or(RequestedModuleType::JavaScript);
             if !get_prop(scope, r, "ok").is_some_and(|v| v.boolean_value(scope)) {
+                if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
+                    realm.in_flight.remove(&(req_url.clone(), mod_type));
+                }
                 let msg = v8_str(
                     scope,
                     &format!("Failed to fetch dynamically imported module: {req_url}"),
@@ -248,8 +255,12 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                 RequestedModuleType::JavaScript => !ct.trim().is_empty() && is_worker_js_mime(&ct),
                 RequestedModuleType::Json => !ct.trim().is_empty() && is_json_mime(&ct),
                 RequestedModuleType::Css => false,
+                RequestedModuleType::Text => true,
             };
             if !mime_ok {
+                if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
+                    realm.in_flight.remove(&(req_url.clone(), mod_type));
+                }
                 let msg = v8_str(
                     scope,
                     &format!("Failed to load module script: unsupported MIME type \"{ct}\"."),
@@ -290,6 +301,9 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                 .get_index(scope, 3)
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_else(|| req_url.clone());
+            if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
+                realm.in_flight.remove(&(req_url.clone(), mod_type));
+            }
             let code = args.get(0).to_rust_string_lossy(scope);
             match compile_and_register_module(
                 scope, &reg, realm_id, &req_url, &eff_url, mod_type, &code,
@@ -304,6 +318,27 @@ pub(super) unsafe extern "C" fn cb_worker_mod_step(info: *const FunctionCallback
                     scope.throw_exception(ex);
                 }
             }
+        }
+        3 => {
+            if let Ok(fbox) = Local::<v8::Array>::try_from(payload) {
+                let realm_id = fbox
+                    .get_index(scope, 0)
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0) as u64;
+                let req_url = fbox
+                    .get_index(scope, 1)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let mod_type = fbox
+                    .get_index(scope, 2)
+                    .and_then(|v| v.int32_value(scope))
+                    .map(mod_type_from_code)
+                    .unwrap_or(RequestedModuleType::JavaScript);
+                if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
+                    realm.in_flight.remove(&(req_url, mod_type));
+                }
+            }
+            scope.throw_exception(args.get(0));
         }
         10 => {
             let Ok(bctx) = Local::<v8::Array>::try_from(payload) else {

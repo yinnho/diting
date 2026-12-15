@@ -220,8 +220,9 @@ pub fn cascade_element(
         // Same inherited posture as text_align above: the element's own UA
         // declaration beats an inherited value, author rules below re-declare.
         style.word_spacing = style.word_spacing.or(parent.word_spacing);
-        // white-space inherits; the element's own declaration wins.
+        // white-space and text-transform inherit; the element's own declaration wins.
         style.white_space = style.white_space.or(parent.white_space);
+        style.text_transform = style.text_transform.or(parent.text_transform);
         // font-variant-caps inherits (small-caps synthesis flows down).
         style.font_variant_caps = style.font_variant_caps.or(parent.font_variant_caps);
         style.font_variant_alternates = style

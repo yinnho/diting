@@ -192,9 +192,12 @@ pub(crate) fn set_element_attr_native(
     } else {
         None
     };
-    if n_str == "open" {
-        let _ = call_global(scope, global, "__detailsAttr", &[this.into()]);
-    }
+    let details_had_open = if n_str == "open" {
+        call_method(scope, this, "hasAttribute", &[n_v.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+    } else {
+        false
+    };
     bump_mutation_epoch(scope, global);
     let Some(ops) = ops_obj(scope, global) else {
         return;
@@ -210,6 +213,16 @@ pub(crate) fn set_element_attr_native(
         return;
     };
     handle_attr_op_result(scope, global, this, ar_v, true);
+    if n_str == "open" || n_str == "name" {
+        super::dom_shims_d1d::on_details_attr_changed(
+            scope,
+            global,
+            this,
+            &n_str,
+            details_had_open,
+            true,
+        );
+    }
     if let Some(prev) = popover_prev {
         popover_type_maybe_changed(scope, global, this, prev);
     }
@@ -382,9 +395,12 @@ pub(crate) fn remove_element_attr_native(
     } else {
         None
     };
-    if n_str == "open" {
-        let _ = call_global(scope, global, "__detailsAttr", &[this.into()]);
-    }
+    let details_had_open = if n_str == "open" {
+        call_method(scope, this, "hasAttribute", &[n_v.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+    } else {
+        false
+    };
     let had_on_attr = if n_str.starts_with("on") {
         call_method(scope, this, "getAttribute", &[n_v.into()]).is_some_and(|v| !v.is_null())
     } else {
@@ -406,6 +422,16 @@ pub(crate) fn remove_element_attr_native(
         return;
     };
     handle_attr_op_result(scope, global, this, ar_v, true);
+    if n_str == "open" {
+        super::dom_shims_d1d::on_details_attr_changed(
+            scope,
+            global,
+            this,
+            "open",
+            details_had_open,
+            false,
+        );
+    }
     if let Some(prev) = popover_prev {
         popover_type_maybe_changed(scope, global, this, prev);
     }

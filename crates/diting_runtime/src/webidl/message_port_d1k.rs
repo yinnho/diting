@@ -165,8 +165,7 @@ pub(super) fn mint_transferred_port<'s>(
     let deliver = old_rec
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let mp_ctor = get_prop(scope, global, "MessagePort")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let mp_ctor = super::clone_helpers_d1h::sc_intrinsic_fn(scope, global, "MessagePort")?;
     mp_ctor.new_instance(scope, &[mint, deliver])
 }
 

@@ -862,7 +862,27 @@ unsafe extern "C" fn cb_image_bitmap_ctor(info: *const FunctionCallbackInfo) {
     rv.set(this.into());
 }
 
-unsafe extern "C" fn cb_ib_close(_info: *const FunctionCallbackInfo) {}
+unsafe extern "C" fn cb_ib_close(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    super::v8_util::set_priv_bool(
+        scope,
+        this,
+        super::clone_helpers_d1h::PRIV_IB_DETACHED,
+        true,
+    );
+    if let Some(slot) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let z = v8::Integer::new(scope, 0);
+        set_prop(scope, slot, "width", z.into());
+        set_prop(scope, slot, "height", z.into());
+    }
+}
 
 fn ib_reject_with(
     scope: &mut v8::PinScope<'_, '_>,

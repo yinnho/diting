@@ -7,7 +7,8 @@
 
 use super::broadcast_channel_d1d::{
     cb_bc_close, cb_bc_ctor, cb_bc_deliver, cb_bc_fire, cb_bc_post_message, cb_ro_ctor,
-    cb_ro_disconnect, cb_ro_fire_for, cb_ro_microtask, cb_ro_observe, cb_ro_timer, cb_ro_unobserve,
+    cb_ro_disconnect, cb_ro_fire_for, cb_ro_microtask, cb_ro_mo_cb, cb_ro_observe, cb_ro_timer,
+    cb_ro_unobserve, cb_roe_get, cb_roe_illegal_ctor, cb_ros_get, cb_ros_illegal_ctor,
 };
 pub use super::broadcast_channel_d1d::{install_broadcastchannel, install_resize_observer};
 use super::convert::{throw_dom_exception, throw_type_error};
@@ -20,7 +21,7 @@ use v8::{
     FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
 };
 
-pub(crate) fn async_shims_d1d_external_refs() -> [RawCb; 21] {
+pub(crate) fn async_shims_d1d_external_refs() -> [RawCb; 26] {
     [
         cb_probe_inflight_fetches,
         cb_arm_fetch_probe,
@@ -43,6 +44,11 @@ pub(crate) fn async_shims_d1d_external_refs() -> [RawCb; 21] {
         cb_bc_deliver,
         cb_bc_fire,
         cb_bc_close,
+        cb_roe_illegal_ctor,
+        cb_roe_get,
+        cb_ros_illegal_ctor,
+        cb_ros_get,
+        cb_ro_mo_cb,
     ]
 }
 

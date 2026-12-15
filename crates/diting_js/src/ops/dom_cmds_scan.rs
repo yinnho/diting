@@ -679,3 +679,12 @@ pub(super) fn op_scan_subtree(
         )
     })))
 }
+
+/// Returns `true` if the active document's `DomTree` was parsed in quirks mode
+/// (used by `document.compatMode` and CSSOM View `document.scrollingElement`).
+#[diting_op]
+pub(super) fn op_document_is_quirks(state: &OpState) -> bool {
+    let gs = state.borrow::<SharedState>().clone();
+    let gs = gs.borrow();
+    gs.dom.as_ref().is_some_and(|d| d.is_quirks())
+}

@@ -138,3 +138,9 @@ mod wpt_phase5;
 
 #[cfg(test)]
 mod wpt_phase6;
+
+#[cfg(test)]
+mod wpt_phase7a_html;
+
+#[cfg(test)]
+mod wpt_phase7b_cssom_obs;

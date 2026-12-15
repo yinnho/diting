@@ -17,26 +17,59 @@ use super::JsState;
 #[derive(Clone, Default)]
 struct ItState {
     hidden: bool,
-    pre: bool,
+    preserve_newlines: bool,
+    preserve_spaces: bool,
     tt: Option<String>,
 }
 
 struct Piece {
     s: String,
-    pre: bool,
+    pre_spaces: bool,
+    pre_nl: bool,
     sep: bool,
+}
+
+fn strip_trailing_collapsible_spaces(out: &mut Vec<Piece>) {
+    while let Some(last) = out.last_mut() {
+        if last.sep || last.pre_spaces || last.pre_nl {
+            break;
+        }
+        while matches!(last.s.chars().last(), Some(' ' | '\t')) {
+            last.s.pop();
+        }
+        if last.s.is_empty() {
+            out.pop();
+            continue;
+        }
+        break;
+    }
+}
+
+/// Unconditional required line break for `<br>`: strips only preceding
+/// collapsible spaces/tabs and NEVER collapses with adjacent `<br>` or `\n`.
+fn push_br(out: &mut Vec<Piece>) {
+    strip_trailing_collapsible_spaces(out);
+    out.push(Piece {
+        s: "\n".to_string(),
+        pre_spaces: false,
+        pre_nl: true,
+        sep: false,
+    });
 }
 
 fn push_sep(out: &mut Vec<Piece>, sep: char) {
     while let Some(last) = out.last_mut() {
-        if last.s.ends_with('\n') {
-            return;
+        if last.sep {
+            if last.s.ends_with('\n') {
+                return;
+            }
+            if sep == '\n' {
+                out.pop();
+                continue;
+            }
+            break;
         }
-        if last.sep && sep == '\n' {
-            out.pop();
-            continue;
-        }
-        if !last.sep && !last.pre {
+        if !last.pre_spaces && !last.pre_nl {
             while matches!(last.s.chars().last(), Some(' ' | '\t')) {
                 last.s.pop();
             }
@@ -50,9 +83,56 @@ fn push_sep(out: &mut Vec<Piece>, sep: char) {
     if !out.is_empty() {
         out.push(Piece {
             s: sep.to_string(),
-            pre: false,
+            pre_spaces: false,
+            pre_nl: false,
             sep: true,
         });
+    }
+}
+
+fn normalize_newlines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn collapse_inline_spaces_only(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending = false;
+    for c in s.chars() {
+        if matches!(c, ' ' | '\t' | '\x0c') {
+            pending = true;
+        } else {
+            if pending {
+                out.push(' ');
+                pending = false;
+            }
+            out.push(c);
+        }
+    }
+    if pending {
+        out.push(' ');
+    }
+    out
+}
+
+fn apply_ws_flags(st: &mut ItState, tag: &str, ws: &str) {
+    if !ws.is_empty() {
+        st.preserve_newlines = matches!(ws, "pre" | "pre-wrap" | "pre-line" | "break-spaces");
+        st.preserve_spaces = matches!(ws, "pre" | "pre-wrap" | "break-spaces");
+    } else if matches!(tag, "pre" | "textarea" | "listing") {
+        st.preserve_newlines = true;
+        st.preserve_spaces = true;
     }
 }
 
@@ -198,25 +278,70 @@ fn collect(
             return;
         }
         let transformed = apply_transform(&raw, st.tt.as_deref());
-        if st.pre {
+        if st.preserve_newlines && st.preserve_spaces {
+            let norm = normalize_newlines(&transformed);
+            let has_nl = norm.contains('\n');
             out.push(Piece {
-                s: transformed,
-                pre: true,
+                s: norm,
+                pre_spaces: true,
+                pre_nl: has_nl,
                 sep: false,
             });
+            return;
+        }
+        if st.preserve_newlines {
+            // `white-space: pre-line`: preserve `\n` (after CRLF/CR normalization),
+            // collapse runs of spaces/tabs to `' '`, and strip collapsible spaces
+            // adjacent to preserved `\n`.
+            let norm = normalize_newlines(&transformed);
+            let mut parts = norm.split('\n').peekable();
+            while let Some(seg) = parts.next() {
+                let mut s = collapse_inline_spaces_only(seg);
+                let ends_nl = out.last().is_some_and(|last| last.s.ends_with('\n'));
+                let ends_sp = out
+                    .last()
+                    .is_some_and(|last| !last.pre_spaces && !last.sep && last.s.ends_with(' '));
+                if ends_nl || ends_sp {
+                    s = s.trim_start_matches(' ').to_string();
+                }
+                if parts.peek().is_some() {
+                    s = s.trim_end_matches(' ').to_string();
+                }
+                if !s.is_empty() {
+                    out.push(Piece {
+                        s,
+                        pre_spaces: false,
+                        pre_nl: false,
+                        sep: false,
+                    });
+                }
+                if parts.peek().is_some() {
+                    strip_trailing_collapsible_spaces(out);
+                    out.push(Piece {
+                        s: "\n".to_string(),
+                        pre_spaces: false,
+                        pre_nl: true,
+                        sep: false,
+                    });
+                }
+            }
             return;
         }
         let mut s = collapse_space(&transformed);
         if s.is_empty() {
             return;
         }
-        if out.last().is_some_and(|last| last.s.ends_with('\n')) {
+        let strip_lead = out.last().is_some_and(|last| {
+            last.s.ends_with('\n') || (!last.pre_spaces && !last.sep && last.s.ends_with(' '))
+        });
+        if strip_lead {
             s = s.trim_start_matches(' ').to_string();
         }
         if !s.is_empty() {
             out.push(Piece {
                 s,
-                pre: false,
+                pre_spaces: false,
+                pre_nl: false,
                 sep: false,
             });
         }
@@ -226,7 +351,9 @@ fn collect(
         return;
     }
     if tag == "br" {
-        push_sep(out, '\n');
+        if !st.hidden {
+            push_br(out);
+        }
         return;
     }
 
@@ -287,12 +414,7 @@ fn collect(
     } else if vis_declared && visibility == "visible" {
         st.hidden = false;
     }
-    if matches!(tag.as_str(), "pre" | "textarea" | "listing")
-        || ws.starts_with("pre")
-        || ws == "break-spaces"
-    {
-        st.pre = true;
-    }
+    apply_ws_flags(st, &tag, &ws);
     if let Some(tt) = tt.filter(|v| v != "none" || prev.tt.is_some()) {
         st.tt = Some(tt);
     }
@@ -414,12 +536,7 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
             .unwrap_or_default();
     }
     st.tt = tt;
-    if matches!(tag.as_str(), "pre" | "textarea" | "listing")
-        || ws.starts_with("pre")
-        || ws == "break-spaces"
-    {
-        st.pre = true;
-    }
+    apply_ws_flags(&mut st, &tag, &ws);
 
     let mut out = Vec::new();
     let root_kids = if tag == "slot" {
@@ -441,18 +558,44 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
         }
         collect(dom, styles, child, &mut out, &mut st, 0, &mut visited);
     }
+    // Strip leading/trailing collapsible separators and collapsible spaces/tabs,
+    // without removing required `<br>` breaks or preserved newlines (`pre_nl`).
+    while let Some(first) = out.first_mut() {
+        if first.sep {
+            out.remove(0);
+            continue;
+        }
+        if !first.pre_spaces && !first.pre_nl {
+            let trimmed = first.s.trim_start_matches([' ', '\t']).to_string();
+            if trimmed.is_empty() {
+                out.remove(0);
+                continue;
+            }
+            first.s = trimmed;
+        }
+        break;
+    }
+    while let Some(last) = out.last_mut() {
+        if last.sep {
+            out.pop();
+            continue;
+        }
+        if !last.pre_spaces && !last.pre_nl {
+            let trimmed = last.s.trim_end_matches([' ', '\t']).to_string();
+            if trimmed.is_empty() {
+                out.pop();
+                continue;
+            }
+            last.s = trimmed;
+        }
+        break;
+    }
     if out.is_empty() {
         return Some(String::new());
     }
     let mut s = String::new();
     for piece in &out {
         s.push_str(&piece.s);
-    }
-    if !out[0].pre {
-        s = s.trim_start_matches([' ', '\t', '\r', '\n']).to_string();
-    }
-    if !out[out.len() - 1].pre {
-        s = s.trim_end_matches([' ', '\t', '\r', '\n']).to_string();
     }
     Some(s)
 }

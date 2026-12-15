@@ -1053,7 +1053,12 @@ async fn element_staged_members_match_chrome_truth() {
 /// match Chrome 157, so the list is empty.
 #[tokio::test(flavor = "current_thread")]
 async fn htmlreflect_members_match_chrome_truth() {
-    const KNOWN_FP: &[&str] = &[];
+    // Intentional WHATWG HTML + Fetch spec compliance (WPT reflection-metadata.html):
+    // `HTMLLinkElement.as` accepts the full Fetch destination list (audio, video,
+    // document, embed, manifest, object, report, worker, xslt, etc.), whereas
+    // Chrome 157 only reflects 6 preload destinations (`fetch`, `font`, `image`,
+    // `script`, `style`, `track`).
+    const KNOWN_FP: &[&str] = &["HTMLLinkElement.as"];
     // Empty (2026-11-04): every previously-missing experimental name —
     // interestForElement, the iframe ad/privacy cluster, form/select/
     // template collections — now installs with Chrome's fingerprint.
@@ -1762,6 +1767,10 @@ async fn element_prototype_members_match_chrome_truth() {
         "closest",
         "computedStyleMap",
         "constructor",
+        // CSSOM View GeometryUtils mixin (implemented ahead of Chrome 157 default flags for WPT)
+        "convertPointFromNode",
+        "convertQuadFromNode",
+        "convertRectFromNode",
         "currentCSSZoom",
         "customElementRegistry",
         "elementTiming",
@@ -1773,6 +1782,7 @@ async fn element_prototype_members_match_chrome_truth() {
         "getAttributeNode",
         "getAttributeNodeNS",
         "getBoundingClientRect",
+        "getBoxQuads",
         "getClientRects",
         "getElementsByClassName",
         "getElementsByTagName",

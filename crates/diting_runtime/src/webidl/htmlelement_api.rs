@@ -814,24 +814,109 @@ pub(super) unsafe extern "C" fn cb_ht_set(info: *const FunctionCallbackInfo) {
                 );
                 return;
             };
-            let text: Local<v8::Value> = if v.is_undefined() {
-                v8::String::new(scope, "undefined").unwrap().into()
+            let raw_s = if v.is_undefined() {
+                "undefined".to_string()
             } else if v.is_null() {
-                v8::String::empty(scope).into()
+                String::new()
             } else {
                 let Some(s) = v.to_string(scope) else {
                     return;
                 };
-                s.into()
+                s.to_rust_string_lossy(scope)
             };
             let global = scope.get_current_context().global(scope);
+            let odk = v8::String::new(scope, "ownerDocument").unwrap();
             let dk = v8::String::new(scope, "document").unwrap();
-            if let Some(doc) = global
-                .get(scope, dk.into())
+            let doc = el
+                .get(scope, odk.into())
                 .and_then(|d| Local::<v8::Object>::try_from(d).ok())
-            {
-                if let Some(tn) = call_m(scope, doc, "createTextNode", &[text]) {
-                    let _ = call_m(scope, parent, "replaceChild", &[tn, el.into()]);
+                .or_else(|| {
+                    global
+                        .get(scope, dk.into())
+                        .and_then(|d| Local::<v8::Object>::try_from(d).ok())
+                });
+            let Some(doc) = doc else {
+                return;
+            };
+            let nsk = v8::String::new(scope, "nextSibling").unwrap();
+            let psk = v8::String::new(scope, "previousSibling").unwrap();
+            let next_sib = el
+                .get(scope, nsk.into())
+                .and_then(|n| Local::<v8::Object>::try_from(n).ok());
+            let prev_sib = el
+                .get(scope, psk.into())
+                .and_then(|n| Local::<v8::Object>::try_from(n).ok());
+            let Some(frag) =
+                super::inner_text_d1i::build_rendered_text_fragment(scope, doc, &raw_s)
+            else {
+                return;
+            };
+            // HTML §8.1.4.2 outerText: if fragment has no children, append an empty Text node.
+            let fck = v8::String::new(scope, "firstChild").unwrap();
+            let has_child = frag
+                .get(scope, fck.into())
+                .is_some_and(|c| !c.is_null_or_undefined());
+            if !has_child {
+                let emp: Local<v8::Value> = v8::String::empty(scope).into();
+                if let Some(tn) = call_m(scope, doc, "createTextNode", &[emp]) {
+                    let _ = call_m(scope, frag, "appendChild", &[tn]);
+                }
+            }
+            let _ = call_m(scope, parent, "replaceChild", &[frag.into(), el.into()]);
+            // Merge adjacent Text nodes immediately before `next_sib` and after `prev_sib`.
+            let ntk = v8::String::new(scope, "nodeType").unwrap();
+            let datak = v8::String::new(scope, "data").unwrap();
+            let lck = v8::String::new(scope, "lastChild").unwrap();
+            let is_text = |sc: &mut v8::PinScope<'_, '_>, o: Local<v8::Object>| {
+                o.get(sc, ntk.into()).and_then(|x| x.int32_value(sc)) == Some(3)
+            };
+            if let Some(nxt) = next_sib {
+                if is_text(scope, nxt) {
+                    let node_before = nxt
+                        .get(scope, psk.into())
+                        .and_then(|n| Local::<v8::Object>::try_from(n).ok())
+                        .or_else(|| {
+                            parent
+                                .get(scope, lck.into())
+                                .and_then(|n| Local::<v8::Object>::try_from(n).ok())
+                        });
+                    if let Some(nb) = node_before {
+                        if !nb.strict_equals(nxt.into()) && is_text(scope, nb) {
+                            let d1 = nb
+                                .get(scope, datak.into())
+                                .map(|x| x.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            let d2 = nxt
+                                .get(scope, datak.into())
+                                .map(|x| x.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            let joined = v8::String::new(scope, &format!("{d1}{d2}")).unwrap();
+                            let _ = nb.set(scope, datak.into(), joined.into());
+                            let _ = call_m(scope, parent, "removeChild", &[nxt.into()]);
+                        }
+                    }
+                }
+            }
+            if let Some(prv) = prev_sib {
+                if is_text(scope, prv) {
+                    let node_after = prv
+                        .get(scope, nsk.into())
+                        .and_then(|n| Local::<v8::Object>::try_from(n).ok());
+                    if let Some(na) = node_after {
+                        if !na.strict_equals(prv.into()) && is_text(scope, na) {
+                            let d1 = prv
+                                .get(scope, datak.into())
+                                .map(|x| x.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            let d2 = na
+                                .get(scope, datak.into())
+                                .map(|x| x.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            let joined = v8::String::new(scope, &format!("{d1}{d2}")).unwrap();
+                            let _ = prv.set(scope, datak.into(), joined.into());
+                            let _ = call_m(scope, parent, "removeChild", &[na.into()]);
+                        }
+                    }
                 }
             }
         }

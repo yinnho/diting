@@ -81,43 +81,50 @@ fn numeric(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Bearer names of one element under each registry, per the truth table.
-fn bearer_names(tag: &str, id: &str, name: &str) -> (Vec<String>, Vec<String>) {
+/// Bearer names of one element under each registry, per HTML §7.3.3.1 (Window)
+/// and HTML §3.1.2 (Document).
+fn bearer_names(is_html: bool, tag: &str, id: &str, name: &str) -> (Vec<String>, Vec<String>) {
     let mut win = Vec::new();
     let mut doc = Vec::new();
     if !id.is_empty() && !numeric(id) {
         win.push(id.to_string());
     }
-    if !name.is_empty() && !numeric(name) {
+    if is_html && !name.is_empty() && !numeric(name) {
         if WINDOW_NAME_TAGS.contains(&tag) {
             win.push(name.to_string());
         }
         if DOCUMENT_NAME_TAGS.contains(&tag) {
             doc.push(name.to_string());
-            // Document-side id rule (HTML supported-property-names item 2,
-            // probed 2026-11-05 for issue #16): the id registers on the
-            // document ONLY alongside a name — an id alone never does.
-            if !id.is_empty() && id != name && !numeric(id) {
-                doc.push(id.to_string());
-            }
+        }
+    }
+    // HTML §3.1.2 Document named properties:
+    // - HTML `object` exposes its non-empty `id` even without `name`.
+    // - HTML `img` exposes its non-empty `id` ONLY when it also has a non-empty `name`.
+    if is_html && !id.is_empty() && !numeric(id) {
+        let doc_id_eligible = tag == "object" || (tag == "img" && !name.is_empty());
+        if doc_id_eligible && !doc.iter().any(|existing| existing == id) {
+            doc.push(id.to_string());
         }
     }
     (win, doc)
 }
 
-fn element_id_name(node: &diting_dom::tree::Node) -> Option<(String, String, String)> {
+fn element_id_name(node: &diting_dom::tree::Node) -> Option<(bool, String, String, String)> {
     if let NodeData::Element { name, attrs, .. } = &node.data {
+        let is_html = name.ns == diting_html5ever::ns!(html);
         let tag = name.local.as_str().to_string();
         let mut id = String::new();
         let mut nm = String::new();
         for a in attrs.iter() {
-            match a.name.local.as_str() {
-                "id" => id = a.value.to_string(),
-                "name" => nm = a.value.to_string(),
-                _ => {}
+            if a.name.ns == diting_html5ever::ns!() {
+                match a.name.local.as_str() {
+                    "id" => id = a.value.to_string(),
+                    "name" => nm = a.value.to_string(),
+                    _ => {}
+                }
             }
         }
-        Some((tag, id, nm))
+        Some((is_html, tag, id, nm))
     } else {
         None
     }
@@ -176,10 +183,10 @@ impl NamedRegistry {
         let Some(node) = dom.get_node(nid) else {
             return delta;
         };
-        let Some((tag, id, nm)) = element_id_name(&node) else {
+        let Some((is_html, tag, id, nm)) = element_id_name(&node) else {
             return delta;
         };
-        let (win, doc) = bearer_names(&tag, &id, &nm);
+        let (win, doc) = bearer_names(is_html, &tag, &id, &nm);
         if win.is_empty() && doc.is_empty() {
             return delta;
         }
@@ -296,9 +303,10 @@ impl NamedRegistry {
             .iter()
             .filter_map(|nid| {
                 let node = dom.get_node(*nid)?;
-                let (tag, id, nm) = element_id_name(&node)?;
-                let _ = tag;
-                let via = if id == name {
+                let (is_html, tag, id, nm) = element_id_name(&node)?;
+                let via = if is_html && nm == name && DOCUMENT_NAME_TAGS.contains(&tag.as_str()) {
+                    "name"
+                } else if id == name {
                     "id"
                 } else if nm == name {
                     "name"

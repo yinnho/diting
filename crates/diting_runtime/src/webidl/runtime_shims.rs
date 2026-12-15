@@ -500,11 +500,13 @@ unsafe extern "C" fn cb_atob(info: *const FunctionCallbackInfo) {
         }
         clean.push(cp as u8);
     }
-    if clean.ends_with(b"=") {
-        clean.pop();
-    }
-    if clean.ends_with(b"=") {
-        clean.pop();
+    if clean.len().is_multiple_of(4) {
+        if clean.ends_with(b"=") {
+            clean.pop();
+        }
+        if clean.ends_with(b"=") {
+            clean.pop();
+        }
     }
     if clean.contains(&b'=') || clean.len() % 4 == 1 {
         bad(scope);

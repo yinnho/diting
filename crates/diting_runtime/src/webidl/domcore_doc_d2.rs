@@ -204,6 +204,170 @@ fn doc_content_type_str(
     "text/html".to_string()
 }
 
+const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+fn elem_ns_and_local(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> (Option<String>, String) {
+    let raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+    let ns = get_prop(scope, raw, "namespaceURI")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    let ln = get_prop(scope, raw, "localName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    (ns, ln)
+}
+
+fn find_direct_child_elem<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    want_ns: &str,
+    want_locals: &[&str],
+) -> Option<Local<'s, v8::Object>> {
+    for child in super::live_collections::live_children_of(scope, global, parent) {
+        let Ok(el) = Local::<v8::Object>::try_from(child) else {
+            continue;
+        };
+        if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+            continue;
+        }
+        let (ns, ln) = elem_ns_and_local(scope, el);
+        if ns.as_deref() == Some(want_ns) && want_locals.iter().any(|&w| w == ln) {
+            return Some(el);
+        }
+    }
+    None
+}
+
+fn find_doc_title_elem<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(de) =
+        get_prop(scope, doc, "documentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let (ns, ln) = elem_ns_and_local(scope, de);
+        if ns.as_deref() == Some(SVG_NS) && ln == "svg" {
+            return find_direct_child_elem(scope, global, de, SVG_NS, &["title"]);
+        }
+    }
+    let elems =
+        super::live_collections::collect_descendant_elements_sel(scope, global, doc, "title");
+    for el in elems {
+        let (ns, ln) = elem_ns_and_local(scope, el);
+        if ns.as_deref() == Some(HTML_NS) && ln == "title" {
+            return Some(el);
+        }
+    }
+    None
+}
+
+fn strip_and_collapse_ascii_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for ch in s.chars() {
+        if matches!(ch, '\t' | '\n' | '\u{000C}' | '\r' | ' ') {
+            if !out.is_empty() {
+                in_ws = true;
+            }
+        } else {
+            if in_ws {
+                out.push(' ');
+                in_ws = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn child_text_nodes_data(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> String {
+    let mut raw = String::new();
+    for ch in super::live_collections::live_children_of(scope, global, el) {
+        let Ok(co) = Local::<v8::Object>::try_from(ch) else {
+            continue;
+        };
+        if get_prop(scope, co, "nodeType").and_then(|v| v.int32_value(scope)) == Some(3) {
+            if let Some(dv) = get_prop(scope, co, "data")
+                .or_else(|| get_prop(scope, co, "nodeValue"))
+                .filter(|v| v.is_string())
+            {
+                raw.push_str(&dv.to_rust_string_lossy(scope));
+            }
+        }
+    }
+    strip_and_collapse_ascii_ws(&raw)
+}
+
+fn computed_style_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    prop: &str,
+) -> String {
+    if let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(v) = get_prop(scope, cs, prop).filter(|v| v.is_string()) {
+            let s = v.to_rust_string_lossy(scope);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    get_prop(scope, el, "style")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|st| {
+            get_prop(scope, st, prop)
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .or_else(|| {
+                    if prop == "overflowX" || prop == "overflowY" {
+                        get_prop(scope, st, "overflow").filter(|v| v.is_string())
+                    } else {
+                        None
+                    }
+                })
+        })
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
+fn is_body_potentially_scrollable(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+    body: Local<'_, v8::Object>,
+) -> bool {
+    let rd = computed_style_prop(scope, global, root, "display");
+    let bd = computed_style_prop(scope, global, body, "display");
+    if rd.eq_ignore_ascii_case("none") || bd.eq_ignore_ascii_case("none") {
+        return false;
+    }
+    let rx = computed_style_prop(scope, global, root, "overflowX");
+    let ry = computed_style_prop(scope, global, root, "overflowY");
+    let root_non_visible = (!rx.is_empty() && !rx.eq_ignore_ascii_case("visible"))
+        || (!ry.is_empty() && !ry.eq_ignore_ascii_case("visible"));
+    if !root_non_visible {
+        return false;
+    }
+    let bx = computed_style_prop(scope, global, body, "overflowX");
+    let by = computed_style_prop(scope, global, body, "overflowY");
+    let is_scroll = |v: &str| {
+        !v.is_empty() && !v.eq_ignore_ascii_case("visible") && !v.eq_ignore_ascii_case("clip")
+    };
+    is_scroll(&bx) || is_scroll(&by)
+}
+
 // Getters on Document.prototype dispatched by Smi code:
 // 0=documentElement, 1=children, 2=firstElementChild, 3=lastElementChild,
 // 4=childElementCount, 5=head, 6=body, 7=doctype, 8=title, 9=URL, 10=documentURI,
@@ -279,19 +443,36 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set(v8::Integer::new(scope, n).into());
         }
         5 => {
-            let hk = v8_str(scope, "head");
-            if let Some(v) = call_method(scope, this, "querySelector", &[hk.into()]) {
-                rv.set(v);
+            if let Some(de) = get_prop(scope, this, "documentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let (ns, ln) = elem_ns_and_local(scope, de);
+                if ns.as_deref() == Some(HTML_NS) && ln == "html" {
+                    if let Some(h) = find_direct_child_elem(scope, global, de, HTML_NS, &["head"]) {
+                        rv.set(h.into());
+                        return;
+                    }
+                }
             }
+            rv.set_null();
         }
         6 => {
             if is_detached {
-                let ct = doc_content_type_str(scope, global, this);
-                if ct == "text/html" || ct == "application/xhtml+xml" {
-                    let bk = v8_str(scope, "body, frameset");
-                    if let Some(v) = call_method(scope, this, "querySelector", &[bk.into()]) {
-                        rv.set(v);
-                        return;
+                if let Some(de) = get_prop(scope, this, "documentElement")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let (ns, ln) = elem_ns_and_local(scope, de);
+                    if ns.as_deref() == Some(HTML_NS) && ln == "html" {
+                        if let Some(b) = find_direct_child_elem(
+                            scope,
+                            global,
+                            de,
+                            HTML_NS,
+                            &["body", "frameset"],
+                        ) {
+                            rv.set(b.into());
+                            return;
+                        }
                     }
                 }
                 rv.set_null();
@@ -329,21 +510,12 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set_null();
         }
         8 => {
-            if is_detached {
-                let tk = v8_str(scope, "title");
-                let t = call_method(scope, this, "querySelector", &[tk.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|el| get_prop(scope, el, "textContent"))
-                    .filter(|v| v.is_string())
-                    .unwrap_or_else(|| v8_str(scope, "").into());
-                rv.set(t);
-                return;
+            if let Some(tel) = find_doc_title_elem(scope, global, this) {
+                let norm = child_text_nodes_data(scope, global, tel);
+                rv.set(v8_str(scope, &norm).into());
+            } else {
+                rv.set(v8_str(scope, "").into());
             }
-            let cmd = v8_str(scope, "document_title");
-            let v = call_global(scope, global, "_domParse", &[cmd.into()])
-                .filter(|x| !x.is_null_or_undefined())
-                .unwrap_or_else(|| v8_str(scope, "").into());
-            rv.set(v);
         }
         9 => {
             if is_detached {
@@ -416,7 +588,19 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
         15 => rv.set(v8::Integer::new(scope, 9).into()),
         16 => rv.set(v8_str(scope, "#document").into()),
         17 => rv.set_null(),
-        18 => rv.set(v8_str(scope, "CSS1Compat").into()),
+        18 => {
+            if is_detached {
+                let cm = get_prop(scope, this, "_compatMode")
+                    .filter(|v| v.is_string())
+                    .unwrap_or_else(|| v8_str(scope, "CSS1Compat").into());
+                rv.set(cm);
+                return;
+            }
+            let quirks = ops_obj(scope, global)
+                .and_then(|ops| call_method(scope, ops, "op_document_is_quirks", &[]))
+                .is_some_and(|v| v.boolean_value(scope));
+            rv.set(v8_str(scope, if quirks { "BackCompat" } else { "CSS1Compat" }).into());
+        }
         19 => {
             if nid_val(scope, this).is_null_or_undefined() {
                 rv.set(v8_str(scope, "UTF-8").into());
@@ -487,8 +671,36 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set(ae);
         }
         26 => {
-            if let Some(de) = get_prop(scope, this, "documentElement") {
-                rv.set(de);
+            let is_quirks = get_prop(scope, this, "compatMode")
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat");
+            let de_opt = get_prop(scope, this, "documentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if is_quirks {
+                let Some(root) = de_opt else {
+                    rv.set_null();
+                    return;
+                };
+                let (rns, rln) = elem_ns_and_local(scope, root);
+                if rns.as_deref() != Some(HTML_NS) || rln != "html" {
+                    rv.set_null();
+                    return;
+                }
+                let Some(body) = find_direct_child_elem(scope, global, root, HTML_NS, &["body"])
+                else {
+                    rv.set_null();
+                    return;
+                };
+                if is_body_potentially_scrollable(scope, global, root, body) {
+                    rv.set_null();
+                } else {
+                    rv.set(body.into());
+                }
+                return;
+            }
+            if let Some(de) = de_opt {
+                rv.set(de.into());
+            } else {
+                rv.set_null();
             }
         }
         27 => {
@@ -520,17 +732,16 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             }
         }
         29..=32 => {
-            let sel_s = match args.data().int32_value(scope).unwrap_or(29) {
-                29 => "form",
-                30 => "img",
-                31 => "a[href], area[href]",
-                _ => "script",
+            let kind = match args.data().int32_value(scope).unwrap_or(29) {
+                29 => "docForms",
+                30 => "docImages",
+                31 => "docLinks",
+                _ => "docScripts",
             };
-            let sel = v8_str(scope, sel_s);
-            if let Some(nl) = call_method(scope, this, "querySelectorAll", &[sel.into()]) {
-                if let Some(col) = call_global(scope, global, "__diting_mkCollection", &[nl]) {
-                    rv.set(col);
-                }
+            if let Some(col) =
+                super::live_collections::get_or_create_doc_collection(scope, global, this, kind)
+            {
+                rv.set(col);
             }
         }
         _ => {
@@ -561,26 +772,47 @@ pub(super) unsafe extern "C" fn cb_doc_set(info: *const FunctionCallbackInfo) {
             let Some(vs) = val.to_string(scope) else {
                 return;
             };
-            if dom_checked(scope, global, "set_document_title", vs.into(), None).is_none() {
-                return;
-            }
-            let Some(head) =
-                get_prop(scope, this, "head").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
+            let is_detached =
+                get_prop(scope, this, "_detachedDoc").is_some_and(|v| v.boolean_value(scope));
+            let de_opt = get_prop(scope, this, "documentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let is_svg_root = de_opt.is_some_and(|de| {
+                let (ns, ln) = elem_ns_and_local(scope, de);
+                ns.as_deref() == Some(SVG_NS) && ln == "svg"
+            });
             let tk = v8_str(scope, "title");
-            let tel_opt = call_method(scope, head, "querySelector", &[tk.into()])
-                .filter(|v| v.boolean_value(scope))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .or_else(|| {
-                    let el = call_method(scope, this, "createElement", &[tk.into()])
+            if is_svg_root {
+                let de = de_opt.unwrap();
+                let tel_opt = find_direct_child_elem(scope, global, de, SVG_NS, &["title"])
+                    .or_else(|| {
+                        let ns_v = v8_str(scope, SVG_NS);
+                        let el =
+                            call_method(scope, this, "createElementNS", &[ns_v.into(), tk.into()])
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                        let first = get_prop(scope, de, "firstChild")
+                            .unwrap_or_else(|| v8::null(scope).into());
+                        let _ = call_method(scope, de, "insertBefore", &[el.into(), first]);
+                        Some(el)
+                    });
+                if let Some(tel) = tel_opt {
+                    set_prop(scope, tel, "textContent", vs.into());
+                }
+            } else {
+                let tel_opt = find_doc_title_elem(scope, global, this).or_else(|| {
+                    let head = get_prop(scope, this, "head")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                    let ns_v = v8_str(scope, HTML_NS);
+                    let el = call_method(scope, this, "createElementNS", &[ns_v.into(), tk.into()])
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
                     let _ = call_method(scope, head, "appendChild", &[el.into()]);
                     Some(el)
                 });
-            if let Some(tel) = tel_opt {
-                set_prop(scope, tel, "textContent", vs.into());
+                if let Some(tel) = tel_opt {
+                    set_prop(scope, tel, "textContent", vs.into());
+                }
+            }
+            if !is_detached {
+                let _ = dom_checked(scope, global, "set_document_title", vs.into(), None);
             }
         }
         1 => {
@@ -778,13 +1010,21 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
             }
         }
         _ => {
+            if args.length() < 1 {
+                throw_type_in_realm(
+                    scope,
+                    this,
+                    "Failed to execute 'getElementsByName' on 'Document': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
             let Some(ns) = args.get(0).to_string(scope) else {
                 return;
             };
-            let escaped = css_escape_attr_str(&ns.to_rust_string_lossy(scope));
-            let sel = v8_str(scope, &format!("[name=\"{escaped}\"]"));
-            if let Some(r) = call_method(scope, this, "querySelectorAll", &[sel.into()]) {
-                rv.set(r);
+            if let Some(nl) =
+                super::live_collections::make_live_elements_by_name(scope, global, this, ns)
+            {
+                rv.set(nl);
             }
         }
     }

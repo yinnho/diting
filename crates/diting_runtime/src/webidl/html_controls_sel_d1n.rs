@@ -309,6 +309,41 @@ pub(crate) fn sync_select_multiple_removed(
                 let _ = call_method(scope, op, "op_set_live_checked", &[nid, fl.into()]);
             }
         }
+    } else if sel.is_empty() {
+        let sk_sz = v8_str(scope, "size");
+        let disp_size = call_method(scope, el, "getAttribute", &[sk_sz.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .and_then(|s| {
+                let t = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
+                let t = t.strip_prefix('+').unwrap_or(t);
+                let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse::<u32>().ok().filter(|&n| n >= 1)
+            })
+            .unwrap_or(1);
+        if disp_size <= 1 {
+            let tr = v8::Boolean::new(scope, true);
+            let ops = ops_obj(scope, global);
+            for &o in &opts {
+                let is_dis = get_prop(scope, o, "disabled").is_some_and(|v| v.boolean_value(scope))
+                    || get_prop(scope, o, "parentElement")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .is_some_and(|p| {
+                            get_prop(scope, p, "localName")
+                                .is_some_and(|v| v.to_rust_string_lossy(scope) == "optgroup")
+                                && get_prop(scope, p, "disabled")
+                                    .is_some_and(|v| v.boolean_value(scope))
+                        });
+                if !is_dis {
+                    let sk = v8_str(scope, "_selected");
+                    let _ = call_global(scope, global, "__def", &[o.into(), sk.into(), tr.into()]);
+                    if let (Some(op), Some(nid)) = (ops, get_prop(scope, o, "_nid")) {
+                        let _ = call_method(scope, op, "op_set_live_checked", &[nid, tr.into()]);
+                    }
+                    break;
+                }
+            }
+        }
     }
     let _ = call_global(scope, global, "_mirrorSelectLabel", &[el.into()]);
 }
@@ -897,7 +932,13 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
                 rv.set(v8::null(scope).into());
                 return;
             }
-            let v = wm_get_u32(scope, global, "_ns_selectionStart", this).unwrap_or(0);
+            let len = get_prop(scope, this, "value")
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
+                .unwrap_or(0);
+            let v = wm_get_u32(scope, global, "_ns_selectionStart", this)
+                .unwrap_or(0)
+                .min(len);
             rv.set(v8::Integer::new_from_unsigned(scope, v).into());
         }
         1 => {
@@ -931,7 +972,13 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
                 rv.set(v8::null(scope).into());
                 return;
             }
-            let v = wm_get_u32(scope, global, "_ns_selectionEnd", this).unwrap_or(0);
+            let len = get_prop(scope, this, "value")
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
+                .unwrap_or(0);
+            let v = wm_get_u32(scope, global, "_ns_selectionEnd", this)
+                .unwrap_or(0)
+                .min(len);
             rv.set(v8::Integer::new_from_unsigned(scope, v).into());
         }
         3 => {
@@ -956,6 +1003,10 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
         }
         4 => {
+            if !is_text_entry(scope, global, this) {
+                rv.set(v8::null(scope).into());
+                return;
+            }
             if let Some(wm) = get_prop(scope, global, "_ns_selectionDir")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -969,6 +1020,10 @@ pub(super) unsafe extern "C" fn cb_text_sel_acc(info: *const FunctionCallbackInf
             rv.set(v8_str(scope, "none").into());
         }
         5 => {
+            if !is_text_entry(scope, global, this) {
+                throw_sel_type_err(scope, this, "selectionDirection");
+                return;
+            }
             let s = args.get(0).to_rust_string_lossy(scope);
             let dir = if s == "forward" || s == "backward" {
                 s.as_str()

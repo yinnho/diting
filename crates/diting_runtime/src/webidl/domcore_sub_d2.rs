@@ -586,6 +586,7 @@ fn set_sr_html_and_notify(
         }
     }
     super::bootstrap_d2::bump_mutation_epoch(scope, global);
+    super::dom_shims_d1d::on_details_inserted_subtree(scope, global, this, true);
 }
 
 unsafe extern "C" fn cb_sr_inner_html_set(info: *const FunctionCallbackInfo) {

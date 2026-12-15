@@ -536,8 +536,7 @@ async fn a_number_of_a_document_gone_names_nothing() {
         .run("DOM.describeNode", json!({ "objectId": document }), on)
         .await["node"];
     assert_eq!(node["childNodeCount"], 1);
-    // The engine's page says `CSS1Compat` for a document without a
-    // doctype — Chrome says `BackCompat`. The bridge answers what the page
-    // says; this flips when the engine learns quirks mode.
-    assert_eq!(node["compatibilityMode"], "NoQuirksMode");
+    // A document without a doctype is in quirks mode (`BackCompat` ->
+    // CDP `QuirksMode`), matching Chrome.
+    assert_eq!(node["compatibilityMode"], "QuirksMode");
 }

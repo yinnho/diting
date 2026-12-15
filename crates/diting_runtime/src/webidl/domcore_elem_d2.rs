@@ -509,6 +509,7 @@ pub(crate) fn set_element_html_native_with_cmd(
             &[cl.into(), nid, new_children.into(), old_children.into()],
         );
     }
+    super::dom_shims_d1d::on_details_inserted_subtree(scope, global, this, true);
 }
 
 unsafe extern "C" fn cb_el_inner_html_set(info: *const FunctionCallbackInfo) {
@@ -619,8 +620,21 @@ unsafe extern "C" fn cb_el_inner_text_get(info: *const FunctionCallbackInfo) {
                 .and_then(|v| Local::<v8::Set>::try_from(v).ok())
                 .and_then(|set| set.has(tc, ln_v))
                 .unwrap_or(false);
-            let is_pre = in_pre_tags || ws_s.starts_with("pre") || ws_s == "break-spaces";
-            set_bool(tc, st, "pre", is_pre);
+            let is_pre_nl = if !ws_s.is_empty() {
+                matches!(
+                    ws_s.as_str(),
+                    "pre" | "pre-wrap" | "pre-line" | "break-spaces"
+                )
+            } else {
+                in_pre_tags
+            };
+            let is_pre_sp = if !ws_s.is_empty() {
+                matches!(ws_s.as_str(), "pre" | "pre-wrap" | "break-spaces")
+            } else {
+                in_pre_tags
+            };
+            set_bool(tc, st, "pre", is_pre_sp);
+            set_bool(tc, st, "preNl", is_pre_nl);
             if let Some(tt) = tt0 {
                 set_prop(tc, st, "tt", tt);
             }
@@ -646,35 +660,55 @@ unsafe extern "C" fn cb_el_inner_text_get(info: *const FunctionCallbackInfo) {
             if olen == 0 {
                 return Some(v8_str(tc, "").into());
             }
-            let mut acc = String::new();
-            let mut first_pre = false;
-            let mut last_pre = false;
+            let mut pieces: Vec<(String, bool, bool, bool)> = Vec::with_capacity(olen as usize);
             for i in 0..olen {
                 if let Some(po) = out
                     .get_index(tc, i)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
                     let p_pre = get_prop(tc, po, "pre").is_some_and(|v| v.boolean_value(tc));
-                    if i == 0 {
-                        first_pre = p_pre;
-                    }
-                    if i + 1 == olen {
-                        last_pre = p_pre;
-                    }
+                    let p_nl = get_prop(tc, po, "preNl").is_some_and(|v| v.boolean_value(tc));
+                    let p_sep = get_prop(tc, po, "sep").is_some_and(|v| v.boolean_value(tc));
                     if let Some(ps) = get_prop(tc, po, "s").and_then(|v| v.to_string(tc)) {
-                        acc.push_str(&ps.to_rust_string_lossy(tc));
+                        pieces.push((ps.to_rust_string_lossy(tc), p_pre, p_nl, p_sep));
                     }
                 }
             }
-            let trim_chars = [' ', '\t', '\r', '\n'];
-            let mut slice: &str = &acc;
-            if !first_pre {
-                slice = slice.trim_start_matches(trim_chars);
+            while let Some(first) = pieces.first_mut() {
+                if first.3 {
+                    pieces.remove(0);
+                    continue;
+                }
+                if !first.1 && !first.2 {
+                    let t = first.0.trim_start_matches([' ', '\t']).to_string();
+                    if t.is_empty() {
+                        pieces.remove(0);
+                        continue;
+                    }
+                    first.0 = t;
+                }
+                break;
             }
-            if !last_pre {
-                slice = slice.trim_end_matches(trim_chars);
+            while let Some(last) = pieces.last_mut() {
+                if last.3 {
+                    pieces.pop();
+                    continue;
+                }
+                if !last.1 && !last.2 {
+                    let t = last.0.trim_end_matches([' ', '\t']).to_string();
+                    if t.is_empty() {
+                        pieces.pop();
+                        continue;
+                    }
+                    last.0 = t;
+                }
+                break;
             }
-            Some(v8_str(tc, slice).into())
+            let mut acc = String::new();
+            for (s, _, _, _) in pieces {
+                acc.push_str(&s);
+            }
+            Some(v8_str(tc, &acc).into())
         })();
         if tc.has_caught() {
             tc.reset();
@@ -693,18 +727,40 @@ unsafe extern "C" fn cb_el_inner_text_set(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
+    let this = args.this();
     let val = args.get(0);
-    let sv = if val.is_undefined() {
-        v8_str(scope, "undefined")
+    let raw_s = if val.is_undefined() {
+        "undefined".to_string()
     } else if val.is_null() {
-        v8_str(scope, "")
+        String::new()
     } else {
         let Some(s) = val.to_string(scope) else {
             return;
         };
-        s
+        s.to_rust_string_lossy(scope)
     };
-    set_prop(scope, args.this(), "textContent", sv.into());
+    if !raw_s.contains('\n') && !raw_s.contains('\r') {
+        let sv = v8_str(scope, &raw_s);
+        set_prop(scope, this, "textContent", sv.into());
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let doc = get_prop(scope, this, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    let Some(doc) = doc else {
+        let sv = v8_str(scope, &raw_s);
+        set_prop(scope, this, "textContent", sv.into());
+        return;
+    };
+    let Some(frag) = super::inner_text_d1i::build_rendered_text_fragment(scope, doc, &raw_s) else {
+        return;
+    };
+    let emp = v8_str(scope, "");
+    set_prop(scope, this, "textContent", emp.into());
+    let _ = call_method(scope, this, "appendChild", &[frag.into()]);
 }
 
 unsafe extern "C" fn cb_el_children_get(info: *const FunctionCallbackInfo) {

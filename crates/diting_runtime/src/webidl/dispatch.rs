@@ -219,6 +219,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend(super::idle_detector::idle_detector_external_refs());
     refs.extend(super::webmcp_api::webmcp_external_refs());
     refs.extend(super::live_collections::live_collections_external_refs());
+    refs.extend(super::geometry_utils_d2::geometry_utils_external_refs());
     refs.into_iter()
         .map(|f| v8::ExternalReference { function: f })
         .collect()

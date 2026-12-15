@@ -101,6 +101,9 @@ pub(crate) fn post_remove_scan_reactions_ex(
         is_elem_known,
     );
     super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
+    if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+        super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
+    }
 }
 
 pub(crate) fn in_iframe_doc_root(
@@ -199,6 +202,9 @@ pub(crate) fn post_insert_scan_reactions_ex(
             }
         }
         super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
+        if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+            super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
+        }
         return;
     }
     let Ok(sc) = Local::<v8::Object>::try_from(scan_v) else {
@@ -292,6 +298,9 @@ pub(crate) fn post_insert_scan_reactions_ex(
         }
     }
     super::face_d1q::sync_face_after_dom_mutation(scope, global, node_w);
+    if let Ok(no) = Local::<v8::Object>::try_from(node_w) {
+        super::dom_shims_d1d::on_details_inserted_subtree(scope, global, no, false);
+    }
 }
 
 pub(crate) fn post_insert_scan_reactions(

@@ -36,7 +36,7 @@ async fn test_window_scroll_moves_page_offset_shared_with_scrolling_element() {
     // Tall page: the root scroller clamps to the real scroll range now, so
     // the offsets below must stay inside it to actually move.
     let mut rt = setup_runtime(
-        r#"<html><body><div id="d"></div><div style="height:5000px"></div><div style="width:5000px;height:1px"></div></body></html>"#,
+        r#"<!DOCTYPE html><html><body><div id="d"></div><div style="height:5000px"></div><div style="width:5000px;height:1px"></div></body></html>"#,
     );
     let script = r#"async () => {
             const isDocEl = document.scrollingElement === document.documentElement;
@@ -313,29 +313,26 @@ async fn test_nested_element_scrollers_compose_shifts() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_intersection_observer_drives_infinite_scroll_to_completion() {
-    // The obstacle-course `observer-intersection` pattern (obscura-benchmark,
-    // discussed upstream in #671): a sentinel is observed, each intersection
-    // appends a batch, and the feed must reach the cap and set the done flag.
-    // Our IO is geometry-naive (always intersecting) but re-fires on DOM
-    // mutations + a burst schedule, so the pattern completes regardless of
-    // font-metric-driven card heights (real-geometry engines flip pass/fail
-    // on the default 18px line height).
-    let mut rt =
-        setup_runtime("<html><body><div id=feed></div><div id=sentinel></div></body></html>");
+    // Infinite-scroll sentinel pattern: each batch of 10 cards (100px tall)
+    // pushes #sentinel below the 800px viewport so IO transitions to
+    // isIntersecting=false; scrolling down brings #sentinel back into view,
+    // firing isIntersecting=true for the next batch until MAX=30.
+    let mut rt = setup_runtime(
+        "<html><body style='margin:0'><div id=feed></div><div id=sentinel style='height:20px'></div></body></html>",
+    );
     let script = r#"async () => {
             const feed = document.getElementById('feed');
+            const sentinel = document.getElementById('sentinel');
             let loaded = 0;
-            // 30, not the fixture's 50: completion is driven by the burst
-            // schedule (120/500/1500/3500/7000ms), and a unit test should
-            // not wait out the late bursts. The invariant is "completes and
-            // terminates", not "reaches 50".
             const BATCH = 10, MAX = 30;
+            const cardH = Math.max(200, Math.ceil(window.innerHeight / 4));
             const io = new IntersectionObserver((entries) => {
                 for (const e of entries) {
                     if (e.isIntersecting && loaded < MAX) {
                         for (let i = 0; i < BATCH && loaded < MAX; i++) {
                             const card = document.createElement('div');
                             card.className = 'card';
+                            card.style.height = cardH + 'px';
                             feed.appendChild(card);
                             loaded++;
                         }
@@ -343,12 +340,13 @@ async fn test_intersection_observer_drives_infinite_scroll_to_completion() {
                     }
                 }
             });
-            io.observe(document.getElementById('sentinel'));
-            // The chain advances one batch per loop turn (mutation hop or
-            // burst timer), so poll until the flag lands rather than a
-            // single fixed sleep.
-            for (let k = 0; k < 40 && !window.__done; k++) {
-                await new Promise(r => setTimeout(r, 25));
+            io.observe(sentinel);
+            for (let k = 0; k < 20 && !window.__done; k++) {
+                await new Promise(r => requestAnimationFrame(() => setTimeout(r, 15)));
+                if (!window.__done) {
+                    const y = Math.max(0, loaded * cardH - Math.floor(window.innerHeight / 2));
+                    window.scrollTo(0, y);
+                }
             }
             return [loaded, String(window.__done || '')];
         }"#;

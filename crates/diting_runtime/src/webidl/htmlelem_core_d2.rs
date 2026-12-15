@@ -355,7 +355,7 @@ unsafe extern "C" fn cb_html_has_instance(info: *const FunctionCallbackInfo) {
 // 0 = plain string (null -> "null"), 1 = nullEmpty (null -> ""), 2 = boolean,
 // 3 = keywords ([3, cn, kw_arr]), 4 = ulong ([4, cn, umin, umax, udef])
 fn parse_html_nonneg_uint(s: &str) -> Option<f64> {
-    let t = s.trim_start();
+    let t = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
     let rest = t.strip_prefix('+').unwrap_or(t);
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {

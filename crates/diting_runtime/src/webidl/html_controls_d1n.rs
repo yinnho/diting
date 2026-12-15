@@ -156,7 +156,7 @@ fn is_date_value_type(t: &str) -> bool {
 }
 
 fn parse_leading_signed_int(s: &str) -> Option<i64> {
-    let trimmed = s.trim_start();
+    let trimmed = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
     let mut chars = trimmed.chars().peekable();
     let mut neg = false;
     if let Some(&c) = chars.peek() {
@@ -184,7 +184,7 @@ fn parse_leading_signed_int(s: &str) -> Option<i64> {
 }
 
 fn parse_leading_pos_int(s: &str) -> Option<i64> {
-    let trimmed = s.trim_start();
+    let trimmed = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
     let mut chars = trimmed.chars().peekable();
     if let Some(&'+') = chars.peek() {
         chars.next();
@@ -626,6 +626,21 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
                 return;
             }
+            let prev_val = ops_obj(scope, global)
+                .and_then(|ops| call_method(scope, ops, "op_get_live_value", &[nid]))
+                .filter(|x| !x.is_null())
+                .map(|x| {
+                    let s = x.to_rust_string_lossy(scope);
+                    sanitize_input_value_mode(scope, global, this, &itype, &s)
+                })
+                .unwrap_or_else(|| {
+                    let vk = v8_str(scope, "value");
+                    let raw_attr = call_method(scope, this, "getAttribute", &[vk.into()])
+                        .filter(|x| !x.is_null() && !x.is_undefined())
+                        .map(|x| x.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    sanitize_input_value_mode(scope, global, this, &itype, &raw_attr)
+                });
             let shown = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
             bump_mutation_epoch(scope, global);
             let shown_js = v8_str(scope, &shown);
@@ -635,7 +650,7 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             let is_te = call_global(scope, global, "_ns_isTextEntry", &[this.into()])
                 .map(|x| x.boolean_value(scope))
                 .unwrap_or(false);
-            if is_te {
+            if is_te && shown != prev_val {
                 let len = shown.encode_utf16().count() as u32;
                 let lv = v8::Integer::new_from_unsigned(scope, len);
                 if let Some(ss) = get_prop(scope, global, "_ns_selectionStart")
@@ -647,6 +662,12 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
                     .and_then(|x| Local::<v8::Object>::try_from(x).ok())
                 {
                     let _ = call_method(scope, se, "set", &[this.into(), lv.into()]);
+                }
+                if let Some(sd) = get_prop(scope, global, "_ns_selectionDir")
+                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                {
+                    let none = v8_str(scope, "none");
+                    let _ = call_method(scope, sd, "set", &[this.into(), none.into()]);
                 }
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             }
@@ -1017,24 +1038,44 @@ unsafe extern "C" fn cb_input_acc(info: *const FunctionCallbackInfo) {
             };
             clear_user_edit(scope, global, this);
             let nid = get_prop(scope, this, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+            let prev_val = ops_obj(scope, global)
+                .and_then(|ops| call_method(scope, ops, "op_get_live_value", &[nid]))
+                .filter(|x| !x.is_null() && !x.is_undefined())
+                .map(|x| x.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| {
+                    get_prop(scope, this, "defaultValue")
+                        .filter(|x| !x.is_null_or_undefined())
+                        .map(|x| x.to_rust_string_lossy(scope))
+                        .unwrap_or_default()
+                })
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
             bump_mutation_epoch(scope, global);
             let shown_js = v8_str(scope, &shown);
             if let Some(ops) = ops_obj(scope, global) {
                 let _ = call_method(scope, ops, "op_set_live_value", &[nid, shown_js.into()]);
             }
-            let len = shown.encode_utf16().count() as u32;
-            let lv = v8::Integer::new_from_unsigned(scope, len);
-            if let Some(ss) = get_prop(scope, global, "_ns_selectionStart")
-                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-            {
-                let _ = call_method(scope, ss, "set", &[this.into(), lv.into()]);
+            if shown != prev_val {
+                let len = shown.encode_utf16().count() as u32;
+                let lv = v8::Integer::new_from_unsigned(scope, len);
+                if let Some(ss) = get_prop(scope, global, "_ns_selectionStart")
+                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                {
+                    let _ = call_method(scope, ss, "set", &[this.into(), lv.into()]);
+                }
+                if let Some(se) = get_prop(scope, global, "_ns_selectionEnd")
+                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                {
+                    let _ = call_method(scope, se, "set", &[this.into(), lv.into()]);
+                }
+                if let Some(sd) = get_prop(scope, global, "_ns_selectionDir")
+                    .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+                {
+                    let none = v8_str(scope, "none");
+                    let _ = call_method(scope, sd, "set", &[this.into(), none.into()]);
+                }
+                let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             }
-            if let Some(se) = get_prop(scope, global, "_ns_selectionEnd")
-                .and_then(|x| Local::<v8::Object>::try_from(x).ok())
-            {
-                let _ = call_method(scope, se, "set", &[this.into(), lv.into()]);
-            }
-            let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
         }
         _ => {}
     }

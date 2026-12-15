@@ -1212,6 +1212,11 @@
   };
 
   internal.bless = async function (_intent, action) {
+    const ua = global.navigator && global.navigator.userActivation;
+    if (ua) {
+      ua._hasBeenActive = true;
+      ua._isActive = true;
+    }
     if (global.document && global.document.body) {
       global.document.body.dispatchEvent(
         new MouseEvent("click", { bubbles: true, cancelable: true })

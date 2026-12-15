@@ -310,7 +310,7 @@ pub(crate) fn parse_int_attr(v: &str) -> Option<f64> {
     if i == start {
         return None;
     }
-    Some(if neg { -n } else { n })
+    Some(if neg && n != 0.0 { -n } else { n })
 }
 
 pub(crate) fn to_int32(n: f64) -> i32 {
@@ -335,6 +335,34 @@ pub(crate) fn to_uint32(n: f64) -> u32 {
     t as i64 as u32
 }
 
+fn button_auto_type(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> &'static str {
+    let has_attr = |scope: &mut v8::PinScope<'_, '_>, name: &str| -> bool {
+        let k = v8::String::new(scope, name).unwrap();
+        if read_nid(scope, this).is_some() {
+            let global = scope.get_current_context().global(scope);
+            super::domcore_elem_d2::has_element_attr_native(scope, global, this, k.into())
+        } else {
+            call_method(scope, this, "hasAttribute", &[k.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        }
+    };
+    if has_attr(scope, "command") || has_attr(scope, "commandfor") {
+        return "button";
+    }
+    let pk = v8::String::new(scope, "parentElement").unwrap();
+    let lnk = v8::String::new(scope, "localName").unwrap();
+    let in_select = this
+        .get(scope, pk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|p| p.get(scope, lnk.into()))
+        .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "select");
+    if in_select {
+        "button"
+    } else {
+        "submit"
+    }
+}
+
 fn reflect_eval_get<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<v8::Object>,
@@ -351,6 +379,24 @@ fn reflect_eval_get<'s>(
             v8::Boolean::new(scope, attr.as_deref() == Some("true")).into()
         }
         ReflectKind::Enum => {
+            if spec.iface == "HTMLButtonElement" && spec.member == "type" {
+                let out = match &attr {
+                    Some(v) => {
+                        let low = ascii_lower(v);
+                        if low == "submit" {
+                            "submit"
+                        } else if low == "reset" {
+                            "reset"
+                        } else if low == "button" {
+                            "button"
+                        } else {
+                            button_auto_type(scope, this)
+                        }
+                    }
+                    None => button_auto_type(scope, this),
+                };
+                return v8::String::new(scope, out).unwrap().into();
+            }
             let out: &str = match &attr {
                 None => spec.default,
                 Some(v) => {
@@ -618,7 +664,17 @@ unsafe extern "C" fn cb_elem_reflect_get(info: *const FunctionCallbackInfo) {
     };
     let this = args.this();
     let ak = v8::String::new(scope, spec.attr).unwrap();
-    let attr = if matches!(spec.kind, ReflectKind::BoolPresence) {
+    let attr = if read_nid(scope, this).is_some() {
+        let global = scope.get_current_context().global(scope);
+        if matches!(spec.kind, ReflectKind::BoolPresence) {
+            super::domcore_elem_d2::has_element_attr_native(scope, global, this, ak.into())
+                .then(String::new)
+        } else {
+            super::domcore_elem_d2::get_element_attr_native(scope, global, this, ak.into())
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(scope))
+        }
+    } else if matches!(spec.kind, ReflectKind::BoolPresence) {
         let has = call_method(scope, this, "hasAttribute", &[ak.into()])
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);

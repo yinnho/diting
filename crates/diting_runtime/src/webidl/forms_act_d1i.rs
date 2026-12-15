@@ -74,7 +74,20 @@ fn is_submit_button_impl(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Valu
         .unwrap_or_default()
         .to_ascii_lowercase();
     if ln == "button" {
-        return ty != "reset" && ty != "button";
+        if ty == "submit" {
+            return true;
+        }
+        if ty == "reset" || ty == "button" {
+            return false;
+        }
+        if elem_has_attr(scope, el, "command") || elem_has_attr(scope, el, "commandfor") {
+            return false;
+        }
+        let parent_is_select = get_prop(scope, el, "parentElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|p| get_prop(scope, p, "localName"))
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "select");
+        return !parent_is_select;
     }
     if ln == "input" {
         return ty == "submit" || ty == "image";

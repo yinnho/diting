@@ -622,16 +622,14 @@ pub(super) fn try_clone_imagedata<'s>(
     value: Local<'s, v8::Value>,
     seen: Local<'_, v8::Map>,
 ) -> Option<Local<'s, v8::Value>> {
-    let id_ctor = get_prop(scope, global, "ImageData")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let id_ctor = super::clone_helpers_d1h::sc_intrinsic_fn(scope, global, "ImageData")?;
     if !value.instance_of(scope, id_ctor.into()).unwrap_or(false) {
         return None;
     }
     let data_v = get_prop(scope, obj, "data")?;
     let w_v = get_prop(scope, obj, "width")?;
     let h_v = get_prop(scope, obj, "height")?;
-    let u8c_ctor = get_prop(scope, global, "Uint8ClampedArray")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let u8c_ctor = super::clone_helpers_d1h::sc_intrinsic_fn(scope, global, "Uint8ClampedArray")?;
     let data_copy = u8c_ctor.new_instance(scope, &[data_v])?;
     let copy = id_ctor.new_instance(scope, &[data_copy.into(), w_v, h_v])?;
     let _ = seen.set(scope, value, copy.into());
@@ -663,9 +661,7 @@ pub(crate) fn is_uncloneable_platform_obj(
         "PerformanceObserver",
         "PerformanceObserverEntryList",
     ] {
-        if let Some(c) =
-            get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
+        if let Some(c) = super::clone_helpers_d1h::sc_intrinsic_obj(scope, global, ctor_name) {
             if value.instance_of(scope, c).unwrap_or(false) {
                 return true;
             }

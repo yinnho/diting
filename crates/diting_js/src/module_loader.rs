@@ -36,59 +36,67 @@ const MAX_CACHED_MODULE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INFLIGHT_MODULES: usize = 64;
 const MAX_INFLIGHT_WAITERS_PER_URL: usize = 256;
 
+type ModuleCacheKey = (String, RequestedModuleType);
+type ModuleWaiter = tokio::sync::oneshot::Sender<Result<CachedModuleEntry, String>>;
+
 #[derive(Default)]
 struct ModuleCache {
-    /// Completed module responses keyed by requested URL string for the current
-    /// document (seeded by `<link rel="modulepreload">` / `<script type=module>`
-    /// prefetch and populated by every successful `load_with_type()`).
-    ready: HashMap<String, CachedModuleEntry>,
+    /// Completed and validated module responses keyed by `(requested_url, module_type)`
+    /// for the current document (seeded by `<link rel="modulepreload">` /
+    /// `<script type=module>` prefetch for JavaScript and populated ONLY after
+    /// `validate_and_synthesize_module_source` succeeds so failed MIME/parse
+    /// responses never poison subsequent retries or other module types).
+    ready: HashMap<ModuleCacheKey, CachedModuleEntry>,
     ready_bytes: usize,
     /// In-flight speculative transitive module prefetches handed off from
     /// `PreloadedModuleGraph` without aborting their active HTTP/2 streams.
     preloaded: HashMap<String, PreloadedModuleHandle>,
     /// Singleflight waiters subscribed to an in-flight network fetch for the
-    /// same URL so concurrent dynamic `import()` graphs share one HTTP request.
-    inflight: HashMap<String, Vec<tokio::sync::oneshot::Sender<Result<CachedModuleEntry, String>>>>,
+    /// same `(URL, module_type)` so concurrent dynamic `import()` graphs share
+    /// one HTTP request without cross-type interference.
+    inflight: HashMap<ModuleCacheKey, Vec<ModuleWaiter>>,
 }
 
 impl ModuleCache {
-    fn insert_ready(&mut self, url: String, entry: CachedModuleEntry) {
+    fn insert_ready(
+        &mut self,
+        url: String,
+        module_type: RequestedModuleType,
+        entry: CachedModuleEntry,
+    ) {
+        let key = (url, module_type);
         let sz = entry.code.len();
         if sz > MAX_CACHED_MODULE_BYTES {
             return;
         }
-        let existing_sz = self.ready.get(&url).map_or(0, |e| e.code.len());
-        let within_count = self.ready.contains_key(&url) || self.ready.len() < MAX_CACHED_MODULES;
+        let existing_sz = self.ready.get(&key).map_or(0, |e| e.code.len());
+        let within_count = self.ready.contains_key(&key) || self.ready.len() < MAX_CACHED_MODULES;
         let next_bytes = self
             .ready_bytes
             .saturating_sub(existing_sz)
             .saturating_add(sz);
         if within_count && next_bytes <= MAX_CACHED_MODULE_BYTES {
             self.ready_bytes = next_bytes;
-            self.ready.insert(url, entry);
+            self.ready.insert(key, entry);
         }
     }
 }
 
 struct InflightGuard {
     cache: Rc<RefCell<ModuleCache>>,
-    url: String,
+    key: (String, RequestedModuleType),
     finished: bool,
 }
 
 impl InflightGuard {
     fn finish(mut self, result: &Result<CachedModuleEntry, String>) {
         self.finished = true;
-        let waiters = {
-            let mut cache = self.cache.borrow_mut();
-            if let Ok(entry) = result {
-                cache.insert_ready(self.url.clone(), entry.clone());
-                if entry.final_url != self.url && !cache.ready.contains_key(&entry.final_url) {
-                    cache.insert_ready(entry.final_url.clone(), entry.clone());
-                }
-            }
-            cache.inflight.remove(&self.url).unwrap_or_default()
-        };
+        let waiters = self
+            .cache
+            .borrow_mut()
+            .inflight
+            .remove(&self.key)
+            .unwrap_or_default();
         for tx in waiters {
             let _ = tx.send(result.clone());
         }
@@ -102,9 +110,9 @@ impl Drop for InflightGuard {
                 .cache
                 .borrow_mut()
                 .inflight
-                .remove(&self.url)
+                .remove(&self.key)
                 .unwrap_or_default();
-            let err = Err(format!("Module fetch cancelled for {}", self.url));
+            let err = Err(format!("Module fetch cancelled for {}", self.key.0));
             for tx in waiters {
                 let _ = tx.send(err.clone());
             }
@@ -206,19 +214,22 @@ impl DitingModuleLoader {
     pub(crate) fn seed_cache_entry(&self, url: String, entry: CachedModuleEntry) {
         let mut cache = self.cache.borrow_mut();
         cache.preloaded.remove(&url);
+        let js_ty = RequestedModuleType::JavaScript;
         if entry.final_url != url {
             cache.preloaded.remove(&entry.final_url);
-            if !cache.ready.contains_key(&entry.final_url) {
-                cache.insert_ready(entry.final_url.clone(), entry.clone());
+            let fk = (entry.final_url.clone(), js_ty);
+            if !cache.ready.contains_key(&fk) {
+                cache.insert_ready(entry.final_url.clone(), js_ty, entry.clone());
             }
         }
-        cache.insert_ready(url, entry);
+        cache.insert_ready(url, js_ty, entry);
     }
 
     pub(crate) fn seed_preloaded_handles(&self, handles: HashMap<String, PreloadedModuleHandle>) {
         let mut cache = self.cache.borrow_mut();
+        let js_ty = RequestedModuleType::JavaScript;
         for (url, handle) in handles {
-            if cache.ready.contains_key(&url) {
+            if cache.ready.contains_key(&(url.clone(), js_ty)) {
                 continue;
             }
             let ready_entry = handle
@@ -227,10 +238,11 @@ impl DitingModuleLoader {
                 .as_ref()
                 .and_then(|res| res.as_ref().ok().cloned());
             if let Some(entry) = ready_entry {
-                if entry.final_url != url && !cache.ready.contains_key(&entry.final_url) {
-                    cache.insert_ready(entry.final_url.clone(), entry.clone());
+                let fk = (entry.final_url.clone(), js_ty);
+                if entry.final_url != url && !cache.ready.contains_key(&fk) {
+                    cache.insert_ready(entry.final_url.clone(), js_ty, entry.clone());
                 }
-                cache.insert_ready(url, entry);
+                cache.insert_ready(url, js_ty, entry);
             } else {
                 cache.preloaded.entry(url).or_insert(handle);
             }
@@ -244,6 +256,7 @@ impl DitingModuleLoader {
     /// `NetworkIdle`).
     pub(crate) fn clear_pending_preloaded_handles(&self) {
         let mut cache = self.cache.borrow_mut();
+        let js_ty = RequestedModuleType::JavaScript;
         let pending = std::mem::take(&mut cache.preloaded);
         for (url, handle) in pending {
             let ready_entry = handle
@@ -252,11 +265,12 @@ impl DitingModuleLoader {
                 .as_ref()
                 .and_then(|res| res.as_ref().ok().cloned());
             if let Some(entry) = ready_entry {
-                if !cache.ready.contains_key(&url) {
-                    if entry.final_url != url && !cache.ready.contains_key(&entry.final_url) {
-                        cache.insert_ready(entry.final_url.clone(), entry.clone());
+                if !cache.ready.contains_key(&(url.clone(), js_ty)) {
+                    let fk = (entry.final_url.clone(), js_ty);
+                    if entry.final_url != url && !cache.ready.contains_key(&fk) {
+                        cache.insert_ready(entry.final_url.clone(), js_ty, entry.clone());
                     }
-                    cache.insert_ready(url, entry);
+                    cache.insert_ready(url, js_ty, entry);
                 }
             }
         }
@@ -313,8 +327,7 @@ fn is_exact_javascript_mime_essence(raw: &str) -> bool {
 }
 
 pub fn is_json_mime_essence(raw: &str) -> bool {
-    let e = mime_essence(raw);
-    e == "application/json" || e == "text/json" || e.ends_with("+json")
+    diting_runtime::modules::is_valid_json_mime(raw)
 }
 
 pub fn is_css_mime_essence(raw: &str) -> bool {
@@ -458,6 +471,21 @@ fn validate_and_synthesize_module_source(
                 module_url_found,
             })
         }
+        RequestedModuleType::Text => {
+            // Text modules accept any MIME type (no MIME restriction per spec).
+            // Raw bytes were already UTF-8 decoded stripping only a single UTF-8 BOM.
+            let escaped = serde_json::to_string(&entry.code).map_err(|e| {
+                io_err(format!(
+                    "Failed to serialize text module {}: {}",
+                    entry.final_url, e
+                ))
+            })?;
+            let code = format!("export default {escaped};\n");
+            Ok(ModuleSource {
+                code,
+                module_url_found,
+            })
+        }
     }
 }
 
@@ -541,7 +569,7 @@ fn data_module_source(
             url, limit
         )));
     }
-    let code = String::from_utf8_lossy(&bytes).into_owned();
+    let code = diting_runtime::modules::decode_utf8_bom_only(&bytes);
     validate_and_synthesize_module_source(
         url,
         CachedModuleEntry {
@@ -586,7 +614,7 @@ fn blob_module_source(
                 url
             ))
         })?;
-    let code = String::from_utf8_lossy(&entry.bytes).into_owned();
+    let code = diting_runtime::modules::decode_utf8_bom_only(&entry.bytes);
     validate_and_synthesize_module_source(
         url,
         CachedModuleEntry {
@@ -698,10 +726,9 @@ impl ModuleLoader for DitingModuleLoader {
             }
             _ => {}
         }
-        // 1. Per-document cache hit (e.g. from <link rel=modulepreload> or an
-        //    earlier import of the same chunk): return synchronously, 0 RTT,
-        //    still validating MIME against the requested module_type.
-        let cached = self.cache.borrow().ready.get(&url).cloned();
+        // 1. Per-document cache hit keyed by `(url, module_type)`.
+        let cache_key = (url.clone(), module_type);
+        let cached = self.cache.borrow().ready.get(&cache_key).cloned();
         if let Some(entry) = cached {
             return ModuleLoadResponse::Sync(validate_and_synthesize_module_source(
                 &url,
@@ -711,25 +738,27 @@ impl ModuleLoader for DitingModuleLoader {
         }
 
         // 1b. Speculative background transitive preload handed off from
-        //     `PreloadedModuleGraph`: if it already landed, promote to `ready`
-        //     synchronously (0 RTT); if still in flight, take ownership so the
-        //     singleflight async task below awaits the existing HTTP/2 stream
-        //     instead of firing a duplicate wire request.
-        let preloaded_handle = {
+        //     `PreloadedModuleGraph` (JavaScript modules only).
+        let preloaded_handle = if module_type == RequestedModuleType::JavaScript {
             let mut cache = self.cache.borrow_mut();
             if let Some(handle) = cache.preloaded.remove(&url) {
                 let landed = handle.rx.borrow().clone();
                 match landed {
                     Some(Ok(entry)) => {
-                        if entry.final_url != url && !cache.ready.contains_key(&entry.final_url) {
-                            cache.insert_ready(entry.final_url.clone(), entry.clone());
+                        let validated =
+                            validate_and_synthesize_module_source(&url, entry.clone(), module_type);
+                        if validated.is_ok() {
+                            let fk = (entry.final_url.clone(), module_type);
+                            if entry.final_url != url && !cache.ready.contains_key(&fk) {
+                                cache.insert_ready(
+                                    entry.final_url.clone(),
+                                    module_type,
+                                    entry.clone(),
+                                );
+                            }
+                            cache.insert_ready(url.clone(), module_type, entry);
                         }
-                        cache.insert_ready(url.clone(), entry.clone());
-                        return ModuleLoadResponse::Sync(validate_and_synthesize_module_source(
-                            &url,
-                            entry,
-                            module_type,
-                        ));
+                        return ModuleLoadResponse::Sync(validated);
                     }
                     Some(Err(_)) => None,
                     None => Some(handle),
@@ -737,14 +766,14 @@ impl ModuleLoader for DitingModuleLoader {
             } else {
                 None
             }
+        } else {
+            None
         };
 
-        // 2. Singleflight dedup: if another concurrent import() is already
-        //    fetching this exact URL, attach a oneshot waiter instead of
-        //    firing a duplicate HTTP request over the wire.
+        // 2. Singleflight dedup keyed by `(url, module_type)`.
         let waiter_rx = {
             let mut cache = self.cache.borrow_mut();
-            if let Some(waiters) = cache.inflight.get_mut(&url) {
+            if let Some(waiters) = cache.inflight.get_mut(&cache_key) {
                 if waiters.len() >= MAX_INFLIGHT_WAITERS_PER_URL {
                     return ModuleLoadResponse::Sync(Err(io_err(format!(
                         "Too many concurrent module waiters for {}",
@@ -760,7 +789,7 @@ impl ModuleLoader for DitingModuleLoader {
                         "Too many concurrent in-flight module fetches".to_string(),
                     )));
                 }
-                cache.inflight.insert(url.clone(), Vec::new());
+                cache.inflight.insert(cache_key.clone(), Vec::new());
                 None
             }
         };
@@ -781,9 +810,10 @@ impl ModuleLoader for DitingModuleLoader {
         let proxy_url = self.proxy_url.clone();
         let http_client = self.http_client.borrow().clone();
         let referrer = eff_base;
+        let cache_rc = self.cache.clone();
         let guard = InflightGuard {
-            cache: self.cache.clone(),
-            url: url.clone(),
+            cache: cache_rc.clone(),
+            key: cache_key,
             finished: false,
         };
 
@@ -813,7 +843,19 @@ impl ModuleLoader for DitingModuleLoader {
             };
             guard.finish(&result);
             match result {
-                Ok(entry) => validate_and_synthesize_module_source(&url, entry, module_type),
+                Ok(entry) => {
+                    let validated =
+                        validate_and_synthesize_module_source(&url, entry.clone(), module_type);
+                    if validated.is_ok() {
+                        let mut cache = cache_rc.borrow_mut();
+                        let fk = (entry.final_url.clone(), module_type);
+                        if entry.final_url != url && !cache.ready.contains_key(&fk) {
+                            cache.insert_ready(entry.final_url.clone(), module_type, entry.clone());
+                        }
+                        cache.insert_ready(url.clone(), module_type, entry);
+                    }
+                    validated
+                }
                 Err(e) => Err(io_err(e)),
             }
         })))
@@ -862,6 +904,7 @@ fn check_dynamic_module_security(
                     RequestedModuleType::JavaScript => "JavaScript",
                     RequestedModuleType::Json => "JSON",
                     RequestedModuleType::Css => "CSS",
+                    RequestedModuleType::Text => "Text",
                 };
                 return Err(format!(
                     "Blocked cross-origin {kind} module {final_url} by CORS (missing/mismatched Access-Control-Allow-Origin for '{initiator_origin}')"
@@ -913,10 +956,23 @@ async fn fetch_module_code(
             .unwrap_or_else(|| "null".to_string())
     };
 
+    let module_accept = match module_type {
+        RequestedModuleType::Json => Some("application/json,*/*;q=0.5"),
+        RequestedModuleType::Css => Some("text/css,*/*;q=0.1"),
+        RequestedModuleType::Text => Some("text/plain,*/*;q=0.5"),
+        RequestedModuleType::JavaScript => None,
+    };
+
     if let Some(hc) = http_client {
+        let extra_hdrs = module_accept.map(|v| {
+            let mut m = HashMap::new();
+            m.insert("accept".to_string(), v.to_string());
+            m
+        });
         let resp = hc
-            .fetch_with_callbacks(
+            .fetch_with_headers(
                 &specifier,
+                extra_hdrs.as_ref(),
                 None,
                 diting_net::ResourceType::ModuleScript,
                 Some(referrer),
@@ -999,7 +1055,7 @@ async fn fetch_module_code(
             ));
         }
         let content_type = resp.content_type().unwrap_or("").to_string();
-        let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+        let code = diting_runtime::modules::decode_utf8_bom_only(&resp.body);
         return Ok(CachedModuleEntry {
             code,
             final_url: resp.url.to_string(),
@@ -1020,9 +1076,8 @@ async fn fetch_module_code(
     let mut effective_origin = initiator_origin;
     let mut hop = 0usize;
     let (mut resp, final_spec) = loop {
-        let mut req = client
-            .get(cur_url.as_str())
-            .header("Accept", "application/javascript, text/javascript, */*");
+        let accept_val = module_accept.unwrap_or("application/javascript, text/javascript, */*");
+        let mut req = client.get(cur_url.as_str()).header("Accept", accept_val);
         let cur_origin = cur_url.origin().ascii_serialization();
         if !effective_origin.is_empty()
             && (effective_origin == "null" || effective_origin != cur_origin)
@@ -1145,10 +1200,7 @@ async fn fetch_module_code(
             ));
         }
     }
-    let code = diting_net::decode_non_html(
-        &code_bytes,
-        (!content_type.is_empty()).then_some(content_type.as_str()),
-    );
+    let code = diting_runtime::modules::decode_utf8_bom_only(&code_bytes);
     Ok(CachedModuleEntry {
         code,
         final_url,
@@ -1358,6 +1410,7 @@ mod tests {
             let u = format!("https://a.test/m{i}.js");
             cache.insert_ready(
                 u.clone(),
+                RequestedModuleType::JavaScript,
                 CachedModuleEntry {
                     code: "export default 1;".to_string(),
                     final_url: u,

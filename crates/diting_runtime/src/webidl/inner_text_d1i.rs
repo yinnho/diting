@@ -205,6 +205,86 @@ fn inner_text_display_impl(
     None
 }
 
+fn it_normalize_newlines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn collapse_inline_spaces_only(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for c in s.chars() {
+        if matches!(c, ' ' | '\t' | '\x0C') {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            in_ws = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn it_strip_trailing_spaces(scope: &mut v8::PinScope<'_, '_>, out: Local<'_, v8::Array>) {
+    loop {
+        let len = out.length();
+        if len == 0 {
+            return;
+        }
+        let Some(last) = out
+            .get_index(scope, len - 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            break;
+        };
+        let last_sep = get_prop(scope, last, "sep").is_some_and(|v| v.boolean_value(scope));
+        let last_pre = get_prop(scope, last, "pre").is_some_and(|v| v.boolean_value(scope));
+        let last_pre_nl = get_prop(scope, last, "preNl").is_some_and(|v| v.boolean_value(scope));
+        if last_sep || last_pre || last_pre_nl {
+            break;
+        }
+        let last_s = get_prop(scope, last, "s")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let trimmed = last_s.trim_end_matches([' ', '\t']);
+        let tv = v8_str(scope, trimmed);
+        set_prop(scope, last, "s", tv.into());
+        if trimmed.is_empty() {
+            let nl = v8::Integer::new_from_unsigned(scope, len - 1);
+            set_prop(scope, out.into(), "length", nl.into());
+            continue;
+        }
+        break;
+    }
+}
+
+fn it_push_br(scope: &mut v8::PinScope<'_, '_>, out: Local<'_, v8::Array>) {
+    it_strip_trailing_spaces(scope, out);
+    let len = out.length();
+    let item = v8::Object::new(scope);
+    let sv = v8_str(scope, "\n");
+    let fl = v8::Boolean::new(scope, false);
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, item, "s", sv.into());
+    set_prop(scope, item, "pre", fl.into());
+    set_prop(scope, item, "preNl", tr.into());
+    set_prop(scope, item, "sep", fl.into());
+    out.set_index(scope, len, item.into());
+}
+
 fn it_push_sep(scope: &mut v8::PinScope<'_, '_>, out: Local<'_, v8::Array>, sep: &str) {
     loop {
         let len = out.length();
@@ -220,21 +300,27 @@ fn it_push_sep(scope: &mut v8::PinScope<'_, '_>, out: Local<'_, v8::Array>, sep:
         let last_s = get_prop(scope, last, "s")
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
-        if last_s.ends_with('\n') {
-            return;
-        }
         let last_sep = get_prop(scope, last, "sep")
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);
         let last_pre = get_prop(scope, last, "pre")
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);
-        if last_sep && sep == "\n" {
-            let nl = v8::Integer::new_from_unsigned(scope, len - 1);
-            set_prop(scope, out.into(), "length", nl.into());
-            continue;
+        let last_pre_nl = get_prop(scope, last, "preNl")
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        if last_sep {
+            if last_s.ends_with('\n') {
+                return;
+            }
+            if sep == "\n" {
+                let nl = v8::Integer::new_from_unsigned(scope, len - 1);
+                set_prop(scope, out.into(), "length", nl.into());
+                continue;
+            }
+            break;
         }
-        if !last_sep && !last_pre {
+        if !last_pre && !last_pre_nl {
             let trimmed = last_s.trim_end_matches([' ', '\t']);
             let tv = v8_str(scope, trimmed);
             set_prop(scope, last, "s", tv.into());
@@ -256,6 +342,7 @@ fn it_push_sep(scope: &mut v8::PinScope<'_, '_>, out: Local<'_, v8::Array>, sep:
     let tr = v8::Boolean::new(scope, true);
     set_prop(scope, item, "s", sv.into());
     set_prop(scope, item, "pre", fl.into());
+    set_prop(scope, item, "preNl", fl.into());
     set_prop(scope, item, "sep", tr.into());
     out.set_index(scope, len, item.into());
 }
@@ -298,29 +385,84 @@ fn inner_text_collect_rec(
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
         let mut s = it_apply_transform(&raw, &tt);
-        let is_pre = get_prop(scope, st, "pre")
+        let pre_spaces = get_prop(scope, st, "pre")
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);
-        if is_pre {
+        let pre_nl = get_prop(scope, st, "preNl")
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(pre_spaces);
+        if pre_spaces && pre_nl {
+            let norm = it_normalize_newlines(&s);
+            let has_nl = norm.contains('\n');
             let item = v8::Object::new(scope);
-            let sv = v8_str(scope, &s);
+            let sv = v8_str(scope, &norm);
             let tr = v8::Boolean::new(scope, true);
+            let nl_b = v8::Boolean::new(scope, has_nl);
             set_prop(scope, item, "s", sv.into());
             set_prop(scope, item, "pre", tr.into());
+            set_prop(scope, item, "preNl", nl_b.into());
             let idx = out.length();
             out.set_index(scope, idx, item.into());
+            return;
+        }
+        if pre_nl {
+            let norm = it_normalize_newlines(&s);
+            let mut parts = norm.split('\n').peekable();
+            while let Some(seg) = parts.next() {
+                let mut piece = collapse_inline_spaces_only(seg);
+                let len = out.length();
+                if len > 0 {
+                    let strip_lead = out
+                        .get_index(scope, len - 1)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .is_some_and(|o| {
+                            let ls = get_prop(scope, o, "s")
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            let lp =
+                                get_prop(scope, o, "pre").is_some_and(|v| v.boolean_value(scope));
+                            let lsep =
+                                get_prop(scope, o, "sep").is_some_and(|v| v.boolean_value(scope));
+                            ls.ends_with('\n') || (!lp && !lsep && ls.ends_with(' '))
+                        });
+                    if strip_lead {
+                        piece = piece.trim_start_matches(' ').to_string();
+                    }
+                }
+                if parts.peek().is_some() {
+                    piece = piece.trim_end_matches(' ').to_string();
+                }
+                if !piece.is_empty() {
+                    let item = v8::Object::new(scope);
+                    let sv = v8_str(scope, &piece);
+                    let fl = v8::Boolean::new(scope, false);
+                    set_prop(scope, item, "s", sv.into());
+                    set_prop(scope, item, "pre", fl.into());
+                    set_prop(scope, item, "preNl", fl.into());
+                    let idx = out.length();
+                    out.set_index(scope, idx, item.into());
+                }
+                if parts.peek().is_some() {
+                    it_push_br(scope, out);
+                }
+            }
             return;
         }
         s = collapse_html_spaces(&s);
         let len = out.length();
         if len > 0 {
-            let ends_nl = out
+            let strip_lead = out
                 .get_index(scope, len - 1)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|o| get_prop(scope, o, "s"))
-                .map(|v| v.to_rust_string_lossy(scope).ends_with('\n'))
-                .unwrap_or(false);
-            if ends_nl {
+                .is_some_and(|o| {
+                    let ls = get_prop(scope, o, "s")
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    let lp = get_prop(scope, o, "pre").is_some_and(|v| v.boolean_value(scope));
+                    let lsep = get_prop(scope, o, "sep").is_some_and(|v| v.boolean_value(scope));
+                    ls.ends_with('\n') || (!lp && !lsep && ls.ends_with(' '))
+                });
+            if strip_lead {
                 s = s.trim_start_matches(' ').to_string();
             }
         }
@@ -330,6 +472,7 @@ fn inner_text_collect_rec(
             let fl = v8::Boolean::new(scope, false);
             set_prop(scope, item, "s", sv.into());
             set_prop(scope, item, "pre", fl.into());
+            set_prop(scope, item, "preNl", fl.into());
             out.set_index(scope, len, item.into());
         }
         return;
@@ -345,7 +488,9 @@ fn inner_text_collect_rec(
         return;
     }
     if tag == "br" {
-        it_push_sep(scope, out, "\n");
+        if !get_prop(scope, st, "hidden").is_some_and(|v| v.boolean_value(scope)) {
+            it_push_br(scope, out);
+        }
         return;
     }
     let cs = it_cascade_impl(scope, global, node);
@@ -423,6 +568,8 @@ fn inner_text_collect_rec(
         get_prop(scope, st, "hidden").unwrap_or_else(|| v8::Boolean::new(scope, false).into());
     let prev_pre =
         get_prop(scope, st, "pre").unwrap_or_else(|| v8::Boolean::new(scope, false).into());
+    let prev_pre_nl =
+        get_prop(scope, st, "preNl").unwrap_or_else(|| v8::Boolean::new(scope, false).into());
     let prev_tt = get_prop(scope, st, "tt").unwrap_or_else(|| v8::undefined(scope).into());
 
     if visibility == "hidden" || visibility == "collapse" {
@@ -432,8 +579,19 @@ fn inner_text_collect_rec(
         let fl = v8::Boolean::new(scope, false);
         set_prop(scope, st, "hidden", fl.into());
     }
-    if is_pre_tag(&tag) || ws.starts_with("pre") || ws == "break-spaces" {
+    if !ws.is_empty() {
+        let p_nl = matches!(
+            ws.as_str(),
+            "pre" | "pre-wrap" | "pre-line" | "break-spaces"
+        );
+        let p_sp = matches!(ws.as_str(), "pre" | "pre-wrap" | "break-spaces");
+        let v_nl = v8::Boolean::new(scope, p_nl);
+        let v_sp = v8::Boolean::new(scope, p_sp);
+        set_prop(scope, st, "preNl", v_nl.into());
+        set_prop(scope, st, "pre", v_sp.into());
+    } else if is_pre_tag(&tag) {
         let tr = v8::Boolean::new(scope, true);
+        set_prop(scope, st, "preNl", tr.into());
         set_prop(scope, st, "pre", tr.into());
     }
     if let Some(ref tt_s) = tt {
@@ -492,6 +650,7 @@ fn inner_text_collect_rec(
     }
     set_prop(scope, st, "hidden", prev_hidden);
     set_prop(scope, st, "pre", prev_pre);
+    set_prop(scope, st, "preNl", prev_pre_nl);
     set_prop(scope, st, "tt", prev_tt);
 }
 
@@ -553,4 +712,54 @@ pub fn install_inner_text(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     install_hidden_val(scope, global, "_innerTextCollect", f_col.into());
     install_hidden_val(scope, global, "_innerTextDisplay", f_disp.into());
     install_hidden_val(scope, global, "_itCascade", f_cas.into());
+}
+
+/// HTML §8.1.4.2 "rendered text fragment": convert a string into a
+/// `DocumentFragment` of `Text` nodes separated by HTML `<br>` elements for
+/// every `\r\n`, `\r`, or `\n` sequence.
+pub(crate) fn build_rendered_text_fragment<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'_, v8::Object>,
+    input: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let frag = call_method(scope, doc, "createDocumentFragment", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    if input.is_empty() {
+        return Some(frag);
+    }
+    let html_ns = v8_str(scope, "http://www.w3.org/1999/xhtml");
+    let br_tag = v8_str(scope, "br");
+    let mut buf = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' || c == '\n' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if !buf.is_empty() {
+                let tv = v8_str(scope, &buf);
+                if let Some(tn) = call_method(scope, doc, "createTextNode", &[tv.into()]) {
+                    let _ = call_method(scope, frag, "appendChild", &[tn]);
+                }
+                buf.clear();
+            }
+            if let Some(br) = call_method(
+                scope,
+                doc,
+                "createElementNS",
+                &[html_ns.into(), br_tag.into()],
+            ) {
+                let _ = call_method(scope, frag, "appendChild", &[br]);
+            }
+        } else {
+            buf.push(c);
+        }
+    }
+    if !buf.is_empty() {
+        let tv = v8_str(scope, &buf);
+        if let Some(tn) = call_method(scope, doc, "createTextNode", &[tv.into()]) {
+            let _ = call_method(scope, frag, "appendChild", &[tn]);
+        }
+    }
+    Some(frag)
 }

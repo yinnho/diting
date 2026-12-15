@@ -121,12 +121,46 @@ fn nl_is_labels(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) ->
     obj.get_private(scope, kk).is_some_and(|v| v.is_true())
 }
 
+fn nl_by_name(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<String> {
+    let nk = priv_key(scope, "diting#nl-name");
+    obj.get_private(scope, nk)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+}
+
+fn is_html_ns(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+    get_prop(scope, raw, "namespaceURI")
+        .filter(|v| v.is_string())
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml")
+}
+
 fn live_nl_items<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
     owner: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Value>> {
+    if let Some(want_name) = nl_by_name(scope, target) {
+        let elems = collect_descendant_elements_sel(scope, global, owner, "[name]");
+        let nk = v8_str(scope, "name");
+        let mut out = Vec::new();
+        for el in elems {
+            if scope.is_execution_terminating() {
+                return Vec::new();
+            }
+            if !is_html_ns(scope, el) {
+                continue;
+            }
+            let matched = call_method(scope, el, "getAttribute", &[nk.into()])
+                .filter(|v| v.is_string())
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == want_name);
+            if matched {
+                out.push(el.into());
+            }
+        }
+        return out;
+    }
     if nl_is_labels(scope, target) {
         super::html_controls_d1n::compute_ctrl_labels(scope, global, owner)
     } else {
@@ -323,6 +357,32 @@ pub(crate) fn get_or_create_ctrl_labels<'s>(
     proxy.set_private(scope, kind_k, tr.into());
     owner.set_private(scope, cache_k, pv);
     Some(pv)
+}
+
+/// Live `NodeList` for `Document.prototype.getElementsByName(name)` (HTML §3.1.2).
+pub(crate) fn make_live_elements_by_name<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+    name: Local<'_, v8::String>,
+) -> Option<Local<'s, v8::Value>> {
+    let nl_proto = get_prop(scope, global, "NodeList")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let handler_k = priv_key(scope, "diting#nl-handler");
+    let handler = global
+        .get_private(scope, handler_k)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let target = object_create(scope, nl_proto)?;
+    let owner_k = priv_key(scope, "diting#nl-owner");
+    let name_k = priv_key(scope, "diting#nl-name");
+    target.set_private(scope, owner_k, owner.into());
+    target.set_private(scope, name_k, name.into());
+    let proxy = super::dispatch::new_platform_proxy(scope, target, handler)?;
+    proxy.set_private(scope, owner_k, owner.into());
+    proxy.set_private(scope, name_k, name.into());
+    Some(proxy.into())
 }
 
 unsafe extern "C" fn cb_nl_proxy_get(info: *const FunctionCallbackInfo) {
@@ -536,7 +596,7 @@ unsafe extern "C" fn cb_nl_proxy_delprop(info: *const FunctionCallbackInfo) {
 // Live HTMLCollection queries (children, tagName, tagNameNS, className)
 // ============================================================================
 
-fn collect_descendant_elements_sel<'s>(
+pub(crate) fn collect_descendant_elements_sel<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
@@ -667,7 +727,15 @@ pub(crate) fn eval_live_spec<'s>(
     let kind = get_prop(scope, spec, "kind")?.to_rust_string_lossy(scope);
     let cacheable = matches!(
         kind.as_str(),
-        "children" | "tagName" | "tagNameNS" | "className" | "formElements"
+        "children"
+            | "tagName"
+            | "tagNameNS"
+            | "className"
+            | "formElements"
+            | "docForms"
+            | "docImages"
+            | "docLinks"
+            | "docScripts"
     ) && nid_val(scope, owner).is_number();
     let stamp = if cacheable {
         live_cache_stamp(scope, global)
@@ -913,6 +981,50 @@ fn eval_live_spec_uncached<'s>(
             }
             Some(out)
         }
+        "docForms" | "docImages" | "docScripts" => {
+            let tag = match kind {
+                "docForms" => "form",
+                "docImages" => "img",
+                _ => "script",
+            };
+            let elems = collect_descendant_elements_sel(scope, global, owner, tag);
+            for el in elems {
+                if scope.is_execution_terminating() {
+                    return None;
+                }
+                let raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+                let ln = get_prop(scope, raw, "localName")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope));
+                if is_html_ns(scope, el) && ln.as_deref() == Some(tag) {
+                    out.set_index(scope, oi, el.into());
+                    oi += 1;
+                }
+            }
+            Some(out)
+        }
+        "docLinks" => {
+            let elems =
+                collect_descendant_elements_sel(scope, global, owner, "a[href], area[href]");
+            let hk = v8_str(scope, "href");
+            for el in elems {
+                if scope.is_execution_terminating() {
+                    return None;
+                }
+                let raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
+                let ln = get_prop(scope, raw, "localName")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope));
+                let has_href = call_method(scope, el, "hasAttribute", &[hk.into()])
+                    .is_some_and(|v| v.boolean_value(scope));
+                if is_html_ns(scope, el) && matches!(ln.as_deref(), Some("a" | "area")) && has_href
+                {
+                    out.set_index(scope, oi, el.into());
+                    oi += 1;
+                }
+            }
+            Some(out)
+        }
         _ => None,
     }
 }
@@ -957,5 +1069,29 @@ pub(crate) fn get_or_create_live_children<'s>(
     }
     let col = make_live_html_collection(scope, global, owner, "children", None, None)?;
     owner.set_private(scope, cache_k, col);
+    Some(col)
+}
+
+pub(crate) fn get_or_create_doc_collection<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    kind: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let key_name = match kind {
+        "docForms" => "diting#doc-forms",
+        "docImages" => "diting#doc-images",
+        "docLinks" => "diting#doc-links",
+        "docScripts" => "diting#doc-scripts",
+        _ => return None,
+    };
+    let cache_k = priv_key(scope, key_name);
+    if let Some(cached) = doc.get_private(scope, cache_k) {
+        if cached.is_object() {
+            return Some(cached);
+        }
+    }
+    let col = make_live_html_collection(scope, global, doc, kind, None, None)?;
+    doc.set_private(scope, cache_k, col);
     Some(col)
 }

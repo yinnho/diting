@@ -262,6 +262,7 @@ pub fn install_native_clone_hooks(scope: &mut v8::PinScope<'_, '_>, global: Loca
             hooks.set(scope, k.into(), f.into());
         }
     }
+    super::clone_helpers_d1h::cache_sc_intrinsics(scope, global);
 }
 
 // ---------------------------------------------------------------------------

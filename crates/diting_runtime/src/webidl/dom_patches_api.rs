@@ -361,6 +361,7 @@ unsafe extern "C" fn cb_nodelevel_method(info: *const FunctionCallbackInfo) {
 const HTML_IFACE_DEFS: &[(&str, &[&str])] = &[
     ("HTMLAreaElement", &["area"]),
     ("HTMLBaseElement", &["base"]),
+    ("HTMLDataElement", &["data"]),
     ("HTMLDListElement", &["dl"]),
     ("HTMLDirectoryElement", &["dir"]),
     ("HTMLEmbedElement", &["embed"]),

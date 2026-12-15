@@ -912,21 +912,35 @@ unsafe extern "C" fn cb_ns_is_text_entry(info: *const FunctionCallbackInfo) {
         let tk = v8_str(scope, "type");
         let raw_ty = call_method(scope, el, "getAttribute", &[tk.into()])
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope).to_lowercase())
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
             .unwrap_or_else(|| "text".to_string());
-        !matches!(
+        let known = matches!(
             raw_ty.as_str(),
-            "button"
-                | "submit"
-                | "reset"
-                | "image"
+            "hidden"
+                | "text"
+                | "search"
+                | "tel"
+                | "url"
+                | "email"
+                | "password"
+                | "date"
+                | "month"
+                | "week"
+                | "time"
+                | "datetime-local"
+                | "number"
+                | "range"
+                | "color"
                 | "checkbox"
                 | "radio"
                 | "file"
-                | "hidden"
-                | "range"
-                | "color"
-        )
+                | "submit"
+                | "image"
+                | "reset"
+                | "button"
+        );
+        let eff_ty = if known { raw_ty.as_str() } else { "text" };
+        matches!(eff_ty, "text" | "search" | "url" | "tel" | "password")
     };
     ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, res).into());
 }

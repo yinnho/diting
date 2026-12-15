@@ -851,6 +851,30 @@ pub(super) fn iframe_vp_wh(
                             return (cw.round(), ch.round());
                         }
                     }
+                } else {
+                    // Check if the iframe or any ancestor has `display: none`; per CSSOM View
+                    // (`matchMedia-display-none-iframe.html`) a non-rendered iframe has a 0x0 viewport.
+                    let mut cur_opt = Some(ifr);
+                    let mut hops = 0usize;
+                    while let Some(cur) = cur_opt {
+                        if hops > 64 {
+                            break;
+                        }
+                        hops += 1;
+                        if let Some(cs) = call_global(tc, global, "getComputedStyle", &[cur.into()])
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            let disp = get_prop(tc, cs, "display")
+                                .map(|v| v.to_rust_string_lossy(tc))
+                                .unwrap_or_default();
+                            if disp.eq_ignore_ascii_case("none") {
+                                return (0.0, 0.0);
+                            }
+                        }
+                        cur_opt = get_prop(tc, cur, "parentElement")
+                            .filter(|v| !v.is_null_or_undefined())
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    }
                 }
             }
         }

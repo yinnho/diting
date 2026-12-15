@@ -329,11 +329,32 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                             }
                         }
                     }
-                    let val_s = get_prop(scope, el, "value")
-                        .filter(|v| !v.is_null_or_undefined())
-                        .and_then(|v| v.to_string(scope))
-                        .unwrap_or_else(|| v8_str(scope, ""));
+                    let name_str = name_v
+                        .to_string(scope)
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    let val_s = if tag == "INPUT"
+                        && ty == "hidden"
+                        && name_str.eq_ignore_ascii_case("_charset_")
+                    {
+                        let sk_name = v8_str(scope, "__diting_form_submitting");
+                        let sub_key = v8::Private::for_api(scope, Some(sk_name));
+                        let is_submitting = form_obj
+                            .get_private(scope, sub_key)
+                            .is_some_and(|v| v.boolean_value(scope));
+                        if is_submitting {
+                            v8_str(scope, "")
+                        } else {
+                            v8_str(scope, "UTF-8")
+                        }
+                    } else {
+                        get_prop(scope, el, "value")
+                            .filter(|v| !v.is_null_or_undefined())
+                            .and_then(|v| v.to_string(scope))
+                            .unwrap_or_else(|| v8_str(scope, ""))
+                    };
                     form_data_push_pair(scope, d, name_v, val_s.into());
+                    append_dirname_if_applicable(scope, d, el, &tag, &ty);
                 }
             }
         }
@@ -347,6 +368,17 @@ pub(super) unsafe extern "C" fn cb_form_data_ctor(info: *const FunctionCallbackI
                     .and_then(|v| v.to_string(scope))
                     .unwrap_or_else(|| v8_str(scope, ""));
                 form_data_push_pair(scope, d, sname, sval.into());
+                let stag = get_prop(scope, sub, "tagName")
+                    .filter(|v| v.boolean_value(scope))
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope).to_ascii_uppercase())
+                    .unwrap_or_default();
+                let sty = get_prop(scope, sub, "type")
+                    .filter(|v| v.boolean_value(scope))
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
+                    .unwrap_or_default();
+                append_dirname_if_applicable(scope, d, sub, &stag, &sty);
             }
         }
     }
@@ -871,4 +903,166 @@ pub(super) fn esc_mp_bytes(raw: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+pub(super) fn read_control_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    f: Local<'_, v8::Object>,
+    tag: &str,
+) -> String {
+    if tag == "select" {
+        if let Some(v) = get_prop(scope, f, "value")
+            .filter(|x| !x.is_null_or_undefined())
+            .and_then(|x| x.to_string(scope))
+        {
+            return v.to_rust_string_lossy(scope);
+        }
+        return String::new();
+    }
+    if tag == "textarea" {
+        if let Some(v) = get_prop(scope, f, "value")
+            .filter(|x| !x.is_null_or_undefined())
+            .and_then(|x| x.to_string(scope))
+        {
+            return v.to_rust_string_lossy(scope);
+        }
+        return get_prop(scope, f, "textContent")
+            .filter(|x| !x.is_null_or_undefined())
+            .and_then(|x| x.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+    }
+    if let Some(v) = get_prop(scope, f, "value").filter(|x| !x.is_undefined()) {
+        return v
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+    }
+    let vk = v8_str(scope, "value");
+    call_method(scope, f, "getAttribute", &[vk.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
+/// Unicode Bidi strong directionality check (R / AL vs L) for `dir="auto"`.
+fn first_strong_dir(s: &str) -> Option<&'static str> {
+    for ch in s.chars() {
+        let cp = ch as u32;
+        // R / AL (Hebrew, Arabic, Syriac, Thaana, NKo, Samaritan, Mandaic, Presentation Forms)
+        let is_rtl = (0x0590..=0x08FF).contains(&cp)
+            || (0xFB1D..=0xFDFF).contains(&cp)
+            || (0xFE70..=0xFEFC).contains(&cp)
+            || (0x10800..=0x10FFF).contains(&cp)
+            || (0x1E800..=0x1EFFF).contains(&cp);
+        if is_rtl {
+            return Some("rtl");
+        }
+        // Strong L: ASCII letters or other non-RTL alphabetic characters.
+        if ch.is_ascii_alphabetic() || (ch.is_alphabetic() && !is_rtl) {
+            return Some("ltr");
+        }
+    }
+    None
+}
+
+fn elem_attr_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    name: &str,
+) -> Option<String> {
+    let k = v8_str(scope, name);
+    call_method(scope, el, "getAttribute", &[k.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+}
+
+/// HTML §3.2.6.4 element directionality (`"ltr"` or `"rtl"`).
+fn resolve_elem_directionality(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> &'static str {
+    let mut cur = Some(el);
+    let mut is_self = true;
+    let mut depth = 0u32;
+    while let Some(node) = cur {
+        if let Some(d) = elem_attr_str(scope, node, "dir") {
+            let dl = d.to_ascii_lowercase();
+            if dl == "rtl" {
+                return "rtl";
+            }
+            if dl == "ltr" {
+                return "ltr";
+            }
+            if dl == "auto" {
+                let text = if is_self {
+                    get_prop(scope, node, "value")
+                        .filter(|v| !v.is_null_or_undefined())
+                        .and_then(|v| v.to_string(scope))
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_default()
+                } else {
+                    get_prop(scope, node, "textContent")
+                        .filter(|v| !v.is_null_or_undefined())
+                        .and_then(|v| v.to_string(scope))
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_default()
+                };
+                if let Some(dir) = first_strong_dir(&text) {
+                    return dir;
+                }
+                return "ltr";
+            }
+        }
+        is_self = false;
+        depth += 1;
+        if depth > 512 {
+            break;
+        }
+        cur = get_prop(scope, node, "parentElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, node, "parentNode")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|p| get_prop(scope, p, "host"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            });
+    }
+    "ltr"
+}
+
+/// HTML §4.10.18.6 step 5.4/5.10: append `(dirname, directionality)` for
+/// applicable controls (`<textarea>` and `<input>` of text/hidden/submit/etc.).
+fn append_dirname_if_applicable(
+    scope: &mut v8::PinScope<'_, '_>,
+    d: Local<'_, v8::Array>,
+    el: Local<'_, v8::Object>,
+    tag: &str,
+    ty: &str,
+) {
+    let applies = tag == "TEXTAREA"
+        || (tag == "INPUT"
+            && matches!(
+                ty,
+                "hidden"
+                    | "text"
+                    | "search"
+                    | "tel"
+                    | "url"
+                    | "email"
+                    | "password"
+                    | "submit"
+                    | "reset"
+                    | "button"
+            ));
+    if !applies {
+        return;
+    }
+    let Some(dn) = elem_attr_str(scope, el, "dirname").filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let dir = resolve_elem_directionality(scope, el);
+    let dn_v = v8_str(scope, &dn);
+    let dir_v = v8_str(scope, dir);
+    form_data_push_pair(scope, d, dn_v.into(), dir_v.into());
 }

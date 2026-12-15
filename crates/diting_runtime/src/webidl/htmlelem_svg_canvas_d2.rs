@@ -424,7 +424,7 @@ unsafe extern "C" fn cb_canvas_to_blob(info: *const FunctionCallbackInfo) {
 }
 
 fn parse_js_int10(s: &str) -> Option<i64> {
-    let t = s.trim_start();
+    let t = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
     let (sign, rest) = if let Some(p) = t.strip_prefix('-') {
         (-1i64, p)
     } else if let Some(p) = t.strip_prefix('+') {
@@ -466,31 +466,37 @@ unsafe extern "C" fn cb_canvas_dim_set(info: *const FunctionCallbackInfo) {
     let Some(raw) = args.get(0).number_value(scope) else {
         return;
     };
-    let mut v = raw.floor();
-    if !v.is_finite() || v < 0.0 {
-        v = 0.0;
-    }
-    if v > 32767.0 {
-        v = 32767.0;
-    }
-    let vi = v as i32;
+    let fallback = if is_w { 300 } else { 150 };
+    let u = super::reflect::to_uint32(raw);
+    let vi = if u > i32::MAX as u32 {
+        fallback
+    } else {
+        u as i32
+    };
     let this = args.this();
     el_set_attr(scope, this, dim, &vi.to_string());
     if let Some(ctx) =
         get_prop(scope, this, "_ctx").and_then(|x| Local::<v8::Object>::try_from(x).ok())
     {
         if get_prop(scope, ctx, "_resize").is_some_and(|x| x.is_function()) {
+            let clamped = vi.min(32767);
             let w_v = if is_w {
-                v8::Integer::new(scope, vi).into()
+                v8::Integer::new(scope, clamped).into()
             } else {
-                get_prop(scope, this, "width")
-                    .unwrap_or_else(|| v8::Integer::new(scope, 300).into())
+                let cur_w = get_prop(scope, this, "width")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(300)
+                    .min(32767);
+                v8::Integer::new(scope, cur_w).into()
             };
             let h_v = if !is_w {
-                v8::Integer::new(scope, vi).into()
+                v8::Integer::new(scope, clamped).into()
             } else {
-                get_prop(scope, this, "height")
-                    .unwrap_or_else(|| v8::Integer::new(scope, 150).into())
+                let cur_h = get_prop(scope, this, "height")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(150)
+                    .min(32767);
+                v8::Integer::new(scope, cur_h).into()
             };
             let _ = call_method(scope, ctx, "_resize", &[w_v, h_v]);
         }
@@ -780,6 +786,13 @@ pub(crate) fn install_svg_and_canvas(
 
 // ---------- HTMLDialogElement -----------------------------------------------
 
+fn mark_event_trusted<'s>(scope: &mut v8::PinScope<'s, '_>, ev: Local<'s, v8::Object>) {
+    if let Some(st) = crate::native::event::state_of(scope, ev) {
+        let tr = v8::Boolean::new(scope, true);
+        st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+    }
+}
+
 fn make_toggle_event<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -797,7 +810,9 @@ fn make_toggle_event<'s>(
         set_bool(scope, init, "cancelable", true);
     }
     let tv = v8_str(scope, ev_type);
-    te.new_instance(scope, &[tv.into(), init.into()])
+    let ev = te.new_instance(scope, &[tv.into(), init.into()])?;
+    mark_event_trusted(scope, ev);
+    Some(ev)
 }
 
 fn schedule_dialog_timer(
@@ -805,11 +820,14 @@ fn schedule_dialog_timer(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     mode: i32,
+    gen_id: u32,
 ) {
-    let payload = v8::Array::new(scope, 2);
+    let payload = v8::Array::new(scope, 3);
     payload.set_index(scope, 0, el.into());
     let mv = v8::Integer::new(scope, mode);
     payload.set_index(scope, 1, mv.into());
+    let gv = v8::Integer::new_from_unsigned(scope, gen_id);
+    payload.set_index(scope, 2, gv.into());
     if let Some(cb) = v8::Function::builder_raw(cb_dialog_timer_fire)
         .data(payload.into())
         .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -817,6 +835,279 @@ fn schedule_dialog_timer(
     {
         let z = v8::Integer::new(scope, 0);
         let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+}
+
+/// HTML §4.11.4 "queue a dialog toggle event task" with coalescing.
+fn queue_dialog_toggle_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    old_state: &str,
+    new_state: &str,
+) {
+    let (kept_old, next_gen) = if let Some(prev) = get_prop(scope, el, "_dialogTogglePending")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        let o = prev
+            .get_index(scope, 0)
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| old_state.to_string());
+        let g = prev
+            .get_index(scope, 2)
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0)
+            .wrapping_add(1);
+        (o, g)
+    } else {
+        (old_state.to_string(), 1)
+    };
+    let pending = v8::Array::new(scope, 3);
+    let ov = v8_str(scope, &kept_old);
+    let nv = v8_str(scope, new_state);
+    let gv = v8::Integer::new_from_unsigned(scope, next_gen);
+    pending.set_index(scope, 0, ov.into());
+    pending.set_index(scope, 1, nv.into());
+    pending.set_index(scope, 2, gv.into());
+    def_own_hidden(scope, el, "_dialogTogglePending", pending.into());
+    schedule_dialog_timer(scope, global, el, 2, next_gen);
+}
+
+fn dialog_is_active_doc(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    let Some(doc) =
+        get_prop(scope, el, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    get_prop(scope, doc, "defaultView").is_some_and(|v| v.is_object())
+}
+
+fn elem_is_unrendered_or_inert(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    if el_has_attr(scope, el, "hidden") || el_has_attr(scope, el, "inert") {
+        return true;
+    }
+    let ln = get_prop(scope, el, "localName")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if ln == "dialog" && !el_has_attr(scope, el, "open") {
+        return true;
+    }
+    if let Some(st) =
+        get_prop(scope, el, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if get_prop(scope, st, "display")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("none"))
+        {
+            return true;
+        }
+    }
+    if let Some(gcs) = get_prop(scope, global, "getComputedStyle")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let Some(cs) = gcs
+            .call(scope, global.into(), &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let dk = v8_str(scope, "display");
+            if call_method(scope, cs, "getPropertyValue", &[dk.into()])
+                .map(|v| v.to_rust_string_lossy(scope))
+                .is_some_and(|d| d.trim().eq_ignore_ascii_case("none"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn elem_focusability(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> (bool, bool) {
+    // Returns (is_focusable, is_sequentially_focusable).
+    if el_has_attr(scope, el, "disabled") {
+        return (false, false);
+    }
+    let ln = get_prop(scope, el, "localName")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if ln == "input"
+        && el_get_attr(scope, el, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"))
+    {
+        return (false, false);
+    }
+    if let Some(ti_raw) = el_get_attr(scope, el, "tabindex") {
+        let trimmed = ti_raw.trim_matches(['\t', '\n', '\x0c', '\r', ' ']);
+        if let Ok(n) = trimmed.parse::<i32>() {
+            return (true, n >= 0);
+        }
+    }
+    let native_focusable = match ln.as_str() {
+        "button" | "input" | "select" | "textarea" | "iframe" => true,
+        "a" | "area" => el_has_attr(scope, el, "href"),
+        "summary" => true,
+        _ => el_get_attr(scope, el, "contenteditable")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("false")),
+    };
+    (native_focusable, native_focusable)
+}
+
+fn find_dialog_focus_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+    want_autofocus: bool,
+) -> Option<Local<'s, v8::Object>> {
+    let mut stack: Vec<Local<'s, v8::Object>> = Vec::new();
+    // Push children of root in reverse so pop() visits in tree order.
+    if let Some(kids) =
+        get_prop(scope, root, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let len = get_prop(scope, kids, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in (0..len).rev() {
+            if let Some(c) = kids
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                stack.push(c);
+            }
+        }
+    }
+    while let Some(el) = stack.pop() {
+        if elem_is_unrendered_or_inert(scope, global, el) {
+            continue;
+        }
+        let (focusable, seq_focusable) = elem_focusability(scope, el);
+        if want_autofocus {
+            if focusable && el_has_attr(scope, el, "autofocus") {
+                return Some(el);
+            }
+        } else if seq_focusable {
+            return Some(el);
+        }
+        if let Some(kids) =
+            get_prop(scope, el, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, kids, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in (0..len).rev() {
+                if let Some(c) = kids
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn focus_dialog_element_directly(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(el.into())) {
+        return;
+    }
+    let prev = get_prop(scope, global, "__diting_focused").filter(|v| v.boolean_value(scope));
+    if let Some(p) = prev {
+        let _ = call_global(scope, global, "_fireBlurFamily", &[p, el.into()]);
+    }
+    set_prop(scope, global, "__diting_focused", el.into());
+    set_prop(scope, global, "__diting_click_target", el.into());
+}
+
+fn dialog_save_prev_focus(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    dialog: Local<'_, v8::Object>,
+) {
+    let prev = get_prop(scope, global, "__diting_focused")
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            get_prop(scope, dialog, "ownerDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| get_prop(scope, d, "activeElement"))
+                .filter(|v| v.is_object())
+        })
+        .unwrap_or_else(|| v8::null(scope).into());
+    def_own_hidden(scope, dialog, "_dialogPreviouslyFocused", prev);
+}
+
+fn dialog_focus_steps(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    dialog: Local<'_, v8::Object>,
+) {
+    if !get_prop(scope, dialog, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    if elem_is_unrendered_or_inert(scope, global, dialog) {
+        return;
+    }
+    let target = if el_has_attr(scope, dialog, "autofocus") {
+        dialog
+    } else if let Some(af) = find_dialog_focus_target(scope, global, dialog, true) {
+        af
+    } else if let Some(sf) = find_dialog_focus_target(scope, global, dialog, false) {
+        sf
+    } else {
+        dialog
+    };
+    if target.strict_equals(dialog.into()) {
+        if el_has_attr(scope, dialog, "tabindex") {
+            let _ = call_method(scope, dialog, "focus", &[]);
+        } else {
+            focus_dialog_element_directly(scope, global, dialog);
+        }
+    } else {
+        let _ = call_method(scope, target, "focus", &[]);
+    }
+}
+
+fn dialog_restore_focus(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    dialog: Local<'_, v8::Object>,
+) {
+    let prev = get_prop(scope, dialog, "_dialogPreviouslyFocused")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let nl = v8::null(scope);
+    def_own_hidden(scope, dialog, "_dialogPreviouslyFocused", nl.into());
+    if let Some(p) = prev {
+        let ln = get_prop(scope, p, "localName")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let connected = get_prop(scope, p, "isConnected").is_some_and(|v| v.boolean_value(scope));
+        if connected
+            && ln != "body"
+            && ln != "html"
+            && !elem_is_unrendered_or_inert(scope, global, p)
+        {
+            let _ = call_method(scope, p, "focus", &[]);
+            return;
+        }
+    }
+    if let Some(cur) = get_prop(scope, global, "__diting_focused")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let inside = cur.strict_equals(dialog.into())
+            || call_method(scope, dialog, "contains", &[cur.into()])
+                .is_some_and(|v| v.boolean_value(scope));
+        if inside {
+            let _ = call_global(scope, global, "_fireBlurFamily", &[cur.into(), nl.into()]);
+            set_prop(scope, global, "__diting_focused", nl.into());
+        }
     }
 }
 
@@ -841,11 +1132,6 @@ unsafe extern "C" fn cb_dialog_timer_fire(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
     match mode {
-        0 => {
-            if let Some(ev) = make_toggle_event(tc, global, "toggle", "open", "closed", false) {
-                let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
-            }
-        }
         1 => {
             if let Some(ev_ctor) =
                 get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -855,12 +1141,40 @@ unsafe extern "C" fn cb_dialog_timer_fire(info: *const FunctionCallbackInfo) {
                 set_bool(tc, init, "cancelable", false);
                 let tv = v8_str(tc, "close");
                 if let Some(ev) = ev_ctor.new_instance(tc, &[tv.into(), init.into()]) {
+                    mark_event_trusted(tc, ev);
                     let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
                 }
             }
         }
         _ => {
-            if let Some(ev) = make_toggle_event(tc, global, "toggle", "closed", "open", false) {
+            let expected_gen = arr
+                .get_index(tc, 2)
+                .and_then(|v| v.uint32_value(tc))
+                .unwrap_or(0);
+            let Some(pending) = get_prop(tc, el, "_dialogTogglePending")
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            else {
+                return;
+            };
+            let cur_gen = pending
+                .get_index(tc, 2)
+                .and_then(|v| v.uint32_value(tc))
+                .unwrap_or(0);
+            if expected_gen != 0 && cur_gen != expected_gen {
+                return;
+            }
+            let old_s = pending
+                .get_index(tc, 0)
+                .map(|v| v.to_rust_string_lossy(tc))
+                .unwrap_or_else(|| "closed".to_string());
+            let new_s = pending
+                .get_index(tc, 1)
+                .map(|v| v.to_rust_string_lossy(tc))
+                .unwrap_or_else(|| "open".to_string());
+            // Clear pending BEFORE dispatch so re-entrant listeners start a fresh transition.
+            let nl = v8::null(tc);
+            def_own_hidden(tc, el, "_dialogTogglePending", nl.into());
+            if let Some(ev) = make_toggle_event(tc, global, "toggle", &old_s, &new_s, false) {
                 let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
             }
         }
@@ -888,15 +1202,19 @@ fn dialog_close_impl(
     if let Some(bev) = make_toggle_event(scope, global, "beforetoggle", "open", "closed", false) {
         let _ = call_method(scope, el, "dispatchEvent", &[bev.into()]);
     }
+    if !el_has_attr(scope, el, "open") {
+        return;
+    }
     el_rm_attr(scope, el, "open");
     let bf = v8::Boolean::new(scope, false);
     def_own_hidden(scope, el, "_dialogModal", bf.into());
     if let Some(rs) = coerced_ret {
         set_prop(scope, el, "_returnValue", rs.into());
     }
-    schedule_dialog_timer(scope, global, el, 0);
+    dialog_restore_focus(scope, global, el);
+    queue_dialog_toggle_event(scope, global, el, "open", "closed");
     if fire_close {
-        schedule_dialog_timer(scope, global, el, 1);
+        schedule_dialog_timer(scope, global, el, 1, 0);
     }
 }
 
@@ -1005,10 +1323,12 @@ unsafe extern "C" fn cb_dialog_show(info: *const FunctionCallbackInfo) {
     if el_has_attr(scope, this, "open") {
         return;
     }
+    dialog_save_prev_focus(scope, global, this);
     el_set_attr(scope, this, "open", "");
     let bf = v8::Boolean::new(scope, false);
     def_own_hidden(scope, this, "_dialogModal", bf.into());
-    schedule_dialog_timer(scope, global, this, 2);
+    dialog_focus_steps(scope, global, this);
+    queue_dialog_toggle_event(scope, global, this, "closed", "open");
 }
 
 unsafe extern "C" fn cb_dialog_show_modal(info: *const FunctionCallbackInfo) {
@@ -1021,10 +1341,10 @@ unsafe extern "C" fn cb_dialog_show_modal(info: *const FunctionCallbackInfo) {
         svg_throw_dom(scope, "The dialog is already open.", "InvalidStateError");
         return;
     }
-    if !get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+    if !dialog_is_active_doc(scope, this) {
         svg_throw_dom(
             scope,
-            "The dialog is not connected to a document.",
+            "The dialog is not connected to an active document.",
             "InvalidStateError",
         );
         return;
@@ -1038,13 +1358,15 @@ unsafe extern "C" fn cb_dialog_show_modal(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    if el_has_attr(scope, this, "open") {
+    if el_has_attr(scope, this, "open") || !dialog_is_active_doc(scope, this) {
         return;
     }
+    dialog_save_prev_focus(scope, global, this);
     el_set_attr(scope, this, "open", "");
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_dialogModal", bt.into());
-    schedule_dialog_timer(scope, global, this, 2);
+    dialog_focus_steps(scope, global, this);
+    queue_dialog_toggle_event(scope, global, this, "closed", "open");
 }
 
 unsafe extern "C" fn cb_dialog_close_mth(info: *const FunctionCallbackInfo) {
@@ -1060,6 +1382,7 @@ unsafe extern "C" fn cb_dialog_close_mth(info: *const FunctionCallbackInfo) {
         return;
     }
     if !el_has_attr(scope, this, "open")
+        || !get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
         || get_prop(scope, this, "_dialogCancelFiring").is_some_and(|v| v.boolean_value(scope))
     {
         return;
@@ -1077,6 +1400,7 @@ unsafe extern "C" fn cb_dialog_close_mth(info: *const FunctionCallbackInfo) {
             set_bool(tc, init, "cancelable", true);
             let tv = v8_str(tc, "cancel");
             if let Some(ev) = ev_ctor.new_instance(tc, &[tv.into(), init.into()]) {
+                mark_event_trusted(tc, ev);
                 let _ = call_method(tc, this, "dispatchEvent", &[ev.into()]);
                 if !tc.has_caught() {
                     canceled =
@@ -1097,7 +1421,10 @@ unsafe extern "C" fn cb_dialog_close_mth(info: *const FunctionCallbackInfo) {
         scope.throw_exception(ex);
         return;
     }
-    if !canceled {
+    if !canceled
+        && el_has_attr(scope, this, "open")
+        && get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+    {
         dialog_close_impl(scope, global, this, args.get(0), true);
     }
 }

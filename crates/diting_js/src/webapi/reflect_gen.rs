@@ -136,7 +136,7 @@ pub static SPECS: &[ReflectSpec] = &[
     ReflectSpec { iface: "HTMLLinkElement", member: "media", attr: "media", kind: ReflectKind::String, default: "", invalid: "", empty: None, map: &[], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["link"] },
     ReflectSpec { iface: "HTMLLinkElement", member: "hreflang", attr: "hreflang", kind: ReflectKind::String, default: "", invalid: "", empty: None, map: &[], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["link"] },
     ReflectSpec { iface: "HTMLLinkElement", member: "type", attr: "type", kind: ReflectKind::String, default: "", invalid: "", empty: None, map: &[], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["link"] },
-    ReflectSpec { iface: "HTMLLinkElement", member: "as", attr: "as", kind: ReflectKind::Enum, default: "", invalid: "", empty: None, map: &[("fetch", "fetch"), ("font", "font"), ("image", "image"), ("script", "script"), ("style", "style"), ("track", "track")], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["link"] },
+    ReflectSpec { iface: "HTMLLinkElement", member: "as", attr: "as", kind: ReflectKind::Enum, default: "", invalid: "", empty: None, map: &[("audio", "audio"), ("audioworklet", "audioworklet"), ("document", "document"), ("embed", "embed"), ("fetch", "fetch"), ("font", "font"), ("frame", "frame"), ("iframe", "iframe"), ("image", "image"), ("json", "json"), ("manifest", "manifest"), ("object", "object"), ("paintworklet", "paintworklet"), ("report", "report"), ("script", "script"), ("serviceworker", "serviceworker"), ("sharedworker", "sharedworker"), ("style", "style"), ("track", "track"), ("video", "video"), ("webidentity", "webidentity"), ("worker", "worker"), ("xslt", "xslt")], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["link"] },
     ReflectSpec { iface: "HTMLLinkElement", member: "referrerPolicy", attr: "referrerpolicy", kind: ReflectKind::Enum, default: "", invalid: "", empty: None, map: &[("no-referrer", "no-referrer"), ("no-referrer-when-downgrade", "no-referrer-when-downgrade"), ("origin", "origin"), ("origin-when-cross-origin", "origin-when-cross-origin"), ("same-origin", "same-origin"), ("strict-origin", "strict-origin"), ("strict-origin-when-cross-origin", "strict-origin-when-cross-origin"), ("unsafe-url", "unsafe-url")], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["link"] },
     ReflectSpec { iface: "HTMLLinkElement", member: "fetchPriority", attr: "fetchpriority", kind: ReflectKind::Enum, default: "auto", invalid: "auto", empty: None, map: &[("high", "high"), ("low", "low")], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["link"] },
     ReflectSpec { iface: "HTMLLinkElement", member: "imageSrcset", attr: "imagesrcset", kind: ReflectKind::String, default: "", invalid: "", empty: None, map: &[], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["link"] },
@@ -245,6 +245,7 @@ pub static SPECS: &[ReflectSpec] = &[
     ReflectSpec { iface: "HTMLTrackElement", member: "srclang", attr: "srclang", kind: ReflectKind::String, default: "", invalid: "", empty: None, map: &[], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["track"] },
     ReflectSpec { iface: "HTMLTrackElement", member: "label", attr: "label", kind: ReflectKind::String, default: "", invalid: "", empty: None, map: &[], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["track"] },
     ReflectSpec { iface: "HTMLTrackElement", member: "default", attr: "default", kind: ReflectKind::BoolPresence, default: "", invalid: "", empty: None, map: &[], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["track"] },
+    ReflectSpec { iface: "HTMLDataElement", member: "value", attr: "value", kind: ReflectKind::String, default: "", invalid: "", empty: None, map: &[], min: 0, udefault: 0, fallback_doc: false, null_removes: false, tags: &["data"] },
 ];
 
 #[allow(dead_code)]
@@ -928,5 +929,12 @@ pub static PLAN: &[ReflectIfacePlan] = &[
         ReflectEntry::Constant { member: "ERROR", val: 3 }
         ],
         order: &["kind", "src", "srclang", "label", "default", "readyState", "track", "NONE", "LOADING", "LOADED", "ERROR", "constructor"],
+    },
+    ReflectIfacePlan {
+        iface: "HTMLDataElement",
+        entries: &[
+        ReflectEntry::Reflect { member: "value", spec_idx: 237, force: true, wrap: WrapConv::Str }
+        ],
+        order: &["constructor", "value"],
     },
 ];

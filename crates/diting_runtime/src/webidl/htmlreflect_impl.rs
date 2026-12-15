@@ -1176,16 +1176,8 @@ pub(super) unsafe extern "C" fn cb_hr_call(info: *const FunctionCallbackInfo) {
             }
         }
         2 => {}
-        3 => throw_dom_exception(
-            scope,
-            "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() requires user activation.",
-            "NotAllowedError",
-        ),
-        4 => throw_dom_exception(
-            scope,
-            "Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() requires user activation.",
-            "NotAllowedError",
-        ),
+        3 => run_show_picker(scope, el, false),
+        4 => run_show_picker(scope, el, true),
         5 => {
             let ctx = "Failed to execute 'item' on 'HTMLSelectElement'";
             if !require_args(scope, args.length(), 1, ctx) {
@@ -1249,4 +1241,218 @@ pub(super) unsafe extern "C" fn cb_hr_call(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
+}
+
+fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_select: bool) {
+    use super::blob_form_d1e::{get_prop, set_prop, v8_str};
+    let global = scope.get_current_context().global(scope);
+    let iface = if is_select {
+        "HTMLSelectElement"
+    } else {
+        "HTMLInputElement"
+    };
+
+    // 1. Mutable check (disabled, or readonly for applicable input types).
+    let dis_sel = v8_str(scope, ":disabled");
+    let is_disabled = get_attr(scope, el, "disabled").is_some()
+        || call_m(scope, el, "matches", &[dis_sel.into()]).is_some_and(|v| v.boolean_value(scope));
+    if is_disabled {
+        throw_dom_exception(
+            scope,
+            &format!("Failed to execute 'showPicker' on '{iface}': showPicker() cannot be used on immutable controls."),
+            "InvalidStateError",
+        );
+        return;
+    }
+
+    let itype = if is_select {
+        String::new()
+    } else {
+        get_prop(scope, el, "type")
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_else(|| "text".to_string())
+    };
+    if !is_select {
+        let no_readonly = matches!(
+            itype.as_str(),
+            "button"
+                | "checkbox"
+                | "color"
+                | "file"
+                | "hidden"
+                | "image"
+                | "radio"
+                | "range"
+                | "reset"
+                | "submit"
+        );
+        if !no_readonly && get_attr(scope, el, "readonly").is_some() {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() cannot be used on immutable controls.",
+                "InvalidStateError",
+            );
+            return;
+        }
+    }
+
+    // 2. Cross-origin iframe check (file and color inputs are exempt per HTML §4.10.5.3).
+    let dv = get_prop(scope, el, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "defaultView"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let exempt_xorig = !is_select && (itype == "file" || itype == "color");
+    if !exempt_xorig {
+        let is_xorig = if let Some(w) = dv {
+            if !w.strict_equals(global.into()) {
+                let wo = super::iframe_nav_d1n::window_origin(scope, global, Some(w), "null");
+                let to = super::iframe_nav_d1n::window_origin(scope, global, None, "null");
+                wo == "null" || to == "null" || wo != to
+            } else if let Some(top_w) =
+                get_prop(scope, global, "top").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if !top_w.strict_equals(global.into()) {
+                    let wo =
+                        super::iframe_nav_d1n::window_origin(scope, global, Some(global), "null");
+                    let to =
+                        super::iframe_nav_d1n::window_origin(scope, global, Some(top_w), "null");
+                    wo == "null" || to == "null" || wo != to
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_xorig {
+            throw_dom_exception(
+                scope,
+                &format!("Failed to execute 'showPicker' on '{iface}': showPicker() called from cross-origin iframe."),
+                "SecurityError",
+            );
+            return;
+        }
+    }
+
+    // 3. Transient user activation check.
+    let ua_obj = dv
+        .and_then(|w| get_prop(scope, w, "navigator"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|n| get_prop(scope, n, "userActivation"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, "navigator")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|n| get_prop(scope, n, "userActivation"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+        .or_else(|| {
+            get_prop(scope, global, "__diting_userActivation")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    let is_active = ua_obj
+        .and_then(|u| get_prop(scope, u, "isActive"))
+        .is_some_and(|v| v.boolean_value(scope));
+    if !is_active {
+        let msg = if is_select {
+            "Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() requires user activation."
+        } else {
+            "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() requires user activation."
+        };
+        throw_dom_exception(scope, msg, "NotAllowedError");
+        return;
+    }
+
+    // 4. Being rendered check for <select> (HTML §4.10.7).
+    if is_select {
+        let connected = get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope));
+        if !connected || !is_element_being_rendered(scope, global, el) {
+            throw_dom_exception(
+                scope,
+                "Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() cannot be called on a select element that is not being rendered.",
+                "NotSupportedError",
+            );
+            return;
+        }
+    }
+
+    // 5. Consume transient user activation without focusing the element.
+    if let Some(ua) = ua_obj {
+        let f = v8::Boolean::new(scope, false);
+        set_prop(scope, ua, "_isActive", f.into());
+    }
+}
+
+fn is_element_being_rendered(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    el: Local<v8::Object>,
+) -> bool {
+    use super::blob_form_d1e::{get_prop, v8_str};
+    let gcs = get_prop(scope, global, "getComputedStyle")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let disp_k = v8_str(scope, "display");
+    let cv_k = v8_str(scope, "content-visibility");
+    let mut cur = Some(el);
+    let mut depth = 0u32;
+    while let Some(node) = cur {
+        let mut disp = String::new();
+        let mut cv = String::new();
+        if let Some(f) = gcs {
+            if let Some(cs) = f
+                .call(scope, global.into(), &[node.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(v) = call_m(scope, cs, "getPropertyValue", &[disp_k.into()]) {
+                    disp = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
+                }
+                if depth > 0 {
+                    if let Some(v) = call_m(scope, cs, "getPropertyValue", &[cv_k.into()]) {
+                        cv = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
+                    }
+                }
+            }
+        }
+        if disp.is_empty() {
+            if let Some(st) =
+                get_prop(scope, node, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(v) = get_prop(scope, st, "display") {
+                    disp = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
+                }
+            }
+        }
+        if disp == "none" {
+            return false;
+        }
+        if depth > 0 {
+            if cv.is_empty() {
+                if let Some(st) = get_prop(scope, node, "style")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if let Some(v) = get_prop(scope, st, "contentVisibility") {
+                        cv = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
+                    }
+                }
+            }
+            if cv == "hidden" {
+                return false;
+            }
+        }
+        depth += 1;
+        if depth > 512 {
+            break;
+        }
+        cur = get_prop(scope, node, "parentElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, node, "parentNode")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|p| get_prop(scope, p, "host"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            });
+    }
+    true
 }

@@ -222,7 +222,10 @@ impl RuleDeps {
                 // directionality, `:read-only` editability): an attr write
                 // on E can flip these on E's whole subtree, so they re-match
                 // there, not at the element alone.
-                PseudoClass::Dir { .. } | PseudoClass::ReadOnly | PseudoClass::ReadWrite => {
+                PseudoClass::Dir { .. }
+                | PseudoClass::Lang(_)
+                | PseudoClass::ReadOnly
+                | PseudoClass::ReadWrite => {
                     self.wild = true;
                     self.wild_inherited = true;
                 }

@@ -139,41 +139,7 @@ pub(super) fn resolve_url_against(
         .map(|s| s.to_rust_string_lossy(tc))
 }
 
-fn read_control_val(
-    scope: &mut v8::PinScope<'_, '_>,
-    f: Local<'_, v8::Object>,
-    tag: &str,
-) -> String {
-    if tag == "select" {
-        if let Some(v) = get_prop(scope, f, "value")
-            .filter(|x| !x.is_null_or_undefined())
-            .and_then(|x| x.to_string(scope))
-        {
-            return v.to_rust_string_lossy(scope);
-        }
-        return String::new();
-    }
-    if tag == "textarea" {
-        if let Some(v) = get_prop(scope, f, "value")
-            .filter(|x| !x.is_null_or_undefined())
-            .and_then(|x| x.to_string(scope))
-        {
-            return v.to_rust_string_lossy(scope);
-        }
-        return get_prop(scope, f, "textContent")
-            .filter(|x| !x.is_null_or_undefined())
-            .and_then(|x| x.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-    }
-    if let Some(v) = get_prop(scope, f, "value").filter(|x| !x.is_undefined()) {
-        return v
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-    }
-    el_get_attr(scope, f, "value").unwrap_or_default()
-}
+use super::form_data_d1e::read_control_val;
 
 /// Finds the `<iframe name=...>` element registered on this window whose
 /// `name` matches a form `target` (the browsing-context name lookup).
@@ -224,8 +190,15 @@ fn collect_submit_entries<'s>(
             if let Some(so) = sub_obj {
                 argv.push(so.into());
             }
+            let sk_name = v8_str(scope, "__diting_form_submitting");
+            let sub_key = v8::Private::for_api(scope, Some(sk_name));
+            let bt = v8::Boolean::new(scope, true);
+            let bf = v8::Boolean::new(scope, false);
+            let _ = el.set_private(scope, sub_key, bt.into());
             v8::tc_scope!(let tc, scope);
-            if let Some(fd_obj) = fd_ctor.new_instance(tc, &argv) {
+            let fd_res = fd_ctor.new_instance(tc, &argv);
+            let _ = el.set_private(tc, sub_key, bf.into());
+            if let Some(fd_obj) = fd_res {
                 let mut entries = Vec::new();
                 if let Some(pairs) =
                     get_prop(tc, fd_obj, "_d").and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -337,6 +310,14 @@ fn navigate_form_submit(
     el: Local<'_, v8::Object>,
     submitter_val: Local<'_, v8::Value>,
 ) {
+    let ck_name = v8_str(scope, "__diting_form_constructing_entry_list");
+    let constructing_key = v8::Private::for_api(scope, Some(ck_name));
+    if el
+        .get_private(scope, constructing_key)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
     let sub_obj = Local::<v8::Object>::try_from(submitter_val)
         .ok()
         .filter(|_| !submitter_val.is_null_or_undefined());
@@ -870,42 +851,63 @@ unsafe extern "C" fn cb_form_request_submit(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    let valid = call_global(scope, global, "__interactiveValidate", &[this.into(), sub])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(true);
-    if !valid {
+    let fk_name = v8_str(scope, "__diting_form_firing_sub");
+    let firing_key = v8::Private::for_api(scope, Some(fk_name));
+    if this
+        .get_private(scope, firing_key)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
         return;
     }
-    let Some(se_ctor) = get_prop(scope, global, "SubmitEvent")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let init = v8::Object::new(scope);
-    set_bool(scope, init, "bubbles", true);
-    set_bool(scope, init, "cancelable", true);
-    let sub_init: Local<v8::Value> = if sub.is_undefined() {
-        v8::null(scope).into()
-    } else {
-        sub
-    };
-    set_prop(scope, init, "submitter", sub_init);
-    let tv = v8_str(scope, "submit");
-    let Some(sev) = se_ctor.new_instance(scope, &[tv.into(), init.into()]) else {
-        return;
-    };
-    let kt = v8_str(scope, "isTrusted");
     let bt = v8::Boolean::new(scope, true);
-    let _ = call_global(
-        scope,
-        global,
-        "_eventState",
-        &[sev.into(), kt.into(), bt.into()],
-    );
-    let not_cancelled = call_method(scope, this, "dispatchEvent", &[sev.into()])
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(true);
-    if not_cancelled {
+    let bf = v8::Boolean::new(scope, false);
+    let _ = this.set_private(scope, firing_key, bt.into());
+    let (should_nav, caught) = {
+        v8::tc_scope!(let tc, scope);
+        let mut go = false;
+        let valid = call_global(tc, global, "__interactiveValidate", &[this.into(), sub])
+            .map(|v| v.boolean_value(tc))
+            .unwrap_or(true);
+        if !tc.has_caught() && valid {
+            if let Some(se_ctor) = get_prop(tc, global, "SubmitEvent")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let init = v8::Object::new(tc);
+                set_bool(tc, init, "bubbles", true);
+                set_bool(tc, init, "cancelable", true);
+                let sub_init: Local<v8::Value> = if sub.is_undefined() {
+                    v8::null(tc).into()
+                } else {
+                    sub
+                };
+                set_prop(tc, init, "submitter", sub_init);
+                let tv = v8_str(tc, "submit");
+                if let Some(sev) = se_ctor.new_instance(tc, &[tv.into(), init.into()]) {
+                    if let Some(st) = crate::native::event::state_of(tc, sev) {
+                        let tr = v8::Boolean::new(tc, true);
+                        st.set_index(tc, crate::native::event::S_TRUSTED, tr.into());
+                    }
+                    go = call_method(tc, this, "dispatchEvent", &[sev.into()])
+                        .map(|v| v.boolean_value(tc))
+                        .unwrap_or(true);
+                }
+            }
+        }
+        let ex = if tc.has_caught() {
+            let e = tc.exception();
+            tc.reset();
+            e
+        } else {
+            None
+        };
+        (go && ex.is_none(), ex)
+    };
+    let _ = this.set_private(scope, firing_key, bf.into());
+    if let Some(ex) = caught {
+        scope.throw_exception(ex);
+        return;
+    }
+    if should_nav {
         navigate_form_submit(scope, global, this, sub);
     }
 }
@@ -929,6 +931,10 @@ unsafe extern "C" fn cb_form_reset(info: *const FunctionCallbackInfo) {
     let Some(ev) = ev_ctor.new_instance(scope, &[tv.into(), init.into()]) else {
         return;
     };
+    if let Some(st) = crate::native::event::state_of(scope, ev) {
+        let tr = v8::Boolean::new(scope, true);
+        st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+    }
     let ok = call_method(scope, this, "dispatchEvent", &[ev.into()])
         .map(|v| v.boolean_value(scope))
         .unwrap_or(true);

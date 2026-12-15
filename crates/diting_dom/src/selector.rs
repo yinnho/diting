@@ -142,6 +142,8 @@ pub enum PseudoClass {
     /// HTML §4.15.3 `:valid` / `:invalid`.
     Valid,
     Invalid,
+    /// CSS Selectors 4 §7.2 `:lang(...)`.
+    Lang(Vec<String>),
 }
 
 impl parser::NonTSPseudoClass for PseudoClass {
@@ -203,6 +205,7 @@ impl ToCss for PseudoClass {
             }
             PseudoClass::Valid => dest.write_str(":valid"),
             PseudoClass::Invalid => dest.write_str(":invalid"),
+            PseudoClass::Lang(ranges) => crate::selector_lang::write_lang_css(ranges, dest),
         }
     }
 }
@@ -316,6 +319,11 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
         parser: &mut diting_cssparser::Parser<'_>,
         _after_part: bool,
     ) -> Result<PseudoClass, diting_cssparser::ParseError<Self::Error>> {
+        if name.eq_ignore_ascii_case("lang") {
+            return Ok(PseudoClass::Lang(crate::selector_lang::parse_lang_ranges(
+                parser,
+            )?));
+        }
         if name.eq_ignore_ascii_case("dir") {
             let rtl = match parser.expect_ident().map(|i| i.as_ref()) {
                 Ok("ltr") => false,
@@ -1096,26 +1104,30 @@ impl<'a> Element for DomElement<'a> {
             PseudoClass::Checked => self
                 .tree
                 .with_node(self.node_id, |n| {
-                    let checkable = n.as_element().is_some_and(|e| {
-                        e.local.as_str() == "option"
-                            || (e.local.as_str() == "input"
-                                && matches!(
-                                    n.get_attribute("type")
-                                        .map(|t| t.to_ascii_lowercase())
-                                        .as_deref(),
-                                    Some("checkbox" | "radio")
-                                ))
-                    });
-                    // A checkbox/radio's dirty checkedness (el.checked = x) or
-                    // an <option>'s live selectedness (opt.selected = x) beats
-                    // the parsed attribute, as in the IDL getters.
-                    match n.live_checked() {
-                        Some(c) if checkable => c,
-                        _ => {
-                            n.get_attribute("checked").is_some()
-                                || n.get_attribute("selected").is_some()
-                        }
+                    let Some(e) = n.as_element() else {
+                        return false;
+                    };
+                    if e.ns != ns!(html) {
+                        return false;
                     }
+                    if e.local.as_str() == "option" {
+                        return n
+                            .live_checked()
+                            .unwrap_or_else(|| n.get_attribute("selected").is_some());
+                    }
+                    if e.local.as_str() == "input"
+                        && matches!(
+                            n.get_attribute("type")
+                                .map(|t| t.to_ascii_lowercase())
+                                .as_deref(),
+                            Some("checkbox" | "radio")
+                        )
+                    {
+                        return n
+                            .live_checked()
+                            .unwrap_or_else(|| n.get_attribute("checked").is_some());
+                    }
+                    false
                 })
                 .unwrap_or(false),
             // Checkbox with indeterminate = true, or a <progress> with no
@@ -1220,6 +1232,9 @@ impl<'a> Element for DomElement<'a> {
             // attribute on the self-or-ancestor chain wins, everything under
             // it inherits (an undirected child inside dir=rtl is :dir(rtl)).
             PseudoClass::Dir { rtl } => self.resolved_dir_rtl() == *rtl,
+            PseudoClass::Lang(ranges) => {
+                crate::selector_lang::matches_lang_pseudo(self.tree, self.node_id, ranges)
+            }
             // The fragment's element, not its ancestors. The first id wins,
             // same element getElementById returns.
             PseudoClass::Target => {

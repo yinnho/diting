@@ -347,6 +347,15 @@ fn populate_iframe_doc_html(
         v8::null(scope).into()
     };
     set_prop(scope, this, "_doctype", doctype_val);
+    let cm_v = v8_str(
+        scope,
+        if doctype_val.is_null() {
+            "BackCompat"
+        } else {
+            "CSS1Compat"
+        },
+    );
+    set_prop(scope, this, "_compatMode", cm_v.into());
 
     let Some(doc) =
         get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -676,7 +685,12 @@ unsafe extern "C" fn cb_iframe_doc_acc(info: *const FunctionCallbackInfo) {
                 rv.set(v);
             }
         }
-        11 => rv.set(v8_str(scope, "CSS1Compat").into()),
+        11 => {
+            let cm = get_prop(scope, this, "_compatMode")
+                .filter(|v| v.is_string())
+                .unwrap_or_else(|| v8_str(scope, "CSS1Compat").into());
+            rv.set(cm);
+        }
         13 => {
             let fl = v8::Boolean::new(scope, false);
             if call_global(scope, global, "__cookieGate", &[fl.into()]).is_none() {

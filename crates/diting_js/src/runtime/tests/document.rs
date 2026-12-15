@@ -5,7 +5,7 @@ use super::common::setup_runtime;
 fn test_document_title() {
     let mut rt = setup_runtime("<html><head><title>Test</title></head><body></body></html>");
     let title = rt.evaluate("document.title").unwrap();
-    assert_eq!(title, serde_json::json!("Test Page"));
+    assert_eq!(title, serde_json::json!("Test"));
 }
 
 /// #177: `link.rev` and `meta.scheme` — the obsolete-but-reflected

@@ -42,8 +42,8 @@ pub(crate) fn parse_import_attributes(
 ) -> Result<RequestedModuleType, ModuleLoaderError> {
     let stride = if has_positions { 3 } else { 2 };
     let len = attrs.length();
+    let mut pairs: Vec<(String, String)> = Vec::new();
     let mut i = 0;
-    let mut module_type = RequestedModuleType::JavaScript;
     while i + 1 < len {
         let Some(k_data) = attrs.get(scope, i) else {
             break;
@@ -59,23 +59,33 @@ pub(crate) fn parse_import_attributes(
             i += stride;
             continue;
         };
-        let key = k_str.to_rust_string_lossy(scope);
-        let val = v_str.to_rust_string_lossy(scope);
+        pairs.push((
+            k_str.to_rust_string_lossy(scope),
+            v_str.to_rust_string_lossy(scope),
+        ));
+        i += stride;
+    }
+    // Check unsupported attribute keys BEFORE validating `type` values so
+    // error order is specifier -> attribute key -> type attribute value.
+    for (key, _) in &pairs {
         if key != "type" {
             return Err(ModuleLoaderError::generic(format!(
                 "Import attribute \"{key}\" is not supported"
             )));
         }
+    }
+    let mut module_type = RequestedModuleType::JavaScript;
+    for (_, val) in pairs {
         module_type = match val.as_str() {
             "json" => RequestedModuleType::Json,
             "css" => RequestedModuleType::Css,
+            "text" => RequestedModuleType::Text,
             other => {
                 return Err(ModuleLoaderError::generic(format!(
                     "\"{other}\" is not a valid module type"
                 )));
             }
         };
-        i += stride;
     }
     Ok(module_type)
 }
@@ -329,17 +339,19 @@ impl ModuleMap {
                 v8::Local::<v8::ModuleRequest>::try_from(requests_fixed.get(tc, i).unwrap())
                     .unwrap();
             let specifier_key = module_request.get_specifier().to_rust_string_lossy(tc);
-            let req_type =
-                match parse_import_attributes(tc, module_request.get_import_attributes(), true) {
-                    Ok(t) => t,
-                    Err(e) => return Err(super::ModuleError::Loader(e)),
-                };
+            // Resolve specifier BEFORE validating import attributes so error
+            // order is specifier -> attribute key -> type attribute value.
             let resolved = match self.loader.resolve(&specifier_key, name) {
                 Ok(u) => u,
                 Err(e) => {
                     return Err(super::ModuleError::Loader(e));
                 }
             };
+            let req_type =
+                match parse_import_attributes(tc, module_request.get_import_attributes(), true) {
+                    Ok(t) => t,
+                    Err(e) => return Err(super::ModuleError::Loader(e)),
+                };
             requests.push(PreResolvedRequest {
                 specifier_key,
                 module_type: req_type,

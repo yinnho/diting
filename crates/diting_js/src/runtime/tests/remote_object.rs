@@ -13,7 +13,7 @@ async fn test_call_function_on_no_args() {
         .call_function_on("() => document.title", None, &[], true)
         .await
         .unwrap();
-    assert_eq!(result.value.unwrap(), serde_json::json!("Test Page"));
+    assert_eq!(result.value.unwrap(), serde_json::json!("Test"));
 }
 
 #[tokio::test(flavor = "current_thread")]

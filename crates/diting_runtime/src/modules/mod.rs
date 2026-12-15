@@ -62,13 +62,66 @@ impl std::fmt::Display for ModuleLoaderError {
 
 impl std::error::Error for ModuleLoaderError {}
 
-/// Module type requested by import attributes (`with { type: "json" | "css" }`).
+/// Module type requested by import attributes (`with { type: "json" | "css" | "text" }`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RequestedModuleType {
     #[default]
     JavaScript,
     Json,
     Css,
+    Text,
+}
+
+/// WHATWG Encoding §4.2 "UTF-8 decode": strip ONLY a leading UTF-8 BOM
+/// (`0xEF 0xBB 0xBF`) — never sniff UTF-16 BOMs or honor HTTP `charset=` —
+/// and decode the remaining bytes as UTF-8 with U+FFFD replacement.
+pub fn decode_utf8_bom_only(bytes: &[u8]) -> String {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(stripped).into_owned()
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Strict WHATWG MIME Sniffing §4.4 + §4.6 JSON MIME type check.
+/// Rejects malformed types/subtypes containing spaces, control characters,
+/// non-ASCII bytes, quotes, separators, extra `/`, or missing `/` (e.g.
+/// `text+json`, `text/json/json+json`, `image/json`).
+pub fn is_valid_json_mime(raw: &str) -> bool {
+    let trimmed = raw.trim_matches(['\t', '\n', '\r', ' ']);
+    let before_semi = trimmed.split(';').next().unwrap_or("");
+    let Some((ty, sub_raw)) = before_semi.split_once('/') else {
+        return false;
+    };
+    let sub = sub_raw.trim_end_matches(['\t', '\n', '\r', ' ']);
+    if ty.is_empty()
+        || sub.is_empty()
+        || !ty.bytes().all(is_http_token_byte)
+        || !sub.bytes().all(is_http_token_byte)
+    {
+        return false;
+    }
+    let ty_lo = ty.to_ascii_lowercase();
+    let sub_lo = sub.to_ascii_lowercase();
+    (sub_lo == "json" && (ty_lo == "application" || ty_lo == "text")) || sub_lo.ends_with("+json")
 }
 
 /// A loaded module's body and optional post-redirect canonical URL.
@@ -125,6 +178,9 @@ pub trait ModuleLoader {
             ))),
             RequestedModuleType::Css => ModuleLoadResponse::Sync(Err(ModuleLoaderError::generic(
                 format!("CSS modules are not supported by this loader ({specifier})"),
+            ))),
+            RequestedModuleType::Text => ModuleLoadResponse::Sync(Err(ModuleLoaderError::generic(
+                format!("Text modules are not supported by this loader ({specifier})"),
             ))),
         }
     }

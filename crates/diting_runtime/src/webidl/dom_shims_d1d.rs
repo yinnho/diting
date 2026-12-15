@@ -748,7 +748,25 @@ unsafe extern "C" fn cb_details_toggle_fire(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let old_state = wm_get(scope, wm, el.into()).unwrap_or_else(|| v8::undefined(scope).into());
+    let expected_gen = pair
+        .get_index(scope, 2)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let Some(entry) =
+        wm_get(scope, wm, el.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let cur_gen = entry
+        .get_index(scope, 1)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    if expected_gen != 0 && cur_gen != expected_gen {
+        return;
+    }
+    let old_state = entry
+        .get_index(scope, 0)
+        .unwrap_or_else(|| v8::String::new(scope, "closed").unwrap().into());
     let dk = v8::String::new(scope, "delete").unwrap();
     if let Some(df) = wm
         .get(scope, dk.into())
@@ -783,6 +801,10 @@ unsafe extern "C" fn cb_details_toggle_fire(info: *const FunctionCallbackInfo) {
         init.set(tc, nsk.into(), new_state.into());
         let tk = v8::String::new(tc, "toggle").unwrap();
         if let Some(ev) = te_ctor.new_instance(tc, &[tk.into(), init.into()]) {
+            if let Some(st) = crate::native::event::state_of(tc, ev) {
+                let tr = v8::Boolean::new(tc, true);
+                st.set_index(tc, crate::native::event::S_TRUSTED, tr.into());
+            }
             let _ = disp_fn.call(tc, el.into(), &[ev.into()]);
         }
     }
@@ -798,21 +820,35 @@ fn details_notify(
     el: Local<v8::Object>,
     was_open: bool,
 ) {
-    let hk = v8::String::new(scope, "has").unwrap();
-    let already = wm
-        .get(scope, hk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|f| f.call(scope, wm.into(), &[el.into()]))
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
-    if already {
-        return;
-    }
-    let st = v8::String::new(scope, if was_open { "open" } else { "closed" }).unwrap();
-    wm_set(scope, wm, el.into(), st.into());
-    let pair = v8::Array::new(scope, 2);
+    let (old_val, next_gen) = if let Some(prev) =
+        wm_get(scope, wm, el.into()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        let ov = prev.get_index(scope, 0).unwrap_or_else(|| {
+            v8::String::new(scope, if was_open { "open" } else { "closed" })
+                .unwrap()
+                .into()
+        });
+        let g = prev
+            .get_index(scope, 1)
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0)
+            .wrapping_add(1);
+        (ov, g)
+    } else {
+        let ov: Local<v8::Value> = v8::String::new(scope, if was_open { "open" } else { "closed" })
+            .unwrap()
+            .into();
+        (ov, 1)
+    };
+    let entry = v8::Array::new(scope, 2);
+    entry.set_index(scope, 0, old_val);
+    let gv = v8::Integer::new_from_unsigned(scope, next_gen);
+    entry.set_index(scope, 1, gv.into());
+    wm_set(scope, wm, el.into(), entry.into());
+    let pair = v8::Array::new(scope, 3);
     pair.set_index(scope, 0, wm.into());
     pair.set_index(scope, 1, el.into());
+    pair.set_index(scope, 2, gv.into());
     let Some(fire_fn) = v8::Function::builder_raw(cb_details_toggle_fire)
         .data(pair.into())
         .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -830,6 +866,281 @@ fn details_notify(
     }
 }
 
+fn details_is_html_details(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
+    let lnk = v8::String::new(scope, "localName").unwrap();
+    if !el
+        .get(scope, lnk.into())
+        .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "details")
+    {
+        return false;
+    }
+    let nsk = v8::String::new(scope, "namespaceURI").unwrap();
+    el.get(scope, nsk.into()).is_none_or(|v| {
+        v.is_null_or_undefined() || v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml"
+    })
+}
+
+fn details_get_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<v8::Object>,
+    name: &str,
+) -> Option<String> {
+    let gak = v8::String::new(scope, "getAttribute").unwrap();
+    let ak = v8::String::new(scope, name).unwrap();
+    el.get(scope, gak.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|f| f.call(scope, el.into(), &[ak.into()]))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+}
+
+fn details_has_open(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
+    let hk = v8::String::new(scope, "hasAttribute").unwrap();
+    let ok = v8::String::new(scope, "open").unwrap();
+    el.get(scope, hk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|f| f.call(scope, el.into(), &[ok.into()]))
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+fn details_remove_open(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) {
+    let rak = v8::String::new(scope, "removeAttribute").unwrap();
+    let ok = v8::String::new(scope, "open").unwrap();
+    if let Some(rf) = el
+        .get(scope, rak.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let _ = rf.call(scope, el.into(), &[ok.into()]);
+    }
+}
+
+fn details_collect_open_in_root<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root: Local<'s, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let mut out = Vec::new();
+    if details_is_html_details(scope, root) && details_has_open(scope, root) {
+        out.push(root);
+    }
+    let qak = v8::String::new(scope, "querySelectorAll").unwrap();
+    let sel = v8::String::new(scope, "details[open]").unwrap();
+    if let Some(list) = root
+        .get(scope, qak.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|f| f.call(scope, root.into(), &[sel.into()]))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let lk = v8::String::new(scope, "length").unwrap();
+        let len = list
+            .get(scope, lk.into())
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            if let Some(el) = list
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if details_is_html_details(scope, el) {
+                    out.push(el);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn details_root_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let grk = v8::String::new(scope, "getRootNode").unwrap();
+    el.get(scope, grk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        .and_then(|f| f.call(scope, el.into(), &[]))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+fn details_close_others_with_same_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) {
+    let Some(nm) = details_get_attr(scope, el, "name").filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(root) = details_root_of(scope, el) else {
+        return;
+    };
+    for other in details_collect_open_in_root(scope, root) {
+        if other.strict_equals(el.into()) {
+            continue;
+        }
+        if details_get_attr(scope, other, "name").as_deref() == Some(nm.as_str())
+            && details_has_open(scope, other)
+        {
+            details_remove_open(scope, other);
+        }
+    }
+}
+
+fn details_close_self_if_other_open(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    if !details_has_open(scope, el) {
+        return;
+    }
+    let Some(nm) = details_get_attr(scope, el, "name").filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(root) = details_root_of(scope, el) else {
+        return;
+    };
+    for other in details_collect_open_in_root(scope, root) {
+        if other.strict_equals(el.into()) {
+            continue;
+        }
+        if details_get_attr(scope, other, "name").as_deref() == Some(nm.as_str())
+            && details_has_open(scope, other)
+        {
+            details_remove_open(scope, el);
+            return;
+        }
+    }
+}
+
+pub(crate) fn on_details_attr_changed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    el: Local<v8::Object>,
+    attr_name: &str,
+    had_open_before: bool,
+    is_open_after: bool,
+) {
+    if !details_is_html_details(scope, el) {
+        return;
+    }
+    if attr_name == "open" {
+        if had_open_before == is_open_after {
+            return;
+        }
+        let wm_priv_k = v8::String::new(scope, "__diting_details_wm").unwrap();
+        let wm_priv_sym = v8::Private::for_api(scope, Some(wm_priv_k));
+        if let Some(wm) = global
+            .get_private(scope, wm_priv_sym)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let rs_loading = {
+                let rsk = v8::String::new(scope, "__documentReadyState__").unwrap();
+                global
+                    .get(scope, rsk.into())
+                    .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "loading")
+            };
+            details_notify(
+                scope,
+                global,
+                wm,
+                el,
+                if rs_loading { false } else { had_open_before },
+            );
+        }
+        if is_open_after {
+            details_close_others_with_same_name(scope, el);
+        }
+    } else if attr_name == "name" {
+        details_close_self_if_other_open(scope, el);
+    }
+}
+
+pub(crate) fn on_details_inserted_subtree(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    node: Local<v8::Object>,
+    from_inner_html: bool,
+) {
+    let ntk = v8::String::new(scope, "nodeType").unwrap();
+    let nt = node
+        .get(scope, ntk.into())
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt != 1 && nt != 11 {
+        return;
+    }
+    let self_is_open_details = !from_inner_html
+        && nt == 1
+        && details_is_html_details(scope, node)
+        && details_has_open(scope, node);
+    let fek = v8::String::new(scope, "firstElementChild").unwrap();
+    let has_elem_kids = node.get(scope, fek.into()).is_some_and(|v| v.is_object());
+    if !self_is_open_details && !has_elem_kids {
+        return;
+    }
+    let mut inserted_open: Vec<Local<v8::Object>> = Vec::new();
+    if self_is_open_details {
+        inserted_open.push(node);
+    }
+    if has_elem_kids {
+        let qak = v8::String::new(scope, "querySelectorAll").unwrap();
+        let sel = v8::String::new(scope, "details[open]").unwrap();
+        if let Some(list) = node
+            .get(scope, qak.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|f| f.call(scope, node.into(), &[sel.into()]))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let lk = v8::String::new(scope, "length").unwrap();
+            let len = list
+                .get(scope, lk.into())
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(el) = list
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if details_is_html_details(scope, el) {
+                        inserted_open.push(el);
+                    }
+                }
+            }
+        }
+    }
+    if inserted_open.is_empty() {
+        return;
+    }
+    let Some(root) = details_root_of(scope, inserted_open[0]) else {
+        return;
+    };
+    let wm_priv_k = v8::String::new(scope, "__diting_details_wm").unwrap();
+    let wm_priv_sym = v8::Private::for_api(scope, Some(wm_priv_k));
+    let wm = global
+        .get_private(scope, wm_priv_sym)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+
+    let mut kept_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for existing in details_collect_open_in_root(scope, root) {
+        if inserted_open
+            .iter()
+            .any(|ins| existing.strict_equals((*ins).into()))
+        {
+            continue;
+        }
+        if let Some(nm) = details_get_attr(scope, existing, "name").filter(|s| !s.is_empty()) {
+            kept_names.insert(nm);
+        }
+    }
+    for el in inserted_open {
+        if from_inner_html {
+            if let Some(wm_obj) = wm {
+                details_notify(scope, global, wm_obj, el, false);
+            }
+        }
+        if let Some(nm) = details_get_attr(scope, el, "name").filter(|s| !s.is_empty()) {
+            if kept_names.contains(&nm) {
+                details_remove_open(scope, el);
+            } else {
+                kept_names.insert(nm);
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn cb_details_attr(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -838,12 +1149,7 @@ unsafe extern "C" fn cb_details_attr(info: *const FunctionCallbackInfo) {
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
-    let lnk = v8::String::new(scope, "localName").unwrap();
-    if !el
-        .get(scope, lnk.into())
-        .map(|v| v.is_string() && v.to_rust_string_lossy(scope) == "details")
-        .unwrap_or(false)
-    {
+    if !details_is_html_details(scope, el) {
         return;
     }
     let global = scope.get_current_context().global(scope);
@@ -853,14 +1159,7 @@ unsafe extern "C" fn cb_details_attr(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let hk = v8::String::new(scope, "hasAttribute").unwrap();
-    let ok = v8::String::new(scope, "open").unwrap();
-    let was_open = el
-        .get(scope, hk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|f| f.call(scope, el.into(), &[ok.into()]))
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let was_open = details_has_open(scope, el);
     let rs_loading = {
         let rsk = v8::String::new(scope, "__documentReadyState__").unwrap();
         global
@@ -898,18 +1197,12 @@ unsafe extern "C" fn cb_details_open_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
-    let hk = v8::String::new(scope, "hasAttribute").unwrap();
-    let ok = v8::String::new(scope, "open").unwrap();
-    let was = this
-        .get(scope, hk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|f| f.call(scope, this.into(), &[ok.into()]))
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false);
+    let was = details_has_open(scope, this);
     let want = args.get(0).boolean_value(scope);
     if want == was {
         return;
     }
+    let ok = v8::String::new(scope, "open").unwrap();
     if want {
         let sak = v8::String::new(scope, "setAttribute").unwrap();
         if let Some(sf) = this
@@ -919,90 +1212,8 @@ unsafe extern "C" fn cb_details_open_set(info: *const FunctionCallbackInfo) {
             let empty = v8::String::empty(scope);
             let _ = sf.call(scope, this.into(), &[ok.into(), empty.into()]);
         }
-        let gak = v8::String::new(scope, "getAttribute").unwrap();
-        let nk = v8::String::new(scope, "name").unwrap();
-        let name = this
-            .get(scope, gak.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            .and_then(|f| f.call(scope, this.into(), &[nk.into()]))
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope));
-        if let Some(nm) = name {
-            let grk = v8::String::new(scope, "getRootNode").unwrap();
-            let qak = v8::String::new(scope, "querySelectorAll").unwrap();
-            let sel = v8::String::new(scope, "details[name]").unwrap();
-            if let Some(list) = this
-                .get(scope, grk.into())
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                .and_then(|f| f.call(scope, this.into(), &[]))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|root| {
-                    let qf = Local::<v8::Function>::try_from(root.get(scope, qak.into())?).ok()?;
-                    qf.call(scope, root.into(), &[sel.into()])
-                })
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let lk = v8::String::new(scope, "length").unwrap();
-                let len = list
-                    .get(scope, lk.into())
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                let fv = v8::Boolean::new(scope, false);
-                for i in 0..len {
-                    let Some(other) = list
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
-                        continue;
-                    };
-                    if other.strict_equals(this.into()) {
-                        continue;
-                    }
-                    let same_name = other
-                        .get(scope, gak.into())
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        .and_then(|f| f.call(scope, other.into(), &[nk.into()]))
-                        .map(|v| v.is_string() && v.to_rust_string_lossy(scope) == nm)
-                        .unwrap_or(false);
-                    let other_open = other
-                        .get(scope, hk.into())
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        .and_then(|f| f.call(scope, other.into(), &[ok.into()]))
-                        .map(|v| v.boolean_value(scope))
-                        .unwrap_or(false);
-                    if same_name && other_open {
-                        other.set(scope, ok.into(), fv.into());
-                    }
-                }
-            }
-        }
     } else {
-        let rak = v8::String::new(scope, "removeAttribute").unwrap();
-        if let Some(rf) = this
-            .get(scope, rak.into())
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            let _ = rf.call(scope, this.into(), &[ok.into()]);
-        }
-    }
-    let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(wm) =
-        read_patch_slot(scope, global, wm_slot).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let rs_loading = {
-            let rsk = v8::String::new(scope, "__documentReadyState__").unwrap();
-            global
-                .get(scope, rsk.into())
-                .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "loading")
-        };
-        details_notify(
-            scope,
-            global,
-            wm,
-            this,
-            if rs_loading { false } else { was },
-        );
+        details_remove_open(scope, this);
     }
 }
 

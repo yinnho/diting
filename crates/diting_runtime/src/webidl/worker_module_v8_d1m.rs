@@ -152,13 +152,7 @@ pub(super) fn realm_id_for_global(
 }
 
 pub(super) fn is_json_mime(raw: &str) -> bool {
-    let essence = raw
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    essence == "application/json" || essence == "text/json" || essence.ends_with("+json")
+    crate::modules::is_valid_json_mime(raw)
 }
 
 /// WHATWG HTML §8.1.6.1 "resolve a module specifier" (without import maps).
@@ -215,8 +209,8 @@ fn parse_worker_import_attrs(
 ) -> Result<RequestedModuleType, String> {
     let stride = if has_positions { 3 } else { 2 };
     let len = attrs.length();
+    let mut pairs: Vec<(String, String)> = Vec::new();
     let mut i = 0;
-    let mut mod_type = RequestedModuleType::JavaScript;
     while i + 1 < len {
         let Some(k_data) = attrs.get(scope, i) else {
             break;
@@ -232,16 +226,24 @@ fn parse_worker_import_attrs(
             i += stride;
             continue;
         };
-        let key = k_str.to_rust_string_lossy(scope);
-        let val = v_str.to_rust_string_lossy(scope);
+        pairs.push((
+            k_str.to_rust_string_lossy(scope),
+            v_str.to_rust_string_lossy(scope),
+        ));
+        i += stride;
+    }
+    for (key, _) in &pairs {
         if key != "type" {
             return Err(format!("Import attribute \"{key}\" is not supported"));
         }
+    }
+    let mut mod_type = RequestedModuleType::JavaScript;
+    for (_, val) in pairs {
         mod_type = match val.as_str() {
             "json" => RequestedModuleType::Json,
+            "text" => RequestedModuleType::Text,
             other => return Err(format!("\"{other}\" is not a valid module type")),
         };
-        i += stride;
     }
     Ok(mod_type)
 }
@@ -251,6 +253,7 @@ fn mod_type_code(mt: RequestedModuleType) -> i32 {
         RequestedModuleType::JavaScript => 0,
         RequestedModuleType::Json => 1,
         RequestedModuleType::Css => 2,
+        RequestedModuleType::Text => 3,
     }
 }
 
@@ -258,6 +261,7 @@ pub(super) fn mod_type_from_code(c: i32) -> RequestedModuleType {
     match c {
         1 => RequestedModuleType::Json,
         2 => RequestedModuleType::Css,
+        3 => RequestedModuleType::Text,
         _ => RequestedModuleType::JavaScript,
     }
 }
@@ -419,6 +423,38 @@ pub(crate) fn try_worker_dynamic_import<'s>(
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
 
+    let spec_s = specifier.to_rust_string_lossy(scope);
+    let res_name_s = resource_name
+        .is_string()
+        .then(|| resource_name.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty() && s != "<anonymous>" && s != "undefined");
+
+    let (resolved_res, main_ctx_g, main_global_g, owner_g) = {
+        let borrow = reg.borrow();
+        let Some(realm) = borrow.realms.get(&realm_id) else {
+            let msg = v8_str(scope, "Worker module realm no longer exists");
+            let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
+            return Some(promise);
+        };
+        let referrer = res_name_s.unwrap_or_else(|| realm.root_url.clone());
+        let resolved_res = resolve_module_specifier(&spec_s, &referrer);
+        (
+            resolved_res,
+            realm.main_context.clone(),
+            realm.main_global.clone(),
+            realm.owner.clone(),
+        )
+    };
+
+    let resolved_url = match resolved_res {
+        Ok(u) => u,
+        Err(e) => {
+            let msg = v8_str(scope, &e);
+            let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
+            return Some(promise);
+        }
+    };
+
     let mod_type = match parse_worker_import_attrs(scope, import_attributes, false) {
         Ok(t) => t,
         Err(e) => {
@@ -428,44 +464,15 @@ pub(crate) fn try_worker_dynamic_import<'s>(
         }
     };
 
-    let spec_s = specifier.to_rust_string_lossy(scope);
-    let res_name_s = resource_name
-        .is_string()
-        .then(|| resource_name.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty() && s != "<anonymous>" && s != "undefined");
-
-    let (referrer, main_ctx_g, main_global_g, owner_g, cached_mod) = {
+    let cached_mod = {
         let borrow = reg.borrow();
-        let Some(realm) = borrow.realms.get(&realm_id) else {
-            let msg = v8_str(scope, "Worker module realm no longer exists");
-            let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
-            return Some(promise);
-        };
-        let referrer = res_name_s.unwrap_or_else(|| realm.root_url.clone());
-        let resolved_res = resolve_module_specifier(&spec_s, &referrer);
-        let cached = resolved_res.as_ref().ok().and_then(|u| {
+        borrow.realms.get(&realm_id).and_then(|realm| {
             realm
                 .by_key
-                .get(&(u.clone(), mod_type))
+                .get(&(resolved_url.clone(), mod_type))
                 .and_then(|&idx| realm.modules.get(idx))
-                .map(|e| (u.clone(), e.handle.clone()))
-        });
-        (
-            resolved_res,
-            realm.main_context.clone(),
-            realm.main_global.clone(),
-            realm.owner.clone(),
-            cached,
-        )
-    };
-
-    let resolved_url = match referrer {
-        Ok(u) => u,
-        Err(e) => {
-            let msg = v8_str(scope, &e);
-            let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
-            return Some(promise);
-        }
+                .map(|e| (resolved_url.clone(), e.handle.clone()))
+        })
     };
 
     // Enforce worker response CSP (`script-src-elem`) on dynamic import BEFORE
@@ -590,10 +597,11 @@ pub(super) fn compile_and_register_module(
     let wctx = Local::new(hs, wctx_g);
     let wscope = &mut v8::ContextScope::new(hs, wctx);
 
-    if mod_type == RequestedModuleType::Json {
-        let json_val = {
+    if mod_type == RequestedModuleType::Json || mod_type == RequestedModuleType::Text {
+        let stripped = code.strip_prefix('\u{FEFF}').unwrap_or(code);
+        let export_val = if mod_type == RequestedModuleType::Json {
             v8::tc_scope!(let tc, wscope);
-            let src_s = v8_str(tc, code);
+            let src_s = v8_str(tc, stripped);
             let parsed = v8::json::parse(tc, src_s);
             if tc.has_caught() || parsed.is_none() {
                 let ex = tc.exception().unwrap_or_else(|| {
@@ -604,13 +612,15 @@ pub(super) fn compile_and_register_module(
                 return Err((v8::Global::new(tc, ex), true));
             }
             parsed.unwrap()
+        } else {
+            v8_str(wscope, stripped).into()
         };
         let name_s = v8_str(wscope, final_url);
         let def_s = v8_str(wscope, "default");
         let module =
             v8::Module::create_synthetic_module(wscope, name_s, &[def_s], worker_json_eval_cb);
         let mod_g = v8::Global::new(wscope, module);
-        let val_g = v8::Global::new(wscope, json_val);
+        let val_g = v8::Global::new(wscope, export_val);
         let mut borrow = reg.borrow_mut();
         let realm = borrow
             .realms
@@ -669,15 +679,15 @@ pub(super) fn compile_and_register_module(
                 continue;
             };
             let spec = mr.get_specifier().to_rust_string_lossy(tc);
-            let req_type = match parse_worker_import_attrs(tc, mr.get_import_attributes(), true) {
-                Ok(t) => t,
+            let resolved = match resolve_module_specifier(&spec, final_url) {
+                Ok(u) => u,
                 Err(e) => {
                     let m = v8_str(tc, &e);
                     return Err((v8::Global::new(tc, v8::Exception::type_error(tc, m)), false));
                 }
             };
-            let resolved = match resolve_module_specifier(&spec, final_url) {
-                Ok(u) => u,
+            let req_type = match parse_worker_import_attrs(tc, mr.get_import_attributes(), true) {
+                Ok(t) => t,
                 Err(e) => {
                     let m = v8_str(tc, &e);
                     return Err((v8::Global::new(tc, v8::Exception::type_error(tc, m)), false));
@@ -784,6 +794,7 @@ fn ensure_module_graph_opts<'s>(
             RequestedModuleType::JavaScript => !dmime.is_empty() && is_worker_js_mime(&dmime),
             RequestedModuleType::Json => !dmime.is_empty() && is_json_mime(&dmime),
             RequestedModuleType::Css => false,
+            RequestedModuleType::Text => true,
         };
         if !mime_ok {
             let msg = v8_str(
@@ -837,10 +848,11 @@ fn ensure_module_graph_opts<'s>(
                 .as_deref()
                 .is_some_and(|t| !t.trim().is_empty() && is_json_mime(t)),
             RequestedModuleType::Css => false,
+            RequestedModuleType::Text => true,
         };
         let text_opt = if mime_ok {
             entry_opt
-                .map(|e| String::from_utf8_lossy(&e.bytes).into_owned())
+                .map(|e| crate::modules::decode_utf8_bom_only(&e.bytes))
                 .or_else(|| {
                     let bo = get_prop(scope, global, "__blobObjs")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -850,7 +862,7 @@ fn ensure_module_graph_opts<'s>(
                     let view = Local::<v8::ArrayBufferView>::try_from(bv).ok()?;
                     let mut raw = vec![0u8; view.byte_length()];
                     view.copy_contents(&mut raw);
-                    Some(String::from_utf8_lossy(&raw).into_owned())
+                    Some(crate::modules::decode_utf8_bom_only(&raw))
                 })
         } else {
             None
@@ -901,6 +913,17 @@ fn ensure_module_graph_opts<'s>(
     if is_dynamic && root_url.to_ascii_lowercase().starts_with("data:") {
         super::v8_util::set_priv_bool(scope, init, super::v8_util::PRIV_FETCH_WORKER_OPAQUE, true);
     }
+    let accept_val = match mod_type {
+        RequestedModuleType::Json => Some("application/json,*/*;q=0.5"),
+        RequestedModuleType::Text => Some("text/plain,*/*;q=0.5"),
+        _ => None,
+    };
+    if let Some(av) = accept_val {
+        let hdrs = v8::Object::new(scope);
+        let av_s = v8_str(scope, av);
+        set_prop(scope, hdrs, "Accept", av_s.into());
+        set_prop(scope, init, "headers", hdrs.into());
+    }
     let fp = call_global(scope, global, "fetch", &[uv.into(), init.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
 
@@ -914,7 +937,8 @@ fn ensure_module_graph_opts<'s>(
 
     let f_chk = mk_step_fn(scope, cb_worker_mod_step, "", 1, 1, fbox.into());
     let f_comp = mk_step_fn(scope, cb_worker_mod_step, "", 1, 2, fbox.into());
-    let p1 = call_method(scope, fp, "then", &[f_chk.into()])
+    let f_clean = mk_step_fn(scope, cb_worker_mod_step, "", 1, 3, fbox.into());
+    let p1 = call_method(scope, fp, "then", &[f_chk.into(), f_clean.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let p2 = call_method(scope, p1, "then", &[f_comp.into()])?;
     if let Ok(p2_prom) = Local::<v8::Promise>::try_from(p2) {

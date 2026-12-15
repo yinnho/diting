@@ -70,9 +70,14 @@ pub fn import_module_dynamically<'s, 'i>(
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
 
-    let module_type = match parse_import_attributes(scope, import_attributes, false) {
-        Ok(t) => t,
+    // Resolve specifier BEFORE parsing import attributes so error order is
+    // specifier -> attribute key -> type attribute value.
+    let resolved = map.loader().resolve(&specifier_str, &referrer);
+    let resolved_spec = match resolved {
+        Ok(spec) => spec,
         Err(e) => {
+            // Chrome's face: a bad specifier is a TypeError at the import
+            // site, catchable by user code.
             if let Some(msg) = safe_module_v8_str(scope, e.message()) {
                 let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
             }
@@ -80,12 +85,9 @@ pub fn import_module_dynamically<'s, 'i>(
         }
     };
 
-    let resolved = map.loader().resolve(&specifier_str, &referrer);
-    let resolved_spec = match resolved {
-        Ok(spec) => spec,
+    let module_type = match parse_import_attributes(scope, import_attributes, false) {
+        Ok(t) => t,
         Err(e) => {
-            // Chrome's face: a bad specifier is a TypeError at the import
-            // site, catchable by user code.
             if let Some(msg) = safe_module_v8_str(scope, e.message()) {
                 let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
             }

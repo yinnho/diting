@@ -358,7 +358,12 @@ fn mint_c2d<'s>(
     } else {
         let p = get_prop(scope, global, "CanvasRenderingContext2D")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|c| get_prop(scope, c, "prototype"))?;
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .or_else(|| {
+                get_prop(scope, global, "OffscreenCanvasRenderingContext2D")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|c| get_prop(scope, c, "prototype"))
+            })?;
         let oc = get_prop(scope, global, "Object")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
         call_method(scope, oc, "create", &[p])

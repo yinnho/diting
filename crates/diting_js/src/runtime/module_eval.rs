@@ -45,7 +45,7 @@ impl JsRuntime {
                 if !(200..=299).contains(&resp.status) {
                     return Err(format!("Module {} returned HTTP {}", url, resp.status));
                 }
-                diting_net::decode_non_html(&resp.body, resp.content_type())
+                diting_runtime::modules::decode_utf8_bom_only(&resp.body)
             }
             None => {
                 return Err(format!(
