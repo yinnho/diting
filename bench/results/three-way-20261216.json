@@ -1,0 +1,637 @@
+{
+  "host": {
+    "platform": "darwin arm64",
+    "cpu": "Apple M1 Pro",
+    "ramGb": 32,
+    "node": "v26.11.1",
+    "timestamp": "2026-12-16T04:55:38.358Z"
+  },
+  "cold": {
+    "chrome": {
+      "version": "Chrome/159.0.8154.59",
+      "diskMb": 1514.4,
+      "coldReadyMs": 346.4,
+      "coldRssMb": 822.6
+    },
+    "lightpanda": {
+      "version": "Lightpanda 1.0.9",
+      "diskMb": 88.2,
+      "coldReadyMs": 22.1,
+      "coldRssMb": 15.9
+    },
+    "diting": {
+      "version": "Diting v0.15.0 (b46ee227)",
+      "diskMb": 113.3,
+      "coldReadyMs": 22.3,
+      "coldRssMb": 50.7
+    }
+  },
+  "webmcp": {
+    "chrome": {
+      "js": {
+        "navModelContext": false,
+        "docModelContext": false,
+        "hasRegisterTool": false
+      },
+      "cdpEnabled": true,
+      "discoveredTools": []
+    },
+    "lightpanda": {
+      "js": {
+        "navModelContext": true,
+        "docModelContext": true,
+        "hasRegisterTool": true
+      },
+      "cdpEnabled": true,
+      "discoveredTools": [
+        "create_purchase_order"
+      ]
+    },
+    "diting": {
+      "js": {
+        "navModelContext": false,
+        "docModelContext": true,
+        "hasRegisterTool": true
+      },
+      "cdpEnabled": true,
+      "discoveredTools": [
+        "search_inventory",
+        "create_purchase_order"
+      ]
+    }
+  },
+  "suites": [
+    {
+      "label": "Chrome/159.0.8154.59 (CDP Screenshot+DOM)",
+      "passed": 10,
+      "total": 10,
+      "p50Ms": 175.3,
+      "p95Ms": 307.4,
+      "totalMs": 2047.3,
+      "coldRssMb": 823.8,
+      "peakRssMb": 954.5,
+      "textTokens": 4383,
+      "visionTokens": 14535,
+      "totalTokens": 18918,
+      "tasks": [
+        {
+          "id": "T01_static_doc_extract",
+          "ok": true,
+          "ms": 101.5,
+          "textTokens": 167,
+          "visionTokens": 765,
+          "totalTokens": 932,
+          "error": null
+        },
+        {
+          "id": "T02_spa_hydrated_state",
+          "ok": true,
+          "ms": 85.2,
+          "textTokens": 98,
+          "visionTokens": 765,
+          "totalTokens": 863,
+          "error": null
+        },
+        {
+          "id": "T03_catalog_filter_pagination",
+          "ok": true,
+          "ms": 187.7,
+          "textTokens": 554,
+          "visionTokens": 2295,
+          "totalTokens": 2849,
+          "error": null
+        },
+        {
+          "id": "T04_auth_login_cookie_persist",
+          "ok": true,
+          "ms": 171.8,
+          "textTokens": 249,
+          "visionTokens": 1530,
+          "totalTokens": 1779,
+          "error": null
+        },
+        {
+          "id": "T05_flight_booking_form",
+          "ok": true,
+          "ms": 175.3,
+          "textTokens": 427,
+          "visionTokens": 1530,
+          "totalTokens": 1957,
+          "error": null
+        },
+        {
+          "id": "T06_xhr_ticket_net_watch",
+          "ok": true,
+          "ms": 235.1,
+          "textTokens": 301,
+          "visionTokens": 1530,
+          "totalTokens": 1831,
+          "error": null
+        },
+        {
+          "id": "T07_iframe_subdoc_extract",
+          "ok": true,
+          "ms": 136.7,
+          "textTokens": 207,
+          "visionTokens": 1530,
+          "totalTokens": 1737,
+          "error": null
+        },
+        {
+          "id": "T08_ledger_80row_aggregation",
+          "ok": true,
+          "ms": 108.9,
+          "textTokens": 719,
+          "visionTokens": 765,
+          "totalTokens": 1484,
+          "error": null
+        },
+        {
+          "id": "T09_webmcp_typed_procurement",
+          "ok": true,
+          "ms": 307.4,
+          "textTokens": 1358,
+          "visionTokens": 2295,
+          "totalTokens": 3653,
+          "error": null
+        },
+        {
+          "id": "T10_flow_zero_token_replay",
+          "ok": true,
+          "ms": 250.3,
+          "textTokens": 303,
+          "visionTokens": 1530,
+          "totalTokens": 1833,
+          "error": null
+        }
+      ]
+    },
+    {
+      "label": "Lightpanda 1.0.9 (CDP Screenshot+DOM)",
+      "passed": 9,
+      "total": 10,
+      "p50Ms": 39.3,
+      "p95Ms": 118.7,
+      "totalMs": 805,
+      "coldRssMb": 15.9,
+      "peakRssMb": 39,
+      "textTokens": 4356,
+      "visionTokens": 14535,
+      "totalTokens": 18891,
+      "tasks": [
+        {
+          "id": "T01_static_doc_extract",
+          "ok": true,
+          "ms": 23.2,
+          "textTokens": 167,
+          "visionTokens": 765,
+          "totalTokens": 932,
+          "error": null
+        },
+        {
+          "id": "T02_spa_hydrated_state",
+          "ok": true,
+          "ms": 23.5,
+          "textTokens": 98,
+          "visionTokens": 765,
+          "totalTokens": 863,
+          "error": null
+        },
+        {
+          "id": "T03_catalog_filter_pagination",
+          "ok": true,
+          "ms": 50.8,
+          "textTokens": 553,
+          "visionTokens": 2295,
+          "totalTokens": 2848,
+          "error": null
+        },
+        {
+          "id": "T04_auth_login_cookie_persist",
+          "ok": true,
+          "ms": 35.3,
+          "textTokens": 248,
+          "visionTokens": 1530,
+          "totalTokens": 1778,
+          "error": null
+        },
+        {
+          "id": "T05_flight_booking_form",
+          "ok": true,
+          "ms": 37.1,
+          "textTokens": 425,
+          "visionTokens": 1530,
+          "totalTokens": 1955,
+          "error": null
+        },
+        {
+          "id": "T06_xhr_ticket_net_watch",
+          "ok": true,
+          "ms": 118.7,
+          "textTokens": 299,
+          "visionTokens": 1530,
+          "totalTokens": 1829,
+          "error": null
+        },
+        {
+          "id": "T07_iframe_subdoc_extract",
+          "ok": false,
+          "ms": 32.3,
+          "textTokens": 192,
+          "visionTokens": 1530,
+          "totalTokens": 1722,
+          "error": null
+        },
+        {
+          "id": "T08_ledger_80row_aggregation",
+          "ok": true,
+          "ms": 39.3,
+          "textTokens": 719,
+          "visionTokens": 765,
+          "totalTokens": 1484,
+          "error": null
+        },
+        {
+          "id": "T09_webmcp_typed_procurement",
+          "ok": true,
+          "ms": 62,
+          "textTokens": 1354,
+          "visionTokens": 2295,
+          "totalTokens": 3649,
+          "error": null
+        },
+        {
+          "id": "T10_flow_zero_token_replay",
+          "ok": true,
+          "ms": 118,
+          "textTokens": 301,
+          "visionTokens": 1530,
+          "totalTokens": 1831,
+          "error": null
+        }
+      ]
+    },
+    {
+      "label": "Diting v0.15.0 (b46ee227) (CDP Screenshot+DOM)",
+      "passed": 10,
+      "total": 10,
+      "p50Ms": 236,
+      "p95Ms": 465.4,
+      "totalMs": 2510.9,
+      "coldRssMb": 50.5,
+      "peakRssMb": 242.7,
+      "textTokens": 4375,
+      "visionTokens": 14535,
+      "totalTokens": 18910,
+      "tasks": [
+        {
+          "id": "T01_static_doc_extract",
+          "ok": true,
+          "ms": 128.7,
+          "textTokens": 165,
+          "visionTokens": 765,
+          "totalTokens": 930,
+          "error": null
+        },
+        {
+          "id": "T02_spa_hydrated_state",
+          "ok": true,
+          "ms": 110.9,
+          "textTokens": 97,
+          "visionTokens": 765,
+          "totalTokens": 862,
+          "error": null
+        },
+        {
+          "id": "T03_catalog_filter_pagination",
+          "ok": true,
+          "ms": 239.5,
+          "textTokens": 552,
+          "visionTokens": 2295,
+          "totalTokens": 2847,
+          "error": null
+        },
+        {
+          "id": "T04_auth_login_cookie_persist",
+          "ok": true,
+          "ms": 201.4,
+          "textTokens": 247,
+          "visionTokens": 1530,
+          "totalTokens": 1777,
+          "error": null
+        },
+        {
+          "id": "T05_flight_booking_form",
+          "ok": true,
+          "ms": 182.6,
+          "textTokens": 425,
+          "visionTokens": 1530,
+          "totalTokens": 1955,
+          "error": null
+        },
+        {
+          "id": "T06_xhr_ticket_net_watch",
+          "ok": true,
+          "ms": 236,
+          "textTokens": 299,
+          "visionTokens": 1530,
+          "totalTokens": 1829,
+          "error": null
+        },
+        {
+          "id": "T07_iframe_subdoc_extract",
+          "ok": true,
+          "ms": 153.4,
+          "textTokens": 211,
+          "visionTokens": 1530,
+          "totalTokens": 1741,
+          "error": null
+        },
+        {
+          "id": "T08_ledger_80row_aggregation",
+          "ok": true,
+          "ms": 252.1,
+          "textTokens": 719,
+          "visionTokens": 765,
+          "totalTokens": 1484,
+          "error": null
+        },
+        {
+          "id": "T09_webmcp_typed_procurement",
+          "ok": true,
+          "ms": 465.4,
+          "textTokens": 1359,
+          "visionTokens": 2295,
+          "totalTokens": 3654,
+          "error": null
+        },
+        {
+          "id": "T10_flow_zero_token_replay",
+          "ok": true,
+          "ms": 262.2,
+          "textTokens": 301,
+          "visionTokens": 1530,
+          "totalTokens": 1831,
+          "error": null
+        }
+      ]
+    },
+    {
+      "label": "Diting v0.15.0 (b46ee227) (Native Info Engine)",
+      "passed": 10,
+      "total": 10,
+      "p50Ms": 112.7,
+      "p95Ms": 197.3,
+      "totalMs": 1228.5,
+      "coldRssMb": 50.8,
+      "peakRssMb": 122.9,
+      "textTokens": 1560,
+      "visionTokens": 0,
+      "totalTokens": 1560,
+      "tasks": [
+        {
+          "id": "T01_static_doc_extract",
+          "ok": true,
+          "ms": 7.2,
+          "textTokens": 91,
+          "visionTokens": 0,
+          "totalTokens": 91,
+          "error": null
+        },
+        {
+          "id": "T02_spa_hydrated_state",
+          "ok": true,
+          "ms": 54.9,
+          "textTokens": 38,
+          "visionTokens": 0,
+          "totalTokens": 38,
+          "error": null
+        },
+        {
+          "id": "T03_catalog_filter_pagination",
+          "ok": true,
+          "ms": 125.3,
+          "textTokens": 283,
+          "visionTokens": 0,
+          "totalTokens": 283,
+          "error": null
+        },
+        {
+          "id": "T04_auth_login_cookie_persist",
+          "ok": true,
+          "ms": 122.8,
+          "textTokens": 209,
+          "visionTokens": 0,
+          "totalTokens": 209,
+          "error": null
+        },
+        {
+          "id": "T05_flight_booking_form",
+          "ok": true,
+          "ms": 112.7,
+          "textTokens": 375,
+          "visionTokens": 0,
+          "totalTokens": 375,
+          "error": null
+        },
+        {
+          "id": "T06_xhr_ticket_net_watch",
+          "ok": true,
+          "ms": 83.2,
+          "textTokens": 179,
+          "visionTokens": 0,
+          "totalTokens": 179,
+          "error": null
+        },
+        {
+          "id": "T07_iframe_subdoc_extract",
+          "ok": true,
+          "ms": 48.1,
+          "textTokens": 15,
+          "visionTokens": 0,
+          "totalTokens": 15,
+          "error": null
+        },
+        {
+          "id": "T08_ledger_80row_aggregation",
+          "ok": true,
+          "ms": 117.5,
+          "textTokens": 14,
+          "visionTokens": 0,
+          "totalTokens": 14,
+          "error": null
+        },
+        {
+          "id": "T09_webmcp_typed_procurement",
+          "ok": true,
+          "ms": 197.3,
+          "textTokens": 356,
+          "visionTokens": 0,
+          "totalTokens": 356,
+          "error": null
+        },
+        {
+          "id": "T10_flow_zero_token_replay",
+          "ok": true,
+          "ms": 80.9,
+          "textTokens": 0,
+          "visionTokens": 0,
+          "totalTokens": 0,
+          "error": null
+        }
+      ]
+    }
+  ],
+  "live": {
+    "chrome": {
+      "passed": 6,
+      "total": 6,
+      "p50Ms": 2985.2,
+      "peakRssMb": 1071.6,
+      "rows": [
+        {
+          "url": "https://example.com/",
+          "ok": true,
+          "ms": 3267,
+          "chars": 917,
+          "err": null
+        },
+        {
+          "url": "https://diting.aginx.net/",
+          "ok": true,
+          "ms": 1096.5,
+          "chars": 2472,
+          "err": null
+        },
+        {
+          "url": "https://diting.aginx.net/wpt.html",
+          "ok": true,
+          "ms": 966.8,
+          "chars": 6551,
+          "err": null
+        },
+        {
+          "url": "https://www.rust-lang.org/",
+          "ok": true,
+          "ms": 7563.7,
+          "chars": 3486,
+          "err": null
+        },
+        {
+          "url": "https://blog.rust-lang.org/",
+          "ok": true,
+          "ms": 4170.9,
+          "chars": 16546,
+          "err": null
+        },
+        {
+          "url": "https://news.ycombinator.com/",
+          "ok": true,
+          "ms": 2703.3,
+          "chars": 3880,
+          "err": null
+        }
+      ]
+    },
+    "lightpanda": {
+      "passed": 6,
+      "total": 6,
+      "p50Ms": 2025,
+      "peakRssMb": 40.9,
+      "rows": [
+        {
+          "url": "https://example.com/",
+          "ok": true,
+          "ms": 1568.4,
+          "chars": 917,
+          "err": null
+        },
+        {
+          "url": "https://diting.aginx.net/",
+          "ok": true,
+          "ms": 2708.6,
+          "chars": 2472,
+          "err": null
+        },
+        {
+          "url": "https://diting.aginx.net/wpt.html",
+          "ok": true,
+          "ms": 440.9,
+          "chars": 6551,
+          "err": null
+        },
+        {
+          "url": "https://www.rust-lang.org/",
+          "ok": true,
+          "ms": 6273.5,
+          "chars": 3486,
+          "err": null
+        },
+        {
+          "url": "https://blog.rust-lang.org/",
+          "ok": true,
+          "ms": 1540.5,
+          "chars": 16590,
+          "err": null
+        },
+        {
+          "url": "https://news.ycombinator.com/",
+          "ok": true,
+          "ms": 2481.7,
+          "chars": 3910,
+          "err": null
+        }
+      ]
+    },
+    "diting": {
+      "passed": 6,
+      "total": 6,
+      "p50Ms": 2482.4,
+      "peakRssMb": 189.2,
+      "rows": [
+        {
+          "url": "https://example.com/",
+          "ok": true,
+          "ms": 2079.8,
+          "chars": 156,
+          "err": null
+        },
+        {
+          "url": "https://diting.aginx.net/",
+          "ok": true,
+          "ms": 107.5,
+          "chars": 2865,
+          "err": null
+        },
+        {
+          "url": "https://diting.aginx.net/wpt.html",
+          "ok": true,
+          "ms": 194.1,
+          "chars": 3234,
+          "err": null
+        },
+        {
+          "url": "https://www.rust-lang.org/",
+          "ok": true,
+          "ms": 15934.1,
+          "chars": 3600,
+          "err": null
+        },
+        {
+          "url": "https://blog.rust-lang.org/",
+          "ok": true,
+          "ms": 9101,
+          "chars": 43890,
+          "err": null
+        },
+        {
+          "url": "https://news.ycombinator.com/",
+          "ok": true,
+          "ms": 2884.9,
+          "chars": 15146,
+          "err": null
+        }
+      ]
+    }
+  }
+}
