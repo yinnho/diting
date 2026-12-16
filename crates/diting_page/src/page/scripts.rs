@@ -382,6 +382,15 @@ impl Page {
             .enumerate()
             .map(|(i, nid)| (*nid, i))
             .collect();
+        let (script_doc_pos, deferred_meta_csp) = (!self.bypass_csp)
+            .then(|| {
+                self.js
+                    .as_ref()?
+                    .with_dom(super::scripts_security::collect_deferred_meta_csp)
+            })
+            .flatten()
+            .unwrap_or_default();
+        let mut next_deferred_meta = 0usize;
 
         // Import maps register before any module graph starts (upstream
         // 34373c3). Parser-discovered maps merge in encounter order using the
@@ -863,6 +872,27 @@ impl Page {
                 );
                 break;
             }
+            let spos = script_doc_pos
+                .get(&script.nid)
+                .copied()
+                .unwrap_or(usize::MAX);
+            super::scripts_security::flush_deferred_meta_csp(
+                self.js.as_ref(),
+                &deferred_meta_csp,
+                &mut next_deferred_meta,
+                spos,
+            );
+            if next_deferred_meta > 0
+                && script.src.is_some()
+                && super::scripts_security::external_script_blocked_after_meta(
+                    self.js.as_ref(),
+                    fetched.get(&i).map(|(u, _, _)| u.as_str()),
+                    script.nonce.as_deref(),
+                )
+            {
+                self.fire_parser_script_event(script.nid, "error");
+                continue;
+            }
             let ceiling = parser_idx.get(&script.nid).map(|x| *x as i64).unwrap_or(-1);
             self.run_classic_with_ctx(
                 i,
@@ -881,6 +911,12 @@ impl Page {
                 &intercept_ids,
             );
         }
+        super::scripts_security::flush_deferred_meta_csp(
+            self.js.as_ref(),
+            &deferred_meta_csp,
+            &mut next_deferred_meta,
+            usize::MAX,
+        );
 
         // #120: parsing is "done" for every later phase — deferred scripts,
         // module graphs, DCL/load handlers and the settle loop all run with

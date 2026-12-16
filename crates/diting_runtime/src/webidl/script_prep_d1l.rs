@@ -147,11 +147,9 @@ fn global_eval_code(
                 false,
                 None,
             );
-            crate::vm::with_internal_codegen_allowed(tc, |s| {
-                if let Some(compiled) = v8::Script::compile(s, code_str, Some(&origin)) {
-                    let _ = compiled.run(s);
-                }
-            });
+            if let Some(compiled) = v8::Script::compile(tc, code_str, Some(&origin)) {
+                let _ = compiled.run(tc);
+            }
         }
         if tc.has_caught() {
             let ex = tc.exception();

@@ -3398,8 +3398,8 @@ mod direction_rtl_tests {
         );
         assert_eq!(
             styles[&tree.query_selector("#n").unwrap().unwrap()].direction,
-            None,
-            "no strong character leaves the slot unset (= ltr initial)"
+            Some(TextDirection::Ltr),
+            "no strong character resolves explicitly to ltr per HTML §3.2.6.5 (overrides rtl ancestors)"
         );
     }
 

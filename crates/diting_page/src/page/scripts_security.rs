@@ -132,6 +132,12 @@ pub(super) fn extract_document_csp(
             let Some(el) = node.as_element() else {
                 continue;
             };
+            // Stop at the first <script> in <head>: any <meta http-equiv="Content-Security-Policy">
+            // that follows a <script> must apply at its parser encounter position so earlier
+            // scripts (e.g. /resources/testharness.js) execute before the <meta> policy takes effect.
+            if el.local.as_str().eq_ignore_ascii_case("script") {
+                break;
+            }
             if !el.local.as_str().eq_ignore_ascii_case("meta") {
                 continue;
             }
@@ -151,6 +157,82 @@ pub(super) fn extract_document_csp(
         }
     }
     csp
+}
+
+/// Collect `<head>` `<meta http-equiv="Content-Security-Policy">` directives
+/// appearing after the first `<script>` in `<head>`, along with a document-order
+/// position map for every `<script>` element so `execute_scripts` can apply them
+/// at exact parser encounter order.
+pub(super) fn collect_deferred_meta_csp(
+    dom: &DomTree,
+) -> (std::collections::HashMap<u32, usize>, Vec<(usize, String)>) {
+    let mut script_pos = std::collections::HashMap::new();
+    let mut deferred = Vec::new();
+    let head_id = dom.query_selector("head").ok().flatten();
+    let mut in_head_after_script = false;
+    let mut head_desc: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    if let Some(hid) = head_id {
+        for nid in dom.descendants(hid) {
+            head_desc.insert(nid.raw());
+        }
+    }
+    for (pos, nid) in dom.descendants(dom.document()).into_iter().enumerate() {
+        let Some(node) = dom.get_node(nid) else {
+            continue;
+        };
+        let Some(el) = node.as_element() else {
+            continue;
+        };
+        let tag = el.local.as_str();
+        if tag.eq_ignore_ascii_case("script") {
+            script_pos.insert(nid.raw(), pos);
+            if head_desc.contains(&nid.raw()) {
+                in_head_after_script = true;
+            }
+        } else if in_head_after_script
+            && head_desc.contains(&nid.raw())
+            && tag.eq_ignore_ascii_case("meta")
+            && node
+                .get_attribute("http-equiv")
+                .is_some_and(|he| he.trim().eq_ignore_ascii_case("content-security-policy"))
+        {
+            if let Some(content) = node
+                .get_attribute("content")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                deferred.push((pos, content.to_string()));
+            }
+        }
+    }
+    (script_pos, deferred)
+}
+
+pub(super) fn flush_deferred_meta_csp(
+    js: Option<&diting_js::runtime::JsRuntime>,
+    deferred: &[(usize, String)],
+    cursor: &mut usize,
+    up_to_pos: usize,
+) {
+    while *cursor < deferred.len() && deferred[*cursor].0 < up_to_pos {
+        if let Some(js) = js {
+            js.add_meta_csp(&deferred[*cursor].1);
+        }
+        *cursor += 1;
+    }
+}
+
+pub(super) fn external_script_blocked_after_meta(
+    js: Option<&diting_js::runtime::JsRuntime>,
+    url: Option<&str>,
+    nonce: Option<&str>,
+) -> bool {
+    let (Some(js), Some(u)) = (js, url) else {
+        return false;
+    };
+    url::Url::parse(u)
+        .ok()
+        .is_some_and(|pu| !js.csp_allows_external_script(&pu, nonce))
 }
 
 /// CSP `sandbox` directive delivered by an HTTP `Content-Security-Policy`

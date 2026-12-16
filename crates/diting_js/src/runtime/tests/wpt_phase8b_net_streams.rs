@@ -490,7 +490,7 @@ async fn streams_pipe_byob_writable_and_transform_spec() {
 
                 __step = 7;
                 // 7. values() inherits %AsyncIteratorPrototype% and unlocks on finish
-                const asyncIterProto = Object.getPrototypeOf(Object.getPrototypeOf((async function*(){})()));
+                const asyncIterProto = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function*(){})())));
                 const rsVal = ReadableStream.from([1, 2]);
                 const it = rsVal.values();
                 const inheritsAsyncIter = Object.getPrototypeOf(Object.getPrototypeOf(it)) === asyncIterProto;

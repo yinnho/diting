@@ -469,34 +469,41 @@ unsafe extern "C" fn cb_tt_doc_write_wrap(info: *const FunctionCallbackInfo) {
     }
 
     // If `document.body` was emptied (e.g., `document.body.innerText = ''`)
-    // after a previous `document.write()`, reset the stale write-stream parser
-    // whose open text node was detached from the DOM tree.
-    if get_prop(scope, this, "_writeAnchorNid").is_some_and(|v| v.boolean_value(scope))
-        || get_prop(scope, this, "_writeStreamOpen").is_some_and(|v| v.boolean_value(scope))
-    {
-        let body_empty = get_prop(scope, this, "body")
+    // after a previous `document.write()` actually populated `body`, reset the
+    // stale write-stream parser whose open node was detached from the DOM tree.
+    // Guard on `_writeHadBodyChild` so split-tag writes like `write('<di');
+    // write('v>x</div>')` — where `body` still has 0 children mid-token — are
+    // never wiped between chunks.
+    let body_child_count = |scope: &mut v8::PinScope<'_, '_>| -> Option<u32> {
+        get_prop(scope, this, "body")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|b| get_prop(scope, b, "childNodes"))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|cn| get_prop(scope, cn, "length"))
             .and_then(|v| v.uint32_value(scope))
-            == Some(0);
-        if body_empty {
-            let cmd = v8_str(scope, "document_write_reset");
-            let emp = v8_str(scope, "");
-            let _ = call_global(
-                scope,
-                global,
-                "_domParse",
-                &[cmd.into(), emp.into(), emp.into()],
-            );
-        }
+    };
+    if get_prop(scope, this, "_writeHadBodyChild").is_some_and(|v| v.boolean_value(scope))
+        && (get_prop(scope, this, "_writeAnchorNid").is_some_and(|v| v.boolean_value(scope))
+            || get_prop(scope, this, "_writeStreamOpen").is_some_and(|v| v.boolean_value(scope)))
+        && body_child_count(scope) == Some(0)
+    {
+        let cmd = v8_str(scope, "document_write_reset");
+        let emp = v8_str(scope, "");
+        let _ = call_global(
+            scope,
+            global,
+            "_domParse",
+            &[cmd.into(), emp.into(), emp.into()],
+        );
     }
 
     let hv = v8_str(scope, &sanitized);
     with_skip_attr_tt_check(|| {
         let _ = orig_write.call(scope, this.into(), &[hv.into()]);
     });
+    let has_children = body_child_count(scope).unwrap_or(0) > 0;
+    let had_child = v8::Boolean::new(scope, has_children);
+    set_prop(scope, this, "_writeHadBodyChild", had_child.into());
 }
 
 /// Fast-path `<head>` insertion hook for dynamic `<meta http-equiv="Content-Security-Policy">`

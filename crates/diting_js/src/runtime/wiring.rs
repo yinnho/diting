@@ -190,6 +190,14 @@ impl JsRuntime {
         *gs.csp.borrow_mut() = csp;
     }
 
+    pub fn add_meta_csp(&self, content: &str) {
+        self.state
+            .borrow()
+            .csp
+            .borrow_mut()
+            .add_meta_content(content);
+    }
+
     pub fn set_csp_report_only_headers(
         &self,
         csp_report_only: String,

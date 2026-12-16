@@ -1151,7 +1151,7 @@ pub(crate) fn create_rs_async_iter_proto<'s>(
     let proto = v8::Object::new(scope);
     let src = v8_str(
         scope,
-        "Object.getPrototypeOf(Object.getPrototypeOf((async function*(){})()))",
+        "Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function*(){})())))",
     );
     if let Some(script) = v8::Script::compile(scope, src, None) {
         if let Some(async_iter_proto) = script.run(scope) {

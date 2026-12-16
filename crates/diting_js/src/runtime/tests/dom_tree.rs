@@ -384,8 +384,9 @@ fn table_dom_api_family() {
             const t = document.getElementById('t');
             const head = t.createTHead();
             const hr = head.insertRow(); hr.insertCell().textContent = 'h';
-            const r0 = t.insertRow(); r0.insertCell().textContent = 'a';
-            const r1 = t.insertRow(); r1.insertCell().textContent = 'b';
+            const body = t.createTBody();
+            const r0 = body.insertRow(); r0.insertCell().textContent = 'a';
+            const r1 = body.insertRow(); r1.insertCell().textContent = 'b';
             const fr = t.createTFoot().insertRow(); fr.insertCell().textContent = 'f';
             const rows = Array.from(t.rows).map((r) => r.cells[0].textContent);
             const rowIndexes = Array.from(t.rows).map((r) => r.rowIndex);
