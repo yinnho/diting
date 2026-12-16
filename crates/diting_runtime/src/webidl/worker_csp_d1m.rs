@@ -398,6 +398,8 @@ pub(super) fn install_worker_csp_checker(
                     let ev;
                     try {
                         ev = new SpvCtor('securitypolicyviolation', fields);
+                        Object.defineProperty(ev, 'urlHash', { value: (v && typeof v.urlHash === 'string') ? v.urlHash : '', enumerable: true, configurable: true });
+                        Object.defineProperty(ev, 'evalHash', { value: (v && typeof v.evalHash === 'string') ? v.evalHash : '', enumerable: true, configurable: true });
                     } catch (_) { return; }
                     const deliver = function() {
                         try {
@@ -432,6 +434,8 @@ pub(super) fn install_worker_csp_checker(
                         bodyObj['line-number'] = v.lineNumber || 0;
                         bodyObj['column-number'] = v.columnNumber || 0;
                     }
+                    if (v && v.urlHash) bodyObj['url-hash'] = v.urlHash;
+                    if (v && v.evalHash) bodyObj['eval-hash'] = v.evalHash;
                     const payload = JSON.stringify({ 'csp-report': bodyObj });
                     const effBase = resolveBaseForReports(docUri);
                     for (const raw of reportUris) {
@@ -911,6 +915,7 @@ pub(super) fn install_worker_csp_and_timers(
 ) {
     super::csp_report_d2::install_reporting_interfaces_if_missing(scope, global);
     super::csp_report_d2::install_wasm_compile_streaming(scope, global);
+    super::csp_report_d2::ensure_ops_fetch_hooked(scope, global);
     let mut eff_csp = resp_csp.to_string();
     let mut eff_ro = resp_csp_ro.to_string();
     let mut eff_ep = resp_ep.to_string();
@@ -992,7 +997,8 @@ pub(super) fn install_worker_csp_and_timers(
             };
         }
         const origFetch = globalThis.fetch;
-        if (typeof origFetch === 'function' && typeof globalThis.__diting_checkWorkerCsp === 'function') {
+        if (typeof origFetch === 'function') {
+            const hasWorkerCsp = typeof globalThis.__diting_checkWorkerCsp === 'function';
             globalThis.fetch = function fetch(input, init) {
                 let reqUrl = '';
                 let reqOrigin = '';
@@ -1005,7 +1011,17 @@ pub(super) fn install_worker_csp_and_timers(
                     reqUrl = parsed.href;
                     reqOrigin = parsed.origin;
                 } catch (_) {}
-                return origFetch.apply(this, arguments).then(function(resp) {
+                const integ = (init && typeof init === 'object' && typeof init.integrity === 'string' && init.integrity)
+                    || (input && typeof input === 'object' && typeof input.integrity === 'string' && input.integrity)
+                    || '';
+                if (integ && reqUrl && /^https?:/i.test(reqUrl) && globalThis.__diting_pendingFetchInteg instanceof Map) {
+                    const q = globalThis.__diting_pendingFetchInteg.get(reqUrl) || [];
+                    q.push(integ);
+                    globalThis.__diting_pendingFetchInteg.set(reqUrl, q);
+                }
+                const p = origFetch.apply(this, arguments);
+                if (!hasWorkerCsp) return p;
+                return p.then(function(resp) {
                     if (resp && resp.redirected && resp.url && reqUrl && resp.url !== reqUrl) {
                         if (!globalThis.__diting_checkWorkerCsp('connect:redirect', resp.url, reqUrl)) {
                             throw new TypeError('Failed to fetch: Refused to connect because it violates Content Security Policy.');

@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 use diting_dom::DomTree;
 use diting_js::security::{
-    check_corp_headers, has_valid_sri_metadata, verify_subresource_integrity, CspPolicyList,
+    check_corp_headers, has_valid_sri_metadata, sri_extra, verify_subresource_integrity,
+    CspPolicyList,
 };
 use url::Url;
 
@@ -102,6 +103,9 @@ pub(super) fn extract_document_csp(
     let mut csp = CspPolicyList::default();
     let mut reporting_endpoints = String::new();
     let mut report_to = String::new();
+    let mut integrity_policy = String::new();
+    let mut integrity_policy_ro = String::new();
+    let mut server_timing = String::new();
     for (k, v) in response_headers {
         if k.eq_ignore_ascii_case("content-security-policy") && !v.trim().is_empty() {
             csp.add_header_value(v);
@@ -119,10 +123,50 @@ pub(super) fn extract_document_csp(
                 report_to.push_str(", ");
             }
             report_to.push_str(v.trim());
+        } else if k.eq_ignore_ascii_case("integrity-policy") && !v.trim().is_empty() {
+            if !integrity_policy.is_empty() {
+                integrity_policy.push_str(", ");
+            }
+            integrity_policy.push_str(v.trim());
+        } else if k.eq_ignore_ascii_case("integrity-policy-report-only") && !v.trim().is_empty() {
+            if !integrity_policy_ro.is_empty() {
+                integrity_policy_ro.push_str(", ");
+            }
+            integrity_policy_ro.push_str(v.trim());
+        } else if k.eq_ignore_ascii_case("server-timing") && !v.trim().is_empty() {
+            if !server_timing.is_empty() {
+                server_timing.push_str(", ");
+            }
+            server_timing.push_str(v.trim());
         }
     }
     if !reporting_endpoints.is_empty() || !report_to.is_empty() {
         csp.set_reporting_headers(reporting_endpoints, report_to);
+    }
+    if !integrity_policy.is_empty() || !integrity_policy_ro.is_empty() {
+        csp.set_integrity_policy_headers(integrity_policy, integrity_policy_ro);
+    }
+    if !server_timing.is_empty() {
+        csp.set_server_timing(server_timing);
+    }
+    for nid in dom.descendants(dom.document()) {
+        let Some(node) = dom.get_node(nid) else {
+            continue;
+        };
+        let Some(el) = node.as_element() else {
+            continue;
+        };
+        if !el.local.as_str().eq_ignore_ascii_case("script") {
+            continue;
+        }
+        if let Some(raw_src) = node
+            .get_attribute("src")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let integ = node.get_attribute("integrity").unwrap_or("").trim();
+            csp.record_parser_script_hint(raw_src.to_string(), integ.to_string());
+        }
     }
     if let Ok(Some(head_id)) = dom.query_selector("head") {
         for nid in dom.descendants(head_id) {
@@ -289,57 +333,6 @@ pub(super) fn header_cross_origin_isolated(
     })
 }
 
-/// Verify RFC 9530 `Unencoded-Digest` response header(s) when present.
-/// Parses the Structured Field Dictionary (RFC 8941: duplicate keys overwrite
-/// earlier entries; unrecognized algorithms or syntactically malformed headers
-/// are ignored) and rejects if any recognized `sha-256`, `sha-384`, or `sha-512`
-/// digest disagrees with `body`.
-pub(super) fn verify_unencoded_digest_header(
-    headers: &HashMap<String, String>,
-    body: &[u8],
-) -> Result<(), String> {
-    use base64::Engine as _;
-    use sha2::Digest as _;
-
-    let mut digests: HashMap<String, Vec<u8>> = HashMap::new();
-    for (k, v) in headers {
-        if !k.eq_ignore_ascii_case("unencoded-digest") {
-            continue;
-        }
-        for member in v.split(',') {
-            let member = member.trim();
-            if member.is_empty() {
-                continue;
-            }
-            let Some((raw_key, raw_val)) = member.split_once('=') else {
-                continue;
-            };
-            let key = raw_key.trim();
-            let val_part = raw_val.split(';').next().unwrap_or("").trim();
-            let Some(b64) = val_part.strip_prefix(':').and_then(|s| s.strip_suffix(':')) else {
-                continue;
-            };
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
-                continue;
-            };
-            digests.insert(key.to_string(), bytes);
-        }
-    }
-
-    for (alg, expected) in &digests {
-        let actual: Vec<u8> = match alg.as_str() {
-            "sha-256" => sha2::Sha256::digest(body).to_vec(),
-            "sha-384" => sha2::Sha384::digest(body).to_vec(),
-            "sha-512" => sha2::Sha512::digest(body).to_vec(),
-            _ => continue,
-        };
-        if actual != *expected {
-            return Err(format!("Unencoded-Digest {alg} verification failed"));
-        }
-    }
-    Ok(())
-}
-
 /// Parse ASCII-whitespace-separated `ed25519-<base64>` tokens from an HTML
 /// `signature` or `integrity` attribute (stripping any optional `?options`
 /// suffix per W3C SRI §3.3.1), keeping only tokens that decode cleanly to
@@ -483,7 +476,14 @@ pub(super) fn subresource_passes_corp_and_sri(
         }
     }
 
-    verify_unencoded_digest_header(&resp.headers, &resp.body)?;
+    sri_extra::verify_http_message_signatures(
+        &resp.headers,
+        &resp.body,
+        resp.status,
+        resp.url.as_str(),
+        integrity.unwrap_or(""),
+        !is_cross_origin || crossorigin.is_some(),
+    )?;
 
     if let Some(integ) = integrity.map(str::trim).filter(|s| !s.is_empty()) {
         if !verify_subresource_integrity(&resp.body, integ) {
@@ -703,6 +703,175 @@ pub(super) async fn fetch_module_sources_wave(
     (out, inflight_handoff)
 }
 
+fn contains_unsafe_nonce_marker(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("<script") || low.contains("<style") || low.contains("<link")
+}
+
+fn open_tag_has_duplicate_or_unsafe_attr(open_attrs: &str) -> bool {
+    if contains_unsafe_nonce_marker(open_attrs) {
+        return true;
+    }
+    let bytes = open_attrs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut seen = std::collections::HashSet::new();
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        if i > name_start {
+            let name = open_attrs[name_start..i].to_ascii_lowercase();
+            if !seen.insert(name) {
+                return true;
+            }
+        }
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            } else {
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn line_col_at(html: &str, byte_idx: usize) -> (u32, u32) {
+    let mut line: u32 = 1;
+    let mut col: u32 = 1;
+    for &b in html.as_bytes().iter().take(byte_idx.min(html.len())) {
+        if b == b'\n' {
+            line += 1;
+            col = 1;
+        } else if b != b'\r' {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn scan_raw_html_tags<'a>(html: &'a str, tag: &str) -> Vec<(&'a str, &'a str, u32, u32)> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let tlen = tag.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + tlen + 1 < len {
+        if bytes[i] == b'<' {
+            if bytes.get(i..i + 4) == Some(b"<!--") {
+                if let Some(end_rel) = html[i + 4..].find("-->") {
+                    i = i + 4 + end_rel + 3;
+                    continue;
+                }
+                break;
+            }
+            if html[i + 1..]
+                .get(..tlen)
+                .is_some_and(|s| s.eq_ignore_ascii_case(tag))
+            {
+                let after = i + 1 + tlen;
+                let sep = bytes.get(after).copied().unwrap_or(0);
+                if sep == b'>' || sep == b'/' || sep.is_ascii_whitespace() {
+                    let mut j = after;
+                    let mut quote: u8 = 0;
+                    while j < len {
+                        let b = bytes[j];
+                        if quote != 0 {
+                            if b == quote {
+                                quote = 0;
+                            }
+                        } else if b == b'"' || b == b'\'' {
+                            quote = b;
+                        } else if b == b'>' {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if j < len {
+                        let open_attrs = &html[after..j];
+                        let body_start = j + 1;
+                        let (line, col) = line_col_at(html, body_start);
+                        // Find matching closing `</tag` (ASCII CI).
+                        let mut k = body_start;
+                        let mut close_pos = None;
+                        while k + tlen + 2 <= len {
+                            if bytes[k] == b'<'
+                                && bytes[k + 1] == b'/'
+                                && html[k + 2..]
+                                    .get(..tlen)
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(tag))
+                            {
+                                let c_after = bytes.get(k + 2 + tlen).copied().unwrap_or(0);
+                                if c_after == b'>' || c_after.is_ascii_whitespace() {
+                                    close_pos = Some(k);
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        let body_end = close_pos.unwrap_or(len);
+                        out.push((open_attrs, &html[body_start..body_end], line, col));
+                        i = body_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn normalize_newlines(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\r') {
+        std::borrow::Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+fn dom_node_has_unsafe_nonce_attr(dom: &DomTree, nid: u32) -> bool {
+    let Some(node) = dom.get_node(diting_dom::NodeId(nid)) else {
+        return false;
+    };
+    let Some(attrs) = node.attrs() else {
+        return false;
+    };
+    attrs.iter().any(|a| {
+        contains_unsafe_nonce_marker(a.name.local.as_ref())
+            || contains_unsafe_nonce_marker(&a.value)
+    })
+}
+
 pub(super) struct ClassicScriptSecurity<'a> {
     pub(super) nonce: Option<&'a str>,
     pub(super) integrity: Option<&'a str>,
@@ -710,6 +879,104 @@ pub(super) struct ClassicScriptSecurity<'a> {
 }
 
 impl Page {
+    fn document_raw_html(&self) -> Option<String> {
+        use base64::Engine as _;
+        let req_id = self
+            .network_events
+            .iter()
+            .rev()
+            .find(|e| e.resource_type == "Document" && e.nav == self.navigation_epoch)
+            .or_else(|| {
+                self.network_events
+                    .iter()
+                    .rev()
+                    .find(|e| e.resource_type == "Document")
+            })
+            .map(|e| e.request_id.as_str())?;
+        let stored = self.response_bodies.get(req_id)?;
+        if stored.base64_encoded {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&stored.body)
+                .ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            Some(stored.body.clone())
+        }
+    }
+
+    fn init_parser_style_positions(&mut self, raw_html: Option<&str>) {
+        let Some(js) = &mut self.js else {
+            return;
+        };
+        let mut map_entries = String::new();
+        let mut styled_nids = String::new();
+        if let Some((styles_str, styled_str)) = js.with_dom(|dom| {
+            let mut m_entries = String::new();
+            let mut s_nids = String::new();
+            for nid in dom.descendants(dom.document()) {
+                let Some(node) = dom.get_node(nid) else {
+                    continue;
+                };
+                if node.get_attribute("style").is_some() {
+                    if !s_nids.is_empty() {
+                        s_nids.push(',');
+                    }
+                    s_nids.push_str(&nid.raw().to_string());
+                }
+            }
+            if let Some(html) = raw_html {
+                let raw_styles = scan_raw_html_tags(html, "style");
+                if !raw_styles.is_empty() {
+                    let dom_styles: Vec<(u32, String)> = dom
+                        .descendants(dom.document())
+                        .into_iter()
+                        .filter_map(|nid| {
+                            let node = dom.get_node(nid)?;
+                            let el = node.as_element()?;
+                            if !el.local.as_str().eq_ignore_ascii_case("style") {
+                                return None;
+                            }
+                            Some((nid.raw(), dom.text_content(nid)))
+                        })
+                        .collect();
+                    let mut used = vec![false; raw_styles.len()];
+                    for (snid, stxt) in dom_styles {
+                        let norm_txt = normalize_newlines(&stxt);
+                        let pos = raw_styles
+                            .iter()
+                            .enumerate()
+                            .find(|(ri, (_, body, _, _))| {
+                                !used[*ri] && normalize_newlines(body) == norm_txt
+                            })
+                            .map(|(ri, (_, _, l, c))| {
+                                used[ri] = true;
+                                (*l, *c)
+                            });
+                        if let Some((l, c)) = pos {
+                            if !m_entries.is_empty() {
+                                m_entries.push(',');
+                            }
+                            m_entries.push_str(&format!("\"{snid}\":[{l},{c}]"));
+                        }
+                    }
+                }
+            }
+            (m_entries, s_nids)
+        }) {
+            map_entries = styles_str;
+            styled_nids = styled_str;
+        }
+        let init_js = format!(
+            "if(!globalThis.__diting_parserStylePosInit){{\
+               globalThis.__diting_parserStylePosInit=true;\
+               globalThis.__diting_parserStylePos={{{map_entries}}};\
+               globalThis.__diting_parserStyledNids=new Set([{styled_nids}]);\
+               globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();\
+             }}"
+        );
+        let _ = js.execute_script("<csp-parser-init>", &init_js);
+    }
+
     pub(super) fn fire_parser_script_event(&mut self, nid: u32, event_name: &str) {
         if let Some(js) = &mut self.js {
             let _ = js.execute_script(
@@ -735,8 +1002,97 @@ impl Page {
         fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
         intercept_ids: &HashMap<usize, String>,
     ) {
+        let raw_html = self.document_raw_html();
+        self.init_parser_style_positions(raw_html.as_deref());
+        if ceiling > 0 || nid > 0 {
+            if let Some(js) = &mut self.js {
+                let sweep = if nid > 0 {
+                    format!(
+                        "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();\
+                         globalThis.__diting_sweepParserCsp&&__diting_sweepParserCsp({nid});"
+                    )
+                } else {
+                    String::new()
+                };
+                let set_ceil = if ceiling > 0 {
+                    format!("globalThis.__parserScriptCeiling={ceiling};")
+                } else {
+                    String::new()
+                };
+                let _ = js.execute_script("<csp-parser-sweep>", &format!("{set_ceil}{sweep}"));
+            }
+        }
         if is_external {
-            if let Some((url, code, resp)) = fetched.remove(&idx) {
+            let empty_src_attr = self
+                .js
+                .as_ref()
+                .and_then(|js| {
+                    js.with_dom(|dom| {
+                        dom.get_node(diting_dom::NodeId(nid)).is_some_and(|n| {
+                            n.get_attribute("src").is_some_and(|s| s.trim().is_empty())
+                        })
+                    })
+                })
+                .unwrap_or(false);
+            if empty_src_attr {
+                self.fire_parser_script_event(nid, "error");
+                return;
+            }
+            if let Some((url, mut code, mut resp)) = fetched.remove(&idx) {
+                let accept_sig = sec
+                    .integrity
+                    .map(sri_extra::build_accept_signature_header)
+                    .unwrap_or_default();
+                if !accept_sig.is_empty()
+                    && !resp
+                        .request_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("accept-signature"))
+                {
+                    if let Ok(parsed_url) = Url::parse(&url) {
+                        let asig = accept_sig.clone();
+                        let refetched = std::thread::spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .ok()?;
+                            rt.block_on(async move {
+                                let client = diting_net::wire::Client::builder()
+                                    .no_proxy()
+                                    .tls_cert_verification(false)
+                                    .build()
+                                    .ok()?;
+                                let r = client
+                                    .get(parsed_url.as_str())
+                                    .header("Accept-Signature", asig.as_str())
+                                    .send()
+                                    .await
+                                    .ok()?;
+                                let status = r.status().as_u16();
+                                let final_url =
+                                    Url::parse(&r.uri().to_string()).unwrap_or(parsed_url);
+                                let headers = diting_net::collect_response_headers(r.headers());
+                                let body: Vec<u8> = r.bytes().await.ok()?.to_vec();
+                                Some((status, final_url, headers, body))
+                            })
+                        })
+                        .join()
+                        .ok()
+                        .flatten();
+                        if let Some((status, final_url, headers, body)) = refetched {
+                            code = diting_net::decode_non_html(
+                                &body,
+                                headers.get("content-type").map(String::as_str),
+                            );
+                            resp.status = status;
+                            resp.url = final_url;
+                            resp.headers = headers;
+                            resp.body = body;
+                            resp.request_headers
+                                .insert("accept-signature".to_string(), accept_sig);
+                        }
+                    }
+                }
                 tracing::info!("Executing script ({} bytes): {}", code.len(), url);
                 let row_id = self.record_network_event_with_body(
                     &url,
@@ -762,9 +1118,58 @@ impl Page {
                     self.fire_parser_script_event(nid, "error");
                     return;
                 }
+                if sec.nonce.is_some() {
+                    let non_nonceable = self
+                        .js
+                        .as_ref()
+                        .and_then(|js| {
+                            js.with_dom(|dom| {
+                                if dom_node_has_unsafe_nonce_attr(dom, nid) {
+                                    return true;
+                                }
+                                let raw_src = dom
+                                    .get_node(diting_dom::NodeId(nid))
+                                    .and_then(|n| n.get_attribute("src").map(str::to_string))
+                                    .unwrap_or_default();
+                                if let Some(html) = raw_html.as_deref() {
+                                    for (open_attrs, _, _, _) in scan_raw_html_tags(html, "script")
+                                    {
+                                        if !raw_src.is_empty()
+                                            && open_attrs.contains(raw_src.as_str())
+                                            && open_tag_has_duplicate_or_unsafe_attr(open_attrs)
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                false
+                            })
+                        })
+                        .unwrap_or(false);
+                    if non_nonceable {
+                        let allowed_without_nonce = Url::parse(&url).ok().is_none_or(|pu| {
+                            self.js
+                                .as_ref()
+                                .is_none_or(|js| js.csp_allows_external_script(&pu, None))
+                        });
+                        if !allowed_without_nonce {
+                            tracing::warn!(
+                                "Blocked non-nonceable external script {} [nid {}] by CSP",
+                                url,
+                                nid
+                            );
+                            self.fire_parser_script_event(nid, "error");
+                            return;
+                        }
+                    }
+                }
                 if !resp.redirected_from.is_empty() {
                     let allowed = self.js.as_ref().is_none_or(|js| {
-                        js.csp_allows_external_script_redirect(&resp.url, sec.nonce)
+                        resp.redirected_from
+                            .iter()
+                            .skip(1)
+                            .all(|hop| js.csp_allows_external_script_redirect(hop, sec.nonce))
+                            && js.csp_allows_external_script_redirect(&resp.url, sec.nonce)
                     });
                     if !allowed {
                         tracing::warn!(
@@ -821,17 +1226,70 @@ impl Page {
         } else if !inline_code.is_empty() {
             let doc_url = self.url_string();
             if let Some(js) = &mut self.js {
-                if !js.csp_allows_inline_script(inline_code, sec.nonce) {
+                let norm_code = normalize_newlines(inline_code);
+                let occ_idx = js
+                    .with_dom(|dom| {
+                        let mut count = 0usize;
+                        for cand in dom.descendants(dom.document()) {
+                            if cand.raw() == nid {
+                                break;
+                            }
+                            let Some(node) = dom.get_node(cand) else {
+                                continue;
+                            };
+                            let Some(el) = node.as_element() else {
+                                continue;
+                            };
+                            if el.local.as_str().eq_ignore_ascii_case("script")
+                                && node.get_attribute("src").is_none()
+                                && normalize_newlines(&dom.text_content(cand)) == norm_code
+                            {
+                                count += 1;
+                            }
+                        }
+                        count
+                    })
+                    .unwrap_or(0);
+                let html_match = raw_html.as_deref().and_then(|html| {
+                    let mut seen = 0usize;
+                    for (open_attrs, body, line, col) in scan_raw_html_tags(html, "script") {
+                        if normalize_newlines(body) == norm_code {
+                            if seen == occ_idx {
+                                return Some((
+                                    open_tag_has_duplicate_or_unsafe_attr(open_attrs),
+                                    line,
+                                    col,
+                                ));
+                            }
+                            seen += 1;
+                        }
+                    }
+                    None
+                });
+                let (tag_non_nonceable, html_line, html_col) = html_match.unwrap_or((false, 0, 0));
+                let dom_non_nonceable = js
+                    .with_dom(|dom| dom_node_has_unsafe_nonce_attr(dom, nid))
+                    .unwrap_or(false);
+                let eff_nonce = if tag_non_nonceable || dom_non_nonceable {
+                    None
+                } else {
+                    sec.nonce
+                };
+                if !js.csp_allows_inline_script(inline_code, eff_nonce) {
                     tracing::info!("Blocked inline script [nid {}] by CSP", nid);
                     let _ = js.execute_script(
                         "<csp-flush>",
-                        "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();",
+                        &format!(
+                            "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations({nid},{html_line},{html_col});"
+                        ),
                     );
                     return;
                 }
                 let _ = js.execute_script(
                     "<csp-flush>",
-                    "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();",
+                    &format!(
+                        "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations({nid},{html_line},{html_col});"
+                    ),
                 );
                 let (sig_attr, dom_integrity) = js
                     .with_dom(|dom| {
@@ -867,7 +1325,51 @@ impl Page {
                     &format!("globalThis.__parserScriptCeiling={ceiling};"),
                 );
                 let inline_t0 = std::time::Instant::now();
-                if let Err(e) = js.execute_script_guarded("<inline>", inline_code) {
+                let exec_source: std::borrow::Cow<'_, str> = if html_line > 1
+                    || (html_line == 1
+                        && html_col > 1
+                        && !inline_code.starts_with('\n')
+                        && !inline_code.starts_with('\r'))
+                {
+                    let mut buf = String::with_capacity(
+                        inline_code.len() + html_line as usize + html_col as usize,
+                    );
+                    for _ in 1..html_line {
+                        buf.push('\n');
+                    }
+                    if !inline_code.starts_with('\n') && !inline_code.starts_with('\r') {
+                        for _ in 1..html_col {
+                            buf.push(' ');
+                        }
+                    }
+                    buf.push_str(inline_code);
+                    std::borrow::Cow::Owned(buf)
+                } else {
+                    std::borrow::Cow::Borrowed(inline_code)
+                };
+                let pushed_nonce = eff_nonce.filter(|n| !n.is_empty());
+                let script_name_buf;
+                let exec_name = if let Some(n) = pushed_nonce {
+                    script_name_buf = format!("{doc_url}#inline-{nid}");
+                    if let (Ok(bj), Ok(nj), Ok(rj), Ok(pj)) = (
+                        serde_json::to_string(doc_url.as_str()),
+                        serde_json::to_string(n),
+                        serde_json::to_string(script_name_buf.as_str()),
+                        serde_json::to_string(&format!("{doc_url}\0{n}")),
+                    ) {
+                        let _ = js.execute_script(
+                            "<script-ctx>",
+                            &format!(
+                                "globalThis._OPS&&(_OPS.op_dom('script_ctx_push',{bj},{nj}),\
+                                 _OPS.op_dom('script_ctx_reg',{rj},{pj}));"
+                            ),
+                        );
+                    }
+                    script_name_buf.as_str()
+                } else {
+                    "<inline>"
+                };
+                if let Err(e) = js.execute_script_guarded(exec_name, &exec_source) {
                     tracing::warn!("Inline script error: {}", e);
                     let msg = e.strip_prefix("JS error: ").unwrap_or(&e);
                     if let (Ok(m), Ok(s)) = (
@@ -879,6 +1381,12 @@ impl Page {
                             &format!("globalThis.__diting_reportUncaught({m}, {s}, 0, null);"),
                         );
                     }
+                }
+                if pushed_nonce.is_some() {
+                    let _ = js.execute_script(
+                        "<script-ctx>",
+                        "globalThis._OPS&&_OPS.op_dom('script_ctx_pop','','');",
+                    );
                 }
                 let inline_ms = inline_t0.elapsed().as_millis();
                 if inline_ms >= 100 {
@@ -993,14 +1501,14 @@ mod round43_tests {
             "unencoded-digest".to_string(),
             format!("sha-256=:{good_sha256}:"),
         );
-        assert!(verify_unencoded_digest_header(&ok_hdrs, body).is_ok());
+        assert!(sri_extra::verify_unencoded_digest_headers(&ok_hdrs, body).is_ok());
 
         let mut bad_hdrs = HashMap::new();
         bad_hdrs.insert(
             "Unencoded-Digest".to_string(),
             format!("sha-256=:{bad_sha256}:"),
         );
-        assert!(verify_unencoded_digest_header(&bad_hdrs, body).is_err());
+        assert!(sri_extra::verify_unencoded_digest_headers(&bad_hdrs, body).is_err());
 
         // Mixed good + bad overwrites / rejects.
         let mut mixed_hdrs = HashMap::new();
@@ -1008,12 +1516,12 @@ mod round43_tests {
             "unencoded-digest".to_string(),
             format!("sha-256=:{good_sha256}:, sha-256=:{bad_sha256}:"),
         );
-        assert!(verify_unencoded_digest_header(&mixed_hdrs, body).is_err());
+        assert!(sri_extra::verify_unencoded_digest_headers(&mixed_hdrs, body).is_err());
 
         // Unknown algorithm is ignored.
         let mut unknown_hdrs = HashMap::new();
         unknown_hdrs.insert("unencoded-digest".to_string(), "md5=:AAAA:".to_string());
-        assert!(verify_unencoded_digest_header(&unknown_hdrs, body).is_ok());
+        assert!(sri_extra::verify_unencoded_digest_headers(&unknown_hdrs, body).is_ok());
 
         // Ed25519 token parser extracts valid 32-byte keys and 64-byte signatures only.
         assert!(parse_ed25519_tokens("invalid-signature", 64).is_empty());

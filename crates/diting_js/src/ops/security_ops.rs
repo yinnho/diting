@@ -24,8 +24,8 @@ use super::fetch_ops::{FetchCredentials, FETCH_REDIRECT_LIMIT};
 use super::referrer::fetch_referer;
 use super::SharedState;
 use crate::security::{
-    check_x_frame_options, strip_url_for_report, verify_subresource_integrity, CspPolicyList,
-    CspViolation, ViolationCtx,
+    check_x_frame_options, has_valid_sri_metadata, sri_extra, strip_url_for_report,
+    verify_subresource_integrity, CspPolicyList, CspViolation, ViolationCtx,
 };
 
 const MAX_CSP_META_BYTES: usize = 64 * 1024;
@@ -209,6 +209,9 @@ pub(super) fn op_csp_check_element(
         col,
     };
     let mut csp = gs.csp.borrow_mut();
+    if kind == "object-no-url" {
+        return csp.check_object_no_url_and_record(ctx);
+    }
     if matches!(
         kind.as_str(),
         "script-attr" | "style-attr" | "inline-script" | "inline-style" | "navigation"
@@ -228,10 +231,30 @@ pub(super) fn op_csp_check_element(
             None => return true,
         },
     };
+    if kind == "prefetch" {
+        return csp.check_prefetch_and_record(ctx, &target);
+    }
     let (base_kind, is_redirect) = match kind.strip_suffix(":redirect") {
         Some(k) => (k, true),
         None => (kind.as_str(), false),
     };
+    if is_redirect {
+        if let Some(rest) = actual_val.strip_prefix("__orig_url__") {
+            let (orig_s, nonce_s) = match rest.split_once('\0') {
+                Some((o, n)) => (o, n),
+                None => (rest, ""),
+            };
+            let orig_url = Url::parse(orig_s).ok();
+            let nonce_opt = (!nonce_s.is_empty()).then_some(nonce_s);
+            return csp.check_url_redirect_with_orig(
+                ctx,
+                base_kind,
+                &target,
+                orig_url.as_ref(),
+                nonce_opt,
+            );
+        }
+    }
     let nonce_opt = (!actual_val.is_empty()).then_some(actual_val);
     csp.check_url_and_record(ctx, base_kind, &target, nonce_opt, is_redirect)
 }
@@ -261,6 +284,8 @@ pub(super) fn op_csp_take_violations(state: &OpState) -> String {
                 "lineNumber": v.line_number,
                 "columnNumber": v.column_number,
                 "sample": v.sample,
+                "urlHash": v.url_hash,
+                "evalHash": v.eval_hash,
                 "reportUris": v.report_uris,
                 "reportTo": v.report_to.unwrap_or_default(),
                 "reportingEndpoints": v.reporting_endpoints,
@@ -403,6 +428,116 @@ pub(super) fn op_csp_check_policy(
         SKIP_CONNECT_CSP_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
         return String::new();
     }
+    if kind == "__sri_accept_signature__" {
+        return sri_extra::build_accept_signature_header(&policy_header);
+    }
+    if kind == "__sri_has_valid_metadata__" {
+        return if has_valid_sri_metadata(&policy_header) {
+            "1".to_string()
+        } else {
+            String::new()
+        };
+    }
+    if kind == "__sri_check_response__" {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&policy_header) else {
+            return String::new();
+        };
+        let mut headers: HashMap<String, String> = HashMap::new();
+        if let Some(obj) = v.get("headers").and_then(|h| h.as_object()) {
+            for (k, hv) in obj {
+                if let Some(s) = hv.as_str() {
+                    headers.insert(k.to_ascii_lowercase(), s.to_string());
+                }
+            }
+        }
+        let body_bytes: Vec<u8> = if let Some(b64) = v
+            .get("bodyBase64")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            BASE64.decode(cleaned).unwrap_or_default()
+        } else {
+            v.get("body")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec()
+        };
+        let status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(200) as u16;
+        let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+        let integrity = v.get("integrity").and_then(|x| x.as_str()).unwrap_or("");
+        let is_cors_ok = v
+            .get("isCorsOrSameOrigin")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true);
+        return match sri_extra::verify_http_message_signatures(
+            &headers,
+            &body_bytes,
+            status,
+            url,
+            integrity,
+            is_cors_ok,
+        ) {
+            Ok(()) => String::new(),
+            Err(e) => e,
+        };
+    }
+    if kind == "__csp_validate_required__" {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&policy_header) else {
+            return crate::security::subsumption::validate_required_csp(&policy_header)
+                .unwrap_or_default();
+        };
+        let parent_req = v.get("parentReq").and_then(|x| x.as_str()).unwrap_or("");
+        let child_attr = v.get("childAttr").and_then(|x| x.as_str()).unwrap_or("");
+        let target_url = v
+            .get("targetUrl")
+            .and_then(|x| x.as_str())
+            .and_then(|s| Url::parse(s).ok());
+        return crate::security::subsumption::cascade_required_csp(
+            parent_req,
+            child_attr,
+            target_url.as_ref(),
+        )
+        .unwrap_or_default();
+    }
+    if kind == "__csp_embedded_check__" {
+        return crate::security::subsumption::eval_embedded_enforcement_json(&policy_header);
+    }
+    if kind == "__csp_check_iframe__" {
+        return crate::security::subsumption::check_iframe_csp_json(&policy_header);
+    }
+    if kind == "__integrity_policy_check__" {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&policy_header) else {
+            return String::new();
+        };
+        let enforce = v.get("enforce").and_then(|x| x.as_str()).unwrap_or("");
+        let report_only = v.get("reportOnly").and_then(|x| x.as_str()).unwrap_or("");
+        let dest = v.get("dest").and_then(|x| x.as_str()).unwrap_or("");
+        let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+        let has_cors = v.get("hasCors").and_then(|x| x.as_bool()).unwrap_or(false);
+        let integrity = v.get("integrity").and_then(|x| x.as_str()).unwrap_or("");
+        let has_valid = has_valid_sri_metadata(integrity);
+        let (blocked, enf_eps, ro_eps, enf_v, ro_v) = sri_extra::evaluate_integrity_policies(
+            enforce,
+            report_only,
+            dest,
+            url,
+            has_cors,
+            has_valid,
+        );
+        if !blocked && !enf_v && !ro_v {
+            return String::new();
+        }
+        return serde_json::json!({
+            "blocked": blocked,
+            "enfViolated": enf_v,
+            "roViolated": ro_v,
+            "enfEndpoints": enf_eps,
+            "roEndpoints": ro_eps,
+        })
+        .to_string();
+    }
     if policy_header.trim().is_empty() {
         return String::new();
     }
@@ -462,6 +597,8 @@ pub(super) fn op_csp_check_policy(
                     "originalPolicy": v.original_policy,
                     "blockedURI": v.blocked_uri,
                     "sample": v.sample,
+                    "urlHash": v.url_hash,
+                    "evalHash": v.eval_hash,
                     "sourceFile": v.source_file,
                     "lineNumber": v.line_number,
                     "columnNumber": v.column_number,
@@ -505,6 +642,18 @@ pub(super) fn op_csp_check_policy(
     if violations.is_empty() {
         return String::new();
     }
+    let url_hash = if matches!(
+        base_kind,
+        "script" | "script-dynamic" | "script-elem" | "worker"
+    ) && matches!(target.scheme(), "http" | "https")
+    {
+        format!(
+            "url-sha256-{}",
+            BASE64.encode(crate::security::HashAlgo::Sha256.digest(target.as_str().as_bytes()))
+        )
+    } else {
+        String::new()
+    };
     let items: Vec<serde_json::Value> = violations
         .into_iter()
         .map(|v| {
@@ -512,6 +661,7 @@ pub(super) fn op_csp_check_policy(
                 "effectiveDirective": v.effective_directive,
                 "violatedDirective": v.violated_directive,
                 "originalPolicy": v.original_policy,
+                "urlHash": url_hash,
                 "reportTo": v.report_to.unwrap_or_default(),
                 "reportUris": v.report_uris,
             })
@@ -529,6 +679,100 @@ pub(super) fn op_csp_doc_report_only_check(
 ) -> String {
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
+    if kind == "__record_script_meta__" {
+        let mut parts = target_url.splitn(3, '\0');
+        let resolved = parts.next().unwrap_or("").to_string();
+        let integrity = parts.next().unwrap_or("").to_string();
+        let raw_src = parts.next().unwrap_or("").to_string();
+        if !resolved.is_empty() {
+            gs.csp
+                .borrow_mut()
+                .record_script_meta(resolved, integrity, raw_src);
+        }
+        return String::new();
+    }
+    if kind == "__doc_integrity_policy__" {
+        let csp = gs.csp.borrow();
+        let (enforce, report_only) = csp.integrity_policy_headers();
+        if enforce.is_empty() && report_only.is_empty() {
+            return String::new();
+        }
+        let (ep, rt) = csp.reporting_headers();
+        let doc_url = gs.document.url();
+        return serde_json::json!({
+            "enforce": enforce,
+            "reportOnly": report_only,
+            "ep": ep,
+            "rt": rt,
+            "docUrl": doc_url,
+        })
+        .to_string();
+    }
+    if kind == "__doc_report_hash__" {
+        let csp = gs.csp.borrow();
+        let targets = csp.report_hash_targets();
+        if targets.is_empty() {
+            return String::new();
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&target_url) else {
+            return String::new();
+        };
+        let sub_url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+        let is_opaque = v.get("isOpaque").and_then(|x| x.as_bool()).unwrap_or(false);
+        let body_bytes: Vec<u8> = if is_opaque {
+            Vec::new()
+        } else if let Some(b64) = v
+            .get("bodyBase64")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            BASE64.decode(cleaned).unwrap_or_default()
+        } else {
+            v.get("body")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec()
+        };
+        let (ep_hdr, rt_hdr) = csp.reporting_headers();
+        let doc_url_str = gs.document.url();
+        let doc_url = Url::parse(&doc_url_str).ok();
+        let mut posts = Vec::new();
+        for (algo, ep_name) in targets {
+            let Some(ep_url) =
+                resolve_frame_report_to_endpoint(&ep_name, ep_hdr, rt_hdr, doc_url.as_ref())
+            else {
+                continue;
+            };
+            let hash_str = if is_opaque {
+                String::new()
+            } else {
+                format!(
+                    "{}-{}",
+                    algo.csp_prefix(),
+                    BASE64.encode(algo.digest(&body_bytes))
+                )
+            };
+            posts.push(serde_json::json!({
+                "endpoint": ep_url,
+                "docUrl": doc_url_str,
+                "subresourceUrl": sub_url,
+                "hash": hash_str,
+            }));
+        }
+        if posts.is_empty() {
+            return String::new();
+        }
+        return serde_json::Value::Array(posts).to_string();
+    }
+    if kind == "__doc_server_timing__" {
+        let raw = gs.csp.borrow().server_timing().to_string();
+        if raw.trim().is_empty() {
+            return String::new();
+        }
+        return parse_server_timing_json(&raw);
+    }
     let (csp_ro, reporting_endpoints, report_to) = gs.csp_report_only_headers.borrow().clone();
     if csp_ro.trim().is_empty() {
         return String::new();
@@ -563,6 +807,113 @@ pub(super) fn op_csp_doc_report_only_check(
         "violations": items,
     })
     .to_string()
+}
+
+fn parse_server_timing_json(raw: &str) -> String {
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let len = bytes.len();
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && matches!(bytes[*idx], b' ' | b'\t') {
+            *idx += 1;
+        }
+    };
+    while i < len {
+        skip_ws(&mut i);
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let name_start = i;
+        while i < len && !matches!(bytes[i], b';' | b',' | b' ' | b'\t') {
+            i += 1;
+        }
+        let name = raw[name_start..i].trim();
+        let mut duration: f64 = 0.0;
+        let mut description = String::new();
+        let mut seen_dur = false;
+        let mut seen_desc = false;
+        while i < len {
+            skip_ws(&mut i);
+            if i >= len || bytes[i] == b',' {
+                if i < len && bytes[i] == b',' {
+                    i += 1;
+                }
+                break;
+            }
+            if bytes[i] != b';' {
+                while i < len && bytes[i] != b',' && bytes[i] != b';' {
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1; // skip ';'
+            skip_ws(&mut i);
+            let pk_start = i;
+            while i < len && !matches!(bytes[i], b'=' | b';' | b',' | b' ' | b'\t') {
+                i += 1;
+            }
+            let pk = raw[pk_start..i].trim();
+            skip_ws(&mut i);
+            if i >= len || bytes[i] != b'=' {
+                continue;
+            }
+            i += 1; // skip '='
+            skip_ws(&mut i);
+            let pval = if i < len && bytes[i] == b'"' {
+                i += 1;
+                let mut out = String::new();
+                while i < len {
+                    let b = bytes[i];
+                    if b == b'\\' && i + 1 < len {
+                        out.push(bytes[i + 1] as char);
+                        i += 2;
+                    } else if b == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        let ch = raw[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                out
+            } else {
+                let vs = i;
+                while i < len && !matches!(bytes[i], b';' | b',') {
+                    i += 1;
+                }
+                raw[vs..i].trim().to_string()
+            };
+            if pk.eq_ignore_ascii_case("dur") && !seen_dur {
+                seen_dur = true;
+                if let Ok(d) = pval.parse::<f64>() {
+                    if d.is_finite() {
+                        duration = d;
+                    }
+                }
+            } else if pk.eq_ignore_ascii_case("desc") && !seen_desc {
+                seen_desc = true;
+                description = pval;
+            }
+        }
+        if !name.is_empty() {
+            entries.push(serde_json::json!({
+                "name": name,
+                "duration": duration,
+                "description": description,
+            }));
+        }
+    }
+    if entries.is_empty() {
+        String::new()
+    } else {
+        serde_json::Value::Array(entries).to_string()
+    }
 }
 
 fn resolve_frame_report_to_endpoint(

@@ -10,10 +10,10 @@ use super::domcore_node_d2::{nid_val, ops_obj};
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::html_insert_d1l::{read_tt_kind, read_tt_val_v8_str};
 use super::trusted_types_d2::{
-    check_element_attribute_tt, get_crypto_nonce_slot, get_trusted_type_compliant_string,
-    get_trusted_type_compliant_string_ex, is_script_element, is_skip_attr_tt_check, priv_key,
-    set_crypto_nonce_slot, tt_sink_flags, with_skip_attr_tt_check, PRIV_SCRIPT_TAINTED,
-    PRIV_SCRIPT_TEXT, PRIV_SVG_SCRIPT_HREF,
+    check_element_attribute_tt, check_iframe_tt_sink, find_owner_iframe_csp, get_crypto_nonce_slot,
+    get_trusted_type_compliant_string, get_trusted_type_compliant_string_ex, is_script_element,
+    is_skip_attr_tt_check, priv_key, set_crypto_nonce_slot, tt_sink_flags, with_skip_attr_tt_check,
+    PRIV_SCRIPT_TAINTED, PRIV_SCRIPT_TEXT, PRIV_SVG_SCRIPT_HREF,
 };
 use super::worker_d1m::call_method;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
@@ -91,10 +91,11 @@ unsafe extern "C" fn cb_tt_setter_wrap(info: *const FunctionCallbackInfo) {
         .is_some_and(|v| v.boolean_value(scope));
 
     let val_arg = args.get(0);
+    let iframe_ctx = find_owner_iframe_csp(scope, global, this);
     let is_expected_tt = Local::<v8::Object>::try_from(val_arg)
         .ok()
         .is_some_and(|o| read_tt_kind(scope, o) == Some(kind));
-    if !is_expected_tt && tt_sink_flags(scope, global) == 0 {
+    if iframe_ctx.is_none() && !is_expected_tt && tt_sink_flags(scope, global) == 0 {
         if save_script_text || (kind == 0 && is_script_element(scope, this)) {
             let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
             let _ = this.delete_private(scope, pk);
@@ -110,9 +111,21 @@ unsafe extern "C" fn cb_tt_setter_wrap(info: *const FunctionCallbackInfo) {
         }
         return;
     }
-    let Some((compliant, _)) =
+    let Some((compliant, _)) = (if let Some((iframe_csp, doc, win)) = iframe_ctx {
+        check_iframe_tt_sink(
+            scope,
+            global,
+            iframe_csp,
+            doc,
+            win,
+            kind,
+            val_arg,
+            &sink,
+            legacy_null,
+        )
+    } else {
         get_trusted_type_compliant_string_ex(scope, global, kind, val_arg, &sink, legacy_null)
-    else {
+    }) else {
         return;
     };
     if save_script_text {
@@ -176,9 +189,23 @@ unsafe extern "C" fn cb_tt_method_wrap(info: *const FunctionCallbackInfo) {
         return;
     }
     if args.length() > arg_idx {
-        let Some((compliant, _)) =
+        let Some((compliant, _)) = (if let Some((iframe_csp, doc, win)) =
+            find_owner_iframe_csp(scope, global, args.this())
+        {
+            check_iframe_tt_sink(
+                scope,
+                global,
+                iframe_csp,
+                doc,
+                win,
+                kind,
+                args.get(arg_idx),
+                &sink,
+                false,
+            )
+        } else {
             get_trusted_type_compliant_string(scope, global, kind, args.get(arg_idx), &sink)
-        else {
+        }) else {
             return;
         };
         fwd[arg_idx as usize] = compliant.into();
@@ -438,6 +465,18 @@ unsafe extern "C" fn cb_tt_fn_ctor_wrap(info: *const FunctionCallbackInfo) {
         }
         all_trusted = false;
         call_args.push(a);
+    }
+    if call_args.len() == 13
+        && call_args[10].is_string()
+        && call_args[11].is_string()
+        && call_args[12].is_string()
+        && call_args[10].to_rust_string_lossy(scope) == "__scope"
+        && call_args[11].to_rust_string_lossy(scope) == "__win"
+    {
+        let body_s = call_args[12].to_rust_string_lossy(scope);
+        if let Some(patched) = crate::webidl::csp_report_d2::hoist_iframe_lexical_decls(&body_s) {
+            call_args[12] = v8_str(scope, &patched).into();
+        }
     }
     let mut invoke = |s: &mut v8::PinScope<'_, '_>| {
         if args.is_construct_call() {

@@ -12,7 +12,8 @@ use super::csp_report_d2::{check_element_csp_target, flush_csp_violations_with_t
 use super::domcore_node_d2::ops_obj;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::trusted_types_d2::{
-    capture_js_callsite, decode_js_url_body, invoke_default_policy_raw,
+    capture_js_callsite, decode_js_url_body, eval_iframe_csp_action,
+    invoke_default_policy_on_factory, invoke_default_policy_raw, queue_iframe_csp_violations,
     record_tt_violation_with_callsite, tt_sink_flags, EvalDefaultPolicyResult,
 };
 use super::worker_d1m::call_method;
@@ -55,7 +56,11 @@ fn queue_js_nav(
     connected_el: Option<Local<'_, v8::Object>>,
 ) {
     let (file, line, col) = capture_js_callsite(scope);
-    let payload = v8::Array::new(scope, 7);
+    let inc_win: Local<v8::Value> = super::iframe_nav_d1n::active_incumbent_window(scope, global)
+        .filter(|w| !w.strict_equals(global.into()))
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    let payload = v8::Array::new(scope, 8);
     let tk = v8::Integer::new(scope, target_kind);
     let rv = v8_str(scope, raw_url);
     let to: Local<v8::Value> = target_obj
@@ -74,6 +79,7 @@ fn queue_js_nav(
     payload.set_index(scope, 4, fv.into());
     payload.set_index(scope, 5, lv.into());
     payload.set_index(scope, 6, cv.into());
+    payload.set_index(scope, 7, inc_win);
     if let Some(cb) = make_native_fn(scope, cb_js_nav_microtask, "", 0, Some(payload.into())) {
         let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
     }
@@ -201,18 +207,23 @@ fn eval_in_iframe(
     if !is_connected(scope, iframe_el) {
         return;
     }
-    let cwin = get_prop(scope, iframe_el, "contentWindow")
+    let cwin = get_prop(scope, iframe_el, "_iframeWin")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .or_else(|| {
-            get_prop(scope, iframe_el, "_iframeWin")
+            get_prop(scope, iframe_el, "contentWindow")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         });
     let str_res = if let Some(cw) = cwin {
         v8::tc_scope!(let tc, scope);
         let src_s = v8_str(tc, code);
+        let prev_js_eval = get_prop(tc, global, "__diting_inJsUrlEval")
+            .unwrap_or_else(|| v8::Boolean::new(tc, false).into());
+        let tr = v8::Boolean::new(tc, true);
+        set_prop(tc, global, "__diting_inJsUrlEval", tr.into());
         let res = crate::vm::with_internal_codegen_allowed(tc, |s| {
             call_method(s, cw, "eval", &[src_s.into()])
         });
+        set_prop(tc, global, "__diting_inJsUrlEval", prev_js_eval);
         if tc.has_caught() {
             tc.reset();
             None
@@ -290,7 +301,17 @@ unsafe extern "C" fn cb_js_nav_microtask(info: *const FunctionCallbackInfo) {
         .get_index(scope, 6)
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
+    let inc_win = payload
+        .get_index(scope, 7)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
 
+    if target_kind == TARGET_IFRAME {
+        if let Some(el) = target_obj {
+            let pk = v8_str(scope, "diting:pending_js_nav");
+            let priv_k = v8::Private::for_api(scope, Some(pk));
+            let _ = el.delete_private(scope, priv_k);
+        }
+    }
     if let Some(el) = connected_el {
         if !is_connected(scope, el) {
             return;
@@ -301,33 +322,169 @@ unsafe extern "C" fn cb_js_nav_microtask(info: *const FunctionCallbackInfo) {
         return;
     };
 
-    // 1. W3C Trusted Types Pre-Navigation Check (`"Location href"`).
-    let flags = tt_sink_flags(scope, global);
+    let inc_iframe_csp = inc_win.and_then(|w| {
+        get_prop(scope, w, "__diting_iframeCsp")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .map(|csp| {
+                let doc = get_prop(scope, w, "document")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .unwrap_or(w);
+                (csp, doc, w)
+            })
+    });
+
     let mut final_body = body.clone();
-    if flags != 0 {
-        let enforced = (flags & 1) != 0;
-        let outcome = {
-            v8::tc_scope!(let tc, scope);
-            let r = invoke_default_policy_raw(tc, global, 1, &body, "Location href");
-            if tc.has_caught() {
-                tc.reset();
-                EvalDefaultPolicyResult::Threw
-            } else {
-                r
+    if let Some((iframe_csp, inc_doc, inc_w)) = inc_iframe_csp {
+        // 1. Iframe W3C Trusted Types Pre-Navigation Check (`"Location href"`).
+        let q_opts = v8::Object::new(scope);
+        let tk = v8_str(scope, "tt-sink");
+        let fv = v8::Boolean::new(scope, false);
+        set_prop(scope, q_opts, "kind", tk.into());
+        set_prop(scope, q_opts, "recordViolation", fv.into());
+        let q_res =
+            eval_iframe_csp_action(scope, global, iframe_csp, inc_doc, inc_w, inc_doc, q_opts);
+        let tt_enforced = q_res
+            .and_then(|o| get_prop(scope, o, "ttEnforced"))
+            .is_some_and(|v| v.boolean_value(scope));
+        let tt_ro = q_res
+            .and_then(|o| get_prop(scope, o, "ttReportOnly"))
+            .is_some_and(|v| v.boolean_value(scope));
+        if tt_enforced || tt_ro {
+            let outcome = {
+                v8::tc_scope!(let tc, scope);
+                let win_tt = get_prop(tc, inc_w, "trustedTypes")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                let r = match win_tt {
+                    Some(tt) => invoke_default_policy_on_factory(tc, tt, 1, &body, "Location href"),
+                    None => EvalDefaultPolicyResult::Rejected,
+                };
+                if tc.has_caught() {
+                    tc.reset();
+                    EvalDefaultPolicyResult::Threw
+                } else {
+                    r
+                }
+            };
+            if let Some(el) = connected_el {
+                if !is_connected(scope, el) {
+                    return;
+                }
             }
-        };
-        // Abort if the default policy removed the anchor/iframe element!
+            let record_iframe_tt = |scope: &mut v8::PinScope<'_, '_>| {
+                let r_opts = v8::Object::new(scope);
+                let tv = v8::Boolean::new(scope, true);
+                let sk = v8_str(scope, "Location href");
+                let sm = v8_str(scope, &body);
+                let sf = v8_str(scope, &file);
+                let ln = v8::Integer::new_from_unsigned(scope, line);
+                let cn = v8::Integer::new_from_unsigned(scope, col);
+                set_prop(scope, r_opts, "kind", tk.into());
+                set_prop(scope, r_opts, "recordViolation", tv.into());
+                set_prop(scope, r_opts, "sinkName", sk.into());
+                set_prop(scope, r_opts, "sample", sm.into());
+                set_prop(scope, r_opts, "sourceFile", sf.into());
+                set_prop(scope, r_opts, "lineNumber", ln.into());
+                set_prop(scope, r_opts, "columnNumber", cn.into());
+                if let Some(r_res) = eval_iframe_csp_action(
+                    scope, global, iframe_csp, inc_doc, inc_w, inc_doc, r_opts,
+                ) {
+                    queue_iframe_csp_violations(scope, global, inc_doc, inc_w, inc_doc, r_res);
+                }
+            };
+            match outcome {
+                EvalDefaultPolicyResult::Allowed(new_body) => {
+                    if url::Url::parse(&format!("javascript:{new_body}")).is_err() {
+                        record_iframe_tt(scope);
+                        if tt_enforced {
+                            return;
+                        }
+                    } else {
+                        final_body = new_body;
+                    }
+                }
+                EvalDefaultPolicyResult::Threw | EvalDefaultPolicyResult::Rejected => {
+                    record_iframe_tt(scope);
+                    if tt_enforced {
+                        return;
+                    }
+                }
+            }
+        }
         if let Some(el) = connected_el {
             if !is_connected(scope, el) {
                 return;
             }
         }
-        match outcome {
-            EvalDefaultPolicyResult::Allowed(new_body) => {
-                // W3C Trusted Types §4.2.1 Pre-Navigation Check: re-parse
-                // `"javascript:" + result` as a URL; failure reports a TT
-                // violation and aborts (when enforced) without rethrowing.
-                if url::Url::parse(&format!("javascript:{new_body}")).is_err() {
+        // 2. Iframe CSP3 §4.2.2 inline `"navigation"` check.
+        let full_sample = format!("javascript:{final_body}");
+        let nav_opts = v8::Object::new(scope);
+        let nk = v8_str(scope, "navigation");
+        let tv = v8::Boolean::new(scope, true);
+        let ic = v8_str(scope, &full_sample);
+        let sf = v8_str(scope, &file);
+        let ln = v8::Integer::new_from_unsigned(scope, line);
+        let cn = v8::Integer::new_from_unsigned(scope, col);
+        set_prop(scope, nav_opts, "kind", nk.into());
+        set_prop(scope, nav_opts, "isInline", tv.into());
+        set_prop(scope, nav_opts, "inlineCode", ic.into());
+        set_prop(scope, nav_opts, "sourceFile", sf.into());
+        set_prop(scope, nav_opts, "lineNumber", ln.into());
+        set_prop(scope, nav_opts, "columnNumber", cn.into());
+        if let Some(nav_res) =
+            eval_iframe_csp_action(scope, global, iframe_csp, inc_doc, inc_w, inc_doc, nav_opts)
+        {
+            queue_iframe_csp_violations(scope, global, inc_doc, inc_w, inc_doc, nav_res);
+            if get_prop(scope, nav_res, "blocked").is_some_and(|v| v.boolean_value(scope)) {
+                return;
+            }
+        }
+    } else {
+        // 1. W3C Trusted Types Pre-Navigation Check (`"Location href"`).
+        let flags = tt_sink_flags(scope, global);
+        if flags != 0 {
+            let enforced = (flags & 1) != 0;
+            let outcome = {
+                v8::tc_scope!(let tc, scope);
+                let r = invoke_default_policy_raw(tc, global, 1, &body, "Location href");
+                if tc.has_caught() {
+                    tc.reset();
+                    EvalDefaultPolicyResult::Threw
+                } else {
+                    r
+                }
+            };
+            // Abort if the default policy removed the anchor/iframe element!
+            if let Some(el) = connected_el {
+                if !is_connected(scope, el) {
+                    return;
+                }
+            }
+            match outcome {
+                EvalDefaultPolicyResult::Allowed(new_body) => {
+                    // W3C Trusted Types §4.2.1 Pre-Navigation Check: re-parse
+                    // `"javascript:" + result` as a URL; failure reports a TT
+                    // violation and aborts (when enforced) without rethrowing.
+                    if url::Url::parse(&format!("javascript:{new_body}")).is_err() {
+                        let cs = (!file.is_empty() || line > 0 || col > 0).then_some((
+                            file.as_str(),
+                            line,
+                            col,
+                        ));
+                        record_tt_violation_with_callsite(
+                            scope,
+                            global,
+                            "Location href",
+                            &body,
+                            cs,
+                        );
+                        if enforced {
+                            return;
+                        }
+                    } else {
+                        final_body = new_body;
+                    }
+                }
+                EvalDefaultPolicyResult::Threw | EvalDefaultPolicyResult::Rejected => {
                     let cs = (!file.is_empty() || line > 0 || col > 0).then_some((
                         file.as_str(),
                         line,
@@ -337,52 +494,42 @@ unsafe extern "C" fn cb_js_nav_microtask(info: *const FunctionCallbackInfo) {
                     if enforced {
                         return;
                     }
-                } else {
-                    final_body = new_body;
-                }
-            }
-            EvalDefaultPolicyResult::Threw | EvalDefaultPolicyResult::Rejected => {
-                let cs =
-                    (!file.is_empty() || line > 0 || col > 0).then_some((file.as_str(), line, col));
-                record_tt_violation_with_callsite(scope, global, "Location href", &body, cs);
-                if enforced {
-                    return;
                 }
             }
         }
-    }
 
-    if let Some(el) = connected_el {
-        if !is_connected(scope, el) {
+        if let Some(el) = connected_el {
+            if !is_connected(scope, el) {
+                return;
+            }
+        }
+
+        // 2. CSP3 §4.2.2 inline `"navigation"` check (`script-src-elem`, `'unsafe-hashes'`).
+        let full_sample = format!("javascript:{final_body}");
+        let spv_target = connected_el.filter(|el| is_connected(scope, *el));
+        let csp_allowed = if !file.is_empty() || line > 0 || col > 0 {
+            let framed = format!("\0{file}\0{line}\0{col}\0{full_sample}");
+            let allowed = ops_obj(scope, global)
+                .and_then(|ops| {
+                    let kv = v8_str(scope, "navigation");
+                    let uv = v8_str(scope, "");
+                    let sv = v8_str(scope, &framed);
+                    call_method(
+                        scope,
+                        ops,
+                        "op_csp_check_element",
+                        &[kv.into(), uv.into(), sv.into()],
+                    )
+                })
+                .is_none_or(|v| v.boolean_value(scope));
+            flush_csp_violations_with_target(scope, global, spv_target);
+            allowed
+        } else {
+            check_element_csp_target(scope, global, "navigation", "", &full_sample, spv_target)
+        };
+        if !csp_allowed {
             return;
         }
-    }
-
-    // 2. CSP3 §4.2.2 inline `"navigation"` check (`script-src-elem`, `'unsafe-hashes'`).
-    let full_sample = format!("javascript:{final_body}");
-    let spv_target = connected_el.filter(|el| is_connected(scope, *el));
-    let csp_allowed = if !file.is_empty() || line > 0 || col > 0 {
-        let framed = format!("\0{file}\0{line}\0{col}\0{full_sample}");
-        let allowed = ops_obj(scope, global)
-            .and_then(|ops| {
-                let kv = v8_str(scope, "navigation");
-                let uv = v8_str(scope, "");
-                let sv = v8_str(scope, &framed);
-                call_method(
-                    scope,
-                    ops,
-                    "op_csp_check_element",
-                    &[kv.into(), uv.into(), sv.into()],
-                )
-            })
-            .is_none_or(|v| v.boolean_value(scope));
-        flush_csp_violations_with_target(scope, global, spv_target);
-        allowed
-    } else {
-        check_element_csp_target(scope, global, "navigation", "", &full_sample, spv_target)
-    };
-    if !csp_allowed {
-        return;
     }
 
     // 3. Evaluate decoded script body in target browsing context.
@@ -413,7 +560,14 @@ unsafe extern "C" fn cb_loc_nav_js_wrap(info: *const FunctionCallbackInfo) {
     if let Some(s) = args.get(0).to_string(scope) {
         let raw = s.to_rust_string_lossy(scope);
         if is_js_url(&raw) {
-            queue_js_nav(scope, global, &raw, TARGET_SELF, None, None);
+            let this_obj = args.this();
+            if let Some(el) = get_prop(scope, this_obj, "_iframeEl")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                queue_js_nav(scope, global, &raw, TARGET_IFRAME, Some(el), Some(el));
+            } else {
+                queue_js_nav(scope, global, &raw, TARGET_SELF, None, None);
+            }
             return;
         }
     }
@@ -627,6 +781,20 @@ unsafe extern "C" fn cb_iframe_js_wrap(info: *const FunctionCallbackInfo) {
     ) {
         let raw = s.to_rust_string_lossy(scope);
         if is_js_url(&raw) {
+            let from_loc = args.get(2).boolean_value(scope);
+            let pk = v8_str(scope, "diting:pending_js_nav");
+            let priv_k = v8::Private::for_api(scope, Some(pk));
+            if from_loc
+                && el.has_private(scope, priv_k) == Some(true)
+                && el
+                    .get_private(scope, priv_k)
+                    .filter(|v| v.is_string())
+                    .is_some_and(|v| v.to_rust_string_lossy(scope) == raw)
+            {
+                return;
+            }
+            let rv_s = v8_str(scope, &raw);
+            let _ = el.set_private(scope, priv_k, rv_s.into());
             queue_js_nav(scope, global, &raw, TARGET_IFRAME, Some(el), Some(el));
             return;
         }

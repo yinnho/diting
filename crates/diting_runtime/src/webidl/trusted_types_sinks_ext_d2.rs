@@ -7,16 +7,18 @@
 use super::{get_proto_obj, wrap_accessor_getter, wrap_accessor_setter, wrap_method};
 use crate::webidl::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::convert::{illegal_invocation, new_dom_exception, throw_type_error};
-use crate::webidl::csp_report_d2::check_element_csp;
+use crate::webidl::csp_report_d2::{check_element_csp, flush_csp_violations_with_target};
 use crate::webidl::domcore_node_d2::ops_obj;
 use crate::webidl::finalize_window::{
     alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
 };
 use crate::webidl::html_insert_d1l::{read_tt_kind, read_tt_val_v8_str};
 use crate::webidl::trusted_types_d2::{
-    capture_js_callsite, get_trusted_type_compliant_string, is_script_element,
-    is_skip_attr_tt_check, priv_key, seed_parser_svg_scripts_once, tt_sink_flags,
-    with_skip_attr_tt_check, with_skip_doc_tt_policy_check, PRIV_SCRIPT_TAINTED, PRIV_SCRIPT_TEXT,
+    capture_js_callsite, check_script_text_on_prepare, eval_iframe_csp_action,
+    find_owner_iframe_csp, get_trusted_type_compliant_string, is_script_element,
+    is_skip_attr_tt_check, priv_key, queue_iframe_csp_violations, seed_parser_svg_scripts_once,
+    tt_sink_flags, with_skip_attr_tt_check, with_skip_doc_tt_policy_check, PRIV_SCRIPT_TAINTED,
+    PRIV_SCRIPT_TEXT,
 };
 use crate::webidl::worker_d1m::call_method;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
@@ -506,6 +508,182 @@ unsafe extern "C" fn cb_tt_doc_write_wrap(info: *const FunctionCallbackInfo) {
     set_prop(scope, this, "_writeHadBodyChild", had_child.into());
 }
 
+fn is_tt_preparable_script_type(ty_lower: &str) -> bool {
+    matches!(
+        ty_lower,
+        "" | "module"
+            | "importmap"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
+
+fn mark_script_blocked(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script: Local<'_, v8::Object>,
+) {
+    let tv = v8::Boolean::new(scope, true);
+    set_prop(scope, script, "_ditingScriptStarted", tv.into());
+    if let (Some(ops), Some(nid)) = (
+        ops_obj(scope, global),
+        get_prop(scope, script, "_nid").filter(|v| v.is_number()),
+    ) {
+        let _ = call_method(scope, ops, "op_script_mark_started", &[nid]);
+    }
+}
+
+fn pre_prepare_single_script_tt(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script: Local<'_, v8::Object>,
+) {
+    if get_prop(scope, script, "_ditingScriptStarted").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let elem_ns = get_prop(scope, script, "namespaceURI")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    let is_svg = elem_ns.as_deref() == Some("http://www.w3.org/2000/svg");
+    let has_attr = |scope: &mut v8::PinScope<'_, '_>, name: &str| -> bool {
+        let k = v8_str(scope, name);
+        call_method(scope, script, "hasAttribute", &[k.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+    };
+    if is_svg {
+        let xns = v8_str(scope, "http://www.w3.org/1999/xlink");
+        let hk = v8_str(scope, "href");
+        let has_xlink = call_method(scope, script, "hasAttributeNS", &[xns.into(), hk.into()])
+            .is_some_and(|v| v.boolean_value(scope));
+        if has_attr(scope, "href") || has_xlink {
+            return;
+        }
+    } else if has_attr(scope, "src") {
+        return;
+    }
+    let ty_k = v8_str(scope, "type");
+    let ty_raw = call_method(scope, script, "getAttribute", &[ty_k.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let ty_lower = ty_raw.trim().to_ascii_lowercase();
+    if !is_tt_preparable_script_type(&ty_lower) {
+        return;
+    }
+    let cur_v8 = get_prop(scope, script, "textContent")
+        .filter(|v| v.is_string())
+        .unwrap_or_else(|| v8_str(scope, "").into());
+    let cur_str = cur_v8.to_rust_string_lossy(scope);
+    let st_pk = priv_key(scope, PRIV_SCRIPT_TEXT);
+    let taint_pk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+    let saved_opt = (script.has_private(scope, st_pk) == Some(true))
+        .then(|| {
+            script
+                .get_private(scope, st_pk)
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .flatten();
+    if saved_opt.as_deref() == Some(cur_str.as_str()) {
+        return;
+    }
+    let is_tainted = script.has_private(scope, taint_pk) == Some(true);
+    if cur_str.is_empty() && !is_tainted && saved_opt.as_deref().is_none_or(str::is_empty) {
+        return;
+    }
+    let Some(out_v8) = check_script_text_on_prepare(scope, global, script, cur_v8) else {
+        mark_script_blocked(scope, global, script);
+        return;
+    };
+    let out_str = out_v8.to_rust_string_lossy(scope);
+    if out_str != cur_str {
+        with_skip_attr_tt_check(|| {
+            set_prop(scope, script, "textContent", out_v8);
+        });
+    }
+    let _ = script.set_private(scope, st_pk, out_v8);
+    let _ = script.delete_private(scope, taint_pk);
+    if ty_lower == "importmap" {
+        let nonce_s = get_prop(scope, script, "nonce")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let nk = v8_str(scope, "nonce");
+                call_method(scope, script, "getAttribute", &[nk.into()])
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+            })
+            .unwrap_or_default();
+        if let Some(ops) = ops_obj(scope, global) {
+            let kv = v8_str(scope, "script");
+            let nv = v8_str(scope, &nonce_s);
+            let allowed = call_method(
+                scope,
+                ops,
+                "op_csp_allows_inline",
+                &[kv.into(), nv.into(), out_v8],
+            )
+            .is_none_or(|v| v.boolean_value(scope));
+            flush_csp_violations_with_target(scope, global, Some(script));
+            if !allowed {
+                mark_script_blocked(scope, global, script);
+            }
+        }
+    }
+}
+
+fn pre_prepare_inserted_script_tt(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    item: Local<'_, v8::Object>,
+) {
+    if tt_sink_flags(scope, global) == 0 {
+        return;
+    }
+    let is_parent_connected = get_prop(scope, parent, "isConnected")
+        .is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(parent.into()));
+    if !is_parent_connected || find_owner_iframe_csp(scope, global, parent).is_some() {
+        return;
+    }
+    if is_script_element(scope, item) {
+        pre_prepare_single_script_tt(scope, global, item);
+        return;
+    }
+    let sel = v8_str(scope, "script");
+    if let Some(list) = call_method(scope, item, "querySelectorAll", &[sel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let len = get_prop(scope, list, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            if let Some(sc) = list
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                pre_prepare_single_script_tt(scope, global, sc);
+            }
+        }
+    }
+}
+
 /// Fast-path `<head>` insertion hook for dynamic `<meta http-equiv="Content-Security-Policy">`
 /// and `<script>` trustworthiness invalidation on child mutations.
 unsafe extern "C" fn cb_tt_head_insert_wrap(info: *const FunctionCallbackInfo) {
@@ -548,11 +726,17 @@ unsafe extern "C" fn cb_tt_head_insert_wrap(info: *const FunctionCallbackInfo) {
             }
         }
     }
+    let global = scope.get_current_context().global(scope);
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+    for item in &fwd {
+        if let Ok(item_obj) = Local::<v8::Object>::try_from(*item) {
+            crate::webidl::csp_report_d2::record_inserted_subresource_meta(scope, global, *item);
+            pre_prepare_inserted_script_tt(scope, global, this, item_obj);
+        }
+    }
     let Some(res) = orig.call(scope, this.into(), &fwd) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
     if is_doc_head(scope, global, this) {
         scan_head_meta_csp(scope, global, this);
     }
@@ -777,6 +961,63 @@ unsafe extern "C" fn cb_tt_create_policy_wrap(info: *const FunctionCallbackInfo)
     let Some(sw_meta) = get_prop(scope, this, "__diting_swCspMeta")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
+        if let Some(iframe_csp) = get_prop(scope, this, "__diting_iframeCsp")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if args.length() < 1 {
+                if let Some(res) = orig.call(scope, this.into(), &fwd) {
+                    rv.set(res);
+                }
+                return;
+            }
+            let Some(name_s) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let name_rust = name_s.to_rust_string_lossy(scope);
+            let names_priv = priv_key(scope, "diting.tt.createdNames");
+            let is_dup = this
+                .get_private(scope, names_priv)
+                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                .is_some_and(|set| set.has(scope, name_s.into()).unwrap_or(false));
+            let (file, line, col) = capture_js_callsite(scope);
+            let doc = get_prop(scope, this, "__diting_iframeDoc")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .unwrap_or(global);
+            let win = get_prop(scope, this, "__diting_iframeWin")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .unwrap_or(global);
+            let opts = v8::Object::new(scope);
+            let kv = v8_str(scope, "tt-policy");
+            let dv = v8::Boolean::new(scope, is_dup);
+            let fv = v8_str(scope, &file);
+            let lv = v8::Integer::new_from_unsigned(scope, line);
+            let cv = v8::Integer::new_from_unsigned(scope, col);
+            set_prop(scope, opts, "kind", kv.into());
+            set_prop(scope, opts, "policyName", name_s.into());
+            set_prop(scope, opts, "isDuplicate", dv.into());
+            set_prop(scope, opts, "sourceFile", fv.into());
+            set_prop(scope, opts, "lineNumber", lv.into());
+            set_prop(scope, opts, "columnNumber", cv.into());
+            if let Some(res_obj) =
+                eval_iframe_csp_action(scope, global, iframe_csp, doc, win, doc, opts)
+            {
+                queue_iframe_csp_violations(scope, global, doc, win, doc, res_obj);
+                if get_prop(scope, res_obj, "blocked").is_some_and(|v| v.boolean_value(scope)) {
+                    throw_type_error(
+                        scope,
+                        &format!(
+                            "Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy \"{name_rust}\" disallowed."
+                        ),
+                    );
+                    return;
+                }
+            }
+            let res = with_skip_doc_tt_policy_check(|| orig.call(scope, this.into(), &fwd));
+            if let Some(v) = res {
+                rv.set(v);
+            }
+            return;
+        }
         seed_parser_svg_scripts_once(scope, global);
         if let Some(res) = orig.call(scope, this.into(), &fwd) {
             rv.set(res);

@@ -22,7 +22,8 @@ use v8::{
 };
 
 const PRIV_CSP_BODY: &str = "diting:csp_report_body";
-const PRIV_REPORT_BODY_BRAND: &str = "diting:report_body_brand";
+pub(super) const PRIV_IV_BODY: &str = "diting:iv_report_body";
+pub(super) const PRIV_REPORT_BODY_BRAND: &str = "diting:report_body_brand";
 const PRIV_RO_STATE: &str = "diting:reporting_observer_state";
 const PRIV_REALM_REPORTING: &str = "diting:realm_reporting";
 const MAX_BUFFERED_REPORTS: u32 = 100;
@@ -41,9 +42,9 @@ const CSP_BODY_FIELDS: [&str; 11] = [
     "columnNumber",
 ];
 
-pub(crate) fn csp_report_d2_external_refs() -> [RawCb; 21] {
-    [
-        cb_illegal_ctor_csp,
+pub(crate) fn csp_report_d2_external_refs() -> Vec<RawCb> {
+    let mut v = vec![
+        cb_illegal_ctor_csp as RawCb,
         cb_report_body_to_json,
         cb_csp_body_getter,
         cb_csp_body_to_json,
@@ -59,12 +60,9 @@ pub(crate) fn csp_report_d2_external_refs() -> [RawCb; 21] {
         cb_csp_load_iframe_src,
         cb_iframe_blocked_load,
         cb_noop_catch,
-        extra::EXT_REFS[0],
-        extra::EXT_REFS[1],
-        extra::EXT_REFS[2],
-        extra::EXT_REFS[3],
-        extra::EXT_REFS[4],
-    ]
+    ];
+    v.extend_from_slice(&extra::EXT_REFS);
+    v
 }
 
 fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
@@ -72,7 +70,7 @@ fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::P
     v8::Private::for_api(scope, Some(k))
 }
 
-fn get_priv<'s>(
+pub(super) fn get_priv<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
@@ -83,7 +81,7 @@ fn get_priv<'s>(
         .flatten()
 }
 
-fn set_priv(
+pub(super) fn set_priv(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
@@ -279,12 +277,12 @@ fn schedule_observer_delivery(
     }
 }
 
-pub(crate) fn push_csp_report_to_observers(
+pub(super) fn push_typed_report_to_observers(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    v: Local<'_, v8::Object>,
+    report_type: &str,
+    report: Local<'_, v8::Object>,
 ) {
-    let report = make_csp_report_object(scope, global, v);
     let state = get_realm_reporting(scope, global);
     if let Some(buf) = state
         .get_index(scope, 1)
@@ -317,7 +315,7 @@ pub(crate) fn push_csp_report_to_observers(
         if !rec
             .get_index(scope, 4)
             .is_some_and(|x| x.boolean_value(scope))
-            || !observer_wants_type(scope, rec, "csp-violation")
+            || !observer_wants_type(scope, rec, report_type)
         {
             continue;
         }
@@ -330,6 +328,15 @@ pub(crate) fn push_csp_report_to_observers(
             schedule_observer_delivery(scope, global, obs, rec);
         }
     }
+}
+
+pub(crate) fn push_csp_report_to_observers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    v: Local<'_, v8::Object>,
+) {
+    let report = make_csp_report_object(scope, global, v);
+    push_typed_report_to_observers(scope, global, "csp-violation", report);
 }
 
 /// Resolve a `report-to` endpoint from `Reporting-Endpoints` (RFC 8941) or
@@ -549,6 +556,13 @@ fn deliver_network_reports(
         set_prop(scope, inner, "line-number", ln.into());
         set_prop(scope, inner, "column-number", cl.into());
     }
+    for (dst, src) in [("url-hash", "urlHash"), ("eval-hash", "evalHash")] {
+        let hs = str_prop(scope, v, src);
+        if !hs.is_empty() {
+            let sv = v8_str(scope, &hs);
+            set_prop(scope, inner, dst, sv.into());
+        }
+    }
     let wrapper = v8::Object::new(scope);
     set_prop(scope, wrapper, "csp-report", inner.into());
     let base = url::Url::parse(&resolve_base).ok();
@@ -589,7 +603,25 @@ pub(crate) fn flush_csp_violations_with_target(
     global: Local<'_, v8::Object>,
     target_override: Option<Local<'_, v8::Object>>,
 ) {
+    flush_csp_violations_ex(scope, global, target_override, 0, 0);
+}
+
+fn flush_csp_violations_ex(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target_override: Option<Local<'_, v8::Object>>,
+    line_override: u32,
+    col_override: u32,
+) {
+    extra::ensure_ops_fetch_hooked(scope, global);
     v8::tc_scope!(let tc, scope);
+    let (next_tgt, eff_line, eff_col) = extra::consume_next_spv_overrides(
+        tc,
+        global,
+        target_override.is_none(),
+        line_override,
+        col_override,
+    );
     let Some(ops) =
         get_prop(tc, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -615,6 +647,7 @@ pub(crate) fn flush_csp_violations_with_target(
         return;
     };
     let spv_target = target_override
+        .or(next_tgt)
         .or_else(|| {
             get_prop(tc, global, "document").and_then(|d| Local::<v8::Object>::try_from(d).ok())
         })
@@ -629,6 +662,19 @@ pub(crate) fn flush_csp_violations_with_target(
         else {
             continue;
         };
+        if eff_line > 0 {
+            let lv = v8::Integer::new_from_unsigned(tc, eff_line);
+            let cv = v8::Integer::new_from_unsigned(tc, eff_col);
+            set_prop(tc, v, "lineNumber", lv.into());
+            set_prop(tc, v, "columnNumber", cv.into());
+            if str_prop(tc, v, "sourceFile").is_empty() {
+                let doc_u = str_prop(tc, v, "documentURI");
+                if !doc_u.is_empty() {
+                    let sf = v8_str(tc, &doc_u);
+                    set_prop(tc, v, "sourceFile", sf.into());
+                }
+            }
+        }
         push_csp_report_to_observers(tc, global, v);
         let pair = v8::Array::new(tc, 2);
         pair.set_index(tc, 0, v.into());
@@ -735,6 +781,10 @@ unsafe extern "C" fn cb_report_body_to_json(info: *const FunctionCallbackInfo) {
         get_priv(scope, this, PRIV_CSP_BODY).and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         rv.set(body_array_to_plain_obj(scope, vals).into());
+    } else if let Some(vals) =
+        get_priv(scope, this, PRIV_IV_BODY).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        rv.set(extra::iv_array_to_plain_obj(scope, vals).into());
     } else {
         rv.set(v8::Object::new(scope).into());
     }
@@ -772,7 +822,7 @@ unsafe extern "C" fn cb_csp_body_to_json(info: *const FunctionCallbackInfo) {
     rv.set(body_array_to_plain_obj(scope, vals).into());
 }
 
-unsafe extern "C" fn cb_report_to_json(info: *const FunctionCallbackInfo) {
+pub(super) unsafe extern "C" fn cb_report_to_json(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
@@ -1086,11 +1136,13 @@ unsafe extern "C" fn cb_spv_dispatch_microtask(info: *const FunctionCallbackInfo
     }
     let ty_v = v8_str(tc, "securitypolicyviolation");
     if let Some(ev) = ctor.new_instance(tc, &[ty_v.into(), init.into()]) {
-        let target = explicit_target
-            .or_else(|| {
-                get_prop(tc, global, "document").and_then(|d| Local::<v8::Object>::try_from(d).ok())
-            })
-            .unwrap_or(global);
+        for f in ["urlHash", "evalHash"] {
+            let s = str_prop(tc, v, f);
+            let sv = v8_str(tc, &s);
+            let fk = v8_str(tc, f);
+            let _ = ev.define_own_property(tc, fk.into(), sv.into(), PropertyAttribute::READ_ONLY);
+        }
+        let target = extra::resolve_connected_spv_target(tc, global, explicit_target);
         let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
     }
     if tc.has_caught() {
@@ -1100,9 +1152,24 @@ unsafe extern "C" fn cb_spv_dispatch_microtask(info: *const FunctionCallbackInfo
 
 unsafe extern "C" fn cb_flush_csp_violations(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    flush_csp_violations(scope, global);
+    let target_override = if args.length() >= 1 {
+        extra::resolve_spv_target_arg(scope, global, args.get(0))
+    } else {
+        None
+    };
+    let line_ov = (args.length() >= 2)
+        .then(|| args.get(1).uint32_value(scope))
+        .flatten()
+        .unwrap_or(0);
+    let col_ov = (args.length() >= 3)
+        .then(|| args.get(2).uint32_value(scope))
+        .flatten()
+        .unwrap_or(0);
+    flush_csp_violations_ex(scope, global, target_override, line_ov, col_ov);
 }
 
 unsafe extern "C" fn cb_check_element_csp(info: *const FunctionCallbackInfo) {
@@ -1154,7 +1221,9 @@ unsafe extern "C" fn cb_csp_load_iframe_src(info: *const FunctionCallbackInfo) {
         || low == "about:srcdoc"
         || low.starts_with("blob:")
         || low.starts_with("data:");
-    if !trimmed.is_empty()
+    let is_same_doc_hash = extra::is_same_doc_fragment_nav(scope, global, el_val, trimmed);
+    if !is_same_doc_hash
+        && !trimmed.is_empty()
         && low != "about:blank"
         && low != "about:srcdoc"
         && !low.starts_with("javascript:")
@@ -1170,6 +1239,9 @@ unsafe extern "C" fn cb_csp_load_iframe_src(info: *const FunctionCallbackInfo) {
             }
         }
         return;
+    }
+    if let Ok(el) = Local::<v8::Object>::try_from(el_val) {
+        record_pending_iframe_csp(scope, global, el, trimmed);
     }
     let _ = orig.call(
         scope,
@@ -1292,6 +1364,7 @@ fn install_reporting_interfaces(scope: &mut v8::PinScope<'_, '_>, global: Local<
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let _ = iv_proto.set_prototype(scope, rb_proto.into());
+            extra::install_iv_body_proto(scope, &h, iv_proto);
         }
     }
     if let Some((_, cb_proto)) = build_iface_pair(
@@ -1343,6 +1416,10 @@ fn install_reporting_interfaces(scope: &mut v8::PinScope<'_, '_>, global: Local<
 }
 
 pub use extra::install_wasm_compile_streaming;
+pub(crate) use extra::{
+    ensure_ops_fetch_hooked, hoist_iframe_lexical_decls, record_inserted_subresource_meta,
+    record_pending_iframe_csp,
+};
 
 pub(crate) fn install_reporting_interfaces_if_missing(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1363,6 +1440,11 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
             0,
         ),
         ("__diting_checkElementCsp", cb_check_element_csp as RawCb, 3),
+        (
+            "__diting_pushIntegrityReport",
+            extra::cb_push_integrity_report as RawCb,
+            4,
+        ),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             let k = v8_str(scope, name);
@@ -1387,4 +1469,5 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         }
     }
     extra::install_csp_extra_wrappers(scope, global);
+    extra::sync_reporting_frame_globals(scope, global);
 }

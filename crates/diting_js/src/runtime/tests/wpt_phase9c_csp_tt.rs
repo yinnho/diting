@@ -1005,3 +1005,148 @@ fn phase10c_csp3_trailing_dot_source_file_query_and_blob_self() {
     assert_eq!(bvs[0].effective_directive, "script-src-elem");
     assert_eq!(bvs[0].violated_directive, "script-src-elem");
 }
+
+#[test]
+fn phase11c_csp3_prefetch_url_eval_hashes_subsumption_and_sri_policy() {
+    use crate::security::{sri_extra, subsumption, CspPolicyList, HashAlgo, ViolationCtx};
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+    use base64::Engine as _;
+    use url::Url;
+
+    let doc = Url::parse("https://app.example/page.html").unwrap();
+    let other = Url::parse("https://cdn.example/asset.xml").unwrap();
+    let script_u = Url::parse("https://app.example/app.js").unwrap();
+
+    // 1. Prefetch CSP3: allowed if no `default-src` or if ANY fetch directive allows;
+    //    `prefetch-src` is ignored.
+    let mut pf_no_def = CspPolicyList::default();
+    pf_no_def.add_header_value("script-src 'none'");
+    assert!(pf_no_def
+        .check_prefetch_and_record(ViolationCtx::simple(Some(&doc), doc.as_str(), ""), &other));
+
+    let mut pf_any = CspPolicyList::default();
+    pf_any.add_header_value("default-src 'none'; img-src https://cdn.example");
+    assert!(pf_any
+        .check_prefetch_and_record(ViolationCtx::simple(Some(&doc), doc.as_str(), ""), &other));
+
+    let mut pf_blk = CspPolicyList::default();
+    pf_blk.add_header_value("default-src 'none'; prefetch-src https://cdn.example");
+    assert!(!pf_blk
+        .check_prefetch_and_record(ViolationCtx::simple(Some(&doc), doc.as_str(), ""), &other));
+
+    // 2. CSP3 `url-sha256` allow/block + `url_hash` & `eval_hash` on queued violations
+    let url_b64url = URL_SAFE.encode(HashAlgo::Sha256.digest(script_u.as_str().as_bytes()));
+    let url_b64std = STANDARD.encode(HashAlgo::Sha256.digest(script_u.as_str().as_bytes()));
+    let mut uh_csp = CspPolicyList::default();
+    uh_csp.add_header_value(&format!("script-src 'url-sha256-{url_b64url}'"));
+    assert!(uh_csp.check_url_and_record(
+        ViolationCtx::simple(Some(&doc), doc.as_str(), ""),
+        "script",
+        &script_u,
+        None,
+        false
+    ));
+    let blocked_u = Url::parse("https://evil.example/x.js").unwrap();
+    let blocked_std = STANDARD.encode(HashAlgo::Sha256.digest(blocked_u.as_str().as_bytes()));
+    assert!(!uh_csp.check_url_and_record(
+        ViolationCtx::simple(Some(&doc), doc.as_str(), ""),
+        "script",
+        &blocked_u,
+        None,
+        false
+    ));
+    assert!(!uh_csp.check_eval_and_record(
+        ViolationCtx::simple(Some(&doc), doc.as_str(), ""),
+        false,
+        false,
+        "alert(1)"
+    ));
+    let vs = uh_csp.take_violations();
+    assert_eq!(vs.len(), 2);
+    assert_eq!(vs[0].url_hash, format!("url-sha256-{blocked_std}"));
+    assert_eq!(vs[0].eval_hash, "");
+    assert_eq!(vs[1].url_hash, "");
+    assert_eq!(
+        vs[1].eval_hash,
+        format!(
+            "eval-sha256-{}",
+            STANDARD.encode(HashAlgo::Sha256.digest(b"alert(1)"))
+        )
+    );
+    assert!(!url_b64std.is_empty());
+
+    // 3. CSP3 `'strict-dynamic'` permits dynamically inserted inline scripts (`script-dynamic-inline`)
+    let mut sd_csp = CspPolicyList::default();
+    sd_csp.add_header_value("script-src 'nonce-abc' 'strict-dynamic'");
+    assert!(!sd_csp.check_inline_and_record(
+        ViolationCtx::simple(Some(&doc), doc.as_str(), ""),
+        "script",
+        "1+1",
+        None
+    ));
+    assert!(sd_csp.check_inline_and_record(
+        ViolationCtx::simple(Some(&doc), doc.as_str(), ""),
+        "script-dynamic-inline",
+        "1+1",
+        None
+    ));
+
+    // 4. Embedded Enforcement subsumption + `Allow-CSP-From`
+    let req = subsumption::validate_required_csp("script-src 'self'").unwrap();
+    assert_eq!(req, "script-src 'self'");
+    assert!(subsumption::validate_required_csp("report-uri /r").is_none());
+    let allow_json = serde_json::json!({
+        "requiredCsp": "script-src 'self'",
+        "returnedCsp": "script-src 'none'",
+        "allowCspFrom": "",
+        "embedderOrigin": "https://app.example",
+        "targetUrl": "https://other.example/frame.html"
+    })
+    .to_string();
+    assert_eq!(
+        subsumption::eval_embedded_enforcement_json(&allow_json),
+        "ALLOW"
+    );
+    let block_json = serde_json::json!({
+        "requiredCsp": "script-src 'self'",
+        "returnedCsp": "script-src *",
+        "allowCspFrom": "",
+        "embedderOrigin": "https://app.example",
+        "targetUrl": "https://other.example/frame.html"
+    })
+    .to_string();
+    assert_eq!(
+        subsumption::eval_embedded_enforcement_json(&block_json),
+        "BLOCK"
+    );
+    let enforce_json = serde_json::json!({
+        "requiredCsp": "script-src 'self'",
+        "returnedCsp": "",
+        "allowCspFrom": "https://app.example",
+        "embedderOrigin": "https://app.example",
+        "targetUrl": "https://other.example/frame.html"
+    })
+    .to_string();
+    assert_eq!(
+        subsumption::eval_embedded_enforcement_json(&enforce_json),
+        "ENFORCE_REQUIRED"
+    );
+
+    // 5. `Integrity-Policy` & RFC 9421 `Accept-Signature`
+    let (blocked, enf_eps, _, enf_v, _) = sri_extra::evaluate_integrity_policies(
+        "blocked-destinations=(script), endpoints=(ep1)",
+        "",
+        "script",
+        "https://cdn.example/a.js",
+        true,
+        false,
+    );
+    assert!(blocked);
+    assert!(enf_v);
+    assert_eq!(enf_eps, vec!["ep1".to_string()]);
+    let asig = sri_extra::build_accept_signature_header(
+        "ed25519-JrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=",
+    );
+    assert!(asig.contains("unencoded-digest"));
+    assert!(asig.contains("JrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs="));
+}

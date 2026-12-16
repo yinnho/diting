@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use super::blob_form_d1e::{get_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::html_insert_d1l::{read_tt_kind, read_tt_val_string, read_tt_val_v8_str};
 use super::worker_d1m::call_method;
@@ -333,7 +333,7 @@ pub(super) fn seed_parser_svg_scripts_once(
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(tc))
         .unwrap_or_default();
-    let sel = v8_str(tc, "svg script");
+    let sel = v8_str(tc, "script");
     let Some(list) = call_method(tc, doc, "querySelectorAll", &[sel.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -348,8 +348,10 @@ pub(super) fn seed_parser_svg_scripts_once(
     if len == 0 && ready == "loading" {
         return;
     }
-    let tv = v8::Boolean::new(tc, true);
-    let _ = global.set_private(tc, seeded_pk, tv.into());
+    if ready != "loading" {
+        let tv = v8::Boolean::new(tc, true);
+        let _ = global.set_private(tc, seeded_pk, tv.into());
+    }
     let st_pk = priv_key(tc, PRIV_SCRIPT_TEXT);
     let taint_pk = priv_key(tc, PRIV_SCRIPT_TAINTED);
     for i in 0..len {
@@ -531,7 +533,7 @@ fn find_default_policy_cb<'s>(
     find_default_policy_cb_on_factory(scope, tt, kind)
 }
 
-fn invoke_default_policy_on_factory(
+pub(super) fn invoke_default_policy_on_factory(
     scope: &mut v8::PinScope<'_, '_>,
     tt: Local<'_, v8::Object>,
     kind: i32,
@@ -674,7 +676,175 @@ pub(crate) fn check_element_attribute_tt<'s>(
     } else {
         "HTMLScriptElement src".to_string()
     };
+    if let Some((iframe_csp, doc, win)) = find_owner_iframe_csp(scope, global, el) {
+        return check_iframe_tt_sink(scope, global, iframe_csp, doc, win, kind, val, &sink, false)
+            .map(|(s, _)| s);
+    }
     get_trusted_type_compliant_string(scope, global, kind, val, &sink).map(|(s, _)| s)
+}
+
+pub(super) fn eval_iframe_csp_action<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    iframe_csp: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    opts: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let fn_v = get_prop(scope, global, "__diting_evalIframeCspAction")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let res = fn_v.call(
+        scope,
+        undef,
+        &[
+            iframe_csp.into(),
+            doc.into(),
+            win.into(),
+            target.into(),
+            opts.into(),
+        ],
+    )?;
+    Local::<v8::Object>::try_from(res).ok()
+}
+
+pub(super) fn queue_iframe_csp_violations(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    res_obj: Local<'_, v8::Object>,
+) {
+    let Some(viols) = get_prop(scope, res_obj, "violations").filter(|v| v.is_array()) else {
+        return;
+    };
+    let Some(qfn) = get_prop(scope, global, "__diting_queueIframeSpvs")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let _ = qfn.call(
+        scope,
+        undef,
+        &[doc.into(), win.into(), target.into(), viols],
+    );
+}
+
+pub(super) fn find_owner_iframe_csp<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+) -> Option<(
+    Local<'s, v8::Object>,
+    Local<'s, v8::Object>,
+    Local<'s, v8::Object>,
+)> {
+    let owner_doc = get_prop(scope, obj, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or_else(|| Local::new(scope, obj));
+    let iframe_csp = get_prop(scope, owner_doc, "__diting_iframeCsp")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let doc = get_prop(scope, owner_doc, "__diting_iframeDoc")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or(owner_doc);
+    let win = get_prop(scope, owner_doc, "__diting_iframeWin")
+        .or_else(|| get_prop(scope, owner_doc, "defaultView"))
+        .or_else(|| get_prop(scope, owner_doc, "_iframeWin"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or_else(|| Local::new(scope, global));
+    Some((iframe_csp, doc, win))
+}
+
+pub(super) fn check_iframe_tt_sink<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    iframe_csp: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    expected_kind: i32,
+    input: Local<'_, v8::Value>,
+    sink_name: &str,
+    legacy_null_to_empty: bool,
+) -> Option<(Local<'s, v8::String>, bool)> {
+    if let Ok(obj) = Local::<v8::Object>::try_from(input) {
+        if read_tt_kind(scope, obj) == Some(expected_kind) {
+            return Some((read_tt_val_v8_str(scope, obj), true));
+        }
+    }
+    let raw_v8 = if legacy_null_to_empty && input.is_null() {
+        v8::String::empty(scope)
+    } else {
+        input.to_string(scope)?
+    };
+    if is_skip_attr_tt_check() {
+        return Some((raw_v8, false));
+    }
+    let q_opts = v8::Object::new(scope);
+    let kv = v8_str(scope, "tt-sink");
+    let fv = v8::Boolean::new(scope, false);
+    set_prop(scope, q_opts, "kind", kv.into());
+    set_prop(scope, q_opts, "recordViolation", fv.into());
+    let q_res = eval_iframe_csp_action(scope, global, iframe_csp, doc, win, doc, q_opts);
+    let tt_enforced = q_res
+        .and_then(|o| get_prop(scope, o, "ttEnforced"))
+        .is_some_and(|v| v.boolean_value(scope));
+    let tt_ro = q_res
+        .and_then(|o| get_prop(scope, o, "ttReportOnly"))
+        .is_some_and(|v| v.boolean_value(scope));
+    if !tt_enforced && !tt_ro {
+        return Some((raw_v8, false));
+    }
+    let raw_str = raw_v8.to_rust_string_lossy(scope);
+    let win_tt =
+        get_prop(scope, win, "trustedTypes").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let dp_res = match win_tt {
+        Some(tt) => invoke_default_policy_on_factory(scope, tt, expected_kind, &raw_str, sink_name),
+        None => EvalDefaultPolicyResult::Rejected,
+    };
+    match dp_res {
+        EvalDefaultPolicyResult::Allowed(out) => {
+            let out_s = v8::String::new(scope, &out).unwrap_or_else(|| v8::String::empty(scope));
+            Some((out_s, tt_enforced))
+        }
+        EvalDefaultPolicyResult::Threw => None,
+        EvalDefaultPolicyResult::Rejected => {
+            let (file, line, col) = capture_js_callsite(scope);
+            let r_opts = v8::Object::new(scope);
+            let tv = v8::Boolean::new(scope, true);
+            let sk = v8_str(scope, sink_name);
+            let sm = v8_str(scope, &raw_str);
+            let sf = v8_str(scope, &file);
+            let ln = v8::Integer::new_from_unsigned(scope, line);
+            let cn = v8::Integer::new_from_unsigned(scope, col);
+            set_prop(scope, r_opts, "kind", kv.into());
+            set_prop(scope, r_opts, "recordViolation", tv.into());
+            set_prop(scope, r_opts, "sinkName", sk.into());
+            set_prop(scope, r_opts, "sample", sm.into());
+            set_prop(scope, r_opts, "sourceFile", sf.into());
+            set_prop(scope, r_opts, "lineNumber", ln.into());
+            set_prop(scope, r_opts, "columnNumber", cn.into());
+            if let Some(r_res) =
+                eval_iframe_csp_action(scope, global, iframe_csp, doc, win, doc, r_opts)
+            {
+                queue_iframe_csp_violations(scope, global, doc, win, doc, r_res);
+            }
+            if tt_enforced {
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "This document requires '{}' assignment.",
+                        tt_type_name(expected_kind)
+                    ),
+                );
+                None
+            } else {
+                Some((raw_v8, false))
+            }
+        }
+    }
 }
 
 pub(crate) fn check_script_text_on_prepare<'s>(
@@ -1006,6 +1176,192 @@ fn evaluate_shared_worker_codegen<'s>(
     allow_as_is()
 }
 
+fn find_active_iframe_eval_ctx<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+) -> Option<(
+    Local<'s, v8::Object>,
+    Local<'s, v8::Object>,
+    Local<'s, v8::Object>,
+)> {
+    if get_prop(scope, global, "__diting_inWrappedIframeEval")
+        .is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, global, "__diting_inJsUrlEval").is_some_and(|v| v.boolean_value(scope))
+    {
+        return None;
+    }
+    let inc = super::iframe_nav_d1n::active_incumbent_window(scope, global)?;
+    if inc.strict_equals(global.into()) {
+        return None;
+    }
+    let iframe_csp = get_prop(scope, inc, "__diting_iframeCsp")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let is_local = get_prop(scope, iframe_csp, "isLocal").is_some_and(|v| v.boolean_value(scope));
+    let in_fn_ctor = crate::vm::is_in_function_ctor(scope);
+    let csp_s = get_prop(scope, iframe_csp, "csp")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let csp_ro_s = get_prop(scope, iframe_csp, "cspRo")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let has_tt = csp_s
+        .to_ascii_lowercase()
+        .contains("require-trusted-types-for")
+        || csp_ro_s
+            .to_ascii_lowercase()
+            .contains("require-trusted-types-for");
+    if !is_local && !in_fn_ctor && !has_tt {
+        return None;
+    }
+    let doc = get_prop(scope, inc, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .unwrap_or(inc);
+    Some((iframe_csp, doc, inc))
+}
+
+fn evaluate_iframe_codegen<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    iframe_csp: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    source: Local<'s, v8::Value>,
+    is_code_like: bool,
+) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
+    let allow_as_is = || v8::ModifyCodeGenerationFromStringsResult {
+        codegen_allowed: true,
+        modified_source: None,
+    };
+    let deny = || v8::ModifyCodeGenerationFromStringsResult {
+        codegen_allowed: false,
+        modified_source: None,
+    };
+    let eval_csp_check = |scope: &mut v8::PinScope<'_, '_>, is_ts: bool, sample: &str| -> bool {
+        let (file, line, col) = capture_js_callsite(scope);
+        let opts = v8::Object::new(scope);
+        let kv = v8_str(scope, "eval");
+        let iv = v8::Boolean::new(scope, false);
+        let tsv = v8::Boolean::new(scope, is_ts);
+        let sv = v8_str(scope, sample);
+        let sf = v8_str(scope, &file);
+        let ln = v8::Integer::new_from_unsigned(scope, line);
+        let cn = v8::Integer::new_from_unsigned(scope, col);
+        set_prop(scope, opts, "kind", kv.into());
+        set_prop(scope, opts, "isInline", iv.into());
+        set_prop(scope, opts, "isTrustedScript", tsv.into());
+        set_prop(scope, opts, "inlineCode", sv.into());
+        set_prop(scope, opts, "sourceFile", sf.into());
+        set_prop(scope, opts, "lineNumber", ln.into());
+        set_prop(scope, opts, "columnNumber", cn.into());
+        let Some(res) = eval_iframe_csp_action(scope, global, iframe_csp, doc, win, doc, opts)
+        else {
+            return true;
+        };
+        queue_iframe_csp_violations(scope, global, doc, win, doc, res);
+        !get_prop(scope, res, "blocked").is_some_and(|v| v.boolean_value(scope))
+    };
+
+    if let Ok(obj) = Local::<v8::Object>::try_from(source) {
+        if read_tt_kind(scope, obj) == Some(1) {
+            let inner = read_tt_val_string(scope, obj);
+            if !eval_csp_check(scope, true, &inner) {
+                return deny();
+            }
+            return v8::ModifyCodeGenerationFromStringsResult {
+                codegen_allowed: true,
+                modified_source: v8::String::new(scope, &inner),
+            };
+        }
+    }
+    if !source.is_string() {
+        return allow_as_is();
+    }
+    let all_trusted = is_code_like || crate::vm::is_trusted_function_args(scope);
+    let in_fn_ctor = crate::vm::is_in_function_ctor(scope);
+    let sink_name = if in_fn_ctor { "Function" } else { "eval" };
+    let raw_src = source.to_rust_string_lossy(scope);
+    let src_str = if in_fn_ctor && raw_src.starts_with('(') && raw_src.ends_with(')') {
+        raw_src[1..raw_src.len() - 1].to_string()
+    } else {
+        raw_src
+    };
+    let report_sample = if in_fn_ctor {
+        strip_function_ctor_sample_prefix(&src_str)
+    } else {
+        src_str.as_str()
+    };
+    let mut is_trusted_script = all_trusted;
+    if !all_trusted {
+        let q_opts = v8::Object::new(scope);
+        let kv = v8_str(scope, "tt-sink");
+        let fv = v8::Boolean::new(scope, false);
+        set_prop(scope, q_opts, "kind", kv.into());
+        set_prop(scope, q_opts, "recordViolation", fv.into());
+        let q_res = eval_iframe_csp_action(scope, global, iframe_csp, doc, win, doc, q_opts);
+        let tt_enforced = q_res
+            .and_then(|o| get_prop(scope, o, "ttEnforced"))
+            .is_some_and(|v| v.boolean_value(scope));
+        let tt_ro = q_res
+            .and_then(|o| get_prop(scope, o, "ttReportOnly"))
+            .is_some_and(|v| v.boolean_value(scope));
+        if tt_enforced || tt_ro {
+            let win_tt = get_prop(scope, win, "trustedTypes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let dp_res = match win_tt {
+                Some(tt) => invoke_default_policy_on_factory(scope, tt, 1, &src_str, sink_name),
+                None => EvalDefaultPolicyResult::Rejected,
+            };
+            let record_tt = |scope: &mut v8::PinScope<'_, '_>| {
+                let (file, line, col) = capture_js_callsite(scope);
+                let r_opts = v8::Object::new(scope);
+                let tv = v8::Boolean::new(scope, true);
+                let sk = v8_str(scope, sink_name);
+                let sm = v8_str(scope, report_sample);
+                let sf = v8_str(scope, &file);
+                let ln = v8::Integer::new_from_unsigned(scope, line);
+                let cn = v8::Integer::new_from_unsigned(scope, col);
+                set_prop(scope, r_opts, "kind", kv.into());
+                set_prop(scope, r_opts, "recordViolation", tv.into());
+                set_prop(scope, r_opts, "sinkName", sk.into());
+                set_prop(scope, r_opts, "sample", sm.into());
+                set_prop(scope, r_opts, "sourceFile", sf.into());
+                set_prop(scope, r_opts, "lineNumber", ln.into());
+                set_prop(scope, r_opts, "columnNumber", cn.into());
+                if let Some(r_res) =
+                    eval_iframe_csp_action(scope, global, iframe_csp, doc, win, doc, r_opts)
+                {
+                    queue_iframe_csp_violations(scope, global, doc, win, doc, r_res);
+                }
+            };
+            match dp_res {
+                EvalDefaultPolicyResult::Allowed(out) => {
+                    if out != src_str {
+                        record_tt(scope);
+                        if tt_enforced {
+                            return deny();
+                        }
+                    } else {
+                        is_trusted_script = true;
+                    }
+                }
+                EvalDefaultPolicyResult::Threw => return deny(),
+                EvalDefaultPolicyResult::Rejected => {
+                    record_tt(scope);
+                    if tt_enforced {
+                        return deny();
+                    }
+                }
+            }
+        }
+    }
+    if !eval_csp_check(scope, is_trusted_script, report_sample) {
+        return deny();
+    }
+    allow_as_is()
+}
+
 pub(crate) fn evaluate_codegen_from_strings<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: Local<'s, v8::Value>,
@@ -1025,6 +1381,9 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
     let global = scope.get_current_context().global(scope);
     if let Some(sw_meta) = find_active_shared_worker_meta(scope, global) {
         return evaluate_shared_worker_codegen(scope, sw_meta, source, is_code_like);
+    }
+    if let Some((iframe_csp, doc, win)) = find_active_iframe_eval_ctx(scope, global) {
+        return evaluate_iframe_codegen(scope, global, iframe_csp, doc, win, source, is_code_like);
     }
 
     // 1. Direct `TrustedScript` passed to `eval(ts)`: unwrap even with no CSP.
