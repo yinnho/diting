@@ -510,8 +510,8 @@ fn serialize_xml_node(
                 .or_else(|| {
                     raw_tag
                         .split_once(':')
+                        .filter(|(p, l)| !p.is_empty() && *l == el_local)
                         .map(|(p, _)| p.to_string())
-                        .filter(|p| !p.is_empty())
                 });
 
             struct XmlAttrEntry {
@@ -542,15 +542,6 @@ fn serialize_xml_node(
                             .filter(|v| v.is_string())
                             .map(|v| v.to_rust_string_lossy(scope))
                             .filter(|s| !s.is_empty());
-                        let apfx = get_prop(scope, a, "prefix")
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                an.split_once(':')
-                                    .map(|(p, _)| p.to_string())
-                                    .filter(|p| !p.is_empty())
-                            });
                         let alocal = get_prop(scope, a, "localName")
                             .filter(|v| v.is_string())
                             .map(|v| v.to_rust_string_lossy(scope))
@@ -558,6 +549,15 @@ fn serialize_xml_node(
                                 an.split_once(':')
                                     .map(|(_, l)| l.to_string())
                                     .unwrap_or_else(|| an.clone())
+                            });
+                        let apfx = get_prop(scope, a, "prefix")
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                an.split_once(':')
+                                    .filter(|(p, l)| !p.is_empty() && *l == alocal)
+                                    .map(|(p, _)| p.to_string())
                             });
                         if ans.as_deref() == Some(XMLNS_NS) {
                             if apfx.is_none() && alocal == "xmlns" {

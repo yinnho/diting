@@ -22,7 +22,7 @@
 //! rides back to JS, which installs/uninstalls the resolution getters —
 //! the registry itself never crosses the bridge per access.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use diting_dom::tree::NodeId;
 use diting_dom::{DomTree, NodeData};
@@ -82,28 +82,30 @@ fn numeric(name: &str) -> bool {
 }
 
 /// Bearer names of one element under each registry, per HTML §7.3.3.1 (Window)
-/// and HTML §3.1.2 (Document).
+/// and HTML §3.1.2 (Document). Values from `id` precede values from `name`
+/// when the same element contributes both.
 fn bearer_names(is_html: bool, tag: &str, id: &str, name: &str) -> (Vec<String>, Vec<String>) {
     let mut win = Vec::new();
     let mut doc = Vec::new();
     if !id.is_empty() && !numeric(id) {
         win.push(id.to_string());
     }
-    if is_html && !name.is_empty() && !numeric(name) {
-        if WINDOW_NAME_TAGS.contains(&tag) {
-            win.push(name.to_string());
-        }
-        if DOCUMENT_NAME_TAGS.contains(&tag) {
-            doc.push(name.to_string());
-        }
-    }
     // HTML §3.1.2 Document named properties:
+    // `id` precedes `name` when the same element contributes both.
     // - HTML `object` exposes its non-empty `id` even without `name`.
     // - HTML `img` exposes its non-empty `id` ONLY when it also has a non-empty `name`.
     if is_html && !id.is_empty() && !numeric(id) {
         let doc_id_eligible = tag == "object" || (tag == "img" && !name.is_empty());
-        if doc_id_eligible && !doc.iter().any(|existing| existing == id) {
+        if doc_id_eligible {
             doc.push(id.to_string());
+        }
+    }
+    if is_html && !name.is_empty() && !numeric(name) {
+        if WINDOW_NAME_TAGS.contains(&tag) && !win.iter().any(|existing| existing == name) {
+            win.push(name.to_string());
+        }
+        if DOCUMENT_NAME_TAGS.contains(&tag) && !doc.iter().any(|existing| existing == name) {
+            doc.push(name.to_string());
         }
     }
     (win, doc)
@@ -321,15 +323,33 @@ impl NamedRegistry {
         out
     }
 
-    /// Every currently-registered window name — the boot-time getter
-    /// install list (parser-built trees never produce deltas).
-    pub(crate) fn all_window_names(&self) -> Vec<String> {
-        self.window.keys().cloned().collect()
+    fn ordered_names(&self, dom: &DomTree, document: bool) -> Vec<String> {
+        let mut nids: Vec<NodeId> = self.by_nid.keys().copied().collect();
+        nids.sort_by(|a, b| compare_node_order(dom, *a, *b).cmp(&0));
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for nid in nids {
+            if let Some((win, doc)) = self.by_nid.get(&nid) {
+                let list = if document { doc } else { win };
+                for name in list {
+                    if seen.insert(name.as_str()) {
+                        out.push(name.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
-    /// Boot-time document-prop stamping list — same laziness argument as
-    /// the window half.
-    pub(crate) fn all_document_names(&self) -> Vec<String> {
-        self.document.keys().cloned().collect()
+    /// Every currently-registered window name in tree order (id before name) —
+    /// the boot-time getter install list (parser-built trees never produce deltas).
+    pub(crate) fn all_window_names(&self, dom: &DomTree) -> Vec<String> {
+        self.ordered_names(dom, false)
+    }
+
+    /// Boot-time document-prop stamping list in tree order (id before name,
+    /// per HTML §3.1.2 Document supported property names).
+    pub(crate) fn all_document_names(&self, dom: &DomTree) -> Vec<String> {
+        self.ordered_names(dom, true)
     }
 }

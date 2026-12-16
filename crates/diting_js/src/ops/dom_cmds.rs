@@ -1271,8 +1271,8 @@ pub(crate) fn dom_cmd_create(
             let mut reg = gs.named_reg.borrow_mut();
             reg.ensure_primed(dom);
             serde_json::to_string(&serde_json::json!({
-                "w": reg.all_window_names(),
-                "d": reg.all_document_names(),
+                "w": reg.all_window_names(dom),
+                "d": reg.all_document_names(dom),
             }))
             .unwrap_or("{}".into())
         }
