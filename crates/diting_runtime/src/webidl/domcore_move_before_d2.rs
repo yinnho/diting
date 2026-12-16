@@ -12,8 +12,12 @@ use super::domcore_node_tree_d2::collect_array_like;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::svg_values_d1q::{svg_throw_dom, svg_throw_type};
 
-pub(crate) fn domcore_move_before_external_refs() -> [RawCb; 2] {
-    [cb_doc_adopt_node_v2, cb_el_webkit_matches]
+pub(crate) fn domcore_move_before_external_refs() -> [RawCb; 3] {
+    [
+        cb_doc_adopt_node_v2,
+        cb_el_webkit_matches,
+        cb_move_before_v2,
+    ]
 }
 
 /// Returns `true` if `val` is a real DOM `Node` (same-realm, iframe Document,
@@ -448,11 +452,199 @@ fn invoke_custom_element_move_reactions(
     }
 }
 
+fn collect_subtree_nonces<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root: Local<'s, v8::Object>,
+) -> Vec<(Local<'s, v8::Object>, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let nk = v8_str(scope, "nonce");
+    let mut visited = 0usize;
+    while let Some(el) = stack.pop() {
+        visited += 1;
+        if visited > 4096 {
+            break;
+        }
+        if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+            if let Some(val) = call_method(scope, el, "getAttribute", &[nk.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+            {
+                if !val.is_empty() {
+                    out.push((el, val));
+                }
+            }
+        }
+        if let Some(ch) =
+            get_prop(scope, el, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            for k in collect_array_like(scope, ch) {
+                stack.push(k);
+            }
+        }
+    }
+    out
+}
+
+fn collect_selected_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root: Local<'s, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(el) = stack.pop() {
+        visited += 1;
+        if visited > 4096 {
+            break;
+        }
+        if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1) {
+            let tag = get_prop(scope, el, "tagName")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if tag.eq_ignore_ascii_case("OPTION")
+                && get_prop(scope, el, "selected").is_some_and(|v| v.boolean_value(scope))
+            {
+                out.push(el);
+            }
+        }
+        if let Some(ch) =
+            get_prop(scope, el, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            for k in collect_array_like(scope, ch) {
+                stack.push(k);
+            }
+        }
+    }
+    out
+}
+
+fn queue_slotchange_if_fallback_slot(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot_el: Local<'_, v8::Object>,
+) {
+    if get_prop(scope, slot_el, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+        return;
+    }
+    let tag = get_prop(scope, slot_el, "tagName")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if !tag.eq_ignore_ascii_case("SLOT") {
+        return;
+    }
+    let assigned_len = call_method(scope, slot_el, "assignedNodes", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|a| get_prop(scope, a, "length"))
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    if assigned_len > 0 {
+        return;
+    }
+    let Some(cb) = v8::Function::builder(
+        |sc: &mut v8::PinScope<'_, '_>,
+         args: FunctionCallbackArguments<'_>,
+         _rv: ReturnValue<'_>| {
+            let g = sc.get_current_context().global(sc);
+            let Ok(sl) = Local::<v8::Object>::try_from(args.data()) else {
+                return;
+            };
+            if let Some(ev_ctor) =
+                get_prop(sc, g, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let nm = v8_str(sc, "slotchange");
+                let init = v8::Object::new(sc);
+                let tr = v8::Boolean::new(sc, true);
+                set_prop(sc, init, "bubbles", tr.into());
+                if let Some(ev) = ev_ctor.new_instance(sc, &[nm.into(), init.into()]) {
+                    let _ = call_method(sc, sl, "dispatchEvent", &[ev.into()]);
+                }
+            }
+        },
+    )
+    .data(slot_el.into())
+    .build(scope) else {
+        return;
+    };
+    let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
+}
+
+fn schedule_move_before_focus_fixup(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    focused: Local<'_, v8::Object>,
+) {
+    let Some(cb) = v8::Function::builder(
+        |sc: &mut v8::PinScope<'_, '_>,
+         args: FunctionCallbackArguments<'_>,
+         _rv: ReturnValue<'_>| {
+            let g = sc.get_current_context().global(sc);
+            let Ok(f_el) = Local::<v8::Object>::try_from(args.data()) else {
+                return;
+            };
+            if !get_prop(sc, g, "__diting_focused").is_some_and(|v| v.strict_equals(f_el.into())) {
+                return;
+            }
+            let mut unfocusable =
+                !get_prop(sc, f_el, "isConnected").is_some_and(|v| v.boolean_value(sc));
+            if !unfocusable {
+                let inert_k = v8_str(sc, "inert");
+                let hidden_k = v8_str(sc, "hidden");
+                let mut cur: Option<Local<v8::Object>> = Some(f_el);
+                for _ in 0..256 {
+                    let Some(c) = cur else {
+                        break;
+                    };
+                    if get_prop(sc, c, "nodeType").and_then(|v| v.int32_value(sc)) == Some(1) {
+                        let has_inert = call_method(sc, c, "hasAttribute", &[inert_k.into()])
+                            .is_some_and(|v| v.boolean_value(sc));
+                        let has_hidden = call_method(sc, c, "hasAttribute", &[hidden_k.into()])
+                            .is_some_and(|v| v.boolean_value(sc));
+                        if has_inert || has_hidden {
+                            unfocusable = true;
+                            break;
+                        }
+                        if let Some(cs) = call_global(sc, g, "getComputedStyle", &[c.into()])
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            let disp = get_prop(sc, cs, "display")
+                                .map(|v| v.to_rust_string_lossy(sc))
+                                .unwrap_or_default();
+                            let vis = get_prop(sc, cs, "visibility")
+                                .map(|v| v.to_rust_string_lossy(sc))
+                                .unwrap_or_default();
+                            if disp == "none" || vis == "hidden" {
+                                unfocusable = true;
+                                break;
+                            }
+                        }
+                    }
+                    let next = get_prop(sc, c, "parentNode")
+                        .filter(|v| v.is_object() && !v.is_null())
+                        .or_else(|| {
+                            get_prop(sc, c, "host").filter(|v| v.is_object() && !v.is_null())
+                        })
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    cur = next;
+                }
+            }
+            if unfocusable {
+                let _ = call_global(sc, g, "_fireBlurFamily", &[f_el.into()]);
+            }
+        },
+    )
+    .data(focused.into())
+    .build(scope) else {
+        return;
+    };
+    let _ = call_global(scope, global, "requestAnimationFrame", &[cb.into()]);
+}
+
 pub(crate) fn perform_atomic_move_before<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     parent: Local<'_, v8::Object>,
-    node: Local<'_, v8::Object>,
+    node: Local<'s, v8::Object>,
     mut ref_opt: Option<Local<'s, v8::Object>>,
 ) -> bool {
     if ref_opt.is_some_and(|r| r.strict_equals(node.into())) {
@@ -463,6 +655,11 @@ pub(crate) fn perform_atomic_move_before<'s>(
         get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope));
     let old_parent =
         get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let saved_nonces = collect_subtree_nonces(scope, node);
+    let saved_selected_opts = collect_selected_options(scope, node);
+    let moved_focused = get_prop(scope, global, "__diting_focused")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .filter(|f| super::range_ops_d1n::is_shadow_including_descendant(scope, *f, node));
     let nl: Local<v8::Value> = v8::null(scope).into();
     let old_prev = get_prop(scope, node, "previousSibling")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -474,7 +671,11 @@ pub(crate) fn perform_atomic_move_before<'s>(
         .unwrap_or(nl);
     super::treewalker_api::pre_remove_node_iterators(scope, global, node);
     let nnid = nid_val(scope, node);
+    let tr_v = v8::Boolean::new(scope, true);
+    let fl_v = v8::Boolean::new(scope, false);
+    set_prop(scope, global, "__diting_inMoveBefore", tr_v.into());
     pre_remove_for_move_or_insert(scope, global, parent, node, nnid, ref_opt);
+    set_prop(scope, global, "__diting_inMoveBefore", fl_v.into());
     let hint = nnid.int32_value(scope).map(|id| (id, node));
     let scan_v = if let Some(ref_o) = ref_opt {
         let rnid = nid_val(scope, ref_o);
@@ -486,6 +687,29 @@ pub(crate) fn perform_atomic_move_before<'s>(
     let Some(sv) = scan_v else {
         return false;
     };
+    if !saved_nonces.is_empty() {
+        let nk = v8_str(scope, "nonce");
+        for (el, val) in saved_nonces {
+            let cur = call_method(scope, el, "getAttribute", &[nk.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if cur != val {
+                let vv = v8_str(scope, &val);
+                let _ = call_method(scope, el, "setAttribute", &[nk.into(), vv.into()]);
+            }
+        }
+    }
+    if !saved_selected_opts.is_empty() {
+        let ops = ops_obj(scope, global);
+        let tr = v8::Boolean::new(scope, true);
+        for opt in saved_selected_opts {
+            set_prop(scope, opt, "_selected", tr.into());
+            if let (Some(o), Some(onid)) = (ops, get_prop(scope, opt, "_nid")) {
+                let _ = call_method(scope, o, "op_set_live_checked", &[onid, tr.into()]);
+            }
+        }
+    }
     if let Ok(sc) = Local::<v8::Object>::try_from(sv) {
         if let Some(nd) = get_prop(scope, sc, "nd") {
             let _ = call_global(scope, global, "_namedDelta", &[nd]);
@@ -540,6 +764,15 @@ pub(crate) fn perform_atomic_move_before<'s>(
         );
     }
     super::face_d1q::sync_face_after_dom_mutation(scope, global, node.into());
+    if let Some(op) = old_parent {
+        if !op.strict_equals(parent.into()) {
+            queue_slotchange_if_fallback_slot(scope, global, op);
+            queue_slotchange_if_fallback_slot(scope, global, parent);
+        }
+    }
+    if let Some(f_el) = moved_focused {
+        schedule_move_before_focus_fixup(scope, global, f_el);
+    }
     if was_connected && get_prop(scope, node, "isConnected").is_some_and(|v| v.boolean_value(scope))
     {
         invoke_custom_element_move_reactions(scope, global, node);
@@ -669,13 +902,242 @@ unsafe extern "C" fn cb_doc_adopt_node_v2(info: *const FunctionCallbackInfo) {
     rv.set(out);
 }
 
+fn throw_dom_in_receiver_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    recv: Local<'_, v8::Object>,
+    msg: &str,
+    name: &str,
+) {
+    let doc = if get_prop(scope, recv, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+        Some(recv)
+    } else {
+        get_prop(scope, recv, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    };
+    let realm_win = doc.and_then(|d| {
+        get_prop(scope, d, "_iframeEl")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|el| get_prop(scope, el, "_iframeWin"))
+            .or_else(|| get_prop(scope, d, "_win"))
+            .or_else(|| get_prop(scope, d, "defaultView"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|w| !w.strict_equals(global.into()))
+    });
+    if let Some(win) = realm_win {
+        if let Some(de_ctor) = get_prop(scope, win, "DOMException")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let m = v8_str(scope, msg);
+            let n = v8_str(scope, name);
+            if let Some(ex) = de_ctor.new_instance(scope, &[m.into(), n.into()]) {
+                scope.throw_exception(ex.into());
+                return;
+            }
+        }
+    }
+    svg_throw_dom(scope, msg, name);
+}
+
+fn composed_root_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    start: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    let mut cur = start;
+    for _ in 0..4096 {
+        if let Some(p) =
+            get_prop(scope, cur, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if !p.strict_equals(cur.into()) {
+                cur = p;
+                continue;
+            }
+        }
+        if get_prop(scope, cur, "nodeType").and_then(|v| v.int32_value(scope)) == Some(11) {
+            if let Some(h) =
+                get_prop(scope, cur, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if !h.strict_equals(cur.into()) {
+                    cur = h;
+                    continue;
+                }
+            }
+        }
+        if get_prop(scope, cur, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+            if let Some(od) = get_prop(scope, cur, "_ownerDoc")
+                .or_else(|| get_prop(scope, cur, "ownerDocument"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                return od;
+            }
+        }
+        break;
+    }
+    cur
+}
+
+unsafe extern "C" fn cb_move_before_v2(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let kind = args.data().int32_value(scope).unwrap_or(0);
+    let host = match kind {
+        1 => "Document",
+        2 => "DocumentFragment",
+        _ => "Element",
+    };
+    let expected_nt = match kind {
+        1 => 9,
+        2 => 11,
+        _ => 1,
+    };
+    let this_nt = get_prop(scope, this, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if this_nt != expected_nt {
+        svg_throw_type(scope, "Illegal invocation");
+        return;
+    }
+    let Some(node) = req_dom_node_arg(scope, global, &args, 0, host, "moveBefore") else {
+        return;
+    };
+    let Ok(ref_opt) = opt_dom_node_arg(scope, global, &args, 1, host, "moveBefore", true) else {
+        return;
+    };
+    let ctx = format!("Failed to execute 'moveBefore' on '{host}'");
+    let invalid_msg = format!(
+        "{ctx}: State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy."
+    );
+    let nt = get_prop(scope, node, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    // WHATWG DOM §4.2.4 ensure pre-move validity:
+    // 1. node must be Element (1) or CharacterData (3, 4, 7, 8).
+    if !matches!(nt, 1 | 3 | 4 | 7 | 8) {
+        throw_dom_in_receiver_realm(scope, global, this, &invalid_msg, "HierarchyRequestError");
+        return;
+    }
+    // 2. node must have a parent.
+    let has_parent =
+        get_prop(scope, node, "parentNode").is_some_and(|p| p.is_object() && !p.is_null());
+    if !has_parent {
+        throw_dom_in_receiver_realm(scope, global, this, &invalid_msg, "HierarchyRequestError");
+        return;
+    }
+    // 3. Same shadow-including root.
+    let nr = composed_root_obj(scope, node);
+    let pr = composed_root_obj(scope, this);
+    let same_root = super::range_d1n::rng_same(scope, nr.into(), pr.into());
+    if !same_root {
+        throw_dom_in_receiver_realm(scope, global, this, &invalid_msg, "HierarchyRequestError");
+        return;
+    }
+    // 4. node must not be a host-including inclusive ancestor of parent.
+    if is_host_including_inclusive_ancestor(scope, this, node) {
+        throw_dom_in_receiver_realm(scope, global, this, &invalid_msg, "HierarchyRequestError");
+        return;
+    }
+    // 5. If child is non-null, its parent must be parent.
+    if let Some(ro) = ref_opt {
+        let ref_ok = get_prop(scope, ro, "parentNode")
+            .is_some_and(|p| super::range_d1n::rng_same(scope, p, this.into()));
+        if !ref_ok {
+            throw_dom_in_receiver_realm(
+                scope,
+                global,
+                this,
+                &format!(
+                    "{ctx}: The node before which the new node is to be inserted is not a child of this node."
+                ),
+                "NotFoundError",
+            );
+            return;
+        }
+    }
+    // 6. Document parent constraints (no Text/CDATASection; at most one Element, never before DocumentType).
+    if kind == 1 {
+        if matches!(nt, 3 | 4) {
+            throw_dom_in_receiver_realm(
+                scope,
+                global,
+                this,
+                &format!(
+                    "{ctx}: Nodes of type '#text' may not be inserted inside nodes of type '#document'."
+                ),
+                "HierarchyRequestError",
+            );
+            return;
+        }
+        if nt == 1 {
+            let doc_kids = get_prop(scope, this, "childNodes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .map(|cn| collect_array_like(scope, cn))
+                .unwrap_or_default();
+            let ref_pos = ref_opt.and_then(|ch| {
+                doc_kids
+                    .iter()
+                    .position(|k| super::range_d1n::rng_same(scope, (*k).into(), ch.into()))
+            });
+            for (idx, dk) in doc_kids.iter().enumerate() {
+                let dkt = get_prop(scope, *dk, "nodeType")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                if dkt == 1 && !super::range_d1n::rng_same(scope, (*dk).into(), node.into()) {
+                    throw_dom_in_receiver_realm(
+                        scope,
+                        global,
+                        this,
+                        &format!("{ctx}: Only one element on document allowed."),
+                        "HierarchyRequestError",
+                    );
+                    return;
+                }
+                if dkt == 10 && ref_pos.is_some_and(|rp| idx >= rp) {
+                    throw_dom_in_receiver_realm(
+                        scope,
+                        global,
+                        this,
+                        &format!("{ctx}: A DocumentType cannot follow an Element."),
+                        "HierarchyRequestError",
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    if kind == 1
+        && get_prop(scope, this, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
+    {
+        // `_IframeDocument` has no native `_nid`; detach from old parent and link
+        // directly under the iframe document via `_isIframeDocRoot` + `_ownerDoc`.
+        if let Some(old_p) =
+            get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if !old_p.strict_equals(this.into()) {
+                let tr_v = v8::Boolean::new(scope, true);
+                let fl_v = v8::Boolean::new(scope, false);
+                set_prop(scope, global, "__diting_inMoveBefore", tr_v.into());
+                let _ = call_method(scope, old_p, "removeChild", &[node.into()]);
+                set_prop(scope, global, "__diting_inMoveBefore", fl_v.into());
+            }
+        }
+        let tr = v8::Boolean::new(scope, true);
+        set_prop(scope, node, "_isIframeDocRoot", tr.into());
+        set_prop(scope, node, "_ownerDoc", this.into());
+        return;
+    }
+    let _ = perform_atomic_move_before(scope, global, this, node, ref_opt);
+}
+
 unsafe extern "C" fn cb_el_webkit_matches(info: *const FunctionCallbackInfo) {
     super::domcore_elem_query_d2::el_matches_entry(info, "webkitMatchesSelector");
 }
 
 /// Late installer (called after `install_domcore` and `install_htmlelement_api`)
-/// installing spec-hardened `Document.prototype.adoptNode` and
-/// `Element.prototype.webkitMatchesSelector`.
+/// installing spec-hardened `Document.prototype.adoptNode`, `moveBefore`,
+/// `Document.prototype.getSelection`, and `Element.prototype.webkitMatchesSelector`.
 pub(crate) fn install_domcore_overrides(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -687,6 +1149,22 @@ pub(crate) fn install_domcore_overrides(
     {
         if let Some(f) = make_native_fn(scope, cb_doc_adopt_node_v2, "adoptNode", 1, None) {
             let k: Local<Name> = v8_str(scope, "adoptNode").into();
+            let _ = dp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
+        }
+        let d1 = v8::Integer::new(scope, 1);
+        if let Some(f) = make_native_fn(scope, cb_move_before_v2, "moveBefore", 2, Some(d1.into()))
+        {
+            let k: Local<Name> = v8_str(scope, "moveBefore").into();
+            let _ = dp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
+        }
+        if let Some(f) = make_native_fn(
+            scope,
+            super::selection_d1n::cb_doc_get_selection_v2,
+            "getSelection",
+            0,
+            None,
+        ) {
+            let k: Local<Name> = v8_str(scope, "getSelection").into();
             let _ = dp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
         }
     }
@@ -704,6 +1182,24 @@ pub(crate) fn install_domcore_overrides(
         ) {
             let k: Local<Name> = v8_str(scope, "webkitMatchesSelector").into();
             let _ = ep.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
+        }
+        let d0 = v8::Integer::new(scope, 0);
+        if let Some(f) = make_native_fn(scope, cb_move_before_v2, "moveBefore", 2, Some(d0.into()))
+        {
+            let k: Local<Name> = v8_str(scope, "moveBefore").into();
+            let _ = ep.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
+        }
+    }
+    if let Some(dfp) = get_prop(scope, global, "DocumentFragment")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let d2 = v8::Integer::new(scope, 2);
+        if let Some(f) = make_native_fn(scope, cb_move_before_v2, "moveBefore", 2, Some(d2.into()))
+        {
+            let k: Local<Name> = v8_str(scope, "moveBefore").into();
+            let _ = dfp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
         }
     }
     if let Some(fp) = get_prop(scope, global, "HTMLFormElement")

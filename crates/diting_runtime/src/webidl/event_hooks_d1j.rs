@@ -75,6 +75,8 @@ pub(super) fn is_instance_of_ctor(
 // event_hooks.js
 // =========================================================================
 
+use super::events_handlers_d1g::{iframe_doc_is_fully_active, target_is_fully_active};
+
 fn doc_is_fully_active(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -83,10 +85,8 @@ fn doc_is_fully_active(
     if get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(doc.into())) {
         return true;
     }
-    if let Some(el) =
-        get_prop(scope, doc, "_iframeEl").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        return get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    if get_prop(scope, doc, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null()) {
+        return iframe_doc_is_fully_active(scope, global, doc);
     }
     get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined())
 }
@@ -349,8 +349,10 @@ pub(crate) fn path_has_shadow_root(
     path: &[Local<'_, v8::Object>],
 ) -> bool {
     let global = scope.get_current_context().global(scope);
-    path.iter()
-        .any(|o| shadow_host_of_obj(scope, global, *o).is_some())
+    path.iter().any(|o| {
+        shadow_host_of_obj(scope, global, *o).is_some()
+            || !target_is_fully_active(scope, global, *o)
+    })
 }
 
 pub(crate) fn retarget_for_current<'s>(
@@ -499,6 +501,9 @@ pub(crate) fn should_suppress_related_target_at<'s>(
     current_target: Local<'s, v8::Object>,
 ) -> bool {
     let global = scope.get_current_context().global(scope);
+    if !target_is_fully_active(scope, global, current_target) {
+        return true;
+    }
     let rel_from_evx = get_prop(scope, global, "_evx")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|wm| wm_get(scope, wm, ev_obj.into()))
@@ -869,6 +874,7 @@ unsafe extern "C" fn cb_eh_origin(info: *const FunctionCallbackInfo) {
     let Ok(ev) = Local::<v8::Object>::try_from(args.get(1)) else {
         return;
     };
+    super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
     if target.strict_equals(global.into()) {
         let ev_type = get_prop(scope, ev, "type")
             .map(|v| v.to_rust_string_lossy(scope))
@@ -1011,7 +1017,7 @@ unsafe extern "C" fn cb_eh_act_pre(info: *const FunctionCallbackInfo) {
     {
         return;
     }
-    if let Some(res) = call_global(scope, global, "_preClickFlip", &[target.into()]) {
+    if let Some(res) = super::event_subclasses::act_pre_click(scope, global, target) {
         rv.set(res);
     }
 }
@@ -1022,8 +1028,9 @@ unsafe extern "C" fn cb_eh_act_post(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let _slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
+    super::event_subclasses::pop_active_dispatch_ev(scope, global);
     let target = args.get(0);
     let Ok(ev) = Local::<v8::Object>::try_from(args.get(1)) else {
         return;
@@ -1048,33 +1055,17 @@ unsafe extern "C" fn cb_eh_act_post(info: *const FunctionCallbackInfo) {
         }
     }
     let flip = args.get(2);
-    let dp = get_prop(scope, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(scope));
-    if flip.boolean_value(scope) {
-        if dp {
-            let _ = call_global(scope, global, "_cancelPreClickFlip", &[flip]);
-            return;
-        }
-        let _ = call_global(scope, global, "_commitPreClickFlip", &[flip]);
-        if let Ok(fo) = Local::<v8::Object>::try_from(flip) {
-            let el_checked = get_prop(scope, fo, "el")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|el| get_prop(scope, el, "checked"))
-                .is_some_and(|v| v.boolean_value(scope));
-            let old_checked =
-                get_prop(scope, fo, "oldChecked").is_some_and(|v| v.boolean_value(scope));
-            if el_checked != old_checked {
-                let dp2 =
-                    get_prop(scope, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(scope));
-                rv.set(v8::Boolean::new(scope, !dp2).into());
-                return;
-            }
-        }
-        let _ = call_global(scope, global, "_postClickActivation", &[target]);
-        return;
-    }
     let ty = get_prop(scope, ev, "type")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    if ty == "click" {
+        if let Some(override_ret) = super::event_subclasses::act_post_click(scope, global, ev, flip)
+        {
+            rv.set(v8::Boolean::new(scope, override_ret).into());
+        }
+        return;
+    }
+    let dp = get_prop(scope, ev, "defaultPrevented").is_some_and(|v| v.boolean_value(scope));
     let is_doc_dcl = ty == "DOMContentLoaded"
         && get_prop(scope, global, "document").is_some_and(|d| target.strict_equals(d));
     if target.strict_equals(global.into()) || is_doc_dcl {
@@ -1126,20 +1117,6 @@ unsafe extern "C" fn cb_eh_act_post(info: *const FunctionCallbackInfo) {
     if ty == "wheel" && !dp {
         if let Ok(tobj) = Local::<v8::Object>::try_from(target) {
             try_scroll_overflow_wheel(scope, global, tobj, ev);
-        }
-        return;
-    }
-    if ty == "click" && !dp {
-        if let Ok(tobj) = Local::<v8::Object>::try_from(target) {
-            let in_prog = get_prop(scope, tobj, "_ditingClickInProgress")
-                .is_some_and(|v| v.boolean_value(scope));
-            let is_node = read_arr(scope, global, slot)
-                .and_then(|a| a.get_index(scope, 0))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .is_some_and(|nc| is_instance_of_ctor(scope, target, nc));
-            if !in_prog && is_node {
-                let _ = call_global(scope, global, "_postClickActivation", &[target]);
-            }
         }
     }
 }

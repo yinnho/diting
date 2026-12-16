@@ -9,21 +9,26 @@ use super::finalize_window::{
 };
 use super::range_d1n::{
     install_range_and_static_range, rng_check_offset, rng_cmp, rng_node_length, rng_root_nid,
+    shadow_including_cmp,
 };
 pub(super) use super::range_mut_d1n::{
     bidi_visual_char_step, cb_static_range_ctor, paragraph_is_rtl,
 };
-use super::selection_text_d1n::{is_text_node, node_type, sel_cross_tree_range, sel_plain_text};
+use super::range_ops_d1n::{
+    focus_editing_host_for, is_in_flattened_tree, lift_composed_endpoint, sel_cross_tree_range,
+};
+use super::selection_text_d1n::{is_text_node, node_type, sel_plain_text};
 use super::value_families::{build_iface, call_method, is_instance_of_global, seal_iface};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
-pub(crate) fn selection_d1n_external_refs() -> [RawCb; 5] {
+pub(crate) fn selection_d1n_external_refs() -> [RawCb; 6] {
     [
         cb_selection_ctor,
         cb_selection_getter,
         cb_selection_method,
         cb_selection_for,
         cb_get_selection,
+        cb_doc_get_selection_v2,
     ]
 }
 
@@ -152,6 +157,215 @@ fn schedule_selectionchange(
     }
 }
 
+pub(super) fn sel_composed_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8::String::new_from_one_byte(
+        scope,
+        b"diting:sel_composed",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(super) fn sel_vis_k_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k =
+        v8::String::new_from_one_byte(scope, b"diting:sel_vis_k", v8::NewStringType::Internalized)
+            .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn range_sel_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k =
+        v8::String::new_from_one_byte(scope, b"diting:range_sel", v8::NewStringType::Internalized)
+            .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(super) fn get_sel_composed<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sel: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::Object>, u32, Local<'s, v8::Object>, u32)> {
+    let pk = sel_composed_priv(scope);
+    let arr = sel
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let mut sn = arr
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let mut so = arr
+        .get_index(scope, 1)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let mut en = arr
+        .get_index(scope, 2)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let mut eo = arr
+        .get_index(scope, 3)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let mut updated = false;
+    if let Some(sroot) = arr
+        .get_index(scope, 4)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if !sel_in_doc(scope, sel, sn.into()) && sel_in_doc(scope, sel, sroot.into()) {
+            sn = sroot;
+            so = 0;
+            updated = true;
+        }
+    }
+    if let Some(eroot) = arr
+        .get_index(scope, 5)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if !sel_in_doc(scope, sel, en.into()) && sel_in_doc(scope, sel, eroot.into()) {
+            en = eroot;
+            eo = 0;
+            updated = true;
+        }
+    }
+    if updated {
+        arr.set_index(scope, 0, sn.into());
+        arr.set_index(scope, 1, v8::Integer::new_from_unsigned(scope, so).into());
+        arr.set_index(scope, 2, en.into());
+        arr.set_index(scope, 3, v8::Integer::new_from_unsigned(scope, eo).into());
+    }
+    Some((sn, so, en, eo))
+}
+
+pub(super) fn set_sel_composed(
+    scope: &mut v8::PinScope<'_, '_>,
+    sel: Local<'_, v8::Object>,
+    sn: Local<'_, v8::Object>,
+    so: u32,
+    en: Local<'_, v8::Object>,
+    eo: u32,
+) {
+    let sroot = call_method(scope, sn, "getRootNode", &[])
+        .filter(|v| v.is_object() && !v.is_null())
+        .unwrap_or_else(|| v8::null(scope).into());
+    let eroot = call_method(scope, en, "getRootNode", &[])
+        .filter(|v| v.is_object() && !v.is_null())
+        .unwrap_or_else(|| v8::null(scope).into());
+    let arr = v8::Array::new(scope, 6);
+    arr.set_index(scope, 0, sn.into());
+    arr.set_index(scope, 1, v8::Integer::new_from_unsigned(scope, so).into());
+    arr.set_index(scope, 2, en.into());
+    arr.set_index(scope, 3, v8::Integer::new_from_unsigned(scope, eo).into());
+    arr.set_index(scope, 4, sroot);
+    arr.set_index(scope, 5, eroot);
+    let pk = sel_composed_priv(scope);
+    let _ = sel.set_private(scope, pk, arr.into());
+}
+
+pub(super) fn clear_sel_composed(scope: &mut v8::PinScope<'_, '_>, sel: Local<'_, v8::Object>) {
+    let pk = sel_composed_priv(scope);
+    let _ = sel.set_private(scope, pk, v8::null(scope).into());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sync_selection_range_boundary(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    range: Local<'_, v8::Object>,
+    is_start: bool,
+    new_n: Local<'_, v8::Object>,
+    new_o: u32,
+    prev_other_opt: Option<Local<'_, v8::Object>>,
+    prev_other_o: u32,
+) {
+    let rpk = range_sel_priv(scope);
+    let Some(sel) = range
+        .get_private(scope, rpk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    if !get_prop(scope, sel, "_range").is_some_and(|r| r.strict_equals(range.into())) {
+        return;
+    }
+    if !sel_in_doc(scope, sel, new_n.into()) {
+        let nl = v8::null(scope);
+        set_prop(scope, sel, "_range", nl.into());
+        let none = v8_str(scope, "none");
+        set_prop(scope, sel, "_direction", none.into());
+        clear_sel_composed(scope, sel);
+        return;
+    }
+    let existing = get_sel_composed(scope, sel);
+    let other_opt = match (is_start, existing) {
+        (true, Some((_, _, en, eo))) => Some((en, eo)),
+        (false, Some((sn, so, _, _))) => Some((sn, so)),
+        _ => prev_other_opt.map(|o| (o, prev_other_o)),
+    };
+    if let Some((other_n, other_o)) = other_opt {
+        if rng_root_nid(scope, global, new_n) != rng_root_nid(scope, global, other_n) {
+            if is_start {
+                if shadow_including_cmp(scope, global, new_n, new_o, other_n, other_o) <= 0 {
+                    set_sel_composed(scope, sel, new_n, new_o, other_n, other_o);
+                } else {
+                    set_sel_composed(scope, sel, new_n, new_o, new_n, new_o);
+                }
+            } else if shadow_including_cmp(scope, global, other_n, other_o, new_n, new_o) <= 0 {
+                set_sel_composed(scope, sel, other_n, other_o, new_n, new_o);
+            } else {
+                set_sel_composed(scope, sel, new_n, new_o, new_n, new_o);
+            }
+            return;
+        }
+    }
+    clear_sel_composed(scope, sel);
+}
+
+pub(super) fn sync_selection_range_reset(
+    scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
+    range: Local<'_, v8::Object>,
+) {
+    let rpk = range_sel_priv(scope);
+    let Some(sel) = range
+        .get_private(scope, rpk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    if get_prop(scope, sel, "_range").is_some_and(|r| r.strict_equals(range.into())) {
+        clear_sel_composed(scope, sel);
+    }
+}
+
+fn sel_shadow_flag_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8::String::new_from_one_byte(
+        scope,
+        b"diting:sel_has_shadow",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(super) fn sel_has_composed_or_shadow(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    let Some(sel) = get_prop(scope, global, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "_selection"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let pk = sel_composed_priv(scope);
+    if sel
+        .get_private(scope, pk)
+        .is_some_and(|v| v.is_object() && !v.is_null())
+    {
+        return true;
+    }
+    let spk = sel_shadow_flag_priv(scope);
+    sel.get_private(scope, spk).is_some_and(|v| v.is_true())
+}
+
 fn sel_set_range(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -162,8 +376,30 @@ fn sel_set_range(
 ) {
     let prev_key = sel_range_key(scope, this);
     set_prop(scope, this, "_range", r);
+    let mut in_shadow = false;
+    if let Ok(ro) = Local::<v8::Object>::try_from(r) {
+        let rpk = range_sel_priv(scope);
+        let _ = ro.set_private(scope, rpk, this.into());
+        if let Some(sc) =
+            get_prop(scope, ro, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            in_shadow |= super::event_hooks_d1j::is_in_shadow_tree(scope, sc);
+        }
+        if !in_shadow {
+            if let Some(ec) =
+                get_prop(scope, ro, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                in_shadow |= super::event_hooks_d1j::is_in_shadow_tree(scope, ec);
+            }
+        }
+    }
+    let spk = sel_shadow_flag_priv(scope);
+    let _ = this.set_private(scope, spk, v8::Boolean::new(scope, in_shadow).into());
     let ds = v8_str(scope, dir);
     set_prop(scope, this, "_direction", ds.into());
+    clear_sel_composed(scope, this);
+    let vpk = sel_vis_k_priv(scope);
+    let _ = this.set_private(scope, vpk, v8::null(scope).into());
     if let Some(wm) = sel_raw {
         let _ = call_method(scope, wm, "delete", &[this.into()]);
     }
@@ -361,63 +597,6 @@ unsafe extern "C" fn cb_selection_getter(info: *const FunctionCallbackInfo) {
     }
 }
 
-fn lift_composed_endpoint<'s>(
-    sc: &mut v8::PinScope<'s, '_>,
-    roots: &[Local<'_, v8::Object>],
-    mut node: Local<'s, v8::Object>,
-    mut offset: u32,
-    end: bool,
-) -> (Local<'s, v8::Object>, u32) {
-    for _ in 0..64 {
-        let has_grn = get_prop(sc, node, "getRootNode")
-            .map(|v| v.is_function())
-            .unwrap_or(false);
-        if !has_grn {
-            break;
-        }
-        let Some(root) = call_method(sc, node, "getRootNode", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            break;
-        };
-        if node_type(sc, root) != 11 {
-            break;
-        }
-        let Some(host) =
-            get_prop(sc, root, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            break;
-        };
-        if roots.iter().any(|r| r.strict_equals(root.into())) {
-            break;
-        }
-        let Some(par) =
-            get_prop(sc, host, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            break;
-        };
-        let mut idx: i32 = -1;
-        if let Some(kids) =
-            get_prop(sc, par, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let len = get_prop(sc, kids, "length")
-                .and_then(|v| v.uint32_value(sc))
-                .unwrap_or(0);
-            for k in 0..len {
-                if let Some(ch) = kids.get_index(sc, k) {
-                    if ch.strict_equals(host.into()) {
-                        idx = k as i32;
-                        break;
-                    }
-                }
-            }
-        }
-        node = par;
-        offset = (idx + if end { 1 } else { 0 }) as u32;
-    }
-    (node, offset)
-}
-
 // Methods data: [sel_raw_slot, op_int]
 // 0: _setRange, 1: _inDoc, 2: getComposedRanges, 3: getRangeAt, 4: addRange,
 // 5: removeRange, 6: removeAllRanges, 7: empty, 8: collapse, 9: setPosition,
@@ -509,28 +688,33 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                     }
                 }
             }
-            let Some(rg) =
-                get_prop(scope, this, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                rv.set(v8::Array::new(scope, 0).into());
-                return;
+            let (sc_n, sc_o, ec_n, ec_o) = if let Some(comp) = get_sel_composed(scope, this) {
+                comp
+            } else {
+                let Some(rg) = get_prop(scope, this, "_range")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    rv.set(v8::Array::new(scope, 0).into());
+                    return;
+                };
+                let Some(sn) = get_prop(scope, rg, "startContainer")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    return;
+                };
+                let so = get_prop(scope, rg, "startOffset")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                let Some(en) = get_prop(scope, rg, "endContainer")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    return;
+                };
+                let eo = get_prop(scope, rg, "endOffset")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                (sn, so, en, eo)
             };
-            let Some(sc_n) = get_prop(scope, rg, "startContainer")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
-            let sc_o = get_prop(scope, rg, "startOffset")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let Some(ec_n) = get_prop(scope, rg, "endContainer")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
-            let ec_o = get_prop(scope, rg, "endOffset")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
             let (a_n, a_o) = lift_composed_endpoint(scope, &roots, sc_n, sc_o, false);
             let (b_n, b_o) = lift_composed_endpoint(scope, &roots, ec_n, ec_o, true);
             let Some(sr_ctor) = get_prop(scope, global, "StaticRange")
@@ -681,6 +865,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             let _ = call_method(scope, r, "setStart", &[node.into(), ov.into()]);
             let _ = call_method(scope, r, "setEnd", &[node.into(), ov.into()]);
             sel_set_range(scope, global, sel_raw, this, r.into(), "none");
+            focus_editing_host_for(scope, this, node);
         }
         10 | 11 => {
             // collapseToStart / collapseToEnd
@@ -827,16 +1012,22 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             };
             let ao_v = v8::Integer::new_from_unsigned(scope, ao);
             let fo_v = v8::Integer::new_from_unsigned(scope, fo);
-            if rng_cmp(scope, global, an, ao, fn_obj, fo) <= 0 {
-                let _ = call_method(scope, r, "setStart", &[an_v, ao_v.into()]);
-                let _ = call_method(scope, r, "setEnd", &[fn_v, fo_v.into()]);
-                sel_set_range(scope, global, sel_raw, this, r.into(), "forwards");
+            let cross_tree = rng_root_nid(scope, global, an) != rng_root_nid(scope, global, fn_obj);
+            let cmp = if cross_tree {
+                shadow_including_cmp(scope, global, an, ao, fn_obj, fo)
             } else {
-                let _ = call_method(scope, r, "setStart", &[fn_v, fo_v.into()]);
-                let _ = call_method(scope, r, "setEnd", &[an_v, ao_v.into()]);
-                sel_set_range(scope, global, sel_raw, this, r.into(), "backwards");
-            }
-            if rng_root_nid(scope, global, an) != rng_root_nid(scope, global, fn_obj) {
+                rng_cmp(scope, global, an, ao, fn_obj, fo)
+            };
+            let (sn, so, sn_v, so_v, en, eo, en_v, eo_v, dir) = if cmp <= 0 {
+                (an, ao, an_v, ao_v, fn_obj, fo, fn_v, fo_v, "forwards")
+            } else {
+                (fn_obj, fo, fn_v, fo_v, an, ao, an_v, ao_v, "backwards")
+            };
+            let _ = call_method(scope, r, "setStart", &[sn_v, so_v.into()]);
+            let _ = call_method(scope, r, "setEnd", &[en_v, eo_v.into()]);
+            sel_set_range(scope, global, sel_raw, this, r.into(), dir);
+            if cross_tree {
+                set_sel_composed(scope, this, sn, so, en, eo);
                 if let Some(wm) = sel_raw {
                     let raw = v8::Array::new(scope, 4);
                     raw.set_index(scope, 0, an_v);
@@ -903,6 +1094,10 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
             };
+            if !is_in_flattened_tree(scope, node) {
+                rv.set(v8::Boolean::new(scope, false).into());
+                return;
+            }
             if rng_root_nid(scope, global, node) != rng_root_nid(scope, global, sc) {
                 rv.set(v8::Boolean::new(scope, false).into());
                 return;
@@ -1039,7 +1234,7 @@ unsafe extern "C" fn cb_selection_method(info: *const FunctionCallbackInfo) {
             if let Some((fn_v, fo_v)) = sel_anchor_or_focus(scope, this, true) {
                 if let Ok(fn_obj) = Local::<v8::Object>::try_from(fn_v) {
                     let cur_off = fo_v.uint32_value(scope).unwrap_or(0);
-                    super::selection_text_d1n::sel_modify_impl(
+                    super::range_d1n::sel_modify_impl(
                         scope, global, this, fn_obj, cur_off, &alter_lc, &dir_lc, &gran_lc,
                     );
                 }
@@ -1088,11 +1283,50 @@ unsafe extern "C" fn cb_selection_for(info: *const FunctionCallbackInfo) {
 
 unsafe extern "C" fn cb_get_selection(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let doc = get_prop(scope, global, "document").unwrap_or_else(|| v8::null(scope).into());
+    let this = args.this();
+    let is_win = this.strict_equals(global.into())
+        || super::iframe_proxy_d1n::unwrap_window_proxy_el(scope, global, this).is_some()
+        || get_prop(scope, this, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, this, "frameElement").is_some_and(|v| v.is_object() && !v.is_null());
+    if !is_win {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let doc = get_prop(scope, this, "document")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, global, "document"))
+        .unwrap_or_else(|| v8::null(scope).into());
     let out = selection_for(scope, global, doc);
+    rv.set(out);
+}
+
+pub(super) unsafe extern "C" fn cb_doc_get_selection_v2(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let is_doc = get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()))
+        || (is_instance_of_global(scope, global, this.into(), "Document")
+            && get_prop(scope, this, "_nid").is_some_and(|v| v.is_number()))
+        || get_prop(scope, this, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null());
+    if !is_doc {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let has_view = get_prop(scope, this, "defaultView").is_some_and(|v| !v.is_null_or_undefined());
+    if !has_view {
+        rv.set(v8::null(scope).into());
+        return;
+    }
+    let out = selection_for(scope, global, this.into());
     rv.set(out);
 }
 

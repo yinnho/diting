@@ -121,6 +121,7 @@ const GLOBAL_EVENT_NAMES: &[&str] = &[
     "seeking",
     "select",
     "selectionchange",
+    "selectstart",
     "slotchange",
     "stalled",
     "submit",
@@ -288,6 +289,49 @@ fn unpack_on_handler(packed: i32) -> Option<(i32, &'static str, &'static str, bo
     }
 }
 
+fn check_on_handler_receiver(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    mode: i32,
+) -> bool {
+    let ok = match mode {
+        0 => {
+            get_prop(scope, this, "_nid").is_some_and(|v| v.is_number())
+                && super::value_families::is_instance_of_global(
+                    scope,
+                    global,
+                    this.into(),
+                    "Element",
+                )
+        }
+        1 => {
+            get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()))
+                || (super::value_families::is_instance_of_global(
+                    scope,
+                    global,
+                    this.into(),
+                    "Document",
+                ) && (get_prop(scope, this, "_nid").is_some_and(|v| v.is_number())
+                    || get_prop(scope, this, "_iframeEl")
+                        .is_some_and(|v| !v.is_null_or_undefined())
+                    || get_prop(scope, this, "_root").is_some_and(|v| !v.is_null_or_undefined())))
+        }
+        2 => {
+            this.strict_equals(global.into())
+                || super::iframe_proxy_d1n::unwrap_window_proxy_el(scope, global, this).is_some()
+                || get_prop(scope, this, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+                || get_prop(scope, this, "frameElement")
+                    .is_some_and(|v| v.is_object() && !v.is_null())
+        }
+        _ => true,
+    };
+    if !ok {
+        super::convert::throw_type_error(scope, "Illegal invocation");
+    }
+    ok
+}
+
 unsafe extern "C" fn cb_on_handler_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -295,13 +339,17 @@ unsafe extern "C" fn cb_on_handler_get(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let mut rv = ReturnValue::from_function_callback_info(info);
     let packed = args.data().int32_value(scope).unwrap_or(-1);
-    let Some((_, ev_name, store_key, inline_fb)) = unpack_on_handler(packed) else {
+    let Some((mode, ev_name, store_key, inline_fb)) = unpack_on_handler(packed) else {
         rv.set_null();
         return;
     };
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if !check_on_handler_receiver(scope, global, this, mode) {
+        return;
+    }
     let prop_name = format!("on{ev_name}");
     let prop_k = v8_str(scope, &prop_name);
-    let this = args.this();
     if let Some(store) =
         get_prop(scope, this, store_key).and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -314,7 +362,6 @@ unsafe extern "C" fn cb_on_handler_get(info: *const FunctionCallbackInfo) {
     }
     if inline_fb && get_prop(scope, this, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
     {
-        let global = scope.get_current_context().global(scope);
         if let Some(v) = call_global(
             scope,
             global,
@@ -334,9 +381,14 @@ unsafe extern "C" fn cb_on_handler_set(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let packed = args.data().int32_value(scope).unwrap_or(-1);
-    let Some((_, ev_name, store_key, _)) = unpack_on_handler(packed) else {
+    let Some((mode, ev_name, store_key, _)) = unpack_on_handler(packed) else {
         return;
     };
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if !check_on_handler_receiver(scope, global, this, mode) {
+        return;
+    }
     let fn_arg = args.get(0);
     let stored: Local<'_, v8::Value> = if fn_arg.is_function() {
         crate::native::event_target::stamp_incumbent_on_handler(scope, fn_arg);
@@ -344,7 +396,6 @@ unsafe extern "C" fn cb_on_handler_set(info: *const FunctionCallbackInfo) {
     } else {
         v8::null(scope).into()
     };
-    let this = args.this();
     let store = match get_prop(scope, this, store_key)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -1050,4 +1101,215 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     push_hide_list(scope, global, "__diting_ptrCaps");
     push_hide_list(scope, global, "__diting_pointerCaptureFor");
     push_hide_list(scope, global, "__diting_pointerCaptureRelease");
+}
+
+pub(super) fn iframe_doc_is_fully_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur_doc = doc;
+    for _ in 0..32 {
+        if get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(cur_doc.into())) {
+            return true;
+        }
+        let Some(el) = get_prop(scope, cur_doc, "_iframeEl")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return true;
+        };
+        if get_prop(scope, el, "_iframeDoc")
+            .filter(|v| v.is_object() && !v.is_null())
+            .is_some_and(|d| !d.strict_equals(cur_doc.into()))
+        {
+            return false;
+        }
+        let Some(parent_doc) = get_prop(scope, el, "ownerDocument")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return false;
+        };
+        let attached = if get_prop(scope, global, "document")
+            .is_some_and(|d| d.strict_equals(parent_doc.into()))
+        {
+            get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))
+        } else {
+            let mut cur = get_prop(scope, el, "parentNode");
+            let mut ok = false;
+            for _ in 0..512 {
+                let Some(co) = cur.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+                    break;
+                };
+                if co.strict_equals(parent_doc.into())
+                    || get_prop(scope, co, "_isIframeDocRoot")
+                        .is_some_and(|v| v.boolean_value(scope))
+                {
+                    ok = true;
+                    break;
+                }
+                cur = get_prop(scope, co, "parentNode");
+            }
+            ok
+        };
+        if !attached {
+            return false;
+        }
+        cur_doc = parent_doc;
+    }
+    false
+}
+
+pub(super) fn install_selection_on_handlers_overrides(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let install_one = |sc: &mut v8::PinScope<'_, '_>,
+                       target: Local<'_, v8::Object>,
+                       names: &[&str],
+                       mode: i32,
+                       ev_name: &str| {
+        let Some(idx) = names.iter().position(|&n| n == ev_name) else {
+            return;
+        };
+        let packed = (mode << 10) | (idx as i32);
+        let data: Local<v8::Value> = v8::Integer::new(sc, packed).into();
+        let prop = format!("on{ev_name}");
+        let gname = format!("get {prop}");
+        let sname = format!("set {prop}");
+        let g = make_native_fn(sc, cb_on_handler_get, &gname, 0, Some(data));
+        let s = make_native_fn(sc, cb_on_handler_set, &sname, 1, Some(data));
+        let k: Local<Name> = v8_str(sc, &prop).into();
+        define_accessor(sc, target, k, g, s);
+    };
+    for ev_name in ["selectstart", "selectionchange"] {
+        if let Some(hp) = proto_of(scope, global, "HTMLElement") {
+            install_one(scope, hp, GLOBAL_EVENT_NAMES, 0, ev_name);
+        }
+        if let Some(dp) = proto_of(scope, global, "Document") {
+            install_one(scope, dp, GLOBAL_EVENT_NAMES, 1, ev_name);
+        }
+        install_one(scope, global, WINDOW_EVENT_NAMES, 2, ev_name);
+    }
+}
+
+pub(super) fn has_active_pointer_captures(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    get_prop(scope, global, "__diting_ptrCaps")
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .is_some_and(|m| m.size() > 0)
+}
+
+pub(super) fn release_pointer_capture_subtree(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+) {
+    let Some(map) = get_prop(scope, global, "__diting_ptrCaps")
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    else {
+        return;
+    };
+    if map.size() == 0 {
+        return;
+    }
+    let arr = map.as_array(scope);
+    let len = arr.length();
+    let mut to_release: Vec<Local<v8::Value>> = Vec::new();
+    let mut i = 0u32;
+    while i + 1 < len {
+        if let (Some(pid), Some(el_v)) = (arr.get_index(scope, i), arr.get_index(scope, i + 1)) {
+            if let Ok(el) = Local::<v8::Object>::try_from(el_v) {
+                if super::range_ops_d1n::is_shadow_including_descendant(scope, el, root) {
+                    to_release.push(pid);
+                }
+            }
+        }
+        i += 2;
+    }
+    for pid in to_release {
+        let _ = call_global(scope, global, "__diting_pointerCaptureRelease", &[pid]);
+    }
+}
+
+pub(super) fn iframe_win_is_fully_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) -> bool {
+    if win.strict_equals(global.into()) {
+        return true;
+    }
+    if let Some(el) = super::iframe_proxy_d1n::unwrap_window_proxy_el(scope, global, win) {
+        if let Some(doc) =
+            get_prop(scope, el, "_iframeDoc").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return iframe_doc_is_fully_active(scope, global, doc);
+        }
+        return get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    }
+    if get_prop(scope, win, "closed").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    if let Some(el) =
+        get_prop(scope, win, "frameElement").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(cur_w) =
+            get_prop(scope, el, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let cur_proxy = get_prop(scope, el, "_iframeWinProxy");
+            if !cur_w.strict_equals(win.into())
+                && !cur_proxy.is_some_and(|p| p.strict_equals(win.into()))
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(doc) =
+        get_prop(scope, win, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if get_prop(scope, doc, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null()) {
+            return iframe_doc_is_fully_active(scope, global, doc);
+        }
+    }
+    super::iframe_proxy_d1n::is_iframe_win_live(scope, win)
+}
+
+pub(super) fn target_is_fully_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+) -> bool {
+    if target.strict_equals(global.into()) {
+        return true;
+    }
+    let nt = get_prop(scope, target, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt > 0 {
+        let doc = if nt == 9 {
+            Some(target)
+        } else {
+            get_prop(scope, target, "ownerDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        };
+        if let Some(d) = doc {
+            if get_prop(scope, d, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null()) {
+                return iframe_doc_is_fully_active(scope, global, d);
+            }
+        }
+        return true;
+    }
+    if let Some(rw) =
+        get_prop(scope, target, "_realmWin").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return iframe_win_is_fully_active(scope, global, rw);
+    }
+    if get_prop(scope, target, "frameElement").is_some_and(|v| v.is_object() && !v.is_null())
+        || get_prop(scope, target, "_isIframeWin").is_some_and(|v| v.boolean_value(scope))
+    {
+        return iframe_win_is_fully_active(scope, global, target);
+    }
+    true
 }

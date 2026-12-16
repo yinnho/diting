@@ -13,8 +13,8 @@ use v8::{
 
 pub(super) type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
-pub(crate) fn window_external_refs() -> [RawCb; 7] {
-    [
+pub(crate) fn window_external_refs() -> Vec<RawCb> {
+    let mut refs: Vec<RawCb> = vec![
         cb_const_getter,
         cb_window_origin_get,
         cb_console_memory_get,
@@ -22,7 +22,10 @@ pub(crate) fn window_external_refs() -> [RawCb; 7] {
         cb_window_accessors,
         cb_win_acc_forward,
         cb_win_replaceable_set,
-    ]
+        super::event_subclasses::cb_post_click_activation_v2,
+    ];
+    refs.extend(super::observable_d2::observable_d2_external_refs());
+    refs
 }
 
 pub(super) fn alloc_patch_slot<'s>(
@@ -556,6 +559,9 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
             .def
             .call(tc, h.object.into(), &[cons.into(), tk.into(), td.into()]);
     }
+
+    // 5. WICG Observable API (`Observable`, `Subscriber`, `EventTarget.prototype.when`).
+    super::observable_d2::install_observable(scope, global);
 }
 
 unsafe extern "C" fn cb_console_memory_set(_info: *const FunctionCallbackInfo) {}
@@ -818,6 +824,11 @@ pub fn install_and_run_window_accessors(
 /// Replaces `native_final_sweep.js`: ensures every WebIDL constructor, prototype member,
 /// window member, `chrome.*`, and `Intl.*` function has its Chrome `.name` and `[native code]`.
 pub fn apply_native_final_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    // Late spec-hardened overrides (must run after `apply_shape_fix` & `install_and_run_window_accessors`,
+    // and right before the final native-string sweep).
+    super::events_handlers_d1g::install_selection_on_handlers_overrides(scope, global);
+    super::event_subclasses::install_click_activation_override(scope, global);
+
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };

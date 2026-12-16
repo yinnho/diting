@@ -9,7 +9,8 @@ use super::domcore_node_d2::throw_dom_in_node_realm;
 use super::domcore_node_tree_d2::check_pre_insert_valid;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::range_d1n::{
-    common_ancestor, node_type, register_live_range_node, rng_kid_list, rng_node_index, rng_same,
+    common_ancestor, node_type, range_realm_priv, register_live_range_node, rng_kid_list,
+    rng_node_index, rng_same,
 };
 use super::value_families::{call_method, is_instance_of_global};
 use v8::{
@@ -37,6 +38,93 @@ fn check_range_receiver(
         illegal_invocation(scope);
     }
     ok
+}
+
+fn throw_dom_in_range_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    range: Local<'_, v8::Object>,
+    fallback: Local<'_, v8::Object>,
+    msg: &str,
+    name: &str,
+) {
+    let pk = range_realm_priv(scope);
+    if let Some(w) = range
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(ctor) =
+            get_prop(scope, w, "DOMException").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            let mv = v8_str(scope, msg);
+            let nv = v8_str(scope, name);
+            if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
+                scope.throw_exception(ex.into());
+                return;
+            }
+        }
+    }
+    throw_dom_in_node_realm(scope, fallback, msg, name);
+}
+
+fn check_pre_insert_in_range_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    range: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+    ref_node: Option<Local<'_, v8::Object>>,
+    parent_is_elem: bool,
+) -> bool {
+    v8::tc_scope!(let tc, scope);
+    let ok = check_pre_insert_valid(
+        tc,
+        global,
+        parent,
+        node,
+        ref_node,
+        parent_is_elem,
+        false,
+        "insertNode",
+    );
+    if ok {
+        return true;
+    }
+    if tc.has_caught() {
+        let ex = tc.exception();
+        let pk = range_realm_priv(tc);
+        if let (Some(ex_v), Some(w)) = (
+            ex,
+            range
+                .get_private(tc, pk)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ) {
+            if let Ok(eo) = Local::<v8::Object>::try_from(ex_v) {
+                let nm = get_prop(tc, eo, "name")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(tc));
+                let ms = get_prop(tc, eo, "message")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(tc))
+                    .unwrap_or_default();
+                if let (Some(n), Some(ctor)) = (
+                    nm,
+                    get_prop(tc, w, "DOMException")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
+                ) {
+                    tc.reset();
+                    let mv = v8_str(tc, &ms);
+                    let nv = v8_str(tc, &n);
+                    if let Some(rex) = ctor.new_instance(tc, &[mv.into(), nv.into()]) {
+                        tc.throw_exception(rex.into());
+                        tc.rethrow();
+                        return false;
+                    }
+                }
+            }
+        }
+        tc.rethrow();
+    }
+    false
 }
 
 fn read_bounds<'s>(
@@ -222,8 +310,9 @@ fn range_extract_or_clone<'s>(
         let e_idx = (eo as usize).min(kids.len());
         for &n in &kids[s_idx..e_idx] {
             if node_type(scope, n) == 10 {
-                throw_dom_in_node_realm(
+                throw_dom_in_range_realm(
                     scope,
+                    range,
                     sc,
                     &format!("Failed to execute '{mth}' on 'Range': A DocumentType node cannot be extracted or cloned into a DocumentFragment."),
                     "HierarchyRequestError",
@@ -278,8 +367,9 @@ fn range_extract_or_clone<'s>(
     };
     for &ch in &middle_kids {
         if node_or_descendant_is_doctype(scope, ch) {
-            throw_dom_in_node_realm(
+            throw_dom_in_range_realm(
                 scope,
+                range,
                 sc,
                 &format!("Failed to execute '{mth}' on 'Range': A DocumentType node cannot be extracted or cloned into a DocumentFragment."),
                 "HierarchyRequestError",
@@ -638,8 +728,9 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
         || ((sc_nt == 3 || sc_nt == 4) && sc_parent_opt.is_none())
         || rng_same(scope, sc.into(), node.into())
     {
-        throw_dom_in_node_realm(
+        throw_dom_in_range_realm(
             scope,
+            this,
             sc,
             "Failed to execute 'insertNode' on 'Range': The node cannot be inserted at the specified point in the hierarchy.",
             "HierarchyRequestError",
@@ -665,8 +756,9 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
     };
     let parent_nt = node_type(scope, parent);
     if !matches!(parent_nt, 1 | 9 | 11) {
-        throw_dom_in_node_realm(
+        throw_dom_in_range_realm(
             scope,
+            this,
             sc,
             "Failed to execute 'insertNode' on 'Range': This node type does not support children.",
             "HierarchyRequestError",
@@ -674,16 +766,8 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
         return;
     }
     // Step 6: Ensure pre-insertion validity BEFORE splitting text!
-    if !check_pre_insert_valid(
-        scope,
-        global,
-        parent,
-        node,
-        ref_node,
-        parent_nt == 1,
-        false,
-        "insertNode",
-    ) {
+    if !check_pre_insert_in_range_realm(scope, global, this, parent, node, ref_node, parent_nt == 1)
+    {
         return;
     }
     // Step 7: Split Text startContainer.
@@ -767,8 +851,9 @@ unsafe extern "C" fn cb_range_surround_contents(info: *const FunctionCallbackInf
             for n in sc_chain.into_iter().chain(ec_chain) {
                 let nt = node_type(scope, n);
                 if nt != 3 && nt != 4 {
-                    throw_dom_in_node_realm(
+                    throw_dom_in_range_realm(
                         scope,
+                        this,
                         sc,
                         "Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.",
                         "InvalidStateError",
@@ -781,8 +866,9 @@ unsafe extern "C" fn cb_range_surround_contents(info: *const FunctionCallbackInf
     // Step 2: Reject Document, DocumentType, DocumentFragment (including ShadowRoot).
     let np_nt = node_type(scope, new_parent);
     if matches!(np_nt, 9..=11) {
-        throw_dom_in_node_realm(
+        throw_dom_in_range_realm(
             scope,
+            this,
             sc,
             "Failed to execute 'surroundContents' on 'Range': The node provided is of a type that cannot surround contents.",
             "InvalidNodeTypeError",
@@ -985,12 +1071,15 @@ pub(super) fn paragraph_is_rtl(
 
 /// Visual character step (`go_right = true` for `"right"`, `false` for `"left"`)
 /// within a single UTF-16 text buffer using simplified UAX #9 run reordering.
+/// Returns `(new_logical_offset, new_visual_slot_k)` so consecutive visual steps
+/// resolve ambiguous bidi run boundaries accurately.
 pub(super) fn bidi_visual_char_step(
     units: &[u16],
     cur_off: u32,
     go_right: bool,
     base_rtl: bool,
-) -> Option<u32> {
+    prev_vis_k: Option<usize>,
+) -> Option<(u32, usize)> {
     let n = units.len();
     if n == 0 {
         return None;
@@ -998,9 +1087,9 @@ pub(super) fn bidi_visual_char_step(
     let has_rtl = units.iter().any(|&u| is_rtl_codeunit(u));
     if !has_rtl {
         return if go_right {
-            (cur_off < n as u32).then_some(cur_off + 1)
+            (cur_off < n as u32).then_some((cur_off + 1, (cur_off + 1) as usize))
         } else {
-            (cur_off > 0).then_some(cur_off - 1)
+            (cur_off > 0).then_some((cur_off - 1, (cur_off - 1) as usize))
         };
     }
     let mut char_rtl = vec![base_rtl; n];
@@ -1053,13 +1142,15 @@ pub(super) fn bidi_visual_char_step(
             }
         }
     }
-    let mut pos: Option<usize> = None;
-    for k in 0..=n {
-        let left_match = k > 0 && vis[k - 1].1 == cur_off;
-        let right_match = k < n && vis[k].0 == cur_off;
-        if left_match && right_match {
-            pos = Some(k);
-            break;
+    let mut pos: Option<usize> = prev_vis_k.filter(|&k| k <= n);
+    if pos.is_none() {
+        for k in 0..=n {
+            let left_match = k > 0 && vis[k - 1].1 == cur_off;
+            let right_match = k < n && vis[k].0 == cur_off;
+            if left_match && right_match {
+                pos = Some(k);
+                break;
+            }
         }
     }
     if pos.is_none() {
@@ -1082,8 +1173,8 @@ pub(super) fn bidi_visual_char_step(
     }
     let k = pos?;
     if go_right {
-        (k < n).then(|| vis[k].1)
+        (k < n).then(|| (vis[k].1, k + 1))
     } else {
-        (k > 0).then(|| vis[k - 1].0)
+        (k > 0).then(|| (vis[k - 1].0, k - 1))
     }
 }

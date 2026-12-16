@@ -5,9 +5,11 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{
     dom_string, req_iface, req_node_arg, req_node_off_arg, throw_dom_exception, unsigned_short,
 };
+use super::finalize_window::wm_get;
 use super::range_d1n::{
-    common_ancestor, node_type, register_live_range_node, rng_check_offset, rng_cmp, rng_kid_list,
-    rng_node_index, rng_node_length, rng_same, slice_utf16, walk_range_text,
+    common_ancestor, latch_range_realm_from_doc, node_type, register_live_range_node,
+    rng_check_offset, rng_cmp, rng_cmp_same_tree, rng_kid_list, rng_node_index, rng_node_length,
+    rng_order, rng_root_nid, rng_same, slice_utf16, walk_range_text,
 };
 use super::value_families::{call_method, require_args};
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
@@ -346,26 +348,32 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
             if !rng_check_offset(scope, n, o as f64) {
                 return;
             }
+            if let Some(prev_sc) = get_prop(scope, this, "_sc") {
+                latch_range_realm_from_doc(scope, global, this, prev_sc);
+            }
+            let prev_ec =
+                get_prop(scope, this, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let prev_eo = get_prop(scope, this, "_eo")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
             let oi: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, o).into();
             set_prop(scope, this, "_sc", n.into());
             set_prop(scope, this, "_so", oi);
-            register_live_range_node(scope, global, this, n.into());
-            let ec_opt =
-                get_prop(scope, this, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let eo = get_prop(scope, this, "_eo")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let collapse = match ec_opt {
-                Some(ec) => {
-                    !super::selection_text_d1n::same_tree_root(scope, global, n, ec)
-                        || rng_cmp(scope, global, n, o, ec, eo) > 0
-                }
+            let collapse = match prev_ec {
+                Some(ec) => match rng_cmp_same_tree(scope, global, n, o, ec, prev_eo) {
+                    Some(c) => c > 0,
+                    None => true,
+                },
                 None => true,
             };
             if collapse {
                 set_prop(scope, this, "_ec", n.into());
                 set_prop(scope, this, "_eo", oi);
             }
+            register_live_range_node(scope, global, this, n.into());
+            super::selection_d1n::sync_selection_range_boundary(
+                scope, global, this, true, n, o, prev_ec, prev_eo,
+            );
         }
         1 => {
             let Some((n, o)) = req_node_off_arg(
@@ -379,26 +387,32 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
             if !rng_check_offset(scope, n, o as f64) {
                 return;
             }
+            if let Some(prev_sc_v) = get_prop(scope, this, "_sc") {
+                latch_range_realm_from_doc(scope, global, this, prev_sc_v);
+            }
+            let prev_sc =
+                get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let prev_so = get_prop(scope, this, "_so")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
             let oi: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, o).into();
             set_prop(scope, this, "_ec", n.into());
             set_prop(scope, this, "_eo", oi);
-            register_live_range_node(scope, global, this, n.into());
-            let sc_opt =
-                get_prop(scope, this, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let so = get_prop(scope, this, "_so")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let collapse = match sc_opt {
-                Some(sc) => {
-                    !super::selection_text_d1n::same_tree_root(scope, global, n, sc)
-                        || rng_cmp(scope, global, sc, so, n, o) > 0
-                }
+            let collapse = match prev_sc {
+                Some(sc) => match rng_cmp_same_tree(scope, global, sc, prev_so, n, o) {
+                    Some(c) => c > 0,
+                    None => true,
+                },
                 None => true,
             };
             if collapse {
                 set_prop(scope, this, "_sc", n.into());
                 set_prop(scope, this, "_so", oi);
             }
+            register_live_range_node(scope, global, this, n.into());
+            super::selection_d1n::sync_selection_range_boundary(
+                scope, global, this, false, n, o, prev_sc, prev_so,
+            );
         }
         2..=5 => {
             let Some(n) = req_node_arg(
@@ -437,6 +451,7 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
                     set_prop(scope, this, "_so", eo);
                 }
             }
+            super::selection_d1n::sync_selection_range_reset(scope, global, this);
         }
         7 => {
             let Some(n) = req_node_arg(
@@ -453,6 +468,9 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
                 throw_dom_exception(scope, "node has no parent", "InvalidNodeTypeError");
                 return;
             };
+            if let Some(prev_sc) = get_prop(scope, this, "_sc") {
+                latch_range_realm_from_doc(scope, global, this, prev_sc);
+            }
             let i = rng_node_index(scope, global, n);
             let i0 = v8::Integer::new_from_unsigned(scope, i);
             let i1 = v8::Integer::new_from_unsigned(scope, i + 1);
@@ -461,6 +479,7 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
             set_prop(scope, this, "_ec", p.into());
             set_prop(scope, this, "_eo", i1.into());
             register_live_range_node(scope, global, this, p.into());
+            super::selection_d1n::sync_selection_range_reset(scope, global, this);
         }
         8 => {
             let Some(n) = req_node_arg(
@@ -479,6 +498,9 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
                 );
                 return;
             }
+            if let Some(prev_sc) = get_prop(scope, this, "_sc") {
+                latch_range_realm_from_doc(scope, global, this, prev_sc);
+            }
             let len = rng_node_length(scope, n);
             let z = v8::Integer::new(scope, 0);
             let lv = v8::Integer::new_from_unsigned(scope, len);
@@ -487,6 +509,7 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
             set_prop(scope, this, "_ec", n.into());
             set_prop(scope, this, "_eo", lv.into());
             register_live_range_node(scope, global, this, n.into());
+            super::selection_d1n::sync_selection_range_reset(scope, global, this);
         }
         9 => {
             let Some((n, o)) = req_node_off_arg(
@@ -631,17 +654,16 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
                 );
                 return;
             };
-            if !super::selection_text_d1n::same_tree_root(scope, global, an, bn) {
+            let ao = a_off.and_then(|v| v.uint32_value(scope)).unwrap_or(0);
+            let bo = b_off.and_then(|v| v.uint32_value(scope)).unwrap_or(0);
+            let Some(c) = rng_cmp_same_tree(scope, global, an, ao, bn, bo) else {
                 throw_dom_exception(
                     scope,
                     "The two Ranges are not in the same tree.",
                     "WrongDocumentError",
                 );
                 return;
-            }
-            let ao = a_off.and_then(|v| v.uint32_value(scope)).unwrap_or(0);
-            let bo = b_off.and_then(|v| v.uint32_value(scope)).unwrap_or(0);
-            let c = rng_cmp(scope, global, an, ao, bn, bo);
+            };
             rv.set(v8::Integer::new(scope, c).into());
         }
         12 => {
@@ -932,5 +954,369 @@ pub(super) unsafe extern "C" fn cb_range_method(info: *const FunctionCallbackInf
         }
         23 => rv.set(v8::Array::new(scope, 0).into()),
         _ => {}
+    }
+}
+
+pub(super) fn shadow_root_is_inclusive_ancestor_of_any(
+    sc: &mut v8::PinScope<'_, '_>,
+    candidate: Local<'_, v8::Object>,
+    roots: &[Local<'_, v8::Object>],
+) -> bool {
+    for &r in roots {
+        let mut cur = r;
+        for _ in 0..64 {
+            if cur.strict_equals(candidate.into()) {
+                return true;
+            }
+            let Some(host) =
+                get_prop(sc, cur, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                break;
+            };
+            let Some(next_root) = call_method(sc, host, "getRootNode", &[])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                break;
+            };
+            if node_type(sc, next_root) != 11 {
+                break;
+            }
+            cur = next_root;
+        }
+    }
+    false
+}
+
+pub(super) fn lift_composed_endpoint<'s>(
+    sc: &mut v8::PinScope<'s, '_>,
+    roots: &[Local<'_, v8::Object>],
+    mut node: Local<'s, v8::Object>,
+    mut offset: u32,
+    end: bool,
+) -> (Local<'s, v8::Object>, u32) {
+    for _ in 0..64 {
+        let has_grn = get_prop(sc, node, "getRootNode")
+            .map(|v| v.is_function())
+            .unwrap_or(false);
+        if !has_grn {
+            break;
+        }
+        let Some(root) = call_method(sc, node, "getRootNode", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            break;
+        };
+        if node_type(sc, root) != 11 {
+            break;
+        }
+        if shadow_root_is_inclusive_ancestor_of_any(sc, root, roots) {
+            break;
+        }
+        let Some(host) =
+            get_prop(sc, root, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            break;
+        };
+        let Some(par) =
+            get_prop(sc, host, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            break;
+        };
+        let mut idx: i32 = -1;
+        if let Some(kids) =
+            get_prop(sc, par, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(sc, kids, "length")
+                .and_then(|v| v.uint32_value(sc))
+                .unwrap_or(0);
+            for k in 0..len {
+                if let Some(ch) = kids.get_index(sc, k) {
+                    if ch.strict_equals(host.into()) {
+                        idx = k as i32;
+                        break;
+                    }
+                }
+            }
+        }
+        node = par;
+        offset = (idx + if end { 1 } else { 0 }) as u32;
+    }
+    (node, offset)
+}
+
+pub(super) fn focus_editing_host_for(
+    scope: &mut v8::PinScope<'_, '_>,
+    sel: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) {
+    let mut cur: Option<Local<v8::Object>> = Some(node);
+    let mut top_editable: Option<Local<v8::Object>> = None;
+    let mut started = false;
+    for _ in 0..128 {
+        let Some(c) = cur else {
+            break;
+        };
+        let nt = node_type(scope, c);
+        if nt == 1 {
+            let is_ce =
+                get_prop(scope, c, "isContentEditable").is_some_and(|v| v.boolean_value(scope));
+            if is_ce {
+                started = true;
+                top_editable = Some(c);
+            } else if started {
+                break;
+            } else {
+                return;
+            }
+        }
+        cur = get_prop(scope, c, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    if let Some(host) = top_editable {
+        let doc = get_prop(scope, sel, "_doc").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let already = doc
+            .and_then(|d| get_prop(scope, d, "activeElement"))
+            .is_some_and(|ae| ae.strict_equals(host.into()));
+        if !already {
+            let _ = call_method(scope, host, "focus", &[]);
+        }
+    }
+}
+
+pub(super) fn is_in_flattened_tree(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur = node;
+    for _ in 0..256 {
+        let Some(par) =
+            get_prop(scope, cur, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            break;
+        };
+        if node_type(scope, par) == 1 {
+            let par_name = get_prop(scope, par, "nodeName")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if par_name == "SLOT" {
+                let assigned_len = call_method(scope, par, "assignedNodes", &[])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|a| get_prop(scope, a, "length"))
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                if assigned_len > 0 {
+                    return false;
+                }
+            }
+            let has_sr = get_prop(scope, par, "_shadowRoot")
+                .is_some_and(|v| v.is_object() && !v.is_null())
+                || get_prop(scope, par, "shadowRoot")
+                    .is_some_and(|v| v.is_object() && !v.is_null());
+            if has_sr {
+                let slotted = get_prop(scope, cur, "assignedSlot")
+                    .is_some_and(|v| v.is_object() && !v.is_null());
+                if !slotted {
+                    return false;
+                }
+            }
+        }
+        cur = par;
+    }
+    true
+}
+
+pub(super) fn sel_cross_tree_range<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    sel_raw: Local<'_, v8::Object>,
+    self_obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let raw = wm_get(scope, sel_raw, self_obj.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    let b = raw
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let bo = raw.get_index(scope, 1)?;
+    let x = raw
+        .get_index(scope, 2)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let tb = call_method(scope, b, "getRootNode", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let xr = call_method(scope, x, "getRootNode", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    if rng_root_nid(scope, global, b) == rng_root_nid(scope, global, x) {
+        return None;
+    }
+    let tb_host = get_prop(scope, tb, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let xr_host = get_prop(scope, xr, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let tb_is_shadow = node_type(scope, tb) == 11 && tb_host.is_some();
+    let x_is_shadow = node_type(scope, xr) == 11 && xr_host.is_some();
+    let after = if tb_is_shadow && x_is_shadow {
+        rng_order(scope, global, xr_host.unwrap(), tb_host.unwrap()) > 0
+    } else if tb_is_shadow {
+        rng_order(scope, global, x, tb_host.unwrap()) > 0
+    } else if x_is_shadow {
+        rng_order(scope, global, xr_host.unwrap(), b) > 0
+    } else {
+        return None;
+    };
+    let rc =
+        get_prop(scope, global, "Range").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let r = rc.new_instance(scope, &[])?;
+    if after {
+        set_prop(scope, r, "_sc", b.into());
+        set_prop(scope, r, "_so", bo);
+        if tb_is_shadow {
+            let nlen = rng_node_length(scope, tb);
+            let len = v8::Integer::new_from_unsigned(scope, nlen);
+            set_prop(scope, r, "_ec", tb.into());
+            set_prop(scope, r, "_eo", len.into());
+        } else {
+            let h = xr_host?;
+            let hp = get_prop(scope, h, "parentNode")?;
+            let hidx = rng_node_index(scope, global, h);
+            let hi = v8::Integer::new_from_unsigned(scope, hidx);
+            set_prop(scope, r, "_ec", hp);
+            set_prop(scope, r, "_eo", hi.into());
+        }
+    } else {
+        set_prop(scope, r, "_ec", b.into());
+        set_prop(scope, r, "_eo", bo);
+        if tb_is_shadow {
+            let z = v8::Integer::new(scope, 0);
+            set_prop(scope, r, "_sc", tb.into());
+            set_prop(scope, r, "_so", z.into());
+        } else {
+            let h = xr_host?;
+            let hp = get_prop(scope, h, "parentNode")?;
+            let hidx = rng_node_index(scope, global, h) + 1;
+            let hi = v8::Integer::new_from_unsigned(scope, hidx);
+            set_prop(scope, r, "_sc", hp);
+            set_prop(scope, r, "_so", hi.into());
+        }
+    }
+    if let Some(sc) = get_prop(scope, r, "_sc") {
+        register_live_range_node(scope, global, r, sc);
+    }
+    if let Some(ec) = get_prop(scope, r, "_ec") {
+        register_live_range_node(scope, global, r, ec);
+    }
+    Some(r)
+}
+
+pub(super) fn is_shadow_including_descendant(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+    ancestor: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur = node;
+    for _ in 0..512 {
+        if rng_same(scope, cur.into(), ancestor.into()) {
+            return true;
+        }
+        if let Some(p) =
+            get_prop(scope, cur, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            cur = p;
+        } else if node_type(scope, cur) == 11 {
+            if let Some(h) =
+                get_prop(scope, cur, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                cur = h;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+pub(super) fn adjust_composed_selection_for_pre_remove(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+    old_idx: u32,
+) {
+    let Some(sel) = get_prop(scope, global, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "_selection"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let comp_opt = super::selection_d1n::get_sel_composed(scope, sel);
+    let range_opt =
+        get_prop(scope, sel, "_range").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let (mut sn, mut so, mut en, mut eo, had_comp) = if let Some((a, b, c, d)) = comp_opt {
+        (a, b, c, d, true)
+    } else if let Some(r) = range_opt {
+        let (Some(a), Some(c)) = (
+            get_prop(scope, r, "_sc").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            get_prop(scope, r, "_ec").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ) else {
+            return;
+        };
+        let b = get_prop(scope, r, "_so")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        let d = get_prop(scope, r, "_eo")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        (a, b, c, d, false)
+    } else {
+        return;
+    };
+    let s_in = is_shadow_including_descendant(scope, sn, child);
+    let e_in = is_shadow_including_descendant(scope, en, child);
+    if !had_comp {
+        let child_root = rng_root_nid(scope, global, child);
+        let s_shadow = s_in && rng_root_nid(scope, global, sn) != child_root;
+        let e_shadow = e_in && rng_root_nid(scope, global, en) != child_root;
+        if !s_shadow && !e_shadow {
+            return;
+        }
+    }
+    let mut changed = false;
+    if s_in {
+        sn = parent;
+        so = old_idx;
+        changed = true;
+    } else if rng_same(scope, sn.into(), parent.into()) && so > old_idx {
+        so -= 1;
+        changed = true;
+    }
+    if e_in {
+        en = parent;
+        eo = old_idx;
+        changed = true;
+    } else if rng_same(scope, en.into(), parent.into()) && eo > old_idx {
+        eo -= 1;
+        changed = true;
+    }
+    if changed {
+        if had_comp {
+            super::selection_d1n::set_sel_composed(scope, sel, sn, so, en, eo);
+        }
+        if let Some(r) = range_opt {
+            if !had_comp || rng_root_nid(scope, global, sn) == rng_root_nid(scope, global, en) {
+                set_prop(scope, r, "_sc", sn.into());
+                set_prop(
+                    scope,
+                    r,
+                    "_so",
+                    v8::Integer::new_from_unsigned(scope, so).into(),
+                );
+                set_prop(scope, r, "_ec", en.into());
+                set_prop(
+                    scope,
+                    r,
+                    "_eo",
+                    v8::Integer::new_from_unsigned(scope, eo).into(),
+                );
+                register_live_range_node(scope, global, r, sn.into());
+            }
+        }
     }
 }
