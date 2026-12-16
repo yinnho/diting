@@ -2,7 +2,14 @@
 
 # Diting
 
+English | [中文](README.zh-CN.md)
+
 **The information engine built for agents.** One Rust binary, zero Chromium, zero Docker. See, read, find, act, remember.
+
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/yinnho/diting)](https://github.com/yinnho/diting/releases/latest)
+[![Listed on Awesome WebMCP Sites](https://img.shields.io/badge/Listed_on-Awesome_WebMCP_Sites-0b6e4f)](https://github.com/LF3551/awesome-webmcp-sites)
+[![X](https://img.shields.io/badge/X-%40aginxbrowser-black?logo=x)](https://x.com/aginxbrowser)
 
 ```bash
 brew install yinnho/tap/diting
