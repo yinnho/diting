@@ -35,7 +35,7 @@ diting  # → HTTP 服务在 :8089，以下全部是普通 REST
 
 Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一半。
 
-## AI Agent 端到端四维基准与 WebMCP 实测（`v0.14.0`，一键可复现）
+## AI Agent 端到端四维基准与 WebMCP 实测（`v0.15.0`，一键可复现）
 
 零 npm 依赖，本机 5 秒内即可复现（`node bench/agent-e2e/run_agent_bench.mjs --suite core` 与 `node examples/webmcp-demo/benchmark_vs_dom.mjs --rounds 5`）：
 
@@ -48,6 +48,8 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 
 - **10 项 Online-Mind2Web 形态任务集（`bench/agent-e2e/`）**：覆盖静态 Tier-0 秒回提取（`1.9 ms`）、SPA 水合提取、多条件商品筛选翻页、登录 Cookie 持久会话、多控件机票预订表单（`<select>` + 输入 + 提交）、异步 XHR `net-watch` 工单捕获、嵌套 `<iframe>` 提取、80 行账单聚合、WebMCP 强类型采购以及 **0 Token** `/flow/run` 确定性重放（`67.7 ms`）。支持 `--chrome /path/to/chrome` 同机对比真实 Chromium 或 `--suite live` 实测 10 个公网真实站点。
 - **原生 WebMCP 实战 Demo（`examples/webmcp-demo/`）**：完成同一套「企业 GPU 库存检索 + 采购单提交」双阶段任务，从传统方案的 **14 次往返 / 3 张截图 / 274.3 KB / 3,551 Token**（p50 `309.4 ms`）降至 **3 次往返 / 0 张截图 / 1.8 KB / 470 Token**（p50 `208.8 ms`，**Token 减少 86.8%**），并附带零依赖标准 MCP JSON-RPC 2.0 stdio 桥接器（`mcp_server.mjs`）。
+
+![Diting v0.15.0 AI Agent 四维端到端实测与原生 WebMCP 降本表现：10 项多步任务 Token 减少 92.0%（1,517 vs 18,907）、引擎延迟 p50 快 1.95×（88.9 ms vs 186.8 ms）；原生 WebMCP Token 减少 86.8%（470 vs 3,551）、交互从 14 轮 3 截图降至 3 轮 0 截图；/health 冷启动 RSS 23.38 MB、多 Isolate Worker ≤ 5 ms 抢占终止、65 轮安全加固、0 Chromium。](web/charts/fig5-v0150-agent-overview.png)
 
 ## 生态兼容性实测（Lexbench 0.4.2）
 
@@ -71,7 +73,9 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 
 ## Web 平台兼容、多 Isolate 可抢占 Worker、WebMCP 与正文提取（`v0.15.0`）
 
-- **官方上游 `web-platform-tests` Tier-A 47 套件核心集（`@ 006e026e82`，10,167 条可执行 testharness 用例——聚焦核心 Web 平台能力的 47 套件子集，非完整数万文件上游 WPT；通过 [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt` 原生发现直跑）**：`v0.15.0` 单次无剔除实测 **7,359 / 10,167 用例通过（72.38%）**、**1,429,688 / 1,462,366 子断言通过（97.77%）**（不含 `encoding` 的其余 46 套件为 **6,079 / 8,855 = 68.65%**、子断言 **279,465 / 311,961 = 89.58%**）——其中 **5 个套件 100% 满分**（`html/webappapis/atob`、`structured-clone`、`timers`、`urlpattern`、`user-timing`）、**11 个套件 ≥ 90%**（`eventsource` 98.1%、`encoding` 97.6%、`domxpath` 96.6%、`compression` 94.7%、`webmessaging` 90.5%、`webmcp` 90.4%）、**19 个套件 ≥ 80%**（`xhr` 89.7%、`IndexedDB` 89.0%、`workers` 86.0%、`hr-time` 85.7%、`FileAPI` 85.3%、`cors` 84.0%、`webstorage` 82.5%、`fetch/data-urls` 80.0%；另有 `WebCryptoAPI` 77.8%、`fetch/api` 77.8%、`css/selectors` 75.2%、`dom` 70.2%、`streams` 68.2%、`content-security-policy` 65.5%、`css/css-properties-values-api` 65.4%、`html/semantics/forms` 64.8%、`css/cssom` 63.9%、`trusted-types` 63.7%）。
+- **官方上游 `web-platform-tests` Tier-A 47 套件核心集（`@ 006e026e82`，10,167 条可执行 testharness 用例——聚焦核心 Web 平台能力的 47 套件子集，非完整数万文件上游 WPT；通过 [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt` 原生发现直跑，完整 47 套件交互式明细见 [browser.aginx.net/wpt.html](https://browser.aginx.net/wpt.html)）**：`v0.15.0` 单次无剔除实测 **7,359 / 10,167 用例通过（72.38%）**、**1,429,688 / 1,462,366 子断言通过（97.77%）**（不含 `encoding` 的其余 46 套件为 **6,079 / 8,855 = 68.65%**、子断言 **279,465 / 311,961 = 89.58%**）——其中 **5 个套件 100% 满分**（`html/webappapis/atob`、`structured-clone`、`timers`、`urlpattern`、`user-timing`）、**11 个套件 ≥ 90%**（`eventsource` 98.1%、`encoding` 97.6%、`domxpath` 96.6%、`compression` 94.7%、`webmessaging` 90.5%、`webmcp` 90.4%）、**19 个套件 ≥ 80%**（`xhr` 89.7%、`IndexedDB` 89.0%、`workers` 86.0%、`hr-time` 85.7%、`FileAPI` 85.3%、`cors` 84.0%、`webstorage` 82.5%、`fetch/data-urls` 80.0%；另有 `WebCryptoAPI` 77.8%、`fetch/api` 77.8%、`css/selectors` 75.2%、`dom` 70.2%、`streams` 68.2%、`content-security-policy` 65.5%、`css/css-properties-values-api` 65.4%、`html/semantics/forms` 64.8%、`css/cssom` 63.9%、`trusted-types` 63.7%）。
+
+  ![Diting 信息引擎在官方上游 WPT Tier-A 47 套件（@ 006e026e82，10,167 条可执行用例，非完整上游 WPT）上的实测演进：从 43.97%（4,462/10,147）跃升至 v0.15.0 的 72.38%（7,359/10,167，+2,897 题），子断言 97.77%（1,429,688/1,462,366）；非 encoding 46 套件从 42.98% 升至 68.65%。仅展示 Diting 自身演进，不构成竞品排名。](web/charts/fig4-wpt-tier-a-evolution.png)
 - **官方上游 `web-platform-tests` 18 套件核心基线（`@ 645ac95d20`，`--upstream-wpt`）**：18 个核心套件实测 **867 / 870 用例通过（99.66%）**、**65,660 / 65,664 子断言通过（99.99%）**——**100% 追平真实 Chrome 157 在该上游版本上的 867 题理论上限**——其中 **17 / 18 个核心套件用例与子断言双 100% 满分**（`WebCryptoAPI` 183/183 · 53,727/53,727 子断言、`html/semantics/forms` 118/118 · 1,385/1,385、`dom` 80/80 · 6,994/6,994、`webmcp` 69/69 · 152/152、`fetch/api` 58/58 · 1,051/1,051、`FileAPI` 49/49 · 806/806、`url` 34/34 · 440/440、`xhr` 28/28 · 99/99、`html/webappapis/timers` 20/20 · 26/26、`webstorage` 18/18 · 130/130、`webmessaging` 12/12 · 30/30、`hr-time` 11/11 · 36/36、`html/semantics/scripting-1` 6/6、`css/css-properties-values-api` 4/4 · 45/45、`intersection-observer` 3/3 · 15/15、`content-security-policy` 1/1、`resource-timing` 1/1；`workers` 172/175 · 716/720，仅余 3 项在真实 Chrome 157 上同样失败）。
 - **多 Isolate 可抢占 Web Worker 引擎（`v0.15.0`）**：每次 `new Worker(...)` 按需惰性拉起独立 OS 线程 + 独立 V8 快照恢复 `v8::Isolate`（无 Worker 页面零额外线程与 Isolate 开销：`/health` 冷启动内核 RSS **23.38 MB**、`phys_footprint` **26.18 MB**），支持真正的 `<= 5 ms` 抢占式 `Worker.prototype.terminate()` 与事件队列原子丢弃（攻克 `Worker_terminate_event_queue.htm`）、跨线程 `MessageChannel` / `BroadcastChannel` / `ArrayBuffer` 零拷贝转移，以及多 Isolate CDP `Tracing` CPU Profiler 与 `Runtime.terminateExecution`。
 - **`moli-wpt-compat` 兼容夹具集（1,311 项：`upstream` 866 + `ported` 445）**：60s 档通过 **1,281 / 1,311（97.71%，子断言 139,123 / 139,200 · 99.94%）**，**34 个核心子套件 100% 满分**，相比 `v0.14.0` 零回归。

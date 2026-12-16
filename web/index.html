@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Diting — The Browser for AI Agents. Headless Browser with a Plain HTTP API, No Chromium.</title>
-<meta name="description" content="Diting is a browser built for AI agents: fetch live pages as markdown, render JS-heavy SPAs, take screenshots, search across 20 engines, and drive interactive login sessions — one Rust binary with built-in V8, no Chromium, every capability a plain HTTP route away.">
-<meta name="keywords" content="browser for AI agents, agent browser, headless browser, HTTP browser API, web scraping API, markdown scraping, screenshot API without Chromium, stealth TLS fingerprint, Cloudflare bypass, anti-bot bypass, AI web automation, V8 server-side rendering, Rust headless browser">
-<meta property="og:title" content="Diting — The Browser for AI Agents">
-<meta property="og:description" content="See the live web and interact with it. Real-time pages, any URL, clickable sessions — a browser for agents, not a search index. One Rust binary, built-in V8, no Chromium.">
+<title>Diting v0.15.0 — Information Engine for AI Agents. One Rust Binary, Built-In V8, No Chromium.</title>
+<meta name="description" content="Diting is an open-source information engine built for AI agents: fetch live pages as markdown, run JS with multi-Isolate preemptible Workers, take CPU screenshots, search 21 engines, replay 0-token flows, and expose native WebMCP + CDP — one Rust binary with built-in V8, zero Chromium.">
+<meta name="keywords" content="information engine for AI agents, agent browser, headless web engine, HTTP API, CDP, Playwright, WebMCP, MCP, web scraping, markdown extraction, screenshot without Chromium, stealth TLS fingerprint, Rust V8, WPT">
+<meta property="og:title" content="Diting v0.15.0 — Information Engine for AI Agents">
+<meta property="og:description" content="One Rust binary, built-in V8, zero Chromium. 72.38% across 47 upstream WPT Tier-A suites (97.77% subtests), 23.38 MB cold RSS, native WebMCP (-86.8% tokens), and 65 rounds of security hardening.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://browser.aginx.net/">
 <link rel="canonical" href="https://browser.aginx.net/">
@@ -15,16 +15,17 @@
 <link rel="icon" type="image/png" sizes="32x32" href="/brand/icon-32.png">
 <link rel="icon" type="image/png" sizes="16x16" href="/brand/icon-16.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/brand/icon-180.png">
-<meta property="og:image" content="https://browser.aginx.net/brand/icon-512.png">
+<meta property="og:image" content="https://browser.aginx.net/brand/social-preview-diting.png">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Diting",
+  "softwareVersion": "0.15.0",
   "applicationCategory": "DeveloperApplication",
-  "operatingSystem": "Linux, macOS",
-  "description": "Browser built for AI agents: live page fetching, JS rendering, screenshots, aggregated search and interactive sessions in one Rust binary with built-in V8 — no Chromium required.",
+  "operatingSystem": "macOS, Linux, Windows",
+  "description": "Open-source information engine built for AI agents: live page extraction, V8 execution with multi-Isolate preemptible Workers, CPU screenshots, 21-engine meta-search, 0-token flows, native WebMCP, and HTTP + CDP protocol faces in one Rust binary with zero Chromium.",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "url": "https://browser.aginx.net/"
@@ -61,31 +62,35 @@ a:hover { text-decoration: underline; }
 /* ---------- nav ---------- */
 nav {
   position: sticky; top: 0; z-index: 10;
-  background: rgba(10, 14, 20, 0.85);
+  background: rgba(10, 14, 20, 0.88);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border);
 }
 .nav-inner { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; max-width: 1080px; margin: 0 auto; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; color: var(--text); }
 .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
-.nav-links { display: flex; gap: 22px; align-items: center; }
+.nav-links { display: flex; gap: 20px; align-items: center; }
 .nav-links a { color: var(--text-dim); font-size: 14px; }
 .nav-links a:hover { color: var(--text); text-decoration: none; }
+.nav-links a.pill {
+  padding: 4px 11px; border-radius: 999px; border: 1px solid rgba(77, 208, 255, 0.35);
+  color: var(--accent); background: rgba(77, 208, 255, 0.08); font-weight: 600;
+}
 
 /* ---------- hero ---------- */
-.hero { padding: 80px 0 56px; text-align: center; background: radial-gradient(ellipse at 50% -20%, #123a55 0%, transparent 55%); }
+.hero { padding: 76px 0 54px; text-align: center; background: radial-gradient(ellipse at 50% -20%, #123a55 0%, transparent 55%); }
 .hero .badge {
   display: inline-block; padding: 5px 14px; border-radius: 999px;
   border: 1px solid var(--border); background: var(--panel);
-  color: var(--accent-2); font-size: 13px; letter-spacing: 0.5px;
+  color: var(--accent-2); font-size: 13px; letter-spacing: 0.4px;
 }
-.hero h1 { margin: 24px auto 16px; font-size: 46px; font-weight: 800; letter-spacing: -1px; max-width: 800px; line-height: 1.25; }
+.hero h1 { margin: 22px auto 16px; font-size: 46px; font-weight: 800; letter-spacing: -1px; max-width: 840px; line-height: 1.22; }
 .hero h1 .accent { color: var(--accent); }
-.hero .sub { font-size: 19px; color: var(--text-dim); max-width: 660px; margin: 0 auto; }
+.hero .sub { font-size: 18.5px; color: var(--text-dim); max-width: 720px; margin: 0 auto; }
 .hero .tagline { margin-top: 12px; color: var(--accent-2); font-weight: 600; font-size: 15px; }
 
 /* ---------- install box (head CTA) ---------- */
-.install-box { max-width: 680px; margin: 34px auto 0; text-align: left; }
+.install-box { max-width: 680px; margin: 32px auto 0; text-align: left; }
 .install-label { font-size: 13px; color: var(--text-dim); margin-bottom: 8px; text-align: center; }
 .install-cmd {
   display: flex; align-items: center; gap: 8px;
@@ -104,15 +109,34 @@ nav {
 .install-hint { margin-top: 10px; font-size: 13px; color: var(--text-dim); text-align: center; }
 
 /* ---------- stats ---------- */
-.stats { display: flex; justify-content: center; gap: 42px; margin-top: 40px; flex-wrap: wrap; }
-.stats div { color: var(--text-dim); font-size: 14px; }
-.stats b { display: block; font-size: 26px; color: var(--text); }
+.stats { display: flex; justify-content: center; gap: 36px; margin-top: 38px; flex-wrap: wrap; }
+.stats div { color: var(--text-dim); font-size: 13.5px; }
+.stats b { display: block; font-size: 25px; color: var(--text); }
 
 /* ---------- sections ---------- */
-section { padding: 64px 0; }
+section { padding: 62px 0; }
 section:nth-of-type(even) { background: var(--bg-soft); }
 .section-title { text-align: center; font-size: 30px; font-weight: 800; letter-spacing: -0.5px; }
-.section-desc { text-align: center; color: var(--text-dim); max-width: 720px; margin: 12px auto 40px; font-size: 16px; }
+.section-desc { text-align: center; color: var(--text-dim); max-width: 760px; margin: 12px auto 36px; font-size: 15.5px; }
+
+/* ---------- benchmarks ---------- */
+.bench-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px; margin-bottom: 28px; }
+.bench-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; }
+.bench-card .k { font-size: 12.5px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.5px; }
+.bench-card .v { font-size: 26px; font-weight: 800; color: var(--accent); margin: 4px 0; }
+.bench-card .v.green { color: var(--accent-2); }
+.bench-card p { font-size: 13px; color: var(--text-dim); line-height: 1.55; }
+.chart-grid { display: grid; grid-template-columns: 1fr; gap: 20px; }
+.chart-frame { background: #ffffff; border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; overflow: hidden; }
+.chart-frame img { width: 100%; height: auto; display: block; border-radius: 6px; }
+.cta-row { text-align: center; margin-top: 26px; display: flex; justify-content: center; gap: 14px; flex-wrap: wrap; }
+.cta-btn {
+  display: inline-block; padding: 11px 22px; border-radius: 9px; font-weight: 700; font-size: 14.5px;
+  background: var(--accent); color: #051b26; border: 1px solid var(--accent);
+}
+.cta-btn:hover { text-decoration: none; opacity: 0.92; }
+.cta-btn.secondary { background: var(--panel); color: var(--text); border-color: var(--border); }
+.cta-btn.secondary:hover { border-color: var(--accent); color: var(--accent); }
 
 /* ---------- pain grid ---------- */
 .pain-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px; }
@@ -121,16 +145,16 @@ section:nth-of-type(even) { background: var(--bg-soft); }
 .pain-card p { color: var(--text-dim); font-size: 14.5px; }
 .pain-card .fix { margin-top: 10px; color: var(--accent-2); font-size: 13.5px; font-weight: 600; }
 
-/* ---------- why browser ---------- */
+/* ---------- architecture ---------- */
 .wb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; }
 .wb-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px; }
 .wb-card h3 { font-size: 17px; margin-bottom: 8px; }
 .wb-card p { color: var(--text-dim); font-size: 14.5px; }
-.perf-row { display: flex; gap: 30px; justify-content: center; margin-top: 36px; flex-wrap: wrap; }
+.perf-row { display: flex; gap: 30px; justify-content: center; margin-top: 34px; flex-wrap: wrap; }
 .perf { text-align: center; }
-.perf b { font-size: 26px; color: var(--accent); display: block; }
+.perf b { font-size: 25px; color: var(--accent); display: block; }
 .perf span { color: var(--text-dim); font-size: 13px; }
-.perf-note { text-align: center; color: #5b6f85; font-size: 12.5px; margin-top: 14px; }
+.perf-note { text-align: center; color: #698099; font-size: 12.5px; margin-top: 16px; max-width: 820px; margin-left: auto; margin-right: auto; }
 
 /* ---------- capabilities / senses ---------- */
 .senses { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 16px; }
@@ -159,7 +183,7 @@ section:nth-of-type(even) { background: var(--bg-soft); }
 .tier-now { color: var(--accent-2); font-weight: 600; }
 
 /* ---------- quickstart steps ---------- */
-.step { max-width: 760px; margin: 0 auto 26px; }
+.step { max-width: 780px; margin: 0 auto 24px; }
 .step .h { font-weight: 700; margin-bottom: 10px; }
 .step .num {
   display: inline-flex; width: 24px; height: 24px; align-items: center; justify-content: center;
@@ -180,7 +204,7 @@ footer a { color: var(--accent); }
 
 @media (max-width: 640px) {
   .hero h1 { font-size: 32px; }
-  .nav-links a:not(:first-child):not(:last-child) { display: none; }
+  .nav-links a:not(:first-child):not(.pill):not(:last-child) { display: none; }
   .install-cmd { font-size: 12px; }
 }
 </style>
@@ -191,12 +215,12 @@ footer a { color: var(--accent); }
   <div class="nav-inner">
     <div class="brand"><span class="dot"></span>Diting</div>
     <div class="nav-links">
-      <a href="#pain">Pain Points</a>
-      <a href="#why-browser">Why a Browser</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="/wpt.html" class="pill">WPT Scorecard</a>
       <a href="#capabilities">Capabilities</a>
-      <a href="#usecases">Use Cases</a>
+      <a href="#wedge">Architecture</a>
       <a href="#secpriv">Security</a>
-      <a href="#tiers">Tiers</a>
+      <a href="#quickstart">Quick Start</a>
       <a href="/blog/en.html">Blog</a>
       <a href="https://github.com/yinnho/diting">GitHub</a>
     </div>
@@ -205,130 +229,148 @@ footer a { color: var(--accent); }
 
 <header class="hero">
   <div class="container">
-    <span class="badge">Built for AI Agents · No Chromium Required</span>
-    <h1>The Browser for Agents.<br><span class="accent">See the live web. Interact with it.</span></h1>
-    <p class="sub">Not a snapshot from a search index — the live page, fetched now. Not read-only — click, fill, screenshot, log in. One Rust binary with built-in V8, no Chromium required.</p>
-    <p class="tagline">Humans have Chrome. Agents have Diting.</p>
+    <span class="badge">v0.15.0 Released · Information Engine for AI Agents · No Chromium</span>
+    <h1>The Information Engine for Agents.<br><span class="accent">See, read, find, act, remember.</span></h1>
+    <p class="sub">One local Rust binary with built-in V8, multi-Isolate preemptible Workers, CPU rendering, 21-engine meta-search, native WebMCP, and dual HTTP + CDP faces — zero Chromium, zero Docker.</p>
+    <p class="tagline">Engine-first, local/self-hosted, Apache-2.0 open source.</p>
 
     <div class="install-box">
-      <div class="install-label">Install locally, start it, done — the HTTP API is the whole interface</div>
+      <div class="install-label">Install locally on macOS, Linux, or Windows — plain HTTP &amp; CDP on :8089</div>
       <div class="install-cmd">
-        <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh | sh &amp;&amp; diting</code>
+        <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh &amp;&amp; sh install.sh &amp;&amp; diting</code>
         <button class="copy-btn" onclick="copyInstall()" id="copy-btn">Copy</button>
       </div>
-      <div class="install-hint">Review it first: <a href="https://raw.githubusercontent.com/yinnho/diting/main/install.sh">install.sh</a> · <a href="https://github.com/yinnho/diting/releases">releases (macOS · Linux · Windows)</a> · <a href="https://www.skills.sh">skills.sh directory</a> · <a href="#quickstart">call HTTP directly</a> · <a href="#tiers">build from source</a></div>
+      <div class="install-hint">Review <a href="https://raw.githubusercontent.com/yinnho/diting/main/install.sh">install.sh</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.15.0">v0.15.0 releases (5 platforms)</a> · <a href="/wpt.html">47-suite WPT scorecard</a> · <a href="#quickstart">HTTP &amp; Playwright quick start</a></div>
     </div>
 
     <div class="stats">
-      <div><b>1</b> Rust binary</div>
-      <div><b>0</b> Chromium dependency</div>
-      <div><b>30+</b> HTTP routes</div>
-      <div><b>~1s</b> per live page fetch</div>
+      <div><b>72.38%</b> 47-suite upstream WPT (97.77% subtests)</div>
+      <div><b>23.38 MB</b> cold RSS (0 idle CPU)</div>
+      <div><b>-92.0%</b> agent context tokens</div>
+      <div><b>0</b> Chromium dependencies</div>
     </div>
   </div>
 </header>
 
-<section id="pain" class="pain">
+<section id="benchmarks">
   <div class="container">
-    <h2 class="section-title">Agents Are Blind on the Web Today</h2>
-    <p class="section-desc">Agents can write code, edit documents, manage projects — but ask one to go look something up on the web and it stumbles. Every general-purpose tool falls short somewhere.</p>
-    <div class="pain-grid">
-      <div class="pain-card">
-        <div class="h">JS-rendered pages come back empty</div>
-        <p>SPAs and data-endpoint pages return skeleton HTML — the content is filled in by JavaScript that plain HTTP never sees.</p>
-        <div class="fix">→ Built-in V8 renders for real + js_extract pulls structured data</div>
+    <h2 class="section-title">Verified v0.15.0 Benchmarks — Reproducible Locally</h2>
+    <p class="section-desc">Every figure below comes from real single-run measurements on our Apache-2.0 engine binary with in-repo runners and explicit scope disclosures.</p>
+
+    <div class="bench-grid">
+      <div class="bench-card">
+        <div class="k">Upstream WPT Tier-A (47 Suites)</div>
+        <div class="v">7,359 / 10,167</div>
+        <p><strong>72.38%</strong> cases (+2,897 vs. baseline) &amp; <strong>97.77%</strong> subtests (1,429,688 / 1,462,366) on unmodified WPT <code>@ 006e026e82</code>. 5 suites at 100%, 19 suites &gt;= 80%.</p>
       </div>
-      <div class="pain-card">
-        <div class="h">Cloudflare / anti-bot walls</div>
-        <p>Your server IP gets 403s, or hangs on "Just a moment..." challenge pages. The workflow dies right there.</p>
-        <div class="fix">→ Automatic Turnstile waiting + switchable stealth TLS fingerprints</div>
+      <div class="bench-card">
+        <div class="k">Upstream WPT 18-Suite Core</div>
+        <div class="v green">867 / 870</div>
+        <p><strong>99.66%</strong> cases &amp; <strong>99.99%</strong> subtests (<code>@ 645ac95d20</code>) — matching <strong>100%</strong> of real Chrome 157's 867-case ceiling (17/18 suites at 100%).</p>
       </div>
-      <div class="pain-card">
-        <div class="h">Read-only can't act</div>
-        <p>Fetching pages is not browsing. The moment a flow needs clicks, forms, login or pagination, scrapers are done.</p>
-        <div class="fix">→ Persistent sessions with indexed click/input — browse like a human</div>
+      <div class="bench-card">
+        <div class="k">Agent 4-Metric E2E &amp; WebMCP</div>
+        <div class="v green">-92.0% Tokens</div>
+        <p>10/10 completion, 88.9 ms p50 (1.95x faster), 1,517 vs. 18,907 tokens. Native WebMCP cuts GPU procurement from 14 trips / 3 shots / 3,551 tok to 3 trips / 0 shots / 470 tok (-86.8%).</p>
       </div>
-      <div class="pain-card">
-        <div class="h">Search returns stale snapshots</div>
-        <p>Search engines serve indexed results from days ago. Prices, stock levels and statuses have already moved.</p>
-        <div class="fix">→ Fetches the live page as it is now, not an index snapshot</div>
-      </div>
-      <div class="pain-card">
-        <div class="h">Screenshots require Chromium</div>
-        <p>Vision input needs screenshots, but Puppeteer/Playwright drag in all of Chromium — too heavy for most servers.</p>
-        <div class="fix">→ Built-in rendering engine, pure CPU, zero Chromium</div>
-      </div>
-      <div class="pain-card">
-        <div class="h">Raw HTML nobody can read</div>
-        <p>Generic crawlers return raw tag soup. The agent can't use it directly — someone has to clean it first.</p>
-        <div class="fix">→ Returns clean markdown, ready for the agent to consume</div>
+      <div class="bench-card">
+        <div class="k">CDP, WebMCP &amp; Extraction</div>
+        <div class="v">62 / 62 CDP</div>
+        <p>100% runnable CDP smoke groups (0 panics), WebMCP 71/71 at 60s (69/71 at 15s), Playwright <code>new_context()</code> verified, WebMainBench merged in <code>#78</code> (p50 12.3 ms/page).</p>
       </div>
     </div>
+
+    <div class="chart-grid">
+      <div class="chart-frame">
+        <img src="/charts/fig4-wpt-tier-a-evolution-en.png" alt="Diting v0.15.0 official upstream WPT Tier-A 47-suite progress from 43.97% to 72.38% (7,359 / 10,167 cases, 97.77% subtests)">
+      </div>
+      <div class="chart-frame">
+        <img src="/charts/fig5-v0150-agent-overview-en.png" alt="Diting v0.15.0 AI Agent 4-Metric E2E and Native WebMCP efficiency comparison: -92.0% tokens across 10 tasks, -86.8% tokens with WebMCP, 23.38 MB cold RSS, 65 security hardening rounds">
+      </div>
+    </div>
+
+    <div class="cta-row">
+      <a class="cta-btn" href="/wpt.html">Explore Full 47-Suite WPT Scorecard →</a>
+      <a class="cta-btn secondary" href="https://github.com/yinnho/diting/releases/tag/v0.15.0">Read v0.15.0 Release Notes</a>
+    </div>
+
+    <p class="perf-note">Methodology note: The 47 Tier-A suites (10,167 executable testharness cases) are a curated core web-platform subset, not the full multi-ten-thousand-file upstream WPT repo. Speed vs. headless Chrome (5.4x on slow network to 7.6x on good network) and Lexbench 0.4.2 (1,926 / 1,928 = 99.90%, single run k=1 vs. official k=3 table) are self-tests, not third-party rankings.</p>
   </div>
 </section>
 
-<section id="why-browser" class="why-browser">
+<section id="pain" class="pain">
   <div class="container">
-    <h2 class="section-title">A Browser, Not a Search Engine</h2>
-    <p class="section-desc">Search products give you snapshots from their index. A browser gives you the live page. An agent needs the world as it is now — not as a crawler stored it last week.</p>
-    <div class="wb-grid">
-      <div class="wb-card">
-        <h3>⚡ Real-time</h3>
-        <p>Search indexes lag by days. We fetch the <strong>current</strong> page directly — prices, stock, statuses, latest posts. When the world changes, fetch again. Agents shouldn't see yesterday's web.</p>
+    <h2 class="section-title">Why Agents Need an Information Engine</h2>
+    <p class="section-desc">Human-oriented headless browsers burn gigabytes of RAM and flood model context with raw HTML or vision screenshots. One-shot scrapers break the moment a site needs JS, TLS fingerprints, or login state.</p>
+    <div class="pain-grid">
+      <div class="pain-card">
+        <div class="h">Chromium burns ~2 GB/tab and slows cold starts</div>
+        <p>Spinning up Chromium + Docker for every agent task turns web access into your biggest infrastructure bottleneck.</p>
+        <div class="fix">→ 1 Rust binary · 23.38 MB cold RSS · 0.00% idle CPU · 5.4×–7.6× faster to text (self-test)</div>
       </div>
-      <div class="wb-card">
-        <h3>🌐 Unlimited reach</h3>
-        <p>Search only covers what got indexed. A browser reaches <strong>any URL</strong> — pages behind login, JS-rendered SPAs, paginated dashboards, anything needing a screenshot. Where search can't go, a browser can.</p>
+      <div class="pain-card">
+        <div class="h">Screenshot + DOM loops waste 90% of context tokens</div>
+        <p>Sending full DOM trees and repeated PNG screenshots burns money and latency on every click.</p>
+        <div class="fix">→ Native WebMCP (-86.8% tokens) + clean Markdown + 0-token /flow/run replay</div>
       </div>
-      <div class="wb-card">
-        <h3>🤝 Interactive</h3>
-        <p>Search reads summaries. A browser logs in, fills forms, submits, paginates, clicks through — operating the page like a person to get results search will never surface.</p>
+      <div class="pain-card">
+        <div class="h">JS-rendered SPAs and Workers break naive fetchers</div>
+        <p>Static HTTP fetchers get empty skeleton HTML; single-thread JS shims freeze on blocking Workers.</p>
+        <div class="fix">→ Built-in V8 + multi-Isolate preemptible Workers (&lt;= 5 ms terminate)</div>
       </div>
-    </div>
-    <div class="perf-row">
-      <div class="perf"><b>~1s</b><span>live page fetch (first hit)</span></div>
-      <div class="perf"><b>~100ms</b><span>repeat fetch (cached)</span></div>
-      <div class="perf"><b>~1s</b><span>JS-rendered screenshot</span></div>
-      <div class="perf"><b>~0.3s</b><span>5-engine meta search</span></div>
-      <div class="perf-note">Measured in real use, not lab benchmarks. First hits include V8 cold start; cache hits run on plain HTTP.</div>
+      <div class="pain-card">
+        <div class="h">Edge TLS &amp; challenge walls return 403s</div>
+        <p>Fingerprint-less HTTP clients get blocked immediately or return "Just a moment..." as page content.</p>
+        <div class="fix">→ Real BoringSSL TLS fingerprints + challenge detection &amp; honest receipts</div>
+      </div>
+      <div class="pain-card">
+        <div class="h">Read-only scrapers can't run authenticated flows</div>
+        <p>Real tasks require login cookies, form fills, pagination, XHR interception, and multi-step navigation.</p>
+        <div class="fix">→ Persistent sessions + Playwright/Puppeteer CDP (incl. browser.new_context())</div>
+      </div>
+      <div class="pain-card">
+        <div class="h">Untrusted web pages attack naive custom engines</div>
+        <p>Adversarial CSS, cyclic DOMs, sparse iterators, and DNS rebinding crash unhardened engines.</p>
+        <div class="fix">→ 65 rounds of engine-wide security hardening + strict SSRF/CORS/CSP bounds</div>
+      </div>
     </div>
   </div>
 </section>
 
 <section id="capabilities">
   <div class="container">
-    <h2 class="section-title">Five Things an Agent Wants From a Browser</h2>
-    <p class="section-desc">Today's options were built for debugging (Puppeteer) or are read-only (Firecrawl). Diting was designed around what agents actually need.</p>
+    <h2 class="section-title">Five Capabilities in One Self-Contained Binary</h2>
+    <p class="section-desc">Designed from first principles for AI agents — with dual HTTP + CDP protocol faces and native WebMCP enabled by default.</p>
     <div class="senses">
       <div class="sense">
         <div class="icon">👁️</div>
         <h3>See</h3>
-        <p>Our own diting rendering engine (pure CPU, Stylo/Taffy-lineage layout) paints the JS-rendered page to PNG — visual input for agents, no GPU needed.</p>
+        <p>Owned Rust CSS/layout/paint engine (pure CPU, zero GPU) renders JS pages to PNG — plus deterministic HTML → PDF / PPTX / DOCX / MP4 export.</p>
         <span class="tag">POST /screenshot</span>
       </div>
       <div class="sense">
         <div class="icon">📖</div>
         <h3>Read</h3>
-        <p>Pages convert to clean markdown automatically; js_extract pulls structured data out of SPAs. Tiered rendering: static pages on plain HTTP ~100ms, V8 spins up only when JS is required — 10x faster on ~80% of pages.</p>
+        <p>Tiered rendering: static pages answer in ~100 ms on plain HTTP; V8 spins up only when needed. Live-DOM Markdown extraction at p50 12.3 ms/page.</p>
         <span class="tag">POST /fetch</span>
       </div>
       <div class="sense">
         <div class="icon">🔎</div>
         <h3>Find</h3>
-        <p>Concurrent meta-search — Baidu / Bing / Sogou / WeChat / Google for the web, Stack Overflow + GitHub for code, arXiv for papers, your own Meilisearch index for private corpora — merged and deduplicated, with image search returning direct image URLs. Search → read in one step.</p>
+        <p>Concurrent meta-search across 21 native engines in 7 categories (global &amp; Chinese web, code, papers), merged and deduplicated with section snippets.</p>
         <span class="tag">POST /search</span>
       </div>
       <div class="sense">
         <div class="icon">🖐️</div>
         <h3>Act</h3>
-        <p>Persistent browser sessions with indexed interaction — no guessing pixel coordinates; <code>click index:3</code> presses the button. CAPTCHA auto-solve, Cloudflare auto-wait, reusable login state.</p>
-        <span class="tag">POST /session/create</span>
+        <p>Persistent sessions with indexed click/input, native WebMCP form tools (<code>&lt;form toolname&gt;</code>), Playwright/CDP attach, and 0-token <code>/flow/run</code> replay.</p>
+        <span class="tag">WebMCP + CDP</span>
       </div>
       <div class="sense">
-        <div class="icon">⚡</div>
-        <h3>Deploy</h3>
-        <p>One binary ~70MB (~104MB with screenshots). No Node, no Chromium, no Docker. Run it under systemd and it's infrastructure.</p>
-        <span class="tag">Plain HTTP API</span>
+        <div class="icon">🧠</div>
+        <h3>Remember</h3>
+        <p>Local SQLite FTS5 fetch/search memory with CJK matching, structured receipts per request, and optional local out-of-process plugins.</p>
+        <span class="tag">PLUGIN_PROTOCOL</span>
       </div>
     </div>
   </div>
@@ -336,159 +378,93 @@ footer a { color: var(--accent); }
 
 <section id="wedge" class="pain">
   <div class="container">
-    <h2 class="section-title">Where Other Agent Browsers Hit a Wall</h2>
-    <p class="section-desc">Most new "agent browsers" are <strong>stateless, fingerprint-less</strong> one-shot renderers — fine for public pages, useless against Cloudflare or anything requiring login. Diting goes the other way and focuses on the three things they can't do.</p>
+    <h2 class="section-title">Architecture Highlights in v0.15.0</h2>
+    <p class="section-desc">Built like a real web engine where correctness matters, without dragging in a 400 MB desktop browser runtime.</p>
     <div class="wb-grid">
       <div class="wb-card">
-        <h3>🔐 Real TLS fingerprints</h3>
-        <p>Stealth mode uses BoringSSL to replicate the <strong>complete Chrome145 / Firefox133 / Safari / Edge</strong> TLS handshakes (not just a UA swap), switchable per request; Cloudflare Turnstile challenges wait automatically for <code>cf_clearance</code>. Fingerprint-less engines eat 403s — we get through.</p>
+        <h3>🧵 Multi-Isolate Preemptible Workers</h3>
+        <p>Every <code>new Worker(...)</code> lazily spawns a dedicated OS thread with a snapshot-restored <code>v8::Isolate</code> (zero threads on non-Worker pages: <strong>23.38 MB</strong> cold RSS). Preemptive <code>terminate()</code> interrupts infinite loops in <strong>&lt;= 5 ms</strong> with atomic queue drop and zero-copy <code>ArrayBuffer</code> transfer.</p>
       </div>
       <div class="wb-card">
-        <h3>🤝 Stateful long sessions</h3>
-        <p>Persistent sessions (8-minute idle keep-alive), login state <strong>injectable and exportable</strong> (<code>session_create(cookies=...)</code> ↔ <code>session_cookies</code>). Login → paginate → act, unbroken. One-shot engines discard state and can't do multi-step flows.</p>
+        <h3>🤖 Native WebMCP by Default</h3>
+        <p>Full imperative <code>document.modelContext</code>, zero-JS declarative HTML form tools (<code>&lt;form toolname=...&gt;</code>, <code>SubmitEvent.respondWith()</code>), CDP <code>WebMCP</code> domain (<strong>71/71 at 60s</strong>), and a zero-dependency standard MCP JSON-RPC 2.0 stdio bridge.</p>
       </div>
       <div class="wb-card">
-        <h3>🔌 Plain HTTP, zero SDK</h3>
-        <p>Every capability is a <strong>plain HTTP route</strong> — curl it from any language, any agent framework, any machine on your network. No protocol client to install, no DevTools to learn, no lock-in. The API is the whole interface.</p>
+        <h3>🔌 Dual Faces &amp; Local Plugins</h3>
+        <p>Call plain REST over <code>:8089</code> from any language, attach Playwright/Puppeteer over CDP on the same port, or add private local routes / search providers out-of-process via <code>~/.diting/plugins/</code> while keeping the core binary 100% self-contained.</p>
       </div>
     </div>
-    <p class="perf-note">Reference point: Cloudflare's Kitesurf explicitly ships neither real TLS-fingerprint negotiation nor persistent auth sessions — anti-bot and login territory is exactly where Diting plays.</p>
-  </div>
-</section>
-
-<section id="usecases">
-  <div class="container">
-    <h2 class="section-title">What People Do With It</h2>
-    <p class="section-desc">Not demos — real jobs agent browsers are doing today.</p>
-    <div class="pain-grid">
-      <div class="pain-card">
-        <div class="h">Grind through admin consoles</div>
-        <p>AWS, App Store Connect, Google Play — dozens of menu layers per task. Let the agent do the clicking and come back to you only when authorization is needed.</p>
-      </div>
-      <div class="pain-card">
-        <div class="h">Batch actions behind login</div>
-        <p>Add a dozen items to a cart, dig through order history for receipts, check pages that only render while logged in. Inject cookies, operate, export the session for reuse.</p>
-      </div>
-      <div class="pain-card">
-        <div class="h">Get past anti-bot walls</div>
-        <p>Cloudflare protection, Turnstile challenges, TLS fingerprint checks. Stealth mode pushes through instead of retreating at the first 403.</p>
-      </div>
-      <div class="pain-card">
-        <div class="h">The Chinese internet</div>
-        <p>Meta-search across Baidu / Sogou / Sogou WeChat / Bing / Google, with correct rendering of Chinese pages. Not English-web-only.</p>
-      </div>
-      <div class="pain-card">
-        <div class="h">Write scripts on the spot</div>
-        <p>Have the agent read the page, write JS, and eval it — highlight comparison tables, reflow content, filter products by hidden parameters. GreaseMonkey-on-steroids.</p>
-      </div>
-      <div class="pain-card">
-        <div class="h">Multimodal vision input</div>
-        <p>Screenshots as vision input for "look and judge" flows — picking seats, recognizing page layouts, verifying that rendering looks right.</p>
-      </div>
+    <div class="perf-row">
+      <div class="perf"><b>23.38 MB</b><span>/health cold RSS</span></div>
+      <div class="perf"><b>0.00%</b><span>idle CPU (0–1 sessions)</span></div>
+      <div class="perf"><b>12.3 ms</b><span>WebMainBench p50 / page</span></div>
+      <div class="perf"><b>65 rounds</b><span>security hardening</span></div>
     </div>
   </div>
 </section>
 
 <section id="secpriv" class="secpriv">
   <div class="container">
-    <h2 class="section-title">Security &amp; Privacy</h2>
-    <p class="section-desc">An agent's browser touches your cookies and your logged-in state. It shouldn't be a black box watching you, and it shouldn't expose your internal network to the agent.</p>
+    <h2 class="section-title">Security, Isolation &amp; Privacy</h2>
+    <p class="section-desc">65 rounds of systematic adversarial hardening — local by default, auditable Apache-2.0 source, and strict network/resource boundaries.</p>
     <div class="secpriv-grid">
       <div class="sp-card">
-        <h4>🚫 No cookie / session persistence</h4>
-        <p>Injected cookies and interactive sessions live in memory only, reclaimed after 8 minutes idle — gone when the session ends, nothing written to disk.</p>
+        <h4>🛡️ 65 Rounds of Engine Hardening</h4>
+        <p>Bounded recursion across V8/WebIDL/DOM/CSS/layout/XPath walkers, zip/table/grid/SVG OOM bomb defenses, and <code>v8::Private</code> sealing on internal fetch/CSP flags.</p>
       </div>
       <div class="sp-card">
-        <h4>🛡️ SSRF + DNS rebinding protection</h4>
-        <p>Non-http(s) schemes blocked, private/loopback IPs rejected, re-validation after every DNS resolution. The agent can't reach your intranet, and DNS rebinding doesn't work either.</p>
+        <h4>🌐 SSRF, DNS Rebinding &amp; Origin Isolation</h4>
+        <p>Non-http(s) schemes blocked, private/loopback IPs rejected with post-DNS re-validation, strict CORS/CORP/CSP3/Trusted Types, and isolated ServiceWorker/storage boundaries.</p>
       </div>
       <div class="sp-card">
-        <h4>🔒 Runs on your machine</h4>
-        <p>Local install, local use — your cookies and sessions never leave the box. Want it locked down? Set <code>DITING_TOKEN</code> and every route requires a bearer token.</p>
+        <h4>🔒 Runs 100% Locally on Your Machine</h4>
+        <p>Your cookies, sessions, and private flows never leave your host. Lock down every route with <code>DITING_TOKEN</code> bearer auth, or disable plugins with <code>DITING_NO_PLUGINS=1</code>.</p>
       </div>
       <div class="sp-card">
-        <h4>👁️ Fully open source</h4>
-        <p>Apache-2.0, transparent and auditable. It runs on your machine — your data never leaves it.</p>
-      </div>
-      <div class="sp-card">
-        <h4>🧩 CAPTCHA auto-solve</h4>
-        <p>CAPTCHA type detection with optional 2captcha solving. Search flows stop dying on verification pages.</p>
-      </div>
-      <div class="sp-card">
-        <h4>☁️ Cloudflare auto-wait</h4>
-        <p>Detects "Just a moment..." challenge pages and waits out cf_clearance automatically, without breaking the agent's flow.</p>
+        <h4>📄 Transparent Receipts &amp; Open Builds</h4>
+        <p>Every response reports serving tier, redirect chain, and content hash. Five-platform release binaries build transparently via GitHub Actions from Apache-2.0 source.</p>
       </div>
     </div>
-  </div>
-</section>
-
-<section id="tiers">
-  <div class="container">
-    <h2 class="section-title">Three Ways to Use It</h2>
-    <p class="section-desc">From "one line and you're running" to "private deployment, everything enabled". Check what's live anytime via <a href="https://browser.aginx.net/doctor">/doctor</a>.</p>
-    <table class="tiers-table">
-      <thead>
-        <tr><th>Tier</th><th>Includes</th><th>Status</th></tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td class="tier-name">🆓 Local install<br><span style="font-weight:400;font-size:12px;color:var(--text-dim)">Zero-config, free</span></td>
-          <td>fetch / search / eval / click / session — the full interaction suite over plain HTTP, listening on <code>:8089</code></td>
-          <td class="tier-now">one installer, one binary, no config</td>
-        </tr>
-        <tr>
-          <td class="tier-name">⚡ Advanced<br><span style="font-weight:400;font-size:12px;color:var(--text-dim)">Feature flags</span></td>
-          <td>screenshot rendering / stealth TLS fingerprints / CAPTCHA auto-solve</td>
-          <td class="tier-now">Build with <code>--features stealth,screenshot</code> (check what's compiled in via <code>/doctor</code>)</td>
-        </tr>
-        <tr>
-          <td class="tier-name">🏗 Self-hosted<br><span style="font-weight:400;font-size:12px;color:var(--text-dim)">Open source, private</span></td>
-          <td>Everything + private networks + custom proxies + no rate limits + full compliance control</td>
-          <td class="tier-now">Apache-2.0 open source, single binary under systemd</td>
-        </tr>
-      </tbody>
-    </table>
   </div>
 </section>
 
 <section id="quickstart" class="quickstart">
   <div class="container">
-    <h2 class="section-title">Connect Your Agent</h2>
-    <p class="section-desc">Plain HTTP, any agent, any language. Install locally and every capability is one POST away.</p>
+    <h2 class="section-title">Connect Your Agent in 60 Seconds</h2>
+    <p class="section-desc">Plain HTTP, CDP (Playwright / Puppeteer), or native WebMCP stdio bridge — all from one local binary.</p>
 
     <div class="step">
-      <div class="h"><span class="num">1</span> Install and start the server</div>
-      <pre><span class="c"># macOS / Linux / Windows git-bash — download, review, run</span>
-curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh &amp;&amp; sh install.sh
-diting &amp;              <span class="c"># listens on 0.0.0.0:8089</span>
+      <div class="h"><span class="num">1</span> Install and start Diting</div>
+      <pre><span class="c"># macOS (arm64 / x86_64), Linux (x86_64 / arm64-musl), Windows (git-bash)</span>
+curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh
+less install.sh &amp;&amp; sh install.sh
+diting &amp;
 curl -sS http://<span class="k">127.0.0.1:8089/health</span></pre>
     </div>
 
     <div class="step">
-      <div class="h"><span class="num">2</span> Call the HTTP API</div>
-      <pre><span class="c"># Fetch a live page -> markdown</span>
-curl -sS -X POST http://<span class="k">127.0.0.1:8089/fetch</span> \
-  -H "Content-Type: application/json" \
-  -d '{"url":"https://example.com"}'
+      <div class="h"><span class="num">2</span> Use plain HTTP, 0-token flows, or the WebMCP stdio bridge</div>
+      <pre><span class="c"># Fetch a live page as clean Markdown</span>
+curl -sS -X POST http://<span class="k">127.0.0.1:8089/fetch</span> -d '{"url":"https://example.com"}' | jq -r .content
 
-<span class="c"># Search -> merged and deduplicated</span>
-curl -sS -X POST http://<span class="k">127.0.0.1:8089/search</span> \
-  -H "Content-Type: application/json" \
-  -d '{"q":"macbook price","max_results":5}'
+<span class="c"># 21-engine concurrent meta-search</span>
+curl -sS -X POST http://<span class="k">127.0.0.1:8089/search</span> -d '{"q":"rust web engine","max_results":5}'
 
-<span class="c"># Capability listing (no fetching, instant)</span>
-curl -sS http://<span class="k">127.0.0.1:8089/doctor</span> | jq .</pre>
+<span class="c"># Replay a saved multi-step workflow with 0 model tokens</span>
+curl -sS -X POST http://<span class="k">127.0.0.1:8089/flow/run</span> -d '{"steps":[{"op":"goto","url":"https://example.com"},{"op":"extract"}]}'
+
+<span class="c"># Bridge page WebMCP tools to Claude Code / Cursor / Codex over MCP stdio</span>
+node examples/webmcp-demo/mcp_server.mjs</pre>
     </div>
 
     <div class="step">
-      <div class="h"><span class="num">3</span> Give your agent the trigger surface</div>
-      <pre><span class="c"># Installs SKILL.md so Claude Code reaches for the API proactively</span>
-<span class="c"># (download, review, then run - never blind-pipe from the network):</span>
-curl -fsSL https://<span class="k">raw.githubusercontent.com/yinnho/diting/main/skill.sh</span> -o skill.sh
-less skill.sh &amp;&amp; bash skill.sh
-
-<span class="c"># Or via the skills.sh directory:</span>
-npx skills add <span class="k">yinnho/diting</span></pre>
+      <div class="h"><span class="num">3</span> Or attach Playwright over CDP (zero Chromium download)</div>
+      <pre>import { chromium } from "playwright";
+const browser = await chromium.connectOverCDP("http://<span class="k">127.0.0.1:8089</span>");
+const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+const page = await context.newPage();
+await page.goto("https://example.com");
+console.log(await page.title());</pre>
     </div>
   </div>
 </section>
@@ -496,10 +472,9 @@ npx skills add <span class="k">yinnho/diting</span></pre>
 <footer>
   <div class="container">
     <div class="brand"><span class="dot"></span>Diting</div>
-    <p>The agent internet is taking shape. Agents need to collaborate with each other, access the world, and be accessible in turn.</p>
-    <p>Diting is the "see the world" layer — eyes and hands for every agent.</p>
-    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://x.com/diting">X</a> · <a href="/blog/en.html">Blog</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">Agent guide</a> · <a href="https://github.com/yinnho/diting/blob/main/llms-install.md">Install</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a> · <a href="https://raw.githubusercontent.com/yinnho/diting/main/skill.sh">skill.sh</a></p>
-    <p style="margin-top:18px; font-size:13px; color:#5b6f85;">© 2026 OpenCarrier · Apache-2.0 open source</p>
+    <p>Local-first, single-binary information engine for AI agents.</p>
+    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="/wpt.html">WPT Scorecard</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.15.0">v0.15.0 Release</a> · <a href="https://x.com/diting">X</a> · <a href="/blog/en.html">Blog</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a> · <a href="https://github.com/yinnho/diting/blob/main/WHY-NO-CHROMIUM.md">Why No Chromium</a></p>
+    <p style="margin-top:18px; font-size:13px; color:#5b6f85;">© 2026 OpenCarrier · Apache-2.0 Open Source</p>
   </div>
 </footer>
 
