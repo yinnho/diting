@@ -2,6 +2,8 @@
 
 mod anchors;
 mod boilerplate;
+mod chunks;
+mod citations;
 mod content;
 mod converter;
 mod dom;
@@ -20,6 +22,8 @@ mod visibility;
 mod writer;
 
 pub use boilerplate::{convert_main_content, prune_boilerplate, Pruned};
+pub use chunks::{chunk_markdown, MarkdownChunk, DEFAULT_CHUNK_MAX_CHARS};
+pub use citations::{fold_reference_links, CitedMarkdown, LinkReference};
 pub use converter::{convert, Converter};
 pub use dom::{Dom, NodeKind};
 pub use media::{parse_srcset, resource_url_attributes, SrcsetCandidate};

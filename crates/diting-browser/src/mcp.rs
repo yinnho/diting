@@ -299,6 +299,17 @@ async fn dispatch_tool(app: &Router, name: &str, args: Value) -> ToolOutcome {
             }
             finish_http(oneshot_json(app, Method::POST, "/search", Some(args)).await)
         }
+        "diting_map" => {
+            if args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                return ToolOutcome::InvalidParams("missing required string 'url'".to_string());
+            }
+            finish_http(oneshot_json(app, Method::POST, "/v1/map", Some(args)).await)
+        }
         "diting_session_create" => {
             finish_http(oneshot_json(app, Method::POST, "/session/create", Some(args)).await)
         }
@@ -555,8 +566,17 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "Target HTTP/HTTPS URL to fetch." },
-                    "format": { "type": "string", "enum": ["markdown", "text", "html"], "description": "Output format (default: markdown)." },
+                    "format": { "type": "string", "enum": ["markdown", "citations", "text", "html"], "description": "Output format (default: markdown; 'citations' folds inline links into numbered [text][1] references to cut body tokens)." },
                     "selector": { "type": "string", "description": "Optional CSS selector to scope extracted content." },
+                    "exclude_selectors": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional CSS selectors whose matching subtrees are dropped before Markdown conversion (e.g. [\".sidebar\", \".ads\"])."
+                    },
+                    "reference_links": { "type": "boolean", "description": "Fold inline Markdown links into numbered [text][1] citations and return a deduplicated 'references' array." },
+                    "chunks": { "type": "boolean", "description": "Also split returned Markdown into heading-aware RAG chunks ('chunks' array)." },
+                    "chunk_max_chars": { "type": "integer", "description": "Max characters per chunk when chunks=true (default 2000)." },
+                    "tables": { "type": "boolean", "description": "Also extract HTML <table> elements as structured JSON ('tables' array)." },
                     "render_tier": { "type": "string", "enum": ["auto", "http", "browser"], "description": "auto (default) upgrades from HTTP to V8 only if JS rendering is needed." },
                     "wait_until": { "type": "string", "enum": ["domcontentloaded", "load", "networkidle", "domstable", "done"], "description": "Explicit page readiness condition." },
                     "timeout_ms": { "type": "integer", "description": "Overall deadline budget in milliseconds." },
@@ -608,6 +628,29 @@ fn tool_definitions() -> Value {
             },
             "annotations": {
                 "title": "Meta-Search Web",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
+        },
+        {
+            "name": "diting_map",
+            "description": "Discover all URLs on a website via robots.txt, sitemap.xml, and live page link extraction (Firecrawl /v1/map compatible) with optional substring filtering.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Seed HTTP/HTTPS URL of the site to map." },
+                    "search": { "type": "string", "description": "Optional case-insensitive substring filter for discovered URLs." },
+                    "limit": { "type": "integer", "description": "Maximum URLs to return (default 500, max 5000)." },
+                    "ignoreSitemap": { "type": "boolean", "description": "Skip robots.txt / sitemap.xml discovery (default false)." },
+                    "sitemapOnly": { "type": "boolean", "description": "Only read sitemaps without fetching the seed page (default false)." },
+                    "includeSubdomains": { "type": "boolean", "description": "Include subdomains of the seed host (default false)." }
+                },
+                "required": ["url"]
+            },
+            "annotations": {
+                "title": "Map Website URLs",
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
@@ -882,7 +925,7 @@ mod tests {
             .await
             .expect("tools/list returns response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         assert!(tools.iter().any(|t| t["name"] == "diting_fetch"));
         assert!(tools.iter().any(|t| t["name"] == "diting_webmcp_list"));
         assert!(tools.iter().any(|t| t["name"] == "diting_webmcp_call"));

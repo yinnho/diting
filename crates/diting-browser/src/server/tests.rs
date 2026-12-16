@@ -115,6 +115,7 @@ mod sanitize_fetch_tests {
             capture_xhr: None,
             layout: false,
             resources: false,
+            ..Default::default()
         }
     }
 
@@ -723,6 +724,7 @@ mod media_manifest {
             capture_xhr: None,
             layout: false,
             resources: false,
+            ..Default::default()
         })
         .unwrap();
 
@@ -792,6 +794,7 @@ mod cost_knob_tests {
             capture_xhr: None,
             layout,
             resources,
+            ..Default::default()
         }
     }
 

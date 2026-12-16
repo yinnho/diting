@@ -92,6 +92,54 @@ pub struct FetchRequest {
     /// screenshot path's bill. Forces `render_tier=browser`.
     #[serde(default)]
     pub resources: bool,
+    /// Fold inline Markdown links `[text](url)` into numbered reference-style
+    /// citations `[text][1]` with a deduplicated `[1]: url` table at the
+    /// bottom (also implied by `format: "citations"`). Populates `references`.
+    #[serde(default)]
+    pub reference_links: bool,
+    /// CSS selectors whose matching subtrees are dropped before Markdown
+    /// conversion (e.g. `[".sidebar", ".ads", "nav"]`).
+    #[serde(default)]
+    pub exclude_selectors: Vec<String>,
+    /// Split the returned Markdown into heading-aware RAG chunks (`chunks`
+    /// field on the response), never breaking inside fenced code blocks.
+    #[serde(default)]
+    pub chunks: bool,
+    /// Maximum character budget per chunk when `chunks: true` (default 2000).
+    #[serde(default)]
+    pub chunk_max_chars: Option<usize>,
+    /// Extract HTML `<table>` elements into structured JSON (`tables` field).
+    #[serde(default)]
+    pub tables: bool,
+}
+
+impl Default for FetchRequest {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            format: OutputFormat::Markdown,
+            selector: None,
+            wait_secs: None,
+            wait_until: None,
+            timeout_ms: None,
+            use_proxy: false,
+            cookies: Vec::new(),
+            max_chars: default_max_chars(),
+            auto_bypass_challenge: true,
+            render_tier: RenderTier::Auto,
+            tls_fingerprint: None,
+            js_extract: None,
+            sanitize: true,
+            capture_xhr: None,
+            layout: false,
+            resources: false,
+            reference_links: false,
+            exclude_selectors: Vec::new(),
+            chunks: false,
+            chunk_max_chars: None,
+            tables: false,
+        }
+    }
 }
 
 /// Configuration for JS global extraction after page load.
@@ -137,6 +185,7 @@ fn default_true() -> bool {
 pub enum OutputFormat {
     #[default]
     Markdown,
+    Citations,
     Html,
     Text,
 }
@@ -246,6 +295,16 @@ pub struct FetchResponse {
     /// pixel dimensions when the bytes decode (PNG/JPEG/WebP/GIF sniff).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<ResourceFact>,
+    /// Deduplicated 1-based reference links when `reference_links: true` or
+    /// `format: "citations"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<crate::html_md::FetchReference>,
+    /// Heading-aware RAG chunks when `chunks: true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<crate::html_md::FetchChunk>,
+    /// Structured HTML tables when `tables: true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<crate::html_md::ExtractedTable>,
 }
 
 /// Geometry facts reported by the `layout:true` forced pass.
@@ -517,7 +576,7 @@ pub(crate) async fn fetch_handler(
 fn fetch_cache_key(req: &FetchRequest) -> String {
     use sha2::{Digest as _, Sha256};
     let raw = format!(
-        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}",
+        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}",
         req.url,
         req.format,
         req.selector,
@@ -535,6 +594,11 @@ fn fetch_cache_key(req: &FetchRequest) -> String {
         req.js_extract,
         req.wait_until,
         req.timeout_ms,
+        req.reference_links,
+        req.exclude_selectors,
+        req.chunks,
+        req.chunk_max_chars,
+        req.tables,
     );
     let digest = Sha256::digest(raw.as_bytes());
     let mut hex = String::with_capacity(64);
@@ -681,6 +745,7 @@ mod tests {
             capture_xhr: None,
             layout: false,
             resources: false,
+            ..Default::default()
         }
     }
 
@@ -689,20 +754,7 @@ mod tests {
             url: url.into(),
             title: Some("t".into()),
             content: "c".into(),
-            status: None,
-            document_language: None,
-            truncated: false,
-            captcha_event: None,
-            js_extract_result: None,
-            tier: None,
-            redirected_from: Vec::new(),
-            content_hash: None,
-            changed_since_prev: None,
-            sanitize_report: None,
-            xhr: Vec::new(),
-            media: Vec::new(),
-            layout: None,
-            resources: Vec::new(),
+            ..Default::default()
         }
     }
 

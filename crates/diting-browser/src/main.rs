@@ -29,6 +29,7 @@ mod doctor_cli;
 mod download;
 mod error;
 mod firecrawl_compat;
+mod firecrawl_routes;
 mod flow;
 mod har;
 mod host_guard;
@@ -549,6 +550,11 @@ pub(crate) fn build_core_router() -> Router {
         .route("/engines", get(engines_handler))
         .route("/download", post(download_handler))
         .route("/v1/scrape", post(firecrawl_compat::scrape_handler))
+        .route("/v1/search", post(firecrawl_routes::search_compat_handler))
+        .route("/v1/map", post(firecrawl_routes::map_compat_handler))
+        .route("/v2/scrape", post(firecrawl_compat::scrape_handler))
+        .route("/v2/search", post(firecrawl_routes::search_compat_handler))
+        .route("/v2/map", post(firecrawl_routes::map_compat_handler))
         .route("/session/create", post(session_create_handler))
         // Flow vars legitimately carry base64 images (doudian-upload's
         // images array — same payload class as /session/:id/files), so the
@@ -977,6 +983,7 @@ async fn doctor_handler(Query(params): Query<DoctorParams>) -> impl IntoResponse
             capture_xhr: None,
             layout: false,
             resources: false,
+            ..Default::default()
         };
         // do_fetch drives the real fetch pipeline (build_browser -> goto ->
         // extract) on a local runtime; spawn_blocking because it is !Send and
@@ -1031,6 +1038,11 @@ async fn doctor_handler(Query(params): Query<DoctorParams>) -> impl IntoResponse
         "/search",
         "/download",
         "/v1/scrape",
+        "/v1/search",
+        "/v1/map",
+        "/v2/scrape",
+        "/v2/search",
+        "/v2/map",
         "/session/create",
         "/session/list",
         "/import/curl",

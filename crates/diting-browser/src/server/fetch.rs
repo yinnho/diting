@@ -487,10 +487,12 @@ pub fn do_fetch_with_prefetch(
                 // application/octet-stream, so the sniff, not the mime, has
                 // the final word. Anything unextractable stays refused:
                 // bytes belong to /download.
-                if matches!(req.format, OutputFormat::Markdown | OutputFormat::Text)
-                    && (content_type.contains("pdf")
-                        || content_type.contains("wordprocessingml")
-                        || content_type == "application/octet-stream")
+                if matches!(
+                    req.format,
+                    OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
+                ) && (content_type.contains("pdf")
+                    || content_type.contains("wordprocessingml")
+                    || content_type == "application/octet-stream")
                 {
                     let total_budget_ms = req.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000);
                     let remaining = std::time::Duration::from_millis(
@@ -540,6 +542,9 @@ pub fn do_fetch_with_prefetch(
                             media: Vec::new(),
                             layout: None,
                             resources: Vec::new(),
+                            references: Vec::new(),
+                            chunks: Vec::new(),
+                            tables: Vec::new(),
                         });
                     }
                 }
@@ -627,23 +632,59 @@ pub fn do_fetch_with_prefetch(
             let content_budget = std::time::Duration::from_millis(
                 deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
             );
+            let needs_rendered_html =
+                !req.exclude_selectors.is_empty() || req.tables || req.format == OutputFormat::Html;
+            let rendered_html = if needs_rendered_html {
+                page.export_rendered_dom(&diting::diting_dom::DomExportOptions::html_document())
+                    .html
+            } else {
+                String::new()
+            };
             let rendered = match req.format {
                 OutputFormat::Html => String::new(),
-                OutputFormat::Markdown => {
-                    let md = if explicit_stage_settled {
-                        page.export_rendered_markdown(req.selector.as_deref())
+                OutputFormat::Markdown | OutputFormat::Citations => {
+                    if !req.exclude_selectors.is_empty() {
+                        let base = url::Url::parse(&page.url()).ok();
+                        if let Some(sel) = req.selector.as_deref() {
+                            let h = crate::htmlq::extract_selector_html_bounded(
+                                &rendered_html,
+                                sel,
+                                16 * 1024 * 1024,
+                            );
+                            if h.is_empty() {
+                                String::new()
+                            } else {
+                                crate::html_md::parse_html_filtered(
+                                    &h,
+                                    base.as_ref(),
+                                    &req.exclude_selectors,
+                                    false,
+                                )
+                            }
+                        } else {
+                            crate::html_md::parse_main_html_filtered(
+                                &rendered_html,
+                                base.as_ref(),
+                                &req.exclude_selectors,
+                                false,
+                            )
+                        }
                     } else {
-                        page.wait_for_rendered_markdown(req.selector.as_deref(), content_budget)
-                            .await
-                    };
-                    if md.trim().is_empty() {
-                        tracing::warn!(
-                            url = %req.url,
-                            html_bytes = page.content().len(),
-                            "browser tier: page still has no markdown after grace"
-                        );
+                        let md = if explicit_stage_settled {
+                            page.export_rendered_markdown(req.selector.as_deref())
+                        } else {
+                            page.wait_for_rendered_markdown(req.selector.as_deref(), content_budget)
+                                .await
+                        };
+                        if md.trim().is_empty() {
+                            tracing::warn!(
+                                url = %req.url,
+                                html_bytes = page.content().len(),
+                                "browser tier: page still has no markdown after grace"
+                            );
+                        }
+                        md
                     }
-                    md
                 }
                 OutputFormat::Text => {
                     let text = if explicit_stage_settled {
@@ -730,36 +771,29 @@ pub fn do_fetch_with_prefetch(
             // Content extraction, with the injection stripper on the
             // text/markdown path (raw HTML is never sanitized — the caller
             // asked for the bytes as they are).
-            let (content, sanitize_report) =
-                match req.format {
-                    OutputFormat::Html => (
-                        page.export_rendered_dom(
-                            &diting::diting_dom::DomExportOptions::html_document(),
-                        )
-                        .html,
-                        None,
-                    ),
-                    OutputFormat::Text | OutputFormat::Markdown => {
-                        let raw = rendered;
-                        if !req.sanitize {
-                            (raw, None)
+            let (content, sanitize_report) = match req.format {
+                OutputFormat::Html => (rendered_html.clone(), None),
+                OutputFormat::Text | OutputFormat::Markdown | OutputFormat::Citations => {
+                    let raw = rendered;
+                    if !req.sanitize {
+                        (raw, None)
+                    } else {
+                        // Probe while the page is still alive: text that a
+                        // human can't see (opacity 0 / sub-4px font) but
+                        // innerText happily carries.
+                        let hidden = crate::sanitize::parse_hidden_spans(
+                            &page.evaluate(crate::sanitize::HIDDEN_SPAN_PROBE),
+                        );
+                        let (clean, report) = crate::sanitize::sanitize_text(&raw, &hidden);
+                        let report = if report.is_clean() {
+                            None
                         } else {
-                            // Probe while the page is still alive: text that a
-                            // human can't see (opacity 0 / sub-4px font) but
-                            // innerText happily carries.
-                            let hidden = crate::sanitize::parse_hidden_spans(
-                                &page.evaluate(crate::sanitize::HIDDEN_SPAN_PROBE),
-                            );
-                            let (clean, report) = crate::sanitize::sanitize_text(&raw, &hidden);
-                            let report = if report.is_clean() {
-                                None
-                            } else {
-                                Some(report)
-                            };
-                            (clean, report)
-                        }
+                            Some(report)
+                        };
+                        (clean, report)
                     }
-                };
+                }
+            };
 
             // Embedded-document rescue (pdf.js viewers, PDFObject-style
             // embeds): the PDF bytes never ride the navigation response and
@@ -769,34 +803,65 @@ pub fn do_fetch_with_prefetch(
             // BEFORE max_chars truncation so the appended body rides the
             // same knob as the page's own text. Recall-only upside: the
             // scorer gates on keyword recall, not precision.
-            let (content, sanitize_report) =
-                if matches!(req.format, OutputFormat::Text | OutputFormat::Markdown) {
-                    match embedded_documents_text(&req, &mut page, started).await {
-                        Some(extra) => {
-                            let (extra_clean, extra_report) = if req.sanitize {
-                                let (clean, rep) = crate::sanitize::sanitize_text(&extra, &[]);
-                                (clean, (!rep.is_clean()).then_some(rep))
-                            } else {
-                                (extra, None)
-                            };
-                            let merged_report = match (sanitize_report, extra_report) {
-                                (Some(mut a), Some(b)) => {
-                                    a.zero_width_removed += b.zero_width_removed;
-                                    a.hidden_spans_removed += b.hidden_spans_removed;
-                                    for (k, v) in b.patterns_hit {
-                                        *a.patterns_hit.entry(k).or_insert(0) += v;
-                                    }
-                                    Some(a)
+            let (content, sanitize_report) = if matches!(
+                req.format,
+                OutputFormat::Text | OutputFormat::Markdown | OutputFormat::Citations
+            ) {
+                match embedded_documents_text(&req, &mut page, started).await {
+                    Some(extra) => {
+                        let (extra_clean, extra_report) = if req.sanitize {
+                            let (clean, rep) = crate::sanitize::sanitize_text(&extra, &[]);
+                            (clean, (!rep.is_clean()).then_some(rep))
+                        } else {
+                            (extra, None)
+                        };
+                        let merged_report = match (sanitize_report, extra_report) {
+                            (Some(mut a), Some(b)) => {
+                                a.zero_width_removed += b.zero_width_removed;
+                                a.hidden_spans_removed += b.hidden_spans_removed;
+                                for (k, v) in b.patterns_hit {
+                                    *a.patterns_hit.entry(k).or_insert(0) += v;
                                 }
-                                (a, b) => a.or(b),
-                            };
-                            (format!("{content}\n\n{extra_clean}"), merged_report)
-                        }
-                        None => (content, sanitize_report),
+                                Some(a)
+                            }
+                            (a, b) => a.or(b),
+                        };
+                        (format!("{content}\n\n{extra_clean}"), merged_report)
                     }
-                } else {
-                    (content, sanitize_report)
-                };
+                    None => (content, sanitize_report),
+                }
+            } else {
+                (content, sanitize_report)
+            };
+
+            let (content, references) = if (req.reference_links
+                || req.format == OutputFormat::Citations)
+                && matches!(req.format, OutputFormat::Markdown | OutputFormat::Citations)
+            {
+                let cited = diting_html2md::fold_reference_links(&content);
+                let refs = cited.references.into_iter().map(Into::into).collect();
+                (cited.markdown, refs)
+            } else {
+                (content, Vec::new())
+            };
+
+            let chunks = if req.chunks
+                && matches!(
+                    req.format,
+                    OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
+                ) {
+                diting_html2md::chunk_markdown(&content, req.chunk_max_chars.unwrap_or(0))
+                    .into_iter()
+                    .map(Into::into)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let tables = if req.tables {
+                crate::html_md::extract_tables_json(&rendered_html)
+            } else {
+                Vec::new()
+            };
 
             // Truncate to max_chars (0 = unlimited). Keeps huge pages from
             // blowing up a downstream LLM context window.
@@ -887,6 +952,9 @@ pub fn do_fetch_with_prefetch(
                 media,
                 layout,
                 resources,
+                references,
+                chunks,
+                tables,
             })
         })
     })

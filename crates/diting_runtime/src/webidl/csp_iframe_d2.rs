@@ -853,6 +853,8 @@ function markNonParserScripts(node) {
   });
 }
 
+const tagCache = new WeakMap();
+
 for (const [proto, meth] of [
   [globalThis.Node && Node.prototype, 'appendChild'],
   [globalThis.Node && Node.prototype, 'insertBefore'],
@@ -864,41 +866,55 @@ for (const [proto, meth] of [
     const isSingle = meth === 'appendChild' || meth === 'insertBefore';
     const wrapped = function() {
       const a0 = arguments[0];
-      if (isSingle) {
-        if (a0 && typeof a0 === 'object') {
-          const nt = a0.nodeType;
-          if (nt === 1) {
-            const ln = a0.localName || a0.tagName;
-            if (ln === 'script' || ln === 'SCRIPT') a0._ditingNonParserScript = true;
-            if (a0.firstElementChild) markNonParserScripts(a0);
-          } else if (nt === 11) {
-            markNonParserScripts(a0);
+      let nt = 0;
+      let tag = '';
+      let hasKids = false;
+      try {
+        if (isSingle) {
+          if (a0 && typeof a0 === 'object') {
+            const cachedTag = tagCache.get(a0);
+            if (cachedTag !== undefined) {
+              nt = 1;
+              tag = cachedTag;
+            } else {
+              nt = a0.nodeType;
+              if (nt === 1) {
+                tag = a0.localName || a0.tagName || '';
+                tagCache.set(a0, tag);
+              }
+            }
+            if (nt === 1) {
+              if (tag === 'script' || tag === 'SCRIPT') a0._ditingNonParserScript = true;
+              hasKids = a0.firstElementChild !== null;
+              if (hasKids) markNonParserScripts(a0);
+            } else if (nt === 11) {
+              markNonParserScripts(a0);
+            }
           }
+        } else {
+          for (let i = 0; i < arguments.length; i++) markNonParserScripts(arguments[i]);
         }
-      } else {
-        for (let i = 0; i < arguments.length; i++) markNonParserScripts(arguments[i]);
-      }
+      } catch (_) {}
       const res = orig.apply(this, arguments);
       try {
-        if (this && (this === globalThis.document || this.isConnected)) {
-          const csp = hasDocCsp();
-          if (isSingle) {
-            if (a0 && typeof a0 === 'object') {
-              const nt = a0.nodeType;
-              if (nt === 1) {
-                const ln = a0.localName || a0.tagName;
-                if (ln === 'link' || ln === 'LINK') handlePrefetchLinkEl(a0);
-                if (a0.firstElementChild) scanPrefetchSubtree(a0);
-              } else if (nt === 11) {
-                scanPrefetchSubtree(a0);
-              }
+        if (isSingle) {
+          if (nt === 1) {
+            const isLink = tag === 'link' || tag === 'LINK';
+            const csp = hasDocCsp();
+            if ((csp || isLink || hasKids) && this && (this === globalThis.document || this.isConnected)) {
+              if (isLink) handlePrefetchLinkEl(a0);
+              if (hasKids) scanPrefetchSubtree(a0);
               if (csp) scanInsertedSubtreeForCsp(a0);
             }
-          } else {
-            for (let i = 0; i < arguments.length; i++) {
-              scanPrefetchSubtree(arguments[i]);
-              if (csp) scanInsertedSubtreeForCsp(arguments[i]);
-            }
+          } else if (nt === 11 && this && (this === globalThis.document || this.isConnected)) {
+            scanPrefetchSubtree(a0);
+            if (hasDocCsp()) scanInsertedSubtreeForCsp(a0);
+          }
+        } else if (this && (this === globalThis.document || this.isConnected)) {
+          const csp = hasDocCsp();
+          for (let i = 0; i < arguments.length; i++) {
+            scanPrefetchSubtree(arguments[i]);
+            if (csp) scanInsertedSubtreeForCsp(arguments[i]);
           }
         }
       } catch (_) {}

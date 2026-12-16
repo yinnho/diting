@@ -714,6 +714,15 @@ fn is_transport_or_tls_error(msg: &str) -> bool {
 ///
 /// `proxy_url`: the `DITING_PROXY` value, applied when `use_proxy` is set or
 /// the domain is known-blocked (mirrors `build_browser` in `server/browser.rs`).
+#[derive(Default, Clone, Copy)]
+struct ExtractOpts<'a> {
+    reference_links: bool,
+    exclude_selectors: &'a [String],
+    chunks: bool,
+    chunk_max_chars: Option<usize>,
+    tables: bool,
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)] // mirrors build_browser in server/browser.rs — a params struct would split the public API
 pub async fn http_fetch(
@@ -727,7 +736,17 @@ pub async fn http_fetch(
     sanitize: bool,
 ) -> Result<Option<FetchResponse>, String> {
     match http_fetch_inner(
-        url, use_proxy, proxy_url, format, selector, cookies, max_chars, sanitize, false, true,
+        url,
+        use_proxy,
+        proxy_url,
+        format,
+        selector,
+        cookies,
+        max_chars,
+        sanitize,
+        false,
+        true,
+        ExtractOpts::default(),
     )
     .await?
     {
@@ -748,6 +767,7 @@ async fn http_fetch_inner(
     sanitize: bool,
     share_jar: bool,
     defer_for_iframes: bool,
+    extract: ExtractOpts<'_>,
 ) -> Result<Tier1Outcome, String> {
     let mut parsed = match url::Url::parse(url) {
         Ok(u) => u,
@@ -977,6 +997,7 @@ async fn http_fetch_inner(
     let document_language = extract_document_language(&html);
     // Drop <style>/<script>/<head> so they don't leak into markdown/text.
     let body_html = strip_non_content(&html);
+    let want_refs = extract.reference_links || format == OutputFormat::Citations;
     let content = match format {
         OutputFormat::Html => {
             if let Some(sel) = selector {
@@ -986,7 +1007,7 @@ async fn http_fetch_inner(
             }
         }
         OutputFormat::Text => strip_html_tags(&body_html),
-        OutputFormat::Markdown => {
+        OutputFormat::Markdown | OutputFormat::Citations => {
             if let Some(sel) = selector {
                 let doc = crate::htmlq::Html::parse_document(&html);
                 let eff_base = crate::html_md::effective_document_base(&doc, Some(&resp.url));
@@ -994,13 +1015,32 @@ async fn http_fetch_inner(
                 if h.is_empty() {
                     String::new()
                 } else {
-                    crate::html_md::parse_html_with_base(&h, eff_base.as_ref())
+                    crate::html_md::parse_html_filtered(
+                        &h,
+                        eff_base.as_ref(),
+                        extract.exclude_selectors,
+                        false,
+                    )
                 }
             } else {
-                crate::html_md::parse_main_html_with_base(&html, Some(&resp.url))
+                crate::html_md::parse_main_html_filtered(
+                    &html,
+                    Some(&resp.url),
+                    extract.exclude_selectors,
+                    false,
+                )
             }
         }
     };
+
+    let (content, references) =
+        if want_refs && matches!(format, OutputFormat::Markdown | OutputFormat::Citations) {
+            let cited = diting_html2md::fold_reference_links(&content);
+            let refs = cited.references.into_iter().map(Into::into).collect();
+            (cited.markdown, refs)
+        } else {
+            (content, Vec::new())
+        };
 
     // Safety net under the sufficiency bar: if the conversion produced
     // nothing at all, this page had no content outside script/style (or the
@@ -1042,6 +1082,24 @@ async fn http_fetch_inner(
         (clean, report)
     };
 
+    let chunks = if extract.chunks
+        && matches!(
+            format,
+            OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
+        ) {
+        diting_html2md::chunk_markdown(&content, extract.chunk_max_chars.unwrap_or(0))
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tables = if extract.tables {
+        crate::html_md::extract_tables_json(&html)
+    } else {
+        Vec::new()
+    };
+
     Ok(Tier1Outcome::Served {
         response: FetchResponse {
             url: resp.url.to_string(),
@@ -1063,6 +1121,9 @@ async fn http_fetch_inner(
             // their response fields never exist on this path.
             layout: None,
             resources: Vec::new(),
+            references,
+            chunks,
+            tables,
         },
     })
 }
@@ -1142,6 +1203,13 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
                 req.sanitize,
                 true,
                 req.render_tier != RenderTier::Http,
+                ExtractOpts {
+                    reference_links: req.reference_links,
+                    exclude_selectors: &req.exclude_selectors,
+                    chunks: req.chunks,
+                    chunk_max_chars: req.chunk_max_chars,
+                    tables: req.tables,
+                },
             ),
         )
         .await
@@ -1459,6 +1527,7 @@ mod tests {
             capture_xhr: None,
             layout: false,
             resources: false,
+            ..Default::default()
         }
     }
 
@@ -1844,6 +1913,7 @@ mod tests {
             capture_xhr: None,
             layout: false,
             resources: false,
+            ..Default::default()
         };
         let Err(err) = smart_fetch(req).await else {
             panic!("tier http must refuse the upgrade instead of serving tier browser")

@@ -12,19 +12,33 @@ use serde::{Deserialize, Serialize};
 use crate::render::smart_fetch;
 use crate::{AppError, FetchRequest, OutputFormat};
 
-/// Firecrawl `/v1/scrape` request.
+/// Firecrawl `/v1/scrape` (and `/v2/scrape`) request.
 ///
-/// Unknown fields are ignored (serde's default), so clients may keep sending
-/// the ones this face has no counterpart for — `onlyMainContent` among them:
-/// there is no main-content extractor here, so it was never more than a
-/// no-op. Narrow the extraction with `selector` instead.
+/// Unknown fields are ignored (serde's default), so existing Firecrawl SDK
+/// callers can switch to Diting by changing only the base URL.
 #[derive(Debug, Deserialize)]
 pub struct ScrapeRequest {
     pub url: String,
     #[serde(default = "default_formats")]
     pub formats: Vec<String>,
-    /// Milliseconds to wait for JS rendering.
-    #[serde(default)]
+    /// Keep only main article content (prunes nav/footer/aside/banner chrome).
+    /// Default true (matches Firecrawl).
+    #[serde(
+        default = "default_true",
+        rename = "onlyMainContent",
+        alias = "only_main_content"
+    )]
+    pub only_main_content: bool,
+    /// CSS selectors or tag names whose matching subtrees are kept (Firecrawl
+    /// `includeTags`). Used when `selector` is not explicitly set.
+    #[serde(default, rename = "includeTags", alias = "include_tags")]
+    pub include_tags: Vec<String>,
+    /// CSS selectors or tag names whose matching subtrees are stripped before
+    /// Markdown extraction (Firecrawl `excludeTags`).
+    #[serde(default, rename = "excludeTags", alias = "exclude_tags")]
+    pub exclude_tags: Vec<String>,
+    /// Milliseconds to wait for JS rendering (accepts both `waitFor` and `wait_for`).
+    #[serde(default, rename = "waitFor", alias = "wait_for")]
     pub wait_for: Option<u64>,
     /// Overall cap for the whole scrape, in milliseconds (Firecrawl defaults
     /// to 30000). A miss answers `success:false` with `metadata.status_code`
@@ -34,8 +48,7 @@ pub struct ScrapeRequest {
     /// Pre-extraction actions, executed sequentially on a single page.
     #[serde(default)]
     pub actions: Vec<ScrapeAction>,
-    /// Optional CSS selector (Firecrawl's `excludeTags`/main-content handling
-    /// is simplified to a direct selector pass-through).
+    /// Optional CSS selector narrowing extraction to matching elements.
     #[serde(default)]
     pub selector: Option<String>,
     /// TLS fingerprint override (stealth mode only): "chrome145", "firefox133", etc.
@@ -47,6 +60,10 @@ pub struct ScrapeRequest {
     /// when a `screenshot` action is present — its `fullPage` field wins.
     #[serde(default = "default_screenshot_full_page")]
     pub screenshot_full_page: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_screenshot_full_page() -> bool {
@@ -101,6 +118,9 @@ pub struct ScrapeData {
     pub html: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub links: Option<Vec<String>>,
+    /// Deduplicated 1-based reference links when `formats` includes `"citations"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references: Option<Vec<crate::html_md::FetchReference>>,
     /// Base64 data-URI PNG of the rendered page, present when a `screenshot`
     /// action or `formats: ["screenshot"]` is requested and the binary is built
     /// with the `screenshot` feature.
@@ -139,13 +159,35 @@ const SCRAPE_EVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// Validate that a scrape target or action-triggered navigation URL uses an
 /// explicit `http:` or `https:` scheme — blocks `file://`, `data:`, `javascript:`,
 /// etc. from reading local files or escaping the HTTP surface.
-fn is_http_or_https(raw: &str) -> bool {
+pub(crate) fn is_http_or_https(raw: &str) -> bool {
     url::Url::parse(raw.trim())
         .map(|u| matches!(u.scheme(), "http" | "https"))
         .unwrap_or(false)
 }
 
-/// Handle `POST /v1/scrape`.
+fn effective_selector(req: &ScrapeRequest) -> Option<String> {
+    if let Some(sel) = req
+        .selector
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(sel.to_string());
+    }
+    let joined: Vec<&str> = req
+        .include_tags
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.join(", "))
+    }
+}
+
+/// Handle `POST /v1/scrape` and `POST /v2/scrape`.
 pub async fn scrape_handler(Json(req): Json<ScrapeRequest>) -> Result<impl IntoResponse, AppError> {
     if !is_http_or_https(&req.url) {
         return Ok(scrape_failure(
@@ -168,8 +210,10 @@ pub async fn scrape_handler(Json(req): Json<ScrapeRequest>) -> Result<impl IntoR
     crate::robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;
-    let wants_html = req.formats.iter().any(|f| f == "html");
-    let wants_markdown = req.formats.iter().any(|f| f == "markdown");
+    let wants_html = req.formats.iter().any(|f| f == "html" || f == "rawHtml");
+    let wants_citations = req.formats.iter().any(|f| f == "citations");
+    let wants_markdown = wants_citations || req.formats.iter().any(|f| f == "markdown");
+    let wants_links = req.formats.iter().any(|f| f == "links");
     let wants_screenshot = req
         .actions
         .iter()
@@ -196,12 +240,22 @@ pub async fn scrape_handler(Json(req): Json<ScrapeRequest>) -> Result<impl IntoR
             &req,
             wants_html,
             wants_markdown,
+            wants_citations,
+            wants_links,
             wants_screenshot,
             deadline,
         )
         .await);
     }
-    Ok(scrape_with_fetch(&req, wants_html, wants_markdown, deadline).await)
+    Ok(scrape_with_fetch(
+        &req,
+        wants_html,
+        wants_markdown,
+        wants_citations,
+        wants_links,
+        deadline,
+    )
+    .await)
 }
 
 /// The request's overall budget: the instant it runs out and the millisecond
@@ -291,6 +345,7 @@ fn scrape_failure(
                 markdown: None,
                 html: None,
                 links: None,
+                references: None,
                 screenshot: None,
                 metadata: ScrapeMetadata {
                     title: None,
@@ -310,13 +365,21 @@ async fn scrape_with_fetch(
     req: &ScrapeRequest,
     wants_html: bool,
     wants_markdown: bool,
+    wants_citations: bool,
+    wants_links: bool,
     deadline: ScrapeDeadline,
 ) -> (StatusCode, Json<ScrapeResponse>) {
-    let format = if wants_html {
+    // Request raw HTML when the caller asked for html, links, or explicitly
+    // disabled main-content pruning (`onlyMainContent: false`).
+    let need_raw_html = wants_html || wants_links || !req.only_main_content;
+    let format = if need_raw_html {
         OutputFormat::Html
+    } else if wants_citations {
+        OutputFormat::Citations
     } else {
         OutputFormat::Markdown
     };
+    let eff_selector = effective_selector(req);
     // Fold any `wait` actions into the settle budget. Take the larger of
     // wait_for and the summed wait actions (they express the same intent —
     // don't silently drop one when the other is set). Round up to the next
@@ -335,7 +398,7 @@ async fn scrape_with_fetch(
     let fetch_req = FetchRequest {
         url: req.url.clone(),
         format: format.clone(),
-        selector: req.selector.clone(),
+        selector: eff_selector,
         wait_secs,
         wait_until: None,
         timeout_ms: deadline.map(|(_, ms)| ms),
@@ -353,48 +416,87 @@ async fn scrape_with_fetch(
         // The compat face maps no cost knobs — cheap default stays.
         layout: false,
         resources: false,
+        reference_links: wants_citations,
+        exclude_selectors: req.exclude_tags.clone(),
+        chunks: false,
+        chunk_max_chars: None,
+        tables: false,
     };
 
     match under_deadline(deadline, smart_fetch(fetch_req)).await {
         Ok(resp) => {
-            let (markdown, html) = match format {
+            let base = url::Url::parse(&resp.url).ok();
+            let (markdown, html, links, references) = match format {
                 OutputFormat::Html => {
-                    // resp.content is raw HTML. Derive markdown from it.
-                    let stripped = crate::render::strip_non_content(&resp.content);
-                    let md = if wants_markdown {
-                        Some(crate::html_md::parse_html(&stripped))
+                    let raw = &resp.content;
+                    let md_and_refs = if wants_markdown {
+                        let stripped = crate::render::strip_non_content(raw);
+                        let raw_md = if req.only_main_content {
+                            crate::html_md::parse_main_html_filtered(
+                                &stripped,
+                                base.as_ref(),
+                                &req.exclude_tags,
+                                false,
+                            )
+                        } else {
+                            crate::html_md::parse_html_filtered(
+                                &stripped,
+                                base.as_ref(),
+                                &req.exclude_tags,
+                                false,
+                            )
+                        };
+                        if wants_citations {
+                            let cited = diting_html2md::fold_reference_links(&raw_md);
+                            let refs: Vec<crate::html_md::FetchReference> =
+                                cited.references.into_iter().map(Into::into).collect();
+                            (Some(cited.markdown), (!refs.is_empty()).then_some(refs))
+                        } else {
+                            (Some(raw_md), None)
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
                     let h = if wants_html {
                         Some(resp.content.clone())
                     } else {
                         None
                     };
-                    (md, h)
+                    let l = if wants_links {
+                        Some(crate::html_md::extract_links(raw, base.as_ref()))
+                    } else {
+                        None
+                    };
+                    (md_and_refs.0, h, l, md_and_refs.1)
                 }
-                OutputFormat::Markdown => {
+                OutputFormat::Markdown | OutputFormat::Citations => {
                     let md = if wants_markdown {
                         Some(resp.content.clone())
                     } else {
                         None
                     };
-                    (md, None)
+                    let refs = if wants_citations && !resp.references.is_empty() {
+                        Some(resp.references.clone())
+                    } else {
+                        None
+                    };
+                    (md, None, None, refs)
                 }
-                OutputFormat::Text => (Some(resp.content.clone()), None),
+                OutputFormat::Text => (Some(resp.content.clone()), None, None, None),
             };
 
             let description = html.as_deref().and_then(extract_description);
             let data = ScrapeData {
                 markdown,
                 html,
-                links: None,
+                links,
+                references,
                 screenshot: None,
                 metadata: ScrapeMetadata {
                     title: resp.title.clone(),
                     source_url: resp.url.clone(),
                     description,
-                    status_code: 200,
+                    status_code: resp.status.unwrap_or(200),
                     error: None,
                 },
             };
@@ -426,6 +528,8 @@ async fn scrape_with_session(
     req: &ScrapeRequest,
     wants_html: bool,
     wants_markdown: bool,
+    wants_citations: bool,
+    wants_links: bool,
     wants_screenshot: bool,
     deadline: ScrapeDeadline,
 ) -> (StatusCode, Json<ScrapeResponse>) {
@@ -436,7 +540,7 @@ async fn scrape_with_session(
     }
     let url = req.url.clone();
     let actions = req.actions.clone();
-    let selector = req.selector.clone();
+    let selector = effective_selector(req);
     let tls_fingerprint = req.tls_fingerprint.clone();
     let wait_for_ms = req.wait_for.unwrap_or(0).min(60_000);
     let screenshot_full_page = req.screenshot_full_page;
@@ -727,9 +831,37 @@ async fn scrape_with_session(
             // Only strip+convert when markdown was requested — strip_non_content
             // allocates a lowercased copy + same-capacity output, wasted on a
             // screenshot-only or html-only request.
-            let markdown = if wants_markdown {
+            let base = url::Url::parse(&outcome.url).ok();
+            let (markdown, references) = if wants_markdown {
                 let stripped = crate::render::strip_non_content(&outcome.html);
-                Some(crate::html_md::parse_html(&stripped))
+                let raw_md = if req.only_main_content {
+                    crate::html_md::parse_main_html_filtered(
+                        &stripped,
+                        base.as_ref(),
+                        &req.exclude_tags,
+                        false,
+                    )
+                } else {
+                    crate::html_md::parse_html_filtered(
+                        &stripped,
+                        base.as_ref(),
+                        &req.exclude_tags,
+                        false,
+                    )
+                };
+                if wants_citations {
+                    let cited = diting_html2md::fold_reference_links(&raw_md);
+                    let refs: Vec<crate::html_md::FetchReference> =
+                        cited.references.into_iter().map(Into::into).collect();
+                    (Some(cited.markdown), (!refs.is_empty()).then_some(refs))
+                } else {
+                    (Some(raw_md), None)
+                }
+            } else {
+                (None, None)
+            };
+            let links = if wants_links {
+                Some(crate::html_md::extract_links(&outcome.html, base.as_ref()))
             } else {
                 None
             };
@@ -743,7 +875,8 @@ async fn scrape_with_session(
             let data = ScrapeData {
                 markdown,
                 html,
-                links: None,
+                links,
+                references,
                 screenshot,
                 metadata: ScrapeMetadata {
                     title: outcome.title,
@@ -916,7 +1049,7 @@ mod tests {
         let _ephemeral = Ephemeral::on();
         let req = hanging_request(black_hole(), 300);
         let (status, Json(resp)) =
-            scrape_with_fetch(&req, false, true, scrape_deadline(&req)).await;
+            scrape_with_fetch(&req, false, true, false, false, scrape_deadline(&req)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!resp.success, "{resp:?}");
         assert_eq!(resp.data.metadata.status_code, 504, "{resp:?}");
@@ -935,8 +1068,16 @@ mod tests {
         req.actions = vec![ScrapeAction::Wait {
             milliseconds: 30_000,
         }];
-        let (status, Json(resp)) =
-            scrape_with_session(&req, false, true, false, scrape_deadline(&req)).await;
+        let (status, Json(resp)) = scrape_with_session(
+            &req,
+            false,
+            true,
+            false,
+            false,
+            false,
+            scrape_deadline(&req),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert!(!resp.success, "{resp:?}");
         assert_eq!(resp.data.metadata.status_code, 504, "{resp:?}");
@@ -1011,6 +1152,9 @@ mod tests {
         let base_req = |timeout: Option<u32>| ScrapeRequest {
             url: "https://example.com/".to_string(),
             formats: vec!["markdown".to_string()],
+            only_main_content: true,
+            include_tags: vec![],
+            exclude_tags: vec![],
             wait_for: None,
             timeout,
             actions: vec![],

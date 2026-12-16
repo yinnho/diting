@@ -13,6 +13,9 @@ pub struct Options {
     /// Move fenced code blocks nested in lists/quotes to column 0 (drops the
     /// container prefix so line-start fence parsers can see them).
     pub hoist_fences: bool,
+    /// Fold inline `[label](url)` links into numbered reference-style citations
+    /// `[label][1]` with a deduplicated `[1]: url` table appended at the bottom.
+    pub reference_links: bool,
 }
 
 impl Default for Options {
@@ -23,6 +26,7 @@ impl Default for Options {
             preformatted_code: false,
             emit_anchors: true,
             hoist_fences: false,
+            reference_links: false,
         }
     }
 }

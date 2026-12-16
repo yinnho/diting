@@ -4,7 +4,7 @@
 //! over `crate::htmlq::Html`, keeping `parse_html` and `parse_main_html`
 //! (chrome-pruned Tier 1 extraction with 200-char / 20% fallback) intact.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::htmlq::{Element, Html, Node, Selector};
 use diting_html2md::{
@@ -12,17 +12,69 @@ use diting_html2md::{
     Pruned,
 };
 use ego_tree::{NodeId, NodeRef};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
+/// One structured HTML `<table>` extracted as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedTable {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// One deduplicated reference link produced by citation-mode Markdown (`[text][1]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReference {
+    pub id: usize,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// One heading-aware Markdown chunk for RAG / retrieval pipelines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchChunk {
+    pub index: usize,
+    pub heading_path: Vec<String>,
+    pub text: String,
+    pub char_count: usize,
+}
+
+impl From<diting_html2md::LinkReference> for FetchReference {
+    fn from(r: diting_html2md::LinkReference) -> Self {
+        Self {
+            id: r.id,
+            url: r.url,
+            title: r.title,
+        }
+    }
+}
+
+impl From<diting_html2md::MarkdownChunk> for FetchChunk {
+    fn from(c: diting_html2md::MarkdownChunk) -> Self {
+        Self {
+            index: c.index,
+            heading_path: c.heading_path,
+            text: c.text,
+            char_count: c.char_count,
+        }
+    }
+}
+
 /// Convert an HTML document (or fragment) to markdown.
+#[cfg(test)]
 pub fn parse_html(html: &str) -> String {
     parse_html_with_base(html, None)
 }
 
 /// Convert an HTML document (or fragment) to markdown, resolving relative links
 /// and media URLs against `<base href>` and `base_url` (HTML5 §4.2.3).
+#[cfg(test)]
 pub fn parse_html_with_base(html: &str, base_url: Option<&Url>) -> String {
-    parse_html_with_mode(html, false, base_url)
+    parse_html_filtered(html, base_url, &[], false)
 }
 
 /// Convert an HTML document to markdown while pruning unambiguous HTML5 /
@@ -33,23 +85,7 @@ pub fn parse_html_with_base(html: &str, base_url: Option<&Url>) -> String {
 /// never lose their content.
 #[cfg(test)]
 pub fn parse_main_html(html: &str) -> String {
-    parse_main_html_with_base(html, None)
-}
-
-/// Convert an HTML document to markdown with landmark chrome pruning and HTML5
-/// `<base href>` / `base_url` resolution.
-pub fn parse_main_html_with_base(html: &str, base_url: Option<&Url>) -> String {
-    let pruned = parse_html_with_mode(html, true, base_url);
-    let pruned_len = pruned.trim().chars().count();
-    if pruned_len >= 200 {
-        let full = parse_html_with_mode(html, false, base_url);
-        let full_len = full.trim().chars().count();
-        if full_len == 0 || pruned_len * 5 >= full_len {
-            return pruned;
-        }
-        return full;
-    }
-    parse_html_with_mode(html, false, base_url)
+    parse_main_html_filtered(html, None, &[], false)
 }
 
 /// Resolve the document's effective base URL per HTML5 §4.2.3 (first
@@ -75,7 +111,45 @@ pub(crate) fn effective_document_base(doc: &Html, fallback_base: Option<&Url>) -
     fallback_base.cloned()
 }
 
-fn parse_html_with_mode(html: &str, strip_chrome: bool, base_url: Option<&Url>) -> String {
+/// Convert an HTML document to markdown with landmark chrome pruning, optional
+/// `exclude_selectors` removal, and optional numbered-citation link folding.
+pub fn parse_main_html_filtered(
+    html: &str,
+    base_url: Option<&Url>,
+    exclude_selectors: &[String],
+    reference_links: bool,
+) -> String {
+    let pruned = parse_html_with_options(html, true, base_url, exclude_selectors, reference_links);
+    let pruned_len = pruned.trim().chars().count();
+    if pruned_len >= 200 {
+        let full =
+            parse_html_with_options(html, false, base_url, exclude_selectors, reference_links);
+        let full_len = full.trim().chars().count();
+        if full_len == 0 || pruned_len * 5 >= full_len {
+            return pruned;
+        }
+        return full;
+    }
+    parse_html_with_options(html, false, base_url, exclude_selectors, reference_links)
+}
+
+/// Convert an HTML document (or fragment) to markdown with explicit options.
+pub fn parse_html_filtered(
+    html: &str,
+    base_url: Option<&Url>,
+    exclude_selectors: &[String],
+    reference_links: bool,
+) -> String {
+    parse_html_with_options(html, false, base_url, exclude_selectors, reference_links)
+}
+
+fn parse_html_with_options(
+    html: &str,
+    strip_chrome: bool,
+    base_url: Option<&Url>,
+    exclude_selectors: &[String],
+    reference_links: bool,
+) -> String {
     let doc = Html::parse_document(html);
     let eff_base = effective_document_base(&doc, base_url);
     let resolved_urls = collect_resolved_urls(&doc, eff_base.as_ref());
@@ -87,19 +161,179 @@ fn parse_html_with_mode(html: &str, strip_chrome: bool, base_url: Option<&Url>) 
     let root = doc.tree.root().id();
     let converter = Converter::new(Options {
         hoist_fences: true,
+        reference_links,
         ..Options::default()
     });
-    let out = if strip_chrome {
-        let hidden = prune_boilerplate(&dom, root, false);
-        converter.convert(&Pruned::new(&dom, hidden), root)
+    let mut hidden: HashSet<NodeId> = if strip_chrome {
+        prune_boilerplate(&dom, root, false)
     } else {
+        HashSet::new()
+    };
+    for raw_sel in exclude_selectors {
+        let trimmed = raw_sel.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(sel) = Selector::parse(trimmed) {
+            for el in doc.select(&sel) {
+                hidden.insert(el.id());
+            }
+        }
+    }
+    let out = if hidden.is_empty() {
         converter.convert(&dom, root)
+    } else {
+        converter.convert(&Pruned::new(&dom, hidden), root)
     };
     if out.is_empty() {
         String::new()
+    } else if out.ends_with('\n') {
+        out
     } else {
         out + "\n"
     }
+}
+
+/// Extract structured JSON tables from HTML `<table>` elements (top-level tables
+/// only; skips empty layout tables with no text cells).
+pub fn extract_tables_json(html: &str) -> Vec<ExtractedTable> {
+    let doc = Html::parse_document(html);
+    let Ok(table_sel) = Selector::parse("table") else {
+        return Vec::new();
+    };
+    let Ok(tr_sel) = Selector::parse("tr") else {
+        return Vec::new();
+    };
+    let Ok(cell_sel) = Selector::parse("th, td") else {
+        return Vec::new();
+    };
+    let Ok(cap_sel) = Selector::parse("caption") else {
+        return Vec::new();
+    };
+
+    let collapse_ws =
+        |raw: &str| -> String { raw.split_whitespace().collect::<Vec<_>>().join(" ") };
+
+    let mut out = Vec::new();
+    for table in doc.select(&table_sel) {
+        // Skip nested tables so inner cells aren't double-counted.
+        if has_ancestor_tag(*table, &["table"]) {
+            continue;
+        }
+        let caption = table
+            .select(&cap_sel)
+            .find(|c| {
+                let mut cur = c.parent();
+                while let Some(p) = cur {
+                    if p.id() == table.id() {
+                        return true;
+                    }
+                    if p.value()
+                        .as_element()
+                        .is_some_and(|e| &*e.name.local == "table")
+                    {
+                        return false;
+                    }
+                    cur = p.parent();
+                }
+                false
+            })
+            .map(|c| collapse_ws(&c.text().collect::<Vec<_>>().join(" ")))
+            .filter(|s| !s.is_empty());
+
+        let mut headers: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+
+        for tr in table.select(&tr_sel) {
+            // Only rows directly belonging to this table (not a nested table).
+            let mut owner_is_this = false;
+            let mut cur = tr.parent();
+            while let Some(p) = cur {
+                if p.id() == table.id() {
+                    owner_is_this = true;
+                    break;
+                }
+                if p.value()
+                    .as_element()
+                    .is_some_and(|e| &*e.name.local == "table")
+                {
+                    break;
+                }
+                cur = p.parent();
+            }
+            if !owner_is_this {
+                continue;
+            }
+            let in_thead = has_ancestor_tag(*tr, &["thead"]);
+            let mut cells: Vec<(bool, String)> = Vec::new();
+            for cell in tr.select(&cell_sel) {
+                if cell.parent().is_none_or(|p| p.id() != tr.id()) {
+                    continue;
+                }
+                let is_th = cell.value().name() == "th";
+                let txt = collapse_ws(&cell.text().collect::<Vec<_>>().join(" "));
+                cells.push((is_th, txt));
+            }
+            if cells.is_empty() || cells.iter().all(|(_, t)| t.is_empty()) {
+                continue;
+            }
+            let all_th = cells.iter().all(|(is_th, _)| *is_th);
+            let vals: Vec<String> = cells.into_iter().map(|(_, t)| t).collect();
+            if headers.is_empty() && rows.is_empty() && (in_thead || all_th) {
+                headers = vals;
+            } else {
+                rows.push(vals);
+            }
+        }
+        if !headers.is_empty() || !rows.is_empty() {
+            out.push(ExtractedTable {
+                caption,
+                headers,
+                rows,
+            });
+        }
+    }
+    out
+}
+
+/// Extract deduplicated absolute `http://` / `https://` URLs from `<a href>`
+/// tags, resolving relative links against `<base href>` and `base_url`.
+pub fn extract_links(html: &str, base_url: Option<&Url>) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let eff_base = effective_document_base(&doc, base_url);
+    let Ok(a_sel) = Selector::parse("a[href]") else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut links: Vec<String> = Vec::new();
+    const MAX_LINKS: usize = 5_000;
+    for el in doc.select(&a_sel) {
+        if links.len() >= MAX_LINKS {
+            break;
+        }
+        let Some(raw) = el.value().attr("href").map(str::trim) else {
+            continue;
+        };
+        if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let resolved = eff_base
+            .as_ref()
+            .and_then(|b| b.join(raw).ok())
+            .or_else(|| Url::parse(raw).ok());
+        let Some(mut u) = resolved else {
+            continue;
+        };
+        if !matches!(u.scheme(), "http" | "https") {
+            continue;
+        }
+        u.set_fragment(None);
+        let s = u.to_string();
+        if seen.insert(s.clone()) {
+            links.push(s);
+        }
+    }
+    links
 }
 
 struct HtmlqDom<'a> {
@@ -509,5 +743,56 @@ mod tests {
         assert!(!md.contains("Hidden attr text"), "{md}");
         assert!(!md.contains("Closed dialog text"), "{md}");
         assert!(!md.contains("Closed popover text"), "{md}");
+    }
+
+    #[test]
+    fn filtered_markdown_drops_exclude_selectors_and_folds_citations() {
+        let html = r#"<html><body>
+            <div class="ads"><a href="https://ads.example/click">Buy now</a></div>
+            <main>
+              <p>Read <a href="/docs/start">Start</a> and <a href="/docs/start">Again</a>.</p>
+            </main>
+        </body></html>"#;
+        let base = Url::parse("https://diting.aginx.net/").unwrap();
+        let md = super::parse_html_filtered(html, Some(&base), &[".ads".to_string()], true);
+        assert!(!md.contains("Buy now"), "excluded subtree leaked: {md}");
+        assert!(md.contains("[Start][1] and [Again][1]"), "{md}");
+        assert!(
+            md.contains("[1]: https://diting.aginx.net/docs/start"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn extract_tables_and_links_work_on_structured_html() {
+        let html = r#"<html><body>
+            <table>
+              <caption>Benchmarks</caption>
+              <thead><tr><th>Engine</th><th>RAM</th></tr></thead>
+              <tbody>
+                <tr><td>Diting</td><td>87 MB</td></tr>
+                <tr><td>Chrome</td><td>520 MB</td></tr>
+              </tbody>
+            </table>
+            <a href="/a#frag">A</a>
+            <a href="/a">A dup</a>
+            <a href="javascript:void(0)">JS</a>
+            <a href="https://other.example/b">B</a>
+        </body></html>"#;
+        let tables = super::extract_tables_json(html);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].caption.as_deref(), Some("Benchmarks"));
+        assert_eq!(tables[0].headers, vec!["Engine", "RAM"]);
+        assert_eq!(
+            tables[0].rows,
+            vec![vec!["Diting", "87 MB"], vec!["Chrome", "520 MB"]]
+        );
+
+        let base = Url::parse("https://diting.aginx.net/home").unwrap();
+        let links = super::extract_links(html, Some(&base));
+        assert_eq!(
+            links,
+            vec!["https://diting.aginx.net/a", "https://other.example/b"]
+        );
     }
 }
