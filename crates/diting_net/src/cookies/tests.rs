@@ -1330,14 +1330,37 @@ fn round60_leave_secure_cookies_alone_host_only_persist_and_path_caps() {
         .iter()
         .any(|c| matches!(c.name.as_str(), "super" | "idn_super" | "inj" | "a=b")));
 
-    // 4. Oversized Path is rejected on both HTTP and JS paths.
+    // 4. Oversized Path (>1024 B) attribute is ignored per RFC 6265bis §5.6 so
+    //    the cookie falls back to the bounded default path instead of storing a
+    //    multi-KB path; CDP still rejects oversized paths outright.
     let huge_path = format!("/{}", "p".repeat(MAX_COOKIE_PATH_BYTES + 16));
     jar.set_cookie(&format!("bigp=1; Path={huge_path}"), &https_apex);
     jar.set_cookie_from_js(&format!("bigp2=1; Path={huge_path}"), &https_apex);
-    assert!(!jar
-        .get_all_cookies()
-        .iter()
-        .any(|c| c.name == "bigp" || c.name == "bigp2"));
+    for name in ["bigp", "bigp2"] {
+        let c = jar
+            .get_all_cookies()
+            .into_iter()
+            .find(|c| c.name == name)
+            .expect("cookie stored with default path when oversized Path is ignored");
+        assert_eq!(c.path, "/");
+        assert!(c.path.len() <= MAX_COOKIE_ATTR_BYTES);
+    }
+    let cdp_huge = CookieJar::new();
+    assert_eq!(
+        cdp_huge.set_cookies_from_cdp_checked(vec![CookieInfo {
+            name: "bigp_cdp".into(),
+            value: "1".into(),
+            domain: "victim.example".into(),
+            path: huge_path,
+            secure: false,
+            http_only: false,
+            same_site: "Lax".into(),
+            expires: None,
+            expires_f64: None,
+            host_only: Some(true),
+        }]),
+        0
+    );
 
     // 5. Plain-HTTP non-Secure flood across subdomains cannot evict HTTPS Secure cookie.
     for i in 0..(MAX_COOKIES_PER_DOMAIN + 40) {
@@ -1459,8 +1482,12 @@ fn round62_secure_cookie_parent_domain_tossing_prefix_and_cdp_hardening() {
     jar.delete_cookies_filtered("ok", "EXAMPLE.COM", Some("/"));
     assert!(!jar.get_all_cookies().iter().any(|c| c.name == "ok"));
 
-    // 5. cookie_header_value drops non-ASCII pair while preserving valid ASCII cookies.
-    let sanitized = cookie_header_value("bad=你好; sid=ascii_ok").expect("ASCII cookie kept");
+    // 5. cookie_header_value preserves valid obs-text non-ASCII cookie values
+    //    (RFC 9110) while dropping individual pairs containing control bytes.
+    let obs = cookie_header_value("utf8=你好; sid=ascii_ok").expect("obs-text preserved");
+    assert_eq!(obs.as_bytes(), "utf8=你好; sid=ascii_ok".as_bytes());
+    let sanitized =
+        cookie_header_value("bad=a\r\nb; sid=ascii_ok").expect("CTL pair dropped, valid kept");
     assert_eq!(sanitized.to_str().unwrap(), "sid=ascii_ok");
 }
 
@@ -1509,4 +1536,67 @@ fn test_rfc6265_flexible_expires_ctl_nameless_and_localhost_domain() {
     assert!(jar.get_cookie_header(&sub).contains("loc=shared"));
     assert!(!jar.get_cookie_header(&sub).contains("dot=only"));
     assert!(crate::site::is_same_site(&root, &sub));
+}
+
+#[test]
+fn test_rfc6265bis_size_limits_and_non_ascii_path() {
+    let jar = CookieJar::new();
+    let url = Url::parse("https://www.example.com/cookies/size/test.html").unwrap();
+    let dir_url = Url::parse("https://www.example.com/cookies/size").unwrap();
+    let other_url = Url::parse("https://www.example.com/other").unwrap();
+
+    // 1. 4096-byte name+value boundary (RFC 6265bis §5.6).
+    let max_ok = format!("{}={}", "n".repeat(2048), "v".repeat(2048));
+    jar.set_cookie(&max_ok, &url);
+    assert_eq!(jar.get_cookie_header(&url), max_ok);
+    let too_big = format!("{}={}", "n".repeat(2048), "v".repeat(2049));
+    jar.set_cookie(&too_big, &url);
+    assert_eq!(jar.get_cookie_header(&url), max_ok);
+    jar.clear();
+
+    // 2. Attribute >1024 bytes is ignored without discarding prior valid attribute.
+    let long_path = format!("/cookies/siz{}", "e".repeat(1024));
+    jar.set_cookie(&format!("p1=1; Path=/cookies/size; Path={long_path}"), &url);
+    assert_eq!(jar.get_cookie_header(&dir_url), "p1=1");
+    assert_eq!(jar.get_cookie_header(&other_url), "");
+
+    let exact_1024_path = format!("/{}", "a".repeat(1023));
+    jar.set_cookie(&format!("p3=3; Path={exact_1024_path}"), &url);
+    assert!(!jar.get_cookie_header(&url).contains("p3=3"));
+    let over_1024_path = format!("/{}", "a".repeat(1024));
+    jar.set_cookie(&format!("p4=4; Path={over_1024_path}"), &url);
+    assert!(jar.get_cookie_header(&url).contains("p4=4"));
+
+    // Domain >1024 ignored; domain ==1024 honored (and rejected for mismatch).
+    jar.set_cookie(
+        &format!("d5=5; Domain=example.com; Domain={}.com", "a".repeat(1024)),
+        &url,
+    );
+    assert!(jar.get_cookie_header(&url).contains("d5=5"));
+    jar.set_cookie(&format!("d7=7; Domain={}.com", "a".repeat(1020)), &url);
+    assert!(!jar.get_cookie_header(&url).contains("d7=7"));
+    jar.set_cookie(&format!("d8=8; Domain={}.com", "a".repeat(1021)), &url);
+    assert!(jar.get_cookie_header(&url).contains("d8=8"));
+
+    // Negative Max-Age ==1024 expires immediately; >1024 is ignored.
+    jar.set_cookie(&format!("m13=13; Max-Age=-{}", "1".repeat(1023)), &url);
+    assert!(!jar.get_cookie_header(&url).contains("m13=13"));
+    jar.set_cookie(&format!("m14=14; Max-Age=-{}", "1".repeat(1024)), &url);
+    assert!(jar.get_cookie_header(&url).contains("m14=14"));
+
+    // 3. Winning non-ASCII Path rejects cookie; losing non-ASCII Path followed by ASCII Path succeeds.
+    jar.clear();
+    jar.set_cookie("na_win=1; Path=/cookies/size; Path=/cookies/size/中", &url);
+    assert_eq!(jar.get_cookie_header(&url), "");
+    assert!(jar.get_all_cookies().is_empty());
+
+    jar.set_cookie("na_lose=1; Path=/cookies/size/中; Path=/cookies/size", &url);
+    assert_eq!(jar.get_cookie_header(&url), "na_lose=1");
+
+    // Non-ASCII value with ASCII Path is stored and serialized via cookie_header_value.
+    jar.set_cookie("na_val=中; Path=/cookies/size", &url);
+    let hdr = jar.get_cookie_header(&url);
+    assert!(hdr.contains("na_val=中"), "got {hdr}");
+    let hv = cookie_header_value(&hdr).expect("obs-text Cookie header value");
+    assert_eq!(hv.as_bytes(), hdr.as_bytes());
 }

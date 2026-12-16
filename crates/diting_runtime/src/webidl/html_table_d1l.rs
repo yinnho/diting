@@ -45,41 +45,10 @@ fn collect_children<'s>(
     out
 }
 
-fn collect_array_like<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-) -> Vec<Local<'s, v8::Object>> {
-    let mut out = Vec::new();
-    let len = get_prop(scope, obj, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    for i in 0..len {
-        if let Some(c) = obj
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn local_name(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
     get_prop(scope, el, "localName")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default()
-}
-
-fn mk_collection<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    items: &[Local<'s, v8::Object>],
-) -> Option<Local<'s, v8::Value>> {
-    let arr = v8::Array::new(scope, items.len() as i32);
-    for (i, &el) in items.iter().enumerate() {
-        arr.set_index(scope, i as u32, el.into());
-    }
-    call_global(scope, global, "__diting_mkCollection", &[arr.into()])
 }
 
 fn owner_doc_of<'s>(
@@ -101,6 +70,506 @@ fn parse_table_index(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>
     Some(i as i64)
 }
 
+const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+
+fn is_html_ns(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    get_prop(scope, el, "namespaceURI")
+        .filter(|v| v.is_string())
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == HTML_NS)
+}
+
+fn is_html_tag(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, tag: &str) -> bool {
+    is_html_ns(scope, el) && local_name(scope, el) == tag
+}
+
+fn is_html_table_section(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    is_html_ns(scope, el) && matches!(local_name(scope, el).as_str(), "thead" | "tbody" | "tfoot")
+}
+
+fn create_html_el<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'_, v8::Object>,
+    tag: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let ns_v = v8_str(scope, HTML_NS);
+    let tag_v = v8_str(scope, tag);
+    if get_prop(scope, doc, "createElementNS").is_some_and(|v| v.is_function()) {
+        call_method(scope, doc, "createElementNS", &[ns_v.into(), tag_v.into()])
+    } else {
+        call_method(scope, doc, "createElement", &[tag_v.into()])
+    }
+}
+
+fn collect_table_tbodies<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    table: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    collect_children(scope, table)
+        .into_iter()
+        .filter(|&c| is_html_tag(scope, c, "tbody"))
+        .collect()
+}
+
+fn collect_table_rows<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    table: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let children = collect_children(scope, table);
+    let mut out = Vec::new();
+    for &s in &children {
+        if is_html_tag(scope, s, "thead") {
+            out.extend(
+                collect_children(scope, s)
+                    .into_iter()
+                    .filter(|&c| is_html_tag(scope, c, "tr")),
+            );
+        }
+    }
+    for &s in &children {
+        if is_html_tag(scope, s, "tr") {
+            out.push(s);
+        } else if is_html_tag(scope, s, "tbody") {
+            out.extend(
+                collect_children(scope, s)
+                    .into_iter()
+                    .filter(|&c| is_html_tag(scope, c, "tr")),
+            );
+        }
+    }
+    for &s in &children {
+        if is_html_tag(scope, s, "tfoot") {
+            out.extend(
+                collect_children(scope, s)
+                    .into_iter()
+                    .filter(|&c| is_html_tag(scope, c, "tr")),
+            );
+        }
+    }
+    out
+}
+
+fn collect_section_rows<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sec: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    collect_children(scope, sec)
+        .into_iter()
+        .filter(|&c| is_html_tag(scope, c, "tr"))
+        .collect()
+}
+
+fn collect_row_cells<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    row: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    collect_children(scope, row)
+        .into_iter()
+        .filter(|&c| is_html_tag(scope, c, "td") || is_html_tag(scope, c, "th"))
+        .collect()
+}
+
+fn eval_live_table_items<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    owner: Local<'_, v8::Object>,
+    col_kind: i32,
+) -> Vec<Local<'s, v8::Object>> {
+    match col_kind {
+        0 => collect_table_tbodies(scope, owner),
+        1 => collect_table_rows(scope, owner),
+        2 => collect_section_rows(scope, owner),
+        3 => collect_row_cells(scope, owner),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_col_index(s: &str) -> Option<u32> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: u32 = s.parse().ok()?;
+    (idx != u32::MAX).then_some(idx)
+}
+
+fn elem_attr_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+) -> String {
+    let k = v8_str(scope, attr);
+    call_method(scope, el, "getAttribute", &[k.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
+fn find_named_item<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    items: &[Local<'s, v8::Object>],
+    name: &str,
+) -> Option<Local<'s, v8::Object>> {
+    if name.is_empty() {
+        return None;
+    }
+    for &el in items {
+        if elem_attr_str(scope, el, "id") == name {
+            return Some(el);
+        }
+        if is_html_ns(scope, el) && elem_attr_str(scope, el, "name") == name {
+            return Some(el);
+        }
+    }
+    None
+}
+
+fn supported_named_keys(
+    scope: &mut v8::PinScope<'_, '_>,
+    items: &[Local<'_, v8::Object>],
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for &el in items {
+        let id = elem_attr_str(scope, el, "id");
+        if !id.is_empty() && seen.insert(id.clone()) {
+            out.push(id);
+        }
+        if is_html_ns(scope, el) {
+            let nm = elem_attr_str(scope, el, "name");
+            if !nm.is_empty() && seen.insert(nm.clone()) {
+                out.push(nm);
+            }
+        }
+    }
+    out
+}
+
+fn get_or_create_live_table_collection<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+    col_kind: i32,
+) -> Option<Local<'s, v8::Value>> {
+    let priv_name = match col_kind {
+        0 => "diting#tbl-tbodies",
+        1 => "diting#tbl-rows",
+        2 => "diting#sec-rows",
+        _ => "diting#tr-cells",
+    };
+    let pk_name = v8_str(scope, priv_name);
+    let pk = v8::Private::for_api(scope, Some(pk_name));
+    if let Some(cached) = owner.get_private(scope, pk) {
+        if cached.is_object() {
+            return Some(cached);
+        }
+    }
+    let hc_proto = get_prop(scope, global, "HTMLCollection")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let oc =
+        get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let target = call_method(scope, oc, "create", &[hc_proto.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let handler = v8::Object::new(scope);
+    let mk_data = |sc: &mut v8::PinScope<'s, '_>, op: i32| -> Local<'s, v8::Value> {
+        let a = v8::Array::new(sc, 3);
+        let op_v = v8::Integer::new(sc, op);
+        let ck_v = v8::Integer::new(sc, col_kind);
+        a.set_index(sc, 0, op_v.into());
+        a.set_index(sc, 1, owner.into());
+        a.set_index(sc, 2, ck_v.into());
+        a.into()
+    };
+    for (tname, arity, op) in [
+        ("get", 3, 100),
+        ("has", 2, 101),
+        ("ownKeys", 1, 102),
+        ("getOwnPropertyDescriptor", 2, 103),
+    ] {
+        let d = mk_data(scope, op);
+        let f = mk_fn(scope, cb_table_method, tname, arity, d);
+        set_prop(scope, handler, tname, f.into());
+    }
+    let proxy = v8::Proxy::new(scope, target, handler)?;
+    let proxy_v: Local<v8::Value> = proxy.into();
+    let _ = owner.set_private(scope, pk, proxy_v);
+    Some(proxy_v)
+}
+
+fn handle_live_table_col_op(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    args: &FunctionCallbackArguments,
+    rv: &mut ReturnValue<v8::Value>,
+    cfg: Local<'_, v8::Array>,
+) {
+    let op = cfg
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let Some(owner) = cfg
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let col_kind = cfg
+        .get_index(scope, 2)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let items = eval_live_table_items(scope, owner, col_kind);
+    let reflect =
+        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+
+    match op {
+        // 100: Proxy get(target, key, receiver)
+        100 => {
+            let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+                return;
+            };
+            let k = args.get(1);
+            let recv = args.get(2);
+            let sym_iter = v8::Symbol::get_iterator(scope);
+            if k.strict_equals(sym_iter.into()) {
+                let d = v8::Array::new(scope, 3);
+                let op_v = v8::Integer::new(scope, 106);
+                let ck_v = v8::Integer::new(scope, col_kind);
+                d.set_index(scope, 0, op_v.into());
+                d.set_index(scope, 1, owner.into());
+                d.set_index(scope, 2, ck_v.into());
+                let f = mk_fn(scope, cb_table_method, "values", 0, d.into());
+                rv.set(f.into());
+                return;
+            }
+            if k.is_string() {
+                let ks = k.to_rust_string_lossy(scope);
+                if ks == "length" {
+                    rv.set(v8::Integer::new_from_unsigned(scope, items.len() as u32).into());
+                    return;
+                }
+                if ks == "item" {
+                    let d = v8::Array::new(scope, 3);
+                    let op_v = v8::Integer::new(scope, 104);
+                    let ck_v = v8::Integer::new(scope, col_kind);
+                    d.set_index(scope, 0, op_v.into());
+                    d.set_index(scope, 1, owner.into());
+                    d.set_index(scope, 2, ck_v.into());
+                    let f = mk_fn(scope, cb_table_method, "item", 1, d.into());
+                    rv.set(f.into());
+                    return;
+                }
+                if ks == "namedItem" {
+                    let d = v8::Array::new(scope, 3);
+                    let op_v = v8::Integer::new(scope, 105);
+                    let ck_v = v8::Integer::new(scope, col_kind);
+                    d.set_index(scope, 0, op_v.into());
+                    d.set_index(scope, 1, owner.into());
+                    d.set_index(scope, 2, ck_v.into());
+                    let f = mk_fn(scope, cb_table_method, "namedItem", 1, d.into());
+                    rv.set(f.into());
+                    return;
+                }
+                if let Some(idx) = parse_col_index(&ks) {
+                    let val: Local<v8::Value> = items
+                        .get(idx as usize)
+                        .copied()
+                        .map(Into::into)
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    rv.set(val);
+                    return;
+                }
+                if !target.has(scope, k).unwrap_or(false) {
+                    if let Some(hit) = find_named_item(scope, &items, &ks) {
+                        rv.set(hit.into());
+                        return;
+                    }
+                }
+            }
+            if let Some(rf) = reflect {
+                let r = if recv.is_undefined() {
+                    target.into()
+                } else {
+                    recv
+                };
+                if let Some(v) = call_method(scope, rf, "get", &[target.into(), k, r]) {
+                    rv.set(v);
+                }
+            }
+        }
+        // 101: Proxy has(target, key)
+        101 => {
+            let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+                return;
+            };
+            let k = args.get(1);
+            if k.is_string() {
+                let ks = k.to_rust_string_lossy(scope);
+                if let Some(idx) = parse_col_index(&ks) {
+                    rv.set(v8::Boolean::new(scope, (idx as usize) < items.len()).into());
+                    return;
+                }
+                if target.has(scope, k).unwrap_or(false) {
+                    rv.set(v8::Boolean::new(scope, true).into());
+                    return;
+                }
+                let found = find_named_item(scope, &items, &ks).is_some();
+                rv.set(v8::Boolean::new(scope, found).into());
+                return;
+            }
+            if let Some(rf) = reflect {
+                if let Some(v) = call_method(scope, rf, "has", &[target.into(), k]) {
+                    rv.set(v);
+                }
+            }
+        }
+        // 102: Proxy ownKeys(target)
+        102 => {
+            let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+                return;
+            };
+            let out = v8::Array::new(scope, 0);
+            let mut n = 0u32;
+            for i in 0..items.len() {
+                let is = v8_str(scope, &i.to_string());
+                out.set_index(scope, n, is.into());
+                n += 1;
+            }
+            for nm in supported_named_keys(scope, &items) {
+                let ns = v8_str(scope, &nm);
+                out.set_index(scope, n, ns.into());
+                n += 1;
+            }
+            if let Some(rf) = reflect {
+                if let Some(own) = call_method(scope, rf, "ownKeys", &[target.into()])
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    for i in 0..own.length() {
+                        if let Some(k) = own.get_index(scope, i) {
+                            out.set_index(scope, n, k);
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            rv.set(out.into());
+        }
+        // 103: Proxy getOwnPropertyDescriptor(target, key)
+        103 => {
+            let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
+                return;
+            };
+            let k = args.get(1);
+            if k.is_string() {
+                let ks = k.to_rust_string_lossy(scope);
+                fn mk_desc<'s>(
+                    sc: &mut v8::PinScope<'s, '_>,
+                    val: Local<'_, v8::Value>,
+                    enumerable: bool,
+                ) -> Local<'s, v8::Value> {
+                    let d = v8::Object::new(sc);
+                    let f = v8::Boolean::new(sc, false);
+                    let t = v8::Boolean::new(sc, true);
+                    let e = v8::Boolean::new(sc, enumerable);
+                    set_prop(sc, d, "value", val);
+                    set_prop(sc, d, "writable", f.into());
+                    set_prop(sc, d, "enumerable", e.into());
+                    set_prop(sc, d, "configurable", t.into());
+                    d.into()
+                }
+                if let Some(idx) = parse_col_index(&ks) {
+                    if let Some(&el) = items.get(idx as usize) {
+                        let d = mk_desc(scope, el.into(), true);
+                        rv.set(d);
+                    } else {
+                        rv.set(v8::undefined(scope).into());
+                    }
+                    return;
+                }
+                if let Some(rf) = reflect {
+                    if let Some(own) =
+                        call_method(scope, rf, "getOwnPropertyDescriptor", &[target.into(), k])
+                    {
+                        if !own.is_undefined() {
+                            rv.set(own);
+                            return;
+                        }
+                    }
+                }
+                if let Some(hit) = find_named_item(scope, &items, &ks) {
+                    let d = mk_desc(scope, hit.into(), false);
+                    rv.set(d);
+                    return;
+                }
+                rv.set(v8::undefined(scope).into());
+                return;
+            }
+            if let Some(rf) = reflect {
+                if let Some(v) =
+                    call_method(scope, rf, "getOwnPropertyDescriptor", &[target.into(), k])
+                {
+                    rv.set(v);
+                }
+            }
+        }
+        // 104: item(index)
+        104 => {
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'item' on 'HTMLCollection': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(idx) = args.get(0).uint32_value(scope) else {
+                return;
+            };
+            let val: Local<v8::Value> = items
+                .get(idx as usize)
+                .copied()
+                .map(Into::into)
+                .unwrap_or_else(|| v8::null(scope).into());
+            rv.set(val);
+        }
+        // 105: namedItem(name)
+        105 => {
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'namedItem' on 'HTMLCollection': 1 argument required, but only 0 present.",
+                );
+                return;
+            }
+            let Some(ns) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let name = ns.to_rust_string_lossy(scope);
+            let val: Local<v8::Value> = find_named_item(scope, &items, &name)
+                .map(Into::into)
+                .unwrap_or_else(|| v8::null(scope).into());
+            rv.set(val);
+        }
+        // 106: [Symbol.iterator]()
+        106 => {
+            let arr = v8::Array::new(scope, items.len() as i32);
+            for (i, &el) in items.iter().enumerate() {
+                arr.set_index(scope, i as u32, el.into());
+            }
+            let sym = v8::Symbol::get_iterator(scope);
+            if let Some(iter_fn) = arr
+                .get(scope, sym.into())
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                if let Some(it) = iter_fn.call(scope, arr.into(), &[]) {
+                    rv.set(it);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn insert_table_row<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -108,10 +577,11 @@ fn insert_table_row<'s>(
     is_table: bool,
     idx_val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let rows_obj = get_prop(scope, el, "rows").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let rows = rows_obj
-        .map(|o| collect_array_like(scope, o))
-        .unwrap_or_default();
+    let rows = if is_table {
+        collect_table_rows(scope, el)
+    } else {
+        collect_section_rows(scope, el)
+    };
     let index = parse_table_index(scope, idx_val)?;
     let owner = if is_table {
         "HTMLTableElement"
@@ -126,37 +596,40 @@ fn insert_table_row<'s>(
         return None;
     }
     let doc = owner_doc_of(scope, global, el)?;
-    let tr_tag = v8_str(scope, "tr");
-    let tr = call_method(scope, doc, "createElement", &[tr_tag.into()])?;
-    if index == -1 || index == rows.len() as i64 {
-        if is_table {
-            let mut body: Option<Local<v8::Object>> = None;
-            for c in collect_children(scope, el) {
-                if local_name(scope, c) == "tbody" {
-                    body = Some(c);
-                }
-            }
-            let target_body = match body {
+    let tr = create_html_el(scope, doc, "tr")?;
+    if is_table {
+        if rows.is_empty() {
+            let last_tbody = collect_table_tbodies(scope, el).pop();
+            let target_body = match last_tbody {
                 Some(b) => b,
                 None => {
-                    let tb_tag = v8_str(scope, "tbody");
-                    let b = call_method(scope, doc, "createElement", &[tb_tag.into()])
+                    let b = create_html_el(scope, doc, "tbody")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
                     let _ = call_method(scope, el, "appendChild", &[b.into()]);
                     b
                 }
             };
             let _ = call_method(scope, target_body, "appendChild", &[tr]);
+        } else if index == -1 || index == rows.len() as i64 {
+            let last = *rows.last().unwrap();
+            if let Some(p) = get_prop(scope, last, "parentNode")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, p, "appendChild", &[tr]);
+            }
         } else {
-            let _ = call_method(scope, el, "appendChild", &[tr]);
+            let r = rows[index as usize];
+            if let Some(p) =
+                get_prop(scope, r, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, p, "insertBefore", &[tr, r.into()]);
+            }
         }
+    } else if index == -1 || index == rows.len() as i64 {
+        let _ = call_method(scope, el, "appendChild", &[tr]);
     } else {
         let r = rows[index as usize];
-        if let Some(p) =
-            get_prop(scope, r, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let _ = call_method(scope, p, "insertBefore", &[tr, r.into()]);
-        }
+        let _ = call_method(scope, el, "insertBefore", &[tr, r.into()]);
     }
     Some(tr)
 }
@@ -186,23 +659,25 @@ fn delete_table_row(
         return;
     };
     let index = i32_idx as i64;
-    let rows_obj = get_prop(scope, el, "rows").and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let rows = rows_obj
-        .map(|o| collect_array_like(scope, o))
-        .unwrap_or_default();
-    let row = if index == -1 {
-        rows.last().copied()
-    } else if index >= 0 && (index as usize) < rows.len() {
-        Some(rows[index as usize])
+    let rows = if is_table {
+        collect_table_rows(scope, el)
     } else {
-        None
+        collect_section_rows(scope, el)
     };
-    let Some(r) = row else {
+    if index < -1 || index >= rows.len() as i64 {
         let msg = format!(
             "Failed to execute 'deleteRow' on '{owner}': The index provided ({index}) is out of range."
         );
         throw_dom_exception(scope, &msg, "IndexSizeError");
         return;
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let r = if index == -1 {
+        *rows.last().unwrap()
+    } else {
+        rows[index as usize]
     };
     let _ = call_method(scope, r, "remove", &[]);
 }
@@ -225,69 +700,28 @@ unsafe extern "C" fn cb_table_get(info: *const FunctionCallbackInfo) {
                 _ => "tfoot",
             };
             for c in collect_children(scope, this) {
-                if local_name(scope, c) == want {
+                if is_html_tag(scope, c, want) {
                     rv.set(c.into());
                     return;
                 }
             }
             rv.set_null();
         }
-        // 3: tBodies
+        // 3: tBodies (live HTMLCollection)
         3 => {
-            let items: Vec<_> = collect_children(scope, this)
-                .into_iter()
-                .filter(|&c| local_name(scope, c) == "tbody")
-                .collect();
-            if let Some(col) = mk_collection(scope, global, &items) {
+            if let Some(col) = get_or_create_live_table_collection(scope, global, this, 0) {
                 rv.set(col);
             }
         }
-        // 4: HTMLTableElement.rows (HTML §4.9.1.1: thead trs, then direct trs &
-        // tbody trs in tree order, then tfoot trs — strictly filtering `tr`).
+        // 4: HTMLTableElement.rows (live HTMLCollection)
         4 => {
-            let children = collect_children(scope, this);
-            let mut out = Vec::new();
-            for &s in &children {
-                if local_name(scope, s) == "thead" {
-                    out.extend(
-                        collect_children(scope, s)
-                            .into_iter()
-                            .filter(|&c| local_name(scope, c) == "tr"),
-                    );
-                }
-            }
-            for &s in &children {
-                let ln = local_name(scope, s);
-                if ln == "tr" {
-                    out.push(s);
-                } else if ln == "tbody" {
-                    out.extend(
-                        collect_children(scope, s)
-                            .into_iter()
-                            .filter(|&c| local_name(scope, c) == "tr"),
-                    );
-                }
-            }
-            for &s in &children {
-                if local_name(scope, s) == "tfoot" {
-                    out.extend(
-                        collect_children(scope, s)
-                            .into_iter()
-                            .filter(|&c| local_name(scope, c) == "tr"),
-                    );
-                }
-            }
-            if let Some(col) = mk_collection(scope, global, &out) {
+            if let Some(col) = get_or_create_live_table_collection(scope, global, this, 1) {
                 rv.set(col);
             }
         }
-        // 5: HTMLTableSectionElement.rows
+        // 5: HTMLTableSectionElement.rows (live HTMLCollection)
         5 => {
-            let items: Vec<_> = collect_children(scope, this)
-                .into_iter()
-                .filter(|&c| local_name(scope, c) == "tr")
-                .collect();
-            if let Some(col) = mk_collection(scope, global, &items) {
+            if let Some(col) = get_or_create_live_table_collection(scope, global, this, 2) {
                 rv.set(col);
             }
         }
@@ -307,7 +741,7 @@ unsafe extern "C" fn cb_table_set(info: *const FunctionCallbackInfo) {
     match kind {
         // 0: caption
         0 => {
-            if !v.is_null() && !vo.is_some_and(|o| local_name(scope, o) == "caption") {
+            if !v.is_null_or_undefined() && !vo.is_some_and(|o| is_html_tag(scope, o, "caption")) {
                 throw_type_error(
                     scope,
                     "Failed to set the 'caption' property on 'HTMLTableElement': The provided value is not of type 'HTMLTableCaptionElement'.",
@@ -327,13 +761,22 @@ unsafe extern "C" fn cb_table_set(info: *const FunctionCallbackInfo) {
         }
         // 1: tHead
         1 => {
-            if !v.is_null() && !vo.is_some_and(|o| local_name(scope, o) == "thead") {
-                throw_dom_exception(
-                    scope,
-                    "Failed to set the 'tHead' property on 'HTMLTableElement': Not a thead element.",
-                    "HierarchyRequestError",
-                );
-                return;
+            if !v.is_null_or_undefined() {
+                if !vo.is_some_and(|o| is_html_table_section(scope, o)) {
+                    throw_type_error(
+                        scope,
+                        "Failed to set the 'tHead' property on 'HTMLTableElement': The provided value is not of type 'HTMLTableSectionElement'.",
+                    );
+                    return;
+                }
+                if !vo.is_some_and(|o| is_html_tag(scope, o, "thead")) {
+                    throw_dom_exception(
+                        scope,
+                        "Failed to set the 'tHead' property on 'HTMLTableElement': Not a thead element.",
+                        "HierarchyRequestError",
+                    );
+                    return;
+                }
             }
             if let Some(old) =
                 get_prop(scope, this, "tHead").and_then(|o| Local::<v8::Object>::try_from(o).ok())
@@ -344,8 +787,7 @@ unsafe extern "C" fn cb_table_set(info: *const FunctionCallbackInfo) {
                 let ref_el = collect_children(scope, this)
                     .into_iter()
                     .find(|&c| {
-                        let n = local_name(scope, c);
-                        n != "caption" && n != "colgroup"
+                        !is_html_tag(scope, c, "caption") && !is_html_tag(scope, c, "colgroup")
                     })
                     .map(Into::into)
                     .unwrap_or_else(|| v8::null(scope).into());
@@ -354,13 +796,22 @@ unsafe extern "C" fn cb_table_set(info: *const FunctionCallbackInfo) {
         }
         // 2: tFoot
         2 => {
-            if !v.is_null() && !vo.is_some_and(|o| local_name(scope, o) == "tfoot") {
-                throw_dom_exception(
-                    scope,
-                    "Failed to set the 'tFoot' property on 'HTMLTableElement': Not a tfoot element.",
-                    "HierarchyRequestError",
-                );
-                return;
+            if !v.is_null_or_undefined() {
+                if !vo.is_some_and(|o| is_html_table_section(scope, o)) {
+                    throw_type_error(
+                        scope,
+                        "Failed to set the 'tFoot' property on 'HTMLTableElement': The provided value is not of type 'HTMLTableSectionElement'.",
+                    );
+                    return;
+                }
+                if !vo.is_some_and(|o| is_html_tag(scope, o, "tfoot")) {
+                    throw_dom_exception(
+                        scope,
+                        "Failed to set the 'tFoot' property on 'HTMLTableElement': Not a tfoot element.",
+                        "HierarchyRequestError",
+                    );
+                    return;
+                }
             }
             if let Some(old) =
                 get_prop(scope, this, "tFoot").and_then(|o| Local::<v8::Object>::try_from(o).ok())
@@ -381,8 +832,12 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
+    if let Ok(cfg) = Local::<v8::Array>::try_from(args.data()) {
+        handle_live_table_col_op(scope, global, &args, &mut rv, cfg);
+        return;
+    }
+    let kind = args.data().int32_value(scope).unwrap_or(0);
     let this = args.this();
     match kind {
         // 0: createTHead
@@ -392,13 +847,11 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             if let Some(doc) = owner_doc_of(scope, global, this) {
-                let tag = v8_str(scope, "thead");
-                if let Some(created) = call_method(scope, doc, "createElement", &[tag.into()]) {
+                if let Some(created) = create_html_el(scope, doc, "thead") {
                     let ref_el = collect_children(scope, this)
                         .into_iter()
                         .find(|&c| {
-                            let n = local_name(scope, c);
-                            n != "caption" && n != "colgroup"
+                            !is_html_tag(scope, c, "caption") && !is_html_tag(scope, c, "colgroup")
                         })
                         .map(Into::into)
                         .unwrap_or_else(|| v8::null(scope).into());
@@ -422,8 +875,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             if let Some(doc) = owner_doc_of(scope, global, this) {
-                let tag = v8_str(scope, "tfoot");
-                if let Some(created) = call_method(scope, doc, "createElement", &[tag.into()]) {
+                if let Some(created) = create_html_el(scope, doc, "tfoot") {
                     let _ = call_method(scope, this, "appendChild", &[created]);
                     rv.set(created);
                 }
@@ -440,9 +892,14 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
         // 4: createTBody
         4 => {
             if let Some(doc) = owner_doc_of(scope, global, this) {
-                let tag = v8_str(scope, "tbody");
-                if let Some(created) = call_method(scope, doc, "createElement", &[tag.into()]) {
-                    let _ = call_method(scope, this, "appendChild", &[created]);
+                if let Some(created) = create_html_el(scope, doc, "tbody") {
+                    if let Some(last_tb) = collect_table_tbodies(scope, this).pop() {
+                        let ref_node = get_prop(scope, last_tb, "nextSibling")
+                            .unwrap_or_else(|| v8::null(scope).into());
+                        let _ = call_method(scope, this, "insertBefore", &[created, ref_node]);
+                    } else {
+                        let _ = call_method(scope, this, "appendChild", &[created]);
+                    }
                     rv.set(created);
                 }
             }
@@ -454,8 +911,7 @@ unsafe extern "C" fn cb_table_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             if let Some(doc) = owner_doc_of(scope, global, this) {
-                let tag = v8_str(scope, "caption");
-                if let Some(created) = call_method(scope, doc, "createElement", &[tag.into()]) {
+                if let Some(created) = create_html_el(scope, doc, "caption") {
                     let first = get_prop(scope, this, "firstChild")
                         .unwrap_or_else(|| v8::null(scope).into());
                     let _ = call_method(scope, this, "insertBefore", &[created, first]);
@@ -501,36 +957,34 @@ unsafe extern "C" fn cb_row_get(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     match kind {
-        // 0: HTMLTableRowElement.cells
+        // 0: HTMLTableRowElement.cells (live HTMLCollection)
         0 => {
-            let items: Vec<_> = collect_children(scope, this)
-                .into_iter()
-                .filter(|&c| {
-                    let n = local_name(scope, c);
-                    n == "td" || n == "th"
-                })
-                .collect();
-            if let Some(col) = mk_collection(scope, global, &items) {
+            if let Some(col) = get_or_create_live_table_collection(scope, global, this, 3) {
                 rv.set(col);
             }
         }
         // 1: HTMLTableRowElement.rowIndex
         1 => {
-            let table = if get_prop(scope, this, "closest").is_some_and(|v| v.is_function()) {
-                let ts = v8_str(scope, "table");
-                call_method(scope, this, "closest", &[ts.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            } else {
-                None
-            };
-            let Some(tbl) = table else {
+            let Some(p) = get_prop(scope, this, "parentNode")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
                 rv.set(v8::Integer::new(scope, -1).into());
                 return;
             };
-            let rows = get_prop(scope, tbl, "rows")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .map(|o| collect_array_like(scope, o))
-                .unwrap_or_default();
+            let tbl = if is_html_tag(scope, p, "table") {
+                Some(p)
+            } else if is_html_table_section(scope, p) {
+                get_prop(scope, p, "parentNode")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .filter(|&gp| is_html_tag(scope, gp, "table"))
+            } else {
+                None
+            };
+            let Some(tbl) = tbl else {
+                rv.set(v8::Integer::new(scope, -1).into());
+                return;
+            };
+            let rows = collect_table_rows(scope, tbl);
             let pos = rows
                 .iter()
                 .position(|r| r.strict_equals(this.into()))
@@ -546,15 +1000,15 @@ unsafe extern "C" fn cb_row_get(info: *const FunctionCallbackInfo) {
                 rv.set(v8::Integer::new(scope, -1).into());
                 return;
             };
-            if get_prop(scope, p, "children").is_none_or(|v| v.is_null_or_undefined()) {
+            let rows = if is_html_tag(scope, p, "table") {
+                collect_table_rows(scope, p)
+            } else if is_html_table_section(scope, p) {
+                collect_section_rows(scope, p)
+            } else {
                 rv.set(v8::Integer::new(scope, -1).into());
                 return;
-            }
-            let trs: Vec<_> = collect_children(scope, p)
-                .into_iter()
-                .filter(|&c| local_name(scope, c) == "tr")
-                .collect();
-            let pos = trs
+            };
+            let pos = rows
                 .iter()
                 .position(|r| r.strict_equals(this.into()))
                 .map(|p| p as i32)
@@ -563,15 +1017,17 @@ unsafe extern "C" fn cb_row_get(info: *const FunctionCallbackInfo) {
         }
         // 3: HTMLTableCellElement.cellIndex
         3 => {
-            let Some(cells_obj) = get_prop(scope, this, "parentNode")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|p| get_prop(scope, p, "cells"))
+            let Some(p) = get_prop(scope, this, "parentNode")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             else {
                 rv.set(v8::Integer::new(scope, -1).into());
                 return;
             };
-            let cells = collect_array_like(scope, cells_obj);
+            if !is_html_tag(scope, p, "tr") {
+                rv.set(v8::Integer::new(scope, -1).into());
+                return;
+            }
+            let cells = collect_row_cells(scope, p);
             let pos = cells
                 .iter()
                 .position(|c| c.strict_equals(this.into()))
@@ -610,10 +1066,7 @@ unsafe extern "C" fn cb_row_method(info: *const FunctionCallbackInfo) {
         };
         idx
     };
-    let cells = get_prop(scope, this, "cells")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| collect_array_like(scope, o))
-        .unwrap_or_default();
+    let cells = collect_row_cells(scope, this);
     match kind {
         // 0: insertCell
         0 => {
@@ -625,8 +1078,7 @@ unsafe extern "C" fn cb_row_method(info: *const FunctionCallbackInfo) {
                 return;
             }
             if let Some(doc) = owner_doc_of(scope, global, this) {
-                let td = v8_str(scope, "td");
-                if let Some(cell) = call_method(scope, doc, "createElement", &[td.into()]) {
+                if let Some(cell) = create_html_el(scope, doc, "td") {
                     if index == -1 || index == cells.len() as i64 {
                         let _ = call_method(scope, this, "appendChild", &[cell]);
                     } else {
@@ -643,19 +1095,20 @@ unsafe extern "C" fn cb_row_method(info: *const FunctionCallbackInfo) {
         }
         // 1: deleteCell
         1 => {
-            let cell = if index == -1 {
-                cells.last().copied()
-            } else if index >= 0 && (index as usize) < cells.len() {
-                Some(cells[index as usize])
-            } else {
-                None
-            };
-            let Some(c) = cell else {
+            if index < -1 || index >= cells.len() as i64 {
                 let msg = format!(
                     "Failed to execute 'deleteCell' on 'HTMLTableRowElement': The index provided ({index}) is out of range."
                 );
                 throw_dom_exception(scope, &msg, "IndexSizeError");
                 return;
+            }
+            if cells.is_empty() {
+                return;
+            }
+            let c = if index == -1 {
+                *cells.last().unwrap()
+            } else {
+                cells[index as usize]
             };
             let _ = call_method(scope, c, "remove", &[]);
         }

@@ -4,10 +4,12 @@ use url::Url;
 
 mod parse;
 pub(crate) use parse::parse_http_date;
+#[cfg(test)]
+use parse::MAX_COOKIE_ATTR_BYTES;
 use parse::{
     cookie_prefix_ok, domain_matches, has_cookie_ctl, is_trustworthy_origin,
-    nameless_prefix_forbidden, normalize_same_site, parse_max_age_expires, path_matches,
-    resolve_cookie_domain,
+    nameless_prefix_forbidden, normalize_same_site, parse_cookie_attrs, path_matches,
+    resolve_cookie_domain, trim_cookie_ows, ParsedCookieAttrs,
 };
 pub use parse::{default_cookie_path, http_date};
 
@@ -30,14 +32,15 @@ pub fn is_trustworthy_cookie_url(url: &Url) -> bool {
 }
 
 /// Sanitize a serialized `Cookie:` header string into a valid HTTP `HeaderValue`,
-/// dropping only individual non-ASCII pairs (e.g. UTF-8 `document.cookie` values)
-/// instead of failing the entire request or dropping valid ASCII session cookies.
+/// permitting RFC 9110 `obs-text` (non-ASCII UTF-8 cookie values) while dropping
+/// any individual pair containing forbidden control bytes so valid session
+/// cookies are preserved.
 pub fn cookie_header_value(raw: &str) -> Option<diting_wire::header::HeaderValue> {
     if raw.is_empty() {
         return None;
     }
-    if raw.is_ascii() {
-        if let Ok(val) = diting_wire::header::HeaderValue::from_str(raw) {
+    if !has_cookie_ctl(raw) {
+        if let Ok(val) = diting_wire::header::HeaderValue::from_bytes(raw.as_bytes()) {
             return Some(val);
         }
     }
@@ -45,15 +48,15 @@ pub fn cookie_header_value(raw: &str) -> Option<diting_wire::header::HeaderValue
         .split("; ")
         .filter(|pair| {
             !pair.is_empty()
-                && pair.is_ascii()
-                && diting_wire::header::HeaderValue::from_str(pair).is_ok()
+                && !has_cookie_ctl(pair)
+                && diting_wire::header::HeaderValue::from_bytes(pair.as_bytes()).is_ok()
         })
         .collect::<Vec<_>>()
         .join("; ");
     if filtered.is_empty() {
         None
     } else {
-        diting_wire::header::HeaderValue::from_str(&filtered).ok()
+        diting_wire::header::HeaderValue::from_bytes(filtered.as_bytes()).ok()
     }
 }
 
@@ -63,10 +66,6 @@ fn format_cookie_pair(entry: &CookieEntry) -> String {
     } else {
         format!("{}={}", entry.name, entry.value)
     }
-}
-
-fn trim_cookie_ows(s: &str) -> &str {
-    s.trim_matches(|c| c == ' ' || c == '\t')
 }
 
 fn join_bounded_cookie_header(matching: Vec<&CookieEntry>) -> String {
@@ -98,10 +97,9 @@ fn join_bounded_cookie_header(matching: Vec<&CookieEntry>) -> String {
 const DEFAULT_SAME_SITE: &str = "Lax";
 /// RFC 6265bis / Chromium 104+ maximum cookie lifetime: 400 days in seconds.
 pub const MAX_COOKIE_LIFETIME_SECS: u64 = 400 * 86_400;
-/// Practical byte cap for a single cookie's `name + value` (prevents multi-MB
-/// cookie-jar OOM bombs while keeping headroom above Chromium's 4096 B limit
-/// for real-world SSO tokens).
-const MAX_COOKIE_PAIR_BYTES: usize = 16 * 1024;
+/// RFC 6265bis §5.6 / Chromium maximum byte length for a single cookie's
+/// `name + value` pair (4096 octets).
+const MAX_COOKIE_PAIR_BYTES: usize = 4096;
 /// Practical byte cap on cookie `Path` and trace `request_url` to stop
 /// multi-MB path/URL allocations from bypassing `MAX_COOKIE_PAIR_BYTES`.
 const MAX_COOKIE_PATH_BYTES: usize = 4096;
@@ -467,58 +465,19 @@ impl CookieJar {
         }
 
         let request_host = url.host_str().unwrap_or("").to_lowercase();
-        let mut domain_attr: Option<String> = None;
-        let mut path = default_cookie_path(url.path());
-        // Whether the cookie carried an explicit Path attribute — the
-        // __Host- prefix rule (#137) reads this, not the derived path.
-        let mut path_attr: Option<String> = None;
-        let mut secure = false;
-        let mut http_only = false;
-        let mut header_expires: Option<u64> = None;
-        let mut max_age_expires: Option<u64> = None;
-        let mut same_site = "Lax".to_string();
-
-        if parts.len() > 1 {
-            for attr in parts[1].split(';') {
-                let attr = attr.trim();
-                if let Some((key, val)) = attr.split_once('=') {
-                    match key.trim().to_lowercase().as_str() {
-                        "domain" => {
-                            domain_attr = Some(val.trim().trim_start_matches('.').to_lowercase());
-                        }
-                        "path" => {
-                            let p = val.trim().to_string();
-                            path = if p.starts_with('/') {
-                                p.clone()
-                            } else {
-                                default_cookie_path(url.path())
-                            };
-                            path_attr = Some(p);
-                        }
-                        "expires" => {
-                            if let Ok(ts) = parse_http_date(val.trim()) {
-                                header_expires = Some(ts);
-                            }
-                        }
-                        "max-age" => {
-                            if let Some(exp) = parse_max_age_expires(val) {
-                                max_age_expires = Some(exp);
-                            }
-                        }
-                        "samesite" => {
-                            same_site = normalize_same_site(val);
-                        }
-                        _ => {}
-                    }
-                } else {
-                    match attr.to_lowercase().as_str() {
-                        "secure" => secure = true,
-                        "httponly" => http_only = true,
-                        _ => {}
-                    }
-                }
-            }
-        }
+        let Some(ParsedCookieAttrs {
+            domain_attr,
+            path,
+            path_attr,
+            secure,
+            http_only,
+            header_expires,
+            max_age_expires,
+            same_site,
+        }) = parse_cookie_attrs(parts.get(1).copied(), url.path(), false)
+        else {
+            return;
+        };
         if has_cookie_ctl(&path) || path.len() > MAX_COOKIE_PATH_BYTES {
             return;
         }
@@ -1076,56 +1035,19 @@ impl CookieJar {
         }
 
         let request_host = url.host_str().unwrap_or("").to_lowercase();
-        let mut domain_attr: Option<String> = None;
-        let mut path = default_cookie_path(url.path());
-        // #137: same explicit-Path tracking as the Set-Cookie path — the
-        // __Host- prefix rule reads the attribute, not the derived path.
-        let mut path_attr: Option<String> = None;
-        let mut secure = false;
-        let mut header_expires: Option<u64> = None;
-        let mut max_age_expires: Option<u64> = None;
-        let mut same_site = "Lax".to_string();
-
-        if parts.len() > 1 {
-            for attr in parts[1].split(';') {
-                let attr = attr.trim();
-                if let Some((key, val)) = attr.split_once('=') {
-                    match key.trim().to_lowercase().as_str() {
-                        "domain" => {
-                            domain_attr = Some(val.trim().trim_start_matches('.').to_lowercase());
-                        }
-                        "path" => {
-                            let p = val.trim().to_string();
-                            path = if p.starts_with('/') {
-                                p.clone()
-                            } else {
-                                default_cookie_path(url.path())
-                            };
-                            path_attr = Some(p);
-                        }
-                        "expires" => {
-                            if let Ok(ts) = parse_http_date(val.trim()) {
-                                header_expires = Some(ts);
-                            }
-                        }
-                        "max-age" => {
-                            if let Some(exp) = parse_max_age_expires(val) {
-                                max_age_expires = Some(exp);
-                            }
-                        }
-                        "samesite" => {
-                            same_site = normalize_same_site(val);
-                        }
-                        "httponly" => return,
-                        _ => {}
-                    }
-                } else if attr.eq_ignore_ascii_case("httponly") {
-                    return;
-                } else if attr.eq_ignore_ascii_case("secure") {
-                    secure = true;
-                }
-            }
-        }
+        let Some(ParsedCookieAttrs {
+            domain_attr,
+            path,
+            path_attr,
+            secure,
+            http_only: _,
+            header_expires,
+            max_age_expires,
+            same_site,
+        }) = parse_cookie_attrs(parts.get(1).copied(), url.path(), true)
+        else {
+            return;
+        };
         if has_cookie_ctl(&path) || path.len() > MAX_COOKIE_PATH_BYTES {
             return;
         }

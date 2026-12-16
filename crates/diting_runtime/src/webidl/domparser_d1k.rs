@@ -683,12 +683,19 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
             let doc_node = ctx
                 .get_index(scope, 4)
                 .unwrap_or_else(|| args.this().into());
+            let xml_null_ns = kind == 8
+                && args.length() >= 1
+                && mime.is_string()
+                && !matches!(
+                    mime.to_rust_string_lossy(scope).as_str(),
+                    "text/html" | "application/xhtml+xml"
+                );
             if let Some(dp) = get_prop(scope, global, "Document")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .and_then(|c| get_prop(scope, c, "prototype"))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let m = if kind == 8 {
+                let m = if kind == 8 && !xml_null_ns {
                     "createElement"
                 } else {
                     "createElementNS"
@@ -696,7 +703,11 @@ unsafe extern "C" fn cb_dp_doc_method(info: *const FunctionCallbackInfo) {
                 if let Some(f) =
                     get_prop(scope, dp, m).and_then(|v| Local::<v8::Function>::try_from(v).ok())
                 {
-                    let mut a = Vec::with_capacity(args.length() as usize);
+                    let mut a =
+                        Vec::with_capacity(args.length() as usize + usize::from(xml_null_ns));
+                    if xml_null_ns {
+                        a.push(v8::null(scope).into());
+                    }
                     for i in 0..args.length() {
                         a.push(args.get(i));
                     }

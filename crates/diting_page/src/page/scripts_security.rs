@@ -207,6 +207,134 @@ pub(super) fn header_cross_origin_isolated(
     })
 }
 
+/// Verify RFC 9530 `Unencoded-Digest` response header(s) when present.
+/// Parses the Structured Field Dictionary (RFC 8941: duplicate keys overwrite
+/// earlier entries; unrecognized algorithms or syntactically malformed headers
+/// are ignored) and rejects if any recognized `sha-256`, `sha-384`, or `sha-512`
+/// digest disagrees with `body`.
+pub(super) fn verify_unencoded_digest_header(
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Result<(), String> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+
+    let mut digests: HashMap<String, Vec<u8>> = HashMap::new();
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("unencoded-digest") {
+            continue;
+        }
+        for member in v.split(',') {
+            let member = member.trim();
+            if member.is_empty() {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = member.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let val_part = raw_val.split(';').next().unwrap_or("").trim();
+            let Some(b64) = val_part.strip_prefix(':').and_then(|s| s.strip_suffix(':')) else {
+                continue;
+            };
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+                continue;
+            };
+            digests.insert(key.to_string(), bytes);
+        }
+    }
+
+    for (alg, expected) in &digests {
+        let actual: Vec<u8> = match alg.as_str() {
+            "sha-256" => sha2::Sha256::digest(body).to_vec(),
+            "sha-384" => sha2::Sha384::digest(body).to_vec(),
+            "sha-512" => sha2::Sha512::digest(body).to_vec(),
+            _ => continue,
+        };
+        if actual != *expected {
+            return Err(format!("Unencoded-Digest {alg} verification failed"));
+        }
+    }
+    Ok(())
+}
+
+/// Parse ASCII-whitespace-separated `ed25519-<base64>` tokens from an HTML
+/// `signature` or `integrity` attribute (stripping any optional `?options`
+/// suffix per W3C SRI §3.3.1), keeping only tokens that decode cleanly to
+/// `expected_len` bytes (64 for Ed25519 signatures, 32 for Ed25519 public keys).
+fn parse_ed25519_tokens(attr: &str, expected_len: usize) -> Vec<Vec<u8>> {
+    use base64::Engine as _;
+    let mut out = Vec::new();
+    for token in attr.split_ascii_whitespace() {
+        let base = token.split('?').next().unwrap_or("");
+        let Some(b64) = base.strip_prefix("ed25519-") else {
+            continue;
+        };
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+            if bytes.len() == expected_len {
+                out.push(bytes);
+            }
+        }
+    }
+    out
+}
+
+/// Verify inline `<script>` / `<svg><script>` Signature-based Integrity
+/// (`signature="ed25519-..."` + `integrity="ed25519-..."`):
+/// - When `signature` is absent or contains no syntactically valid 64-byte
+///   `ed25519-...` token, verification is not required (allows execution).
+/// - When at least one valid 64-byte `ed25519-...` signature is present,
+///   execution is allowed iff `integrity` contains at least one valid 32-byte
+///   `ed25519-...` public key that verifies at least one signature over the
+///   exact UTF-8 bytes of `inline_code`.
+fn verify_inline_ed25519_signatures(
+    js: &mut diting_js::runtime::JsRuntime,
+    inline_code: &str,
+    sig_attr: Option<&str>,
+    integrity_attr: Option<&str>,
+) -> bool {
+    let Some(sig_raw) = sig_attr else {
+        return true;
+    };
+    let sigs = parse_ed25519_tokens(sig_raw, 64);
+    if sigs.is_empty() {
+        return true;
+    }
+    let Some(integ_raw) = integrity_attr else {
+        return false;
+    };
+    let pubkeys = parse_ed25519_tokens(integ_raw, 32);
+    if pubkeys.is_empty() {
+        return false;
+    }
+
+    use base64::Engine as _;
+    let eng = &base64::engine::general_purpose::STANDARD;
+    let msg_b64 = serde_json::to_string(&eng.encode(inline_code.as_bytes()))
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let pks_json =
+        serde_json::to_string(&pubkeys.iter().map(|k| eng.encode(k)).collect::<Vec<_>>())
+            .unwrap_or_else(|_| "[]".to_string());
+    let sigs_json = serde_json::to_string(&sigs.iter().map(|s| eng.encode(s)).collect::<Vec<_>>())
+        .unwrap_or_else(|_| "[]".to_string());
+
+    let script = format!(
+        "(function(){{\
+           if(!globalThis._OPS||typeof _OPS.op_subtle_ed25519_verify!=='function')return false;\
+           var dec=function(b){{var s=atob(b),u=new Uint8Array(s.length);for(var i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u;}};\
+           var msg=dec({msg_b64});\
+           var pks={pks_json}.map(dec);\
+           var sigs={sigs_json}.map(dec);\
+           for(var i=0;i<pks.length;i++)for(var j=0;j<sigs.length;j++){{\
+             if(_OPS.op_subtle_ed25519_verify(pks[i],sigs[j],msg))return true;\
+           }}\
+           return false;\
+         }})()"
+    );
+    js.evaluate(&script)
+        .is_ok_and(|v| v == serde_json::Value::Bool(true))
+}
+
 /// Validate Fetch CORP (`Cross-Origin-Resource-Policy`) and W3C Subresource Integrity
 /// (`integrity="sha256-... sha384-... sha512-..."`) on a fetched subresource response.
 pub(super) fn subresource_passes_corp_and_sri(
@@ -272,6 +400,8 @@ pub(super) fn subresource_passes_corp_and_sri(
             }
         }
     }
+
+    verify_unencoded_digest_header(&resp.headers, &resp.body)?;
 
     if let Some(integ) = integrity.map(str::trim).filter(|s| !s.is_empty()) {
         if !verify_subresource_integrity(&resp.body, integ) {
@@ -621,6 +751,29 @@ impl Page {
                     "<csp-flush>",
                     "globalThis.__diting_flushCspViolations&&__diting_flushCspViolations();",
                 );
+                let (sig_attr, dom_integrity) = js
+                    .with_dom(|dom| {
+                        let node = dom.get_node(diting_dom::NodeId(nid))?;
+                        Some((
+                            node.get_attribute("signature").map(str::to_string),
+                            node.get_attribute("integrity").map(str::to_string),
+                        ))
+                    })
+                    .flatten()
+                    .unwrap_or((None, None));
+                let eff_integrity = sec.integrity.or(dom_integrity.as_deref());
+                if !verify_inline_ed25519_signatures(
+                    js,
+                    inline_code,
+                    sig_attr.as_deref(),
+                    eff_integrity,
+                ) {
+                    tracing::warn!(
+                        "Blocked inline script [nid {}] by Ed25519 signature integrity check",
+                        nid
+                    );
+                    return;
+                }
                 tracing::info!(
                     "Executing inline script ({} bytes) [nid {}]",
                     inline_code.len(),
@@ -741,5 +894,60 @@ mod round43_tests {
             super::super::load::decode_data_uri("DATA:text/css;base64,Ym9keXt9").as_deref(),
             Some(b"body{}".as_slice())
         );
+    }
+
+    #[test]
+    fn unencoded_digest_and_ed25519_token_parsing() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+
+        let body = b"window.hello = `world`;";
+        let good_sha256 =
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(body));
+        let bad_sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+        let mut ok_hdrs = HashMap::new();
+        ok_hdrs.insert(
+            "unencoded-digest".to_string(),
+            format!("sha-256=:{good_sha256}:"),
+        );
+        assert!(verify_unencoded_digest_header(&ok_hdrs, body).is_ok());
+
+        let mut bad_hdrs = HashMap::new();
+        bad_hdrs.insert(
+            "Unencoded-Digest".to_string(),
+            format!("sha-256=:{bad_sha256}:"),
+        );
+        assert!(verify_unencoded_digest_header(&bad_hdrs, body).is_err());
+
+        // Mixed good + bad overwrites / rejects.
+        let mut mixed_hdrs = HashMap::new();
+        mixed_hdrs.insert(
+            "unencoded-digest".to_string(),
+            format!("sha-256=:{good_sha256}:, sha-256=:{bad_sha256}:"),
+        );
+        assert!(verify_unencoded_digest_header(&mixed_hdrs, body).is_err());
+
+        // Unknown algorithm is ignored.
+        let mut unknown_hdrs = HashMap::new();
+        unknown_hdrs.insert("unencoded-digest".to_string(), "md5=:AAAA:".to_string());
+        assert!(verify_unencoded_digest_header(&unknown_hdrs, body).is_ok());
+
+        // Ed25519 token parser extracts valid 32-byte keys and 64-byte signatures only.
+        assert!(parse_ed25519_tokens("invalid-signature", 64).is_empty());
+        let pks = parse_ed25519_tokens(
+            "ed25519-JrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs= invalid",
+            32,
+        );
+        assert_eq!(pks.len(), 1);
+        assert_eq!(pks[0].len(), 32);
+        let sigs = parse_ed25519_tokens(
+            "ed25519-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA== \
+             ed25519-4OPrZjK+XVtbLqLcus3k15FOxZIbgASmUGSuNjZcD7YPxI44o/MlZlE34sh1aSSGfpe8/TxYrePEUj0cQ0vaBg==",
+            64,
+        );
+        assert_eq!(sigs.len(), 2);
+        assert_eq!(sigs[0].len(), 64);
+        assert_eq!(sigs[1].len(), 64);
     }
 }

@@ -4,6 +4,120 @@
 
 use url::Url;
 
+/// RFC 6265bis §5.6: maximum byte length of an individual cookie attribute
+/// value; attributes whose trimmed value exceeds 1024 bytes are ignored
+/// (leaving any prior valid attribute value or default intact).
+pub(super) const MAX_COOKIE_ATTR_BYTES: usize = 1024;
+
+pub(super) fn trim_cookie_ows(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+pub(super) struct ParsedCookieAttrs {
+    pub(super) domain_attr: Option<String>,
+    pub(super) path: String,
+    pub(super) path_attr: Option<String>,
+    pub(super) secure: bool,
+    pub(super) http_only: bool,
+    pub(super) header_expires: Option<u64>,
+    pub(super) max_age_expires: Option<u64>,
+    pub(super) same_site: String,
+}
+
+/// Parse the `;`-delimited attribute list of a `Set-Cookie` or `document.cookie`
+/// string per RFC 6265bis §5.6. Returns `None` when the cookie must be rejected
+/// (e.g. `HttpOnly` from JS, or a winning `Path` attribute containing non-ASCII
+/// bytes).
+pub(super) fn parse_cookie_attrs(
+    attrs_raw: Option<&str>,
+    request_path: &str,
+    from_js: bool,
+) -> Option<ParsedCookieAttrs> {
+    let mut domain_attr: Option<String> = None;
+    let mut path = default_cookie_path(request_path);
+    // Whether the cookie carried an explicit Path attribute — the __Host-
+    // prefix rule (#137) and non-ASCII Path check read this, not the derived path.
+    let mut path_attr: Option<String> = None;
+    let mut secure = false;
+    let mut http_only = false;
+    let mut header_expires: Option<u64> = None;
+    let mut max_age_expires: Option<u64> = None;
+    let mut same_site = "Lax".to_string();
+
+    if let Some(raw) = attrs_raw {
+        for attr in raw.split(';') {
+            let attr = trim_cookie_ows(attr);
+            if attr.is_empty() {
+                continue;
+            }
+            if let Some((raw_key, raw_val)) = attr.split_once('=') {
+                let key = trim_cookie_ows(raw_key);
+                let val = trim_cookie_ows(raw_val);
+                if val.len() > MAX_COOKIE_ATTR_BYTES {
+                    continue;
+                }
+                match key.to_ascii_lowercase().as_str() {
+                    "domain" => {
+                        domain_attr = Some(val.trim_start_matches('.').to_lowercase());
+                    }
+                    "path" => {
+                        let p = val.to_string();
+                        path = if p.starts_with('/') {
+                            p.clone()
+                        } else {
+                            default_cookie_path(request_path)
+                        };
+                        path_attr = Some(p);
+                    }
+                    "expires" => {
+                        if let Ok(ts) = parse_http_date(val) {
+                            header_expires = Some(ts);
+                        }
+                    }
+                    "max-age" => {
+                        if let Some(exp) = parse_max_age_expires(val) {
+                            max_age_expires = Some(exp);
+                        }
+                    }
+                    "samesite" => {
+                        same_site = normalize_same_site(val);
+                    }
+                    "httponly" if from_js => return None,
+                    "httponly" => http_only = true,
+                    "secure" => secure = true,
+                    _ => {}
+                }
+            } else {
+                match attr.to_ascii_lowercase().as_str() {
+                    "secure" => secure = true,
+                    "httponly" if from_js => return None,
+                    "httponly" => http_only = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // RFC 6265bis / WHATWG URL #814: a non-ASCII byte in the winning Path
+    // attribute is a parse failure for the entire cookie (must not fall back
+    // to default path). Losing non-ASCII Path attributes overridden by a later
+    // valid ASCII Path are permitted.
+    if path_attr.as_deref().is_some_and(|p| !p.is_ascii()) {
+        return None;
+    }
+
+    Some(ParsedCookieAttrs {
+        domain_attr,
+        path,
+        path_attr,
+        secure,
+        http_only,
+        header_expires,
+        max_age_expires,
+        same_site,
+    })
+}
+
 /// RFC 6265bis §5.6: control bytes (`0x00..=0x08`, `0x0A..=0x1F`, `0x7F` —
 /// everything except HTAB `0x09`) are forbidden in cookie names/values/paths
 /// and would otherwise poison outbound HTTP `Cookie:` headers.

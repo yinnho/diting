@@ -51,11 +51,13 @@ pub fn parse_xml(input: &str) -> DomTree {
     } else {
         trimmed_bom
     };
+    let tree = DomTree::new();
+    tree.set_xml_document(true);
     let mut parser = XmlParser {
         src,
         bytes: src.as_bytes(),
         pos: 0,
-        tree: DomTree::new(),
+        tree,
         stack: Vec::new(),
         entities: HashMap::new(),
         entity_bytes_used: 0,

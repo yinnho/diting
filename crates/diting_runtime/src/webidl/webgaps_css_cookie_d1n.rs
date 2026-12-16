@@ -1164,4 +1164,5 @@ pub fn install_web_api_gaps(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     install_webgaps_core(scope, global);
     install_webgaps_rtc(scope, global);
     install_css_highlights_and_cookiestore(scope, global);
+    super::serializer_d1m::restore_xml_serializer_method(scope, global);
 }

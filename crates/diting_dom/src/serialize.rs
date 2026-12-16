@@ -1,4 +1,10 @@
+use std::collections::HashMap;
+
 use crate::tree::{DomTree, NodeData, NodeId, ShadowRootMode};
+
+const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 
 struct ShadowSerializeOpts<'a> {
     serializable: bool,
@@ -21,12 +27,28 @@ enum SerializeWork {
 impl DomTree {
     pub fn outer_html(&self, node_id: NodeId) -> String {
         let mut buf = String::new();
+        if self.is_xml_document() {
+            let mut prefix_map: HashMap<Option<String>, Vec<String>> = HashMap::new();
+            prefix_map.insert(Some(XML_NS.to_string()), vec!["xml".to_string()]);
+            let mut prefix_index = 1u32;
+            self.serialize_xml_node(node_id, None, &prefix_map, &mut prefix_index, &mut buf, 0);
+            return buf;
+        }
         self.serialize_worklist(vec![SerializeWork::Node(node_id, true)], None, &mut buf);
         buf
     }
 
     pub fn inner_html(&self, node_id: NodeId) -> String {
         let mut buf = String::new();
+        if self.is_xml_document() {
+            let mut prefix_map: HashMap<Option<String>, Vec<String>> = HashMap::new();
+            prefix_map.insert(Some(XML_NS.to_string()), vec!["xml".to_string()]);
+            let mut prefix_index = 1u32;
+            for child in self.children(self.content_source(node_id)) {
+                self.serialize_xml_node(child, None, &prefix_map, &mut prefix_index, &mut buf, 0);
+            }
+            return buf;
+        }
         self.serialize_worklist(
             self.child_work(self.content_source(node_id)),
             None,
@@ -244,21 +266,10 @@ impl DomTree {
                     }
                 }
                 NodeData::Comment { contents } => {
+                    // WHATWG HTML §13.3: HTML fragment serialization emits
+                    // comment data verbatim between `<!--` and `-->`.
                     buf.push_str("<!--");
-                    // The HTML parser can never produce a comment that closes
-                    // early, but script can via document.createComment(...). The
-                    // tokenizer ends a comment on ANY of four sequences: "-->",
-                    // "--!>", a leading ">", or a leading "->". Every one
-                    // requires a ">". Emitting it verbatim would close the
-                    // comment early and let the trailing text parse as live
-                    // markup (mXSS). Entities are not decoded inside comments,
-                    // so escaping every ">" to "&gt;" neutralizes all four forms
-                    // at once and keeps the data as a single comment.
-                    if contents.contains('>') {
-                        buf.push_str(&contents.replace('>', "&gt;"));
-                    } else {
-                        buf.push_str(contents);
-                    }
+                    buf.push_str(contents);
                     buf.push_str("-->");
                 }
                 NodeData::ProcessingInstruction { target, data } => {
@@ -269,6 +280,279 @@ impl DomTree {
                     buf.push('>');
                 }
             }
+        }
+    }
+
+    fn serialize_xml_node(
+        &self,
+        node_id: NodeId,
+        inherited_ns: Option<&str>,
+        prefix_map: &HashMap<Option<String>, Vec<String>>,
+        prefix_index: &mut u32,
+        buf: &mut String,
+        depth: usize,
+    ) {
+        if depth >= 256 {
+            return;
+        }
+        let Some(node) = self.get_node(node_id) else {
+            return;
+        };
+        match &node.data {
+            NodeData::Document | NodeData::DocumentFragment => {
+                for child in self.children(node_id) {
+                    self.serialize_xml_node(
+                        child,
+                        inherited_ns,
+                        prefix_map,
+                        prefix_index,
+                        buf,
+                        depth + 1,
+                    );
+                }
+            }
+            NodeData::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => {
+                buf.push_str("<!DOCTYPE ");
+                buf.push_str(name);
+                if !public_id.is_empty() {
+                    buf.push_str(" PUBLIC \"");
+                    buf.push_str(public_id);
+                    buf.push('"');
+                }
+                if !system_id.is_empty() {
+                    if public_id.is_empty() {
+                        buf.push_str(" SYSTEM");
+                    }
+                    buf.push_str(" \"");
+                    buf.push_str(system_id);
+                    buf.push('"');
+                }
+                buf.push('>');
+            }
+            NodeData::Text { contents } => escape_xml_text(contents, buf),
+            NodeData::Comment { contents } => {
+                buf.push_str("<!--");
+                buf.push_str(contents);
+                buf.push_str("-->");
+            }
+            NodeData::ProcessingInstruction { target, data } => {
+                buf.push_str("<?");
+                buf.push_str(target);
+                buf.push(' ');
+                buf.push_str(data);
+                buf.push_str("?>");
+            }
+            NodeData::Element {
+                name,
+                attrs,
+                template_contents,
+                ..
+            } => {
+                let mut map = prefix_map.clone();
+                let mut local_prefixes: HashMap<String, Option<String>> = HashMap::new();
+                let mut local_default_ns: Option<String> = None;
+                for attr in attrs {
+                    let ans = attr.name.ns.as_str();
+                    let apfx = attr.name.prefix.as_deref().filter(|p| !p.is_empty());
+                    let alocal = attr.name.local.as_str();
+                    if ans == XMLNS_NS {
+                        if apfx.is_none() && alocal == "xmlns" {
+                            local_default_ns = Some(attr.value.clone());
+                        } else if apfx == Some("xmlns") {
+                            if attr.value == XML_NS {
+                                continue;
+                            }
+                            let key = (!attr.value.is_empty()).then(|| attr.value.clone());
+                            let entry = map.entry(key.clone()).or_default();
+                            if !entry.iter().any(|p| p == alocal) {
+                                entry.push(alocal.to_string());
+                            }
+                            local_prefixes.insert(alocal.to_string(), key);
+                        }
+                    }
+                }
+
+                let el_ns: Option<String> = {
+                    let s = name.ns.as_str();
+                    (!s.is_empty()).then(|| s.to_string())
+                };
+                let (el_prefix, el_local) = match name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                    Some(p) => (Some(p), name.local.as_str()),
+                    None if el_ns.is_some() => match name.local.as_str().split_once(':') {
+                        Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(p), l),
+                        _ => (None, name.local.as_str()),
+                    },
+                    None => (None, name.local.as_str()),
+                };
+                let mut next_default_ns: Option<String> = inherited_ns.map(str::to_string);
+                let mut ignore_ns_def_attr = false;
+                let qualified_name: String;
+
+                if next_default_ns.as_deref() == el_ns.as_deref() {
+                    if local_default_ns.is_some()
+                        || attrs.iter().any(|a| {
+                            a.name.prefix.as_deref().unwrap_or("").is_empty()
+                                && a.name.local.as_str() == "xmlns"
+                        })
+                    {
+                        ignore_ns_def_attr = true;
+                    }
+                    qualified_name = if el_ns.as_deref() == Some(XML_NS) {
+                        format!("xml:{el_local}")
+                    } else {
+                        el_local.to_string()
+                    };
+                    buf.push('<');
+                    buf.push_str(&qualified_name);
+                } else {
+                    let candidate = map.get(&el_ns).and_then(|v| v.last()).cloned();
+                    if let Some(cp) = candidate {
+                        qualified_name = format!("{cp}:{el_local}");
+                        if let Some(ref ldn) = local_default_ns {
+                            if ldn != XML_NS {
+                                next_default_ns = (!ldn.is_empty()).then(|| ldn.clone());
+                            }
+                        }
+                        buf.push('<');
+                        buf.push_str(&qualified_name);
+                    } else if let Some(pfx) = el_prefix {
+                        let actual_pfx = if local_prefixes.contains_key(pfx) {
+                            let g = format!("ns{}", *prefix_index);
+                            *prefix_index += 1;
+                            map.entry(el_ns.clone()).or_default().push(g.clone());
+                            g
+                        } else {
+                            map.entry(el_ns.clone()).or_default().push(pfx.to_string());
+                            pfx.to_string()
+                        };
+                        qualified_name = format!("{actual_pfx}:{el_local}");
+                        buf.push('<');
+                        buf.push_str(&qualified_name);
+                        buf.push_str(" xmlns:");
+                        buf.push_str(&actual_pfx);
+                        buf.push_str("=\"");
+                        escape_xml_attr(el_ns.as_deref().unwrap_or(""), buf);
+                        buf.push('"');
+                        if let Some(ref ldn) = local_default_ns {
+                            next_default_ns = (!ldn.is_empty()).then(|| ldn.clone());
+                        }
+                    } else {
+                        let el_ns_str = el_ns.as_deref().unwrap_or("");
+                        qualified_name = el_local.to_string();
+                        next_default_ns = el_ns.clone();
+                        buf.push('<');
+                        buf.push_str(&qualified_name);
+                        if local_default_ns.as_deref() != Some(el_ns_str) {
+                            ignore_ns_def_attr = true;
+                            buf.push_str(" xmlns=\"");
+                            escape_xml_attr(el_ns_str, buf);
+                            buf.push('"');
+                        }
+                    }
+                }
+
+                for attr in attrs {
+                    let ans_str = attr.name.ns.as_str();
+                    let ans = (!ans_str.is_empty()).then(|| ans_str.to_string());
+                    let apfx = attr.name.prefix.as_deref().filter(|p| !p.is_empty());
+                    let alocal = attr.name.local.as_str();
+                    if ignore_ns_def_attr && apfx.is_none() && alocal == "xmlns" {
+                        continue;
+                    }
+                    let attr_qname = if ans.as_deref() == Some(XMLNS_NS) {
+                        if let Some(p) = apfx {
+                            format!("{p}:{alocal}")
+                        } else {
+                            alocal.to_string()
+                        }
+                    } else if let Some(ref ns_uri) = ans {
+                        let pfx =
+                            if let Some(existing) = map.get(&ans).and_then(|v| v.last()).cloned() {
+                                existing
+                            } else {
+                                let g = format!("ns{}", *prefix_index);
+                                *prefix_index += 1;
+                                map.entry(ans.clone()).or_default().push(g.clone());
+                                buf.push_str(" xmlns:");
+                                buf.push_str(&g);
+                                buf.push_str("=\"");
+                                escape_xml_attr(ns_uri, buf);
+                                buf.push('"');
+                                g
+                            };
+                        format!("{pfx}:{alocal}")
+                    } else if let Some(p) = apfx {
+                        format!("{p}:{alocal}")
+                    } else {
+                        alocal.to_string()
+                    };
+                    buf.push(' ');
+                    buf.push_str(&attr_qname);
+                    buf.push_str("=\"");
+                    escape_xml_attr(&attr.value, buf);
+                    buf.push('"');
+                }
+
+                let source = template_contents.unwrap_or(node_id);
+                let kids = self.children(source);
+                let is_html = el_ns.as_deref() == Some(HTML_NS);
+                if kids.is_empty() {
+                    if is_html && is_void_element(el_local) {
+                        buf.push_str(" />");
+                    } else if is_html {
+                        buf.push_str("></");
+                        buf.push_str(&qualified_name);
+                        buf.push('>');
+                    } else {
+                        buf.push_str("/>");
+                    }
+                } else {
+                    buf.push('>');
+                    for c in kids {
+                        self.serialize_xml_node(
+                            c,
+                            next_default_ns.as_deref(),
+                            &map,
+                            prefix_index,
+                            buf,
+                            depth + 1,
+                        );
+                    }
+                    buf.push_str("</");
+                    buf.push_str(&qualified_name);
+                    buf.push('>');
+                }
+            }
+        }
+    }
+}
+
+fn escape_xml_text(s: &str, buf: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => buf.push_str("&amp;"),
+            '<' => buf.push_str("&lt;"),
+            '>' => buf.push_str("&gt;"),
+            _ => buf.push(c),
+        }
+    }
+}
+
+fn escape_xml_attr(s: &str, buf: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => buf.push_str("&amp;"),
+            '<' => buf.push_str("&lt;"),
+            '>' => buf.push_str("&gt;"),
+            '"' => buf.push_str("&quot;"),
+            '\t' => buf.push_str("&#9;"),
+            '\n' => buf.push_str("&#10;"),
+            '\r' => buf.push_str("&#13;"),
+            _ => buf.push(c),
         }
     }
 }
@@ -417,46 +701,55 @@ mod tests {
     }
 
     #[test]
-    fn comment_serialization_neutralizes_all_terminator_forms() {
+    fn comment_serialization_preserves_data_verbatim_per_html_spec() {
         use crate::tree::NodeData;
 
-        // A comment ends on any of "-->", "--!>", a leading ">", or a leading
-        // "->". `document.createComment(...)` accepts arbitrary strings, so a
-        // scripted comment can carry each closing form followed by a real tag.
-        // Serializing must keep the payload inside a single comment; if it
-        // closes early, the trailing "<img>" becomes live markup (mXSS).
-        let payloads = [
-            "><img src=x onerror=alert(1)>", // leading ">" abrupt-closes empty comment
-            "-><img src=x>",                 // leading "->" abrupt-closes
-            "a--!><img src=x>",              // internal "--!>" closes
-            "a--><img src=x>",               // internal "-->" closes
-        ];
-
-        for payload in payloads {
+        // WHATWG HTML §13.3: Comment serialization emits `<!--` + data + `-->`
+        // verbatim without entity-escaping `>`.
+        for (payload, expected) in [
+            ("abc--def", "<!--abc--def-->"),
+            ("abc-->def<!--ghj", "<!--abc-->def<!--ghj-->"),
+            ("--", "<!------>"),
+        ] {
             let tree = parse_html(r#"<div id="host"></div>"#);
             let host = tree.get_element_by_id("host").unwrap();
             let comment = tree.new_node(NodeData::Comment {
                 contents: payload.to_string(),
             });
             tree.append_child(host, comment);
-
-            let serialized = tree.outer_html(host);
-
-            // Re-parsing the serialized markup must not surface an <img>: the
-            // payload has to stay inside the comment.
-            let reparsed = parse_html(&serialized);
-            assert!(
-                reparsed.query_selector("img").unwrap().is_none(),
-                "payload {payload:?} escaped the comment; serialized = {serialized}"
-            );
-            // And the serialized comment data must carry no raw ">".
-            let inner = &serialized[serialized.find("<!--").unwrap() + 4..];
-            let inner = &inner[..inner.find("-->").unwrap()];
-            assert!(
-                !inner.contains('>'),
-                "comment data still contains a raw '>': {serialized}"
-            );
+            assert_eq!(tree.inner_html(host), expected);
         }
+    }
+
+    #[test]
+    fn xml_document_inner_html_uses_xml_serialization() {
+        let tree = crate::xml_parse::parse_xml(
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div id="d"><xmp><span>&lt;</span></xmp><br/></div></body></html>"#,
+        );
+        let d = tree.get_element_by_id("d").unwrap();
+        assert_eq!(
+            tree.inner_html(d),
+            r#"<xmp xmlns="http://www.w3.org/1999/xhtml"><span>&lt;</span></xmp><br xmlns="http://www.w3.org/1999/xhtml" />"#
+        );
+
+        // Prefixed XHTML void element (e.g. createElementNS(HTML_NS, "html:br")).
+        let pfx_br = tree.new_node(crate::tree::NodeData::Element {
+            name: diting_html5ever::QualName::new(
+                None,
+                diting_html5ever::Namespace::from(super::HTML_NS),
+                diting_html5ever::LocalName::from("html:br"),
+            ),
+            attrs: Vec::new(),
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        assert_eq!(
+            tree.outer_html(pfx_br),
+            r#"<html:br xmlns:html="http://www.w3.org/1999/xhtml" />"#
+        );
     }
 
     #[test]

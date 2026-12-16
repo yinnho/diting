@@ -277,13 +277,25 @@ pub(super) fn check_xml_well_formed_rust(html: &str) -> Result<(), String> {
         } else if j + 1 < n && b[j] == b'/' && b[j + 1] == b'>' {
             Some((j + 1, true))
         } else if j < n && b[j].is_ascii_whitespace() {
-            if let Some(rel) = s[j..].find('>') {
-                let gt = j + rel;
-                let self_close = gt > j && b[gt - 1] == b'/';
-                Some((gt, self_close))
-            } else {
-                None
+            let mut k = j;
+            let mut quote: Option<u8> = None;
+            let mut found = None;
+            while k < n {
+                let ch = b[k];
+                if let Some(q) = quote {
+                    if ch == q {
+                        quote = None;
+                    }
+                } else if ch == b'"' || ch == b'\'' {
+                    quote = Some(ch);
+                } else if ch == b'>' {
+                    let self_close = k > j && b[k - 1] == b'/';
+                    found = Some((k, self_close));
+                    break;
+                }
+                k += 1;
             }
+            found
         } else {
             None
         };
