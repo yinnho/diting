@@ -325,6 +325,27 @@ pub(crate) fn is_valid_selector_text(s: &str) -> bool {
         if matches!(last_non_ws, '>' | '+' | '~' | ':' | '.' | '#') {
             return false;
         }
+        // Reject bare functional pseudo-elements like `::part`, `::slotted`, `::highlight`
+        // without required `(...)` argument list.
+        let lower_a = a.to_ascii_lowercase();
+        let lb = lower_a.as_bytes();
+        for kw in [
+            b"::part".as_slice(),
+            b"::slotted".as_slice(),
+            b"::highlight".as_slice(),
+        ] {
+            let mut pos = 0usize;
+            while let Some(rel) = lower_a[pos..].find(std::str::from_utf8(kw).unwrap()) {
+                let end = pos + rel + kw.len();
+                let next = lb.get(end).copied();
+                let is_ident_cont =
+                    next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if !is_ident_cont && next != Some(b'(') {
+                    return false;
+                }
+                pos = end;
+            }
+        }
     }
     true
 }
@@ -850,13 +871,17 @@ pub(crate) fn parse_import_parts(rest: &str) -> Option<ImportParts> {
     if rem.len() >= 5 && rem[..5].eq_ignore_ascii_case("layer") {
         let after = &rem[5..];
         if after.starts_with('(') {
-            let (inner, tail) = consume_balanced_parens(after)?;
-            let trimmed = inner.trim();
-            if trimmed.is_empty() {
-                return None;
+            if let Some((inner, tail)) = consume_balanced_parens(after) {
+                let trimmed = inner.trim();
+                let valid_layer = !trimmed.is_empty()
+                    && trimmed
+                        .split('.')
+                        .all(|seg| !seg.is_empty() && is_valid_css_ident(seg));
+                if valid_layer {
+                    layer_name = Some(trimmed.to_string());
+                    rem = tail.trim_start();
+                }
             }
-            layer_name = Some(trimmed.to_string());
-            rem = tail.trim_start();
         } else if after.is_empty() || after.as_bytes()[0].is_ascii_whitespace() {
             layer_name = Some(String::new());
             rem = after.trim_start();
@@ -1093,6 +1118,9 @@ pub(crate) fn parse_and_normalize_media_query(raw: &str) -> String {
         }
         i += 1;
     }
+    if !first_is_mod && toks[0] == "all" && toks.len() >= 3 && toks[1] == "and" {
+        return toks[2..].join(" ");
+    }
     toks.join(" ")
 }
 
@@ -1106,4 +1134,56 @@ pub(crate) fn parse_media_query_list(raw: &str) -> Vec<String> {
         .into_iter()
         .map(|seg| parse_and_normalize_media_query(&seg))
         .collect()
+}
+
+pub(crate) fn contains_bare_host(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if &bytes[i..i + 5] == b":host" {
+            let next = bytes.get(i + 5).copied();
+            let blocked = matches!(
+                next,
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'(' | b'-')
+            );
+            if !blocked {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn replace_bare_host(s: &str, replacement: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 5 <= bytes.len() && &bytes[i..i + 5] == b":host" {
+            let next = bytes.get(i + 5).copied();
+            let blocked = matches!(
+                next,
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'(' | b'-')
+            );
+            if !blocked {
+                out.push_str(replacement);
+                i += 5;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn parse_array_index(s: &str) -> Option<u32> {
+    let idx = s.parse::<u32>().ok()?;
+    if idx < u32::MAX && idx.to_string() == s {
+        Some(idx)
+    } else {
+        None
+    }
 }

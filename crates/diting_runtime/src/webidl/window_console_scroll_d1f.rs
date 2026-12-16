@@ -515,13 +515,18 @@ pub(super) fn do_window_scroll_on(
     let before_left = num_prop_or_zero(scope, root, "scrollLeft");
     let before_top = num_prop_or_zero(scope, root, "scrollTop");
 
-    let (left_v, top_v) = if !x.is_null() && x.is_object() {
+    let (left_v, top_v, behavior) = if !x.is_null() && x.is_object() {
         let obj = Local::<v8::Object>::try_from(x).unwrap();
         let l = get_prop(scope, obj, "left").unwrap_or_else(|| v8::undefined(scope).into());
         let t = get_prop(scope, obj, "top").unwrap_or_else(|| v8::undefined(scope).into());
-        (l, t)
+        let b = get_prop(scope, obj, "behavior")
+            .filter(|v| !v.is_undefined())
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "auto".to_string());
+        (l, t, b)
     } else {
-        (x, y)
+        (x, y, "auto".to_string())
     };
 
     if relative && is_main {
@@ -532,26 +537,34 @@ pub(super) fn do_window_scroll_on(
         }
     }
 
+    let left_num = if !left_v.is_undefined() {
+        let base = if relative { before_left } else { 0.0 };
+        Some(base + num_or_zero(scope, Some(left_v)))
+    } else {
+        None
+    };
+    let top_num = if !top_v.is_undefined() {
+        let base = if relative { before_top } else { 0.0 };
+        Some(base + num_or_zero(scope, Some(top_v)))
+    } else {
+        None
+    };
+    if is_main {
+        super::domcore_elem_scroll_d2::perform_scroll_to_coords(
+            scope, global, root, left_num, top_num, &behavior,
+        );
+        return;
+    }
+
+    super::domcore_elem_scroll_d2::cancel_smooth_scroll(scope, root);
     let tv = v8::Boolean::new(scope, true);
     set_prop(scope, root, "_scrollSuppress", tv.into());
-    if !left_v.is_undefined() {
-        let cur = if relative {
-            num_prop_or_zero(scope, root, "scrollLeft")
-        } else {
-            0.0
-        };
-        let delta = num_or_zero(scope, Some(left_v));
-        let nv = v8::Number::new(scope, cur + delta);
+    if let Some(lv) = left_num {
+        let nv = v8::Number::new(scope, lv);
         set_prop(scope, root, "scrollLeft", nv.into());
     }
-    if !top_v.is_undefined() {
-        let cur = if relative {
-            num_prop_or_zero(scope, root, "scrollTop")
-        } else {
-            0.0
-        };
-        let delta = num_or_zero(scope, Some(top_v));
-        let nv = v8::Number::new(scope, cur + delta);
+    if let Some(tv_n) = top_num {
+        let nv = v8::Number::new(scope, tv_n);
         set_prop(scope, root, "scrollTop", nv.into());
     }
     let fv = v8::Boolean::new(scope, false);

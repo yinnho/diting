@@ -19,7 +19,85 @@ pub(crate) use super::domcore_scan_d2::post_insert_scan_reactions;
 use super::domcore_scan_d2::{post_remove_scan_reactions_ex, scan_bits_of};
 use super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
 use super::htmlelem_core_d2::{def_own_hidden, push_hide_list};
-use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_type};
+use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
+
+fn resolve_node_realm_window<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    receiver: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let as_obj = |v: Option<Local<'s, v8::Value>>| {
+        v.filter(|x| x.is_object() && !x.is_null())
+            .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+    };
+    if let Some(w) = as_obj(get_prop(scope, receiver, "_win")) {
+        return Some(w);
+    }
+    if let Some(w) = as_obj(get_prop(scope, receiver, "defaultView")) {
+        return Some(w);
+    }
+    if let Some(d) = as_obj(get_prop(scope, receiver, "ownerDocument")) {
+        if let Some(w) =
+            as_obj(get_prop(scope, d, "_win")).or_else(|| as_obj(get_prop(scope, d, "defaultView")))
+        {
+            return Some(w);
+        }
+    }
+    None
+}
+
+fn construct_realm_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctor: Local<'_, v8::Value>,
+    args: &[Local<'_, v8::Value>],
+) -> Option<Local<'s, v8::Value>> {
+    if let Ok(f) = Local::<v8::Function>::try_from(ctor) {
+        return f.new_instance(scope, args).map(Into::into);
+    }
+    let global = scope.get_current_context().global(scope);
+    let refl =
+        get_prop(scope, global, "Reflect").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let arr = v8::Array::new(scope, args.len() as i32);
+    for (i, &a) in args.iter().enumerate() {
+        arr.set_index(scope, i as u32, a);
+    }
+    call_method(scope, refl, "construct", &[ctor, arr.into()])
+}
+
+pub(crate) fn throw_type_in_node_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    receiver: Local<'_, v8::Object>,
+    msg: &str,
+) {
+    if let Some(win) = resolve_node_realm_window(scope, receiver) {
+        if let Some(te) = get_prop(scope, win, "TypeError").filter(|v| v.is_object()) {
+            let mv = v8_str(scope, msg);
+            if let Some(ex) = construct_realm_ctor(scope, te, &[mv.into()]) {
+                scope.throw_exception(ex);
+                return;
+            }
+        }
+    }
+    svg_throw_type(scope, msg);
+}
+
+pub(crate) fn throw_dom_in_node_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    receiver: Local<'_, v8::Object>,
+    msg: &str,
+    name: &str,
+) {
+    if let Some(w) = resolve_node_realm_window(scope, receiver) {
+        if let Some(ctor) = get_prop(scope, w, "DOMException").filter(|v| v.is_object()) {
+            let mv = v8_str(scope, msg);
+            let nv = v8_str(scope, name);
+            if let Some(ex) = construct_realm_ctor(scope, ctor, &[mv.into(), nv.into()]) {
+                scope.throw_exception(ex);
+                return;
+            }
+        }
+    }
+    svg_throw_dom(scope, msg, name);
+}
 
 pub(crate) fn domcore_node_external_refs() -> [RawCb; 21] {
     [
@@ -74,7 +152,7 @@ pub(crate) fn init_native_shadow_roots(
     else {
         return;
     };
-    let arr = v8::Array::new(scope, 9);
+    let arr = v8::Array::new(scope, 12);
     arr.set_index(scope, 0, ws.into());
     arr.set_index(scope, 1, has_fn);
     arr.set_index(scope, 2, add_fn);
@@ -175,6 +253,152 @@ pub(crate) fn is_element_proto_fast(
         return false;
     };
     has_proto_fast(scope, obj, ep)
+}
+
+#[inline]
+fn ensure_children_changed_protos(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    arr: Local<'_, v8::Array>,
+) {
+    if arr.get_index(scope, 9).is_some_and(|v| !v.is_undefined()) {
+        return;
+    }
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    for (idx, name) in [
+        (9u32, "HTMLScriptElement"),
+        (10u32, "SVGScriptElement"),
+        (11u32, "HTMLStyleElement"),
+    ] {
+        let proto = get_prop(scope, global, name)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .filter(|v| v.is_object())
+            .unwrap_or(null_v);
+        arr.set_index(scope, idx, proto);
+    }
+}
+
+pub(crate) fn is_style_elem_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
+    let Some(arr) = sr_slot_arr(scope, global) else {
+        return false;
+    };
+    ensure_children_changed_protos(scope, global, arr);
+    let Some(to) = super::dispatch::unwrap_platform_proxy(scope, obj) else {
+        return false;
+    };
+    let Some(proto) = to.get_prototype(scope) else {
+        return false;
+    };
+    arr.get_index(scope, 11)
+        .filter(|v| v.is_object())
+        .is_some_and(|sp| proto.strict_equals(sp))
+}
+
+pub(crate) fn is_script_elem_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
+    let Some(arr) = sr_slot_arr(scope, global) else {
+        return false;
+    };
+    ensure_children_changed_protos(scope, global, arr);
+    let Some(to) = super::dispatch::unwrap_platform_proxy(scope, obj) else {
+        return false;
+    };
+    let Some(proto) = to.get_prototype(scope) else {
+        return false;
+    };
+    arr.get_index(scope, 9)
+        .filter(|v| v.is_object())
+        .is_some_and(|p| proto.strict_equals(p))
+        || arr
+            .get_index(scope, 10)
+            .filter(|v| v.is_object())
+            .is_some_and(|p| proto.strict_equals(p))
+}
+
+/// HTML §4.12.1.1: parser-inserted `<script>` elements that were initially
+/// non-empty (even whitespace/comment only) already ran during parsing; mark
+/// them started before any DOM child mutation so later `appendChild`/`textContent`
+/// cannot re-execute them.
+pub(crate) fn maybe_mark_parser_script_started_before_mutation(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    if !is_script_elem_fast(scope, global, el) {
+        return;
+    }
+    if get_prop(scope, el, "_ditingScriptStarted").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let Some(nid) = nid_i32(scope, el) else {
+        return;
+    };
+    if !super::iframe_scripts_d1l::is_script_type_executable(scope, el) {
+        return;
+    }
+    let had_src = {
+        let sk = v8_str(scope, "src");
+        call_method(scope, el, "hasAttribute", &[sk.into()]).is_some_and(|v| v.boolean_value(scope))
+    };
+    let had_text = !super::iframe_scripts_d1l::script_child_text_content(scope, el).is_empty();
+    if had_src || had_text {
+        let tr = v8::Boolean::new(scope, true);
+        set_prop(scope, el, "_ditingScriptStarted", tr.into());
+        if let Some(ops) = ops_obj(scope, global) {
+            let nv = v8::Integer::new(scope, nid);
+            let _ = call_method(scope, ops, "op_script_mark_started", &[nv.into()]);
+        }
+    }
+}
+
+pub(crate) fn notify_element_children_changed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+) {
+    let Some(arr) = sr_slot_arr(scope, global) else {
+        return;
+    };
+    ensure_children_changed_protos(scope, global, arr);
+    let Some(to) = super::dispatch::unwrap_platform_proxy(scope, parent) else {
+        return;
+    };
+    let Some(proto) = to.get_prototype(scope) else {
+        return;
+    };
+    let is_script = arr
+        .get_index(scope, 9)
+        .filter(|v| v.is_object())
+        .is_some_and(|p| proto.strict_equals(p))
+        || arr
+            .get_index(scope, 10)
+            .filter(|v| v.is_object())
+            .is_some_and(|p| proto.strict_equals(p));
+    if is_script {
+        if get_prop(scope, parent, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_global(tc, global, "__prepareInsertedScript", &[parent.into()]);
+        }
+        return;
+    }
+    if arr
+        .get_index(scope, 11)
+        .filter(|v| v.is_object())
+        .is_some_and(|p| proto.strict_equals(p))
+    {
+        super::cssom_sheets_d1h::detach_style_sheet_obj(scope, global, parent);
+    }
 }
 
 pub(crate) fn is_native_shadow_root(
@@ -480,6 +704,35 @@ unsafe extern "C" fn cb_node_owner_doc_get(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn is_foreign_doc_connected_v2(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    start: Local<'_, v8::Object>,
+) -> bool {
+    let mut top = start;
+    for _ in 0..256 {
+        let next = get_prop(scope, top, "parentNode")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, top, "host")
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            });
+        match next {
+            Some(p) => top = p,
+            None => break,
+        }
+    }
+    if get_prop(scope, top, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+        return true;
+    }
+    if get_prop(scope, top, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+        return true;
+    }
+    super::face_d1q::is_foreign_doc_connected(scope, global, start)
+}
+
 unsafe extern "C" fn cb_node_is_connected_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -495,7 +748,7 @@ unsafe extern "C" fn cb_node_is_connected_get(info: *const FunctionCallbackInfo)
     let ok = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, "op_is_connected", &[nid]))
         .is_some_and(|v| v.boolean_value(scope))
-        || super::face_d1q::is_foreign_doc_connected(scope, global, args.this());
+        || is_foreign_doc_connected_v2(scope, global, args.this());
     rv.set_bool(ok);
 }
 
@@ -711,6 +964,9 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
     if t != 1 && t != 11 {
         return;
     }
+    if t == 1 {
+        maybe_mark_parser_script_started_before_mutation(scope, global, this);
+    }
     if t == 1 && !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
         let sv = if val.is_null_or_undefined() {
             v8_str(scope, "")
@@ -724,6 +980,7 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
             .is_some_and(|r| r.boolean_value(scope))
         {
             bump_mutation_epoch(scope, global);
+            notify_element_children_changed(scope, global, this);
             return;
         }
     }
@@ -772,6 +1029,9 @@ unsafe extern "C" fn cb_node_text_content_set(info: *const FunctionCallbackInfo)
         let bits = scan_bits_of(scope, sc).unwrap_or(0x7ff);
         let w = wrap_node(scope, global, c);
         post_remove_scan_reactions_ex(scope, global, sr_arr, w, Some(sc), bits, false);
+    }
+    if t == 1 {
+        notify_element_children_changed(scope, global, this);
     }
 }
 
@@ -828,7 +1088,16 @@ unsafe extern "C" fn cb_node_parent_node_get(info: *const FunctionCallbackInfo) 
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let nid = nid_val(scope, args.this());
+    let this = args.this();
+    if get_prop(scope, this, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
+        if let Some(od) =
+            get_prop(scope, this, "_ownerDoc").filter(|v| v.is_object() && !v.is_null())
+        {
+            rv.set(od);
+            return;
+        }
+    }
+    let nid = nid_val(scope, this);
     if !nid.is_number() {
         rv.set_null();
         return;

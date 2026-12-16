@@ -122,6 +122,33 @@ unsafe extern "C" fn cb_style_load_timer(info: *const FunctionCallbackInfo) {
     }
 }
 
+fn bump_link_load_gen(scope: &mut v8::PinScope<'_, '_>, link: Local<'_, v8::Object>) -> i32 {
+    let next = get_prop(scope, link, "_ditingLinkLoadGen")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        .wrapping_add(1);
+    let nv = v8::Integer::new(scope, next);
+    set_prop(scope, link, "_ditingLinkLoadGen", nv.into());
+    next
+}
+
+fn is_stale_link_load(
+    scope: &mut v8::PinScope<'_, '_>,
+    link: Local<'_, v8::Object>,
+    expected_gen: Option<i32>,
+) -> bool {
+    let Some(exp) = expected_gen else {
+        return false;
+    };
+    let cur = get_prop(scope, link, "_ditingLinkLoadGen")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if cur != exp {
+        return true;
+    }
+    !get_prop(scope, link, "isConnected").is_some_and(|v| v.boolean_value(scope))
+}
+
 unsafe extern "C" fn cb_fire_link_event_timer(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -141,6 +168,15 @@ unsafe extern "C" fn cb_fire_link_event_timer(info: *const FunctionCallbackInfo)
         .get_index(scope, 1)
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "load".to_string());
+    let expected_gen = arr
+        .get_index(scope, 2)
+        .filter(|v| v.is_int32())
+        .and_then(|v| v.int32_value(scope));
+    if is_stale_link_load(scope, el, expected_gen) {
+        return;
+    }
+    let fl = v8::Boolean::new(scope, false);
+    set_prop(scope, el, "_ditingLinkPending", fl.into());
     fire_link_event(scope, global, el, &ev_type);
 }
 
@@ -187,11 +223,16 @@ fn schedule_link_event(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     ev_type: &str,
+    expected_gen: Option<i32>,
 ) {
-    let pair = v8::Array::new(scope, 2);
+    let pair = v8::Array::new(scope, if expected_gen.is_some() { 3 } else { 2 });
     pair.set_index(scope, 0, el.into());
     let ts = v8_str(scope, ev_type);
     pair.set_index(scope, 1, ts.into());
+    if let Some(g) = expected_gen {
+        let gv = v8::Integer::new(scope, g);
+        pair.set_index(scope, 2, gv.into());
+    }
     let cb = mk_fn(scope, cb_fire_link_event_timer, "", 0, pair.into());
     schedule_zero_timeout(scope, global, cb);
 }
@@ -300,6 +341,13 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
         {
             let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
         }
+    }
+    let expected_gen = ctx
+        .get_index(scope, 9)
+        .filter(|v| v.is_int32())
+        .and_then(|v| v.int32_value(scope));
+    if is_stale_link_load(scope, link, expected_gen) {
+        return;
     }
 
     let raw_resp = args.get(0).to_rust_string_lossy(scope);
@@ -469,6 +517,8 @@ unsafe extern "C" fn cb_sheet_fetch_settled(info: *const FunctionCallbackInfo) {
             }
         }
     }
+    let fl = v8::Boolean::new(scope, false);
+    set_prop(scope, link, "_ditingLinkPending", fl.into());
     fire_link_event(scope, global, link, "load");
 }
 
@@ -507,12 +557,21 @@ unsafe extern "C" fn cb_sheet_fetch_rejected(info: *const FunctionCallbackInfo) 
             let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
         }
     }
+    let expected_gen = ctx
+        .get_index(scope, 9)
+        .filter(|v| v.is_int32())
+        .and_then(|v| v.int32_value(scope));
+    if is_stale_link_load(scope, link, expected_gen) {
+        return;
+    }
     let err = args.get(0);
     let msg = Local::<v8::Object>::try_from(err)
         .ok()
         .and_then(|o| get_prop(scope, o, "message"))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| err.to_rust_string_lossy(scope));
+    let fl = v8::Boolean::new(scope, false);
+    set_prop(scope, link, "_ditingLinkPending", fl.into());
     report_sheet_error(scope, global, link, &abs, &msg);
 }
 
@@ -547,6 +606,9 @@ fn prepare_stylesheet_link(
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "inert".to_string());
     if kind != "sheet" && kind != "preload" && kind != "modulepreload" {
+        let _ = bump_link_load_gen(scope, link);
+        let fl = v8::Boolean::new(scope, false);
+        set_prop(scope, link, "_ditingLinkPending", fl.into());
         return;
     }
     let is_sheet = kind == "sheet";
@@ -618,6 +680,7 @@ fn prepare_stylesheet_link(
     let Some(abs) = abs_url else {
         return;
     };
+    let load_gen = bump_link_load_gen(scope, link);
 
     if let Some(bodies) = call_global(scope, global, "_extSheetBodies", &[])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -627,7 +690,7 @@ fn prepare_stylesheet_link(
             .get(scope, ak.into())
             .is_some_and(|v| !v.is_null_or_undefined())
         {
-            schedule_link_event(scope, global, link, "load");
+            schedule_link_event(scope, global, link, "load", Some(load_gen));
             return;
         }
         let rk = v8_str(scope, &format!("\u{0}rejected_sheet:{abs}"));
@@ -635,7 +698,7 @@ fn prepare_stylesheet_link(
             .get(scope, rk.into())
             .is_some_and(|v| !v.is_null_or_undefined())
         {
-            schedule_link_event(scope, global, link, "error");
+            schedule_link_event(scope, global, link, "error", Some(load_gen));
             return;
         }
     }
@@ -652,7 +715,7 @@ fn prepare_stylesheet_link(
         .is_some_and(|v| !v.boolean_value(scope));
         flush_csp_violations(scope, global);
         if url_blocked {
-            schedule_link_event(scope, global, link, "error");
+            schedule_link_event(scope, global, link, "error", Some(load_gen));
             return;
         }
     }
@@ -701,7 +764,7 @@ fn prepare_stylesheet_link(
                         map.set(scope, abs_v.into(), body.into());
                     }
                 }
-                schedule_link_event(scope, global, link, "load");
+                schedule_link_event(scope, global, link, "load", Some(load_gen));
             }
             Err(msg) => {
                 report_sheet_error(scope, global, link, &abs, msg);
@@ -859,7 +922,7 @@ fn prepare_stylesheet_link(
                         let _ = map.set(scope, kv.into(), po.into());
                     }
                 }
-                let ctx = v8::Array::new(scope, 9);
+                let ctx = v8::Array::new(scope, 10);
                 ctx.set_index(scope, 0, link.into());
                 ctx.set_index(scope, 1, abs_v.into());
                 ctx.set_index(scope, 2, t0);
@@ -875,6 +938,8 @@ fn prepare_stylesheet_link(
                 ctx.set_index(scope, 7, pkv.into());
                 let ts = v8::Boolean::new(scope, track_settle);
                 ctx.set_index(scope, 8, ts.into());
+                let lgv = v8::Integer::new(scope, load_gen);
+                ctx.set_index(scope, 9, lgv.into());
                 let on_ok = mk_fn(scope, cb_sheet_fetch_settled, "", 1, ctx.into());
                 let on_err = mk_fn(scope, cb_sheet_fetch_rejected, "", 1, ctx.into());
                 let _ = call_method(scope, po, "then", &[on_ok.into(), on_err.into()]);
@@ -938,8 +1003,12 @@ fn prepare_stylesheet_links_in(
         let _ = call_method(scope, ops, "op_sheet_link_reset", &[csv.into()]);
     }
     let sk = v8_str(scope, "_sheetObj");
+    let fl = v8::Boolean::new(scope, false);
     for link in links {
         link.delete(scope, sk.into());
+        if initial_parse {
+            set_prop(scope, link, "_ditingLinkPending", fl.into());
+        }
         prepare_stylesheet_link(scope, global, link.into(), initial_parse);
     }
 }
@@ -964,6 +1033,28 @@ pub(crate) fn prepare_inserted_subtree_direct(
             "__upgradeCustomElementsIn",
             &[root, tv.into(), scan.into()],
         );
+    }
+    let mut pending_links: Vec<Local<v8::Object>> = Vec::new();
+    if (bits & 0x010) != 0 && (bits & 0x008) != 0 {
+        let lk =
+            v8::String::new_from_one_byte(scope, b"l", v8::NewStringType::Internalized).unwrap();
+        if let Some(l_arr) = scan
+            .get(scope, lk.into())
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            let tr = v8::Boolean::new(scope, true);
+            for i in 0..l_arr.length() {
+                if let Some(nv) = l_arr.get_index(scope, i) {
+                    let num_v = v8::Number::new(scope, nv.number_value(scope).unwrap_or(0.0));
+                    if let Some(link) = call_global(scope, global, "_wrapEl", &[num_v.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        set_prop(scope, link, "_ditingLinkPending", tr.into());
+                        pending_links.push(link);
+                    }
+                }
+            }
+        }
     }
     if (bits & 0x008) != 0 {
         let sk =
@@ -992,9 +1083,53 @@ pub(crate) fn prepare_inserted_subtree_direct(
                     }
                 }
             }
-            for script in scripts {
-                let _ = call_global(scope, global, "__prepareInsertedScript", &[script.into()]);
+            let fk = v8::String::new_from_one_byte(scope, b"f", v8::NewStringType::Internalized)
+                .unwrap();
+            let mut frames: Vec<Local<v8::Object>> = Vec::new();
+            if let Some(f_arr) = scan
+                .get(scope, fk.into())
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                .filter(|a| a.length() > 0)
+            {
+                let tr = v8::Boolean::new(scope, true);
+                for i in 0..f_arr.length() {
+                    if let Some(nv) = f_arr.get_index(scope, i) {
+                        let num_v = v8::Number::new(scope, nv.number_value(scope).unwrap_or(0.0));
+                        if let Some(fr) = call_global(scope, global, "_wrapEl", &[num_v.into()])
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            set_prop(scope, fr, "_ditingIframePending", tr.into());
+                            frames.push(fr);
+                        }
+                    }
+                }
             }
+            let fl = v8::Boolean::new(scope, false);
+            for script in scripts {
+                if !frames.is_empty() {
+                    for &fr in &frames {
+                        let precedes =
+                            call_method(scope, fr, "compareDocumentPosition", &[script.into()])
+                                .and_then(|v| v.int32_value(scope))
+                                .is_some_and(|p| (p & 4) != 0);
+                        if precedes {
+                            set_prop(scope, fr, "_ditingIframePending", fl.into());
+                        }
+                    }
+                }
+                if get_prop(scope, script, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+                    let _ = call_global(scope, global, "__prepareInsertedScript", &[script.into()]);
+                }
+            }
+            for fr in frames {
+                set_prop(scope, fr, "_ditingIframePending", fl.into());
+            }
+        }
+    }
+    if !pending_links.is_empty() {
+        let fl = v8::Boolean::new(scope, false);
+        for link in pending_links {
+            set_prop(scope, link, "_ditingLinkPending", fl.into());
         }
     }
     if (bits & 0x010) != 0 {
@@ -1078,7 +1213,9 @@ unsafe extern "C" fn cb_prepare_inserted_subtree(info: *const FunctionCallbackIn
         }
     }
     for script in scripts {
-        let _ = call_global(scope, global, "__prepareInsertedScript", &[script.into()]);
+        if get_prop(scope, script, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+            let _ = call_global(scope, global, "__prepareInsertedScript", &[script.into()]);
+        }
     }
     if let Some(l_arr) =
         get_prop(scope, scan, "l").and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -1156,12 +1293,7 @@ unsafe extern "C" fn cb_prepare_initial_stylesheets(info: *const FunctionCallbac
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             .is_some_and(|a| a.length() > 0)
         {
-            let _ = call_global(
-                scope,
-                global,
-                "_registerIframesIn",
-                &[root.into(), sc.into()],
-            );
+            super::domcore_scan_d2::register_iframes_in_host(scope, global, root.into(), sc.into());
         }
     }
 }
@@ -1180,7 +1312,7 @@ unsafe extern "C" fn cb_fire_parser_script_event(info: *const FunctionCallbackIn
         return;
     };
     let ev_type = args.get(1).to_rust_string_lossy(scope);
-    schedule_link_event(scope, global, el, &ev_type);
+    schedule_link_event(scope, global, el, &ev_type, None);
 }
 
 pub fn install_insertion_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

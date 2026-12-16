@@ -20,10 +20,10 @@ use super::css_rules_keyframes_d1m::{
     sync_keyframes_indices, validate_and_norm_key_text, validate_and_norm_selector_via_op,
 };
 use super::css_rules_parse_d1m::{
-    collapse_ws, cs_valid_decl_head, escape_css_string, norm_condition, norm_selector,
-    parse_and_normalize_media_query, parse_at_head, parse_container_conditions, parse_import_parts,
-    parse_media_query_list, parse_namespace_strict, quote_urls, scan_css, serialize_keyframes_name,
-    split_top, CssItem, CS_ORDER,
+    collapse_ws, cs_valid_decl_head, escape_css_string, is_valid_selector_text, norm_condition,
+    norm_selector, parse_and_normalize_media_query, parse_at_head, parse_container_conditions,
+    parse_import_parts, parse_media_query_list, parse_namespace_strict, quote_urls, scan_css,
+    serialize_keyframes_name, split_top, CssItem, CS_ORDER,
 };
 use super::css_rules_sheet_d1m::{
     cb_cs_get, cb_cs_set, cb_global_helper, cb_list_op, cb_media_list_op, cb_sheet_method,
@@ -293,6 +293,9 @@ fn build_rule_rec<'s>(
         if !item.block {
             return None;
         }
+        if !is_valid_selector_text(&item.head) {
+            return None;
+        }
         let data = v8::Object::new(scope);
         let kind_v = v8_str(scope, "style");
         let sel = validate_and_norm_selector_via_op(scope, global, &item.head)
@@ -307,7 +310,8 @@ fn build_rule_rec<'s>(
         let r = mk_rule(scope, global, slot, "CSSStyleRule", data)?;
 
         let inner = scan_css(&item.body);
-        let own_str = inner
+        let first_block = inner.iter().position(|x| x.block).unwrap_or(inner.len());
+        let own_str = inner[..first_block]
             .iter()
             .filter(|x| !x.block)
             .map(|x| x.head.as_str())
@@ -317,13 +321,48 @@ fn build_rule_rec<'s>(
             set_prop(scope, data, "style", st.into());
         }
         let mut idx = 0u32;
-        for x in &inner {
+        let mut pending: Vec<String> = Vec::new();
+        for x in &inner[first_block..] {
+            if !x.block && !x.head.starts_with('@') {
+                pending.push(x.head.clone());
+                continue;
+            }
+            if !pending.is_empty() {
+                let joined = pending.join("; ");
+                pending.clear();
+                let nd_data = v8::Object::new(scope);
+                let nkv = v8_str(scope, "nested-declarations");
+                set_prop(scope, nd_data, "kind", nkv.into());
+                set_prop(scope, nd_data, "parent", r.into());
+                set_prop(scope, nd_data, "sheet", sheet);
+                if let Some(nr) = mk_rule(scope, global, slot, "CSSNestedDeclarations", nd_data) {
+                    if let Some(st) = make_decl(scope, global, &joined, nr) {
+                        set_prop(scope, nd_data, "style", st.into());
+                    }
+                    kids.set_index(scope, idx, nr.into());
+                    idx += 1;
+                }
+            }
             if x.block {
                 if let Some(c) = build_rule_rec(scope, global, slot, x, r.into(), sheet, depth + 1)
                 {
                     kids.set_index(scope, idx, c.into());
                     idx += 1;
                 }
+            }
+        }
+        if !pending.is_empty() {
+            let joined = pending.join("; ");
+            let nd_data = v8::Object::new(scope);
+            let nkv = v8_str(scope, "nested-declarations");
+            set_prop(scope, nd_data, "kind", nkv.into());
+            set_prop(scope, nd_data, "parent", r.into());
+            set_prop(scope, nd_data, "sheet", sheet);
+            if let Some(nr) = mk_rule(scope, global, slot, "CSSNestedDeclarations", nd_data) {
+                if let Some(st) = make_decl(scope, global, &joined, nr) {
+                    set_prop(scope, nd_data, "style", st.into());
+                }
+                kids.set_index(scope, idx, nr.into());
             }
         }
         return Some(r);
@@ -415,6 +454,8 @@ fn build_rule_rec<'s>(
         };
         let cond = if name == "layer" || name == "starting-style" {
             String::new()
+        } else if name == "media" {
+            parse_media_query_list(&rest).join(", ")
         } else if name == "supports" {
             collapse_ws(&rest)
         } else {
@@ -433,13 +474,61 @@ fn build_rule_rec<'s>(
         set_prop(scope, data, "sheet", sheet);
         set_prop(scope, data, "children", kids.into());
         let r = mk_rule(scope, global, slot, cls, data)?;
+        let in_style_ctx = {
+            let mut cur_p = parent;
+            let mut found = false;
+            for _ in 0..16 {
+                if !cur_p.is_object() || cur_p.is_null() {
+                    break;
+                }
+                let Some(pd) = get_rec(scope, global, slot, cur_p) else {
+                    break;
+                };
+                let pk = get_prop(scope, pd, "kind")
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                if pk == "style" {
+                    found = true;
+                    break;
+                }
+                cur_p = get_prop(scope, pd, "parent").unwrap_or_else(|| v8::null(scope).into());
+            }
+            found
+        };
         let mut idx = 0u32;
+        let mut pending_decls: Vec<String> = Vec::new();
+        let flush_nested =
+            |sc: &mut v8::PinScope<'s, '_>, decls: &mut Vec<String>, idx_ref: &mut u32| {
+                if decls.is_empty() {
+                    return;
+                }
+                let joined = decls.join("; ");
+                decls.clear();
+                let nd_data = v8::Object::new(sc);
+                let nkv = v8_str(sc, "nested-declarations");
+                set_prop(sc, nd_data, "kind", nkv.into());
+                set_prop(sc, nd_data, "parent", r.into());
+                set_prop(sc, nd_data, "sheet", sheet);
+                if let Some(nr) = mk_rule(sc, global, slot, "CSSNestedDeclarations", nd_data) {
+                    if let Some(st) = make_decl(sc, global, &joined, nr) {
+                        set_prop(sc, nd_data, "style", st.into());
+                    }
+                    kids.set_index(sc, *idx_ref, nr.into());
+                    *idx_ref += 1;
+                }
+            };
         for x in &scan_css(&item.body) {
+            if in_style_ctx && !x.block && !x.head.starts_with('@') {
+                pending_decls.push(x.head.clone());
+                continue;
+            }
+            flush_nested(scope, &mut pending_decls, &mut idx);
             if let Some(c) = build_rule_rec(scope, global, slot, x, r.into(), sheet, depth + 1) {
                 kids.set_index(scope, idx, c.into());
                 idx += 1;
             }
         }
+        flush_nested(scope, &mut pending_decls, &mut idx);
         return Some(r);
     }
 
@@ -649,6 +738,10 @@ fn serialize_rule_depth(
     };
 
     match kind.as_str() {
+        "nested-declarations" => get_prop(scope, d, "style")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .map(|s| decl_text(scope, s))
+            .unwrap_or_default(),
         "style" => {
             let sel = get_prop(scope, d, "selector")
                 .map(|v| v.to_rust_string_lossy(scope))

@@ -434,11 +434,11 @@ pub(crate) fn set_element_html_native_with_cmd(
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                 .is_some_and(|a| a.length() > 0)
             {
-                let _ = call_global(
+                super::domcore_scan_d2::register_iframes_in_host(
                     scope,
                     global,
-                    "_registerIframesIn",
-                    &[this.into(), sc.into()],
+                    this.into(),
+                    sc.into(),
                 );
             }
             if super::domcore_scan_d2::in_iframe_doc_root(scope, this.into()) {
@@ -465,7 +465,7 @@ pub(crate) fn set_element_html_native_with_cmd(
             &[this.into(), bf.into(), sc_arg],
         );
     } else {
-        let _ = call_global(scope, global, "_registerIframesIn", &[this.into(), sc_arg]);
+        super::domcore_scan_d2::register_iframes_in_host(scope, global, this.into(), sc_arg);
         let _ = call_global(
             scope,
             global,
@@ -527,6 +527,11 @@ unsafe extern "C" fn cb_el_inner_html_set(info: *const FunctionCallbackInfo) {
         s
     };
     let global = scope.get_current_context().global(scope);
+    super::domcore_node_d2::maybe_mark_parser_script_started_before_mutation(
+        scope,
+        global,
+        args.this(),
+    );
     set_element_inner_html_native(scope, global, args.this(), html_s);
 }
 

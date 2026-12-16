@@ -19,7 +19,7 @@ use super::value_families::call_method;
 // 1. CSS `clip-path` bounding box parser
 // ============================================================================
 
-fn parse_len_pct(tok: &str, basis: f64) -> Option<f64> {
+pub(super) fn parse_len_pct(tok: &str, basis: f64) -> Option<f64> {
     let t = tok.trim();
     if t.is_empty() {
         return None;
@@ -55,7 +55,7 @@ fn parse_pos_tok(tok: &str, basis: f64, is_x: bool) -> Option<f64> {
     }
 }
 
-fn extract_fn_args<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn extract_fn_args<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
     let lower = raw.to_ascii_lowercase();
     let needle = format!("{name}(");
     let pos = lower.find(&needle)?;
@@ -990,4 +990,435 @@ pub(super) fn evaluate_iframe_chain_projection(
         ratio,
         zero_root_bounds: false,
     }
+}
+
+// ============================================================================
+// 4. IntersectionObserver v2: visual effects & paint-order occlusion
+// ============================================================================
+
+use super::intersection_geom::{
+    color_is_visible, expand_for_filter_css, extract_shadow_lengths, mat4_is_3d,
+    split_top_level_commas,
+};
+
+fn elem_stacking_order(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> (i32, bool, bool) {
+    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
+    let Some(gcs_fn) = global
+        .get(scope, gcs_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return (0, false, false);
+    };
+    let mut top_z = 0i32;
+    let mut is_stacked = false;
+    let mut has_preserve_3d_parent = false;
+    let mut cur = Some(el);
+    let mut depth = 0usize;
+    while let Some(node) = cur {
+        if depth > 64 {
+            break;
+        }
+        if let Some(cs) = gcs_fn
+            .call(scope, global.into(), &[node.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let pos = cs_str(scope, cs, "position");
+            let zi_raw = cs_str(scope, cs, "z-index");
+            let zi = zi_raw.parse::<i32>().ok();
+            let op = cs_str(scope, cs, "opacity").parse::<f64>().unwrap_or(1.0);
+            let tf = cs_str(scope, cs, "transform");
+            let ts = cs_str(scope, cs, "transform-style");
+            if depth > 0 && ts == "preserve-3d" {
+                has_preserve_3d_parent = true;
+            }
+            let positioned = matches!(pos.as_str(), "relative" | "absolute" | "fixed" | "sticky");
+            if let Some(z) = zi {
+                if positioned || depth == 0 {
+                    top_z = z;
+                    is_stacked = true;
+                }
+            } else if positioned || op < 1.0 || (!tf.is_empty() && tf != "none") {
+                is_stacked = true;
+            }
+        }
+        cur = flat_tree_parent(scope, node);
+        depth += 1;
+    }
+    (top_z, is_stacked, has_preserve_3d_parent)
+}
+
+fn has_target_visual_effects(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    start_el: Local<'_, v8::Object>,
+) -> bool {
+    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
+    let Some(gcs_fn) = global
+        .get(scope, gcs_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let mut cur_el = Some(start_el);
+    for _ in 0..128 {
+        let Some(el) = cur_el else {
+            break;
+        };
+        if let Some(cs) = gcs_fn
+            .call(scope, global.into(), &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let op = cs_str(scope, cs, "opacity").parse::<f64>().unwrap_or(1.0);
+            if op < 1.0 - 1e-6 {
+                return true;
+            }
+            for prop in [
+                "filter",
+                "backdrop-filter",
+                "clip-path",
+                "mask-image",
+                "-webkit-mask-image",
+                "perspective",
+                "-webkit-box-reflect",
+            ] {
+                let v = cs_str(scope, cs, prop);
+                if !v.is_empty() && v != "none" {
+                    return true;
+                }
+            }
+            let mbm = cs_str(scope, cs, "mix-blend-mode");
+            if !mbm.is_empty() && mbm != "normal" {
+                return true;
+            }
+            let tf = cs_str(scope, cs, "transform");
+            if !tf.is_empty() && tf != "none" {
+                if let Some(m) = parse_computed_transform_mat4(&tf) {
+                    if mat4_is_3d(&m) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(p) = flat_tree_parent(scope, el) {
+            cur_el = Some(p);
+        } else if let Some(doc) = doc_of_node(scope, el) {
+            cur_el = enclosing_frame_el(scope, doc);
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn is_occluded_in_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    subject: Local<'_, v8::Object>,
+    (tx0, ty0, tx1, ty1): (f64, f64, f64, f64),
+) -> bool {
+    if tx1 <= tx0 || ty1 <= ty0 {
+        return false;
+    }
+    let gcs_k = v8::String::new(scope, "getComputedStyle").unwrap();
+    let Some(gcs_fn) = global
+        .get(scope, gcs_k.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let (subj_z, subj_stacked, subj_p3d) = elem_stacking_order(scope, global, subject);
+    let sel = v8::String::new(scope, "*").unwrap();
+    let Some(all) = call_method(scope, doc, "querySelectorAll", &[sel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let len = get_prop(scope, all, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+        .min(2048);
+    let mut seen_subject = false;
+    for i in 0..len {
+        let Some(el) = all
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if el.strict_equals(subject.into()) {
+            seen_subject = true;
+            continue;
+        }
+        let tag = get_prop(scope, el, "localName")
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            tag.as_str(),
+            "html"
+                | "head"
+                | "body"
+                | "style"
+                | "script"
+                | "meta"
+                | "link"
+                | "title"
+                | "defs"
+                | "filter"
+                | "clippath"
+                | "mask"
+                | "fegaussianblur"
+                | "feoffset"
+                | "fedropshadow"
+                | "fecolormatrix"
+                | "femerge"
+                | "femergenode"
+                | "fecomposite"
+                | "feblend"
+        ) {
+            continue;
+        }
+        if call_method(scope, el, "contains", &[subject.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+            || call_method(scope, subject, "contains", &[el.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            continue;
+        }
+        let Some(cs) = gcs_fn
+            .call(scope, global.into(), &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if cs_str(scope, cs, "display") == "none" {
+            continue;
+        }
+        let vis = cs_str(scope, cs, "visibility");
+        if !vis.is_empty() && vis != "visible" {
+            continue;
+        }
+        let op = cs_str(scope, cs, "opacity").parse::<f64>().unwrap_or(1.0);
+        if op <= 0.0 {
+            continue;
+        }
+        let (el_z, el_stacked, el_p3d) = elem_stacking_order(scope, global, el);
+        let Some(rect_o) = call_method(scope, el, "getBoundingClientRect", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let (mut ex, mut ey, mut ew, mut eh) = rect_nums(scope, rect_o);
+        if ew == 0.0 && eh == 0.0 {
+            if let Some((sx, sy, sw, sh)) =
+                super::intersection_api::svg_elem_vp_rect(scope, el, &tag)
+            {
+                ex = sx;
+                ey = sy;
+                ew = sw;
+                eh = sh;
+            }
+        }
+        let base_r = (ex, ey, ex + ew, ey + eh);
+        let refl_css = super::intersection_api::matched_box_reflect(scope, doc, el, cs);
+        if let Some((px0, py0, px1, py1)) =
+            super::intersection_api::box_reflect_rect(&refl_css, base_r)
+        {
+            if px0 < tx1 && px1 > tx0 && py0 < ty1 && py1 > ty0 {
+                return true;
+            }
+        }
+        let mut paints_after = if el_z != subj_z {
+            el_z > subj_z
+        } else if el_stacked != subj_stacked {
+            el_stacked
+        } else {
+            seen_subject
+        };
+        // 3D preserve-3d depth test against z=0 plane of subject.
+        let tf = cs_str(scope, cs, "transform");
+        if (el_p3d || subj_p3d) && !tf.is_empty() && tf != "none" {
+            if let Some(m) = parse_computed_transform_mat4(&tf) {
+                if mat4_is_3d(&m) {
+                    let (ox, oy) =
+                        parse_transform_origin_xy(&cs_str(scope, cs, "transform-origin"), ew, eh);
+                    let mut max_z = f64::NEG_INFINITY;
+                    for &(cx, cy) in &[(0.0, 0.0), (ew, 0.0), (0.0, eh), (ew, eh)] {
+                        let pt = mat4_transform_pt(&m, cx - ox, cy - oy);
+                        let z = if pt[3].abs() > 1e-6 {
+                            pt[2] / pt[3]
+                        } else {
+                            pt[2]
+                        };
+                        if z > max_z {
+                            max_z = z;
+                        }
+                    }
+                    if max_z > 0.01 {
+                        paints_after = true;
+                    } else if max_z < -0.01 {
+                        paints_after = false;
+                    }
+                }
+            }
+        }
+        if !paints_after {
+            continue;
+        }
+        let mut paint_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let bg = cs_str(scope, cs, "background-color");
+        let bgi = cs_str(scope, cs, "background-image");
+        let has_border = ["top", "right", "bottom", "left"].iter().any(|side| {
+            cs_px(scope, cs, &format!("border-{side}-width")) > 0.0
+                && cs_str(scope, cs, &format!("border-{side}-style")) != "none"
+                && color_is_visible(&cs_str(scope, cs, &format!("border-{side}-color")))
+        });
+        let is_replaced = matches!(
+            tag.as_str(),
+            "img"
+                | "canvas"
+                | "video"
+                | "iframe"
+                | "input"
+                | "textarea"
+                | "select"
+                | "button"
+                | "rect"
+                | "circle"
+                | "ellipse"
+                | "path"
+                | "polygon"
+                | "foreignobject"
+        );
+        let has_visible_text = if color_is_visible(&cs_str(scope, cs, "color")) {
+            get_prop(scope, el, "childNodes")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_some_and(|cn| {
+                    let cl = get_prop(scope, cn, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    for j in 0..cl.min(16) {
+                        if let Some(ch) = cn
+                            .get_index(scope, j)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            if get_prop(scope, ch, "nodeType").and_then(|v| v.int32_value(scope))
+                                == Some(3)
+                                && get_prop(scope, ch, "data").is_some_and(|d| {
+                                    !d.to_rust_string_lossy(scope).trim().is_empty()
+                                })
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                })
+        } else {
+            false
+        };
+        let base_paints = color_is_visible(&bg)
+            || (!bgi.is_empty() && bgi != "none")
+            || has_border
+            || is_replaced
+            || has_visible_text;
+        let filter_s = cs_str(scope, cs, "filter");
+        if let Some(fr) = expand_for_filter_css(scope, doc, &filter_s, base_r) {
+            paint_rects.push(fr);
+        } else if base_paints && ew > 0.0 && eh > 0.0 {
+            paint_rects.push(base_r);
+        }
+        let bsh = cs_str(scope, cs, "box-shadow");
+        if !bsh.is_empty() && bsh != "none" {
+            for part in split_top_level_commas(&bsh) {
+                let (is_inset, nums) = extract_shadow_lengths(part);
+                if !is_inset && nums.len() >= 2 {
+                    let ox = nums[0];
+                    let oy = nums[1];
+                    let blur = nums.get(2).copied().unwrap_or(0.0).abs() * 1.5;
+                    let spread = nums.get(3).copied().unwrap_or(0.0);
+                    let sx0 = base_r.0 + ox - spread - blur;
+                    let sy0 = base_r.1 + oy - spread - blur;
+                    let sx1 = base_r.2 + ox + spread + blur;
+                    let sy1 = base_r.3 + oy + spread + blur;
+                    if sx1 > sx0 && sy1 > sy0 {
+                        paint_rects.push((sx0, sy0, sx1, sy1));
+                    }
+                }
+            }
+        }
+        let tsh = cs_str(scope, cs, "text-shadow");
+        if !tsh.is_empty() && tsh != "none" {
+            for part in split_top_level_commas(&tsh) {
+                let (_, nums) = extract_shadow_lengths(part);
+                if nums.len() >= 2 {
+                    let ox = nums[0];
+                    let oy = nums[1];
+                    let blur = nums.get(2).copied().unwrap_or(0.0).abs() * 1.5;
+                    let sx0 = base_r.0 + ox - blur;
+                    let sy0 = base_r.1 + oy - blur;
+                    let sx1 = base_r.2 + ox + blur;
+                    let sy1 = base_r.3 + oy + blur;
+                    if sx1 > sx0 && sy1 > sy0 {
+                        paint_rects.push((sx0, sy0, sx1, sy1));
+                    }
+                }
+            }
+        }
+        for (px0, py0, px1, py1) in paint_rects {
+            if px0 < tx1 && px1 > tx0 && py0 < ty1 && py1 > ty0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn evaluate_target_visibility(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ix0: f64,
+    iy0: f64,
+    iw: f64,
+    ih: f64,
+) -> bool {
+    if has_target_visual_effects(scope, global, target) {
+        return false;
+    }
+    let Some(mut cur_doc) = doc_of_node(scope, target) else {
+        return true;
+    };
+    let mut cur_subj = target;
+    let mut rx0 = ix0;
+    let mut ry0 = iy0;
+    let mut rx1 = ix0 + iw;
+    let mut ry1 = iy0 + ih;
+    for _ in 0..8 {
+        if is_occluded_in_doc(scope, global, cur_doc, cur_subj, (rx0, ry0, rx1, ry1)) {
+            return false;
+        }
+        let Some(frame_el) = enclosing_frame_el(scope, cur_doc) else {
+            break;
+        };
+        if let Some(frect) = call_method(scope, frame_el, "getBoundingClientRect", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let (fx, fy, fw, fh) = rect_nums(scope, frect);
+            rx0 = (fx + rx0).max(fx);
+            ry0 = (fy + ry0).max(fy);
+            rx1 = (fx + rx1).min(fx + fw);
+            ry1 = (fy + ry1).min(fy + fh);
+        }
+        cur_subj = frame_el;
+        let Some(parent_doc) = doc_of_node(scope, frame_el) else {
+            break;
+        };
+        cur_doc = parent_doc;
+    }
+    true
 }

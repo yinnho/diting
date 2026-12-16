@@ -160,8 +160,7 @@ pub(super) fn query_client_offset_geom(
 ) -> Option<[f64; 6]> {
     let nid = nid_i32(scope, el)?;
     let mut op_arg = if need_offset_parent {
-        call_global(scope, global, "_ditingOffsetParent", &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        offset_parent_native(scope, global, el)
             .and_then(|o| nid_i32(scope, o))
             .map(|i| i.to_string())
             .unwrap_or_default()
@@ -749,13 +748,45 @@ unsafe extern "C" fn cb_el_geom_get(info: *const FunctionCallbackInfo) {
             rv.set(v8::Number::new(scope, n).into());
         }
         4 => {
-            let v = call_global(scope, global, "_ditingOffsetParent", &[this.into()])
+            let v: Local<v8::Value> = offset_parent_native(scope, global, this)
+                .map(Into::into)
                 .unwrap_or_else(|| v8::null(scope).into());
             rv.set(v);
         }
         5 | 6 => {
             let axis_w = args.data().int32_value(scope).unwrap_or(5) == 5;
-            let n = if !is_viewport_root(scope, this) {
+            let is_non_replaced_inline = !is_viewport_root(scope, this)
+                && get_prop(scope, this, "localName")
+                    .filter(|v| v.is_string())
+                    .is_some_and(|v| {
+                        let ln = v.to_rust_string_lossy(scope).to_ascii_lowercase();
+                        !matches!(
+                            ln.as_str(),
+                            "img"
+                                | "iframe"
+                                | "input"
+                                | "textarea"
+                                | "select"
+                                | "button"
+                                | "canvas"
+                                | "video"
+                                | "audio"
+                                | "svg"
+                                | "object"
+                                | "embed"
+                        )
+                    })
+                && call_global(scope, global, "getComputedStyle", &[this.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|cs| get_prop(scope, cs, "display"))
+                    .filter(|v| v.is_string())
+                    .is_some_and(|v| {
+                        let d = v.to_rust_string_lossy(scope);
+                        d == "inline" || d == "inline list-item"
+                    });
+            let n = if is_non_replaced_inline {
+                0.0
+            } else if !is_viewport_root(scope, this) {
                 if let Some(g) = query_client_offset_geom(scope, global, this, false) {
                     let val = if axis_w { g[2] } else { g[3] };
                     if val > 0.0 {
@@ -993,6 +1024,245 @@ unsafe extern "C" fn cb_el_gcr(info: *const FunctionCallbackInfo) {
     rv.set(out.into());
 }
 
+fn cs_prop(scope: &mut v8::PinScope<'_, '_>, cs: Local<'_, v8::Object>, prop: &str) -> String {
+    let pk = v8_str(scope, prop);
+    call_method(scope, cs, "getPropertyValue", &[pk.into()])
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn establishes_fixed_cb(scope: &mut v8::PinScope<'_, '_>, cs: Local<'_, v8::Object>) -> bool {
+    let tf = cs_prop(scope, cs, "transform");
+    if !tf.is_empty() && tf != "none" {
+        return true;
+    }
+    let persp = cs_prop(scope, cs, "perspective");
+    if !persp.is_empty() && persp != "none" {
+        return true;
+    }
+    let filt = cs_prop(scope, cs, "filter");
+    if !filt.is_empty() && filt != "none" {
+        return true;
+    }
+    let bf = cs_prop(scope, cs, "backdrop-filter");
+    if !bf.is_empty() && bf != "none" {
+        return true;
+    }
+    let contain = cs_prop(scope, cs, "contain");
+    if contain
+        .split_whitespace()
+        .any(|t| matches!(t, "paint" | "layout" | "strict" | "content"))
+    {
+        return true;
+    }
+    let wc = cs_prop(scope, cs, "will-change");
+    wc.split(|c: char| c == ',' || c.is_whitespace()).any(|t| {
+        matches!(
+            t,
+            "transform" | "perspective" | "filter" | "backdrop-filter"
+        )
+    })
+}
+
+fn flat_parent_elem<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    get_prop(scope, node, "assignedSlot")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, node, "parentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+        .or_else(|| {
+            get_prop(scope, node, "parentNode")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|p| get_prop(scope, p, "host"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+}
+
+/// CSSOM View §7 `HTMLElement.prototype.offsetParent`:
+/// - Returns `null` for disconnected, `display: none` (self or ancestor),
+///   the document root (`document.documentElement`), and `<body>` elements
+///   (non-root `<html>` elements compute their `offsetParent` normally).
+/// - For `position: fixed`, returns the nearest ancestor establishing a fixed
+///   containing block (`transform`/`perspective`/`filter`/`backdrop-filter`/
+///   `contain: paint|layout|strict|content`), or `null` if viewport-fixed.
+fn offset_parent_native<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        return None;
+    }
+    if display_none_rust(scope, global, el) {
+        return None;
+    }
+    let mut anc_chk = flat_parent_elem(scope, el);
+    for _ in 0..512 {
+        let Some(a) = anc_chk else {
+            break;
+        };
+        if display_none_rust(scope, global, a) {
+            return None;
+        }
+        anc_chk = flat_parent_elem(scope, a).filter(|n| !n.strict_equals(a.into()));
+    }
+    let doc = get_prop(scope, el, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, global, "document"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let doc_root = doc
+        .and_then(|d| get_prop(scope, d, "documentElement"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let doc_body = doc
+        .and_then(|d| get_prop(scope, d, "body"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if doc_root.is_some_and(|r| r.strict_equals(el.into())) {
+        return None;
+    }
+    let tag = get_prop(scope, el, "tagName")
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if tag.eq_ignore_ascii_case("BODY") {
+        return None;
+    }
+    let el_cs = {
+        v8::tc_scope!(let tc, scope);
+        call_global(tc, global, "getComputedStyle", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    };
+    let el_pos = el_cs
+        .map(|cs| cs_prop(scope, cs, "position"))
+        .unwrap_or_else(|| "static".to_string());
+    let el_is_fixed = el_pos == "fixed";
+    let el_is_static = el_pos.is_empty() || el_pos == "static";
+    let mut cur = flat_parent_elem(scope, el);
+    for _ in 0..512 {
+        let Some(anc) = cur else {
+            break;
+        };
+        let cs_opt = {
+            v8::tc_scope!(let tc, scope);
+            call_global(tc, global, "getComputedStyle", &[anc.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        };
+        let disp = cs_opt
+            .map(|cs| cs_prop(scope, cs, "display"))
+            .unwrap_or_default();
+        if disp != "contents" {
+            let is_fixed_cb = cs_opt.is_some_and(|cs| establishes_fixed_cb(scope, cs));
+            if el_is_fixed {
+                if is_fixed_cb {
+                    return Some(anc);
+                }
+            } else {
+                if doc_body.is_some_and(|b| b.strict_equals(anc.into())) {
+                    return Some(anc);
+                }
+                let anc_pos = cs_opt
+                    .map(|cs| cs_prop(scope, cs, "position"))
+                    .unwrap_or_else(|| "static".to_string());
+                if (!anc_pos.is_empty() && anc_pos != "static") || is_fixed_cb {
+                    return Some(anc);
+                }
+                if el_is_static {
+                    let atag = get_prop(scope, anc, "tagName")
+                        .and_then(|v| v.to_string(scope))
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    if matches!(atag.as_str(), "TD" | "TH" | "TABLE") {
+                        return Some(anc);
+                    }
+                }
+            }
+        }
+        cur = flat_parent_elem(scope, anc).filter(|n| !n.strict_equals(anc.into()));
+    }
+    None
+}
+
+fn check_vis_flat_parent<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'_, v8::Object>,
+) -> Option<Option<Local<'s, v8::Object>>> {
+    // Returns `None` if `node` is unslotted light-DOM under a shadow host (not rendered),
+    // `Some(None)` at the document root, or `Some(Some(parent_elem))`.
+    if let Some(slot) =
+        get_prop(scope, node, "assignedSlot").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return Some(Some(slot));
+    }
+    if let Some(pe) =
+        get_prop(scope, node, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if get_prop(scope, pe, "_shadowRoot")
+            .or_else(|| get_prop(scope, pe, "shadowRoot"))
+            .is_some_and(|v| v.is_object() && !v.is_null())
+        {
+            return None;
+        }
+        return Some(Some(pe));
+    }
+    if let Some(pn) =
+        get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(host) =
+            get_prop(scope, pn, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return Some(Some(host));
+        }
+    }
+    Some(None)
+}
+
+fn is_hidden_in_closed_details(
+    scope: &mut v8::PinScope<'_, '_>,
+    child: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+) -> bool {
+    let pln = get_prop(scope, parent, "localName")
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if pln != "details" {
+        return false;
+    }
+    let ok = v8_str(scope, "open");
+    if call_method(scope, parent, "hasAttribute", &[ok.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return false;
+    }
+    // In a closed `<details>`, only its first direct `<summary>` child renders.
+    if let Some(kids) =
+        get_prop(scope, parent, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let len = get_prop(scope, kids, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            if let Some(k) = kids
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let kln = get_prop(scope, k, "localName")
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                if kln == "summary" {
+                    return !k.strict_equals(child.into());
+                }
+            }
+        }
+    }
+    true
+}
+
 unsafe extern "C" fn cb_el_check_visibility(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -1020,8 +1290,11 @@ unsafe extern "C" fn cb_el_check_visibility(info: *const FunctionCallbackInfo) {
         get_prop(scope, o, "contentVisibilityAuto").is_some_and(|v| v.boolean_value(scope))
     });
     let global = scope.get_current_context().global(scope);
+    let vw = win_dim(scope, global, true);
+    let vh = win_dim(scope, global, false);
     let mut opacity = 1.0f64;
     let mut cur = Some(this);
+    let mut is_self = true;
     let mut steps = 0usize;
     while let Some(node) = cur {
         if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
@@ -1040,33 +1313,67 @@ unsafe extern "C" fn cb_el_check_visibility(info: *const FunctionCallbackInfo) {
             rv.set_bool(false);
             return;
         };
-        let gpv = |scope: &mut v8::PinScope<'_, '_>, prop: &str| -> String {
-            let pk = v8_str(scope, prop);
-            call_method(scope, cs, "getPropertyValue", &[pk.into()])
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default()
-        };
-        if gpv(scope, "display") == "none" {
+        let disp = cs_prop(scope, cs, "display");
+        if disp == "none" || (is_self && disp == "contents") {
             rv.set_bool(false);
             return;
         }
-        if vis_on && gpv(scope, "visibility") != "visible" {
+        if is_self && vis_on && cs_prop(scope, cs, "visibility") != "visible" {
             rv.set_bool(false);
             return;
         }
-        if cv_on && gpv(scope, "content-visibility") == "hidden" {
-            rv.set_bool(false);
-            return;
+        if !is_self {
+            let cv = cs_prop(scope, cs, "content-visibility");
+            if cv == "hidden" {
+                rv.set_bool(false);
+                return;
+            }
+            if cv_on && cv == "auto" {
+                if let Some(r) = call_method(scope, node, "getBoundingClientRect", &[])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let top = get_prop(scope, r, "top")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    let bottom = get_prop(scope, r, "bottom")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    let left = get_prop(scope, r, "left")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    let right = get_prop(scope, r, "right")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    let offscreen = bottom < 0.0 || top >= vh || right < 0.0 || left >= vw;
+                    if offscreen {
+                        rv.set_bool(false);
+                        return;
+                    }
+                }
+            }
         }
-        if let Ok(op) = gpv(scope, "opacity").trim().parse::<f64>() {
+        if let Ok(op) = cs_prop(scope, cs, "opacity").parse::<f64>() {
             if op.is_finite() {
                 opacity *= op;
             }
         }
-        cur = get_prop(scope, node, "parentElement")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .filter(|next| !next.strict_equals(node.into()));
+        let Some(next_opt) = check_vis_flat_parent(scope, node) else {
+            rv.set_bool(false);
+            return;
+        };
+        if let Some(parent) = next_opt {
+            if is_hidden_in_closed_details(scope, node, parent) {
+                rv.set_bool(false);
+                return;
+            }
+            if parent.strict_equals(node.into()) {
+                break;
+            }
+            cur = Some(parent);
+        } else {
+            cur = None;
+        }
+        is_self = false;
     }
     rv.set_bool(!(op_on && opacity == 0.0));
 }

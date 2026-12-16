@@ -319,12 +319,55 @@ fn check_form_action_csp(
         .unwrap_or(true)
 }
 
+fn form_can_navigate(scope: &mut v8::PinScope<'_, '_>, form: Local<'_, v8::Object>) -> bool {
+    if !get_prop(scope, form, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    let Some(doc) = get_prop(scope, form, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    if get_prop(scope, doc, "_detachedDoc").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    get_prop(scope, doc, "defaultView").is_some_and(|v| v.is_object() && !v.is_null())
+        || get_prop(scope, doc, "_win").is_some_and(|v| v.is_object() && !v.is_null())
+        || get_prop(scope, doc, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
+}
+
+fn find_ancestor_dialog<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    start: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let mut cur =
+        get_prop(scope, start, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    for _ in 0..256 {
+        let Some(node) = cur else {
+            break;
+        };
+        if get_prop(scope, node, "localName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope) == "dialog")
+        {
+            return Some(node);
+        }
+        cur =
+            get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    None
+}
+
 pub(crate) fn navigate_form_submit(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     submitter_val: Local<'_, v8::Value>,
 ) {
+    if !form_can_navigate(scope, el) {
+        return;
+    }
     let ck_name = v8_str(scope, "__diting_form_constructing_entry_list");
     let constructing_key = v8::Private::for_api(scope, Some(ck_name));
     if el
@@ -336,6 +379,45 @@ pub(crate) fn navigate_form_submit(
     let sub_obj = Local::<v8::Object>::try_from(submitter_val)
         .ok()
         .filter(|_| !submitter_val.is_null_or_undefined());
+    let raw_method = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formmethod")) {
+        el_get_attr(scope, so, "formmethod").unwrap_or_default()
+    } else {
+        el_get_attr(scope, el, "method").unwrap_or_default()
+    }
+    .to_ascii_uppercase();
+    if raw_method == "DIALOG" {
+        // HTML §4.10.21.3 dialog submission ignores `action`, `target`, `rel`, and CSP.
+        let _ = collect_submit_entries(scope, global, el, sub_obj);
+        if !form_can_navigate(scope, el) {
+            return;
+        }
+        if let Some(dialog) = find_ancestor_dialog(scope, el) {
+            if el_has_attr(scope, dialog, "open") {
+                let ret_val: Local<v8::Value> = if let Some(so) = sub_obj {
+                    let is_img = get_prop(scope, so, "localName")
+                        .and_then(|v| v.to_string(scope))
+                        .is_some_and(|s| s.to_rust_string_lossy(scope) == "input")
+                        && el_get_attr(scope, so, "type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("image"));
+                    if is_img {
+                        get_prop(scope, so, "_ditingLastClickXY")
+                            .filter(|v| v.is_string())
+                            .unwrap_or_else(|| v8_str(scope, "0,0").into())
+                    } else if el_has_attr(scope, so, "value") {
+                        get_prop(scope, so, "value")
+                            .filter(|v| !v.is_undefined())
+                            .unwrap_or_else(|| v8_str(scope, "").into())
+                    } else {
+                        v8::undefined(scope).into()
+                    }
+                } else {
+                    v8::undefined(scope).into()
+                };
+                super::html_dialog_d2::dialog_close_from_form(scope, global, dialog, ret_val);
+            }
+        }
+        return;
+    }
     let sub_attr = |scope: &mut v8::PinScope<'_, '_>, k: &str| -> Option<String> {
         sub_obj
             .and_then(|so| el_get_attr(scope, so, k))
@@ -368,18 +450,13 @@ pub(crate) fn navigate_form_submit(
             iframe_target = Some(fe);
         }
     }
-    let action = sub_attr(scope, "formaction")
-        .or_else(|| el_get_attr(scope, el, "action"))
-        .unwrap_or_default();
-    let raw_method = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formmethod")) {
-        el_get_attr(scope, so, "formmethod").unwrap_or_default()
+    let action = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formaction")) {
+        el_get_attr(scope, so, "formaction").unwrap_or_default()
     } else {
-        el_get_attr(scope, el, "method").unwrap_or_default()
-    }
-    .to_ascii_uppercase();
+        el_get_attr(scope, el, "action").unwrap_or_default()
+    };
     let method = match raw_method.as_str() {
         "POST" => "POST",
-        "DIALOG" => return,
         _ => "GET",
     };
     let raw_enctype = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formenctype"))
@@ -427,6 +504,9 @@ pub(crate) fn navigate_form_submit(
         return;
     };
     let entries = collect_submit_entries(scope, global, el, sub_obj);
+    if !form_can_navigate(scope, el) {
+        return;
+    }
     if !check_form_action_csp(scope, global, &target_url) {
         return;
     }
@@ -673,7 +753,7 @@ pub(crate) fn navigate_form_submit(
         let base_no_frag = target_url.split('#').next().unwrap_or(&target_url);
         let base_no_query = base_no_frag.split('?').next().unwrap_or(base_no_frag);
         let frag = target_url.find('#').map(|i| &target_url[i..]).unwrap_or("");
-        let full = if encoded.is_empty() {
+        let full = if encoded.is_empty() && !base_no_query.starts_with("http") {
             format!("{base_no_query}{frag}")
         } else {
             format!("{base_no_query}?{encoded}{frag}")
@@ -749,6 +829,9 @@ pub(crate) unsafe extern "C" fn cb_form_request_submit(info: *const FunctionCall
             );
             return;
         }
+    }
+    if !form_can_navigate(scope, this) {
+        return;
     }
     let fk_name = v8_str(scope, "__diting_form_firing_sub");
     let firing_key = v8::Private::for_api(scope, Some(fk_name));

@@ -439,6 +439,12 @@ fn invoke_custom_element_move_reactions(
                 stack.push(k);
             }
         }
+        if let Some(sr) = get_prop(scope, el, "_shadowRoot")
+            .or_else(|| get_prop(scope, el, "shadowRoot"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            stack.push(sr);
+        }
     }
 }
 
@@ -607,7 +613,59 @@ unsafe extern "C" fn cb_doc_adopt_node_v2(info: *const FunctionCallbackInfo) {
         rv.set(node.into());
         return;
     }
+    let old_doc_opt =
+        get_prop(scope, node, "ownerDocument").filter(|v| v.is_object() && !v.is_null());
+    let doc_changed = old_doc_opt.is_none_or(|od| !od.strict_equals(this.into()));
     let out = super::face_d1q::adopt_node_impl(scope, global, this, node.into());
+    // HTML §4.12.3 template adopting steps & CSSOM constructable stylesheet
+    // adoption steps: adopt every `<template>`'s content into the target
+    // document's template owner doc, and clear `adoptedStyleSheets` on any
+    // shadow roots when moving across documents.
+    let tpl_doc = super::htmlelem_sub_d2::appropriate_template_owner_doc(scope, global, this);
+    let mut stack = vec![node];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > 16_384 || ((visited & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        if doc_changed {
+            if let Some(sr) = get_prop(scope, cur, "_shadowRoot")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let empty = v8::Array::new(scope, 0);
+                let _ = call_global(scope, global, "__adoptedSet", &[sr.into(), empty.into()]);
+                stack.push(sr);
+            }
+        }
+        let is_html_tpl = get_prop(scope, cur, "nodeType").and_then(|v| v.int32_value(scope))
+            == Some(1)
+            && get_prop(scope, cur, "localName")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .as_deref()
+                == Some("template")
+            && get_prop(scope, cur, "namespaceURI")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .as_deref()
+                == Some("http://www.w3.org/1999/xhtml");
+        if is_html_tpl {
+            if let Some(content) = get_prop(scope, cur, "content")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = super::face_d1q::adopt_node_impl(scope, global, tpl_doc, content.into());
+                stack.push(content);
+            }
+        }
+        if let Some(cn) =
+            get_prop(scope, cur, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            for ch in collect_array_like(scope, cn) {
+                stack.push(ch);
+            }
+        }
+    }
     rv.set(out);
 }
 
@@ -674,4 +732,81 @@ pub(crate) fn is_elem_proto_fast(
     ep: Option<Local<'_, v8::Value>>,
 ) -> bool {
     ep.is_some_and(|p| has_proto_fast(scope, obj, p))
+}
+
+fn set_scan_els_flag(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    scan_v: Local<'_, v8::Value>,
+    key: &[u8],
+    prop: &str,
+    val: bool,
+) {
+    let Ok(so) = Local::<v8::Object>::try_from(scan_v) else {
+        return;
+    };
+    let k = v8::String::new_from_one_byte(scope, key, v8::NewStringType::Internalized).unwrap();
+    let Some(arr) = so
+        .get(scope, k.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return;
+    };
+    let bv = v8::Boolean::new(scope, val);
+    for i in 0..arr.length() {
+        if let Some(nv) = arr.get_index(scope, i) {
+            if let Ok(el) = Local::<v8::Object>::try_from(wrap_node(scope, global, nv)) {
+                set_prop(scope, el, prop, bv.into());
+            }
+        }
+    }
+}
+
+pub(super) fn finish_fragment_insert_reactions<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    sr_arr: Option<Local<'s, v8::Array>>,
+    this: Local<'s, v8::Object>,
+    inserted: Vec<(Local<'s, v8::Value>, Local<'s, v8::Value>, bool)>,
+) {
+    use super::domcore_node_tree_d2::{scan_has_bit, sync_doc_base_uri};
+    let any_script = inserted
+        .iter()
+        .any(|(_, sv, _)| scan_has_bit(scope, *sv, 0x008));
+    if any_script {
+        for (_, sv, _) in &inserted {
+            if scan_has_bit(scope, *sv, 0x010) {
+                set_scan_els_flag(scope, global, *sv, b"l", "_ditingLinkPending", true);
+            }
+            set_scan_els_flag(scope, global, *sv, b"f", "_ditingIframePending", true);
+        }
+    }
+    let (mut need_sel_reset, mut need_base_sync) = (false, false);
+    for &(k_v, scan_v, k_is_elem) in &inserted {
+        if any_script {
+            if scan_has_bit(scope, scan_v, 0x010) {
+                set_scan_els_flag(scope, global, scan_v, b"l", "_ditingLinkPending", false);
+            }
+            set_scan_els_flag(scope, global, scan_v, b"f", "_ditingIframePending", false);
+        }
+        need_sel_reset |= scan_has_bit(scope, scan_v, 0x800);
+        need_base_sync |= scan_has_bit(scope, scan_v, 0x1000);
+        super::domcore_scan_d2::post_insert_scan_reactions_ex(
+            scope, global, sr_arr, k_v, scan_v, k_is_elem,
+        );
+    }
+    if any_script {
+        for (_, sv, _) in &inserted {
+            if scan_has_bit(scope, *sv, 0x010) {
+                set_scan_els_flag(scope, global, *sv, b"l", "_ditingLinkPending", false);
+            }
+            set_scan_els_flag(scope, global, *sv, b"f", "_ditingIframePending", false);
+        }
+    }
+    if need_sel_reset {
+        super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, None);
+    }
+    if need_base_sync {
+        sync_doc_base_uri(scope, global);
+    }
 }

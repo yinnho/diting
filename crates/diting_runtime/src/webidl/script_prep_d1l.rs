@@ -30,68 +30,7 @@ pub(crate) fn script_prep_d1l_external_refs() -> [RawCb; 4] {
 
 use super::v8_util::read_slot_arr as sp_state;
 
-pub fn decode_data_url_bytes_rust(url: &str) -> Result<(String, Vec<u8>), &'static str> {
-    let Some(comma) = url.find(',') else {
-        return Err("Invalid dynamic script data URL");
-    };
-    let has_data_prefix = url
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"));
-    if !has_data_prefix || comma < 5 {
-        return Err("Invalid dynamic script data URL");
-    }
-    let meta = &url[5..comma];
-    let after = &url[comma + 1..];
-    let payload = match after.find('#') {
-        Some(f) => &after[..f],
-        None => after,
-    };
-    if meta.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
-        let mut encoded: String = payload
-            .chars()
-            .filter(|&c| !matches!(c, '\r' | '\n' | '\t' | '\x0C' | ' '))
-            .collect();
-        let rem = encoded.len() % 4;
-        if rem == 1 {
-            return Err("Invalid dynamic script data URL base64");
-        }
-        let valid_chars = encoded
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=');
-        let pad_count = encoded.bytes().rev().take_while(|&b| b == b'=').count();
-        let prefix = &encoded[..encoded.len().saturating_sub(pad_count)];
-        if !valid_chars || pad_count > 2 || prefix.contains('=') {
-            return Err("Invalid dynamic script data URL base64");
-        }
-        if rem > 0 {
-            for _ in 0..(4 - rem) {
-                encoded.push('=');
-            }
-        }
-        let bytes_enc = encoded.as_bytes();
-        if !bytes_enc.len().is_multiple_of(4) {
-            return Err("Invalid dynamic script data URL base64");
-        }
-        let eq_pos = bytes_enc.iter().position(|&b| b == b'=');
-        if let Some(pos) = eq_pos {
-            let tail = &bytes_enc[pos..];
-            if !(tail == b"=" || tail == b"==") || pos + tail.len() != bytes_enc.len() {
-                return Err("Invalid dynamic script data URL base64");
-            }
-        }
-        let decoded = decode_base64_clean(&encoded);
-        return Ok((meta.to_string(), decoded));
-    }
-
-    let decoded = super::fetch_helpers_d1j::percent_decode_to_bytes(payload);
-    Ok((meta.to_string(), decoded))
-}
-
-pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
-    let (_, bytes) = decode_data_url_bytes_rust(url)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
+pub use super::iframe_scripts_d1l::{decode_data_text_url_rust, decode_data_url_bytes_rust};
 
 unsafe extern "C" fn cb_decode_data_script_url(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -694,11 +633,62 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 }
                 return;
             }
+            if full_url.starts_with("data:") || full_url.starts_with("blob:") {
+                if let Some(ops) = sp_state(scope, global, slot)
+                    .and_then(|s| s.get_index(scope, 1))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
+                }
+                let tctx = v8::Array::new(scope, 2);
+                tctx.set_index(scope, 0, v8::Integer::new(scope, 7).into());
+                tctx.set_index(scope, 1, fctx.into());
+                let cb = mk_fn(scope, cb_sp_async_step, "", 0, tctx.into());
+                let z = v8::Integer::new(scope, 0);
+                let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+                return;
+            }
+            start_fetch_attempt(scope, global, fctx, 0);
+        }
+        // 7: deferred task for data:/blob: classic external script
+        7 => {
+            let Some(fctx) = ctx
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            else {
+                return;
+            };
+            let slot = fctx
+                .get_index(scope, 0)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1);
+            if let Some(ops) = sp_state(scope, global, slot)
+                .and_then(|s| s.get_index(scope, 1))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            }
+            let (Some(script), Some(url_v)) = (
+                fctx.get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                fctx.get_index(scope, 2),
+            ) else {
+                return;
+            };
+            let full_url = url_v.to_rust_string_lossy(scope);
+            let inorder = fctx
+                .get_index(scope, 4)
+                .is_some_and(|v| v.boolean_value(scope));
+            let integrity = fctx
+                .get_index(scope, 5)
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let nonce_s = fctx
+                .get_index(scope, 7)
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
             if full_url.starts_with("data:") {
-                let integrity = fctx
-                    .get_index(scope, 5)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
                 match decode_data_text_url_rust(&full_url) {
                     Ok(body_s) => {
                         let bv = v8_str(scope, &body_s);
@@ -730,10 +720,6 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 return;
             }
             if full_url.starts_with("blob:") {
-                let integrity = fctx
-                    .get_index(scope, 5)
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
                 let bytes_val = get_prop(scope, global, "__blobObjs")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     .and_then(|m| get_prop(scope, m, &full_url))
@@ -760,9 +746,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 handle_script_body(
                     scope, global, slot, script, &full_url, inorder, body_v, &nonce_s,
                 );
-                return;
             }
-            start_fetch_attempt(scope, global, fctx, 0);
         }
         // 1: fetch resolved(raw)
         1 => {
@@ -1120,6 +1104,7 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
     };
     if get_prop(scope, script, "_ditingIframeScriptStarted").is_some_and(|v| v.boolean_value(scope))
         || get_prop(scope, script, "_ditingMovedDoc").is_some_and(|v| v.boolean_value(scope))
+        || !get_prop(scope, script, "isConnected").is_some_and(|v| v.boolean_value(scope))
     {
         return;
     }
@@ -1137,6 +1122,33 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         return;
     };
     let nid = get_prop(scope, script, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    let (is_svg_script, attr_src_opt) =
+        super::iframe_scripts_d1l::script_src_or_svg_href(scope, script);
+    let child_text = if attr_src_opt.is_none() {
+        let ct = super::iframe_scripts_d1l::script_child_text_content(scope, script);
+        if ct.is_empty() {
+            return;
+        }
+        Some(ct)
+    } else {
+        None
+    };
+    if let Some(ref raw_s) = attr_src_opt {
+        if raw_s.is_empty() {
+            if !get_prop(scope, script, "_ditingScriptStarted")
+                .is_some_and(|v| v.boolean_value(scope))
+                && super::iframe_scripts_d1l::is_script_type_executable(scope, script)
+            {
+                let tr = v8::Boolean::new(scope, true);
+                set_prop(scope, script, "_ditingScriptStarted", tr.into());
+                let _ = call_method(scope, ops, "op_script_mark_started", &[nid]);
+                let cb = mk_fn(scope, cb_sp_microtask_err, "", 0, script.into());
+                let z = v8::Integer::new(scope, 0);
+                let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+            }
+            return;
+        }
+    }
     let raw_prep = call_method(scope, ops, "op_script_prepare", &[nid])
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -1151,9 +1163,32 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "inert".to_string());
-    if matches!(kind.as_str(), "inert" | "empty" | "claimed") {
-        return;
-    }
+    let svg_ext_href = if is_svg_script && attr_src_opt.is_some() {
+        if kind == "claimed"
+            || get_prop(scope, script, "_ditingScriptStarted")
+                .is_some_and(|v| v.boolean_value(scope))
+            || !super::iframe_scripts_d1l::is_script_type_executable(scope, script)
+        {
+            return;
+        }
+        let _ = call_method(scope, ops, "op_script_mark_started", &[nid]);
+        attr_src_opt.clone()
+    } else {
+        if matches!(kind.as_str(), "inert" | "empty" | "claimed") {
+            if kind == "empty"
+                && super::iframe_scripts_d1l::is_script_type_executable(scope, script)
+                && !super::iframe_scripts_d1l::script_child_text_content(scope, script).is_empty()
+            {
+                let tr = v8::Boolean::new(scope, true);
+                set_prop(scope, script, "_ditingScriptStarted", tr.into());
+                let _ = call_method(scope, ops, "op_script_mark_started", &[nid]);
+            }
+            return;
+        }
+        None
+    };
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, script, "_ditingScriptStarted", tr.into());
     super::iframe_scripts_d1l::stamp_script_prep_doc(scope, global, script, None);
     if kind == "importmap" {
         let has_src = get_prop(scope, prep, "src").is_some_and(|v| v.boolean_value(scope));
@@ -1228,32 +1263,28 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let src = get_prop(scope, prep, "src")
-        .filter(|v| v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope));
+    let src = svg_ext_href.or_else(|| {
+        get_prop(scope, prep, "src")
+            .filter(|v| v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope))
+    });
     if let Some(src_s) = src {
-        let full_url = if src_s.starts_with("http")
-            || src_s.starts_with("data:")
-            || src_s.starts_with("blob:")
-        {
-            src_s
-        } else {
-            let base_href = doc_base_url_for_script(scope, global, Some(script));
-            let Some(uct) = get_prop(scope, global, "URL")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
-                return;
-            };
-            let sv = v8_str(scope, &src_s);
-            let bv = v8_str(scope, &base_href);
-            let Some(u) = uct.new_instance(scope, &[sv.into(), bv.into()]) else {
-                return;
-            };
-            get_prop(scope, u, "href")
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or(src_s)
-        };
         let inorder = get_prop(scope, prep, "inorder").is_some_and(|v| v.boolean_value(scope));
+        let base_href = doc_base_url_for_script(scope, global, Some(script));
+        let Some(full_url) =
+            super::iframe_scripts_d1l::script_resolve_url_safe(scope, global, &base_href, &src_s)
+        else {
+            if inorder {
+                let em = v8_str(scope, "Invalid script URL");
+                let err = v8::Exception::type_error(scope, em);
+                handle_script_error(scope, global, slot, script, &src_s, true, err);
+            } else {
+                let cb = mk_fn(scope, cb_sp_microtask_err, "", 0, script.into());
+                let z = v8::Integer::new(scope, 0);
+                let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+            }
+            return;
+        };
         // CSP3 `script-src-elem` / `script-src` / `default-src` check
         // (non-parser-inserted so `'strict-dynamic'` propagates trust).
         let kv = v8_str(scope, "script-dynamic");
@@ -1343,7 +1374,8 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         let run_fn = mk_fn(scope, cb_sp_async_step, "", 0, sctx.into());
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = run_fn.call(scope, undef, &[]);
-    } else if let Some(code_v) = get_prop(scope, prep, "code").filter(|v| v.boolean_value(scope)) {
+    } else if let Some(raw_code) = child_text.filter(|s| !s.is_empty()) {
+        let code_v: Local<v8::Value> = v8_str(scope, &raw_code).into();
         let Some(code_v) =
             super::trusted_types_d2::check_script_text_on_prepare(scope, global, script, code_v)
         else {

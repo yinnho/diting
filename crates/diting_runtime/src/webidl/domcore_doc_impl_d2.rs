@@ -399,7 +399,9 @@ pub(super) unsafe extern "C" fn cb_doc_impl_mth(info: *const FunctionCallbackInf
                     if let Some(tel) = call_method(scope, doc, "createElement", &[tk.into()])
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     {
-                        set_prop(scope, tel, "textContent", ts.into());
+                        if let Some(tn) = call_method(scope, doc, "createTextNode", &[ts.into()]) {
+                            let _ = call_method(scope, tel, "appendChild", &[tn]);
+                        }
                         let _ = call_method(scope, head, "appendChild", &[tel.into()]);
                     }
                 }

@@ -187,6 +187,24 @@ pub(super) unsafe extern "C" fn cb_el_remove(info: *const FunctionCallbackInfo) 
     }
 }
 
+fn convert_nodes_into_node<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    conv: Vec<Local<'s, v8::Object>>,
+) -> Option<Local<'s, v8::Object>> {
+    if conv.len() == 1 {
+        return Some(conv[0]);
+    }
+    let doc =
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let frag = call_method(scope, doc, "createDocumentFragment", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    for n in conv {
+        call_method(scope, frag, "appendChild", &[n.into()])?;
+    }
+    Some(frag)
+}
+
 pub(crate) unsafe extern "C" fn cb_el_append(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -198,55 +216,11 @@ pub(crate) unsafe extern "C" fn cb_el_append(info: *const FunctionCallbackInfo) 
     };
     if conv.is_empty() {
         return;
-    };
+    }
     let this = args.this();
-    if conv.len() == 1
-        || !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope))
-    {
-        for n in conv {
-            if call_method(scope, this, "appendChild", &[n.into()]).is_none() {
-                return;
-            }
-        }
-        return;
+    if let Some(node) = convert_nodes_into_node(scope, global, conv) {
+        let _ = call_method(scope, this, "appendChild", &[node.into()]);
     }
-    let nl: Local<v8::Value> = v8::null(scope).into();
-    let prev_nid = get_prop(scope, this, "lastChild")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| nid_val(scope, o))
-        .unwrap_or(nl);
-    let bt = v8::Boolean::new(scope, true);
-    let added = v8::Array::new(scope, conv.len() as i32);
-    for (i, n) in conv.iter().enumerate() {
-        let nv = nid_val(scope, *n);
-        added.set_index(scope, i as u32, nv);
-        if call_method(scope, this, "appendChild", &[(*n).into(), bt.into()]).is_none() {
-            return;
-        }
-    }
-    let last = conv[conv.len() - 1];
-    let next_nid = get_prop(scope, last, "nextSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| nid_val(scope, o))
-        .unwrap_or(nl);
-    let cl = v8_str(scope, "childList");
-    let empty = v8::Array::new(scope, 0);
-    let pnid = nid_val(scope, this);
-    let _ = call_global(
-        scope,
-        global,
-        "__notifyMutation",
-        &[
-            cl.into(),
-            pnid,
-            added.into(),
-            empty.into(),
-            nl,
-            nl,
-            prev_nid,
-            next_nid,
-        ],
-    );
 }
 
 pub(crate) unsafe extern "C" fn cb_el_prepend(info: *const FunctionCallbackInfo) {
@@ -264,67 +238,13 @@ pub(crate) unsafe extern "C" fn cb_el_prepend(info: *const FunctionCallbackInfo)
     let this = args.this();
     let ref_v = get_prop(scope, this, "firstChild").unwrap_or_else(|| v8::null(scope).into());
     let has_ref = ref_v.boolean_value(scope);
-    if conv.len() == 1
-        || !get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope))
-    {
-        for n in conv {
-            let res = if has_ref {
-                call_method(scope, this, "insertBefore", &[n.into(), ref_v])
-            } else {
-                call_method(scope, this, "appendChild", &[n.into()])
-            };
-            if res.is_none() {
-                return;
-            }
-        }
-        return;
-    }
-    let nl: Local<v8::Value> = v8::null(scope).into();
-    let next_nid = Local::<v8::Object>::try_from(ref_v)
-        .ok()
-        .map(|o| nid_val(scope, o))
-        .unwrap_or(nl);
-    let bt = v8::Boolean::new(scope, true);
-    let added = v8::Array::new(scope, conv.len() as i32);
-    for (i, n) in conv.iter().enumerate() {
-        let nv = nid_val(scope, *n);
-        added.set_index(scope, i as u32, nv);
-        let res = if has_ref {
-            call_method(
-                scope,
-                this,
-                "insertBefore",
-                &[(*n).into(), ref_v, bt.into()],
-            )
+    if let Some(node) = convert_nodes_into_node(scope, global, conv) {
+        if has_ref {
+            let _ = call_method(scope, this, "insertBefore", &[node.into(), ref_v]);
         } else {
-            call_method(scope, this, "appendChild", &[(*n).into(), bt.into()])
-        };
-        if res.is_none() {
-            return;
+            let _ = call_method(scope, this, "appendChild", &[node.into()]);
         }
     }
-    let prev_nid = get_prop(scope, conv[0], "previousSibling")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .map(|o| nid_val(scope, o))
-        .unwrap_or(nl);
-    let cl = v8_str(scope, "childList");
-    let empty = v8::Array::new(scope, 0);
-    let pnid = nid_val(scope, this);
-    let _ = call_global(
-        scope,
-        global,
-        "__notifyMutation",
-        &[
-            cl.into(),
-            pnid,
-            added.into(),
-            empty.into(),
-            nl,
-            nl,
-            prev_nid,
-            next_nid,
-        ],
-    );
 }
 
 pub(crate) unsafe extern "C" fn cb_el_replace_children(info: *const FunctionCallbackInfo) {

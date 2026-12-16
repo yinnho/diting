@@ -13,12 +13,12 @@ use super::domcore_elem_aria_d2::{
 pub(crate) use super::domcore_elem_aria_d2::{
     cb_refl_null_get, cb_refl_null_set, install_element_aria_and_shadow, SR_CTOR_SLOT_KEY,
 };
-use super::domcore_node_d2::{nid_val, ops_obj, wrap_elem, wrap_node};
+use super::domcore_node_d2::{
+    nid_val, ops_obj, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_elem, wrap_node,
+};
 use super::finalize_window::RawCb;
 use super::htmlelem_core_d2::def_own_hidden;
-use super::svg_values_d1q::{
-    svg_dmth, svg_throw_dom, svg_throw_type, throw_dom_in_realm, throw_type_in_realm,
-};
+use super::svg_values_d1q::{svg_dmth, svg_throw_dom, svg_throw_type};
 
 pub(crate) fn domcore_elem_query_external_refs() -> [RawCb; 19] {
     [
@@ -81,11 +81,73 @@ fn call_selector_op<'s>(
         }
     }
     if let Some(msg) = syntax_msg {
-        throw_dom_in_realm(scope, receiver, &msg, "SyntaxError");
+        throw_dom_in_node_realm(scope, receiver, &msg, "SyntaxError");
     } else if let Some(e) = other_ex {
         scope.throw_exception(e);
     }
     None
+}
+
+fn iframe_doc_for_node<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let doc = if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+        Some(Local::new(scope, node))
+    } else {
+        get_prop(scope, node, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    }?;
+    // `_IframeDocument` carries `_url` and `_root` (unlike the main document).
+    get_prop(scope, doc, "_root")
+        .filter(|v| v.is_object() && !v.is_null())
+        .map(|_| doc)
+}
+
+fn iframe_doc_fragment_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    idoc: Local<'_, v8::Object>,
+) -> Option<String> {
+    let url = get_prop(scope, idoc, "_url")
+        .filter(|v| v.is_string())
+        .or_else(|| get_prop(scope, idoc, "URL").filter(|v| v.is_string()))
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    let (_, frag) = url.split_once('#')?;
+    if frag.is_empty() {
+        return None;
+    }
+    let decoded = super::fetch_helpers_d1j::percent_decode_to_bytes(frag);
+    let s = String::from_utf8_lossy(&decoded).into_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn find_iframe_target_elem<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    idoc: Local<'s, v8::Object>,
+    scope_node: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let frag = iframe_doc_fragment_id(scope, idoc)?;
+    let root =
+        get_prop(scope, idoc, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let fk = v8_str(scope, &frag);
+    let hit = call_method(scope, idoc, "getElementById", &[fk.into()])
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    // Must be inside `scope_node` (if scope_node is the document, any element in `_root` qualifies;
+    // if scope_node is an Element, `hit` must be a strict descendant of `scope_node`).
+    if scope_node.strict_equals(idoc.into()) || scope_node.strict_equals(root.into()) {
+        if scope_node.strict_equals(root.into()) && hit.strict_equals(root.into()) {
+            return None;
+        }
+        return Some(hit);
+    }
+    if hit.strict_equals(scope_node.into()) {
+        return None;
+    }
+    let is_desc = call_method(scope, scope_node, "contains", &[hit.into()])
+        .is_some_and(|v| v.boolean_value(scope));
+    is_desc.then_some(hit)
 }
 
 pub(crate) fn frag_query_selector<'s>(
@@ -157,6 +219,16 @@ pub(crate) fn query_selector_on<'s>(
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let sel_s = sel.to_string(scope)?;
+    let sel_trim = sel_s.to_rust_string_lossy(scope);
+    if sel_trim.trim() == ":target" {
+        if let Some(idoc) = iframe_doc_for_node(scope, this) {
+            return Some(
+                find_iframe_target_elem(scope, idoc, this)
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::null(scope).into()),
+            );
+        }
+    }
     let ops = ops_obj(scope, global)?;
     let id = call_selector_op(
         scope,
@@ -187,6 +259,16 @@ pub(crate) fn query_selector_all_on<'s>(
     sel: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     let sel_s = sel.to_string(scope)?;
+    let sel_trim = sel_s.to_rust_string_lossy(scope);
+    if sel_trim.trim() == ":target" {
+        if let Some(idoc) = iframe_doc_for_node(scope, this) {
+            let out = v8::Array::new(scope, 0);
+            if let Some(hit) = find_iframe_target_elem(scope, idoc, this) {
+                out.set_index(scope, 0, hit.into());
+            }
+            return call_global(scope, global, "_nodeList", &[out.into()]);
+        }
+    }
     let ops = ops_obj(scope, global)?;
     let raw_ids = call_selector_op(
         scope,
@@ -253,7 +335,7 @@ unsafe extern "C" fn cb_el_query_selector(info: *const FunctionCallbackInfo) {
         return;
     }
     if args.length() < 1 {
-        throw_type_in_realm(
+        throw_type_in_node_realm(
             scope,
             this,
             "Failed to execute 'querySelector': 1 argument required, but only 0 present.",
@@ -278,7 +360,7 @@ unsafe extern "C" fn cb_el_query_selector_all(info: *const FunctionCallbackInfo)
         return;
     }
     if args.length() < 1 {
-        throw_type_in_realm(
+        throw_type_in_node_realm(
             scope,
             this,
             "Failed to execute 'querySelectorAll': 1 argument required, but only 0 present.",
@@ -373,7 +455,7 @@ pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &s
         return;
     }
     if args.length() < 1 {
-        throw_type_in_realm(
+        throw_type_in_node_realm(
             scope,
             this,
             &format!(
@@ -391,6 +473,20 @@ pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &s
             .map(|x| x.to_rust_string_lossy(scope))
             .unwrap_or_default();
         let st = s_rust.trim();
+        if st == ":root"
+            && get_prop(scope, this, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope))
+        {
+            rv.set_bool(true);
+            return;
+        }
+        if st == ":target" {
+            if let Some(idoc) = iframe_doc_for_node(scope, this) {
+                let matched = find_iframe_target_elem(scope, idoc, idoc)
+                    .is_some_and(|hit| hit.strict_equals(this.into()));
+                rv.set_bool(matched);
+                return;
+            }
+        }
         if st == ":valid" || st == ":invalid" {
             if let Some(matched) =
                 super::htmlelem_img_win_d2::eval_valid_invalid_pseudo(scope, this, st == ":valid")
@@ -469,7 +565,7 @@ unsafe extern "C" fn cb_el_closest(info: *const FunctionCallbackInfo) {
         return;
     }
     if args.length() < 1 {
-        throw_type_in_realm(
+        throw_type_in_node_realm(
             scope,
             this,
             "Failed to execute 'closest' on 'Element': 1 argument required, but only 0 present.",

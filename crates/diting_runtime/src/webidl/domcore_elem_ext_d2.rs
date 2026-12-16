@@ -439,16 +439,29 @@ fn make_pop_toggle_ev<'s>(
     te.new_instance(scope, &[tv.into(), init.into()])
 }
 
+fn bump_popover_toggle_gen(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> u32 {
+    let cur = get_prop(scope, el, "_popoverToggleGen")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let next = cur.wrapping_add(1).max(1);
+    let nv = v8::Integer::new_from_unsigned(scope, next);
+    def_own_hidden(scope, el, "_popoverToggleGen", nv.into());
+    next
+}
+
 fn schedule_popover_toggle(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     opening: bool,
 ) {
-    let arr = v8::Array::new(scope, 2);
+    let gen_id = bump_popover_toggle_gen(scope, el);
+    let arr = v8::Array::new(scope, 3);
     arr.set_index(scope, 0, el.into());
     let bv = v8::Boolean::new(scope, opening);
     arr.set_index(scope, 1, bv.into());
+    let gv = v8::Integer::new_from_unsigned(scope, gen_id);
+    arr.set_index(scope, 2, gv.into());
     if let Some(cb) = v8::Function::builder_raw(cb_popover_timer)
         .data(arr.into())
         .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -473,6 +486,16 @@ unsafe extern "C" fn cb_popover_timer(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
+    let expected_gen = arr
+        .get_index(scope, 2)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let cur_gen = get_prop(scope, el, "_popoverToggleGen")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    if expected_gen != 0 && cur_gen != expected_gen {
+        return;
+    }
     let opening = arr
         .get_index(scope, 1)
         .is_some_and(|v| v.boolean_value(scope));
@@ -524,6 +547,10 @@ pub(crate) fn popover_type_maybe_changed(
         def_own_hidden(scope, el, "_popoverState", hs.into());
         sync_popover_open(scope, global, el, false);
         schedule_popover_toggle(scope, global, el, false);
+    } else if !showing && new_type.is_null() && !prev_type.is_null() {
+        // Removing the `popover` attribute clears the element's PopoverData,
+        // cancelling any stale queued popover toggle task.
+        let _ = bump_popover_toggle_gen(scope, el);
     }
 }
 
@@ -734,6 +761,12 @@ fn data_attr_to_camel(attr: &str) -> String {
     out
 }
 
+fn has_hyphen_ascii_lower(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (0..bytes.len().saturating_sub(1))
+        .any(|i| bytes[i] == b'-' && bytes[i + 1].is_ascii_lowercase())
+}
+
 fn ds_elem<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: Local<'_, v8::Value>,
@@ -756,13 +789,16 @@ unsafe extern "C" fn cb_ds_px_get(info: *const FunctionCallbackInfo) {
     let receiver = args.get(2);
     if k.is_string() {
         if let (Some(el), Some(ks)) = (ds_elem(scope, args.data(), target), k.to_string(scope)) {
-            let an = camel_to_data_attr(&ks.to_rust_string_lossy(scope));
-            let attr = v8_str(scope, &an);
-            if let Some(v) =
-                call_method(scope, el, "getAttribute", &[attr.into()]).filter(|x| !x.is_null())
-            {
-                rv.set(v);
-                return;
+            let key_str = ks.to_rust_string_lossy(scope);
+            if !has_hyphen_ascii_lower(&key_str) {
+                let an = camel_to_data_attr(&key_str);
+                let attr = v8_str(scope, &an);
+                if let Some(v) =
+                    call_method(scope, el, "getAttribute", &[attr.into()]).filter(|x| !x.is_null())
+                {
+                    rv.set(v);
+                    return;
+                }
             }
         }
     }
@@ -840,12 +876,16 @@ unsafe extern "C" fn cb_ds_px_has(info: *const FunctionCallbackInfo) {
     let k = args.get(1);
     if k.is_string() {
         if let (Some(el), Some(ks)) = (ds_elem(scope, args.data(), target), k.to_string(scope)) {
-            let an = camel_to_data_attr(&ks.to_rust_string_lossy(scope));
-            let attr = v8_str(scope, &an);
-            if call_method(scope, el, "getAttribute", &[attr.into()]).is_some_and(|x| !x.is_null())
-            {
-                rv.set_bool(true);
-                return;
+            let key_str = ks.to_rust_string_lossy(scope);
+            if !has_hyphen_ascii_lower(&key_str) {
+                let an = camel_to_data_attr(&key_str);
+                let attr = v8_str(scope, &an);
+                if call_method(scope, el, "getAttribute", &[attr.into()])
+                    .is_some_and(|x| !x.is_null())
+                {
+                    rv.set_bool(true);
+                    return;
+                }
             }
         }
     }
@@ -877,7 +917,12 @@ unsafe extern "C" fn cb_ds_px_del(info: *const FunctionCallbackInfo) {
         return;
     }
     if let (Some(el), Some(ks)) = (ds_elem(scope, args.data(), target), k.to_string(scope)) {
-        let an = camel_to_data_attr(&ks.to_rust_string_lossy(scope));
+        let key_str = ks.to_rust_string_lossy(scope);
+        if has_hyphen_ascii_lower(&key_str) {
+            rv.set_bool(true);
+            return;
+        }
+        let an = camel_to_data_attr(&key_str);
         let attr = v8_str(scope, &an);
         if call_method(scope, el, "removeAttribute", &[attr.into()]).is_none() {
             return;
@@ -926,18 +971,21 @@ unsafe extern "C" fn cb_ds_px_gopd(info: *const FunctionCallbackInfo) {
     let k = args.get(1);
     if k.is_string() {
         if let (Some(el), Some(ks)) = (ds_elem(scope, args.data(), target), k.to_string(scope)) {
-            let an = camel_to_data_attr(&ks.to_rust_string_lossy(scope));
-            let attr = v8_str(scope, &an);
-            if let Some(v) =
-                call_method(scope, el, "getAttribute", &[attr.into()]).filter(|x| !x.is_null())
-            {
-                let d = v8::Object::new(scope);
-                set_prop(scope, d, "value", v);
-                set_bool(scope, d, "writable", true);
-                set_bool(scope, d, "enumerable", true);
-                set_bool(scope, d, "configurable", true);
-                rv.set(d.into());
-                return;
+            let key_str = ks.to_rust_string_lossy(scope);
+            if !has_hyphen_ascii_lower(&key_str) {
+                let an = camel_to_data_attr(&key_str);
+                let attr = v8_str(scope, &an);
+                if let Some(v) =
+                    call_method(scope, el, "getAttribute", &[attr.into()]).filter(|x| !x.is_null())
+                {
+                    let d = v8::Object::new(scope);
+                    set_prop(scope, d, "value", v);
+                    set_bool(scope, d, "writable", true);
+                    set_bool(scope, d, "enumerable", true);
+                    set_bool(scope, d, "configurable", true);
+                    rv.set(d.into());
+                    return;
+                }
             }
         }
     }

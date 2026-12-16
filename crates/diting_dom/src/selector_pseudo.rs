@@ -91,6 +91,25 @@ pub(super) fn resolved_dir_rtl(tree: &DomTree, node_id: NodeId) -> bool {
                     }
                     if d.eq_ignore_ascii_case("auto") {
                         if is_html && local == "input" {
+                            let ty = n.get_attribute("type").unwrap_or("text");
+                            let non_text = matches!(
+                                ty.to_ascii_lowercase().as_str(),
+                                "date"
+                                    | "month"
+                                    | "week"
+                                    | "time"
+                                    | "datetime-local"
+                                    | "number"
+                                    | "range"
+                                    | "color"
+                                    | "checkbox"
+                                    | "radio"
+                                    | "file"
+                                    | "image"
+                            );
+                            if non_text {
+                                return Step::Ltr;
+                            }
                             let val = n
                                 .live_value()
                                 .or_else(|| n.get_attribute("value"))
@@ -458,6 +477,19 @@ pub(super) fn is_default_control(el: &DomElement<'_>) -> bool {
         Kind::No => false,
         Kind::Yes => true,
         Kind::SubmitButton => {
+            let in_select = |id: NodeId| {
+                el.tree.ancestors(id).into_iter().any(|a| {
+                    el.tree
+                        .with_node(a, |n| {
+                            n.as_element()
+                                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("select"))
+                        })
+                        .unwrap_or(false)
+                })
+            };
+            if in_select(el.node_id) {
+                return false;
+            }
             let form_of = |id: NodeId| {
                 el.tree.ancestors(id).into_iter().find(|a| {
                     el.tree
@@ -494,7 +526,7 @@ pub(super) fn is_default_control(el: &DomElement<'_>) -> bool {
                         false
                     })
                     .unwrap_or(false);
-                is_sub && form_of(id) == Some(owner)
+                is_sub && !in_select(id) && form_of(id) == Some(owner)
             });
             first_submit == Some(el.node_id)
         }
@@ -839,6 +871,52 @@ fn strip_cssom_pseudo_element(part: &str) -> (&str, Option<String>) {
         }
     }
     (part, None)
+}
+
+/// Validate a selector list for DOM query APIs (`querySelector*`, `matches`,
+/// `closest`) when `parse_selector` rejected a valid pseudo-element selector.
+/// Returns `None` if any selector in the list is syntactically invalid.
+/// Returns `Some(None)` if every selector is valid and targets a pseudo-element
+/// (which never matches any Element). Returns `Some(Some(filtered))` with the
+/// non-pseudo-element selectors joined by `, ` when both kinds are present.
+pub(crate) fn filter_dom_query_pseudo_elements(sel: &str) -> Option<Option<String>> {
+    let trimmed = sel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut saw_pseudo = false;
+    for raw_part in split_top_level_commas(trimmed) {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let (base, pe_opt) = strip_cssom_pseudo_element(part);
+        let base_trimmed = base.trim();
+        if let Some(_pe) = pe_opt {
+            if !base_trimmed.is_empty() {
+                if base_trimmed
+                    .to_ascii_lowercase()
+                    .contains(":__diting-host-has")
+                {
+                    return None;
+                }
+                parse_selector(base_trimmed).ok()?;
+            }
+            saw_pseudo = true;
+        } else {
+            parse_selector(part).ok()?;
+            kept.push(part);
+        }
+    }
+    if !saw_pseudo {
+        return None;
+    }
+    if kept.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(kept.join(", ")))
+    }
 }
 
 /// Validate a CSSOM selector list (for `CSSStyleRule.selectorText` and

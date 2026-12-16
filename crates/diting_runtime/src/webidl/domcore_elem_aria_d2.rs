@@ -277,6 +277,17 @@ pub(super) unsafe extern "C" fn cb_attach_shadow(info: *const FunctionCallbackIn
     {
         let _ = cache.set(scope, rn_v, shadow.into());
     }
+    let main_doc = get_prop(scope, global, "document");
+    if let Some(host_doc) = get_prop(scope, this, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
+    {
+        if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, od, "set", &[shadow.into(), host_doc]);
+        }
+    }
     def_own_hidden(scope, this, "_shadowRoot", shadow.into());
     rv.set(shadow.into());
 }

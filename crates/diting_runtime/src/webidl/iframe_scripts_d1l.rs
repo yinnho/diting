@@ -112,16 +112,35 @@ pub(crate) fn mark_subtree_moved_between_docs(
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
         if nt == 1 {
-            let is_script = get_prop(scope, cur, "localName")
+            let ln = get_prop(scope, cur, "localName")
                 .map(|v| v.to_rust_string_lossy(scope))
-                .is_some_and(|s| s.eq_ignore_ascii_case("script"));
-            if is_script {
+                .unwrap_or_default();
+            if ln.eq_ignore_ascii_case("script") {
                 let already_bound = get_prop(scope, cur, "_ditingPrepDoc")
                     .is_some_and(|v| v.is_object() && !v.is_null())
                     || get_prop(scope, cur, "_ditingIframeScriptStarted")
                         .is_some_and(|v| v.boolean_value(scope));
                 if already_bound {
                     set_prop(scope, cur, "_ditingMovedDoc", tr.into());
+                }
+            } else if ln.eq_ignore_ascii_case("template") {
+                if let Some(content) = get_prop(scope, cur, "content")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let nd_loc = Local::new(scope, new_doc);
+                    let new_tpl_doc = super::htmlelem_sub_d2::appropriate_template_owner_doc(
+                        scope, global, nd_loc,
+                    );
+                    let cur_tpl_doc = node_owning_doc(scope, global, content).unwrap_or(old_doc);
+                    if !cur_tpl_doc.strict_equals(new_tpl_doc.into()) {
+                        mark_subtree_moved_between_docs(
+                            scope,
+                            global,
+                            content,
+                            cur_tpl_doc,
+                            new_tpl_doc,
+                        );
+                    }
                 }
             }
         }
@@ -943,4 +962,256 @@ pub(super) fn run_iframe_close_scripts(
     {
         let _ = call_global(scope, global, "_runSrcdocScripts", &[el.into(), seq]);
     }
+}
+
+pub fn decode_data_url_bytes_rust(url: &str) -> Result<(String, Vec<u8>), &'static str> {
+    let Some(comma) = url.find(',') else {
+        return Err("Invalid dynamic script data URL");
+    };
+    let has_data_prefix = url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"));
+    if !has_data_prefix || comma < 5 {
+        return Err("Invalid dynamic script data URL");
+    }
+    let meta = &url[5..comma];
+    let after = &url[comma + 1..];
+    let payload = match after.find('#') {
+        Some(f) => &after[..f],
+        None => after,
+    };
+    if meta.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
+        let mut encoded: String = payload
+            .chars()
+            .filter(|&c| !matches!(c, '\r' | '\n' | '\t' | '\x0C' | ' '))
+            .collect();
+        let rem = encoded.len() % 4;
+        if rem == 1 {
+            return Err("Invalid dynamic script data URL base64");
+        }
+        let valid_chars = encoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=');
+        let pad_count = encoded.bytes().rev().take_while(|&b| b == b'=').count();
+        let prefix = &encoded[..encoded.len().saturating_sub(pad_count)];
+        if !valid_chars || pad_count > 2 || prefix.contains('=') {
+            return Err("Invalid dynamic script data URL base64");
+        }
+        if rem > 0 {
+            for _ in 0..(4 - rem) {
+                encoded.push('=');
+            }
+        }
+        let bytes_enc = encoded.as_bytes();
+        if !bytes_enc.len().is_multiple_of(4) {
+            return Err("Invalid dynamic script data URL base64");
+        }
+        let eq_pos = bytes_enc.iter().position(|&b| b == b'=');
+        if let Some(pos) = eq_pos {
+            let tail = &bytes_enc[pos..];
+            if !(tail == b"=" || tail == b"==") || pos + tail.len() != bytes_enc.len() {
+                return Err("Invalid dynamic script data URL base64");
+            }
+        }
+        let decoded = super::fetch_helpers_d1j::decode_base64_clean(&encoded);
+        return Ok((meta.to_string(), decoded));
+    }
+
+    let decoded = super::fetch_helpers_d1j::percent_decode_to_bytes(payload);
+    Ok((meta.to_string(), decoded))
+}
+
+pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {
+    let (_, bytes) = decode_data_url_bytes_rust(url)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// HTML §4.12.1.1 child text content: concatenation of `data` of all direct
+/// child `Text` (nodeType 3) / `CDATASection` (nodeType 4) nodes.
+pub(super) fn script_child_text_content(
+    scope: &mut v8::PinScope<'_, '_>,
+    script: Local<'_, v8::Object>,
+) -> String {
+    let mut out = String::new();
+    if let Some(cn) =
+        get_prop(scope, script, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let len = get_prop(scope, cn, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            if let Some(ch) = cn
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let nt = get_prop(scope, ch, "nodeType")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                if nt == 3 || nt == 4 {
+                    if let Some(d) = get_prop(scope, ch, "data").filter(|v| v.is_string()) {
+                        out.push_str(&d.to_rust_string_lossy(scope));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `(is_svg_script, Option<raw_src_or_href>)` where `Some("")` means
+/// the `src` (HTML) or `href`/`xlink:href` (SVG) attribute is present & empty.
+pub(super) fn script_src_or_svg_href(
+    scope: &mut v8::PinScope<'_, '_>,
+    script: Local<'_, v8::Object>,
+) -> (bool, Option<String>) {
+    let is_svg = get_prop(scope, script, "namespaceURI")
+        .filter(|v| v.is_string())
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/2000/svg");
+    if is_svg {
+        let hk = v8_str(scope, "href");
+        if call_method(scope, script, "hasAttribute", &[hk.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            let v = call_method(scope, script, "getAttribute", &[hk.into()])
+                .filter(|x| x.is_string())
+                .map(|x| x.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            return (true, Some(v));
+        }
+        let xns = v8_str(scope, "http://www.w3.org/1999/xlink");
+        if call_method(scope, script, "hasAttributeNS", &[xns.into(), hk.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            let v = call_method(scope, script, "getAttributeNS", &[xns.into(), hk.into()])
+                .filter(|x| x.is_string())
+                .map(|x| x.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            return (true, Some(v));
+        }
+        let xhk = v8_str(scope, "xlink:href");
+        if call_method(scope, script, "hasAttribute", &[xhk.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            let v = call_method(scope, script, "getAttribute", &[xhk.into()])
+                .filter(|x| x.is_string())
+                .map(|x| x.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            return (true, Some(v));
+        }
+        return (true, None);
+    }
+    let sk = v8_str(scope, "src");
+    if call_method(scope, script, "hasAttribute", &[sk.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        let v = call_method(scope, script, "getAttribute", &[sk.into()])
+            .filter(|x| x.is_string())
+            .map(|x| x.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        return (false, Some(v));
+    }
+    (false, None)
+}
+
+pub(super) fn is_script_type_executable(
+    scope: &mut v8::PinScope<'_, '_>,
+    script: Local<'_, v8::Object>,
+) -> bool {
+    let tk = v8_str(scope, "type");
+    let raw_ty = call_method(scope, script, "getAttribute", &[tk.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if raw_ty == "module" {
+        return true;
+    }
+    let nm = v8_str(scope, "nomodule");
+    if call_method(scope, script, "hasAttribute", &[nm.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return false;
+    }
+    raw_ty.is_empty()
+        || matches!(
+            raw_ty.as_str(),
+            "text/javascript"
+                | "application/javascript"
+                | "application/ecmascript"
+                | "application/x-ecmascript"
+                | "application/x-javascript"
+                | "text/ecmascript"
+                | "text/javascript1.0"
+                | "text/javascript1.1"
+                | "text/javascript1.2"
+                | "text/javascript1.3"
+                | "text/javascript1.4"
+                | "text/javascript1.5"
+                | "text/jscript"
+                | "text/livescript"
+                | "text/x-ecmascript"
+                | "text/x-javascript"
+        )
+}
+
+pub(super) fn script_resolve_url_safe(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    base_href: &str,
+    src_s: &str,
+) -> Option<String> {
+    let uct =
+        get_prop(scope, global, "URL").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+    let sv = v8_str(scope, src_s);
+    let bv = v8_str(scope, base_href);
+    v8::tc_scope!(let tc, scope);
+    let u = uct.new_instance(tc, &[sv.into(), bv.into()]);
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    u.and_then(|o| get_prop(tc, o, "href"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(tc))
+}
+
+pub(super) fn resolve_relative_urls_in_css(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    css: &str,
+    base_url: &str,
+) -> String {
+    if !css.contains("url(") && !css.contains("URL(") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len() + 32);
+    let mut rest = css;
+    while let Some(pos) = rest.to_ascii_lowercase().find("url(") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 4..];
+        let Some(close) = after.find(')') else {
+            out.push_str(&rest[pos..]);
+            return out;
+        };
+        let raw_inner = after[..close].trim();
+        let unquoted = raw_inner
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                raw_inner
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(raw_inner);
+        if let Some(resolved) = script_resolve_url_safe(scope, global, base_url, unquoted) {
+            out.push_str("url(\"");
+            out.push_str(&resolved.replace('"', "\\\""));
+            out.push_str("\")");
+        } else {
+            out.push_str(&rest[pos..pos + 4 + close + 1]);
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }

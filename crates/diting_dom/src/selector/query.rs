@@ -217,7 +217,14 @@ impl DomTree {
                 }
             }
         }
-        let selector_list = parse_selector_arc(selector)?;
+        let selector_list = match parse_selector_arc(selector) {
+            Ok(list) => list,
+            Err(err) => match super::selector_pseudo::filter_dom_query_pseudo_elements(selector) {
+                Some(Some(filtered)) => parse_selector_arc(&filtered)?,
+                Some(None) => return Ok(None),
+                None => return Err(err),
+            },
+        };
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
@@ -228,23 +235,27 @@ impl DomTree {
             MatchingForInvalidation::No,
         );
         self.bind_query_scope(&mut context, root);
+        let host_el = self.shadow_host(root).map(|hid| DomElement::new(self, hid));
 
         // Lazy walk: a first-hit match exits without paying the eager
         // descendants() collection for the rest of the subtree.
-        for desc_id in self.descendants_iter(root) {
-            let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
-            if is_element {
-                let element = DomElement::new(self, desc_id);
-                if diting_selectors::matching::matches_selector_list(
-                    &selector_list,
-                    element,
-                    &mut context,
-                ) {
-                    return Ok(Some(desc_id));
+        let hit = context.with_shadow_host(host_el, |context| {
+            for desc_id in self.descendants_iter(root) {
+                let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
+                if is_element {
+                    let element = DomElement::new(self, desc_id);
+                    if diting_selectors::matching::matches_selector_list(
+                        &selector_list,
+                        element,
+                        context,
+                    ) {
+                        return Some(desc_id);
+                    }
                 }
             }
-        }
-        Ok(None)
+            None
+        });
+        Ok(hit)
     }
 
     // Map the document's quirks flag onto the selector crate's QuirksMode. In
@@ -274,7 +285,14 @@ impl DomTree {
         root: NodeId,
         selector: &str,
     ) -> Result<Vec<NodeId>, String> {
-        let selector_list = parse_selector_arc(selector)?;
+        let selector_list = match parse_selector_arc(selector) {
+            Ok(list) => list,
+            Err(err) => match super::selector_pseudo::filter_dom_query_pseudo_elements(selector) {
+                Some(Some(filtered)) => parse_selector_arc(&filtered)?,
+                Some(None) => return Ok(Vec::new()),
+                None => return Err(err),
+            },
+        };
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
@@ -285,21 +303,24 @@ impl DomTree {
             MatchingForInvalidation::No,
         );
         self.bind_query_scope(&mut context, root);
+        let host_el = self.shadow_host(root).map(|hid| DomElement::new(self, hid));
         let mut results = Vec::new();
 
-        for desc_id in self.descendants_iter(root) {
-            let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
-            if is_element {
-                let element = DomElement::new(self, desc_id);
-                if diting_selectors::matching::matches_selector_list(
-                    &selector_list,
-                    element,
-                    &mut context,
-                ) {
-                    results.push(desc_id);
+        context.with_shadow_host(host_el, |context| {
+            for desc_id in self.descendants_iter(root) {
+                let is_element = self.with_node(desc_id, |n| n.is_element()).unwrap_or(false);
+                if is_element {
+                    let element = DomElement::new(self, desc_id);
+                    if diting_selectors::matching::matches_selector_list(
+                        &selector_list,
+                        element,
+                        context,
+                    ) {
+                        results.push(desc_id);
+                    }
                 }
             }
-        }
+        });
         Ok(results)
     }
 
@@ -327,7 +348,14 @@ impl DomTree {
         {
             return Ok(false);
         }
-        let selector_list = parse_selector_arc(selector)?;
+        let selector_list = match parse_selector_arc(selector) {
+            Ok(list) => list,
+            Err(err) => match super::selector_pseudo::filter_dom_query_pseudo_elements(selector) {
+                Some(Some(filtered)) => parse_selector_arc(&filtered)?,
+                Some(None) => return Ok(false),
+                None => return Err(err),
+            },
+        };
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,
@@ -355,7 +383,14 @@ impl DomTree {
     /// `:has()` (`el.closest(':has(> :scope)')` must find the receiver's
     /// parent chain).
     pub fn closest_selector(&self, nid: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
-        let selector_list = parse_selector_arc(selector)?;
+        let selector_list = match parse_selector_arc(selector) {
+            Ok(list) => list,
+            Err(err) => match super::selector_pseudo::filter_dom_query_pseudo_elements(selector) {
+                Some(Some(filtered)) => parse_selector_arc(&filtered)?,
+                Some(None) => return Ok(None),
+                None => return Err(err),
+            },
+        };
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
             MatchingMode::Normal,

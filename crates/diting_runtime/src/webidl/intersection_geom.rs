@@ -1232,3 +1232,206 @@ pub(super) fn build_resize_entry<'s>(
     wm_set(scope, entry_wm, entry.into(), vals.into());
     Some(entry)
 }
+
+pub(super) fn color_is_visible(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "transparent" || s == "none" {
+        return false;
+    }
+    if let Some(args) = super::intersection_proj_d2::extract_fn_args(&s, "rgba")
+        .or_else(|| super::intersection_proj_d2::extract_fn_args(&s, "rgb"))
+    {
+        if let Some((_, alpha_s)) = args.split_once('/') {
+            let a = alpha_s.trim();
+            if let Some(p) = a.strip_suffix('%') {
+                return p.trim().parse::<f64>().is_ok_and(|v| v > 0.0);
+            }
+            return a.parse::<f64>().is_ok_and(|v| v > 0.0);
+        }
+        let parts: Vec<&str> = args.split(',').map(str::trim).collect();
+        if parts.len() == 4 {
+            return parts[3].parse::<f64>().is_ok_and(|v| v > 0.0);
+        }
+    }
+    true
+}
+
+pub(super) fn mat4_is_3d(m: &[f64; 16]) -> bool {
+    const EPS: f64 = 1e-5;
+    m[2].abs() > EPS
+        || m[3].abs() > EPS
+        || m[6].abs() > EPS
+        || m[7].abs() > EPS
+        || m[8].abs() > EPS
+        || m[9].abs() > EPS
+        || (m[10] - 1.0).abs() > EPS
+        || m[11].abs() > EPS
+        || m[14].abs() > EPS
+        || (m[15] - 1.0).abs() > EPS
+}
+
+pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+pub(super) fn extract_shadow_lengths(part: &str) -> (bool, Vec<f64>) {
+    let mut is_inset = false;
+    let mut nums = Vec::new();
+    let mut depth = 0i32;
+    let mut tok_start: Option<usize> = None;
+    for (i, ch) in part
+        .char_indices()
+        .chain(std::iter::once((part.len(), ' ')))
+    {
+        if ch == '(' {
+            depth += 1;
+            tok_start = None;
+        } else if ch == ')' {
+            depth = (depth - 1).max(0);
+            tok_start = None;
+        } else if depth == 0 && ch.is_ascii_whitespace() {
+            if let Some(st) = tok_start.take() {
+                let tok = &part[st..i];
+                if tok.eq_ignore_ascii_case("inset") {
+                    is_inset = true;
+                } else if let Some(v) = super::intersection_proj_d2::parse_len_pct(tok, 0.0) {
+                    nums.push(v);
+                }
+            }
+        } else if depth == 0 && tok_start.is_none() {
+            tok_start = Some(i);
+        }
+    }
+    (is_inset, nums)
+}
+
+pub(super) fn expand_for_filter_css(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    filter_raw: &str,
+    base: (f64, f64, f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    let lower = filter_raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "none" {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = base;
+    let mut changed = false;
+    if let Some(args) = super::intersection_proj_d2::extract_fn_args(filter_raw, "blur") {
+        if let Some(r) = super::intersection_proj_d2::parse_len_pct(args, 0.0) {
+            let pad = (r.abs() * 3.0).max(0.0);
+            if pad > 0.0 {
+                x0 -= pad;
+                y0 -= pad;
+                x1 += pad;
+                y1 += pad;
+                changed = true;
+            }
+        }
+    }
+    if let Some(args) = super::intersection_proj_d2::extract_fn_args(filter_raw, "drop-shadow") {
+        let (_, nums) = extract_shadow_lengths(args);
+        if nums.len() >= 2 {
+            let ox = nums[0];
+            let oy = nums[1];
+            let blur = nums.get(2).copied().unwrap_or(0.0).abs() * 3.0;
+            x0 = x0.min(base.0 + ox - blur);
+            y0 = y0.min(base.1 + oy - blur);
+            x1 = x1.max(base.2 + ox + blur);
+            y1 = y1.max(base.3 + oy + blur);
+            changed = true;
+        }
+    }
+    if let Some(url_arg) = super::intersection_proj_d2::extract_fn_args(filter_raw, "url") {
+        let cleaned = url_arg.trim().trim_matches('"').trim_matches('\'');
+        if let Some(hash) = cleaned.rfind('#') {
+            let fid = &cleaned[hash + 1..];
+            if !fid.is_empty() {
+                let fid_v = v8::String::new(scope, fid).unwrap();
+                if let Some(fel) = call_method(scope, doc, "getElementById", &[fid_v.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let sel = v8::String::new(scope, "*").unwrap();
+                    if let Some(kids) = call_method(scope, fel, "querySelectorAll", &[sel.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let klen = get_prop(scope, kids, "length")
+                            .and_then(|v| v.uint32_value(scope))
+                            .unwrap_or(0);
+                        let dxk = v8::String::new(scope, "dx").unwrap();
+                        let dyk = v8::String::new(scope, "dy").unwrap();
+                        let sdk = v8::String::new(scope, "stdDeviation").unwrap();
+                        for i in 0..klen.min(32) {
+                            let Some(prim) = kids
+                                .get_index(scope, i)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            else {
+                                continue;
+                            };
+                            let tag = get_prop(scope, prim, "localName")
+                                .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+                                .unwrap_or_default();
+                            let attr_f = |sc: &mut v8::PinScope<'_, '_>, k: Local<v8::String>| {
+                                call_method(sc, prim, "getAttribute", &[k.into()])
+                                    .filter(|v| v.is_string())
+                                    .and_then(|v| {
+                                        v.to_rust_string_lossy(sc)
+                                            .split_whitespace()
+                                            .next()
+                                            .and_then(|t| t.parse::<f64>().ok())
+                                    })
+                                    .unwrap_or(0.0)
+                            };
+                            if tag == "feoffset" {
+                                let dx = attr_f(scope, dxk);
+                                let dy = attr_f(scope, dyk);
+                                x0 = x0.min(base.0 + dx);
+                                y0 = y0.min(base.1 + dy);
+                                x1 = x1.max(base.2 + dx);
+                                y1 = y1.max(base.3 + dy);
+                                changed = true;
+                            } else if tag == "fegaussianblur" {
+                                let pad = attr_f(scope, sdk).abs() * 3.0;
+                                if pad > 0.0 {
+                                    x0 -= pad;
+                                    y0 -= pad;
+                                    x1 += pad;
+                                    y1 += pad;
+                                    changed = true;
+                                }
+                            } else if tag == "fedropshadow" {
+                                let dx = attr_f(scope, dxk);
+                                let dy = attr_f(scope, dyk);
+                                let pad = attr_f(scope, sdk).abs() * 3.0;
+                                x0 = x0.min(base.0 + dx - pad);
+                                y0 = y0.min(base.1 + dy - pad);
+                                x1 = x1.max(base.2 + dx + pad);
+                                y1 = y1.max(base.3 + dy + pad);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed.then_some((x0, y0, x1, y1))
+}

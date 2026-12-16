@@ -5,17 +5,17 @@ use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnVal
 
 pub use super::adopted_sheets_d1h::install_adopted_sheets;
 use super::adopted_sheets_d1h::{
-    cb_adopted_resync, cb_adopted_set, cb_adopted_wrap_method, cb_elem_blur_hook,
-    cb_elem_focus_hook, cb_shadow_stylesheets_get,
+    cb_adopted_proxy_trap, cb_adopted_resync, cb_adopted_set, cb_adopted_wrap_method,
+    cb_elem_blur_hook, cb_elem_focus_hook, cb_shadow_stylesheets_get,
 };
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::convert::throw_type_error;
+use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
 use super::finalize_window::{wm_get, wm_set, RawCb};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
 
-pub(crate) fn cssom_sheets_d1h_external_refs() -> [RawCb; 31] {
+pub(crate) fn cssom_sheets_d1h_external_refs() -> [RawCb; 32] {
     [
         cb_stylesheet_ctor,
         cb_ss_href_get,
@@ -42,6 +42,7 @@ pub(crate) fn cssom_sheets_d1h_external_refs() -> [RawCb; 31] {
         cb_adopted_resync,
         cb_adopted_set,
         cb_adopted_wrap_method,
+        cb_adopted_proxy_trap,
         cb_shadow_stylesheets_get,
         cb_css_supports_v2,
         cb_elem_focus_hook,
@@ -201,6 +202,38 @@ pub(super) fn clear_sheet_import_links(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         set_prop(scope, cs, "ownerRule", null_v.into());
+    }
+}
+
+pub(crate) fn detach_style_sheet_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    if let Some(sh) =
+        get_prop(scope, el, "_sheetObj").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(wm) = get_prop(scope, global, "__diting_ssWm")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if let Some(st) =
+                wm_get(scope, wm, sh.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let null_v = v8::null(scope);
+                set_prop(scope, st, "ownerNode", null_v.into());
+                set_prop(scope, st, "parentStyleSheet", null_v.into());
+            }
+        }
+        clear_sheet_import_links(scope, global, sh);
+    }
+    let undef = v8::undefined(scope);
+    set_prop(scope, el, "_sheetObj", undef.into());
+    if let Some(nid) = get_prop(scope, el, "_nid").and_then(|v| v.int32_value(scope)) {
+        v8::tc_scope!(let tc, scope);
+        let cmd = v8_str(tc, "ext_sheet_put");
+        let k = v8_str(tc, &format!("\u{0}style:{nid}"));
+        let e = v8_str(tc, "");
+        let _ = call_global(tc, global, "_domRaw", &[cmd.into(), k.into(), e.into()]);
     }
 }
 
@@ -379,13 +412,23 @@ unsafe extern "C" fn cb_ss_disabled_set(info: *const FunctionCallbackInfo) {
     }
 }
 
-unsafe extern "C" fn cb_css_stylesheet_ctor(info: *const FunctionCallbackInfo) {
+pub(crate) unsafe extern "C" fn cb_css_stylesheet_ctor(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let (slot, bound_doc) = if let Ok(pair) = Local::<v8::Array>::try_from(args.data()) {
+        (
+            pair.get_index(scope, 0)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1),
+            pair.get_index(scope, 1)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        )
+    } else {
+        (args.data().int32_value(scope).unwrap_or(-1), None)
+    };
     let this = args.this();
 
     // Parse optional CSSStyleSheetInit dictionary: `{ baseURL, media, disabled }`.
@@ -426,6 +469,36 @@ unsafe extern "C" fn cb_css_stylesheet_ctor(info: *const FunctionCallbackInfo) {
         }
     }
 
+    let ctor_doc_opt = bound_doc.or_else(|| {
+        get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    });
+    let doc_base = ctor_doc_opt
+        .and_then(|d| get_prop(scope, d, "baseURI"))
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .or_else(|| {
+            get_prop(scope, global, "location")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|l| get_prop(scope, l, "href"))
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+        })
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "about:blank".to_string());
+    let resolved_base_url = if let Some(ref bu) = opt_base_url {
+        let Some(resolved) =
+            super::iframe_scripts_d1l::script_resolve_url_safe(scope, global, &doc_base, bu)
+        else {
+            throw_dom_exception(
+                scope,
+                "Failed to construct 'CSSStyleSheet': Invalid baseURL.",
+                "NotAllowedError",
+            );
+            return;
+        };
+        resolved
+    } else {
+        doc_base
+    };
+
     let rules = v8::Array::new(scope, 0);
     set_prop(scope, this, "_rules", rules.into());
     let tr = v8::Boolean::new(scope, true);
@@ -436,6 +509,23 @@ unsafe extern "C" fn cb_css_stylesheet_ctor(info: *const FunctionCallbackInfo) {
         tr.into(),
         v8::PropertyAttribute::DONT_ENUM,
     );
+    let bvk = v8_str(scope, "_baseURL");
+    let bvv = v8_str(scope, &resolved_base_url);
+    let _ = this.define_own_property(
+        scope,
+        bvk.into(),
+        bvv.into(),
+        v8::PropertyAttribute::DONT_ENUM,
+    );
+    if let Some(doc_v) = ctor_doc_opt {
+        let dk = v8_str(scope, "_ctorDoc");
+        let _ = this.define_own_property(
+            scope,
+            dk.into(),
+            doc_v.into(),
+            v8::PropertyAttribute::DONT_ENUM,
+        );
+    }
     if let Some(cs) = call_global(scope, global, "__diting_liftSlot", &[this.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
@@ -724,7 +814,9 @@ unsafe extern "C" fn cb_element_sheet(info: *const FunctionCallbackInfo) {
         let connected = get_prop(scope, el, "isConnected")
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);
-        if !connected {
+        if !connected
+            || get_prop(scope, el, "_ditingLinkPending").is_some_and(|v| v.boolean_value(scope))
+        {
             ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
             return;
         }
@@ -876,9 +968,8 @@ unsafe extern "C" fn cb_doc_adopted_get(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let val = get_prop(scope, args.this(), "_adoptedStyleSheets")
-        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+    let global = scope.get_current_context().global(scope);
+    let val = super::adopted_sheets_d1h::get_or_create_adopted_proxy(scope, global, args.this());
     ReturnValue::from_function_callback_info(info).set(val);
 }
 
@@ -889,9 +980,7 @@ unsafe extern "C" fn cb_doc_adopted_set(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if let Some(res) = call_global(scope, global, "__adoptedSet", &[this.into(), args.get(0)]) {
-        set_prop(scope, this, "_adoptedStyleSheets", res);
-    }
+    let _ = call_global(scope, global, "__adoptedSet", &[this.into(), args.get(0)]);
 }
 
 pub fn install_cssom_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -901,6 +990,7 @@ pub fn install_cssom_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     install_hidden_val(scope, global, "__diting_ssWm", wm.into());
     let wm_slot = alloc_patch_slot(scope, global, wm.into());
     let wm_v: Local<v8::Value> = v8::Integer::new(scope, wm_slot).into();
+    install_hidden_val(scope, global, "__diting_ssWmSlot", wm_v);
 
     let ss_ctor = mk_ctor(scope, cb_stylesheet_ctor, "StyleSheet", 0, wm_v);
     let ss_proto = get_prop(scope, ss_ctor.into(), "prototype")

@@ -62,6 +62,26 @@ fn first_strong_direction(
 ) -> Option<TextDirection> {
     let candidate = if matches!(tag, "input" | "textarea") {
         tree.with_node(node_id, |n| {
+            if tag == "input" {
+                let ty = n.get_attribute("type").unwrap_or("text");
+                if matches!(
+                    ty.to_ascii_lowercase().as_str(),
+                    "date"
+                        | "month"
+                        | "week"
+                        | "time"
+                        | "datetime-local"
+                        | "number"
+                        | "range"
+                        | "color"
+                        | "checkbox"
+                        | "radio"
+                        | "file"
+                        | "image"
+                ) {
+                    return None;
+                }
+            }
             n.live_value()
                 .map(|v| v.to_string())
                 .or_else(|| n.get_attribute("value").map(|v| v.to_string()))
@@ -115,8 +135,19 @@ pub fn cascade_element(
     root_font_size: f32,
     viewport: (f32, f32),
 ) -> ComputedStyle {
+    let is_html_ns = tree
+        .with_node(node_id, |n| {
+            n.as_element()
+                .is_none_or(|e| &*e.ns == "http://www.w3.org/1999/xhtml")
+        })
+        .unwrap_or(true);
+    let init_disp = if tag == "noscript" && !is_html_ns {
+        Display::Inline
+    } else {
+        ua_display(tag)
+    };
     let mut style = ComputedStyle {
-        display: Some(ua_display(tag)),
+        display: Some(init_disp),
         display_from_ua: true,
         font_weight: ua_font_weight(tag),
         text_align: ua_text_align(tag),
@@ -424,28 +455,36 @@ pub fn cascade_element(
         style.padding.bottom = style.padding.bottom.or(Some(b));
         style.padding.left = style.padding.left.or(Some(l));
     }
-    // HTML UA rule: `dialog:modal { position: fixed; inset: 0; max-width:
-    // calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); margin: auto; }`
-    // Takes open modal dialogs out of normal flow (prevents polluting scrollHeight).
-    if tag == "dialog" && tree.is_modal_dialog(node_id) {
-        style.position = Some(PositionMode::Fixed);
-        style.top = Some(Length::Px(0.0));
-        style.right = Some(Length::Px(0.0));
-        style.bottom = Some(Length::Px(0.0));
-        style.left = Some(Length::Px(0.0));
-        let inset_px = -(6.0 + 2.0 * fonts.own);
-        style.max_width = Some(Length::Calc {
-            percent: 100.0,
-            px: inset_px,
-        });
-        style.max_height = Some(Length::Calc {
-            percent: 100.0,
-            px: inset_px,
-        });
-        style.margin.top = Some(Length::Auto);
-        style.margin.right = Some(Length::Auto);
-        style.margin.bottom = Some(Length::Auto);
-        style.margin.left = Some(Length::Auto);
+    // HTML UA rule: `dialog { position: absolute; }` and
+    // `dialog:modal { position: fixed; inset: 0; max-width:
+    // calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); margin: auto;
+    // overflow: auto; visibility: visible; }`.
+    if tag == "dialog" {
+        if tree.is_modal_dialog(node_id) {
+            style.position = Some(PositionMode::Fixed);
+            style.top = Some(Length::Px(0.0));
+            style.right = Some(Length::Px(0.0));
+            style.bottom = Some(Length::Px(0.0));
+            style.left = Some(Length::Px(0.0));
+            let inset_px = -(6.0 + 2.0 * fonts.own);
+            style.max_width = Some(Length::Calc {
+                percent: 100.0,
+                px: inset_px,
+            });
+            style.max_height = Some(Length::Calc {
+                percent: 100.0,
+                px: inset_px,
+            });
+            style.margin.top = Some(Length::Auto);
+            style.margin.right = Some(Length::Auto);
+            style.margin.bottom = Some(Length::Auto);
+            style.margin.left = Some(Length::Auto);
+            style.overflow_x = Some(crate::style_kw::Overflow::Auto);
+            style.overflow_y = Some(crate::style_kw::Overflow::Auto);
+            style.visibility = Some(crate::style_kw::Visibility::Visible);
+        } else {
+            style.position = Some(PositionMode::Absolute);
+        }
     }
 
     // Presentational attribute hint (blitz#507): the `height` attribute on
@@ -526,12 +565,17 @@ pub fn cascade_element(
         let resolved = match dir.as_str() {
             "ltr" => Some(TextDirection::Ltr),
             "rtl" => Some(TextDirection::Rtl),
-            "auto" => first_strong_direction(tree, node_id, tag),
+            "auto" => {
+                Some(first_strong_direction(tree, node_id, tag).unwrap_or(TextDirection::Ltr))
+            }
             _ => None,
         };
         if resolved.is_some() {
             style.direction = resolved;
         }
+    } else if tag == "bdi" && is_html_ns {
+        style.direction =
+            Some(first_strong_direction(tree, node_id, tag).unwrap_or(TextDirection::Ltr));
     }
     // Custom property cascade pass first (CSS Properties & Values 1):
     // cascade raw token streams across normal + !important passes (preserving
@@ -551,6 +595,8 @@ pub fn cascade_element(
     // (Chrome order). When any declaration uses `revert` or `revert-layer`
     // (directly or via `var()`), resolve layer/origin rollbacks against the
     // UA baseline before applying surviving declarations.
+    let pre_dialog_color = (style.color, style.color_modern);
+    let pre_dialog_bg = (style.background_color, style.background_color_modern);
     let needs_revert_pass = has_revert_any || style.custom.values().any(|v| contains_revert_ci(v));
     if needs_revert_pass {
         apply_author_decls_with_revert(
@@ -599,6 +645,30 @@ pub fn cascade_element(
                 Importance::Important,
                 parent,
             );
+        }
+    }
+    // CSS Position 4 §2.1 (Top Layer): `position: static` and `position: relative`
+    // compute to `absolute` on top-layer elements (e.g. `dialog:modal`).
+    // HTML UA `dialog { background-color: Canvas; color: CanvasText; }`: react
+    // to dark `color-scheme` when author rules haven't overridden them.
+    if tag == "dialog" {
+        if tree.is_modal_dialog(node_id)
+            && matches!(
+                style.position,
+                None | Some(PositionMode::Static) | Some(PositionMode::Relative)
+            )
+        {
+            style.position = Some(PositionMode::Absolute);
+        }
+        if scheme_dark_of(&style) {
+            if style.color == pre_dialog_color.0 && style.color_modern == pre_dialog_color.1 {
+                style.color = Some(Color(255, 255, 255, 255));
+            }
+            if style.background_color == pre_dialog_bg.0
+                && style.background_color_modern == pre_dialog_bg.1
+            {
+                style.background_color = Some(Color(18, 18, 18, 255));
+            }
         }
     }
     // HTML UA `!important`: `input[type="hidden" i]` and `audio:not([controls])`

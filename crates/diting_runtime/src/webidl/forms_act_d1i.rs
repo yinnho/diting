@@ -131,14 +131,49 @@ fn labeled_control_impl<'s>(
         if for_id.is_empty() {
             return v8::null(scope).into();
         }
-        let doc = get_prop(scope, label, "ownerDocument")
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            .or_else(|| get_prop(scope, global, "document"))
+        // HTML §4.10.4: search the label's root (tree order), NOT ownerDocument,
+        // so disconnected labels don't match document elements and ShadowRoot
+        // labels find controls inside their shadow tree.
+        let root_opt = call_method(scope, label, "getRootNode", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
         let fk = v8_str(scope, &for_id);
-        let el = doc
-            .and_then(|d| call_method(scope, d, "getElementById", &[fk.into()]))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let el = root_opt.and_then(|root| {
+            if get_prop(scope, root, "getElementById").is_some_and(|v| v.is_function()) {
+                call_method(scope, root, "getElementById", &[fk.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            } else {
+                let mut stack = vec![root];
+                let mut steps = 0usize;
+                while let Some(cur) = stack.pop() {
+                    steps += 1;
+                    if steps > 16_384 {
+                        break;
+                    }
+                    if get_prop(scope, cur, "nodeType").and_then(|v| v.int32_value(scope))
+                        == Some(1)
+                        && elem_attr(scope, cur, "id").as_deref() == Some(for_id.as_str())
+                    {
+                        return Some(cur);
+                    }
+                    if let Some(kids) = get_prop(scope, cur, "children")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let len = get_prop(scope, kids, "length")
+                            .and_then(|v| v.uint32_value(scope))
+                            .unwrap_or(0);
+                        for i in (0..len).rev() {
+                            if let Some(k) = kids
+                                .get_index(scope, i)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                stack.push(k);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        });
         if let Some(target) = el {
             let sel = v8_str(scope, LABELABLE_SELECTOR);
             let ok = super::face_d1q::is_face(scope, target)
@@ -194,7 +229,7 @@ fn first_legend<'s>(
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if elem_tag(scope, k) == "LEGEND" {
+            if elem_tag(scope, k).eq_ignore_ascii_case("LEGEND") {
                 return Some(k);
             }
         }
@@ -217,8 +252,8 @@ pub(crate) fn fieldset_disabled(
         if ptag.is_empty() {
             break;
         }
-        if ptag == "FIELDSET" && elem_has_attr(scope, p, "disabled") {
-            let is_first_legend = elem_tag(scope, cur) == "LEGEND"
+        if ptag.eq_ignore_ascii_case("FIELDSET") && elem_has_attr(scope, p, "disabled") {
+            let is_first_legend = elem_tag(scope, cur).eq_ignore_ascii_case("LEGEND")
                 && first_legend(scope, p)
                     .map(|fl| fl.strict_equals(cur.into()))
                     .unwrap_or(false);
@@ -247,6 +282,72 @@ fn is_form_control_disabled_impl(
         return true;
     }
     fieldset_disabled(scope, el)
+}
+
+pub(crate) fn enforce_radio_group_exclusivity(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) {
+    if !elem_tag(scope, el).eq_ignore_ascii_case("INPUT") {
+        return;
+    }
+    let is_radio =
+        elem_attr(scope, el, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"));
+    if !is_radio || !get_prop(scope, el, "checked").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let name = elem_attr(scope, el, "name").unwrap_or_default();
+    if name.is_empty() {
+        return;
+    }
+    let el_form = get_prop(scope, el, "form").unwrap_or_else(|| v8::null(scope).into());
+    let search_root = if let Ok(fo) = Local::<v8::Object>::try_from(el_form) {
+        call_method(scope, fo, "getRootNode", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    } else {
+        call_method(scope, el, "getRootNode", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    };
+    let Some(root) = search_root
+        .filter(|r| get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function()))
+    else {
+        return;
+    };
+    let sel = v8_str(scope, "input");
+    let Some(all) = call_method(scope, root, "querySelectorAll", &[sel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let len = get_prop(scope, all, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let fl = v8::Boolean::new(scope, false);
+    for i in 0..len {
+        let Some(r) = all
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if r.strict_equals(el.into()) {
+            continue;
+        }
+        let r_radio =
+            elem_attr(scope, r, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"));
+        if !r_radio || elem_attr(scope, r, "name").as_deref() != Some(name.as_str()) {
+            continue;
+        }
+        let r_form = get_prop(scope, r, "form").unwrap_or_else(|| v8::null(scope).into());
+        let same_form = if el_form.is_null_or_undefined() && r_form.is_null_or_undefined() {
+            true
+        } else {
+            el_form.strict_equals(r_form)
+        };
+        if same_form && get_prop(scope, r, "checked").is_some_and(|v| v.boolean_value(scope)) {
+            set_prop(scope, r, "checked", fl.into());
+        }
+    }
 }
 
 unsafe extern "C" fn cb_is_submit_button(info: *const FunctionCallbackInfo) {
@@ -348,6 +449,24 @@ unsafe extern "C" fn cb_dispatch_trusted_click(info: *const FunctionCallbackInfo
     set_prop(scope, target, "_ditingClickInProgress", tr.into());
 
     let event = args.get(1);
+    if elem_tag(scope, target) == "INPUT"
+        && elem_attr(scope, target, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"))
+    {
+        if let Ok(ev_o) = Local::<v8::Object>::try_from(event) {
+            let ox = get_prop(scope, ev_o, "offsetX")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                .trunc() as i64;
+            let oy = get_prop(scope, ev_o, "offsetY")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                .trunc() as i64;
+            let xy = v8_str(scope, &format!("{ox},{oy}"));
+            set_prop(scope, target, "_ditingLastClickXY", xy.into());
+        }
+    }
     let triple = args.get(2).boolean_value(scope);
     let mut result = false;
     let mut threw: Option<Local<v8::Value>> = None;
@@ -567,14 +686,20 @@ unsafe extern "C" fn cb_pre_click_flip(info: *const FunctionCallbackInfo) {
         if !name.is_empty() {
             let states = v8::Array::new(scope, 0);
             let mut s_idx = 0u32;
-            let doc = get_prop(scope, el, "ownerDocument")
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                .or_else(|| get_prop(scope, global, "document"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             let el_form =
                 get_prop(scope, el, "form").unwrap_or_else(|| v8::undefined(scope).into());
+            let search_root = if let Ok(fo) = Local::<v8::Object>::try_from(el_form) {
+                call_method(scope, fo, "getRootNode", &[])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            } else {
+                call_method(scope, el, "getRootNode", &[])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            };
             let inp_sel = v8_str(scope, "input");
-            if let Some(all) = doc
+            if let Some(all) = search_root
+                .filter(|r| {
+                    get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function())
+                })
                 .and_then(|d| call_method(scope, d, "querySelectorAll", &[inp_sel.into()]))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -720,6 +845,10 @@ unsafe extern "C" fn cb_commit_pre_click_flip(info: *const FunctionCallbackInfo)
                 set_prop(tc, init, "composed", tr.into());
             }
             if let Some(ev) = ev_ctor.new_instance(tc, &[ek.into(), init.into()]) {
+                if let Some(st) = crate::native::event::state_of(tc, ev) {
+                    let t_tr = v8::Boolean::new(tc, true);
+                    st.set_index(tc, crate::native::event::S_TRUSTED, t_tr.into());
+                }
                 let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
             }
             if tc.has_caught() {

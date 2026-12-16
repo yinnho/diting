@@ -320,18 +320,45 @@ pub(crate) fn set_element_attr_native(
                 );
             }
         } else if n_str == "src" {
-            let is_media_el = get_prop(scope, this, "tagName")
+            let tag = get_prop(scope, this, "tagName")
                 .and_then(|v| v.to_string(scope))
-                .is_some_and(|s| {
-                    let tag = s.to_rust_string_lossy(scope);
-                    tag.eq_ignore_ascii_case("VIDEO")
-                        || tag.eq_ignore_ascii_case("AUDIO")
-                        || tag.eq_ignore_ascii_case("SOURCE")
-                        || tag.eq_ignore_ascii_case("TRACK")
-                });
-            if is_media_el && !val_s.to_rust_string_lossy(scope).trim().is_empty() {
-                super::js_nav_d2::schedule_media_src_csp(scope, global, this);
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if tag.eq_ignore_ascii_case("SCRIPT") {
+                let is_html = get_prop(scope, this, "namespaceURI")
+                    .filter(|v| v.is_string())
+                    .is_some_and(|v| {
+                        v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml"
+                    });
+                if is_html
+                    && get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
+                {
+                    v8::tc_scope!(let tc, scope);
+                    let _ = call_global(tc, global, "__prepareInsertedScript", &[this.into()]);
+                }
+            } else {
+                let is_media_el = tag.eq_ignore_ascii_case("VIDEO")
+                    || tag.eq_ignore_ascii_case("AUDIO")
+                    || tag.eq_ignore_ascii_case("SOURCE")
+                    || tag.eq_ignore_ascii_case("TRACK");
+                if is_media_el && !val_s.to_rust_string_lossy(scope).trim().is_empty() {
+                    super::js_nav_d2::schedule_media_src_csp(scope, global, this);
+                }
             }
+        }
+    }
+    if n_str == "href" || n_str == "xlink:href" {
+        let is_svg_script = get_prop(scope, this, "localName")
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "script")
+            && get_prop(scope, this, "namespaceURI")
+                .filter(|v| v.is_string())
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/2000/svg");
+        if is_svg_script
+            && get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_global(tc, global, "__prepareInsertedScript", &[this.into()]);
         }
     }
     if (n_str == "class" || n_str == "style") && attr_result_connected(scope, ar_v) {
@@ -343,6 +370,9 @@ pub(crate) fn set_element_attr_native(
     }
     if n_str == "selected" {
         super::html_controls_sel_d1n::sync_option_selected_attr(scope, global, this, true);
+    }
+    if matches!(n_str.as_str(), "type" | "name" | "form") {
+        super::forms_act_d1i::enforce_radio_group_exclusivity(scope, this);
     } else if n_str == "disabled" {
         if let Some(foc) = get_prop(scope, global, "__diting_focused").filter(|v| v.is_object()) {
             if call_global(scope, global, "_isFormControlDisabled", &[foc])
@@ -450,6 +480,26 @@ pub(super) unsafe extern "C" fn cb_el_set_attr_ns(info: *const FunctionCallbackI
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
+    let is_script_attr = (local_lower == "href"
+        && (norm_ns.is_none() || norm_ns.as_deref() == Some("http://www.w3.org/1999/xlink")))
+        || (local_lower == "src" && norm_ns.is_none());
+    if is_script_attr
+        && get_prop(scope, this, "localName")
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "script")
+        && get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
+    {
+        let ns_uri = get_prop(scope, this, "namespaceURI")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let trigger = (local_lower == "src" && ns_uri == "http://www.w3.org/1999/xhtml")
+            || (local_lower == "href" && ns_uri == "http://www.w3.org/2000/svg");
+        if trigger {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_global(tc, global, "__prepareInsertedScript", &[this.into()]);
+        }
+    }
 }
 
 pub(crate) fn remove_element_attr_native(
@@ -500,6 +550,7 @@ pub(crate) fn remove_element_attr_native(
     };
     handle_attr_op_result(scope, global, this, ar_v, true);
     if n_str == "open" {
+        super::html_dialog_d2::on_dialog_open_attr_removed(scope, global, this);
         super::dom_shims_d1d::on_details_attr_changed(
             scope,
             global,
@@ -542,6 +593,9 @@ pub(crate) fn remove_element_attr_native(
             this,
             v8::String::empty(scope).into(),
         );
+    }
+    if matches!(n_str.as_str(), "type" | "name" | "form") {
+        super::forms_act_d1i::enforce_radio_group_exclusivity(scope, this);
     }
     super::face_d1q::sync_face_after_attr(scope, global, this, &n_str);
 }

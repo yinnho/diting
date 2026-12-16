@@ -638,9 +638,8 @@ unsafe extern "C" fn cb_sr_adopted_get(info: *const FunctionCallbackInfo) {
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
-    let v = get_prop(scope, args.this(), "_adoptedStyleSheets")
-        .filter(|x| x.boolean_value(scope))
-        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+    let global = scope.get_current_context().global(scope);
+    let v = super::adopted_sheets_d1h::get_or_create_adopted_proxy(scope, global, args.this());
     rv.set(v);
 }
 
@@ -651,9 +650,7 @@ unsafe extern "C" fn cb_sr_adopted_set(info: *const FunctionCallbackInfo) {
     v8::callback_scope!(unsafe scope, info);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    if let Some(res) = call_global(scope, global, "__adoptedSet", &[this.into(), args.get(0)]) {
-        def_own_hidden(scope, this, "_adoptedStyleSheets", res);
-    }
+    let _ = call_global(scope, global, "__adoptedSet", &[this.into(), args.get(0)]);
 }
 
 fn guard_sr(

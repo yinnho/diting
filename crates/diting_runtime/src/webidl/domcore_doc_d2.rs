@@ -13,12 +13,12 @@ use super::domcore_doc_impl_d2::{
     cb_doc_impl_mth,
 };
 use super::domcore_elem_query_d2::{query_selector_all_on, query_selector_on};
-use super::domcore_node_d2::{dom_checked, nid_val, ops_obj, wrap_elem, wrap_node};
+use super::domcore_node_d2::{
+    dom_checked, nid_val, ops_obj, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_elem,
+};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::htmlelem_core_d2::def_own_hidden;
-use super::svg_values_d1q::{
-    svg_throw_dom, svg_throw_type, throw_dom_in_realm, throw_type_in_realm,
-};
+use super::svg_values_d1q::{svg_throw_dom, svg_throw_type};
 
 pub(crate) fn domcore_doc_external_refs() -> [RawCb; 14] {
     [
@@ -457,31 +457,17 @@ pub(super) unsafe extern "C" fn cb_doc_get(info: *const FunctionCallbackInfo) {
             rv.set_null();
         }
         6 => {
-            if is_detached {
-                if let Some(de) = get_prop(scope, this, "documentElement")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let (ns, ln) = elem_ns_and_local(scope, de);
-                    if ns.as_deref() == Some(HTML_NS) && ln == "html" {
-                        if let Some(b) = find_direct_child_elem(
-                            scope,
-                            global,
-                            de,
-                            HTML_NS,
-                            &["body", "frameset"],
-                        ) {
-                            rv.set(b.into());
-                            return;
-                        }
+            if let Some(de) = get_prop(scope, this, "documentElement")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let (ns, ln) = elem_ns_and_local(scope, de);
+                if ns.as_deref() == Some(HTML_NS) && ln == "html" {
+                    if let Some(b) =
+                        find_direct_child_elem(scope, global, de, HTML_NS, &["body", "frameset"])
+                    {
+                        rv.set(b.into());
+                        return;
                     }
-                }
-                rv.set_null();
-                return;
-            }
-            if let Some(ops) = ops_obj(scope, global) {
-                if let Some(bn) = call_method(scope, ops, "op_document_body", &[]) {
-                    rv.set(wrap_node(scope, global, bn));
-                    return;
                 }
             }
             rv.set_null();
@@ -1013,7 +999,7 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
         }
         1 => {
             if args.length() < 1 {
-                throw_type_in_realm(scope, this, "Failed to execute 'querySelector' on 'Document': 1 argument required, but only 0 present.");
+                throw_type_in_node_realm(scope, this, "Failed to execute 'querySelector' on 'Document': 1 argument required, but only 0 present.");
                 return;
             }
             if let Some(r) = query_selector_on(scope, global, this, scope_nid, args.get(0)) {
@@ -1022,7 +1008,7 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
         }
         2 => {
             if args.length() < 1 {
-                throw_type_in_realm(scope, this, "Failed to execute 'querySelectorAll' on 'Document': 1 argument required, but only 0 present.");
+                throw_type_in_node_realm(scope, this, "Failed to execute 'querySelectorAll' on 'Document': 1 argument required, but only 0 present.");
                 return;
             }
             if let Some(r) = query_selector_all_on(scope, global, this, scope_nid, args.get(0)) {
@@ -1031,7 +1017,7 @@ pub(super) unsafe extern "C" fn cb_doc_query_mth(info: *const FunctionCallbackIn
         }
         _ => {
             if args.length() < 1 {
-                throw_type_in_realm(
+                throw_type_in_node_realm(
                     scope,
                     this,
                     "Failed to execute 'getElementsByName' on 'Document': 1 argument required, but only 0 present.",
@@ -1091,7 +1077,7 @@ pub(super) unsafe extern "C" fn cb_doc_create_elem(info: *const FunctionCallback
     };
     let raw = ts.to_rust_string_lossy(scope);
     if !super::dom_names::is_valid_element_name(&raw) {
-        throw_dom_in_realm(
+        throw_dom_in_node_realm(
             scope,
             this,
             &format!("Failed to execute 'createElement' on 'Document': The tag name provided ('{raw}') is not a valid name."),

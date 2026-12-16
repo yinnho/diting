@@ -227,6 +227,95 @@ pub(super) unsafe extern "C" fn cb_point_args(info: *const FunctionCallbackInfo)
     }
 }
 
+fn has_inert_attr_ancestor(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let ik = v8_str(scope, "inert");
+    let mut cur = Some(el);
+    for _ in 0..256 {
+        let Some(o) = cur else {
+            break;
+        };
+        if call_method(scope, o, "hasAttribute", &[ik.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            return true;
+        }
+        cur =
+            get_prop(scope, o, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    false
+}
+
+fn modal_top_layer_rank(
+    scope: &mut v8::PinScope<'_, '_>,
+    modals: &[Local<'_, v8::Object>],
+    el: Local<'_, v8::Object>,
+) -> i32 {
+    for (idx, dlg) in modals.iter().enumerate().rev() {
+        if el.strict_equals((*dlg).into())
+            || call_method(scope, *dlg, "contains", &[el.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            return idx as i32;
+        }
+    }
+    -1
+}
+
+fn active_modal_dialogs<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let mut out = Vec::new();
+    let Some(arr) = get_prop(scope, global, "__diting_modalDialogs")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return out;
+    };
+    let ok = v8_str(scope, "open");
+    for i in 0..arr.length() {
+        if let Some(dlg) = arr
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            if get_prop(scope, dlg, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                && call_method(scope, dlg, "hasAttribute", &[ok.into()])
+                    .is_some_and(|v| v.boolean_value(scope))
+            {
+                out.push(dlg);
+            }
+        }
+    }
+    out
+}
+
+fn filter_inert_and_order_modals<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    items: Vec<Local<'s, v8::Object>>,
+) -> Local<'s, v8::Array> {
+    let modals = active_modal_dialogs(scope, global);
+    let mut kept: Vec<(i32, usize, Local<'s, v8::Object>)> = Vec::with_capacity(items.len());
+    for (pos, el) in items.into_iter().enumerate() {
+        if has_inert_attr_ancestor(scope, el) {
+            continue;
+        }
+        let mrank = if modals.is_empty() {
+            -1
+        } else {
+            modal_top_layer_rank(scope, &modals, el)
+        };
+        kept.push((mrank, pos, el));
+    }
+    if !modals.is_empty() {
+        kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    let out = v8::Array::new(scope, kept.len() as i32);
+    for (i, (_, _, el)) in kept.into_iter().enumerate() {
+        out.set_index(scope, i as u32, el.into());
+    }
+    out
+}
+
 pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -247,21 +336,54 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let w = get_prop(scope, global, "innerWidth")
-        .and_then(|v| v.number_value(scope))
-        .filter(|v| *v != 0.0 && !v.is_nan())
-        .unwrap_or(1280.0);
-    let h = get_prop(scope, global, "innerHeight")
-        .and_then(|v| v.number_value(scope))
-        .filter(|v| *v != 0.0 && !v.is_nan())
-        .unwrap_or(720.0);
+    let this = args.this();
+    let main_doc =
+        get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()));
+    let (w, h) = if main_doc {
+        let mw = get_prop(scope, global, "innerWidth")
+            .and_then(|v| v.number_value(scope))
+            .filter(|v| *v != 0.0 && !v.is_nan())
+            .unwrap_or(1280.0);
+        let mh = get_prop(scope, global, "innerHeight")
+            .and_then(|v| v.number_value(scope))
+            .filter(|v| *v != 0.0 && !v.is_nan())
+            .unwrap_or(720.0);
+        (mw, mh)
+    } else {
+        let ivp = get_prop(scope, this, "documentElement")
+            .filter(|v| v.is_object())
+            .and_then(|de| call_global(scope, global, "_ditingIframeViewport", &[de]))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let iw = ivp
+            .and_then(|o| get_prop(scope, o, "w"))
+            .and_then(|v| v.number_value(scope))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                get_prop(scope, this, "_iframeEl")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|ie| get_prop(scope, ie, "clientWidth"))
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            })
+            .unwrap_or(300.0);
+        let ih = ivp
+            .and_then(|o| get_prop(scope, o, "h"))
+            .and_then(|v| v.number_value(scope))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                get_prop(scope, this, "_iframeEl")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|ie| get_prop(scope, ie, "clientHeight"))
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            })
+            .unwrap_or(150.0);
+        (iw, ih)
+    };
     if x < 0.0 || y < 0.0 || x > w || y > h {
         rv.set(v8::null(scope).into());
         return;
     }
-    let this = args.this();
-    let main_doc =
-        get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()));
 
     // Fast path: native Rust hit-test op
     if main_doc {
@@ -274,19 +396,18 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
             {
                 if !res.is_null() {
                     if let Ok(ids) = Local::<v8::Array>::try_from(res) {
-                        let out = v8::Array::new(scope, 0);
-                        let mut oi = 0u32;
                         let len = ids.length();
+                        let mut wrapped = Vec::with_capacity(len as usize);
                         for i in 0..len {
                             if let Some(idv) = ids.get_index(scope, i) {
-                                if let Some(el) = call_global(scope, global, "_wrapEl", &[idv]) {
-                                    if el.boolean_value(scope) {
-                                        out.set_index(scope, oi, el);
-                                        oi += 1;
-                                    }
+                                if let Some(el) = call_global(scope, global, "_wrapEl", &[idv])
+                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                {
+                                    wrapped.push(el);
                                 }
                             }
                         }
+                        let out = filter_inert_and_order_modals(scope, global, wrapped);
                         rv.set(out.into());
                         return;
                     }
@@ -295,21 +416,31 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
         }
     }
 
-    let sx = if main_doc {
-        get_prop(scope, global, "scrollX")
+    let (sx, sy) = if main_doc {
+        let sx = get_prop(scope, global, "scrollX")
             .and_then(|v| v.number_value(scope))
             .filter(|v| !v.is_nan())
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let sy = if main_doc {
-        get_prop(scope, global, "scrollY")
+            .unwrap_or(0.0);
+        let sy = get_prop(scope, global, "scrollY")
             .and_then(|v| v.number_value(scope))
             .filter(|v| !v.is_nan())
-            .unwrap_or(0.0)
+            .unwrap_or(0.0);
+        (sx, sy)
     } else {
-        0.0
+        let win = get_prop(scope, this, "defaultView")
+            .or_else(|| get_prop(scope, this, "_win"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let sx = win
+            .and_then(|w| get_prop(scope, w, "scrollX"))
+            .and_then(|v| v.number_value(scope))
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let sy = win
+            .and_then(|w| get_prop(scope, w, "scrollY"))
+            .and_then(|v| v.number_value(scope))
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        (sx, sy)
     };
     let gx = x + sx;
     let gy = y + sy;
@@ -510,10 +641,8 @@ pub(super) unsafe extern "C" fn cb_hit_candidates(info: *const FunctionCallbackI
         }
     }
 
-    let out = v8::Array::new(scope, cands.len() as i32);
-    for (i, (el, _, _)) in cands.into_iter().enumerate() {
-        out.set_index(scope, i as u32, el.into());
-    }
+    let ordered: Vec<Local<v8::Object>> = cands.into_iter().map(|(el, _, _)| el).collect();
+    let out = filter_inert_and_order_modals(scope, global, ordered);
     rv.set(out.into());
 }
 

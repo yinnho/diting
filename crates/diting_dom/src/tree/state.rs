@@ -709,6 +709,44 @@ impl DomTree {
         if has_attr {
             return true;
         }
+        let is_option = self
+            .with_node(id, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("option"))
+            })
+            .unwrap_or(false);
+        if is_option {
+            let mut cur = self.with_node(id, |n| n.parent).flatten();
+            let mut saw_optgroup = false;
+            while let Some(pid) = cur {
+                let Some((local_opt, disabled, next_p)) = self.with_node(pid, |n| {
+                    (
+                        n.as_element().map(|e| e.local.to_ascii_lowercase()),
+                        n.get_attribute("disabled").is_some(),
+                        n.parent,
+                    )
+                }) else {
+                    break;
+                };
+                if let Some(local) = local_opt {
+                    match local.as_str() {
+                        "option" | "hr" | "datalist" | "select" => return false,
+                        "optgroup" => {
+                            if saw_optgroup {
+                                return false;
+                            }
+                            saw_optgroup = true;
+                            if disabled {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                cur = next_p;
+            }
+            return false;
+        }
         let is_submittable_or_fs = self.is_form_associated(id)
             || self
                 .with_node(id, |n| {

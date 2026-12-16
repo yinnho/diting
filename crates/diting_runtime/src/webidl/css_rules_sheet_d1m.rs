@@ -63,6 +63,7 @@ const CHAIN_PAIRS: &[(&str, &str)] = &[
     ("CSSPropertyRule", "CSSRule"),
     ("CSSCounterStyleRule", "CSSRule"),
     ("CSSLayerStatementRule", "CSSRule"),
+    ("CSSNestedDeclarations", "CSSRule"),
 ];
 
 const RULE_CONSTS: &[(&str, i32)] = &[
@@ -241,6 +242,56 @@ fn serialize_sheet_for_cascade(
     parts.join("\n")
 }
 
+fn has_undeclared_ns_prefix(sel: &str, declared: &[String]) -> bool {
+    let bytes = sel.as_bytes();
+    let mut bracket = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'|' if bracket == 0 => {
+                if bytes.get(i + 1) == Some(&b'=') || bytes.get(i + 1) == Some(&b'|') {
+                    i += 2;
+                    continue;
+                }
+                let mut start = i;
+                while start > 0 {
+                    let pb = bytes[start - 1];
+                    if pb.is_ascii_alphanumeric() || pb == b'-' || pb == b'_' || pb >= 0x80 {
+                        start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if start < i {
+                    let prefix = &sel[start..i];
+                    if !declared.iter().any(|d| d == prefix) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -381,6 +432,16 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                 .and_then(|d| get_prop(scope, d, "kind"))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
+            if new_kind == "import"
+                && get_prop(scope, this, "_constructed").is_some_and(|v| v.boolean_value(scope))
+            {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'insertRule' on 'CSSStyleSheet': @import rules are not allowed in constructed stylesheets.",
+                    "NotAllowedError",
+                );
+                return;
+            }
             let mut kinds = Vec::with_capacity(len as usize);
             let mut last_import: Option<u32> = None;
             for i in 0..len {
@@ -394,6 +455,52 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                     last_import = Some(i);
                 }
                 kinds.push(k);
+            }
+            if new_kind == "namespace"
+                && kinds
+                    .iter()
+                    .any(|k| k != "import" && k != "namespace" && k != "charset")
+            {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.",
+                    "InvalidStateError",
+                );
+                return;
+            }
+            if new_kind == "style" {
+                let sel = get_rec(scope, global, slot, rule.into())
+                    .and_then(|d| get_prop(scope, d, "selector"))
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let mut declared_ns = Vec::new();
+                for i in 0..len {
+                    if let Some(d) = rules
+                        .get_index(scope, i)
+                        .and_then(|x| get_rec(scope, global, slot, x))
+                    {
+                        if get_prop(scope, d, "kind")
+                            .is_some_and(|v| v.to_rust_string_lossy(scope) == "namespace")
+                        {
+                            let p = get_prop(scope, d, "prefix")
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            if !p.is_empty() {
+                                declared_ns.push(p);
+                            }
+                        }
+                    }
+                }
+                if has_undeclared_ns_prefix(&sel, &declared_ns) {
+                    throw_dom_exception(
+                        scope,
+                        &format!(
+                            "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '{text}'."
+                        ),
+                        "SyntaxError",
+                    );
+                    return;
+                }
             }
             let bad_import = new_kind == "import"
                 && kinds[..idx as usize]
@@ -1003,6 +1110,7 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         "CSSPageRule",
         "CSSKeyframeRule",
         "CSSMarginRule",
+        "CSSNestedDeclarations",
     ] {
         def_acc(scope, global, cls, "style", slot, 6, None);
     }

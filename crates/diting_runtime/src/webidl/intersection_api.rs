@@ -134,6 +134,7 @@ fn fire_observer(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|p| call_method(scope, p, "now", &[]))
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    let now_ms = now_time.number_value(scope).unwrap_or(0.0);
 
     let records = v8::Array::new(scope, 0);
     let mut rec_count = 0u32;
@@ -142,6 +143,21 @@ fn fire_observer(
     let is_vis = st
         .get(scope, tvk.into())
         .is_some_and(|v| v.boolean_value(scope));
+    let dk = v8::String::new(scope, "delay").unwrap();
+    let delay_ms = st
+        .get(scope, dk.into())
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0);
+    let ltk = v8::String::new(scope, "lastTimes").unwrap();
+    let last_times_wm = st
+        .get(scope, ltk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let pend_k = v8::String::new(scope, "pending").unwrap();
+    let pend_set = st
+        .get(scope, pend_k.into())
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok());
+    let mut min_wait_ms: Option<f64> = None;
 
     for &target in targets {
         let Ok(to) = Local::<v8::Object>::try_from(target) else {
@@ -150,6 +166,9 @@ fn fire_observer(
         let prev_key = wm_get(scope, sent_wm, target)
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope));
+        if is_initial && prev_key.is_some() {
+            continue;
+        }
         let tg = evaluate_target_intersection(scope, global, &root_ctx, to);
         if !tg.active && prev_key.is_none() {
             // W3C IO §3.2.8 & issue #457: skip initial notification when the
@@ -180,12 +199,44 @@ fn fire_observer(
                 }
             }
         }
-        let key_str = format!("{}:{}", u8::from(is_intersecting), crossed);
+        let target_visible = if is_vis && is_intersecting {
+            super::intersection_proj_d2::evaluate_target_visibility(
+                scope, global, to, tg.ix0, tg.iy0, tg.iw, tg.ih,
+            )
+        } else {
+            false
+        };
+        let key_str = format!(
+            "{}:{}:{}",
+            u8::from(is_intersecting),
+            crossed,
+            u8::from(target_visible)
+        );
         if !is_initial && prev_key.as_deref() == Some(key_str.as_str()) {
             continue;
         }
+        if !is_initial && delay_ms > 0.0 && prev_key.is_some() {
+            if let Some(lt_wm) = last_times_wm {
+                if let Some(prev_t) =
+                    wm_get(scope, lt_wm, target).and_then(|v| v.number_value(scope))
+                {
+                    let elapsed = now_ms - prev_t;
+                    if elapsed < delay_ms {
+                        let rem = (delay_ms - elapsed).max(1.0);
+                        min_wait_ms = Some(min_wait_ms.map_or(rem, |m| m.min(rem)));
+                        continue;
+                    }
+                }
+            }
+        }
         let kv: Local<v8::Value> = v8::String::new(scope, &key_str).unwrap().into();
         wm_set(scope, sent_wm, target, kv);
+        if let Some(lt_wm) = last_times_wm {
+            wm_set(scope, lt_wm, target, now_time);
+        }
+        if let Some(ps) = pend_set {
+            let _ = ps.delete(scope, target);
+        }
 
         let Some(entry) = object_create(scope, ep) else {
             continue;
@@ -221,16 +272,40 @@ fn fire_observer(
         vals.set_index(scope, 2, bcr_ro);
         vals.set_index(scope, 3, ir_ro);
         vals.set_index(scope, 4, v8::Boolean::new(scope, is_intersecting).into());
-        vals.set_index(
-            scope,
-            5,
-            v8::Boolean::new(scope, is_vis && is_intersecting).into(),
-        );
+        vals.set_index(scope, 5, v8::Boolean::new(scope, target_visible).into());
         vals.set_index(scope, 6, v8::Number::new(scope, tg.ratio).into());
         vals.set_index(scope, 7, target);
         wm_set(scope, eslots, entry.into(), vals.into());
         records.set_index(scope, rec_count, entry.into());
         rec_count += 1;
+    }
+
+    if let Some(wait_ms) = min_wait_ms {
+        let bk = v8::String::new(scope, "burstScheduled").unwrap();
+        let already = st
+            .get(scope, bk.into())
+            .is_some_and(|v| v.boolean_value(scope));
+        if !already {
+            let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, true).into());
+            let payload = v8::Array::new(scope, 3);
+            payload.set_index(scope, 0, ctx_arr.into());
+            payload.set_index(scope, 1, obs.into());
+            payload.set_index(scope, 2, st.into());
+            if let Some(cb) = v8::Function::builder_raw(cb_io_fire_burst)
+                .data(payload.into())
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope)
+            {
+                let stk = v8::String::new(scope, "setTimeout").unwrap();
+                if let Some(st_fn) = global
+                    .get(scope, stk.into())
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                {
+                    let ms_v = v8::Number::new(scope, wait_ms.ceil() + 2.0);
+                    let _ = st_fn.call(scope, global.into(), &[cb.into(), ms_v.into()]);
+                }
+            }
+        }
     }
 
     if rec_count == 0 {
@@ -433,12 +508,15 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
     let Some(sent_wm) = new_weak_map(scope, global) else {
         return;
     };
+    let Some(last_times_wm) = new_weak_map(scope, global) else {
+        return;
+    };
     let ths_arr = v8::Array::new(scope, thresholds.len() as i32);
     for (i, &t) in thresholds.iter().enumerate() {
         ths_arr.set_index(scope, i as u32, v8::Number::new(scope, f64::from(t)).into());
     }
     let st = v8::Object::new(scope);
-    let pairs: [(&str, Local<v8::Value>); 14] = [
+    let pairs: [(&str, Local<v8::Value>); 15] = [
         ("callback", cb),
         ("root", root),
         (
@@ -462,6 +540,7 @@ unsafe extern "C" fn cb_io_ctor(info: *const FunctionCallbackInfo) {
         ("connected", v8::Boolean::new(scope, true).into()),
         ("fires", v8::Integer::new(scope, 0).into()),
         ("sent", sent_wm.into()),
+        ("lastTimes", last_times_wm.into()),
     ];
     for (k, v) in pairs {
         let ks = v8::String::new(scope, k).unwrap();
@@ -668,6 +747,8 @@ unsafe extern "C" fn cb_io_fire_burst(info: *const FunctionCallbackInfo) {
     ) else {
         return;
     };
+    let bk = v8::String::new(scope, "burstScheduled").unwrap();
+    let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, false).into());
     let ck = v8::String::new(scope, "connected").unwrap();
     let tk = v8::String::new(scope, "targets").unwrap();
     if !st
@@ -1072,4 +1153,193 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
         seal_iface(scope, ctor, ip);
     }
     super::geometry_utils_d2::install_geometry_utils(scope, global);
+}
+
+fn svg_attr_len(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    name: &str,
+    basis: f64,
+) -> Option<f64> {
+    let k = v8::String::new(scope, name).unwrap();
+    let s = call_method(scope, el, "getAttribute", &[k.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    let t = s.trim();
+    if let Some(p) = t.strip_suffix('%') {
+        p.trim().parse::<f64>().ok().map(|v| basis * v / 100.0)
+    } else {
+        t.strip_suffix("px").unwrap_or(t).trim().parse::<f64>().ok()
+    }
+}
+
+pub(super) fn svg_elem_vp_rect(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    tag: &str,
+) -> Option<(f64, f64, f64, f64)> {
+    let mut anc = Vec::new();
+    let mut cur = super::intersection_geom::flat_tree_parent(scope, el);
+    let mut root_box = None;
+    for _ in 0..32 {
+        let Some(p) = cur else { break };
+        let pt = super::blob_form_d1e::get_prop(scope, p, "localName")
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_default();
+        if pt == "svg" {
+            if let Some(ro) = call_method(scope, p, "getBoundingClientRect", &[])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let (sx, sy, sw, sh) = super::intersection_geom::rect_nums(scope, ro);
+                if sw > 0.0 || sh > 0.0 {
+                    root_box = Some((sx, sy, sw, sh));
+                    break;
+                }
+            }
+            anc.push(p);
+        }
+        cur = super::intersection_geom::flat_tree_parent(scope, p);
+    }
+    let (mut bx, mut by, mut bw, mut bh) = root_box?;
+    for p in anc.into_iter().rev() {
+        bx += svg_attr_len(scope, p, "x", bw).unwrap_or(0.0);
+        by += svg_attr_len(scope, p, "y", bh).unwrap_or(0.0);
+        bw = svg_attr_len(scope, p, "width", bw).unwrap_or(bw);
+        bh = svg_attr_len(scope, p, "height", bh).unwrap_or(bh);
+    }
+    if tag == "circle" {
+        let cx = svg_attr_len(scope, el, "cx", bw).unwrap_or(0.0);
+        let cy = svg_attr_len(scope, el, "cy", bh).unwrap_or(0.0);
+        let r = svg_attr_len(scope, el, "r", bw).unwrap_or(0.0);
+        return (r > 0.0).then_some((bx + cx - r, by + cy - r, 2.0 * r, 2.0 * r));
+    }
+    let x = svg_attr_len(scope, el, "x", bw).unwrap_or(0.0);
+    let y = svg_attr_len(scope, el, "y", bh).unwrap_or(0.0);
+    let w = svg_attr_len(scope, el, "width", bw).unwrap_or(0.0);
+    let h = svg_attr_len(scope, el, "height", bh).unwrap_or(0.0);
+    if w > 0.0 || h > 0.0 {
+        return Some((bx + x, by + y, w.max(1.0), h.max(1.0)));
+    }
+    if matches!(tag, "g" | "text" | "tspan" | "path" | "polygon" | "svg") {
+        let qk = v8::String::new(
+            scope,
+            "rect,image,foreignObject,circle,ellipse,polygon,path",
+        )
+        .unwrap();
+        let first_w = call_method(scope, el, "querySelector", &[qk.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|ch| {
+                let cw = svg_attr_len(scope, ch, "width", bw).unwrap_or(0.0);
+                let chh = svg_attr_len(scope, ch, "height", bh).unwrap_or(0.0);
+                let cx = svg_attr_len(scope, ch, "x", bw).unwrap_or(0.0);
+                let cy = svg_attr_len(scope, ch, "y", bh).unwrap_or(0.0);
+                (cw > 0.0 || chh > 0.0).then_some((bx + cx, by + cy, cw.max(1.0), chh.max(1.0)))
+            });
+        return Some(first_w.unwrap_or((bx + x, by + y, bw.clamp(1.0, 10.0), bh.clamp(1.0, 10.0))));
+    }
+    None
+}
+
+pub(super) fn box_reflect_rect(
+    raw: &str,
+    base: (f64, f64, f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    let mut parts = raw.split_whitespace();
+    let dir = parts.next()?.to_ascii_lowercase();
+    let off = parts
+        .next()
+        .and_then(|t| super::intersection_proj_d2::parse_len_pct(t, 0.0))
+        .unwrap_or(0.0);
+    let w = base.2 - base.0;
+    let h = base.3 - base.1;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    match dir.as_str() {
+        "below" => Some((base.0, base.3 + off, base.2, base.3 + off + h)),
+        "above" => Some((base.0, base.1 - off - h, base.2, base.1 - off)),
+        "right" => Some((base.2 + off, base.1, base.2 + off + w, base.3)),
+        "left" => Some((base.0 - off - w, base.1, base.0 - off, base.3)),
+        _ => None,
+    }
+}
+
+pub(super) fn matched_box_reflect(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    cs: Local<'_, v8::Object>,
+) -> String {
+    let v = super::intersection_geom::cs_str(scope, cs, "-webkit-box-reflect");
+    if !v.is_empty() && v != "none" {
+        return v;
+    }
+    if let Some(st) = super::blob_form_d1e::get_prop(scope, el, "style")
+        .and_then(|x| Local::<v8::Object>::try_from(x).ok())
+    {
+        let pk = v8::String::new(scope, "-webkit-box-reflect").unwrap();
+        if let Some(sv) = call_method(scope, st, "getPropertyValue", &[pk.into()])
+            .filter(|x| x.is_string())
+            .map(|x| x.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty() && s != "none")
+        {
+            return sv;
+        }
+    }
+    let Some(sheets) = super::blob_form_d1e::get_prop(scope, doc, "styleSheets")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return String::new();
+    };
+    let slen = super::blob_form_d1e::get_prop(scope, sheets, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+        .min(32);
+    let pk = v8::String::new(scope, "-webkit-box-reflect").unwrap();
+    for si in 0..slen {
+        let Some(sh) = sheets
+            .get_index(scope, si)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(rules) = super::blob_form_d1e::get_prop(scope, sh, "cssRules")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        let rlen = super::blob_form_d1e::get_prop(scope, rules, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0)
+            .min(128);
+        for ri in 0..rlen {
+            let Some(rule) = rules
+                .get_index(scope, ri)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let Some(rst) = super::blob_form_d1e::get_prop(scope, rule, "style")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let rv = call_method(scope, rst, "getPropertyValue", &[pk.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if rv.is_empty() || rv == "none" {
+                continue;
+            }
+            if let Some(sel) = super::blob_form_d1e::get_prop(scope, rule, "selectorText")
+                .filter(|v| v.is_string())
+            {
+                v8::tc_scope!(let tc, scope);
+                if call_method(tc, el, "matches", &[sel]).is_some_and(|v| v.boolean_value(tc)) {
+                    return rv;
+                }
+            }
+        }
+    }
+    String::new()
 }

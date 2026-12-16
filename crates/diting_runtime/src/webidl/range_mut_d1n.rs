@@ -5,7 +5,7 @@
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::{illegal_invocation, req_node_arg, throw_dom_exception, throw_type_error};
 use super::domcore_chardata_d2::{replace_character_data_impl, set_character_data_raw};
-use super::domcore_node_d2::is_native_shadow_root;
+use super::domcore_node_d2::throw_dom_in_node_realm;
 use super::domcore_node_tree_d2::check_pre_insert_valid;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::range_d1n::{
@@ -222,8 +222,9 @@ fn range_extract_or_clone<'s>(
         let e_idx = (eo as usize).min(kids.len());
         for &n in &kids[s_idx..e_idx] {
             if node_type(scope, n) == 10 {
-                throw_dom_exception(
+                throw_dom_in_node_realm(
                     scope,
+                    sc,
                     &format!("Failed to execute '{mth}' on 'Range': A DocumentType node cannot be extracted or cloned into a DocumentFragment."),
                     "HierarchyRequestError",
                 );
@@ -277,8 +278,9 @@ fn range_extract_or_clone<'s>(
     };
     for &ch in &middle_kids {
         if node_or_descendant_is_doctype(scope, ch) {
-            throw_dom_exception(
+            throw_dom_in_node_realm(
                 scope,
+                sc,
                 &format!("Failed to execute '{mth}' on 'Range': A DocumentType node cannot be extracted or cloned into a DocumentFragment."),
                 "HierarchyRequestError",
             );
@@ -636,8 +638,9 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
         || ((sc_nt == 3 || sc_nt == 4) && sc_parent_opt.is_none())
         || rng_same(scope, sc.into(), node.into())
     {
-        throw_dom_exception(
+        throw_dom_in_node_realm(
             scope,
+            sc,
             "Failed to execute 'insertNode' on 'Range': The node cannot be inserted at the specified point in the hierarchy.",
             "HierarchyRequestError",
         );
@@ -662,8 +665,9 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
     };
     let parent_nt = node_type(scope, parent);
     if !matches!(parent_nt, 1 | 9 | 11) {
-        throw_dom_exception(
+        throw_dom_in_node_realm(
             scope,
+            sc,
             "Failed to execute 'insertNode' on 'Range': This node type does not support children.",
             "HierarchyRequestError",
         );
@@ -709,7 +713,7 @@ unsafe extern "C" fn cb_range_insert_node(info: *const FunctionCallbackInfo) {
         None => rng_kid_list(scope, parent).len() as u32,
     };
     let node_nt = node_type(scope, node);
-    let added_len = if node_nt == 11 && !is_native_shadow_root(scope, global, node.into()) {
+    let added_len = if node_nt == 11 {
         rng_kid_list(scope, node).len() as u32
     } else {
         1
@@ -763,8 +767,9 @@ unsafe extern "C" fn cb_range_surround_contents(info: *const FunctionCallbackInf
             for n in sc_chain.into_iter().chain(ec_chain) {
                 let nt = node_type(scope, n);
                 if nt != 3 && nt != 4 {
-                    throw_dom_exception(
+                    throw_dom_in_node_realm(
                         scope,
+                        sc,
                         "Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.",
                         "InvalidStateError",
                     );
@@ -776,8 +781,9 @@ unsafe extern "C" fn cb_range_surround_contents(info: *const FunctionCallbackInf
     // Step 2: Reject Document, DocumentType, DocumentFragment (including ShadowRoot).
     let np_nt = node_type(scope, new_parent);
     if matches!(np_nt, 9..=11) {
-        throw_dom_exception(
+        throw_dom_in_node_realm(
             scope,
+            sc,
             "Failed to execute 'surroundContents' on 'Range': The node provided is of a type that cannot surround contents.",
             "InvalidNodeTypeError",
         );

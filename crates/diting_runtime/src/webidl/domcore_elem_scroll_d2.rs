@@ -289,6 +289,19 @@ pub(super) unsafe extern "C" fn cb_el_scroll_pos_set(info: *const FunctionCallba
     {
         return;
     }
+    let pre_suppress =
+        get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
+    if !pre_suppress && should_smooth_scroll(scope, global, this, "auto") {
+        perform_scroll_to_coords(
+            scope,
+            global,
+            this,
+            if is_x { Some(v) } else { None },
+            if is_x { None } else { Some(v) },
+            "auto",
+        );
+        return;
+    }
     if is_negative_scroll_axis(scope, global, this, is_x) {
         let mx = scroll_max(scope, global, this, is_vp, is_x).unwrap_or(0.0);
         let nv = if v.is_finite() && v < 0.0 {
@@ -355,7 +368,24 @@ fn bump_smooth_gen(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) 
     next
 }
 
-fn cancel_smooth_scroll(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+fn smooth_active_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "__diting_smooth_active");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn is_smooth_active(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let ak = smooth_active_key(scope);
+    el.get_private(scope, ak)
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+fn set_smooth_active(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, on: bool) {
+    let ak = smooth_active_key(scope);
+    let bv = v8::Boolean::new(scope, on);
+    let _ = el.set_private(scope, ak, bv.into());
+}
+
+pub(crate) fn cancel_smooth_scroll(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
     let pk = smooth_gen_key(scope);
     if el
         .get_private(scope, pk)
@@ -365,6 +395,7 @@ fn cancel_smooth_scroll(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Obje
     {
         let _ = bump_smooth_gen(scope, el);
     }
+    set_smooth_active(scope, el, false);
 }
 
 pub(super) fn should_smooth_scroll(
@@ -555,14 +586,22 @@ pub(super) unsafe extern "C" fn cb_smooth_scroll_tick(info: *const FunctionCallb
     set_bool(scope, scroller, "_scrollSuppress", false);
     super::intersection_api::schedule_intersection_recheck(scope, global);
     dispatch_scroll_event_only(scope, global, scroller, "scroll");
+    let post_gen = scroller
+        .get_private(scope, pk)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if post_gen != gen_id {
+        return;
+    }
     if (step as usize) + 1 < FRACS.len() {
         schedule_smooth_scroll(scope, global, scroller, sx, sy, tx, ty, step + 1, gen_id);
     } else {
+        set_smooth_active(scope, scroller, false);
         dispatch_scroll_event_only(scope, global, scroller, "scrollend");
     }
 }
 
-pub(super) fn perform_scroll_to_coords<'s>(
+pub(crate) fn perform_scroll_to_coords<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'s, v8::Object>,
@@ -570,6 +609,11 @@ pub(super) fn perform_scroll_to_coords<'s>(
     top_num: Option<f64>,
     behavior: &str,
 ) {
+    if left_num.is_none() && top_num.is_none() {
+        // CSSOM View: a no-op scrollTo({}) / scrollBy({}) with neither axis
+        // specified must not interrupt an ongoing smooth scroll.
+        return;
+    }
     let root = root_scroller(scope, global, this);
     let is_vp = is_viewport_root(scope, root);
     if !is_vp
@@ -595,10 +639,20 @@ pub(super) fn perform_scroll_to_coords<'s>(
             .unwrap_or(bt);
         if (tx - bl).abs() > 1e-6 || (ty - bt).abs() > 1e-6 {
             let gen_id = bump_smooth_gen(scope, root);
+            set_smooth_active(scope, root, true);
             schedule_smooth_scroll(scope, global, root, bl, bt, tx, ty, 0, gen_id);
+        } else if is_smooth_active(scope, root) {
+            cancel_smooth_scroll(scope, root);
+            let t_bool = v8::Boolean::new(scope, true);
+            def_own_hidden(scope, root, "_scrollSuppress", t_bool.into());
+            set_num(scope, root, "scrollLeft", tx);
+            set_num(scope, root, "scrollTop", ty);
+            set_bool(scope, root, "_scrollSuppress", false);
+            dispatch_scroll_event_only(scope, global, root, "scrollend");
         }
         return;
     }
+    let was_smooth = is_smooth_active(scope, root);
     cancel_smooth_scroll(scope, root);
     let t_bool = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_scrollSuppress", t_bool.into());
@@ -619,6 +673,8 @@ pub(super) fn perform_scroll_to_coords<'s>(
         .unwrap_or(0.0);
     if al != bl || at != bt {
         fire_scroll(scope, global, this);
+    } else if was_smooth {
+        dispatch_scroll_event_only(scope, global, root, "scrollend");
     }
 }
 
@@ -1043,9 +1099,16 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
     if has_no_layout_box(scope, global, this) {
         return;
     }
-    let Some(root) = get_prop(scope, global, "document")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|d| get_prop(scope, d, "documentElement"))
+    let owner_doc = get_prop(scope, this, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, global, "document"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let Some(root) = owner_doc
+        .and_then(|d| {
+            get_prop(scope, d, "scrollingElement")
+                .filter(|v| v.is_object() && !v.is_null())
+                .or_else(|| get_prop(scope, d, "documentElement"))
+        })
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
@@ -1109,7 +1172,25 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
     if hit_fixed || scrolled_nearest {
         return;
     }
-    let (vw, vh) = implicit_root_viewport(scope, global);
+    let (vw, vh) = if is_iframe_doc_fast(scope, global, root) {
+        if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[root.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let iw = get_prop(scope, ivp, "w")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(300.0);
+            let ih = get_prop(scope, ivp, "h")
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(150.0);
+            (iw, ih)
+        } else {
+            implicit_root_viewport(scope, global)
+        }
+    } else {
+        implicit_root_viewport(scope, global)
+    };
     let root_cfg = ScrollAlignCfg {
         is_root: true,
         scrollport: (0.0, 0.0, vw, vh),

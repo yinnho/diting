@@ -167,6 +167,26 @@ pub(super) unsafe extern "C" fn cb_node_is_same_node(info: *const FunctionCallba
     rv.set_bool(this.strict_equals(other.into()) || (n1.is_number() && n1.strict_equals(n2)));
 }
 
+fn ns_start_element<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let nt = get_prop(scope, node, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let target = match nt {
+        1 => Some(node),
+        9 => get_prop(scope, node, "documentElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        10 | 11 => None,
+        2 => get_prop(scope, node, "ownerElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        _ => get_prop(scope, node, "parentElement")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+    };
+    target.filter(|n| get_prop(scope, *n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1))
+}
+
 pub(super) unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -174,23 +194,15 @@ pub(super) unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallb
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let p_arg = args.get(0);
-    let prefix = if p_arg.boolean_value(scope) {
+    let prefix = if p_arg.is_null_or_undefined() {
+        None
+    } else {
         p_arg
             .to_string(scope)
             .map(|s| s.to_rust_string_lossy(scope))
-    } else {
-        None
+            .filter(|s| !s.is_empty())
     };
-    let mut node_opt = Some(args.this());
-    if let Some(n) = node_opt {
-        if get_prop(scope, n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
-            node_opt = get_prop(scope, n, "documentElement")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        }
-    }
-    let Some(start) = node_opt
-        .filter(|n| get_prop(scope, *n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1))
-    else {
+    let Some(start) = ns_start_element(scope, args.this()) else {
         rv.set_null();
         return;
     };
@@ -239,6 +251,15 @@ pub(super) unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallb
                 return;
             }
         } else {
+            let p_is_null = get_prop(scope, node, "prefix").is_some_and(|v| v.is_null());
+            if p_is_null {
+                if let Some(ns) =
+                    get_prop(scope, node, "namespaceURI").filter(|v| v.boolean_value(scope))
+                {
+                    rv.set(ns);
+                    return;
+                }
+            }
             let ak = v8_str(scope, "xmlns");
             if let Some(def_ns) =
                 call_method(scope, node, "getAttribute", &[ak.into()]).filter(|v| !v.is_null())
@@ -249,15 +270,6 @@ pub(super) unsafe extern "C" fn cb_node_lookup_ns_uri(info: *const FunctionCallb
                     rv.set_null();
                 }
                 return;
-            }
-            let p_is_null = get_prop(scope, node, "prefix").is_some_and(|v| v.is_null());
-            if p_is_null {
-                if let Some(ns) =
-                    get_prop(scope, node, "namespaceURI").filter(|v| v.boolean_value(scope))
-                {
-                    rv.set(ns);
-                    return;
-                }
             }
         }
         cur = get_prop(scope, node, "parentElement")
@@ -274,38 +286,24 @@ pub(super) unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallb
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let ns_arg = args.get(0);
-    let ns_v: Local<v8::Value> = if ns_arg.boolean_value(scope) {
-        ns_arg
-    } else {
-        v8::null(scope).into()
-    };
-    let mut node_opt = Some(args.this());
-    if let Some(n) = node_opt {
-        if get_prop(scope, n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
-            node_opt = get_prop(scope, n, "documentElement")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        }
+    if ns_arg.is_null_or_undefined() {
+        rv.set_null();
+        return;
     }
-    let Some(start) = node_opt
-        .filter(|n| get_prop(scope, *n, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1))
-    else {
+    let Some(ns_js) = ns_arg.to_string(scope) else {
         rv.set_null();
         return;
     };
-    if ns_v.is_string() {
-        let ns_s = ns_v
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        if ns_s == "http://www.w3.org/XML/1998/namespace" {
-            rv.set(v8_str(scope, "xml").into());
-            return;
-        }
-        if ns_s == "http://www.w3.org/2000/xmlns/" {
-            rv.set(v8_str(scope, "xmlns").into());
-            return;
-        }
+    let ns_s = ns_js.to_rust_string_lossy(scope);
+    if ns_s.is_empty() {
+        rv.set_null();
+        return;
     }
+    let ns_v: Local<v8::Value> = ns_js.into();
+    let Some(start) = ns_start_element(scope, args.this()) else {
+        rv.set_null();
+        return;
+    };
     let mut cur = Some(start);
     let mut steps = 0usize;
     while let Some(node) = cur {
@@ -317,7 +315,9 @@ pub(super) unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallb
             break;
         }
         if get_prop(scope, node, "namespaceURI").is_some_and(|v| v.strict_equals(ns_v)) {
-            if let Some(p) = get_prop(scope, node, "prefix").filter(|v| v.boolean_value(scope)) {
+            if let Some(p) =
+                get_prop(scope, node, "prefix").filter(|v| v.is_string() && v.boolean_value(scope))
+            {
                 rv.set(p);
                 return;
             }
@@ -340,10 +340,6 @@ pub(super) unsafe extern "C" fn cb_node_lookup_prefix(info: *const FunctionCallb
                         get_prop(scope, attr, "nodeValue").filter(|v| v.boolean_value(scope))
                     })
                     .unwrap_or_else(|| v8_str(scope, "").into());
-                if an == "xmlns" && av.strict_equals(ns_v) {
-                    rv.set(v8_str(scope, "").into());
-                    return;
-                }
                 if let Some(pfx) = an.strip_prefix("xmlns:") {
                     if av.strict_equals(ns_v) {
                         rv.set(v8_str(scope, pfx).into());

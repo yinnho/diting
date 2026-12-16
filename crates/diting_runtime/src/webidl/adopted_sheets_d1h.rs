@@ -9,55 +9,13 @@ use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnVal
 use super::blob_form_d1e::{
     call_global, call_method, collect_iterable, get_prop, set_prop, v8_str,
 };
-use super::convert::throw_type_error;
+use super::convert::{throw_dom_exception, throw_type_error};
+use super::css_rules_parse_d1m::{contains_bare_host, parse_array_index, replace_bare_host};
 use super::cssom_sheets_d1h::read_slot_obj;
+use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::finalize_window::{wm_get, wm_set};
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
-
-/// Match JS regex `/:host(?![\w(-])/g` without regex engine overhead.
-fn contains_bare_host(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i + 5 <= bytes.len() {
-        if &bytes[i..i + 5] == b":host" {
-            let next = bytes.get(i + 5).copied();
-            let blocked = matches!(
-                next,
-                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'(' | b'-')
-            );
-            if !blocked {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn replace_bare_host(s: &str, replacement: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 5 <= bytes.len() && &bytes[i..i + 5] == b":host" {
-            let next = bytes.get(i + 5).copied();
-            let blocked = matches!(
-                next,
-                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'(' | b'-')
-            );
-            if !blocked {
-                out.push_str(replacement);
-                i += 5;
-                continue;
-            }
-        }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
 
 fn adopted_token_for_host_rules(
     scope: &mut v8::PinScope<'_, '_>,
@@ -102,6 +60,16 @@ fn adopted_analyze_sheet<'s>(
             return hit;
         }
     }
+    let base_url_opt = get_prop(scope, sheet, "_constructed")
+        .is_some_and(|v| v.boolean_value(scope))
+        .then(|| {
+            get_prop(scope, sheet, "_baseURL")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+    let global = scope.get_current_context().global(scope);
     let mut rule_texts: Vec<String> = Vec::new();
     let mut host_parts: Vec<String> = Vec::new();
     if let Some(rules) =
@@ -114,12 +82,15 @@ fn adopted_analyze_sheet<'s>(
             else {
                 continue;
             };
-            let t = get_prop(scope, r, "cssText")
+            let mut t = get_prop(scope, r, "cssText")
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
             if t.is_empty() {
                 continue;
+            }
+            if let Some(ref bu) = base_url_opt {
+                t = super::iframe_scripts_d1l::resolve_relative_urls_in_css(scope, global, &t, bu);
             }
             if contains_bare_host(&t) {
                 host_parts.push(t.clone());
@@ -703,6 +674,303 @@ pub(super) unsafe extern "C" fn cb_adopted_resync(info: *const FunctionCallbackI
     }
 }
 
+fn validate_adopted_sheet(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+    item: Local<'_, v8::Value>,
+) -> bool {
+    let css_ctor = get_prop(scope, global, "CSSStyleSheet")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let ok = css_ctor
+        .and_then(|c| item.instance_of(scope, c))
+        .unwrap_or(false);
+    if !ok {
+        let cname = get_prop(scope, owner, "constructor")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|c| get_prop(scope, c, "name"))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "undefined".to_string());
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to set the 'adoptedStyleSheets' property on '{cname}': Failed to convert value to 'CSSStyleSheet'."
+            ),
+        );
+        return false;
+    }
+    let Ok(sh_obj) = Local::<v8::Object>::try_from(item) else {
+        return false;
+    };
+    if !get_prop(scope, sh_obj, "_constructed").is_some_and(|v| v.boolean_value(scope)) {
+        throw_dom_exception(
+            scope,
+            "Failed to set the 'adoptedStyleSheets' property: Can't adopt non-constructed stylesheets.",
+            "NotAllowedError",
+        );
+        return false;
+    }
+    let owner_doc =
+        if get_prop(scope, owner, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
+            Some(owner.into())
+        } else {
+            get_prop(scope, owner, "ownerDocument").filter(|v| v.is_object() && !v.is_null())
+        };
+    if let (Some(od), Some(cd)) = (
+        owner_doc,
+        get_prop(scope, sh_obj, "_ctorDoc").filter(|v| v.is_object() && !v.is_null()),
+    ) {
+        if !od.strict_equals(cd) {
+            throw_dom_exception(
+                scope,
+                "Failed to set the 'adoptedStyleSheets' property: Sharing constructed stylesheets in multiple documents is not allowed.",
+                "NotAllowedError",
+            );
+            return false;
+        }
+    }
+    true
+}
+
+fn ensure_backing_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    owner: Local<'_, v8::Object>,
+) -> Local<'s, v8::Array> {
+    if let Some(a) = get_prop(scope, owner, "_adoptedStyleSheets")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        return a;
+    }
+    let a = v8::Array::new(scope, 0);
+    install_hidden_val(scope, owner, "_adoptedStyleSheets", a.into());
+    a
+}
+
+fn write_backing_arr_safe(
+    scope: &mut v8::PinScope<'_, '_>,
+    backing: Local<'_, v8::Array>,
+    items: &[Local<'_, v8::Value>],
+) {
+    let new_len = items.len() as u32;
+    for (i, &item) in items.iter().enumerate() {
+        let k = v8_str(scope, &i.to_string());
+        let _ = backing.create_data_property(scope, k.into(), item);
+    }
+    let lk = v8_str(scope, "length");
+    let lv = v8::Integer::new_from_unsigned(scope, new_len);
+    let _ = backing.set(scope, lk.into(), lv.into());
+}
+
+pub(super) fn get_or_create_adopted_proxy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    owner: Local<'s, v8::Object>,
+) -> Local<'s, v8::Value> {
+    if let Some(p) = get_prop(scope, owner, "_adoptedProxy").filter(|v| v.is_object()) {
+        return p;
+    }
+    let backing = ensure_backing_arr(scope, owner);
+    let Some(state) = get_prop(scope, global, "__diting_adoptedState")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return backing.into();
+    };
+    let handler = v8::Object::new(scope);
+    for (trap_name, tag) in [("set", 0i32), ("deleteProperty", 1), ("defineProperty", 2)] {
+        let ctx = v8::Array::new(scope, 4);
+        ctx.set_index(scope, 0, state.into());
+        ctx.set_index(scope, 1, owner.into());
+        ctx.set_index(scope, 2, backing.into());
+        ctx.set_index(scope, 3, v8::Integer::new(scope, tag).into());
+        let f = mk_fn(scope, cb_adopted_proxy_trap, trap_name, 3, ctx.into());
+        set_prop(scope, handler, trap_name, f.into());
+    }
+    if let Some(proxy) = v8::Proxy::new(scope, backing.into(), handler) {
+        install_hidden_val(scope, owner, "_adoptedProxy", proxy.into());
+        proxy.into()
+    } else {
+        backing.into()
+    }
+}
+
+fn adopted_resync_proxy_owner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    state: Local<'s, v8::Object>,
+    owner: Local<'s, v8::Object>,
+    prev_items: &[Local<'s, v8::Value>],
+) {
+    let items = adopted_owner_sheets(scope, owner);
+    if let Some(owners_set) =
+        get_prop(scope, state, "owners").and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        if !items.is_empty() {
+            let _ = owners_set.add(scope, owner.into());
+        } else {
+            let _ = owners_set.delete(scope, owner.into());
+            if let Some(h) = adopted_is_shadow(scope, owner) {
+                adopted_set_host_attr(scope, h, &[]);
+            }
+        }
+    }
+    adopted_update_sheet_owners(scope, state, owner, prev_items, &items);
+    if let Some(host) = adopted_is_shadow(scope, owner) {
+        adopted_sync_owner_shadow(scope, global, state, owner, host, &items);
+    }
+    adopted_sync_global(scope, global, state);
+}
+
+pub(super) unsafe extern "C" fn cb_adopted_proxy_trap(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    let (Some(state), Some(owner), Some(backing)) = (
+        ctx.get_index(scope, 0)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ctx.get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ctx.get_index(scope, 2)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+    ) else {
+        return;
+    };
+    let tag = ctx
+        .get_index(scope, 3)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let global = scope.get_current_context().global(scope);
+    let prop = args.get(1);
+    let prop_s = if prop.is_symbol() {
+        String::new()
+    } else {
+        prop.to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default()
+    };
+    match tag {
+        0 => {
+            let val = args.get(2);
+            if prop_s == "length" {
+                let Some(new_len) = val.uint32_value(scope) else {
+                    throw_type_error(scope, "Invalid ObservableArray length.");
+                    return;
+                };
+                let old_len = backing.length();
+                if new_len > old_len {
+                    throw_type_error(scope, "Cannot increase length of ObservableArray.");
+                    return;
+                }
+                let prev_items = adopted_owner_sheets(scope, owner);
+                let lk = v8_str(scope, "length");
+                let lv = v8::Integer::new_from_unsigned(scope, new_len);
+                let _ = backing.set(scope, lk.into(), lv.into());
+                adopted_resync_proxy_owner(scope, global, state, owner, &prev_items);
+                rv.set_bool(true);
+                return;
+            }
+            if let Some(idx) = parse_array_index(&prop_s) {
+                if idx > backing.length() {
+                    throw_type_error(scope, "Invalid index for ObservableArray.");
+                    return;
+                }
+                if !validate_adopted_sheet(scope, global, owner, val) {
+                    return;
+                }
+                let prev_items = adopted_owner_sheets(scope, owner);
+                let k = v8_str(scope, &prop_s);
+                let _ = backing.create_data_property(scope, k.into(), val);
+                adopted_resync_proxy_owner(scope, global, state, owner, &prev_items);
+                rv.set_bool(true);
+                return;
+            }
+            if let Some(refl) = get_prop(scope, global, "Reflect")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(r) = call_method(scope, refl, "set", &[backing.into(), prop, val]) {
+                    rv.set(r);
+                    return;
+                }
+            }
+            rv.set_bool(false);
+        }
+        1 => {
+            if let Some(idx) = parse_array_index(&prop_s) {
+                let old_len = backing.length();
+                if old_len > 0 && idx == old_len - 1 {
+                    let prev_items = adopted_owner_sheets(scope, owner);
+                    let _ = backing.delete_index(scope, idx);
+                    let lk = v8_str(scope, "length");
+                    let lv = v8::Integer::new_from_unsigned(scope, idx);
+                    let _ = backing.set(scope, lk.into(), lv.into());
+                    adopted_resync_proxy_owner(scope, global, state, owner, &prev_items);
+                    rv.set_bool(true);
+                } else {
+                    rv.set_bool(false);
+                }
+                return;
+            }
+            if let Some(refl) = get_prop(scope, global, "Reflect")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(r) = call_method(scope, refl, "deleteProperty", &[backing.into(), prop])
+                {
+                    rv.set(r);
+                    return;
+                }
+            }
+            rv.set_bool(false);
+        }
+        _ => {
+            let desc = args.get(2);
+            if prop_s == "length" || parse_array_index(&prop_s).is_some() {
+                if let Ok(do_obj) = Local::<v8::Object>::try_from(desc) {
+                    let gk = v8_str(scope, "get");
+                    let sk = v8_str(scope, "set");
+                    if do_obj.has(scope, gk.into()).unwrap_or(false)
+                        || do_obj.has(scope, sk.into()).unwrap_or(false)
+                    {
+                        throw_type_error(scope, "ObservableArray index cannot be an accessor.");
+                        return;
+                    }
+                    if let Some(idx) = parse_array_index(&prop_s) {
+                        if idx > backing.length() {
+                            rv.set_bool(false);
+                            return;
+                        }
+                        let val = get_prop(scope, do_obj, "value")
+                            .unwrap_or_else(|| v8::undefined(scope).into());
+                        if !validate_adopted_sheet(scope, global, owner, val) {
+                            return;
+                        }
+                        let prev_items = adopted_owner_sheets(scope, owner);
+                        let k = v8_str(scope, &prop_s);
+                        let _ = backing.create_data_property(scope, k.into(), val);
+                        adopted_resync_proxy_owner(scope, global, state, owner, &prev_items);
+                        rv.set_bool(true);
+                        return;
+                    }
+                }
+            }
+            if let Some(refl) = get_prop(scope, global, "Reflect")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(r) =
+                    call_method(scope, refl, "defineProperty", &[backing.into(), prop, desc])
+                {
+                    rv.set(r);
+                    return;
+                }
+            }
+            rv.set_bool(false);
+        }
+    }
+}
+
 pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -725,51 +993,22 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
         };
         v
     };
-    let css_ctor = get_prop(scope, global, "CSSStyleSheet")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     for item in &items {
-        let ok = css_ctor
-            .and_then(|c| item.instance_of(scope, c))
-            .unwrap_or(false);
-        if !ok {
-            let cname = get_prop(scope, owner, "constructor")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|c| get_prop(scope, c, "name"))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "undefined".to_string());
-            throw_type_error(
-                scope,
-                &format!(
-                    "Failed to set the 'adoptedStyleSheets' property on '{cname}': Failed to convert value to 'CSSStyleSheet'."
-                ),
-            );
+        if !validate_adopted_sheet(scope, global, owner, *item) {
             return;
         }
     }
 
-    let prev_items: Vec<Local<v8::Value>> = get_prop(scope, owner, "_adoptedStyleSheets")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        .map(|a| {
-            let capped = a.length().min(65_536);
-            let mut v = Vec::with_capacity(capped.min(1024) as usize);
-            for i in 0..capped {
-                if let Some(el) = a.get_index(scope, i) {
-                    v.push(el);
-                }
-            }
-            v
-        })
-        .unwrap_or_default();
+    let prev_items: Vec<Local<v8::Value>> = adopted_owner_sheets(scope, owner);
     let prev_len = prev_items.len() as u32;
     let is_prefix = prev_items.len() <= items.len()
         && prev_items
             .iter()
             .zip(items.iter())
             .all(|(a, b)| a.strict_equals(*b));
-    let list = v8::Array::new(scope, items.len() as i32);
-    for (i, item) in items.iter().enumerate() {
-        list.set_index(scope, i as u32, *item);
-    }
+    let backing = ensure_backing_arr(scope, owner);
+    write_backing_arr_safe(scope, backing, &items);
+    let list = get_or_create_adopted_proxy(scope, global, owner);
     let host_opt = adopted_is_shadow(scope, owner);
 
     if let Some(owners_set) =
@@ -784,7 +1023,6 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
             }
         }
     }
-    set_prop(scope, owner, "_adoptedStyleSheets", list.into());
     adopted_update_sheet_owners(scope, state, owner, &prev_items, &items);
 
     // Shadow-root updates ONLY affect this shadow host's `\0adopted_shadow:{hnid}`
@@ -903,7 +1141,7 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                             tc.reset();
                         }
                     }
-                    ReturnValue::from_function_callback_info(info).set(list.into());
+                    ReturnValue::from_function_callback_info(info).set(list);
                     return;
                 }
             }
@@ -932,12 +1170,12 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                         }
                     }
                 }
-                ReturnValue::from_function_callback_info(info).set(list.into());
+                ReturnValue::from_function_callback_info(info).set(list);
                 return;
             }
         }
         adopted_sync_global(scope, global, state);
-        ReturnValue::from_function_callback_info(info).set(list.into());
+        ReturnValue::from_function_callback_info(info).set(list);
         return;
     }
 
@@ -958,13 +1196,13 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                 }
             }
             if all_known {
-                ReturnValue::from_function_callback_info(info).set(list.into());
+                ReturnValue::from_function_callback_info(info).set(list);
                 return;
             }
         }
     }
     adopted_sync_global(scope, global, state);
-    ReturnValue::from_function_callback_info(info).set(list.into());
+    ReturnValue::from_function_callback_info(info).set(list);
 }
 
 fn adopted_sheet_is_active(
@@ -1098,6 +1336,7 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     let f_set = mk_fn(scope, cb_adopted_set, "__adoptedSet", 2, state_v);
     set_prop(scope, global, "__adoptedResync", f_resync.into());
     set_prop(scope, global, "__adoptedSet", f_set.into());
+    install_hidden_val(scope, global, "__diting_adoptedState", state.into());
 
     if let Some(cs_proto) = get_prop(scope, global, "CSSStyleSheet")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())

@@ -295,6 +295,31 @@ pub(crate) fn expand_details_for_fragment(
     }
 }
 
+/// Called when `open` attribute is removed via `removeAttribute("open")` on a
+/// `<dialog>` so modal state is cleared cleanly.
+pub(crate) fn on_dialog_open_attr_removed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    if get_prop(scope, el, "_dialogModal").is_some_and(|v| v.boolean_value(scope)) {
+        let bf = v8::Boolean::new(scope, false);
+        def_own_hidden(scope, el, "_dialogModal", bf.into());
+        remove_modal_dialog(scope, global, el);
+        sync_modal_dialog_flag(scope, global, el, false);
+    }
+}
+
+/// Close `dialog` as the result of `<form method="dialog">` submission.
+pub(crate) fn dialog_close_from_form(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    dialog: Local<'_, v8::Object>,
+    result: Local<'_, v8::Value>,
+) {
+    dialog_close_impl(scope, global, dialog, result, true);
+}
+
 unsafe extern "C" fn cb_dialog_focus_guard(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -303,6 +328,20 @@ unsafe extern "C" fn cb_dialog_focus_guard(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     if is_element_inert(scope, global, this) {
+        // HTML §4.10.4: `label.focus()` forwards focus to its labeled control
+        // even when the `<label>` itself is inert, provided the control is not inert.
+        let is_label = get_prop(scope, this, "localName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope) == "label");
+        if is_label && !el_has_attr(scope, this, "tabindex") {
+            if let Some(ctrl) =
+                get_prop(scope, this, "control").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if !is_element_inert(scope, global, ctrl) {
+                    let _ = call_method(scope, ctrl, "focus", &[]);
+                }
+            }
+        }
         return;
     }
     if let Some(orig) =
@@ -439,7 +478,7 @@ fn dialog_is_active_doc(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Obje
     get_prop(scope, doc, "defaultView").is_some_and(|v| v.is_object())
 }
 
-fn elem_is_unrendered_or_inert(
+fn elem_node_unrendered_or_inert(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -482,6 +521,176 @@ fn elem_is_unrendered_or_inert(
     false
 }
 
+fn elem_is_unrendered_or_inert(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur = Some(el);
+    for _ in 0..256 {
+        let Some(node) = cur else {
+            break;
+        };
+        let nt = get_prop(scope, node, "nodeType")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if nt == 1 && elem_node_unrendered_or_inert(scope, global, node) {
+            return true;
+        }
+        cur = get_prop(scope, node, "assignedSlot")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, node, "parentNode")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            })
+            .or_else(|| {
+                get_prop(scope, node, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            });
+    }
+    false
+}
+
+fn is_flat_tree_descendant(
+    scope: &mut v8::PinScope<'_, '_>,
+    ancestor: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur = Some(node);
+    for _ in 0..512 {
+        let Some(o) = cur else {
+            return false;
+        };
+        if o.strict_equals(ancestor.into()) {
+            return true;
+        }
+        cur = get_prop(scope, o, "assignedSlot")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, o, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            })
+            .or_else(|| {
+                get_prop(scope, o, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            });
+    }
+    false
+}
+
+fn shadow_root_delegates<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let sr = get_prop(scope, el, "_shadowRoot")
+        .or_else(|| get_prop(scope, el, "shadowRoot"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let delegates = get_prop(scope, sr, "delegatesFocus").is_some_and(|v| v.boolean_value(scope));
+    if delegates {
+        Some(sr)
+    } else {
+        None
+    }
+}
+
+fn push_children_rev<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    parent: Local<'_, v8::Object>,
+    stack: &mut Vec<Local<'s, v8::Object>>,
+) {
+    if let Some(kids) =
+        get_prop(scope, parent, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let len = get_prop(scope, kids, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in (0..len).rev() {
+            if let Some(c) = kids
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                stack.push(c);
+            }
+        }
+    }
+}
+
+fn resolve_focus_delegate<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+    depth: u32,
+) -> Option<Local<'s, v8::Object>> {
+    if depth > 32 {
+        return None;
+    }
+    // Pass 1: descendants with `autofocus` in this tree scope (delegating into
+    // `delegatesFocus` shadow hosts when the host itself carries `autofocus`).
+    let mut stack: Vec<Local<'s, v8::Object>> = Vec::new();
+    push_children_rev(scope, root, &mut stack);
+    while let Some(el) = stack.pop() {
+        if elem_node_unrendered_or_inert(scope, global, el) {
+            continue;
+        }
+        if el_has_attr(scope, el, "autofocus") {
+            if let Some(sr) = shadow_root_delegates(scope, el) {
+                if let Some(t) = resolve_focus_delegate(scope, global, sr, depth + 1) {
+                    return Some(t);
+                }
+            } else if elem_focusability(scope, el).0 {
+                return Some(el);
+            }
+        }
+        push_children_rev(scope, el, &mut stack);
+    }
+    // Pass 2: first sequentially focusable descendant or `delegatesFocus` shadow host
+    // in tree order within this tree scope.
+    push_children_rev(scope, root, &mut stack);
+    while let Some(el) = stack.pop() {
+        if elem_node_unrendered_or_inert(scope, global, el) {
+            continue;
+        }
+        if let Some(sr) = shadow_root_delegates(scope, el) {
+            if let Some(t) = resolve_focus_delegate(scope, global, sr, depth + 1) {
+                return Some(t);
+            }
+        }
+        if elem_focusability(scope, el).1 {
+            return Some(el);
+        }
+        push_children_rev(scope, el, &mut stack);
+    }
+    None
+}
+
+fn clear_focus_without_blur(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let prev = get_prop(scope, global, "__diting_focused")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let nl = v8::null(scope);
+    set_prop(scope, global, "__diting_focused", nl.into());
+    if let Some(el) = prev {
+        if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_undefined()) {
+            let cmd = v8_str(scope, "set_focused");
+            let ns_s = nid.to_rust_string_lossy(scope);
+            let ns = v8_str(scope, &ns_s);
+            let z = v8_str(scope, "0");
+            let _ = call_global(scope, global, "_domRaw", &[cmd.into(), ns.into(), z.into()]);
+        }
+    }
+}
+
+fn apply_focus_fixup_if_invalid(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let Some(cur) = get_prop(scope, global, "__diting_focused")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let connected = get_prop(scope, cur, "isConnected").is_some_and(|v| v.boolean_value(scope));
+    if !connected
+        || is_element_inert(scope, global, cur)
+        || elem_is_unrendered_or_inert(scope, global, cur)
+    {
+        clear_focus_without_blur(scope, global);
+    }
+}
+
 fn elem_focusability(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> (bool, bool) {
     // Returns (is_focusable, is_sequentially_focusable).
     if el_has_attr(scope, el, "disabled") {
@@ -509,59 +718,6 @@ fn elem_focusability(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>
             .is_some_and(|v| !v.eq_ignore_ascii_case("false")),
     };
     (native_focusable, native_focusable)
-}
-
-fn find_dialog_focus_target<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    root: Local<'_, v8::Object>,
-    want_autofocus: bool,
-) -> Option<Local<'s, v8::Object>> {
-    let mut stack: Vec<Local<'s, v8::Object>> = Vec::new();
-    if let Some(kids) =
-        get_prop(scope, root, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let len = get_prop(scope, kids, "length")
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
-        for i in (0..len).rev() {
-            if let Some(c) = kids
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                stack.push(c);
-            }
-        }
-    }
-    while let Some(el) = stack.pop() {
-        if elem_is_unrendered_or_inert(scope, global, el) {
-            continue;
-        }
-        let (focusable, seq_focusable) = elem_focusability(scope, el);
-        if want_autofocus {
-            if focusable && el_has_attr(scope, el, "autofocus") {
-                return Some(el);
-            }
-        } else if seq_focusable {
-            return Some(el);
-        }
-        if let Some(kids) =
-            get_prop(scope, el, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let len = get_prop(scope, kids, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            for i in (0..len).rev() {
-                if let Some(c) = kids
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    stack.push(c);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn focus_dialog_element_directly(
@@ -601,19 +757,24 @@ fn dialog_focus_steps(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     dialog: Local<'_, v8::Object>,
+    is_modal: bool,
 ) {
     if !get_prop(scope, dialog, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        if is_modal {
+            apply_focus_fixup_if_invalid(scope, global);
+        }
         return;
     }
     if elem_is_unrendered_or_inert(scope, global, dialog) {
+        if is_modal {
+            apply_focus_fixup_if_invalid(scope, global);
+        }
         return;
     }
     let target = if el_has_attr(scope, dialog, "autofocus") {
         dialog
-    } else if let Some(af) = find_dialog_focus_target(scope, global, dialog, true) {
-        af
-    } else if let Some(sf) = find_dialog_focus_target(scope, global, dialog, false) {
-        sf
+    } else if let Some(t) = resolve_focus_delegate(scope, global, dialog, 0) {
+        t
     } else {
         dialog
     };
@@ -637,6 +798,22 @@ fn dialog_restore_focus(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let nl = v8::null(scope);
     def_own_hidden(scope, dialog, "_dialogPreviouslyFocused", nl.into());
+    let cur = get_prop(scope, global, "__diting_focused")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    // HTML §4.11.4: only restore focus if the currently focused area is inside
+    // the dialog (or no element / body is focused).
+    let cur_inside = match cur {
+        None => true,
+        Some(c) => {
+            let ln = get_prop(scope, c, "localName")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            ln == "body" || ln == "html" || is_flat_tree_descendant(scope, dialog, c)
+        }
+    };
+    if !cur_inside {
+        return;
+    }
     if let Some(p) = prev {
         let ln = get_prop(scope, p, "localName")
             .map(|v| v.to_rust_string_lossy(scope))
@@ -645,22 +822,18 @@ fn dialog_restore_focus(
         if connected
             && ln != "body"
             && ln != "html"
+            && !is_element_inert(scope, global, p)
             && !elem_is_unrendered_or_inert(scope, global, p)
         {
             let _ = call_method(scope, p, "focus", &[]);
             return;
         }
     }
-    if let Some(cur) = get_prop(scope, global, "__diting_focused")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let inside = cur.strict_equals(dialog.into())
-            || call_method(scope, dialog, "contains", &[cur.into()])
-                .is_some_and(|v| v.boolean_value(scope));
-        if inside {
-            let _ = call_global(scope, global, "_fireBlurFamily", &[cur.into(), nl.into()]);
-            set_prop(scope, global, "__diting_focused", nl.into());
-        }
+    // HTML §4.11.4 + §6.6.3: when there is no valid previously focused element
+    // to restore, do not synchronously move focus; apply the focus fixup rule on
+    // the next rendering update frame.
+    if cur.is_some() {
+        schedule_dialog_timer(scope, global, dialog, 3, 0);
     }
 }
 
@@ -685,6 +858,9 @@ unsafe extern "C" fn cb_dialog_timer_fire(info: *const FunctionCallbackInfo) {
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
     match mode {
+        3 => {
+            apply_focus_fixup_if_invalid(tc, global);
+        }
         1 => {
             if let Some(ev_ctor) =
                 get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -757,9 +933,9 @@ fn dialog_close_impl(
     if !el_has_attr(scope, el, "open") {
         return;
     }
-    el_rm_attr(scope, el, "open");
     let bf = v8::Boolean::new(scope, false);
     def_own_hidden(scope, el, "_dialogModal", bf.into());
+    el_rm_attr(scope, el, "open");
     remove_modal_dialog(scope, global, el);
     sync_modal_dialog_flag(scope, global, el, false);
     if let Some(rs) = coerced_ret {
@@ -793,8 +969,8 @@ unsafe extern "C" fn cb_dialog_open_set(info: *const FunctionCallbackInfo) {
             el_set_attr(scope, this, "open", "");
         }
     } else if el_has_attr(scope, this, "open") {
-        el_rm_attr(scope, this, "open");
         set_bool(scope, this, "_dialogModal", false);
+        el_rm_attr(scope, this, "open");
         remove_modal_dialog(scope, global, this);
         sync_modal_dialog_flag(scope, global, this, false);
     }
@@ -884,7 +1060,7 @@ unsafe extern "C" fn cb_dialog_show(info: *const FunctionCallbackInfo) {
     el_set_attr(scope, this, "open", "");
     let bf = v8::Boolean::new(scope, false);
     def_own_hidden(scope, this, "_dialogModal", bf.into());
-    dialog_focus_steps(scope, global, this);
+    dialog_focus_steps(scope, global, this, false);
     queue_dialog_toggle_event(scope, global, this, "closed", "open");
 }
 
@@ -913,6 +1089,17 @@ unsafe extern "C" fn cb_dialog_show_modal(info: *const FunctionCallbackInfo) {
         );
         return;
     }
+    if get_prop(scope, this, "_popoverState")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing")
+    {
+        svg_throw_dom(
+            scope,
+            "The dialog is already open as a popover, and therefore cannot be opened as a modal dialog.",
+            "InvalidStateError",
+        );
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     if let Some(bev) = make_toggle_event(scope, global, "beforetoggle", "closed", "open", true) {
         let ok = call_method(scope, this, "dispatchEvent", &[bev.into()])
@@ -922,7 +1109,10 @@ unsafe extern "C" fn cb_dialog_show_modal(info: *const FunctionCallbackInfo) {
             return;
         }
     }
-    if el_has_attr(scope, this, "open") || !dialog_is_active_doc(scope, this) {
+    let pop_showing = get_prop(scope, this, "_popoverState")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing");
+    if el_has_attr(scope, this, "open") || !dialog_is_active_doc(scope, this) || pop_showing {
         return;
     }
     dialog_save_prev_focus(scope, global, this);
@@ -931,7 +1121,7 @@ unsafe extern "C" fn cb_dialog_show_modal(info: *const FunctionCallbackInfo) {
     push_modal_dialog(scope, global, this);
     sync_modal_dialog_flag(scope, global, this, true);
     el_set_attr(scope, this, "open", "");
-    dialog_focus_steps(scope, global, this);
+    dialog_focus_steps(scope, global, this, true);
     queue_dialog_toggle_event(scope, global, this, "closed", "open");
 }
 

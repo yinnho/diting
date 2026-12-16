@@ -706,7 +706,9 @@ unsafe extern "C" fn cb_leaf_clone_node(info: *const FunctionCallbackInfo) {
                 let tgt =
                     get_prop(scope, this, "_target").unwrap_or_else(|| v8_str(scope, "").into());
                 if let Some(nid) = call_method(scope, ops, "op_create_text_node", &[data_v]) {
-                    if let Some(inst) = ctor.new_instance(scope, &[nid, tgt]) {
+                    let mint = get_prop(scope, global, "__diting_ctorMint")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(inst) = ctor.new_instance(scope, &[mint, nid, tgt]) {
                         rv.set(inst.into());
                     }
                 }

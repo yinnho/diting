@@ -142,6 +142,27 @@ fn build_iframe_doc_win_ct(
     };
     def_own_hidden(scope, el, "_iframeDoc", idoc.into());
     def_own_hidden(scope, el, "_iframeWin", iwin.into());
+    super::htmlelem_sub_d2::install_iframe_screen(scope, global, el, iwin);
+    if let (Some(slot_v), Some(main_css_proto)) = (
+        get_prop(scope, global, "__diting_ssWmSlot"),
+        get_prop(scope, global, "CSSStyleSheet")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|c| get_prop(scope, c, "prototype")),
+    ) {
+        let pair = v8::Array::new(scope, 2);
+        pair.set_index(scope, 0, slot_v);
+        pair.set_index(scope, 1, idoc.into());
+        if let Some(ctor) =
+            v8::Function::builder_raw(super::cssom_sheets_d1h::cb_css_stylesheet_ctor)
+                .data(pair.into())
+                .build(scope)
+        {
+            let pk = v8_str(scope, "prototype");
+            let _ = ctor.set(scope, pk.into(), main_css_proto);
+            let ck = v8_str(scope, "CSSStyleSheet");
+            let _ = iwin.set(scope, ck.into(), ctor.into());
+        }
+    }
     let _ = use_def_hidden;
 }
 
@@ -285,6 +306,29 @@ pub(crate) fn load_iframe_src_impl(
     load_iframe_request_impl(scope, global, el, url, "GET", "{}", "", force);
 }
 
+fn iframe_owner_doc_has_browsing_context(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let Some(doc) = get_prop(scope, el, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return false;
+    };
+    if get_prop(scope, doc, "_detachedDoc").is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, doc, "_isInertTemplateDoc").is_some_and(|v| v.boolean_value(scope))
+    {
+        return false;
+    }
+    if get_prop(scope, doc, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
+        || get_prop(scope, doc, "_win").is_some_and(|v| v.is_object() && !v.is_null())
+    {
+        return true;
+    }
+    get_prop(scope, doc, "defaultView").is_some_and(|v| v.is_object() && !v.is_null())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_iframe_request_impl(
     scope: &mut v8::PinScope<'_, '_>,
@@ -296,6 +340,9 @@ pub(crate) fn load_iframe_request_impl(
     body: &str,
     force: bool,
 ) {
+    if !iframe_owner_doc_has_browsing_context(scope, el) {
+        return;
+    }
     let is_get = method.eq_ignore_ascii_case("GET");
     let srcdoc = el_get_attr(scope, el, "srcdoc");
     if is_get {
@@ -1209,8 +1256,10 @@ pub(super) unsafe extern "C" fn cb_iframe_content_doc_get(info: *const FunctionC
     let Some(this) = check_svg_iface(scope, global, args.this().into(), &iface_name) else {
         return;
     };
-    if !get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
-        && !in_iframe_doc(scope, this)
+    if (!get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
+        && !in_iframe_doc(scope, this))
+        || !iframe_owner_doc_has_browsing_context(scope, this)
+        || get_prop(scope, this, "_ditingIframePending").is_some_and(|v| v.boolean_value(scope))
     {
         rv.set_null();
         return;
@@ -1281,8 +1330,10 @@ pub(super) unsafe extern "C" fn cb_iframe_content_win_get(info: *const FunctionC
     let Some(this) = check_svg_iface(scope, global, args.this().into(), &iface_name) else {
         return;
     };
-    if !get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
-        && !in_iframe_doc(scope, this)
+    if (!get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
+        && !in_iframe_doc(scope, this))
+        || !iframe_owner_doc_has_browsing_context(scope, this)
+        || get_prop(scope, this, "_ditingIframePending").is_some_and(|v| v.boolean_value(scope))
     {
         rv.set_null();
         return;

@@ -873,12 +873,6 @@ pub(super) unsafe extern "C" fn cb_script_src_set(info: *const FunctionCallbackI
     let sk = v8_str(scope, "src");
     let global = scope.get_current_context().global(scope);
     super::domcore_elem_d2::set_element_attr_native(scope, global, this, sk.into(), v);
-    if v.boolean_value(scope)
-        && get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
-    {
-        v8::tc_scope!(let tc, scope);
-        let _ = call_global(tc, global, "__prepareInsertedScript", &[this.into()]);
-    }
 }
 
 pub(crate) unsafe extern "C" fn cb_elem_sheet_get(info: *const FunctionCallbackInfo) {

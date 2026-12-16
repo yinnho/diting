@@ -672,27 +672,62 @@ unsafe extern "C" fn cb_doc_elems_from_point(info: *const FunctionCallbackInfo) 
         rv.set(v8::Array::new(scope, 0).into());
         return;
     };
-    if arr.length() == 0 {
-        if let Some(el) = get_prop(scope, this, "body")
-            .filter(|v| v.boolean_value(scope))
-            .or_else(|| get_prop(scope, this, "documentElement").filter(|v| v.boolean_value(scope)))
-        {
-            arr.set_index(scope, 0, el);
+    let px = x.number_value(scope).unwrap_or(0.0);
+    let py = y.number_value(scope).unwrap_or(0.0);
+    let body_contains_pt = |sc: &mut v8::PinScope<'_, '_>, b: Local<'_, v8::Object>| -> bool {
+        let Some(r) = call_method(sc, b, "getBoundingClientRect", &[])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return true;
+        };
+        let rl = get_prop(sc, r, "left")
+            .and_then(|v| v.number_value(sc))
+            .unwrap_or(0.0);
+        let rt = get_prop(sc, r, "top")
+            .and_then(|v| v.number_value(sc))
+            .unwrap_or(0.0);
+        let rr = get_prop(sc, r, "right")
+            .and_then(|v| v.number_value(sc))
+            .unwrap_or(0.0);
+        let rb = get_prop(sc, r, "bottom")
+            .and_then(|v| v.number_value(sc))
+            .unwrap_or(0.0);
+        if rr <= rl || rb <= rt {
+            return false;
         }
-    }
-    for root_k in ["body", "documentElement"] {
-        if let Some(r) = get_prop(scope, this, root_k).filter(|v| v.boolean_value(scope)) {
-            let mut present = false;
-            for i in 0..arr.length() {
-                if arr.get_index(scope, i).is_some_and(|x| x.strict_equals(r)) {
-                    present = true;
-                    break;
+        px >= rl && px < rr && py >= rt && py < rb
+    };
+    if let Some(b_v) = get_prop(scope, this, "body").filter(|v| v.boolean_value(scope)) {
+        if let Ok(b_o) = Local::<v8::Object>::try_from(b_v) {
+            if body_contains_pt(scope, b_o) {
+                let mut present = false;
+                for i in 0..arr.length() {
+                    if arr
+                        .get_index(scope, i)
+                        .is_some_and(|v| v.strict_equals(b_v))
+                    {
+                        present = true;
+                        break;
+                    }
+                }
+                if !present {
+                    let len = arr.length();
+                    arr.set_index(scope, len, b_v);
                 }
             }
-            if !present {
-                let len = arr.length();
-                arr.set_index(scope, len, r);
+        }
+    }
+    if let Some(de) = get_prop(scope, this, "documentElement").filter(|v| v.boolean_value(scope)) {
+        let mut present = false;
+        for i in 0..arr.length() {
+            if arr.get_index(scope, i).is_some_and(|v| v.strict_equals(de)) {
+                present = true;
+                break;
             }
+        }
+        if !present {
+            let len = arr.length();
+            arr.set_index(scope, len, de);
         }
     }
     rv.set(arr.into());

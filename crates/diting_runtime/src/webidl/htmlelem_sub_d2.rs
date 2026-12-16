@@ -16,6 +16,71 @@ use super::htmlelem_core_d2::{
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_proto, svg_throw_type};
 
+/// HTML §4.12.3: appropriate template contents owner document.
+/// Every document that is not itself an associated inert template document
+/// owns a lazily created inert template document (even if it has no browsing
+/// context, e.g. `createHTMLDocument()`). Preserve XML/XHTML contentType.
+pub(crate) fn appropriate_template_owner_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if get_prop(scope, doc, "_isInertTemplateDoc").is_some_and(|v| v.boolean_value(scope)) {
+        return doc;
+    }
+    if let Some(inert) = get_prop(scope, doc, "_inertTemplateDoc")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return inert;
+    }
+    if let Some(doc_ctor) =
+        get_prop(scope, global, "Document").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        if let Some(inert) = doc_ctor.new_instance(scope, &[]) {
+            let src_ct = get_prop(scope, doc, "contentType")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "text/html".to_string());
+            let ct_s = if src_ct.is_empty() {
+                "text/html"
+            } else {
+                src_ct.as_str()
+            };
+            let ct = v8_str(scope, ct_s);
+            let bt = v8::Boolean::new(scope, true);
+            def_own_hidden(scope, inert, "_contentType", ct.into());
+            def_own_hidden(scope, inert, "_isInertTemplateDoc", bt.into());
+            def_own_hidden(scope, doc, "_inertTemplateDoc", inert.into());
+            super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
+            return inert;
+        }
+    }
+    doc
+}
+
+fn assign_template_content_owner(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    tpl: Local<'_, v8::Object>,
+    content: Local<'_, v8::Object>,
+) {
+    let owner = get_prop(scope, tpl, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, global, "document"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let Some(owner_doc) = owner else {
+        return;
+    };
+    let tpl_doc = appropriate_template_owner_doc(scope, global, owner_doc);
+    def_own_hidden(scope, content, "_templateHost", tpl.into());
+    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let _ = call_method(scope, od, "set", &[content.into(), tpl_doc.into()]);
+    }
+}
+
 pub(super) unsafe extern "C" fn cb_template_content_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -52,6 +117,7 @@ pub(super) unsafe extern "C" fn cb_template_content_get(info: *const FunctionCal
                         return;
                     };
                     let _ = cache.set(scope, nid_v.into(), c.into());
+                    assign_template_content_owner(scope, global, this, c);
                     c
                 }
             };
@@ -70,6 +136,9 @@ pub(super) unsafe extern "C" fn cb_template_content_get(info: *const FunctionCal
         get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         if let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[]) {
+            if let Ok(fo) = Local::<v8::Object>::try_from(frag) {
+                assign_template_content_owner(scope, global, this, fo);
+            }
             def_own_hidden(scope, this, "_templateContent", frag);
             rv.set(frag);
         }
@@ -268,6 +337,33 @@ pub(super) unsafe extern "C" fn cb_text_content_get(info: *const FunctionCallbac
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
+    if args.data().int32_value(scope) == Some(1) {
+        let mut out = String::new();
+        if let Some(cn) = get_prop(scope, args.this(), "childNodes")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, cn, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(ch) = cn
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let nt = get_prop(scope, ch, "nodeType")
+                        .and_then(|v| v.int32_value(scope))
+                        .unwrap_or(0);
+                    if nt == 3 || nt == 4 {
+                        if let Some(d) = get_prop(scope, ch, "data").filter(|v| v.is_string()) {
+                            out.push_str(&d.to_rust_string_lossy(scope));
+                        }
+                    }
+                }
+            }
+        }
+        rv.set(v8_str(scope, &out).into());
+        return;
+    }
     if let Some(v) = get_prop(scope, args.this(), "textContent") {
         rv.set(v);
     }
@@ -600,15 +696,20 @@ pub(crate) fn install_htmlelem_core(
         );
     }
 
-    for iname in ["HTMLScriptElement", "HTMLAnchorElement"] {
+    for (iname, is_script) in [("HTMLScriptElement", true), ("HTMLAnchorElement", false)] {
         if let Some((_, p)) = svg_proto(scope, global, iname) {
+            let tag: Option<Local<v8::Value>> = if is_script {
+                Some(v8::Integer::new(scope, 1).into())
+            } else {
+                None
+            };
             svg_dacc(
                 scope,
                 p,
                 "text",
                 cb_text_content_get,
                 Some(cb_text_content_set),
-                None,
+                tag,
             );
         }
     }
@@ -622,4 +723,66 @@ pub(crate) fn install_htmlelem_core(
         None,
     );
     super::htmlelem_svg_canvas_d2::install_html_dialog(scope, global);
+}
+
+unsafe extern "C" fn cb_iframe_screen_dim(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe scope, info);
+    let out = Local::<v8::Array>::try_from(args.data())
+        .ok()
+        .and_then(|arr| {
+            let el = arr
+                .get_index(scope, 0)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+                return Some(0);
+            }
+            arr.get_index(scope, 1).and_then(|v| v.int32_value(scope))
+        })
+        .unwrap_or(0);
+    rv.set_int32(out);
+}
+
+pub(super) fn install_iframe_screen(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    iwin: Local<'_, v8::Object>,
+) {
+    let scr = v8::Object::new(scope);
+    let g_scr =
+        get_prop(scope, global, "screen").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    for (prop, def_v) in [
+        ("width", 1440i32),
+        ("height", 900),
+        ("availWidth", 1440),
+        ("availHeight", 900),
+        ("top", 0),
+        ("left", 0),
+        ("availTop", 0),
+        ("availLeft", 0),
+    ] {
+        let v = g_scr
+            .and_then(|gs| get_prop(scope, gs, prop))
+            .and_then(|x| x.int32_value(scope))
+            .unwrap_or(def_v);
+        let pair = v8::Array::new(scope, 2);
+        pair.set_index(scope, 0, el.into());
+        pair.set_index(scope, 1, v8::Integer::new(scope, v).into());
+        svg_dacc(
+            scope,
+            scr,
+            prop,
+            cb_iframe_screen_dim,
+            None,
+            Some(pair.into()),
+        );
+    }
+    super::svg_values_d1q::set_num(scope, scr, "colorDepth", 24.0);
+    super::svg_values_d1q::set_num(scope, scr, "pixelDepth", 24.0);
+    let sk = v8_str(scope, "screen");
+    let _ = iwin.set(scope, sk.into(), scr.into());
 }
