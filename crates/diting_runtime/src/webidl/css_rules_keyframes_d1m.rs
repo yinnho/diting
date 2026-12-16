@@ -185,16 +185,20 @@ fn format_css_number(n: f64) -> String {
     norm.to_string()
 }
 
-fn parse_css_integer(s: &str) -> Option<i64> {
+fn parse_css_integer(s: &str) -> Option<i32> {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
         return None;
     }
-    let start = usize::from(bytes[0] == b'+' || bytes[0] == b'-');
+    let neg = bytes[0] == b'-';
+    let start = usize::from(bytes[0] == b'+' || neg);
     if start >= bytes.len() || !bytes[start..].iter().all(u8::is_ascii_digit) {
         return None;
     }
-    s.parse::<i64>().ok()
+    match s.parse::<i32>() {
+        Ok(n) => Some(n),
+        Err(_) => Some(if neg { i32::MIN } else { i32::MAX }),
+    }
 }
 
 fn has_top_level_colon(s: &str) -> bool {
@@ -299,7 +303,7 @@ pub(super) fn canonicalize_flex_shorthand(trimmed: &str) -> Option<(String, Stri
     match toks.as_slice() {
         [a] => {
             if let Some(g) = parse_css_number(a).filter(|&n| n >= 0.0) {
-                Some((format_css_number(g), "1".into(), "0%".into()))
+                Some((format_css_number(g), "1".into(), "0px".into()))
             } else if is_basis(a) {
                 Some(("1".into(), "1".into(), fmt_basis(a)))
             } else {
@@ -309,7 +313,7 @@ pub(super) fn canonicalize_flex_shorthand(trimmed: &str) -> Option<(String, Stri
         [a, b] => {
             if let Some(g) = parse_css_number(a).filter(|&n| n >= 0.0) {
                 if let Some(s) = parse_css_number(b).filter(|&n| n >= 0.0) {
-                    Some((format_css_number(g), format_css_number(s), "0%".into()))
+                    Some((format_css_number(g), format_css_number(s), "0px".into()))
                 } else if is_basis(b) {
                     Some((format_css_number(g), "1".into(), fmt_basis(b)))
                 } else {
@@ -385,30 +389,32 @@ fn canonicalize_bg_repeat(trimmed: &str) -> Option<String> {
     (!layers.is_empty()).then(|| layers.join(", "))
 }
 
-fn canonicalize_bg_position(trimmed: &str) -> Option<String> {
+pub(super) fn split_bg_position_xy(trimmed: &str) -> Option<(String, String)> {
     if is_css_wide_keyword(trimmed) {
-        return Some(trimmed.to_ascii_lowercase());
+        let kw = trimmed.to_ascii_lowercase();
+        return Some((kw.clone(), kw));
     }
     if contains_var_ci(trimmed) {
-        return Some(trimmed.to_string());
+        return None;
     }
     let is_x_kw = |s: &str| matches!(s, "left" | "right");
     let is_y_kw = |s: &str| matches!(s, "top" | "bottom");
     let is_len = |s: &str| is_valid_css_length_or_pct_tok(s);
-    let mut layers = Vec::new();
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
     for layer in trimmed.split(',') {
         let toks: Vec<String> = layer
             .split_whitespace()
             .map(|t| t.to_ascii_lowercase())
             .collect();
-        let canon = match toks.as_slice() {
+        let (x, y) = match toks.as_slice() {
             [a] => {
                 if is_x_kw(a) || is_len(a) {
-                    format!("{a} center")
+                    (a.clone(), "center".to_string())
                 } else if is_y_kw(a) {
-                    format!("center {a}")
+                    ("center".to_string(), a.clone())
                 } else if a == "center" {
-                    "center center".to_string()
+                    ("center".to_string(), "center".to_string())
                 } else {
                     return None;
                 }
@@ -417,84 +423,78 @@ fn canonicalize_bg_position(trimmed: &str) -> Option<String> {
                 if (is_x_kw(a) || a == "center" || is_len(a))
                     && (is_y_kw(b) || b == "center" || is_len(b))
                 {
-                    format!("{a} {b}")
+                    (a.clone(), b.clone())
                 } else if (is_y_kw(a) && (is_x_kw(b) || b == "center"))
                     || (a == "center" && is_x_kw(b))
                 {
-                    format!("{b} {a}")
+                    (b.clone(), a.clone())
                 } else {
                     return None;
                 }
             }
             [a, b, c] => {
-                if (is_x_kw(a) && is_len(b) && (is_y_kw(c) || c == "center"))
-                    || (is_y_kw(a) && is_len(b) && (is_x_kw(c) || c == "center"))
-                    || ((is_x_kw(a) || a == "center") && is_y_kw(b) && is_len(c))
-                    || ((is_y_kw(a) || a == "center") && is_x_kw(b) && is_len(c))
-                {
-                    format!("{a} {b} {c}")
+                if is_x_kw(a) && is_len(b) && (is_y_kw(c) || c == "center") {
+                    (format!("{a} {b}"), c.clone())
+                } else if is_y_kw(a) && is_len(b) && (is_x_kw(c) || c == "center") {
+                    (c.clone(), format!("{a} {b}"))
+                } else if (is_x_kw(a) || a == "center") && is_y_kw(b) && is_len(c) {
+                    (a.clone(), format!("{b} {c}"))
+                } else if (is_y_kw(a) || a == "center") && is_x_kw(b) && is_len(c) {
+                    (format!("{b} {c}"), a.clone())
                 } else {
                     return None;
                 }
             }
-            [a, b, c, d]
-                if (is_x_kw(a) && is_len(b) && is_y_kw(c) && is_len(d))
-                    || (is_y_kw(a) && is_len(b) && is_x_kw(c) && is_len(d)) =>
-            {
-                format!("{a} {b} {c} {d}")
+            [a, b, c, d] => {
+                if is_x_kw(a) && is_len(b) && is_y_kw(c) && is_len(d) {
+                    (format!("{a} {b}"), format!("{c} {d}"))
+                } else if is_y_kw(a) && is_len(b) && is_x_kw(c) && is_len(d) {
+                    (format!("{c} {d}"), format!("{a} {b}"))
+                } else {
+                    return None;
+                }
             }
             _ => return None,
         };
-        layers.push(canon);
+        xs.push(x);
+        ys.push(y);
     }
-    (!layers.is_empty()).then(|| layers.join(", "))
+    (!xs.is_empty()).then(|| (xs.join(", "), ys.join(", ")))
 }
 
-fn is_valid_color_token(trimmed: &str) -> bool {
-    if is_css_wide_keyword(trimmed) || contains_var_ci(trimmed) {
-        return true;
+fn canonicalize_bg_position(trimmed: &str) -> Option<String> {
+    if is_css_wide_keyword(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
     }
-    let low = trimmed.to_ascii_lowercase();
-    if matches!(
-        low.as_str(),
-        "currentcolor"
-            | "transparent"
-            | "canvas"
-            | "canvastext"
-            | "linktext"
-            | "visitedtext"
-            | "activetext"
-            | "buttonface"
-            | "buttontext"
-            | "buttonborder"
-            | "field"
-            | "fieldtext"
-            | "highlight"
-            | "highlighttext"
-            | "mark"
-            | "marktext"
-            | "graytext"
-    ) {
-        return true;
+    if contains_var_ci(trimmed) {
+        return Some(trimmed.to_string());
     }
-    if super::computed_style_norm_d1q::css_computed_color(trimmed).is_some() {
-        return true;
-    }
-    low.starts_with("lab(")
-        || low.starts_with("oklab(")
-        || low.starts_with("lch(")
-        || low.starts_with("oklch(")
-        || low.starts_with("color(")
-        || low.starts_with("color-mix(")
-        || low.starts_with("light-dark(")
+    let (xs, ys) = split_bg_position_xy(trimmed)?;
+    let layers: Vec<String> = xs
+        .split(',')
+        .zip(ys.split(','))
+        .map(|(x, y)| format!("{} {}", x.trim(), y.trim()))
+        .collect();
+    Some(layers.join(", "))
 }
 
 pub(super) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<String> {
     if prop.starts_with("--") {
-        return (!raw.is_empty()).then(|| raw.to_string());
+        if raw.is_empty() {
+            return None;
+        }
+        let t = raw.trim();
+        return Some(if t.is_empty() {
+            " ".to_string()
+        } else {
+            t.to_string()
+        });
     }
     let trimmed = raw.trim();
     if trimmed.is_empty() || has_top_level_colon(trimmed) {
+        return None;
+    }
+    if contains_var_ci(trimmed) && !super::css_decl_d1h::helpers::is_valid_var_syntax(trimmed) {
         return None;
     }
     match prop {
@@ -525,7 +525,43 @@ pub(super) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
         | "border-right-color"
         | "border-bottom-color"
         | "border-left-color"
-        | "outline-color" => is_valid_color_token(trimmed).then(|| trimmed.to_string()),
+        | "outline-color"
+        | "text-decoration-color"
+        | "caret-color"
+        | "accent-color"
+        | "column-rule-color" => {
+            super::css_decl_d1h::helpers::canonicalize_specified_color(trimmed)
+        }
+        "font" => Some(super::css_decl_d1h::helpers::canonicalize_font_shorthand(
+            trimmed,
+        )),
+        "src" | "background-image" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if contains_var_ci(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            Some(super::css_decl_d1h::helpers::canonicalize_url_tokens(
+                trimmed,
+            ))
+        }
+        "flex-basis" => {
+            if is_css_wide_keyword(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+            if contains_var_ci(trimmed) {
+                return Some(trimmed.to_string());
+            }
+            let low = trimmed.to_ascii_lowercase();
+            if low == "0" {
+                Some("0px".to_string())
+            } else {
+                Some(super::css_decl_d1h::helpers::canonicalize_math_fn_commas(
+                    trimmed,
+                ))
+            }
+        }
         "display" => {
             if is_css_wide_keyword(trimmed) {
                 return Some(trimmed.to_ascii_lowercase());
@@ -648,7 +684,9 @@ pub(super) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
             let n = parse_css_integer(trimmed)?;
             Some(n.to_string())
         }
-        _ => Some(trimmed.to_string()),
+        _ => Some(super::css_decl_d1h::helpers::canonicalize_math_fn_commas(
+            trimmed,
+        )),
     }
 }
 
@@ -663,8 +701,14 @@ pub(super) fn shorthand_longhands(prop: &str) -> Option<&'static [&'static str]>
             "padding-bottom",
             "padding-left",
         ]),
+        "padding-inline" => Some(&["padding-inline-start", "padding-inline-end"]),
+        "padding-block" => Some(&["padding-block-start", "padding-block-end"]),
         "margin" => Some(&["margin-top", "margin-right", "margin-bottom", "margin-left"]),
+        "margin-inline" => Some(&["margin-inline-start", "margin-inline-end"]),
+        "margin-block" => Some(&["margin-block-start", "margin-block-end"]),
         "inset" => Some(&["top", "right", "bottom", "left"]),
+        "inset-inline" => Some(&["inset-inline-start", "inset-inline-end"]),
+        "inset-block" => Some(&["inset-block-start", "inset-block-end"]),
         "gap" => Some(&["row-gap", "column-gap"]),
         "border-width" => Some(&[
             "border-top-width",
@@ -684,6 +728,7 @@ pub(super) fn shorthand_longhands(prop: &str) -> Option<&'static [&'static str]>
             "border-bottom-color",
             "border-left-color",
         ]),
+        "background-position" => Some(&["background-position-x", "background-position-y"]),
         _ => None,
     }
 }
@@ -834,8 +879,9 @@ pub(super) fn expand_box_shorthand(
     raw_val: &str,
 ) -> Option<Option<Vec<(&'static str, String)>>> {
     let longhands = match prop {
-        "padding" | "margin" | "inset" | "gap" | "border-width" | "border-style"
-        | "border-color" => shorthand_longhands(prop)?,
+        "padding" | "padding-inline" | "padding-block" | "margin" | "margin-inline"
+        | "margin-block" | "inset" | "inset-inline" | "inset-block" | "gap" | "border-width"
+        | "border-style" | "border-color" => shorthand_longhands(prop)?,
         _ => return None,
     };
     let trimmed = raw_val.trim();
@@ -856,15 +902,20 @@ pub(super) fn expand_box_shorthand(
     }
     let valid_tok = |t: &str| -> bool {
         match prop {
-            "padding" => is_valid_length_or_pct_tok(t, false, false, false),
-            "margin" | "inset" => is_valid_length_or_pct_tok(t, true, true, false),
+            "padding" | "padding-inline" | "padding-block" => {
+                is_valid_length_or_pct_tok(t, false, false, false)
+            }
+            "margin" | "margin-inline" | "margin-block" | "inset" | "inset-inline"
+            | "inset-block" => is_valid_length_or_pct_tok(t, true, true, false),
             "gap" => {
                 t.eq_ignore_ascii_case("normal")
                     || is_valid_length_or_pct_tok(t, false, false, false)
             }
             "border-width" => is_valid_length_or_pct_tok(t, false, false, true),
             "border-style" => is_valid_border_style_tok(t),
-            "border-color" => !t.is_empty() && !t.contains(';'),
+            "border-color" => {
+                super::css_decl_d1h::helpers::canonicalize_specified_color(t).is_some()
+            }
             _ => false,
         }
     };
@@ -876,8 +927,11 @@ pub(super) fn expand_box_shorthand(
             "0px".to_string()
         } else if prop == "border-style" {
             t.to_ascii_lowercase()
+        } else if prop == "border-color" {
+            super::css_decl_d1h::helpers::canonicalize_specified_color(t)
+                .unwrap_or_else(|| t.to_string())
         } else {
-            t.to_string()
+            super::css_decl_d1h::helpers::canonicalize_math_fn_commas(t)
         }
     };
     if longhands.len() == 2 {

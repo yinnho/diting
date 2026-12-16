@@ -833,11 +833,78 @@ const CSSOM_PSEUDO_ELEMENTS: &[&str] = &[
     "::backdrop",
     "::file-selector-button",
     "::cue",
+    "::cue-region",
+    "::details-content",
+    "::checkmark",
+    "::picker-icon",
     "::target-text",
     "::spelling-error",
     "::grammar-error",
     "::view-transition",
 ];
+
+/// Parse a trailing `::-webkit-<ident>` or `::-moz-<ident>` pseudo-element
+/// (optionally followed by user-action pseudo-classes like `:hover` / `:active`),
+/// returning `(base_slice, canonical_serialized_suffix)`.
+pub(crate) fn split_prefixed_pseudo_element(part: &str) -> Option<(&str, String)> {
+    let bytes = part.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut last_dc: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b':' if paren == 0 && bracket == 0 && i + 1 < bytes.len() && bytes[i + 1] == b':' => {
+                last_dc = Some(i);
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let dc = last_dc?;
+    let after = &part[dc + 2..];
+    let mut input = diting_cssparser::Parser::new(after);
+    let ident = input.expect_ident().ok()?.as_ref().to_ascii_lowercase();
+    if !(ident.starts_with("-webkit-") || ident.starts_with("-moz-")) {
+        return None;
+    }
+    let mut tail = String::from("::");
+    diting_cssparser::serialize_identifier(&ident, &mut tail).ok()?;
+    // Allow trailing user-action pseudo-classes (e.g. `::-webkit-foo:hover:active`).
+    while !input.is_exhausted() {
+        input.expect_colon().ok()?;
+        let pc = input.expect_ident().ok()?.as_ref().to_ascii_lowercase();
+        if !matches!(
+            pc.as_str(),
+            "hover" | "active" | "focus" | "focus-visible" | "focus-within"
+        ) {
+            return None;
+        }
+        tail.push(':');
+        tail.push_str(&pc);
+    }
+    Some((&part[..dc], tail))
+}
 
 fn strip_cssom_pseudo_element(part: &str) -> (&str, Option<String>) {
     let lower = part.to_ascii_lowercase();
@@ -855,6 +922,9 @@ fn strip_cssom_pseudo_element(part: &str) -> (&str, Option<String>) {
         if lower.ends_with(single) && !lower[..part.len() - single.len()].ends_with(':') {
             return (&part[..part.len() - single.len()], Some(canon.to_string()));
         }
+    }
+    if let Some((base, canon)) = split_prefixed_pseudo_element(part) {
+        return (base, Some(canon));
     }
     // Functional pseudo-elements: `::highlight(ident)`, `::view-transition-*(ident)`.
     if let Some(dc) = lower.rfind("::") {
@@ -989,4 +1059,235 @@ pub fn supports_selector(sel: &str) -> bool {
         Ok(list) => list.slice().len() == 1 && parser.expect_exhausted().is_ok(),
         Err(_) => false,
     }
+}
+
+/// HTML §4.15.3 `:disabled` / `:enabled` check extending `DomTree::is_control_disabled`
+/// with WHATWG HTML PR #12205 `<option>` / `<optgroup>` ancestor `<select>` & `<optgroup>`
+/// disabled propagation (including wrapped `<optgroup>` inside `<select>`).
+pub(super) fn is_element_disabled(el: &DomElement<'_>) -> bool {
+    if el.tree.is_control_disabled(el.node_id) {
+        return true;
+    }
+    let tag = el
+        .tree
+        .with_node(el.node_id, |n| {
+            n.as_element().and_then(|e| {
+                (e.ns == diting_html5ever::ns!(html)).then(|| e.local.as_str().to_ascii_lowercase())
+            })
+        })
+        .flatten();
+    let Some(tag) = tag else {
+        return false;
+    };
+    if tag != "option" && tag != "optgroup" {
+        return false;
+    }
+    let mut cur = el.tree.with_node(el.node_id, |n| n.parent).flatten();
+    let mut seen_optgroup = false;
+    while let Some(aid) = cur {
+        let (a_tag, has_disabled, next) = el
+            .tree
+            .with_node(aid, |n| {
+                let t = n.as_element().and_then(|e| {
+                    (e.ns == diting_html5ever::ns!(html))
+                        .then(|| e.local.as_str().to_ascii_lowercase())
+                });
+                (t, n.get_attribute("disabled").is_some(), n.parent)
+            })
+            .unwrap_or((None, false, None));
+        match a_tag.as_deref() {
+            Some("option" | "hr" | "datalist") if tag == "option" => {
+                return false;
+            }
+            Some("optgroup") if tag == "option" => {
+                if seen_optgroup {
+                    return false;
+                }
+                seen_optgroup = true;
+                if has_disabled {
+                    return true;
+                }
+            }
+            Some("select") => {
+                return el.tree.is_control_disabled(aid);
+            }
+            _ => {}
+        }
+        cur = next;
+    }
+    false
+}
+
+/// HTML rules for parsing non-negative integers for `headingoffset` (clamped 0..=8).
+fn parse_heading_offset_attr(raw: &str) -> i32 {
+    let s = raw.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let digits_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return 0;
+    }
+    s[..digits_len].parse::<i32>().unwrap_or(8).clamp(0, 8)
+}
+
+/// CSS Selectors 5 `:heading` and `:heading(<integer>#)` with HTML `headingoffset`
+/// and `headingreset` shadow-including ancestor resolution.
+pub(super) fn matches_heading(el: &DomElement<'_>, levels: Option<&[i32]>) -> bool {
+    let base_level = el
+        .tree
+        .with_node(el.node_id, |n| {
+            let e = n.as_element()?;
+            if e.ns != diting_html5ever::ns!(html) {
+                return None;
+            }
+            let local = e
+                .local
+                .as_str()
+                .rsplit_once(':')
+                .map_or(e.local.as_str(), |(_, l)| l);
+            match local {
+                "h1" => Some(1i32),
+                "h2" => Some(2i32),
+                "h3" => Some(3i32),
+                "h4" => Some(4i32),
+                "h5" => Some(5i32),
+                "h6" => Some(6i32),
+                _ => None,
+            }
+        })
+        .flatten();
+    let Some(base_level) = base_level else {
+        return false;
+    };
+    let Some(target_levels) = levels else {
+        return true;
+    };
+    let mut offset = 0i32;
+    let mut cur = Some(el.node_id);
+    while let Some(id) = cur {
+        let (ho, hr, parent) = el
+            .tree
+            .with_node(id, |n| {
+                let ho = n
+                    .get_attribute("headingoffset")
+                    .map(parse_heading_offset_attr)
+                    .unwrap_or(0);
+                let hr = n.get_attribute("headingreset").is_some();
+                (ho, hr, n.parent)
+            })
+            .unwrap_or((0, false, None));
+        offset = offset.saturating_add(ho);
+        if hr {
+            break;
+        }
+        cur = match parent {
+            Some(p) if el.tree.is_shadow_root(p) => el.tree.shadow_host(p),
+            other => other,
+        };
+    }
+    let effective = (base_level.saturating_add(offset)).min(9);
+    target_levels.contains(&effective)
+}
+
+fn eval_input_range_state(el: &DomElement<'_>) -> Option<bool> {
+    if is_element_disabled(el) {
+        return None;
+    }
+    let info = el.tree.with_node(el.node_id, |n| {
+        let e = n.as_element()?;
+        if e.ns != diting_html5ever::ns!(html) || !e.local.as_str().eq_ignore_ascii_case("input") {
+            return None;
+        }
+        if n.get_attribute("readonly").is_some() {
+            return None;
+        }
+        let ty = n
+            .get_attribute("type")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "text".into());
+        let min_s = n.get_attribute("min").map(str::to_string);
+        let max_s = n.get_attribute("max").map(str::to_string);
+        let val_s = n
+            .live_value()
+            .or_else(|| n.get_attribute("value"))
+            .unwrap_or("")
+            .to_string();
+        Some((ty, min_s, max_s, val_s))
+    })?;
+    let (ty, min_s, max_s, val_s) = info?;
+    // Barred from constraint validation if inside a <datalist>.
+    let mut cur = el.tree.with_node(el.node_id, |n| n.parent).flatten();
+    while let Some(aid) = cur {
+        let (is_dl, next) = el
+            .tree
+            .with_node(aid, |n| {
+                (
+                    n.as_element()
+                        .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("datalist")),
+                    n.parent,
+                )
+            })
+            .unwrap_or((false, None));
+        if is_dl {
+            return None;
+        }
+        cur = next;
+    }
+    match ty.as_str() {
+        "number" | "range" => {
+            let min = min_s
+                .as_deref()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .or_else(|| (ty == "range").then_some(0.0));
+            let max = max_s
+                .as_deref()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .or_else(|| (ty == "range").then_some(100.0));
+            if min.is_none() && max.is_none() {
+                return None;
+            }
+            let val = if val_s.trim().is_empty() {
+                if ty == "range" {
+                    let lo = min.unwrap_or(0.0);
+                    let hi = max.unwrap_or(100.0);
+                    if hi < lo {
+                        lo
+                    } else {
+                        lo + (hi - lo) / 2.0
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                val_s.trim().parse::<f64>().ok().filter(|v| v.is_finite())?
+            };
+            let under = min.is_some_and(|m| val < m);
+            let over = max.is_some_and(|m| val > m);
+            Some(!(under || over))
+        }
+        "date" | "month" | "week" | "time" | "datetime-local" => {
+            let min = min_s.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let max = max_s.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if min.is_none() && max.is_none() {
+                return None;
+            }
+            let val = val_s.trim();
+            if val.is_empty() {
+                return None;
+            }
+            let under = min.is_some_and(|m| val < m);
+            let over = max.is_some_and(|m| val > m);
+            Some(!(under || over))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn is_in_range(el: &DomElement<'_>) -> bool {
+    eval_input_range_state(el) == Some(true)
+}
+
+pub(super) fn is_out_of_range(el: &DomElement<'_>) -> bool {
+    eval_input_range_state(el) == Some(false)
 }

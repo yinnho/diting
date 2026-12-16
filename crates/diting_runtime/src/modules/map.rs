@@ -32,14 +32,30 @@ use super::{ModuleId, ModuleLoadId, ModuleLoader, ModuleLoaderError, RequestedMo
 pub(crate) const MAX_REGISTERED_MODULES: usize = 4096;
 pub(crate) const MAX_DYNAMIC_IMPORTS_INFLIGHT: usize = 256;
 
-/// Parse V8 import attributes FixedArray (`has_positions = true` for static
-/// imports where V8 emits `[key, value, offset, ...]`, `false` for dynamic
-/// `import()` where V8 emits `[key, value, ...]`).
-pub(crate) fn parse_import_attributes(
+/// Error from validating import attributes (`with { ... }`).
+#[derive(Debug, Clone)]
+pub(crate) enum ImportAttrError {
+    /// An attribute key other than `"type"` was provided (static import -> SyntaxError,
+    /// dynamic import -> TypeError).
+    UnsupportedKey(String),
+    /// An unsupported `"type"` value was provided (static & dynamic import -> TypeError).
+    InvalidType(String),
+}
+
+impl ImportAttrError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            ImportAttrError::UnsupportedKey(m) | ImportAttrError::InvalidType(m) => m,
+        }
+    }
+}
+
+/// Extract raw `(key, value)` pairs from a V8 import attributes FixedArray.
+pub(crate) fn extract_import_attribute_pairs(
     scope: &v8::PinScope<'_, '_>,
     attrs: v8::Local<'_, v8::FixedArray>,
     has_positions: bool,
-) -> Result<RequestedModuleType, ModuleLoaderError> {
+) -> Vec<(String, String)> {
     let stride = if has_positions { 3 } else { 2 };
     let len = attrs.length();
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -65,11 +81,21 @@ pub(crate) fn parse_import_attributes(
         ));
         i += stride;
     }
-    // Check unsupported attribute keys BEFORE validating `type` values so
-    // error order is specifier -> attribute key -> type attribute value.
+    pairs
+}
+
+/// Parse V8 import attributes FixedArray (`has_positions = true` for static
+/// imports where V8 emits `[key, value, offset, ...]`, `false` for dynamic
+/// `import()` where V8 emits `[key, value, ...]`).
+pub(crate) fn parse_import_attributes(
+    scope: &v8::PinScope<'_, '_>,
+    attrs: v8::Local<'_, v8::FixedArray>,
+    has_positions: bool,
+) -> Result<RequestedModuleType, ImportAttrError> {
+    let pairs = extract_import_attribute_pairs(scope, attrs, has_positions);
     for (key, _) in &pairs {
         if key != "type" {
-            return Err(ModuleLoaderError::generic(format!(
+            return Err(ImportAttrError::UnsupportedKey(format!(
                 "Import attribute \"{key}\" is not supported"
             )));
         }
@@ -81,7 +107,7 @@ pub(crate) fn parse_import_attributes(
             "css" => RequestedModuleType::Css,
             "text" => RequestedModuleType::Text,
             other => {
-                return Err(ModuleLoaderError::generic(format!(
+                return Err(ImportAttrError::InvalidType(format!(
                     "\"{other}\" is not a valid module type"
                 )));
             }
@@ -102,39 +128,57 @@ pub(crate) struct PreResolvedRequest {
     pub(crate) resolved: url::Url,
 }
 
-/// Bookkeeping for one compiled module.
-#[derive(Debug, Clone)]
+/// Bookkeeping for one compiled (or parse-errored) module.
+#[derive(Clone)]
 pub(crate) struct ModuleInfo {
+    /// Request URL (module map key).
     pub(crate) name: String,
+    /// Post-redirect response URL (used for `import.meta.url`, `import.meta.resolve`,
+    /// and resolving relative child imports).
+    pub(crate) base_url: String,
     pub(crate) requests: Vec<PreResolvedRequest>,
+    /// Cached JS parse/specifier/attribute error `(js_err_slot_id, exception)` per HTML
+    /// §8.1.3.8 "module script parse error" so every graph referencing this module
+    /// observes the exact same JS error object (`===`).
+    pub(crate) parse_error: Option<(usize, v8::Global<v8::Value>)>,
 }
 
 struct ModuleMapData {
-    /// The compiled modules, index = ModuleId.
-    handles: Vec<v8::Global<v8::Module>>,
+    /// The compiled modules, index = ModuleId (`None` when the module recorded a parse error).
+    handles: Vec<Option<v8::Global<v8::Module>>>,
     /// Inverted index: module handle → its id.
     handles_inverted: HashMap<v8::Global<v8::Module>, usize>,
     info: Vec<ModuleInfo>,
-    /// `(URL, module_type)` → id, including post-redirect requested-URL aliases.
+    /// `(request_url, module_type)` → id (per HTML spec, redirects are distinct map entries).
     by_name: HashMap<(String, RequestedModuleType), ModuleId>,
     main_module_id: Option<ModuleId>,
 }
 
 impl ModuleMapData {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal constructor mapping directly onto ModuleInfo fields"
+    )]
     fn create_module_info(
         &mut self,
         name: String,
+        base_url: String,
         module_type: RequestedModuleType,
-        handle: v8::Global<v8::Module>,
+        handle: Option<v8::Global<v8::Module>>,
         main: bool,
         requests: Vec<PreResolvedRequest>,
+        parse_error: Option<(usize, v8::Global<v8::Value>)>,
     ) -> ModuleId {
         let id = self.handles.len();
-        self.handles_inverted.insert(handle.clone(), id);
+        if let Some(ref h) = handle {
+            self.handles_inverted.insert(h.clone(), id);
+        }
         self.handles.push(handle);
         self.info.push(ModuleInfo {
             name: name.clone(),
+            base_url,
             requests,
+            parse_error,
         });
         self.by_name.insert((name, module_type), id);
         if main {
@@ -142,6 +186,49 @@ impl ModuleMapData {
         }
         id
     }
+}
+
+/// Stash an exact V8 exception object in a hidden non-enumerable array
+/// `globalThis.__diting_modErrs` so side-module callers (`scripts.rs`) can
+/// report the exact same JS object (`===`) without losing identity across
+/// `ModuleEvalError(String)`.
+pub(crate) fn stash_module_error_in_js(
+    scope: &mut v8::PinScope<'_, '_>,
+    exc: v8::Local<'_, v8::Value>,
+) -> usize {
+    let global = scope.get_current_context().global(scope);
+    let Some(key) = v8::String::new(scope, "__diting_modErrs") else {
+        return 0;
+    };
+    let arr = global
+        .get(scope, key.into())
+        .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+        .unwrap_or_else(|| {
+            let a = v8::Array::new(scope, 0);
+            let _ = global.define_own_property(
+                scope,
+                key.into(),
+                a.into(),
+                v8::PropertyAttribute::DONT_ENUM,
+            );
+            a
+        });
+    let idx = arr.length();
+    let _ = arr.set_index(scope, idx, exc);
+    idx as usize
+}
+
+/// Strip synthetic `#inline-module-<n>` suffixes used to disambiguate inline
+/// `<script type="module">` entries in the module map so `import.meta.url`
+/// equals the document/base URL per WHATWG HTML §8.1.3.8.2.
+pub(crate) fn strip_inline_module_marker(url: &str) -> &str {
+    if let Some(pos) = url.rfind("#inline-module-") {
+        let tail = &url[pos + "#inline-module-".len()..];
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return &url[..pos];
+        }
+    }
+    url
 }
 
 /// A dynamic import whose module is evaluating under top-level await:
@@ -235,24 +322,16 @@ impl ModuleMap {
             .copied()
     }
 
-    pub(crate) fn register_alias(
-        &self,
-        alias: &str,
-        module_type: RequestedModuleType,
-        id: ModuleId,
-    ) {
-        let mut data = self.data.borrow_mut();
-        if data.by_name.len() < MAX_REGISTERED_MODULES.saturating_mul(2) {
-            data.by_name.insert((alias.to_string(), module_type), id);
-        }
-    }
-
     pub(crate) fn get_handle(&self, id: ModuleId) -> Option<v8::Global<v8::Module>> {
-        self.data.borrow().handles.get(id).cloned()
+        self.data.borrow().handles.get(id).and_then(Clone::clone)
     }
 
     pub(crate) fn get_name_by_id(&self, id: ModuleId) -> Option<String> {
         self.data.borrow().info.get(id).map(|i| i.name.clone())
+    }
+
+    pub(crate) fn get_base_url_by_id(&self, id: ModuleId) -> Option<String> {
+        self.data.borrow().info.get(id).map(|i| i.base_url.clone())
     }
 
     /// A module's pre-resolved import edges (the recursive loader's walk
@@ -268,20 +347,61 @@ impl ModuleMap {
             .and_then(|id| data.info.get(*id).map(|i| i.name.clone()))
     }
 
-    /// Compile a module's source and register it, PRE-RESOLVING every
-    /// import edge. The heart of the design: `get_module_requests()` hands
-    /// us the parsed specifiers at compile time; each resolves through the
-    /// loader NOW, and the resolved URL is what the recursive loader
-    /// fetches and what the instantiate callback answers with.
+    pub(crate) fn get_base_url_by_module(&self, module: &v8::Global<v8::Module>) -> Option<String> {
+        let data = self.data.borrow();
+        data.handles_inverted
+            .get(module)
+            .and_then(|id| data.info.get(*id).map(|i| i.base_url.clone()))
+    }
+
+    /// Depth-first pre-order search from `root_id` for the first cached parse
+    /// error in the module graph (HTML §8.1.3.8 "find the first parse error").
+    pub(crate) fn find_parse_error_dfs(
+        &self,
+        root_id: ModuleId,
+    ) -> Option<(usize, v8::Global<v8::Value>, String)> {
+        let data = self.data.borrow();
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = vec![root_id];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            let Some(info) = data.info.get(cur) else {
+                continue;
+            };
+            if let Some((err_id, ref exc)) = info.parse_error {
+                return Some((err_id, exc.clone(), info.base_url.clone()));
+            }
+            // Push in reverse source order so LIFO pops in source order.
+            for req in info.requests.iter().rev() {
+                if let Some(&dep_id) = data
+                    .by_name
+                    .get(&(req.resolved.to_string(), req.module_type))
+                {
+                    if !visited.contains(&dep_id) {
+                        stack.push(dep_id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Compile a module's source and register it under `(name, module_type)`
+    /// while using `base_url` (post-redirect URL) for `import.meta.url` and
+    /// resolving child specifiers.
     ///
-    /// A `(name, module_type)` that already has a module returns its id unchanged
-    /// (the in-flight dedup law — the second fetch of a concurrent import
-    /// collapses into the first's registration).
+    /// Parse, unsupported-attribute, specifier, and invalid-type errors are
+    /// cached on the module record (per HTML §8.1.3.8) rather than immediately
+    /// aborting graph loading, so sibling network errors take priority and
+    /// duplicate references receive the exact same JS error object (`===`).
     pub(crate) fn new_module_from_js_source(
         &self,
         scope: &mut v8::PinScope,
         main: bool,
         name: &str,
+        base_url: &str,
         module_type: RequestedModuleType,
         code: &str,
     ) -> Result<ModuleId, super::ModuleError> {
@@ -297,7 +417,8 @@ impl ModuleMap {
             )));
         }
 
-        let name_str = v8::String::new(scope, name).expect("module name fits");
+        let clean_base = strip_inline_module_marker(base_url);
+        let name_str = v8::String::new(scope, clean_base).expect("module name fits");
         let source_str = v8::String::new(scope, code).expect("module source fits");
         // is_module = true: the origin is what makes script_compiler treat
         // this as ESM (imports legal, strict mode implied).
@@ -315,42 +436,90 @@ impl ModuleMap {
             None,
         );
 
+        let register_parse_err =
+            |scope: &mut v8::PinScope<'_, '_>, exc: v8::Local<'_, v8::Value>| -> ModuleId {
+                let err_id = stash_module_error_in_js(scope, exc);
+                let exc_g = v8::Global::new(scope, exc);
+                self.data.borrow_mut().create_module_info(
+                    name.to_string(),
+                    base_url.to_string(),
+                    module_type,
+                    None,
+                    main,
+                    Vec::new(),
+                    Some((err_id, exc_g)),
+                )
+            };
+
         v8::tc_scope!(let tc, scope);
         let mut source = v8::script_compiler::Source::new(source_str, Some(&origin));
         let maybe_module = v8::script_compiler::compile_module(tc, &mut source);
         if tc.has_caught() {
             assert!(maybe_module.is_none());
             if tc.has_terminated() || tc.is_execution_terminating() {
-                // The watchdog interrupt has no exception object — the
-                // compile itself was killed mid-flight.
                 return Err(super::ModuleError::Terminated);
             }
             let exception = tc.exception().unwrap();
-            return Err(super::ModuleError::Exception(v8::Global::new(
-                tc, exception,
-            )));
+            tc.reset();
+            return Ok(register_parse_err(tc, exception));
         }
         let module = maybe_module.expect("compile succeeded with no module");
 
         let requests_fixed = module.get_module_requests();
+        // Pass 1 (HostGetSupportedImportAttributes): reject unsupported
+        // attribute keys with SyntaxError BEFORE resolving specifiers or
+        // validating `type` values across the module (WPT
+        // `import-attributes/invalid-import-errors-order.html`).
+        for i in 0..requests_fixed.length() {
+            let module_request =
+                v8::Local::<v8::ModuleRequest>::try_from(requests_fixed.get(tc, i).unwrap())
+                    .unwrap();
+            let pairs =
+                extract_import_attribute_pairs(tc, module_request.get_import_attributes(), true);
+            for (key, _) in &pairs {
+                if key != "type" {
+                    let msg = safe_module_v8_str(
+                        tc,
+                        &format!("Import attribute \"{key}\" is not supported"),
+                    )
+                    .unwrap_or_else(|| v8::String::empty(tc));
+                    let exc = v8::Exception::syntax_error(tc, msg);
+                    return Ok(register_parse_err(tc, exc));
+                }
+            }
+        }
+
+        // Pass 2: resolve each specifier against `base_url` and validate `type`
+        // attribute value (both produce TypeError per HTML §8.1.3.8).
         let mut requests = Vec::with_capacity(requests_fixed.length());
         for i in 0..requests_fixed.length() {
             let module_request =
                 v8::Local::<v8::ModuleRequest>::try_from(requests_fixed.get(tc, i).unwrap())
                     .unwrap();
             let specifier_key = module_request.get_specifier().to_rust_string_lossy(tc);
-            // Resolve specifier BEFORE validating import attributes so error
-            // order is specifier -> attribute key -> type attribute value.
-            let resolved = match self.loader.resolve(&specifier_key, name) {
+            let resolved = match self.loader.resolve(&specifier_key, base_url) {
                 Ok(u) => u,
                 Err(e) => {
-                    return Err(super::ModuleError::Loader(e));
+                    let msg = safe_module_v8_str(tc, e.message())
+                        .unwrap_or_else(|| v8::String::empty(tc));
+                    let exc = v8::Exception::type_error(tc, msg);
+                    return Ok(register_parse_err(tc, exc));
                 }
             };
             let req_type =
                 match parse_import_attributes(tc, module_request.get_import_attributes(), true) {
                     Ok(t) => t,
-                    Err(e) => return Err(super::ModuleError::Loader(e)),
+                    Err(e) => {
+                        let msg = safe_module_v8_str(tc, e.message())
+                            .unwrap_or_else(|| v8::String::empty(tc));
+                        let exc = match e {
+                            ImportAttrError::UnsupportedKey(_) => {
+                                v8::Exception::syntax_error(tc, msg)
+                            }
+                            ImportAttrError::InvalidType(_) => v8::Exception::type_error(tc, msg),
+                        };
+                        return Ok(register_parse_err(tc, exc));
+                    }
                 };
             requests.push(PreResolvedRequest {
                 specifier_key,
@@ -362,36 +531,45 @@ impl ModuleMap {
         let handle = v8::Global::new(tc, module);
         let id = self.data.borrow_mut().create_module_info(
             name.to_string(),
+            base_url.to_string(),
             module_type,
-            handle,
+            Some(handle),
             main,
             requests,
+            None,
         );
         Ok(id)
     }
 
-    /// Instantiate a registered module. The V8-facing resolve callback
-    /// answers every edge from the pre-resolved table; a module that is
-    /// already instantiated (or beyond) is a no-op — the dedup law again,
-    /// here for the instantiate phase.
-    pub(crate) fn instantiate_module(
+    /// Instantiate a registered module graph, returning the exact cached JS
+    /// error `(err_slot_id, exception)` on parse or instantiation error.
+    pub(crate) fn instantiate_module_raw(
         &self,
         scope: &mut v8::PinScope,
         id: ModuleId,
-    ) -> Result<(), super::ModuleError> {
+    ) -> Result<(), (Option<usize>, String, super::ModuleError)> {
+        // 1. Parse errors across the entire reachable graph take priority over
+        //    instantiation and evaluation errors (HTML §8.1.3.8).
+        if let Some((err_id, exc, url)) = self.find_parse_error_dfs(id) {
+            return Err((Some(err_id), url, super::ModuleError::Exception(exc)));
+        }
+
         v8::tc_scope!(let tc, scope);
 
-        let module = self
-            .get_handle(id)
-            .map(|handle| v8::Local::new(tc, handle))
-            .expect("module id is registered");
+        let Some(handle) = self.get_handle(id) else {
+            let url = self.get_base_url_by_id(id).unwrap_or_default();
+            return Err((
+                None,
+                url,
+                super::ModuleError::Loader(ModuleLoaderError::generic(
+                    "Module has no compiled record",
+                )),
+            ));
+        };
+        let module = v8::Local::new(tc, handle);
 
-        if module.get_status() == v8::ModuleStatus::Errored {
-            return Err(super::ModuleError::Exception(v8::Global::new(
-                tc,
-                module.get_exception(),
-            )));
-        }
+        // Already evaluated (successfully or with an evaluation error): let the
+        // evaluation step report any remembered evaluation exception.
         if module.get_status() != v8::ModuleStatus::Uninstantiated {
             return Ok(());
         }
@@ -399,14 +577,37 @@ impl ModuleMap {
         let instantiate_result = module.instantiate_module(tc, Self::module_resolve_callback);
         if instantiate_result.is_none() {
             if tc.has_terminated() || tc.is_execution_terminating() {
-                return Err(super::ModuleError::Terminated);
+                return Err((None, String::new(), super::ModuleError::Terminated));
             }
             let exception = tc.exception().unwrap();
-            return Err(super::ModuleError::Exception(v8::Global::new(
-                tc, exception,
-            )));
+            tc.reset();
+            let err_id = stash_module_error_in_js(tc, exception);
+            let exc_g = v8::Global::new(tc, exception);
+            let url = self.get_base_url_by_id(id).unwrap_or_default();
+            return Err((Some(err_id), url, super::ModuleError::Exception(exc_g)));
         }
         Ok(())
+    }
+
+    /// Side-module instantiation entry point called by `Vm`: encodes cached JS
+    /// parse/instantiation errors with `__DITING_MOD_ERR__:<slot>:<url>` so
+    /// `Page::execute_scripts` can report the exact JS error object (`===`) to
+    /// `window` and distinguish JS module errors from fetch/network errors.
+    pub(crate) fn instantiate_module(
+        &self,
+        scope: &mut v8::PinScope,
+        id: ModuleId,
+    ) -> Result<(), super::ModuleError> {
+        match self.instantiate_module_raw(scope, id) {
+            Ok(()) => Ok(()),
+            Err((Some(err_id), url, super::ModuleError::Exception(_))) => {
+                let clean = strip_inline_module_marker(&url);
+                Err(super::ModuleError::Loader(ModuleLoaderError::generic(
+                    format!("__DITING_MOD_ERR__:{err_id}:{clean}"),
+                )))
+            }
+            Err((_, _, other)) => Err(other),
+        }
     }
 
     /// V8's instantiate-time resolve hook: (context, specifier,
@@ -450,7 +651,7 @@ impl ModuleMap {
                 .by_name
                 .get(&(request.resolved.to_string(), request.module_type))
                 .copied()?;
-            data.handles.get(id).cloned()
+            data.handles.get(id).and_then(Clone::clone)
         });
 
         let Some(module) = module else {
@@ -528,16 +729,7 @@ fn import_meta_resolve_callback(
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue,
 ) {
-    if args.length() < 1 {
-        if let Some(msg) = safe_module_v8_str(
-            scope,
-            "Failed to execute 'resolve' on 'ImportMeta': 1 argument required, but only 0 present.",
-        ) {
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-        }
-        return;
-    }
+    // HTML §8.1.3.8.2: specifier is coerced with ToString(specifier) (0 args -> "undefined").
     let Some(spec_val) = args.get(0).to_string(scope) else {
         return;
     };
@@ -586,6 +778,10 @@ pub extern "C" fn initialize_import_meta_object_callback(
     let Some(name) = module_map.get_name_by_module(&module_global) else {
         return;
     };
+    let base_url = module_map
+        .get_base_url_by_module(&module_global)
+        .unwrap_or_else(|| name.clone());
+    let display_url = strip_inline_module_marker(&base_url);
     let main = {
         let main_id = module_map.data.borrow().main_module_id;
         main_id.is_some_and(|id| module_map.get_name_by_id(id).as_deref() == Some(name.as_str()))
@@ -594,7 +790,7 @@ pub extern "C" fn initialize_import_meta_object_callback(
     let Some(url_key) = v8::String::new(scope, "url") else {
         return;
     };
-    let Some(url_val) = safe_module_v8_str(scope, &name) else {
+    let Some(url_val) = safe_module_v8_str(scope, display_url) else {
         return;
     };
     meta.create_data_property(scope, url_key.into(), url_val.into());
@@ -607,6 +803,7 @@ pub extern "C" fn initialize_import_meta_object_callback(
     if let Some(resolve_fn) = v8::Function::builder(import_meta_resolve_callback)
         .data(url_val.into())
         .length(1)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(scope)
     {
         if let Some(fn_name) = v8::String::new(scope, "resolve") {

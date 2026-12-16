@@ -191,7 +191,9 @@ pub(super) fn hard_wrap_textarea_value(val: &str, cols: usize) -> String {
             pos = break_at;
         }
     }
-    out_lines.join("\r\n")
+    // HTML §4.10.10 textarea wrapping transformation inserts U+000A LF
+    // (form submission encodings normalize LF -> CRLF separately).
+    out_lines.join("\n")
 }
 
 fn next_planned_nav_seq(scope: &mut v8::PinScope<'_, '_>, form: Local<'_, v8::Object>) -> u32 {
@@ -675,7 +677,9 @@ pub(crate) fn navigate_form_submit(
             plain_body.push_str(&normalize_crlf(val));
             plain_body.push_str("\r\n");
         }
+        let encoded_bytes = super::form_data_d1e::encode_form_bytes(&plain_body, &eff_charset);
         if let Some(fe) = iframe_target {
+            let b64_str = base64_encode(&encoded_bytes);
             schedule_planned_form_nav(
                 scope,
                 global,
@@ -684,14 +688,15 @@ pub(crate) fn navigate_form_submit(
                 nav_seq,
                 &target_url,
                 "POST",
-                "{\"Content-Type\":\"text/plain\"}",
-                &plain_body,
+                "{\"Content-Type\":\"text/plain\",\"__diting_body_b64\":\"1\"}",
+                &b64_str,
             );
             return;
         }
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, "POST_TEXT_PLAIN");
-        let bd = v8_str(scope, &plain_body);
+        let bd_str = String::from_utf8_lossy(&encoded_bytes);
+        let bd = v8_str(scope, &bd_str);
         let _ = call_method(
             scope,
             ops,

@@ -716,10 +716,12 @@ pub(crate) fn apply_font_image(
                     style.background_color = Some(c);
                     style.background_color_modern = m;
                     applied = true;
-                } else if t.to_ascii_lowercase().contains("gradient(") {
+                } else if t.to_ascii_lowercase().contains("gradient(")
+                    || t.to_ascii_lowercase().starts_with("url(")
+                {
                     style.background_image = Some(t.to_string());
                     applied = true;
-                } else if t.eq_ignore_ascii_case("none") || t.starts_with("url(") {
+                } else if t.eq_ignore_ascii_case("none") {
                     // Recognized layer values this slice doesn't model.
                     applied = true;
                 }

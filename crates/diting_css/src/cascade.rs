@@ -338,6 +338,18 @@ pub fn cascade_element(
     if let Some(st) = crate::ua::ua_focus_visible_outline(tree.is_focus_visible(node_id)) {
         style.outline_style = Some(st);
     }
+    // HTML §15.3.5 bidi rendering: `input[type="tel" i]:dir(ltr) { direction: ltr; }`.
+    if tag == "input" {
+        let is_tel = tree
+            .with_node(node_id, |n| {
+                n.get_attribute("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("tel"))
+            })
+            .unwrap_or(false);
+        if is_tel && !diting_dom::selector::resolved_dir_rtl(tree, node_id) {
+            style.direction = Some(crate::TextDirection::Ltr);
+        }
+    }
     // UA baseline shifts (Chromium html.css: `sub { vertical-align: sub }`,
     // `sup { vertical-align: super }`); font-size: smaller already rides the
     // ua_font_size table. Author declarations below override.
@@ -584,7 +596,7 @@ pub fn cascade_element(
     // normalization before normal properties read style.custom.
     let raw_custom = collect_cascaded_custom(&candidates, &important_order, inline_css);
     if !raw_custom.is_empty() {
-        super::vars::resolve_custom_properties(&mut style, &raw_custom, &fonts, parent);
+        super::vars::resolve_custom_properties_layered(&mut style, &raw_custom, &fonts, parent);
     }
 
     // Author declarations in two passes (CSS 2.1 §6.4.1). Normal pass:
@@ -686,10 +698,12 @@ pub fn cascade_element(
     if style.animation.is_some() && !raw_custom.is_empty() {
         let with_var: Vec<(String, String)> = raw_custom
             .into_iter()
-            .filter(|(_, v)| {
+            .filter_map(|(k, mut stack)| {
+                let (_, v) = stack.pop()?;
                 v.as_bytes()
                     .windows(4)
                     .any(|w| w.eq_ignore_ascii_case(b"var("))
+                    .then_some((k, v))
             })
             .collect();
         if !with_var.is_empty() {
@@ -813,10 +827,8 @@ fn split_raw_custom_decls(css: &str) -> Vec<(String, String, bool)> {
         }
         let raw_val = &chunk[ci + 1..];
         let (stripped_val, important) = strip_important_decl(raw_val);
-        // Truly empty (`--x:;` with zero bytes before `;`) is invalid.
-        if stripped_val.is_empty() {
-            return;
-        }
+        // CSS Variables 1 (w3c/csswg-drafts#9847): empty `--x:;` and
+        // whitespace-only `--x: ;` both produce a valid `" "` custom value.
         let val = if stripped_val.trim().is_empty() {
             " ".to_string()
         } else {
@@ -864,11 +876,18 @@ fn split_raw_custom_decls(css: &str) -> Vec<(String, String, bool)> {
     out
 }
 
+fn layer_key_id(lk: LayerKey) -> u64 {
+    ((lk.important as u64) << 48)
+        | (((lk.encap as u8) as u64) << 40)
+        | ((lk.inline as u64) << 32)
+        | (lk.layer as u64)
+}
+
 fn collect_cascaded_custom(
     candidates: &[CascadeCandidate<'_>],
     important_order: &[&CascadeCandidate<'_>],
     inline_css: Option<&str>,
-) -> std::collections::HashMap<String, String> {
+) -> std::collections::HashMap<String, Vec<(u64, String)>> {
     let mut seq: Vec<(LayerKey, String, String)> = Vec::new();
     let mut push_block = |lk: LayerKey, declarations: &str, want_imp: bool| {
         if !declarations.contains("--") {
@@ -946,10 +965,19 @@ fn collect_cascaded_custom(
             }
         }
     }
-    let mut out = std::collections::HashMap::new();
-    for (i, (_, name, val)) in seq.into_iter().enumerate() {
+    let mut out: std::collections::HashMap<String, Vec<(u64, String)>> =
+        std::collections::HashMap::new();
+    for (i, (lk, name, val)) in seq.into_iter().enumerate() {
         if !killed[i] {
-            out.insert(name, val);
+            let lid = layer_key_id(lk);
+            let stack = out.entry(name).or_default();
+            if let Some(last) = stack.last_mut() {
+                if last.0 == lid {
+                    last.1 = val;
+                    continue;
+                }
+            }
+            stack.push((lid, val));
         }
     }
     out

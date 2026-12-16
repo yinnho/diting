@@ -93,6 +93,14 @@ fn syntax_matchers() -> &'static CssSyntaxMatchers {
 }
 
 fn is_custom_ident(s: &str) -> bool {
+    if s.starts_with("--") {
+        return s.chars().all(|c| {
+            c == '_'
+                || c == '-'
+                || c.is_ascii_alphanumeric()
+                || ('\u{0080}'..='\u{FFFD}').contains(&c)
+        });
+    }
     let mut chars = s.chars().peekable();
     if chars.peek() == Some(&'-') {
         chars.next();
@@ -323,6 +331,7 @@ unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo)
         );
         return;
     }
+    let inherits = inherits_v.boolean_value(scope);
     let Some(name_v) = get_prop(scope, def, "name") else {
         return;
     };
@@ -349,7 +358,6 @@ unsafe extern "C" fn cb_css_register_property(info: *const FunctionCallbackInfo)
         };
         ss.to_rust_string_lossy(scope)
     };
-    let inherits = inherits_v.boolean_value(scope);
 
     let m = syntax_matchers();
     if !name.starts_with("--") || name.len() <= 2 {

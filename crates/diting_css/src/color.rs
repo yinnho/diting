@@ -34,21 +34,38 @@ pub fn parse_color(v: &str) -> Option<Color> {
         .or_else(|| v.strip_prefix("rgba("))
         .and_then(|r| r.strip_suffix(')'))
     {
-        let nums: Option<Vec<f32>> = rest
+        let has_comma = rest.contains(',');
+        let raw_toks: Vec<&str> = rest
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|s| !s.is_empty())
-            .map(|tok| {
+            .collect();
+        if raw_toks.len() != 3 && raw_toks.len() != 4 {
+            return None;
+        }
+        if has_comma {
+            let pct_count = raw_toks[..3].iter().filter(|t| t.ends_with('%')).count();
+            if pct_count != 0 && pct_count != 3 {
+                return None;
+            }
+        }
+        let nums: Option<Vec<f32>> = raw_toks
+            .into_iter()
+            .enumerate()
+            .map(|(idx, tok)| {
                 if let Some(pct) = tok.strip_suffix('%') {
-                    pct.css_f32().map(|p| p * 255.0 / 100.0)
+                    pct.css_f32().map(|p| {
+                        if idx < 3 {
+                            p * 255.0 / 100.0
+                        } else {
+                            p / 100.0
+                        }
+                    })
                 } else {
                     tok.css_f32()
                 }
             })
             .collect();
         let nums = nums?;
-        if nums.len() != 3 && nums.len() != 4 {
-            return None;
-        }
         let chan = |x: f32| x.round().clamp(0.0, 255.0) as u8;
         let a = if nums.len() == 4 {
             (nums[3].clamp(0.0, 1.0) * 255.0).round() as u8
@@ -107,9 +124,81 @@ pub fn parse_color(v: &str) -> Option<Color> {
         "gray" | "grey" => Color(128, 128, 128, 255),
         "silver" => Color(192, 192, 192, 255),
         "transparent" => Color(0, 0, 0, 0),
-        _ => return parse_hex_color(&v),
+        _ => {
+            if let Some(sc) = parse_system_color(&v) {
+                return Some(sc);
+            }
+            return parse_hex_color(&v);
+        }
     };
     Some(named)
+}
+
+/// Resolve a CSS Color 4 system color keyword (already ASCII-lowercased)
+/// without recursing back into `color_modern::parse`.
+pub(super) fn parse_system_color(low: &str) -> Option<Color> {
+    let c = match low {
+        "canvas" | "field" => Color(255, 255, 255, 255),
+        "canvastext" | "buttontext" | "fieldtext" | "marktext" => Color(0, 0, 0, 255),
+        "linktext" => Color(0, 0, 238, 255),
+        "visitedtext" => Color(85, 26, 139, 255),
+        "activetext" => Color(255, 0, 0, 255),
+        "buttonface" => Color(239, 239, 239, 255),
+        "buttonborder" => Color(118, 118, 118, 255),
+        "highlight" | "selecteditem" | "accentcolor" => Color(0, 120, 215, 255),
+        "highlighttext" | "selecteditemtext" | "accentcolortext" => Color(255, 255, 255, 255),
+        "mark" => Color(255, 255, 0, 255),
+        "graytext" => Color(128, 128, 128, 255),
+        _ => return None,
+    };
+    Some(c)
+}
+
+/// True when `low` (already ASCII-lowercased) is a CSS Color 4 system color keyword.
+pub fn is_system_color_keyword(low: &str) -> bool {
+    parse_system_color(low).is_some()
+}
+
+/// CSSOM specified-value canonicalization for a `<color>` property value:
+/// - CSS-wide keywords, named colors, `currentcolor`, `transparent`, and
+///   system color keywords serialize as ASCII lowercase keywords.
+/// - `#hex` and legacy color functions (`rgb()`, `rgba()`, `hsl()`, `hsla()`,
+///   `hwb()`) serialize as `rgb(...)` / `rgba(...)`.
+/// - Modern color functions (`oklch()`, `oklab()`, `lab()`, `lch()`, `color()`)
+///   serialize via `ModernColor::to_css()`.
+/// - `var(...)`, `color-mix(...)`, `light-dark(...)` preserve trimmed form.
+pub fn canonicalize_specified_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "inherit"
+            | "initial"
+            | "unset"
+            | "revert"
+            | "revert-layer"
+            | "currentcolor"
+            | "transparent"
+    ) || is_system_color_keyword(&low)
+        || super::color_modern::is_named_color(&low)
+    {
+        return Some(low);
+    }
+    if low.contains("var(") {
+        return Some(trimmed.to_string());
+    }
+    if low.starts_with("color-mix(") || low.starts_with("light-dark(") {
+        return parse_color_with_scheme(trimmed, false).map(|_| trimmed.to_string());
+    }
+    let (c, modern) = parse_color_with_scheme(trimmed, false)?;
+    if let Some(m) = modern {
+        Some(m.to_css())
+    } else {
+        Some(rgb_css(&c))
+    }
 }
 
 /// Chrome's computed-value spelling of a LEGACY colour (keywords, hex,

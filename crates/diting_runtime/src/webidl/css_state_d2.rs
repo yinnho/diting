@@ -775,11 +775,14 @@ fn wrap_window_scroll_smooth(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         else {
             continue;
         };
-        let pack = v8::Array::new(scope, 2);
+        let pack = v8::Array::new(scope, 3);
         pack.set_index(scope, 0, orig.into());
-        pack.set_index(scope, 1, v8::Boolean::new(scope, is_by).into());
+        let ib = v8::Boolean::new(scope, is_by);
+        pack.set_index(scope, 1, ib.into());
+        let nm = v8_str(scope, name);
+        pack.set_index(scope, 2, nm.into());
         let slot = alloc_patch_slot(scope, global, pack.into());
-        let wrapped = super::v8_util::mk_i32_fn(scope, cb_win_scroll_hook, name, 2, slot);
+        let wrapped = super::v8_util::mk_i32_fn(scope, cb_win_scroll_hook, name, 0, slot);
         let mut d = v8::PropertyDescriptor::new_from_value_writable(wrapped.into(), true);
         d.set_configurable(true);
         d.set_enumerable(true);
@@ -792,6 +795,7 @@ unsafe extern "C" fn cb_win_scroll_hook(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
@@ -809,78 +813,74 @@ unsafe extern "C" fn cb_win_scroll_hook(info: *const FunctionCallbackInfo) {
     let is_by = pack
         .get_index(scope, 1)
         .is_some_and(|v| v.boolean_value(scope));
+    let mname = pack
+        .get_index(scope, 2)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| if is_by { "scrollBy" } else { "scrollTo" }.to_string());
     let this = args.this();
-    let mut behavior = "auto".to_string();
-    let mut left_num: Option<f64> = None;
-    let mut top_num: Option<f64> = None;
-    let mut parsed_ok = false;
-    if args.length() == 1 {
-        let a0 = args.get(0);
-        if a0.is_object() && !a0.is_null() {
-            if let Ok(o) = Local::<v8::Object>::try_from(a0) {
-                if let Some(bv) = get_prop(scope, o, "behavior").filter(|v| !v.is_undefined()) {
-                    behavior = bv.to_rust_string_lossy(scope);
-                }
-                if let Some(lv) = get_prop(scope, o, "left").filter(|v| !v.is_undefined()) {
-                    if let Some(n) = lv.number_value(scope) {
-                        left_num = Some(if n.is_finite() { n } else { 0.0 });
-                    }
-                }
-                if let Some(tv) = get_prop(scope, o, "top").filter(|v| !v.is_undefined()) {
-                    if let Some(n) = tv.number_value(scope) {
-                        top_num = Some(if n.is_finite() { n } else { 0.0 });
-                    }
-                }
-                parsed_ok = matches!(behavior.as_str(), "auto" | "instant" | "smooth");
-            }
-        }
-    } else if args.length() >= 2 {
-        if let (Some(lx), Some(ty)) = (
-            args.get(0).number_value(scope),
-            args.get(1).number_value(scope),
+    let (left_num, top_num, behavior) =
+        match super::domcore_elem_scroll_d2::promises::eval_scroll_coords(
+            scope, &args, "Window", &mname,
         ) {
-            left_num = Some(if lx.is_finite() { lx } else { 0.0 });
-            top_num = Some(if ty.is_finite() { ty } else { 0.0 });
-            parsed_ok = true;
-        }
-    }
-    if parsed_ok {
-        let doc = get_prop(scope, this, "document")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .or_else(|| {
-                get_prop(scope, global, "document")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            });
-        if let Some(root) = doc
-            .and_then(|d| {
-                get_prop(scope, d, "scrollingElement")
-                    .filter(|v| v.is_object() && !v.is_null())
-                    .or_else(|| get_prop(scope, d, "documentElement"))
-            })
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if super::domcore_elem_scroll_d2::should_smooth_scroll(scope, global, root, &behavior) {
-                let (l_tgt, t_tgt) = if is_by {
-                    let bl = get_prop(scope, root, "scrollLeft")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
-                    let bt = get_prop(scope, root, "scrollTop")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
-                    (left_num.map(|d| bl + d), top_num.map(|d| bt + d))
-                } else {
-                    (left_num, top_num)
-                };
-                super::domcore_elem_scroll_d2::perform_scroll_to_coords(
-                    scope, global, root, l_tgt, t_tgt, &behavior,
-                );
+            Ok(v) => v,
+            Err(exc) => {
+                if let Some(e) = exc {
+                    scope.throw_exception(e);
+                }
                 return;
             }
+        };
+    if left_num.is_none() && top_num.is_none() {
+        if let Some(p) =
+            super::domcore_elem_scroll_d2::promises::make_resolved_scroll_promise(scope, false)
+        {
+            rv.set(p.into());
         }
+        return;
+    }
+    let doc = get_prop(scope, this, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    if let Some(root) = doc
+        .and_then(|d| {
+            get_prop(scope, d, "scrollingElement")
+                .filter(|v| v.is_object() && !v.is_null())
+                .or_else(|| get_prop(scope, d, "documentElement"))
+        })
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if super::domcore_elem_scroll_d2::should_smooth_scroll(scope, global, root, &behavior) {
+            let (l_tgt, t_tgt) = if is_by {
+                let bl = get_prop(scope, root, "scrollLeft")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                let bt = get_prop(scope, root, "scrollTop")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                (left_num.map(|d| bl + d), top_num.map(|d| bt + d))
+            } else {
+                (left_num, top_num)
+            };
+            if let Some(p) = super::domcore_elem_scroll_d2::perform_scroll_to_coords(
+                scope, global, root, l_tgt, t_tgt, &behavior,
+            ) {
+                rv.set(p.into());
+            }
+            return;
+        }
+        super::domcore_elem_scroll_d2::cancel_smooth_scroll(scope, root);
     }
     let mut argv = Vec::with_capacity(args.length() as usize);
     for i in 0..args.length() {
         argv.push(args.get(i));
     }
     let _ = orig.call(scope, this.into(), &argv);
+    if let Some(p) =
+        super::domcore_elem_scroll_d2::promises::make_resolved_scroll_promise(scope, false)
+    {
+        rv.set(p.into());
+    }
 }

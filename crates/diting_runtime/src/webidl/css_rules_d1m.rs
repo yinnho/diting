@@ -13,17 +13,18 @@
 //!   replaceSync, replace, cssRules, rules}`
 //! - `globalThis.__cssParseRules` and `globalThis.__cssSetRules`
 
-use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
+use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
 use super::css_rules_keyframes_d1m::{
     build_keyframe, css_rules_keyframes_external_refs, parse_import_layer_name_strict,
     sync_keyframes_indices, validate_and_norm_key_text, validate_and_norm_selector_via_op,
 };
 use super::css_rules_parse_d1m::{
-    collapse_ws, cs_valid_decl_head, escape_css_string, is_valid_selector_text, norm_condition,
-    norm_selector, parse_and_normalize_media_query, parse_at_head, parse_container_conditions,
-    parse_import_parts, parse_media_query_list, parse_namespace_strict, quote_urls, scan_css,
-    serialize_keyframes_name, split_top, CssItem, CS_ORDER,
+    collapse_ws, cs_valid_decl_head, escape_css_string, has_named_ns_prefix,
+    is_valid_selector_text, norm_condition, norm_selector, parse_and_normalize_media_query,
+    parse_at_head, parse_container_conditions, parse_import_parts, parse_media_query_list,
+    parse_namespace_strict, quote_urls, scan_css, serialize_keyframes_name, split_top, CssItem,
+    CS_ORDER,
 };
 use super::css_rules_sheet_d1m::{
     cb_cs_get, cb_cs_set, cb_global_helper, cb_list_op, cb_media_list_op, cb_sheet_method,
@@ -142,15 +143,7 @@ pub(super) fn make_decl<'s>(
     text: &str,
     parent_rule: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let null_v = v8::null(scope);
-    let raw = call_global(scope, global, "__diting_newCssDecl", &[null_v.into()])?;
-    let raw_obj = Local::<v8::Object>::try_from(raw).ok()?;
-    let proxied = call_global(scope, global, "_styleProxy", &[raw])?;
-    let obj = Local::<v8::Object>::try_from(proxied).ok()?;
-    let tv = v8_str(scope, text);
-    set_prop(scope, obj, "cssText", tv.into());
-    super::dom_shims_d1c::install_hidden_val(scope, raw_obj, "_parentRule", parent_rule.into());
-    Some(obj)
+    super::css_decl_d1h::helpers::make_rule_decl(scope, global, text, parent_rule)
 }
 
 fn decl_text(scope: &mut v8::PinScope<'_, '_>, style: Local<v8::Object>) -> String {
@@ -266,6 +259,31 @@ pub(super) fn mk_rule<'s>(
 
 const MAX_CSS_RULE_DEPTH: usize = 128;
 
+fn is_in_style_ctx(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    parent: Local<'_, v8::Value>,
+) -> bool {
+    let mut cur_p = parent;
+    for _ in 0..16 {
+        if !cur_p.is_object() || cur_p.is_null() {
+            break;
+        }
+        let Some(pd) = get_rec(scope, global, slot, cur_p) else {
+            break;
+        };
+        let pk = get_prop(scope, pd, "kind")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if pk == "style" {
+            return true;
+        }
+        cur_p = get_prop(scope, pd, "parent").unwrap_or_else(|| v8::null(scope).into());
+    }
+    false
+}
+
 pub(super) fn build_rule<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -296,10 +314,18 @@ fn build_rule_rec<'s>(
         if !is_valid_selector_text(&item.head) {
             return None;
         }
+        let sel = match validate_and_norm_selector_via_op(scope, global, &item.head) {
+            Some(s) => s,
+            None => {
+                let in_style_ctx = is_in_style_ctx(scope, global, slot, parent);
+                if !(in_style_ctx || item.head.contains('&') || has_named_ns_prefix(&item.head)) {
+                    return None;
+                }
+                norm_selector(&item.head)
+            }
+        };
         let data = v8::Object::new(scope);
         let kind_v = v8_str(scope, "style");
-        let sel = validate_and_norm_selector_via_op(scope, global, &item.head)
-            .unwrap_or_else(|| norm_selector(&item.head));
         let sel_v = v8_str(scope, &sel);
         let kids = attach_list_item(scope, v8::Array::new(scope, 0), slot);
         set_prop(scope, data, "kind", kind_v.into());
@@ -474,27 +500,7 @@ fn build_rule_rec<'s>(
         set_prop(scope, data, "sheet", sheet);
         set_prop(scope, data, "children", kids.into());
         let r = mk_rule(scope, global, slot, cls, data)?;
-        let in_style_ctx = {
-            let mut cur_p = parent;
-            let mut found = false;
-            for _ in 0..16 {
-                if !cur_p.is_object() || cur_p.is_null() {
-                    break;
-                }
-                let Some(pd) = get_rec(scope, global, slot, cur_p) else {
-                    break;
-                };
-                let pk = get_prop(scope, pd, "kind")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                if pk == "style" {
-                    found = true;
-                    break;
-                }
-                cur_p = get_prop(scope, pd, "parent").unwrap_or_else(|| v8::null(scope).into());
-            }
-            found
-        };
+        let in_style_ctx = is_in_style_ctx(scope, global, slot, parent);
         let mut idx = 0u32;
         let mut pending_decls: Vec<String> = Vec::new();
         let flush_nested =
@@ -944,6 +950,7 @@ fn serialize_rule_depth(
                 format!("{head} {{\n{}\n{kids}\n}}", indent_lines(&st))
             }
         }
+        "property" => super::css_decl_d1h::helpers::serialize_at_property_rule_v8(scope, d),
         _ => {
             let prelude = get_prop(scope, d, "prelude")
                 .map(|v| v.to_rust_string_lossy(scope))
@@ -1212,10 +1219,17 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
                 rv.set(v);
             }
         }
-        7 | 22 => {
+        7 => {
             if let Some(v) = get_prop(scope, d, "prelude") {
                 rv.set(v);
             }
+        }
+        22 => {
+            let raw = get_prop(scope, d, "prelude")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let unesc = super::css_decl_d1h::helpers::unescape_css_token(raw.trim());
+            rv.set(v8_str(scope, &unesc).into());
         }
         8 => {
             if let Some(v) = get_prop(scope, d, "keyText") {
@@ -1364,10 +1378,11 @@ pub(super) unsafe extern "C" fn cb_rule_get(info: *const FunctionCallbackInfo) {
                 .unwrap_or_default();
             match op {
                 23 => {
-                    let stripped = val.trim_matches(|c| c == '"' || c == '\'');
-                    rv.set(v8_str(scope, stripped).into());
+                    let out = super::css_decl_d1h::helpers::extract_property_syntax(&val);
+                    rv.set(v8_str(scope, &out).into());
                 }
-                24 => rv.set(v8::Boolean::new(scope, val.trim() == "true").into()),
+                24 => rv
+                    .set(v8::Boolean::new(scope, !val.trim().eq_ignore_ascii_case("false")).into()),
                 _ => {
                     if val.is_empty() {
                         rv.set(v8::null(scope).into());
@@ -1434,6 +1449,13 @@ pub(super) unsafe extern "C" fn cb_rule_set(info: *const FunctionCallbackInfo) {
             let pv = v8_str(scope, &raw);
             set_prop(scope, d, "prelude", pv.into());
             notify_sheet_changed(scope, d);
+        }
+        5 => {
+            if let Some(norm) = super::css_decl_d1h::helpers::validate_page_selector_list(&raw) {
+                let pv = v8_str(scope, &norm);
+                set_prop(scope, d, "prelude", pv.into());
+                notify_sheet_changed(scope, d);
+            }
         }
         _ => {}
     }

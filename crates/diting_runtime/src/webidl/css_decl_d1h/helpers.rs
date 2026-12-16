@@ -1,0 +1,1369 @@
+//! Pure-Rust CSSOM helpers for `css_decl_d1h.rs`, `css_dom_d1e.rs`, and `css_rules_d1m.rs`.
+
+use v8::{self, Local};
+
+use super::super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::super::css_rules_keyframes_d1m::{contains_var_ci, is_css_wide_keyword};
+
+/// Logical property groups for CSSOM declaration ordering and shorthand merging
+/// (CSSOM §6.7.2 & CSS Logical Properties 1). Returns `(group_id, is_logical)`.
+pub(crate) fn logical_prop_group(prop: &str) -> Option<(u8, bool)> {
+    match prop {
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => Some((1, false)),
+        "margin-block-start" | "margin-block-end" | "margin-inline-start" | "margin-inline-end" => {
+            Some((1, true))
+        }
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => Some((2, false)),
+        "padding-block-start"
+        | "padding-block-end"
+        | "padding-inline-start"
+        | "padding-inline-end" => Some((2, true)),
+        "top" | "right" | "bottom" | "left" => Some((3, false)),
+        "inset-block-start" | "inset-block-end" | "inset-inline-start" | "inset-inline-end" => {
+            Some((3, true))
+        }
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
+            Some((4, false))
+        }
+        "border-block-start-width"
+        | "border-block-end-width"
+        | "border-inline-start-width"
+        | "border-inline-end-width" => Some((4, true)),
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            Some((5, false))
+        }
+        "border-block-start-style"
+        | "border-block-end-style"
+        | "border-inline-start-style"
+        | "border-inline-end-style" => Some((5, true)),
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            Some((6, false))
+        }
+        "border-block-start-color"
+        | "border-block-end-color"
+        | "border-inline-start-color"
+        | "border-inline-end-color" => Some((6, true)),
+        "width" | "height" => Some((7, false)),
+        "inline-size" | "block-size" => Some((7, true)),
+        "min-width" | "min-height" => Some((8, false)),
+        "min-inline-size" | "min-block-size" => Some((8, true)),
+        "max-width" | "max-height" => Some((9, false)),
+        "max-inline-size" | "max-block-size" => Some((9, true)),
+        _ => None,
+    }
+}
+
+/// Owning shorthands whose pending-substitution (`var(...)`) value must be
+/// cleared when `prop` (a longhand or sub-shorthand) is set.
+pub(crate) fn owning_shorthands_for(prop: &str) -> &'static [&'static str] {
+    match prop {
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => &["margin"],
+        "margin-inline-start" | "margin-inline-end" => &["margin-inline"],
+        "margin-block-start" | "margin-block-end" => &["margin-block"],
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => &["padding"],
+        "padding-inline-start" | "padding-inline-end" => &["padding-inline"],
+        "padding-block-start" | "padding-block-end" => &["padding-block"],
+        "top" | "right" | "bottom" | "left" => &["inset"],
+        "inset-inline-start" | "inset-inline-end" => &["inset-inline"],
+        "inset-block-start" | "inset-block-end" => &["inset-block"],
+        "overflow-x" | "overflow-y" => &["overflow"],
+        "row-gap" | "column-gap" => &["gap"],
+        "flex-grow" | "flex-shrink" | "flex-basis" => &["flex"],
+        "border-width" | "border-style" | "border-color" => &["border"],
+        "border-top-width" | "border-top-style" | "border-top-color" => &[
+            "border",
+            "border-top",
+            "border-width",
+            "border-style",
+            "border-color",
+        ],
+        "border-right-width" | "border-right-style" | "border-right-color" => &[
+            "border",
+            "border-right",
+            "border-width",
+            "border-style",
+            "border-color",
+        ],
+        "border-bottom-width" | "border-bottom-style" | "border-bottom-color" => &[
+            "border",
+            "border-bottom",
+            "border-width",
+            "border-style",
+            "border-color",
+        ],
+        "border-left-width" | "border-left-style" | "border-left-color" => &[
+            "border",
+            "border-left",
+            "border-width",
+            "border-style",
+            "border-color",
+        ],
+        "border-top" | "border-right" | "border-bottom" | "border-left" => &["border"],
+        "background-color"
+        | "background-image"
+        | "background-position"
+        | "background-position-x"
+        | "background-position-y"
+        | "background-size"
+        | "background-repeat"
+        | "background-origin"
+        | "background-clip"
+        | "background-attachment" => &["background"],
+        "font-style" | "font-variant" | "font-weight" | "font-stretch" | "font-size"
+        | "line-height" | "font-family" => &["font"],
+        "outline-width" | "outline-style" | "outline-color" => &["outline"],
+        _ => &[],
+    }
+}
+
+/// Rule-specific property/descriptor restrictions (`rule-restrictions.html`).
+pub(crate) fn prop_allowed_in_rule_kind(rule_kind: Option<&str>, prop: &str) -> bool {
+    let Some(kind) = rule_kind else {
+        return true;
+    };
+    if prop.starts_with("--") {
+        return true;
+    }
+    match kind {
+        "page" => {
+            matches!(
+                prop,
+                "size"
+                    | "page-orientation"
+                    | "marks"
+                    | "bleed"
+                    | "color"
+                    | "direction"
+                    | "writing-mode"
+                    | "width"
+                    | "height"
+                    | "min-width"
+                    | "min-height"
+                    | "max-width"
+                    | "max-height"
+                    | "orphans"
+                    | "widows"
+                    | "line-height"
+                    | "letter-spacing"
+                    | "word-spacing"
+                    | "text-align"
+                    | "visibility"
+                    | "quotes"
+                    | "content"
+            ) || prop.starts_with("margin")
+                || prop.starts_with("padding")
+                || prop.starts_with("border")
+                || prop.starts_with("background")
+                || prop.starts_with("font")
+                || prop.starts_with("outline")
+                || prop.starts_with("counter-")
+        }
+        "keyframe" => !matches!(
+            prop,
+            "animation"
+                | "animation-name"
+                | "animation-duration"
+                | "animation-delay"
+                | "animation-iteration-count"
+                | "animation-direction"
+                | "animation-fill-mode"
+                | "animation-play-state"
+        ),
+        _ => true,
+    }
+}
+
+/// True when `prop` is a recognized CSS/SVG/descriptor property name (lowercased
+/// kebab-case). Rejects unknown/expando names like `doesntexist`, `unknown`,
+/// `expando`, `-var4` while accepting all real CSS/SVG/descriptor properties.
+pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool {
+    if prop.starts_with("--") {
+        return prop.len() > 2
+            && !prop
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b';' | b':'));
+    }
+    if prop.is_empty()
+        || prop
+            .bytes()
+            .any(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    {
+        return false;
+    }
+    if matches!(
+        rule_kind,
+        Some(
+            "font-face" | "property" | "counter-style" | "font-palette-values" | "view-transition"
+        )
+    ) {
+        return matches!(
+            prop,
+            "src"
+                | "font-family"
+                | "font-style"
+                | "font-weight"
+                | "font-stretch"
+                | "font-width"
+                | "font-variant"
+                | "font-feature-settings"
+                | "font-variation-settings"
+                | "font-display"
+                | "unicode-range"
+                | "ascent-override"
+                | "descent-override"
+                | "line-gap-override"
+                | "size-adjust"
+                | "syntax"
+                | "inherits"
+                | "initial-value"
+                | "system"
+                | "symbols"
+                | "additive-symbols"
+                | "negative"
+                | "prefix"
+                | "suffix"
+                | "pad"
+                | "range"
+                | "fallback"
+                | "speak-as"
+                | "base-palette"
+                | "override-colors"
+                | "navigation"
+        );
+    }
+    if let Some(rest) = prop.strip_prefix("-webkit-") {
+        return matches!(
+            rest,
+            "appearance"
+                | "app-region"
+                | "align-content"
+                | "align-items"
+                | "align-self"
+                | "animation"
+                | "animation-delay"
+                | "animation-direction"
+                | "animation-duration"
+                | "animation-fill-mode"
+                | "animation-iteration-count"
+                | "animation-name"
+                | "animation-play-state"
+                | "animation-timing-function"
+                | "backdrop-filter"
+                | "backface-visibility"
+                | "background-clip"
+                | "background-origin"
+                | "background-size"
+                | "border-radius"
+                | "border-bottom-left-radius"
+                | "border-bottom-right-radius"
+                | "border-top-left-radius"
+                | "border-top-right-radius"
+                | "box-align"
+                | "box-decoration-break"
+                | "box-direction"
+                | "box-flex"
+                | "box-ordinal-group"
+                | "box-orient"
+                | "box-pack"
+                | "box-reflect"
+                | "box-shadow"
+                | "box-sizing"
+                | "clip-path"
+                | "column-break-after"
+                | "column-break-before"
+                | "column-break-inside"
+                | "column-count"
+                | "column-gap"
+                | "column-rule"
+                | "column-rule-color"
+                | "column-rule-style"
+                | "column-rule-width"
+                | "column-span"
+                | "column-width"
+                | "columns"
+                | "filter"
+                | "flex"
+                | "flex-basis"
+                | "flex-direction"
+                | "flex-flow"
+                | "flex-grow"
+                | "flex-shrink"
+                | "flex-wrap"
+                | "font-smoothing"
+                | "hyphens"
+                | "justify-content"
+                | "line-break"
+                | "line-clamp"
+                | "locale"
+                | "mask"
+                | "mask-box-image"
+                | "mask-clip"
+                | "mask-composite"
+                | "mask-image"
+                | "mask-origin"
+                | "mask-position"
+                | "mask-position-x"
+                | "mask-position-y"
+                | "mask-repeat"
+                | "mask-size"
+                | "order"
+                | "overflow-scrolling"
+                | "perspective"
+                | "perspective-origin"
+                | "print-color-adjust"
+                | "rtl-ordering"
+                | "ruby-position"
+                | "shape-image-threshold"
+                | "shape-margin"
+                | "shape-outside"
+                | "tap-highlight-color"
+                | "text-combine"
+                | "text-decorations-in-effect"
+                | "text-emphasis"
+                | "text-emphasis-color"
+                | "text-emphasis-position"
+                | "text-emphasis-style"
+                | "text-fill-color"
+                | "text-orientation"
+                | "text-security"
+                | "text-size-adjust"
+                | "text-stroke"
+                | "text-stroke-color"
+                | "text-stroke-width"
+                | "touch-callout"
+                | "transform"
+                | "transform-origin"
+                | "transform-style"
+                | "transition"
+                | "transition-delay"
+                | "transition-duration"
+                | "transition-property"
+                | "transition-timing-function"
+                | "user-drag"
+                | "user-modify"
+                | "user-select"
+                | "writing-mode"
+        );
+    }
+    if prop.starts_with('-') {
+        return false;
+    }
+    // Prefix families + exact CSS/SVG properties.
+    if prop.starts_with("margin-")
+        || prop.starts_with("padding-")
+        || prop.starts_with("border-")
+        || prop.starts_with("background-")
+        || prop.starts_with("font-")
+        || prop.starts_with("text-")
+        || prop.starts_with("grid-")
+        || prop.starts_with("flex-")
+        || prop.starts_with("align-")
+        || prop.starts_with("justify-")
+        || prop.starts_with("place-")
+        || prop.starts_with("inset-")
+        || prop.starts_with("overflow-")
+        || prop.starts_with("overscroll-")
+        || prop.starts_with("scroll-")
+        || prop.starts_with("animation-")
+        || prop.starts_with("transition-")
+        || prop.starts_with("transform-")
+        || prop.starts_with("outline-")
+        || prop.starts_with("column-")
+        || prop.starts_with("row-")
+        || prop.starts_with("corner-")
+        || prop.starts_with("rule-")
+        || prop.starts_with("break-")
+        || prop.starts_with("page-")
+        || prop.starts_with("list-style-")
+        || prop.starts_with("counter-")
+        || prop.starts_with("contain-")
+        || prop.starts_with("container-")
+        || prop.starts_with("mask-")
+        || prop.starts_with("offset-")
+        || prop.starts_with("position-")
+        || prop.starts_with("anchor-")
+        || prop.starts_with("view-transition-")
+        || prop.starts_with("view-timeline-")
+        || prop.starts_with("timeline-")
+        || prop.starts_with("scrollbar-")
+        || prop.starts_with("shape-")
+        || prop.starts_with("clip-")
+        || prop.starts_with("stroke-")
+        || prop.starts_with("fill-")
+        || prop.starts_with("marker-")
+        || prop.starts_with("flood-")
+        || prop.starts_with("stop-")
+        || prop.starts_with("color-")
+        || prop.starts_with("ruby-")
+        || prop.starts_with("math-")
+        || prop.starts_with("word-")
+        || prop.starts_with("white-space-")
+        || prop.starts_with("line-")
+        || prop.starts_with("hyphenate-")
+        || prop.starts_with("box-")
+        || prop.starts_with("object-")
+        || prop.starts_with("image-")
+        || prop.starts_with("caret-")
+        || prop.starts_with("perspective-")
+        || prop.starts_with("min-")
+        || prop.starts_with("max-")
+        || prop.starts_with("reading-")
+    {
+        return true;
+    }
+    matches!(
+        prop,
+        "accent-color"
+            | "alignment-baseline"
+            | "all"
+            | "animation"
+            | "appearance"
+            | "aspect-ratio"
+            | "backdrop-filter"
+            | "backface-visibility"
+            | "background"
+            | "baseline-shift"
+            | "bleed"
+            | "block-size"
+            | "border"
+            | "bottom"
+            | "caption-side"
+            | "clear"
+            | "clip"
+            | "color"
+            | "columns"
+            | "contain"
+            | "container"
+            | "content"
+            | "content-visibility"
+            | "cursor"
+            | "cx"
+            | "cy"
+            | "d"
+            | "direction"
+            | "display"
+            | "dominant-baseline"
+            | "empty-cells"
+            | "field-sizing"
+            | "fill"
+            | "filter"
+            | "flex"
+            | "float"
+            | "font"
+            | "forced-color-adjust"
+            | "gap"
+            | "grid"
+            | "hanging-punctuation"
+            | "height"
+            | "hyphens"
+            | "initial-letter"
+            | "inline-size"
+            | "inset"
+            | "interactivity"
+            | "isolation"
+            | "left"
+            | "letter-spacing"
+            | "lighting-color"
+            | "list-style"
+            | "margin"
+            | "marker"
+            | "marks"
+            | "mask"
+            | "mix-blend-mode"
+            | "offset"
+            | "opacity"
+            | "order"
+            | "orphans"
+            | "outline"
+            | "overflow"
+            | "overlay"
+            | "padding"
+            | "page"
+            | "paint-order"
+            | "perspective"
+            | "pointer-events"
+            | "position"
+            | "print-color-adjust"
+            | "quotes"
+            | "r"
+            | "resize"
+            | "right"
+            | "rotate"
+            | "row-gap"
+            | "rx"
+            | "ry"
+            | "scale"
+            | "size"
+            | "speak"
+            | "src"
+            | "stroke"
+            | "tab-size"
+            | "table-layout"
+            | "top"
+            | "touch-action"
+            | "transform"
+            | "transition"
+            | "translate"
+            | "unicode-bidi"
+            | "unicode-range"
+            | "user-select"
+            | "vector-effect"
+            | "vertical-align"
+            | "visibility"
+            | "white-space"
+            | "widows"
+            | "width"
+            | "will-change"
+            | "writing-mode"
+            | "x"
+            | "y"
+            | "z-index"
+            | "zoom"
+    )
+}
+
+/// Normalize comma spacing inside `clamp(...)`, `min(...)`, `max(...)` (`functional-values-comma.html`).
+pub(crate) fn canonicalize_math_fn_commas(trimmed: &str) -> String {
+    let low = trimmed.to_ascii_lowercase();
+    if !(low.contains("clamp(") || low.contains("min(") || low.contains("max(")) {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    let mut chars = trimmed.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut depth = 0i32;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            '(' => {
+                depth += 1;
+                out.push(c);
+            }
+            ')' => {
+                depth = (depth - 1).max(0);
+                out.push(c);
+            }
+            ',' if depth > 0 => {
+                while out.ends_with(' ') || out.ends_with('\t') {
+                    out.pop();
+                }
+                out.push_str(", ");
+                while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                    chars.next();
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Quote unquoted `url(...)` payloads (`cssom-fontfacerule.html`, `serialize-values.html`).
+pub(crate) fn canonicalize_url_tokens(trimmed: &str) -> String {
+    if !trimmed.to_ascii_lowercase().contains("url(") {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    let mut rest = trimmed;
+    while let Some(pos) = rest.to_ascii_lowercase().find("url(") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 4..];
+        let Some(close) = after.find(')') else {
+            out.push_str(&rest[pos..]);
+            return out;
+        };
+        let inner = after[..close].trim();
+        if (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2)
+            || (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+        {
+            let unq = &inner[1..inner.len() - 1];
+            out.push_str("url(\"");
+            out.push_str(&unq.replace('"', "\\\""));
+            out.push_str("\")");
+        } else {
+            out.push_str("url(\"");
+            out.push_str(&inner.replace('"', "\\\""));
+            out.push_str("\")");
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Canonicalize `font` shorthand specified value:
+/// - normalize `10px/1` -> `10px / 1` (`font-shorthand-serialization.html`)
+/// - omit redundant leading `normal` keywords before font-size (`style-font-shorthand.html`).
+pub(crate) fn canonicalize_font_shorthand(trimmed: &str) -> String {
+    if is_css_wide_keyword(trimmed) {
+        return trimmed.to_ascii_lowercase();
+    }
+    if contains_var_ci(trimmed) {
+        return trimmed.to_string();
+    }
+    // Split tokens preserving quoted font-family strings and normalizing `size/lh`.
+    let mut toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in trimmed.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            cur.push(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                toks.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    if toks.len() < 2 {
+        return trimmed.to_string();
+    }
+    // Find font-size token (first token containing a digit or size keyword) and
+    // drop redundant `normal` tokens preceding it.
+    let is_font_size_tok = |t: &str| -> bool {
+        let head = t.split('/').next().unwrap_or(t);
+        let hl = head.to_ascii_lowercase();
+        head.as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+            && !matches!(
+                hl.as_str(),
+                "100" | "200" | "300" | "400" | "500" | "600" | "700" | "800" | "900"
+            )
+            || matches!(
+                hl.as_str(),
+                "xx-small"
+                    | "x-small"
+                    | "small"
+                    | "medium"
+                    | "large"
+                    | "x-large"
+                    | "xx-large"
+                    | "xxx-large"
+                    | "smaller"
+                    | "larger"
+            )
+    };
+    let size_idx = toks.iter().position(|t| is_font_size_tok(t));
+    let mut out: Vec<String> = Vec::with_capacity(toks.len() + 2);
+    for (i, tok) in toks.into_iter().enumerate() {
+        if let Some(si) = size_idx {
+            if i < si && tok.eq_ignore_ascii_case("normal") {
+                continue;
+            }
+            if i == si && tok.contains('/') && !tok.starts_with('/') && !tok.ends_with('/') {
+                if let Some((sz, lh)) = tok.split_once('/') {
+                    out.push(sz.to_string());
+                    out.push("/".to_string());
+                    out.push(lh.to_string());
+                    continue;
+                }
+            }
+        }
+        out.push(tok);
+    }
+    out.join(" ")
+}
+
+/// Extract `(bg_pos_x, bg_pos_y)` from a `background` shorthand value if it
+/// contains a `<position>` component (`style-background-position-longhands.html`).
+pub(crate) fn extract_bg_shorthand_position(raw: &str) -> Option<(String, String)> {
+    if contains_var_ci(raw) || is_css_wide_keyword(raw) {
+        return None;
+    }
+    // Single-layer extraction: scan top-level tokens, taking length/pct/edge tokens
+    // before any `/` (the part after `/` is background-size).
+    let mut toks = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in raw.chars() {
+        match ch {
+            '(' | '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' => {
+                depth = (depth - 1).max(0);
+                cur.push(ch);
+            }
+            '/' if depth == 0 => {
+                if !cur.is_empty() {
+                    toks.push(std::mem::take(&mut cur));
+                }
+                toks.push("/".to_string());
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    toks.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    let mut pos_toks: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let tl = toks[i].to_ascii_lowercase();
+        if tl == "/" {
+            break;
+        }
+        let is_pos_kw = matches!(tl.as_str(), "left" | "right" | "top" | "bottom" | "center");
+        let is_len_pct = tl.ends_with('%')
+            || tl.ends_with("px")
+            || tl.ends_with("em")
+            || tl.ends_with("rem")
+            || tl == "0";
+        if is_pos_kw || is_len_pct {
+            pos_toks.push(toks[i].clone());
+        } else if !pos_toks.is_empty() {
+            break;
+        }
+        i += 1;
+    }
+    if pos_toks.is_empty() {
+        return None;
+    }
+    let joined = pos_toks.join(" ");
+    super::super::css_rules_keyframes_d1m::split_bg_position_xy(&joined)
+}
+
+/// Pure-Rust parse-time `var(...)` syntax validation (CSS Variables 1/2 + CSS Values 5).
+pub(crate) fn is_valid_var_syntax(value: &str) -> bool {
+    fn find_var_ci(s: &str) -> Option<usize> {
+        let bytes = s.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
+                let prev_ident = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'-'
+                        || bytes[i - 1] == b'_'
+                        || bytes[i - 1] >= 0x80);
+                if !prev_ident {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+    fn unwrap_braced(raw: &str) -> Result<&str, ()> {
+        let t = raw.trim();
+        let b = t.as_bytes();
+        let (mut dp, mut db, mut dc) = (0usize, 0usize, 0usize);
+        let mut quote: Option<u8> = None;
+        let mut top_brace: Option<(usize, usize)> = None;
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if let Some(q) = quote {
+                if c == b'\\' && i + 1 < b.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'(' => dp += 1,
+                b')' => dp = dp.saturating_sub(1),
+                b'[' => db += 1,
+                b']' => db = db.saturating_sub(1),
+                b'{' => {
+                    if dp == 0 && db == 0 && dc == 0 {
+                        if top_brace.is_some() {
+                            return Err(());
+                        }
+                        top_brace = Some((i, usize::MAX));
+                    }
+                    dc += 1;
+                }
+                b'}' => {
+                    if dc == 0 {
+                        return Err(());
+                    }
+                    dc -= 1;
+                    if dp == 0 && db == 0 && dc == 0 {
+                        if let Some((_, ref mut end)) = top_brace {
+                            *end = i;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if let Some((s, e)) = top_brace {
+            if s == 0 && e + 1 == b.len() {
+                Ok(&t[1..e])
+            } else {
+                Err(())
+            }
+        } else {
+            Ok(raw)
+        }
+    }
+    fn check(s: &str, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let mut rest = s;
+        while let Some(start) = find_var_ci(rest) {
+            let bytes = rest.as_bytes();
+            let mut stack = vec![b'('];
+            let mut quote: Option<u8> = None;
+            let mut comma_idx = None;
+            let mut end = None;
+            let mut i = start + 4;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'(' | b'[' | b'{' => stack.push(b),
+                    b')' => {
+                        if stack.last() != Some(&b'(') {
+                            return false;
+                        }
+                        stack.pop();
+                        if stack.is_empty() {
+                            end = Some(i);
+                            break;
+                        }
+                    }
+                    b']' => {
+                        if stack.last() != Some(&b'[') {
+                            return false;
+                        }
+                        stack.pop();
+                    }
+                    b'}' => {
+                        if stack.last() != Some(&b'{') {
+                            return false;
+                        }
+                        stack.pop();
+                    }
+                    b',' if stack.len() == 1 && comma_idx.is_none() => comma_idx = Some(i),
+                    b';' | b'!' if stack.len() == 1 => return false,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let (inner_end, next_off) = match end {
+                Some(p) => (p, p + 1),
+                None => {
+                    if stack.iter().any(|&d| d == b'[' || d == b'{') {
+                        return false;
+                    }
+                    (bytes.len(), bytes.len())
+                }
+            };
+            let (name_raw, fb_raw) = match comma_idx {
+                Some(ci) => (&rest[start + 4..ci], Some(&rest[ci + 1..inner_end])),
+                None => (&rest[start + 4..inner_end], None),
+            };
+            let Ok(unwrapped) = unwrap_braced(name_raw) else {
+                return false;
+            };
+            let name_trim = unwrapped.trim();
+            if name_trim.is_empty() {
+                return false;
+            }
+            if find_var_ci(name_trim).is_some() && !check(name_trim, depth + 1) {
+                return false;
+            }
+            if let Some(fb) = fb_raw {
+                if find_var_ci(fb).is_some() && !check(fb, depth + 1) {
+                    return false;
+                }
+            }
+            rest = &rest[next_off..];
+        }
+        true
+    }
+    check(value, 0)
+}
+
+fn fmt_color_num(x: f64) -> String {
+    let x = if x.abs() < 1e-9 { 0.0 } else { x };
+    let s = format!("{x:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn canonicalize_oklch(raw: &str) -> Option<String> {
+    let low = raw.trim().to_ascii_lowercase();
+    let inner = low.strip_prefix("oklch(")?.strip_suffix(')')?.trim();
+    let (ch_part, alpha_part) = match inner.split_once('/') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (inner, None),
+    };
+    let toks: Vec<&str> = ch_part.split_whitespace().collect();
+    if toks.len() != 3 {
+        return None;
+    }
+    let parse_chan = |tok: &str, pct_scale: f64| -> Option<String> {
+        if tok == "none" {
+            return Some("none".to_string());
+        }
+        if let Some(p) = tok.strip_suffix('%') {
+            let n: f64 = p.parse().ok()?;
+            Some(fmt_color_num(n / 100.0 * pct_scale))
+        } else {
+            let n: f64 = tok.parse().ok()?;
+            Some(fmt_color_num(n))
+        }
+    };
+    let l = parse_chan(toks[0], 1.0)?;
+    let c = parse_chan(toks[1], 0.4)?;
+    let h = if toks[2] == "none" {
+        "none".to_string()
+    } else if let Some(deg) = toks[2].strip_suffix("deg") {
+        fmt_color_num(deg.parse::<f64>().ok()?)
+    } else if let Some(turn) = toks[2].strip_suffix("turn") {
+        fmt_color_num(turn.parse::<f64>().ok()? * 360.0)
+    } else if let Some(rad) = toks[2].strip_suffix("rad") {
+        fmt_color_num(rad.parse::<f64>().ok()? * (180.0 / std::f64::consts::PI))
+    } else if let Some(grad) = toks[2].strip_suffix("grad") {
+        fmt_color_num(grad.parse::<f64>().ok()? * 0.9)
+    } else {
+        fmt_color_num(toks[2].parse::<f64>().ok()?)
+    };
+    if let Some(a_raw) = alpha_part {
+        let a = if a_raw == "none" {
+            return Some(format!("oklch({l} {c} {h} / none)"));
+        } else if let Some(p) = a_raw.strip_suffix('%') {
+            (p.parse::<f64>().ok()? / 100.0).clamp(0.0, 1.0)
+        } else {
+            a_raw.parse::<f64>().ok()?.clamp(0.0, 1.0)
+        };
+        if (a - 1.0).abs() < 1e-6 {
+            Some(format!("oklch({l} {c} {h})"))
+        } else {
+            Some(format!("oklch({l} {c} {h} / {})", fmt_color_num(a)))
+        }
+    } else {
+        Some(format!("oklch({l} {c} {h})"))
+    }
+}
+
+/// CSSOM specified-value canonicalization for `<color>` properties.
+pub(crate) fn canonicalize_specified_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "inherit"
+            | "initial"
+            | "unset"
+            | "revert"
+            | "revert-layer"
+            | "currentcolor"
+            | "transparent"
+            | "canvas"
+            | "canvastext"
+            | "linktext"
+            | "visitedtext"
+            | "activetext"
+            | "buttonface"
+            | "buttontext"
+            | "buttonborder"
+            | "field"
+            | "fieldtext"
+            | "highlight"
+            | "highlighttext"
+            | "mark"
+            | "marktext"
+            | "graytext"
+            | "accentcolor"
+            | "accentcolortext"
+            | "selecteditem"
+            | "selecteditemtext"
+    ) {
+        return Some(low);
+    }
+    if contains_var_ci(trimmed) {
+        return is_valid_var_syntax(trimmed).then(|| trimmed.to_string());
+    }
+    // Named CSS colors serialize as lowercase keywords in specified values.
+    if low.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return super::super::computed_style_norm_d1q::css_computed_color(&low).map(|_| low);
+    }
+    // Reject mixed % and numbers in legacy comma-separated rgb()/rgba().
+    if let Some(rest) = low
+        .strip_prefix("rgb(")
+        .or_else(|| low.strip_prefix("rgba("))
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        if rest.contains(',') {
+            if rest.contains('/') {
+                return None;
+            }
+            let toks: Vec<&str> = rest
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if toks.len() != 3 && toks.len() != 4 {
+                return None;
+            }
+            let pct_count = toks[..3].iter().filter(|t| t.ends_with('%')).count();
+            if pct_count != 0 && pct_count != 3 {
+                return None;
+            }
+        }
+    }
+    if let Some(c) = super::super::computed_style_norm_d1q::css_computed_color(trimmed) {
+        return Some(c);
+    }
+    if low.starts_with("oklch(") {
+        return canonicalize_oklch(trimmed);
+    }
+    if low.starts_with("lab(")
+        || low.starts_with("oklab(")
+        || low.starts_with("lch(")
+        || low.starts_with("color(")
+        || low.starts_with("color-mix(")
+        || low.starts_with("light-dark(")
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Validate and serialize a CSS Paged Media 3 `<page-selector-list>` for
+/// `CSSPageRule.selectorText` (`cssom-pagerule.html`).
+pub(crate) fn validate_page_selector_list(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split(',') {
+        let s = seg.trim();
+        if s.is_empty() || s.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        let mut iter = s.split(':');
+        let ident = iter.next().unwrap_or("");
+        let mut out = String::new();
+        if !ident.is_empty() {
+            if ident.eq_ignore_ascii_case("auto") {
+                return None;
+            }
+            let first = ident.chars().next()?;
+            if !(first.is_ascii_alphabetic()
+                || first == '_'
+                || first == '-'
+                || first as u32 >= 0x80)
+            {
+                return None;
+            }
+            if !ident
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c as u32 >= 0x80)
+            {
+                return None;
+            }
+            out.push_str(ident);
+        }
+        let mut had_pseudo = false;
+        for pseudo in iter {
+            let pl = pseudo.to_ascii_lowercase();
+            if !matches!(pl.as_str(), "left" | "right" | "first" | "blank") {
+                return None;
+            }
+            had_pseudo = true;
+            out.push(':');
+            out.push_str(&pl);
+        }
+        if ident.is_empty() && !had_pseudo {
+            return None;
+        }
+        parts.push(out);
+    }
+    Some(parts.join(", "))
+}
+
+/// Unescape CSS backslash escapes in an identifier or string (`at-property-cssom.html`).
+pub(crate) fn unescape_css_token(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(&next) = chars.peek() else {
+            out.push('\u{FFFD}');
+            break;
+        };
+        if next.is_ascii_hexdigit() {
+            let mut hex = String::with_capacity(6);
+            for _ in 0..6 {
+                if let Some(&h) = chars.peek() {
+                    if h.is_ascii_hexdigit() {
+                        hex.push(h);
+                        chars.next();
+                        continue;
+                    }
+                }
+                break;
+            }
+            // CSS Syntax 3: consume one optional trailing whitespace after hex escape.
+            if matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r' | '\x0C')) {
+                let ws = chars.next();
+                if ws == Some('\r') && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            let cp = u32::from_str_radix(&hex, 16).unwrap_or(0xFFFD);
+            let ch = if cp == 0 || cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                '\u{FFFD}'
+            } else {
+                char::from_u32(cp).unwrap_or('\u{FFFD}')
+            };
+            out.push(ch);
+        } else {
+            out.push(chars.next().unwrap());
+        }
+    }
+    out
+}
+
+/// Serialize a CSS identifier (custom property name) per CSSOM §2.1 (`--tab\9 tab`).
+pub(crate) fn serialize_css_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let code = c as u32;
+        if code == 0 {
+            out.push('\u{FFFD}');
+        } else if (0x01..=0x1F).contains(&code) || code == 0x7F {
+            out.push_str(&format!("\\{code:x} "));
+        } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || code >= 0x80 {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Escape a string for CSSOM string serialization (`"..."`), escaping `\` and `"`.
+pub(crate) fn serialize_css_string_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let code = c as u32;
+        if code == 0 {
+            out.push('\u{FFFD}');
+        } else if (0x01..=0x1F).contains(&code) || code == 0x7F {
+            out.push_str(&format!("\\{code:x} "));
+        } else if c == '\\' || c == '"' {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Extract the unquoted/unescaped `syntax` descriptor of an `@property` rule
+/// (defaulting to `"*"` if absent or not a quoted CSS string).
+pub(crate) fn extract_property_syntax(raw: &str) -> String {
+    let t = raw.trim();
+    t.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .map(unescape_css_token)
+        .unwrap_or_else(|| "*".to_string())
+}
+
+/// Canonical CSSOM serialization of a `CSSPropertyRule`.
+pub(crate) fn format_at_property_rule(
+    raw_prelude: &str,
+    raw_syntax: &str,
+    raw_inherits: &str,
+    raw_initial: &str,
+) -> String {
+    let name = unescape_css_token(raw_prelude.trim());
+    let syn = extract_property_syntax(raw_syntax);
+    let inh = !raw_inherits.trim().eq_ignore_ascii_case("false");
+    let ser_name = serialize_css_ident(&name);
+    let ser_syn = serialize_css_string_inner(&syn);
+    let init = raw_initial.trim();
+    if init.is_empty() {
+        format!("@property {ser_name} {{ syntax: \"{ser_syn}\"; inherits: {inh}; }}")
+    } else {
+        format!(
+            "@property {ser_name} {{ syntax: \"{ser_syn}\"; inherits: {inh}; initial-value: {init}; }}"
+        )
+    }
+}
+
+pub(crate) fn make_rule_decl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    text: &str,
+    parent_rule: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let null_v = v8::null(scope);
+    let raw = call_global(scope, global, "__diting_newCssDecl", &[null_v.into()])?;
+    let raw_obj = Local::<v8::Object>::try_from(raw).ok()?;
+    if let Some(cname) = get_prop(scope, parent_rule, "constructor")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|c| get_prop(scope, c, "name"))
+        .map(|v| v.to_rust_string_lossy(scope))
+    {
+        let rk = match cname.as_str() {
+            "CSSStyleRule" => {
+                let is_constructed = get_prop(scope, parent_rule, "parentStyleSheet")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|s| get_prop(scope, s, "_constructed"))
+                    .is_some_and(|v| v.boolean_value(scope));
+                if is_constructed {
+                    "style"
+                } else {
+                    "style-ext"
+                }
+            }
+            "CSSPageRule" => "page",
+            "CSSKeyframeRule" => "keyframe",
+            "CSSFontFaceRule" => "font-face",
+            "CSSPropertyRule" => "property",
+            "CSSCounterStyleRule" => "counter-style",
+            "CSSFontPaletteValuesRule" => "font-palette-values",
+            _ => "",
+        };
+        if !rk.is_empty() {
+            let rkv = v8_str(scope, rk);
+            super::super::dom_shims_d1c::install_hidden_val(
+                scope,
+                raw_obj,
+                "_ruleKind",
+                rkv.into(),
+            );
+            if rk == "font-face" {
+                let tag = v8::Symbol::get_to_string_tag(scope);
+                let tv = v8_str(scope, "CSSFontFaceDescriptors");
+                let mut td = v8::PropertyDescriptor::new_from_value_writable(tv.into(), false);
+                td.set_enumerable(false);
+                td.set_configurable(true);
+                let _ = raw_obj.define_property(scope, tag.into(), &td);
+            }
+        }
+    }
+    let proxied = call_global(scope, global, "_styleProxy", &[raw])?;
+    let obj = Local::<v8::Object>::try_from(proxied).ok()?;
+    let tv = v8_str(scope, text);
+    set_prop(scope, obj, "cssText", tv.into());
+    // Install `_parentRule` AFTER populating initial `cssText` so parsing a
+    // stylesheet's rules does not mark the parent sheet as `_cssomEdited`.
+    super::super::dom_shims_d1c::install_hidden_val(
+        scope,
+        raw_obj,
+        "_parentRule",
+        parent_rule.into(),
+    );
+    Some(obj)
+}
+
+pub(crate) fn serialize_at_property_rule_v8(
+    scope: &mut v8::PinScope<'_, '_>,
+    d: Local<'_, v8::Object>,
+) -> String {
+    let prelude = get_prop(scope, d, "prelude")
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let st_o = get_prop(scope, d, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let gp = |scope: &mut v8::PinScope<'_, '_>, k: &str| -> String {
+        st_o.and_then(|st| {
+            let kv = v8_str(scope, k);
+            call_method(scope, st, "getPropertyValue", &[kv.into()])
+        })
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+    };
+    let (s, inh, init) = (
+        gp(scope, "syntax"),
+        gp(scope, "inherits"),
+        gp(scope, "initial-value"),
+    );
+    format_at_property_rule(&prelude, &s, &inh, &init)
+}

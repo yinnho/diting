@@ -1032,39 +1032,6 @@ fn cs_prop(scope: &mut v8::PinScope<'_, '_>, cs: Local<'_, v8::Object>, prop: &s
         .unwrap_or_default()
 }
 
-fn establishes_fixed_cb(scope: &mut v8::PinScope<'_, '_>, cs: Local<'_, v8::Object>) -> bool {
-    let tf = cs_prop(scope, cs, "transform");
-    if !tf.is_empty() && tf != "none" {
-        return true;
-    }
-    let persp = cs_prop(scope, cs, "perspective");
-    if !persp.is_empty() && persp != "none" {
-        return true;
-    }
-    let filt = cs_prop(scope, cs, "filter");
-    if !filt.is_empty() && filt != "none" {
-        return true;
-    }
-    let bf = cs_prop(scope, cs, "backdrop-filter");
-    if !bf.is_empty() && bf != "none" {
-        return true;
-    }
-    let contain = cs_prop(scope, cs, "contain");
-    if contain
-        .split_whitespace()
-        .any(|t| matches!(t, "paint" | "layout" | "strict" | "content"))
-    {
-        return true;
-    }
-    let wc = cs_prop(scope, cs, "will-change");
-    wc.split(|c: char| c == ',' || c.is_whitespace()).any(|t| {
-        matches!(
-            t,
-            "transform" | "perspective" | "filter" | "backdrop-filter"
-        )
-    })
-}
-
 fn flat_parent_elem<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     node: Local<'_, v8::Object>,
@@ -1083,13 +1050,6 @@ fn flat_parent_elem<'s>(
         })
 }
 
-/// CSSOM View §7 `HTMLElement.prototype.offsetParent`:
-/// - Returns `null` for disconnected, `display: none` (self or ancestor),
-///   the document root (`document.documentElement`), and `<body>` elements
-///   (non-root `<html>` elements compute their `offsetParent` normally).
-/// - For `position: fixed`, returns the nearest ancestor establishing a fixed
-///   containing block (`transform`/`perspective`/`filter`/`backdrop-filter`/
-///   `contain: paint|layout|strict|content`), or `null` if viewport-fixed.
 fn offset_parent_native<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -1155,7 +1115,9 @@ fn offset_parent_native<'s>(
             .map(|cs| cs_prop(scope, cs, "display"))
             .unwrap_or_default();
         if disp != "contents" {
-            let is_fixed_cb = cs_opt.is_some_and(|cs| establishes_fixed_cb(scope, cs));
+            let is_fixed_cb = super::domcore_elem_scroll_d2::promises::establishes_fixed_cb_full(
+                scope, global, anc, cs_opt,
+            );
             if el_is_fixed {
                 if is_fixed_cb {
                     return Some(anc);

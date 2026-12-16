@@ -333,18 +333,17 @@ fn build(syntax: &str, inherits: bool, initial: Option<&str>) -> Option<RegProp>
     let raw_initial = initial.map(|s| s.trim().to_string());
     let mut computed_initial = raw_initial.clone();
     let mut has_vp_unit = false;
-    // Guard form can't host the `?` (and edition 2021 has no let-chains to
-    // collapse the nesting); the universal-`*` arm must not return None.
     if let Some(a) = &alts {
-        let iv = raw_initial.as_deref()?;
-        if !initial_ok(a, iv) {
-            return None;
-        }
-        has_vp_unit = contains_unit_in(iv, VIEWPORT_LEN);
-        if let Some(norm) =
-            super::props_compute::compute_registered_value(a, iv, &super::FontCtx::default())
-        {
-            computed_initial = Some(norm);
+        if let Some(iv) = raw_initial.as_deref() {
+            if !initial_ok(a, iv) {
+                return None;
+            }
+            has_vp_unit = contains_unit_in(iv, VIEWPORT_LEN);
+            if let Some(norm) =
+                super::props_compute::compute_registered_value(a, iv, &super::FontCtx::default())
+            {
+                computed_initial = Some(norm);
+            }
         }
     }
     Some(RegProp {
@@ -423,32 +422,45 @@ pub(crate) fn reset_for_parse() {
     });
 }
 
-/// `@property --name { syntax; inherits; initial-value }`. An invalid rule is
-/// ignored whole (as in Chrome).
+/// `@property --name { syntax; inherits; initial-value }`.
+/// Per CSS Properties & Values 1 (2025): `syntax` defaults to `"*"`,
+/// `inherits` defaults to `true`, and `initial-value` is optional for any
+/// syntax (defaulting to guaranteed-invalid). `CSS.registerProperty` always
+/// takes precedence over `@property`.
 pub(crate) fn define_from_rule(prelude: &str, inner: &str) {
     let name = prelude.trim();
     if !name.starts_with("--") || name.len() < 3 {
         return;
     }
-    let (mut syntax, mut inherits, mut initial) = (None, None, None);
+    if JS.with(|j| j.borrow().contains_key(name)) {
+        return;
+    }
+    let mut syntax = "*".to_string();
+    let mut inherits = true;
+    let mut initial = None;
     for (k, v) in super::split_declarations(inner) {
         let v = v.trim();
         match k.as_str() {
-            "syntax" => syntax = Some(v.trim_matches(['"', '\'']).to_string()),
-            "inherits" => {
-                inherits = match v.to_ascii_lowercase().as_str() {
-                    "true" => Some(true),
-                    "false" => Some(false),
-                    _ => None,
+            "syntax" => {
+                if let Some(unq) = v
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                {
+                    if parse_syntax(unq).is_some() {
+                        syntax = unq.to_string();
+                    }
                 }
             }
+            "inherits" => match v.to_ascii_lowercase().as_str() {
+                "true" => inherits = true,
+                "false" => inherits = false,
+                _ => {}
+            },
             "initial-value" => initial = Some(v.to_string()),
             _ => {}
         }
     }
-    let (Some(syntax), Some(inherits)) = (syntax, inherits) else {
-        return;
-    };
     if let Some(p) = build(&syntax, inherits, initial.as_deref()) {
         insert(name, p);
     }
@@ -492,6 +504,11 @@ pub(crate) fn is_non_inherited(name: &str) -> bool {
     ACTIVE.with(|r| r.borrow().map.get(name).is_some_and(|p| !p.inherits))
 }
 
+/// True when `name` is registered with the universal syntax (`*`).
+pub(crate) fn is_universal_registered(name: &str) -> bool {
+    ACTIVE.with(|r| r.borrow().map.get(name).is_some_and(|p| p.alts.is_none()))
+}
+
 /// Validate and normalize a substituted custom property value against a
 /// registered non-`*` syntax.
 /// - `None`: property is unregistered or universal `*` (keep raw value).
@@ -530,7 +547,7 @@ pub(crate) fn lookup_with_fonts(
     fonts: &super::FontCtx,
 ) -> Option<String> {
     if let Some(v) = custom.get(name) {
-        return Some(v.clone());
+        return (!v.is_empty()).then(|| v.clone());
     }
     ACTIVE.with(|r| {
         r.borrow()

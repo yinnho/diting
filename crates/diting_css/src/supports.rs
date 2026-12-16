@@ -218,7 +218,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
                 .split_whitespace()
                 .all(|s| matches!(s, "left" | "top" | "center" | "right" | "bottom") || part(s))
         }
-        "z-index" => value == "auto" || value.parse::<i32>().is_ok(),
+        "z-index" => value == "auto" || crate::apply_layout::parse_clamped_css_i32(value).is_some(),
         "float" => matches!(value, "left" | "right" | "none"),
         "clear" => matches!(
             value,

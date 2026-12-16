@@ -283,7 +283,11 @@ fn css_top_level_tokens(v: &str) -> Option<Vec<String>> {
         }
     }
     if depth != 0 {
-        return None;
+        // CSS Syntax 3 §5.4.8: EOF auto-closes unclosed `var(...)` calls.
+        let low = v.to_ascii_lowercase();
+        if !low.contains("var(") {
+            return None;
+        }
     }
     if !cur.is_empty() {
         out.push(cur);
@@ -345,6 +349,9 @@ fn css_length_value_ok(v: &str, allow_negative: bool) -> bool {
     let num =
         RE_NUM.get_or_init(|| Regex::new(r"(?i)^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$").unwrap());
     let fn_re = RE_FN.get_or_init(|| Regex::new(r"^[a-zA-Z-]+\(.*\)$").unwrap());
+    if v.to_ascii_lowercase().contains("var(") {
+        return super::css_decl_d1h::helpers::is_valid_var_syntax(v);
+    }
     let Some(toks) = css_top_level_tokens(v) else {
         return false;
     };
@@ -458,6 +465,63 @@ fn sp_in_proto(
         .unwrap_or(false)
 }
 
+fn sp_is_css_idl_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    t: Local<v8::Object>,
+    p: Local<v8::Value>,
+    ps: &str,
+) -> Option<String> {
+    if ps == "cssFloat" {
+        return Some("float".to_string());
+    }
+    let psk = v8::String::new(scope, "_CSS_PROP_SET").unwrap();
+    if let Some(pset) = global
+        .get(scope, psk.into())
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        if pset.has(scope, p) == Some(true) {
+            return Some(ps.to_string());
+        }
+    }
+    // CSSOM dashed attributes (e.g. `style['font-size']`) and `-webkit-*` camelCase.
+    if ps.contains('-')
+        && !ps.starts_with("--")
+        && ps == ps.to_ascii_lowercase()
+        && super::css_decl_d1h::helpers::is_known_css_property(ps, None)
+    {
+        return Some(ps.to_string());
+    }
+    let starts_lower = ps.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
+    if starts_lower || ps.starts_with("Webkit") {
+        let rk = get_prop_str(scope, t, "_ruleKind");
+        let kebab = if ps.starts_with("Webkit") {
+            format!(
+                "-{}",
+                camel_to_kebab(&ps[..1].to_ascii_lowercase()).trim_start_matches('-')
+            ) + &camel_to_kebab(&ps[1..])
+        } else {
+            camel_to_kebab(ps)
+        };
+        if super::css_decl_d1h::helpers::is_known_css_property(&kebab, rk.as_deref()) {
+            return Some(kebab);
+        }
+    }
+    None
+}
+
+fn get_prop_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<v8::Object>,
+    name: &str,
+) -> Option<String> {
+    let k = v8::String::new(scope, name)?;
+    obj.get(scope, k.into())
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+}
+
 unsafe extern "C" fn cb_sp_get(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -498,12 +562,18 @@ unsafe extern "C" fn cb_sp_get(info: *const FunctionCallbackInfo) {
         }
         return;
     }
+    let global = scope.get_current_context().global(scope);
+    let Some(css_key) = sp_is_css_idl_attr(scope, global, t, p, &ps) else {
+        rv.set(v8::undefined(scope).into());
+        return;
+    };
     let gk = v8::String::new(scope, "getPropertyValue").unwrap();
     if let Some(gf) = t
         .get(scope, gk.into())
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
-        if let Some(v) = gf.call(scope, t.into(), &[p]) {
+        let ckv = v8::String::new(scope, &css_key).unwrap();
+        if let Some(v) = gf.call(scope, t.into(), &[ckv.into()]) {
             rv.set(v);
         }
     }
@@ -559,12 +629,19 @@ unsafe extern "C" fn cb_sp_set(info: *const FunctionCallbackInfo) {
         rv.set(v8::Boolean::new(scope, true).into());
         return;
     }
+    let global = scope.get_current_context().global(scope);
+    let Some(css_key) = sp_is_css_idl_attr(scope, global, t, p, &ps) else {
+        let _ = t.set(scope, p, v);
+        rv.set(v8::Boolean::new(scope, true).into());
+        return;
+    };
     let spk = v8::String::new(scope, "setProperty").unwrap();
     if let Some(sf) = t
         .get(scope, spk.into())
         .and_then(|x| Local::<v8::Function>::try_from(x).ok())
     {
-        let _ = sf.call(scope, t.into(), &[p, v]);
+        let ckv = v8::String::new(scope, &css_key).unwrap();
+        let _ = sf.call(scope, t.into(), &[ckv.into(), v]);
     }
     rv.set(v8::Boolean::new(scope, true).into());
 }

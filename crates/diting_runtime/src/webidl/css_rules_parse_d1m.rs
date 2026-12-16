@@ -270,6 +270,42 @@ pub(crate) fn norm_selector(s: &str) -> String {
         .join(", ")
 }
 
+/// True if `s` contains a CSS namespace prefix `<ident>|` (excluding `|=`, `*|`,
+/// and bare `|`) outside string literals. Used to preserve `@namespace`-prefixed
+/// selectors whose prefix table lives on the owning stylesheet.
+pub(crate) fn has_named_ns_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'|'
+            && i > 0
+            && bytes.get(i + 1) != Some(&b'=')
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'-')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn is_valid_selector_text(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() {

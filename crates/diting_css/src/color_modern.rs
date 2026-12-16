@@ -188,6 +188,10 @@ const NAMED: &[(&str, u32)] = &[
     ("yellowgreen", 0x9acd32),
 ];
 
+pub(super) fn is_named_color(low: &str) -> bool {
+    NAMED.binary_search_by_key(&low, |&(n, _)| n).is_ok()
+}
+
 // ---------------------------------------------------------------------------
 // Colour-space maths
 // ---------------------------------------------------------------------------
@@ -834,6 +838,17 @@ fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col>
         if chs.len() != 3 {
             return None;
         }
+        // CSS Color 4 §5.1: legacy comma-separated rgb()/rgba() forbids mixing
+        // percentages and bare numbers, and forbids `/`.
+        if matches!(name, "rgb" | "rgba") && args.contains(',') {
+            if slash.is_some() {
+                return None;
+            }
+            let pct_count = chs.iter().filter(|t| t.ends_with('%')).count();
+            if pct_count != 0 && pct_count != 3 {
+                return None;
+            }
+        }
         let mut c = [0.0f32; 3];
         for i in 0..3 {
             let is_hue = hue_idx == Some(i);
@@ -1097,6 +1112,17 @@ fn parse_col_depth(v: &str, ld: bool, depth: usize) -> Option<Col> {
             space: Space::Srgb,
             c: [c(16), c(8), c(0)],
             a: 1.0,
+        });
+    }
+    if let Some(sc) = super::color::parse_system_color(&lower) {
+        return Some(Col {
+            space: Space::Srgb,
+            c: [
+                sc.0 as f32 / 255.0,
+                sc.1 as f32 / 255.0,
+                sc.2 as f32 / 255.0,
+            ],
+            a: sc.3 as f32 / 255.0,
         });
     }
     super::color::parse_hex_color(&lower).map(|Color(r, g, b, a)| Col {

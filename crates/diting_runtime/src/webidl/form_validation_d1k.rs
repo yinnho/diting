@@ -409,36 +409,49 @@ pub(super) fn radio_group_members<'s>(
     let Some(root) = root else {
         return vec![el];
     };
-    if root.strict_equals(el.into()) {
-        return vec![el];
+    let mut out = Vec::new();
+    let matches_group = |sc: &mut v8::PinScope<'_, '_>, r: Local<'_, v8::Object>| -> bool {
+        let is_input = get_prop(sc, r, "tagName")
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(sc).eq_ignore_ascii_case("INPUT"));
+        if !is_input {
+            return false;
+        }
+        let is_radio =
+            elem_attr(sc, r, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"));
+        if !is_radio || elem_attr(sc, r, "name").as_deref() != Some(name.as_str()) {
+            return false;
+        }
+        let rf = get_prop(sc, r, "form");
+        match (form, rf) {
+            (Some(a), Some(b)) => a.strict_equals(b),
+            (None, None) => true,
+            _ => false,
+        }
+    };
+    if matches_group(scope, root) {
+        out.push(root);
     }
     let sel = v8_str(scope, "input[type=radio]");
-    let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()])
+    if let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return vec![el];
-    };
-    let len = get_prop(scope, list, "length")
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    let mut out = Vec::new();
-    for i in 0..len {
-        if let Some(r) = list
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if elem_attr(scope, r, "name").as_deref() == Some(name.as_str()) {
-                let rf = get_prop(scope, r, "form");
-                let same_form = match (form, rf) {
-                    (Some(a), Some(b)) => a.strict_equals(b),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if same_form {
+    {
+        let len = get_prop(scope, list, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            if let Some(r) = list
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                if matches_group(scope, r) {
                     out.push(r);
                 }
             }
         }
+    }
+    if out.is_empty() {
+        out.push(el);
     }
     out
 }

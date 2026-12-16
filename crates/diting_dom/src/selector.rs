@@ -175,6 +175,14 @@ pub enum PseudoClass {
     Modal,
     /// Internal rewrite target for `:host:has(...)` shadow-tree relative selectors.
     HostHas(String),
+    /// CSS Selectors 5 `:heading` (`None`) and `:heading(<integer>#)` (`Some(levels)`).
+    Heading(Option<Vec<i32>>),
+    /// CSS Selectors 4 §14.3.6 / HTML §4.15.3 `:in-range` / `:out-of-range`.
+    InRange,
+    OutOfRange,
+    /// CSS Selectors 4 / Fullscreen API `:fullscreen` & `:picture-in-picture`.
+    Fullscreen,
+    PictureInPicture,
 }
 
 impl parser::NonTSPseudoClass for PseudoClass {
@@ -248,6 +256,21 @@ impl ToCss for PseudoClass {
                 dest.write_str(raw)?;
                 dest.write_str(")")
             }
+            PseudoClass::Heading(None) => dest.write_str(":heading"),
+            PseudoClass::Heading(Some(levels)) => {
+                dest.write_str(":heading(")?;
+                for (i, lvl) in levels.iter().enumerate() {
+                    if i > 0 {
+                        dest.write_str(", ")?;
+                    }
+                    write!(dest, "{lvl}")?;
+                }
+                dest.write_str(")")
+            }
+            PseudoClass::InRange => dest.write_str(":in-range"),
+            PseudoClass::OutOfRange => dest.write_str(":out-of-range"),
+            PseudoClass::Fullscreen => dest.write_str(":fullscreen"),
+            PseudoClass::PictureInPicture => dest.write_str(":picture-in-picture"),
         }
     }
 }
@@ -324,7 +347,7 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             "disabled" => Ok(PseudoClass::Disabled),
             "checked" => Ok(PseudoClass::Checked),
             "indeterminate" => Ok(PseudoClass::Indeterminate),
-            "link" | "any-link" => Ok(PseudoClass::Link),
+            "link" | "any-link" | "-webkit-any-link" => Ok(PseudoClass::Link),
             "visited" => Ok(PseudoClass::Visited),
             "root" => Ok(PseudoClass::Root),
             "read-only" => Ok(PseudoClass::ReadOnly),
@@ -346,6 +369,11 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             "user-invalid" => Ok(PseudoClass::UserInvalid),
             "autofill" | "-webkit-autofill" => Ok(PseudoClass::Autofill),
             "modal" => Ok(PseudoClass::Modal),
+            "heading" => Ok(PseudoClass::Heading(None)),
+            "in-range" => Ok(PseudoClass::InRange),
+            "out-of-range" => Ok(PseudoClass::OutOfRange),
+            "fullscreen" => Ok(PseudoClass::Fullscreen),
+            "picture-in-picture" => Ok(PseudoClass::PictureInPicture),
             // 0.41: the error kind dropped its payload and the trait dropped
             // the SourceLocation param — ParseError::custom fills both.
             _ => Err(diting_cssparser::ParseError::custom(
@@ -369,20 +397,59 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             )?));
         }
         if name.eq_ignore_ascii_case("dir") {
-            let ident = parser.expect_ident().map_err(|_| {
-                diting_cssparser::ParseError::custom(
+            let ident = parser
+                .expect_ident()
+                .map_err(|_| {
+                    diting_cssparser::ParseError::custom(
+                        SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+                    )
+                })?
+                .as_ref()
+                .to_string();
+            if parser.expect_exhausted().is_err() {
+                return Err(diting_cssparser::ParseError::custom(
                     SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
-                )
-            })?;
-            return Ok(PseudoClass::Dir(ident.as_ref().to_string()));
+                ));
+            }
+            return Ok(PseudoClass::Dir(ident));
         }
         if name.eq_ignore_ascii_case("state") {
-            let ident = parser.expect_ident().map_err(|_| {
-                diting_cssparser::ParseError::custom(
+            let ident = parser
+                .expect_ident()
+                .map_err(|_| {
+                    diting_cssparser::ParseError::custom(
+                        SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+                    )
+                })?
+                .as_ref()
+                .to_string();
+            if parser.expect_exhausted().is_err() {
+                return Err(diting_cssparser::ParseError::custom(
                     SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
-                )
-            })?;
-            return Ok(PseudoClass::State(ident.as_ref().to_string()));
+                ));
+            }
+            return Ok(PseudoClass::State(ident));
+        }
+        if name.eq_ignore_ascii_case("heading") {
+            let levels = parser
+                .parse_comma_separated(|input| {
+                    input.expect_integer().map_err(|_| {
+                        diting_cssparser::ParseError::<Self::Error>::custom(
+                            SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+                        )
+                    })
+                })
+                .map_err(|_| {
+                    diting_cssparser::ParseError::custom(
+                        SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+                    )
+                })?;
+            if levels.is_empty() || parser.expect_exhausted().is_err() {
+                return Err(diting_cssparser::ParseError::custom(
+                    SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+                ));
+            }
+            return Ok(PseudoClass::Heading(Some(levels)));
         }
         if name.eq_ignore_ascii_case("host-context") {
             let list = SelectorList::parse_disallow_pseudo(self, parser, ParseRelative::No)?;
@@ -498,6 +565,11 @@ pub fn is_valid_custom_element_name(name: &str) -> bool {
         }
     }
     saw_hyphen
+}
+
+/// Resolved HTML directionality (`true` = RTL, `false` = LTR) for an element.
+pub fn resolved_dir_rtl(tree: &DomTree, node_id: NodeId) -> bool {
+    selector_pseudo::resolved_dir_rtl(tree, node_id)
 }
 
 #[derive(Clone, Copy)]
@@ -838,10 +910,10 @@ impl<'a> Element for DomElement<'a> {
             // styling, so treating it as unconditionally false made every such
             // rule silently inert.
             PseudoClass::Enabled => {
-                self.is_form_control() && !self.tree.is_control_disabled(self.node_id)
+                self.is_form_control() && !selector_pseudo::is_element_disabled(self)
             }
             PseudoClass::Disabled => {
-                self.is_form_control() && self.tree.is_control_disabled(self.node_id)
+                self.is_form_control() && selector_pseudo::is_element_disabled(self)
             }
             PseudoClass::State(name) => self.tree.has_custom_state(self.node_id, name),
             PseudoClass::Valid => self.tree.is_element_valid(self.node_id),
@@ -911,6 +983,12 @@ impl<'a> Element for DomElement<'a> {
             PseudoClass::HostHas(rel) => {
                 selector_pseudo::matches_host_has(self.tree, self.node_id, rel)
             }
+            PseudoClass::Heading(levels) => {
+                selector_pseudo::matches_heading(self, levels.as_deref())
+            }
+            PseudoClass::InRange => selector_pseudo::is_in_range(self),
+            PseudoClass::OutOfRange => selector_pseudo::is_out_of_range(self),
+            PseudoClass::Fullscreen | PseudoClass::PictureInPicture => false,
             // Hover/active track the live pointer state the interaction
             // layer mirrors into the tree (#152): a mousemove that changes
             // the hit target re-stamps both chains, a press sets the active
@@ -1103,8 +1181,8 @@ impl<'a> Element for DomElement<'a> {
             .unwrap_or(false)
     }
 
-    fn has_custom_state(&self, _name: &CssIdent) -> bool {
-        false
+    fn has_custom_state(&self, name: &CssIdent) -> bool {
+        self.tree.has_custom_state(self.node_id, &name.0)
     }
 
     fn imported_part(&self, name: &CssIdent) -> Option<CssIdent> {

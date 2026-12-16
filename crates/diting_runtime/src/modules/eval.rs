@@ -153,6 +153,34 @@ impl Future for ModEvaluateFuture {
 struct EvalState {
     map: Rc<ModuleMap>,
     sender: Option<OneshotSender<Result<(), ModuleEvalError>>>,
+    url: String,
+}
+
+fn report_module_uncaught_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    err: v8::Local<'_, v8::Value>,
+    url: &str,
+) {
+    let global = scope.get_current_context().global(scope);
+    let Some(key) = v8::String::new(scope, "__diting_reportUncaughtError") else {
+        return;
+    };
+    let Some(report_fn) = global
+        .get(scope, key.into())
+        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let clean = super::map::strip_inline_module_marker(url);
+    v8::tc_scope!(let tc, scope);
+    if let Some(url_v) = v8::String::new(tc, clean) {
+        let _ = report_fn.call(tc, global.into(), &[err, url_v.into()]);
+    } else {
+        let _ = report_fn.call(tc, global.into(), &[err]);
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
 }
 
 fn take_state(arg: v8::Local<v8::Value>) -> EvalState {
@@ -184,14 +212,15 @@ fn on_rejected(
     let mut state = take_state(args.data());
     state.map.pending_mod_evaluation.set(false);
     state.map.wake();
-    // Upstream sends Ok(()) here: the module's Errored status IS the
-    // error record, and the re-thrown exception below surfaces through
-    // the unhandled-rejection face. Both halves copied verbatim in
-    // behavior — diting's host reads the same shapes today.
+    let err = args.get(0);
+    // HTML §8.1.6.5 "run a module script": an uncaught exception from a
+    // `<script type="module">` is reported via "report an exception" on
+    // `window` (NOT as `unhandledrejection`), with the exact JS exception object.
+    report_module_uncaught_error(scope, err, &state.url);
+    let msg = value_to_message(scope, err);
     if let Some(sender) = state.sender.take() {
-        sender.send(Ok(()));
+        sender.send(Err(ModuleEvalError::Threw(msg)));
     }
-    scope.throw_exception(args.get(0));
 }
 
 impl ModuleMap {
@@ -205,6 +234,11 @@ impl ModuleMap {
     ) -> ModEvaluateFuture {
         v8::tc_scope!(let tc, scope);
 
+        let url = self
+            .get_base_url_by_id(id)
+            .or_else(|| self.get_name_by_id(id))
+            .unwrap_or_default();
+
         let module = self
             .get_handle(id)
             .map(|handle| v8::Local::new(tc, handle))
@@ -213,6 +247,14 @@ impl ModuleMap {
         if module.get_status() == v8::ModuleStatus::Evaluated {
             let (sender, receiver) = oneshot();
             sender.send(Ok(()));
+            return ModEvaluateFuture { receiver };
+        }
+        if module.get_status() == v8::ModuleStatus::Errored {
+            let (sender, receiver) = oneshot();
+            let exc = module.get_exception();
+            report_module_uncaught_error(tc, exc, &url);
+            let msg = value_to_message(tc, exc);
+            sender.send(Err(ModuleEvalError::Threw(msg)));
             return ModEvaluateFuture { receiver };
         }
         assert_eq!(
@@ -232,7 +274,10 @@ impl ModuleMap {
                 // Synchronous failure outside the TLA promise (linking
                 // machinery). Surface the pending exception's message.
                 let msg = match tc.exception() {
-                    Some(e) => value_to_message(tc, e),
+                    Some(e) => {
+                        report_module_uncaught_error(tc, e, &url);
+                        value_to_message(tc, e)
+                    }
                     None => "module evaluation failed".into(),
                 };
                 sender.send(Err(ModuleEvalError::Threw(msg)));
@@ -250,6 +295,7 @@ impl ModuleMap {
             Box::into_raw(Box::new(EvalState {
                 map: self.clone(),
                 sender: Some(sender),
+                url: url.clone(),
             })) as _,
         );
 

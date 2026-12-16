@@ -110,8 +110,8 @@ impl JsRuntime {
         budget_ms: u64,
         what: &str,
     ) -> Result<(), String> {
-        if let Some(outcome) = self.module_evaluations.get(&module_id) {
-            return outcome.clone();
+        if let Some(Ok(())) = self.module_evaluations.get(&module_id) {
+            return Ok(());
         }
 
         let budget = tokio::time::Duration::from_millis(budget_ms.min(3_600_000));

@@ -195,15 +195,29 @@ impl RuleDeps {
                 | PseudoClass::Invalid
                 | PseudoClass::UserValid
                 | PseudoClass::UserInvalid
-                | PseudoClass::Autofill => self.state = true,
-                PseudoClass::Enabled
-                | PseudoClass::Disabled
-                | PseudoClass::Checked
+                | PseudoClass::Autofill
+                | PseudoClass::Fullscreen
+                | PseudoClass::PictureInPicture => self.state = true,
+                PseudoClass::Checked
                 | PseudoClass::Indeterminate
                 | PseudoClass::Link
                 | PseudoClass::Visited
                 | PseudoClass::Root
                 | PseudoClass::Open => self.wild = true,
+                PseudoClass::InRange | PseudoClass::OutOfRange => {
+                    self.wild = true;
+                    attrs.push("min".into());
+                    attrs.push("max".into());
+                    attrs.push("value".into());
+                    attrs.push("readonly".into());
+                    attrs.push("disabled".into());
+                    attrs.push("type".into());
+                }
+                PseudoClass::Heading(_) => {
+                    self.wild = true;
+                    self.wild_inherited = true;
+                    self.zone_unsafe = true;
+                }
                 PseudoClass::PlaceholderShown => {
                     self.wild = true;
                     attrs.push("placeholder".into());
@@ -222,13 +236,16 @@ impl RuleDeps {
                     attrs.push("type".into());
                 }
                 // Read on the element but INHERITED from ancestors (`:dir`
-                // directionality, `:read-only` editability): an attr write
+                // directionality, `:read-only` editability, `:enabled`/`:disabled`
+                // via ancestor `<fieldset>`/`<select>`/`<optgroup>`): an attr write
                 // on E can flip these on E's whole subtree, so they re-match
                 // there, not at the element alone.
                 PseudoClass::Dir(_)
                 | PseudoClass::Lang(_)
                 | PseudoClass::ReadOnly
-                | PseudoClass::ReadWrite => {
+                | PseudoClass::ReadWrite
+                | PseudoClass::Enabled
+                | PseudoClass::Disabled => {
                     self.wild = true;
                     self.wild_inherited = true;
                 }

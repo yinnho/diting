@@ -10,7 +10,7 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::fetch_helpers_d1j::{decode_base64_clean, encode_base64};
+use super::fetch_helpers_d1j::encode_base64;
 use super::finalize_window::RawCb;
 use super::tail_dom_canvas::alloc_patch_slot;
 
@@ -182,6 +182,7 @@ fn dispatch_simple_event(
     {
         let ty = v8_str(tc, ev_type);
         if let Some(ev) = ec.new_instance(tc, &[ty.into()]) {
+            let _ = call_global(tc, global, "__diting_markTrusted", &[ev.into()]);
             let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
         }
     }
@@ -914,17 +915,17 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
-            let body = get_prop(scope, parsed, "body")
-                .filter(|v| v.boolean_value(scope))
-                .or_else(|| {
-                    let b64 = get_prop(scope, parsed, "bodyBase64")
-                        .filter(|v| v.is_string() && v.boolean_value(scope))?;
-                    let raw_b64 = b64.to_rust_string_lossy(scope);
-                    let decoded = decode_base64_clean(&raw_b64);
-                    let text = String::from_utf8_lossy(&decoded);
-                    Some(v8_str(scope, &text).into())
-                })
-                .unwrap_or_else(|| v8::undefined(scope).into());
+            let fallback_cs = fctx
+                .get_index(scope, 8)
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let body = super::iframe_scripts_d1l::decode_script_body_with_fallback_charset(
+                scope,
+                global,
+                parsed,
+                &fallback_cs,
+            );
             let eff_url = final_url.as_deref().unwrap_or(&full_url);
             let nonce_s = fctx
                 .get_index(scope, 7)
@@ -1051,7 +1052,18 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 let inorder = fctx
                     .get_index(scope, 4)
                     .is_some_and(|v| v.boolean_value(scope));
-                handle_script_error(scope, global, slot, script, &full_url, inorder, args.get(0));
+                let err = args.get(0);
+                if !super::iframe_scripts_d1l::is_dynamic_module_fetch_error(scope, err) {
+                    let _ =
+                        call_global(scope, global, "__diting_reportUncaughtError", &[err, url_v]);
+                    if !super::iframe_scripts_d1l::is_script_moved_from_prep_doc(
+                        scope, global, script, None,
+                    ) {
+                        dispatch_simple_event(scope, global, script, "load");
+                    }
+                    return;
+                }
+                handle_script_error(scope, global, slot, script, &full_url, inorder, err);
             }
         }
         // 6: inline module import rejected
@@ -1065,21 +1077,7 @@ unsafe extern "C" fn cb_sp_async_step(info: *const FunctionCallbackInfo) {
                 return;
             }
             let err = args.get(0);
-            let is_fetch_err = Local::<v8::Object>::try_from(err).ok().is_some_and(|o| {
-                let nm = get_prop(scope, o, "name")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let msg = get_prop(scope, o, "message")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                nm == "TypeError"
-                    && (msg.contains("Failed to fetch")
-                        || msg.contains("returned HTTP")
-                        || msg.contains("Refused to ")
-                        || msg.contains("Blocked ")
-                        || msg.contains("Failed to resolve"))
-            });
-            if is_fetch_err {
+            if super::iframe_scripts_d1l::is_dynamic_module_fetch_error(scope, err) {
                 if let Some(s) = script_opt {
                     dispatch_simple_event(scope, global, s, "error");
                     return;
@@ -1120,6 +1118,9 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         return;
     };
     let nid = get_prop(scope, script, "_nid").unwrap_or_else(|| v8::undefined(scope).into());
+    if get_prop(scope, script, "_ditingScriptStarted").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
     let (is_svg_script, attr_src_opt) =
         super::iframe_scripts_d1l::script_src_or_svg_href(scope, script);
     let child_text = if attr_src_opt.is_none() {
@@ -1343,7 +1344,9 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
                 }
             }
         };
-        let fctx = v8::Array::new(scope, 8);
+        let script_cs =
+            super::iframe_scripts_d1l::capture_script_fallback_charset(scope, global, script);
+        let fctx = v8::Array::new(scope, 9);
         let sv = v8::Integer::new(scope, slot);
         let uv = v8_str(scope, &full_url);
         let ov = v8_str(scope, &page_origin);
@@ -1351,6 +1354,7 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         let int_v = v8_str(scope, &integrity_s);
         let co_v = v8_str(scope, &co_mode);
         let nv_ctx = v8_str(scope, &nonce_s);
+        let cs_v = v8_str(scope, &script_cs);
         fctx.set_index(scope, 0, sv.into());
         fctx.set_index(scope, 1, script.into());
         fctx.set_index(scope, 2, uv.into());
@@ -1359,6 +1363,7 @@ unsafe extern "C" fn cb_prepare_inserted_script(info: *const FunctionCallbackInf
         fctx.set_index(scope, 5, int_v.into());
         fctx.set_index(scope, 6, co_v.into());
         fctx.set_index(scope, 7, nv_ctx.into());
+        fctx.set_index(scope, 8, cs_v.into());
 
         // Match `(async () => { ... })()` semantics: synchronous entry up to first await!
         // For module: invoke dynamic import immediately; for data:/blob: run synchronously;

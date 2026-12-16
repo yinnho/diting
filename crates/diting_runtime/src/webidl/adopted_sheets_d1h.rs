@@ -1384,6 +1384,7 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             None,
         );
     }
+    super::htmlelem_form_iframe_d2::extra::install_wave4_form_and_scroll_patches(scope, global);
 }
 
 pub(super) fn is_text_entry_element(

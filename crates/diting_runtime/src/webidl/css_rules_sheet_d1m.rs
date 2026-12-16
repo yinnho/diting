@@ -444,6 +444,7 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
             }
             let mut kinds = Vec::with_capacity(len as usize);
             let mut last_import: Option<u32> = None;
+            let mut last_namespace: Option<u32> = None;
             for i in 0..len {
                 let k = rules
                     .get_index(scope, i)
@@ -453,6 +454,8 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
                     .unwrap_or_default();
                 if k == "import" {
                     last_import = Some(i);
+                } else if k == "namespace" {
+                    last_namespace = Some(i);
                 }
                 kinds.push(k);
             }
@@ -505,11 +508,15 @@ pub(super) unsafe extern "C" fn cb_sheet_method(info: *const FunctionCallbackInf
             let bad_import = new_kind == "import"
                 && kinds[..idx as usize]
                     .iter()
-                    .any(|k| k != "import" && k != "layerstmt");
+                    .any(|k| k != "import" && k != "layerstmt" && k != "charset");
             let bad_before_import = new_kind != "import"
                 && new_kind != "layerstmt"
                 && last_import.is_some_and(|li| li >= idx);
-            if bad_import || bad_before_import {
+            let bad_before_namespace = new_kind != "import"
+                && new_kind != "namespace"
+                && new_kind != "layerstmt"
+                && last_namespace.is_some_and(|ln| ln >= idx);
+            if bad_import || bad_before_import || bad_before_namespace {
                 throw_dom_exception(
                     scope,
                     "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.",
@@ -1115,7 +1122,15 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         def_acc(scope, global, cls, "style", slot, 6, None);
     }
     def_acc(scope, global, "CSSMarginRule", "name", slot, 9, None);
-    def_acc(scope, global, "CSSPageRule", "selectorText", slot, 7, None);
+    def_acc(
+        scope,
+        global,
+        "CSSPageRule",
+        "selectorText",
+        slot,
+        7,
+        Some(5),
+    );
     def_acc(
         scope,
         global,

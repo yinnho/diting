@@ -314,6 +314,37 @@ fn parse_var_call(rest: &str, start: usize) -> Option<(&str, Option<&str>, usize
     Some((trimmed_name, fallback_raw, next_offset))
 }
 
+/// Parse-time syntax validation for every `var(...)` call in a CSS declaration
+/// value (CSS Variables 1/2 + CSS Values 5): rejects empty name arguments
+/// (`var()`, `var({})`, `var(, 10px)`), `{...}` mixed with other tokens in the
+/// name argument (`var(--x {--y})`, `var({--x} --y)`), top-level `;`/`!`, and
+/// mismatched delimiters.
+pub fn is_valid_var_syntax(value: &str) -> bool {
+    fn check(s: &str, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let clean = strip_css_comments(s);
+        let mut rest = clean.as_ref();
+        while let Some(start) = find_var_ci(rest) {
+            let Some((name_arg, fallback, next_offset)) = parse_var_call(rest, start) else {
+                return false;
+            };
+            if find_var_ci(name_arg).is_some() && !check(name_arg, depth + 1) {
+                return false;
+            }
+            if let Some(fb) = fallback {
+                if find_var_ci(fb).is_some() && !check(fb, depth + 1) {
+                    return false;
+                }
+            }
+            rest = &rest[next_offset..];
+        }
+        true
+    }
+    check(value, 0)
+}
+
 /// Normalize a `var()` fallback slice: preserve `" "` for whitespace-only
 /// fallbacks (`var(--missing, )`), and trim surrounding padding around
 /// non-empty tokens (`var(--missing, red)` -> `"red"`), preserving balanced
@@ -599,7 +630,7 @@ enum RState {
 }
 
 struct ResolveCtx<'a> {
-    raw_custom: &'a HashMap<String, String>,
+    raw_custom: &'a HashMap<String, Vec<(u64, String)>>,
     base_custom: &'a HashMap<String, String>,
     fonts: &'a super::FontCtx,
     parent: Option<&'a super::ComputedStyle>,
@@ -765,14 +796,16 @@ fn resolve_one_custom(
                 chain_depth,
                 in_cycle,
             } => {
-                let out = value
-                    .clone()
-                    .or_else(|| super::props::lookup_with_fonts(&HashMap::new(), name, ctx.fonts));
+                let out = match value {
+                    Some(v) if v.is_empty() => None,
+                    Some(v) => Some(v.clone()),
+                    None => super::props::lookup_with_fonts(&HashMap::new(), name, ctx.fonts),
+                };
                 return (out, *chain_depth, false, *in_cycle);
             }
         }
     }
-    let Some(raw) = ctx.raw_custom.get(name) else {
+    let Some(entries) = ctx.raw_custom.get(name).filter(|e| !e.is_empty()) else {
         return (
             super::props::lookup_with_fonts(ctx.base_custom, name, ctx.fonts),
             0,
@@ -787,11 +820,8 @@ fn resolve_one_custom(
     ctx.memo.insert(name.to_string(), RState::Visiting);
     ctx.visiting.push(name.to_string());
 
-    let stripped = strip_css_comments(raw);
-    let raw_clean = stripped.as_ref();
-    let trimmed = raw_clean.trim();
-    let kw = trimmed.to_ascii_lowercase();
     let is_registered_typed = super::props::compute_registered(name, "", ctx.fonts).is_some();
+    let is_universal = super::props::is_universal_registered(name);
     let parent = ctx.parent;
     let unset_val = || -> Option<String> {
         if super::props::is_non_inherited(name) {
@@ -800,30 +830,57 @@ fn resolve_one_custom(
             parent.and_then(|p| p.custom.get(name)).cloned()
         }
     };
+    let guaranteed_invalid = || -> Option<String> {
+        if is_universal {
+            Some(String::new())
+        } else {
+            None
+        }
+    };
 
     let mut depth_truncated = false;
     let mut chain_depth = 0usize;
     let mut hit_cycle = false;
+    let mut cur_idx = entries.len() - 1;
 
-    let stored = if kw == "initial" {
-        None
-    } else if kw == "inherit" {
-        ctx.parent.and_then(|p| p.custom.get(name)).cloned()
-    } else if matches!(kw.as_str(), "unset" | "revert" | "revert-layer") {
-        unset_val()
-    } else if trimmed.is_empty() {
-        // CSS Variables 1: `--x: ;` (non-empty whitespace) is a valid custom
-        // property value computing to `" "`, NOT guaranteed-invalid!
-        if !raw_clean.is_empty() {
-            match super::props::compute_registered(name, " ", ctx.fonts) {
-                None => Some(" ".to_string()),
-                Some(Some(computed)) => Some(computed),
-                Some(None) => unset_val(),
-            }
-        } else {
-            None
+    let stored = loop {
+        let (cur_layer, ref raw) = entries[cur_idx];
+        let stripped = strip_css_comments(raw);
+        let raw_clean = stripped.as_ref();
+        let trimmed = raw_clean.trim();
+        let kw = trimmed.to_ascii_lowercase();
+
+        if kw == "initial" {
+            break None;
         }
-    } else {
+        if kw == "inherit" {
+            break ctx.parent.and_then(|p| p.custom.get(name)).cloned();
+        }
+        if matches!(kw.as_str(), "unset" | "revert") {
+            break unset_val();
+        }
+        if kw == "revert-layer" {
+            if let Some(prev) = entries[..cur_idx]
+                .iter()
+                .rposition(|(l, _)| *l != cur_layer)
+            {
+                cur_idx = prev;
+                continue;
+            }
+            break unset_val();
+        }
+        if trimmed.is_empty() {
+            // CSS Variables 1: `--x: ;` (or `--x:;`) is a valid empty custom
+            // property computing to `" "`, NOT guaranteed-invalid.
+            if !raw_clean.is_empty() {
+                break match super::props::compute_registered(name, " ", ctx.fonts) {
+                    None => Some(" ".to_string()),
+                    Some(Some(computed)) => Some(computed),
+                    Some(None) => unset_val(),
+                };
+            }
+            break None;
+        }
         match substitute_vars_resolving(
             name,
             trimmed,
@@ -835,38 +892,48 @@ fn resolve_one_custom(
             &mut hit_cycle,
         ) {
             None => {
-                // Guaranteed-invalid (`None`): cyclic properties AND
-                // unregistered custom properties whose var() substitution
-                // failed MUST NOT inherit parent values! Registered typed
-                // properties fall back to `unset` when non-cyclic.
+                // Guaranteed-invalid: cyclic properties AND unregistered /
+                // universal-`*` custom properties whose var() substitution
+                // failed MUST NOT inherit parent values (nor fall back to
+                // initialValue for universal `*`). Typed registered properties
+                // fall back to `unset` when non-cyclic.
                 if ctx.cycle_members.contains(name) || hit_cycle || !is_registered_typed {
-                    None
-                } else {
-                    unset_val()
+                    break guaranteed_invalid();
                 }
+                break unset_val();
             }
             Some(sub) => {
                 if ctx.cycle_members.contains(name) {
-                    None
-                } else {
-                    // CSS Variables 2 / CSS Values 5: a CSS-wide keyword as the
-                    // sole non-whitespace token after arbitrary substitution is
-                    // treated identically to specifying that keyword directly.
-                    let sub_kw = sub.trim().to_ascii_lowercase();
-                    if sub_kw == "initial" {
-                        None
-                    } else if sub_kw == "inherit" {
-                        ctx.parent.and_then(|p| p.custom.get(name)).cloned()
-                    } else if matches!(sub_kw.as_str(), "unset" | "revert" | "revert-layer") {
-                        unset_val()
-                    } else {
-                        match super::props::compute_registered(name, &sub, ctx.fonts) {
-                            None => Some(sub),
-                            Some(Some(computed)) => Some(computed),
-                            Some(None) => unset_val(),
-                        }
-                    }
+                    break guaranteed_invalid();
                 }
+                // CSS Variables 2 / CSS Values 5: a CSS-wide keyword as the
+                // sole non-whitespace token after arbitrary substitution is
+                // treated identically to specifying that keyword directly.
+                let sub_kw = sub.trim().to_ascii_lowercase();
+                if sub_kw == "initial" {
+                    break None;
+                }
+                if sub_kw == "inherit" {
+                    break ctx.parent.and_then(|p| p.custom.get(name)).cloned();
+                }
+                if matches!(sub_kw.as_str(), "unset" | "revert") {
+                    break unset_val();
+                }
+                if sub_kw == "revert-layer" {
+                    if let Some(prev) = entries[..cur_idx]
+                        .iter()
+                        .rposition(|(l, _)| *l != cur_layer)
+                    {
+                        cur_idx = prev;
+                        continue;
+                    }
+                    break unset_val();
+                }
+                break match super::props::compute_registered(name, &sub, ctx.fonts) {
+                    None => Some(sub),
+                    Some(Some(computed)) => Some(computed),
+                    Some(None) => unset_val(),
+                };
             }
         }
     };
@@ -879,28 +946,29 @@ fn resolve_one_custom(
             .insert(name.to_string(), RState::TooDeepAt(custom_depth));
         return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
     }
+    let var_out = match &stored {
+        Some(v) if v.is_empty() => None,
+        Some(v) => Some(v.clone()),
+        None => super::props::lookup_with_fonts(&HashMap::new(), name, ctx.fonts),
+    };
     ctx.memo.insert(
         name.to_string(),
         RState::Done {
-            value: stored.clone(),
+            value: stored,
             chain_depth,
             in_cycle,
         },
     );
-    (
-        stored.or_else(|| super::props::lookup_with_fonts(&HashMap::new(), name, ctx.fonts)),
-        chain_depth,
-        false,
-        in_cycle,
-    )
+    (var_out, chain_depth, false, in_cycle)
 }
 
 /// Resolve all winning custom-property declarations on an element (handling
 /// `var()` dependencies, cycle detection, registered syntax validation,
-/// computed-value normalization, and guaranteed-invalid semantics).
-pub(crate) fn resolve_custom_properties(
+/// computed-value normalization, layer-aware `revert-layer` after `var()`,
+/// and guaranteed-invalid semantics).
+pub(crate) fn resolve_custom_properties_layered(
     style: &mut super::ComputedStyle,
-    raw_custom: &HashMap<String, String>,
+    raw_custom: &HashMap<String, Vec<(u64, String)>>,
     fonts: &super::FontCtx,
     parent: Option<&super::ComputedStyle>,
 ) {
@@ -934,6 +1002,19 @@ pub(crate) fn resolve_custom_properties(
             }
         }
     }
+}
+
+pub(crate) fn resolve_custom_properties(
+    style: &mut super::ComputedStyle,
+    raw_custom: &HashMap<String, String>,
+    fonts: &super::FontCtx,
+    parent: Option<&super::ComputedStyle>,
+) {
+    let layered: HashMap<String, Vec<(u64, String)>> = raw_custom
+        .iter()
+        .map(|(k, v)| (k.clone(), vec![(0, v.clone())]))
+        .collect();
+    resolve_custom_properties_layered(style, &layered, fonts, parent);
 }
 
 #[cfg(test)]

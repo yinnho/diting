@@ -3,6 +3,8 @@
 //! page/mod.rs (ARCHITECTURE.md P2 batch 3); behavior unchanged. This
 //! module names the fetch policy and the eval budget a script run uses.
 
+mod helpers;
+
 use url::Url;
 
 use super::load::{decode_data_uri, subresource_allowed};
@@ -77,66 +79,6 @@ impl Page {
             self.preload_scripts.remove(i);
         }
         dropped
-    }
-
-    fn script_moved_from_prep_doc(&mut self, nid: u32) -> bool {
-        self.js.as_mut().is_some_and(|js| {
-            let code = format!("(function(){{var e=typeof _wrapEl==='function'?_wrapEl({nid}):null;return !!(e&&(e._ditingMovedDoc||(e._ditingPrepDoc&&e.ownerDocument&&e.ownerDocument!==e._ditingPrepDoc)));}})()");
-            js.evaluate(&code)
-                .is_ok_and(|v| v == serde_json::Value::Bool(true))
-        })
-    }
-
-    fn set_script_ctx(&mut self, op: u8, base: &str, nonce: Option<&str>, rfr: Option<&str>) {
-        // op: 0 = pop, 1 = push (+ optional reg), 2 = reg only
-        let Some(js) = &mut self.js else { return };
-        let j = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
-        let src = if op == 0 {
-            "globalThis._OPS&&_OPS.op_dom('script_ctx_pop','','');".to_string()
-        } else {
-            let mut s = if op == 1 {
-                format!(
-                    "globalThis._OPS&&_OPS.op_dom('script_ctx_push',{},{});",
-                    j(base),
-                    j(nonce.unwrap_or(""))
-                )
-            } else {
-                String::new()
-            };
-            if let Some(r) = rfr.filter(|x| !x.is_empty()) {
-                let p = format!("{base}\0{}", nonce.unwrap_or(""));
-                s.push_str(&format!(
-                    "globalThis._OPS&&_OPS.op_dom('script_ctx_reg',{},{});",
-                    j(r),
-                    j(&p)
-                ));
-            }
-            s
-        };
-        if !src.is_empty() {
-            let _ = js.execute_script("<script-ctx>", &src);
-        }
-    }
-
-    fn handle_module_graph_err(&mut self, nid: u32, err: &str, filename: &str, is_external: bool) {
-        if self.script_moved_from_prep_doc(nid) {
-            return;
-        }
-        if err.contains("SyntaxError") {
-            if let Some(js) = &mut self.js {
-                let m = serde_json::to_string(err).unwrap_or_else(|_| "\"SyntaxError\"".into());
-                let f = serde_json::to_string(filename).unwrap_or_else(|_| "\"\"".into());
-                let _ = js.execute_script(
-                    "<module-syntax-err>",
-                    &format!("globalThis.__diting_reportUncaughtError&&__diting_reportUncaughtError(new SyntaxError({m}),{f});"),
-                );
-            }
-            if is_external {
-                self.fire_parser_script_event(nid, "load");
-            }
-        } else {
-            self.fire_parser_script_event(nid, "error");
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -238,6 +180,7 @@ impl Page {
             nonce: Option<String>,
             integrity: Option<String>,
             crossorigin: Option<String>,
+            charset: Option<String>,
             in_head: bool,
             blocking_render: bool,
         }
@@ -315,7 +258,7 @@ impl Page {
 
                             if matches!(kind, ScriptKind::ImportMap)
                                 || src.is_some()
-                                || !inline_code.trim().is_empty()
+                                || !inline_code.is_empty()
                             {
                                 let in_head = dom.ancestors(sid).into_iter().any(|anc| {
                                     dom.get_node(anc).is_some_and(|n| {
@@ -343,6 +286,7 @@ impl Page {
                                     crossorigin: node
                                         .get_attribute("crossorigin")
                                         .map(str::to_string),
+                                    charset: node.get_attribute("charset").map(str::to_string),
                                     in_head,
                                     blocking_render,
                                 });
@@ -382,6 +326,12 @@ impl Page {
             .enumerate()
             .map(|(i, nid)| (*nid, i))
             .collect();
+        let exec_nids: std::collections::HashSet<u32> = all_scripts.iter().map(|s| s.nid).collect();
+        let non_exec_script_nids: Vec<u32> = parser_order
+            .iter()
+            .copied()
+            .filter(|nid| !exec_nids.contains(nid))
+            .collect();
         let (script_doc_pos, deferred_meta_csp) = (!self.bypass_csp)
             .then(|| {
                 self.js
@@ -419,20 +369,29 @@ impl Page {
         let mut all_to_execute: Vec<ScriptInfo> = Vec::new();
         let mut sync_classic_indices: Vec<usize> = Vec::new();
         let mut deferred_queue: Vec<PostParseItem> = Vec::new();
-        let mut async_queue: Vec<PostParseItem> = Vec::new();
+        let mut async_classic_indices: Vec<usize> = Vec::new();
         let mut module_scripts: Vec<ScriptInfo> = Vec::new();
+        let mut async_module_specs: Vec<helpers::AsyncModuleSpec> = Vec::new();
 
         for script in all_scripts {
             match script.kind {
                 ScriptKind::ImportMap => continue,
                 ScriptKind::Module => {
-                    let mod_idx = module_scripts.len();
                     if script.is_async {
-                        async_queue.push(PostParseItem::Module(mod_idx));
+                        async_module_specs.push(helpers::AsyncModuleSpec {
+                            src: script.src,
+                            inline: script.inline,
+                            nid: script.nid,
+                            base_url: script.base_url,
+                            nonce: script.nonce,
+                            integrity: script.integrity,
+                            crossorigin: script.crossorigin,
+                        });
                     } else {
+                        let mod_idx = module_scripts.len();
                         deferred_queue.push(PostParseItem::Module(mod_idx));
+                        module_scripts.push(script);
                     }
-                    module_scripts.push(script);
                 }
                 ScriptKind::Classic => {
                     let c_idx = all_to_execute.len();
@@ -440,7 +399,7 @@ impl Page {
                     // `defer` and `async`; on external classic scripts `async`
                     // takes precedence over `defer`.
                     if script.src.is_some() && script.is_async {
-                        async_queue.push(PostParseItem::Classic(c_idx));
+                        async_classic_indices.push(c_idx);
                     } else if script.src.is_some() && script.is_defer {
                         deferred_queue.push(PostParseItem::Classic(c_idx));
                     } else {
@@ -455,7 +414,7 @@ impl Page {
             "Found {} sync-classic + {} deferred (classic+module) + {} async (classic+module) scripts",
             sync_classic_indices.len(),
             deferred_queue.len(),
-            async_queue.len()
+            async_classic_indices.len() + async_module_specs.len()
         );
 
         let mut resolved: Vec<(usize, String)> = Vec::new();
@@ -575,16 +534,20 @@ impl Page {
         //   defer phases execute). Same-site async bundles keep full blocking
         //   protection (Gatsby/Webpack/Grommet); cross-site async trackers use
         //   ASYNC_ONLY_GRACE once same-site async entries settle.
-        let mut sync_defer_tasks = Vec::new();
-        let mut async_only_tasks = Vec::new();
+        let mut sync_tasks = Vec::new();
+        let mut post_parse_classic_tasks = Vec::new();
         for (indices, url, script_rt) in dedup_tasks {
             let preloaded = self.preloaded_scripts.remove(&(url.clone(), script_rt));
-            let is_non_async = indices.iter().any(|&idx| {
+            let is_sync = indices.iter().any(|&idx| {
                 let s = &all_to_execute[idx];
-                !(s.src.is_some() && s.is_async)
+                !(s.src.is_some() && (s.is_async || s.is_defer))
             });
-            if is_non_async {
-                sync_defer_tasks.push(super::preload::ClassicFetchTask {
+            let is_defer = indices.iter().any(|&idx| {
+                let s = &all_to_execute[idx];
+                s.src.is_some() && s.is_defer && !s.is_async
+            });
+            if is_sync {
+                sync_tasks.push(super::preload::ClassicFetchTask {
                     indices,
                     url,
                     script_rt,
@@ -597,12 +560,12 @@ impl Page {
                         .ok()
                         .is_some_and(|u| diting_net::is_same_site(doc_url, &u))
                 });
-                async_only_tasks.push(super::preload::ClassicFetchTask {
+                post_parse_classic_tasks.push(super::preload::ClassicFetchTask {
                     indices,
                     url,
                     script_rt,
                     preloaded,
-                    blocking: same_site,
+                    blocking: is_defer || same_site,
                 });
             }
         }
@@ -620,11 +583,19 @@ impl Page {
                     .as_deref()
                     .is_some_and(|src| !src.trim_start().starts_with("data:"))
             })
-            .count();
+            .count()
+            + async_module_specs
+                .iter()
+                .filter(|s| {
+                    s.src
+                        .as_deref()
+                        .is_some_and(|src| !src.trim_start().starts_with("data:"))
+                })
+                .count();
         self.nav_progress
             .note_script_phase(external_total + external_module_total);
         let (wave1_results, wave1_cut) = super::preload::fetch_classic_script_wave(
-            sync_defer_tasks,
+            sync_tasks,
             transport.clone(),
             doc_referrer.clone(),
             script_deadline,
@@ -644,92 +615,40 @@ impl Page {
             );
         }
 
+        let doc_charset: Option<String> = self.js.as_mut().and_then(|js| {
+            js.evaluate("typeof document==='object'&&document?document.characterSet:''")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .filter(|s| !s.is_empty())
+        });
+
         let mut fetched: std::collections::HashMap<usize, (String, String, diting_net::Response)> =
             std::collections::HashMap::new();
         let mut intercept_ids: std::collections::HashMap<usize, String> =
             std::collections::HashMap::new();
-        type FailedScriptRow = (String, String, diting_net::NetFailure, Option<String>);
         let page_url_snap = self.url.clone();
-        let decode_wave = |entries: Vec<super::preload::ClassicFetchEntry>,
-                           fetched: &mut std::collections::HashMap<
-            usize,
-            (String, String, diting_net::Response),
-        >,
-                           intercept_ids: &mut std::collections::HashMap<usize, String>|
-         -> (
-            Vec<diting_js::ops::ResourceTimingRecord>,
-            Vec<FailedScriptRow>,
-        ) {
-            let mut script_timings = Vec::new();
-            let mut failed_rows = Vec::new();
-            for (indices, url, resp_res, rt, intercept_id) in entries {
-                let resp = match resp_res {
-                    Ok(r) => r,
-                    Err((err_msg, mut failure)) => {
-                        if matches!(failure, diting_net::NetFailure::Other) {
-                            let low = err_msg.to_ascii_lowercase();
-                            const MAP: &[(&str, diting_net::NetFailure)] = &[
-                                ("blockedbyclient", diting_net::NetFailure::BlockedByClient),
-                                ("aborted", diting_net::NetFailure::Aborted),
-                                (
-                                    "internetdisconnected",
-                                    diting_net::NetFailure::InternetDisconnected,
-                                ),
-                                (
-                                    "connectionrefused",
-                                    diting_net::NetFailure::ConnectionRefused,
-                                ),
-                                ("connectionreset", diting_net::NetFailure::ConnectionReset),
-                                ("namenotresolved", diting_net::NetFailure::NameNotResolved),
-                                ("timedout", diting_net::NetFailure::TimedOut),
-                            ];
-                            if let Some((_, nf)) = MAP.iter().find(|(k, _)| low.contains(k)) {
-                                failure = nf.clone();
-                            }
-                        }
-                        failed_rows.push((url, err_msg, failure, intercept_id));
-                        continue;
-                    }
-                };
-                let code = diting_net::decode_non_html(&resp.body, resp.content_type());
-                let total_refs = indices.len();
-                for (pos, idx) in indices.into_iter().enumerate() {
-                    if let Some(ref iid) = intercept_id {
-                        intercept_ids.insert(idx, iid.clone());
-                    }
-                    if let Some((start_ms, dur_ms)) = rt {
-                        let s = all_to_execute.get(idx);
-                        let rb = s.is_some_and(|s| {
-                            s.blocking_render
-                                || (s.src.is_some()
-                                    && s.in_head
-                                    && s.kind == ScriptKind::Classic
-                                    && !s.is_defer
-                                    && !s.is_async)
-                        });
-                        let is_cors = s.is_some_and(|s| s.crossorigin.is_some());
-                        script_timings.push(super::load::build_rt_record(
-                            &url,
-                            "script",
-                            &resp,
-                            start_ms,
-                            dur_ms,
-                            rb,
-                            page_url_snap.as_ref(),
-                            is_cors,
-                        ));
-                    }
-                    if pos + 1 == total_refs {
-                        fetched.insert(idx, (url, code, resp));
-                        break;
-                    }
-                    fetched.insert(idx, (url.clone(), code.clone(), resp.clone()));
-                }
-            }
-            (script_timings, failed_rows)
+        let meta_for = |idx: usize| {
+            all_to_execute
+                .get(idx)
+                .map(|s| helpers::ScriptMetaForDecode {
+                    charset: s.charset.as_deref(),
+                    blocking_render: s.blocking_render,
+                    is_sync_head_classic: s.src.is_some()
+                        && s.in_head
+                        && s.kind == ScriptKind::Classic
+                        && !s.is_defer
+                        && !s.is_async,
+                    is_cors: s.crossorigin.is_some(),
+                })
         };
-        let (wave1_timings, wave1_failed) =
-            decode_wave(wave1_results, &mut fetched, &mut intercept_ids);
+        let (wave1_timings, wave1_failed, _) = helpers::decode_classic_wave(
+            wave1_results,
+            meta_for,
+            doc_charset.as_deref(),
+            page_url_snap.as_ref(),
+            &mut fetched,
+            &mut intercept_ids,
+        );
         for (url, err_msg, failure, intercept_id) in wave1_failed {
             let row_id = self.record_failed_network_event(&url, "GET", "Script", err_msg, failure);
             if let Some(pre) = intercept_id {
@@ -812,15 +731,21 @@ impl Page {
             // #120: hand bootstrap.js the document-order parser script list.
             // The ceiling starts at -1 (nothing hidden) and each classic
             // script's prologue bumps it to its own index.
-            if let Ok(order) = serde_json::to_string(&parser_order) {
+            if let (Ok(order), Ok(non_exec)) = (
+                serde_json::to_string(&parser_order),
+                serde_json::to_string(&non_exec_script_nids),
+            ) {
                 let _ = js.execute_script(
                     "<parser-order>",
                     &format!(
                         "globalThis.__parserScriptOrder={o};\
                          globalThis.__parserScriptIdx=new Map(globalThis.__parserScriptOrder.map(function(n,i){{return[n,i];}}));\
+                         globalThis.__parserNonExecScripts=new Set({ne});\
                          globalThis.__parserScriptCeiling=-1;\
+                         globalThis.__fireParserScriptEvent=function(nid,ty){{var el=typeof _wrapEl==='function'?_wrapEl(nid):null;if(!el)return;var ev=new Event(ty);if(typeof __diting_markTrusted==='function')__diting_markTrusted(ev);el.dispatchEvent(ev);}};\
                          if(typeof _wrapEl==='function'){{for(var __pi=0;__pi<globalThis.__parserScriptOrder.length;__pi++){{var __se=_wrapEl(globalThis.__parserScriptOrder[__pi]);if(__se&&!__se._ditingPrepDoc)__se._ditingPrepDoc=document;}}}}",
-                        o = order
+                        o = order,
+                        ne = non_exec
                     ),
                 );
             }
@@ -894,6 +819,16 @@ impl Page {
                 continue;
             }
             let ceiling = parser_idx.get(&script.nid).map(|x| *x as i64).unwrap_or(-1);
+            if ceiling > 0 {
+                if let Some(js) = &mut self.js {
+                    let _ = js.execute_script(
+                        "<mark-parser-started>",
+                        &format!(
+                            "if(typeof _wrapEl==='function'&&globalThis.__parserScriptOrder){{for(var __mi=0;__mi<{ceiling};__mi++){{var __mn=globalThis.__parserScriptOrder[__mi];if(globalThis.__parserNonExecScripts&&globalThis.__parserNonExecScripts.has(__mn))continue;var __me=_wrapEl(__mn);if(__me&&!__me._ditingScriptStarted){{__me._ditingScriptStarted=true;try{{if(globalThis._OPS&&_OPS.op_script_mark_started)_OPS.op_script_mark_started(__mn);}}catch(_){{}}}}}}}}"
+                        ),
+                    );
+                }
+            }
             self.run_classic_with_ctx(
                 i,
                 script.src.is_some(),
@@ -1002,7 +937,7 @@ impl Page {
                     module_sources.insert(
                         full_url.clone(),
                         Ok(PrefetchedModule {
-                            code: String::from_utf8_lossy(&body).into_owned(),
+                            code: helpers::decode_utf8_bom_only(&body),
                             raw_bytes: body,
                             final_url: full_url,
                             content_type,
@@ -1142,11 +1077,16 @@ impl Page {
         if let Some(js) = &self.js {
             for (url, res) in &module_sources {
                 if let Ok(entry) = res {
+                    let code = if entry.raw_bytes.is_empty() {
+                        entry.code.clone()
+                    } else {
+                        helpers::decode_utf8_bom_only(&entry.raw_bytes)
+                    };
                     js.seed_module_cache_entry(
                         url.clone(),
                         entry.final_url.clone(),
                         entry.content_type.clone(),
-                        entry.code.clone(),
+                        code,
                     );
                 }
             }
@@ -1154,7 +1094,9 @@ impl Page {
             if let Some(graph) = self.preloaded_module_graph.take() {
                 let (completed, inflight) = graph.into_handoff();
                 for (url, entry) in completed {
-                    if !module_sources.contains_key(&url) {
+                    if !module_sources.contains_key(&url)
+                        && !entry.content_type.to_ascii_lowercase().contains("charset=")
+                    {
                         js.seed_module_cache_entry(
                             url,
                             entry.final_url,
@@ -1225,9 +1167,11 @@ impl Page {
                 };
                 if let Some(entry) = ok_entry {
                     let final_u = entry.final_url.clone();
-                    let idx = *batch_idx_by_url.entry(final_u.clone()).or_insert_with(|| {
+                    let decoded_code = helpers::decode_utf8_bom_only(&entry.raw_bytes);
+                    let idx = *batch_idx_by_url.entry(full_url.clone()).or_insert_with(|| {
                         let i = batch_roots.len();
-                        batch_roots.push((final_u.clone(), Some(entry.code.clone())));
+                        let inline_code = (final_u == full_url).then_some(decoded_code);
+                        batch_roots.push((full_url.clone(), inline_code));
                         i
                     });
                     self.set_script_ctx(2, &final_u, ms.nonce.as_deref(), Some(&final_u));
@@ -1271,161 +1215,208 @@ impl Page {
             _ => Vec::new(),
         };
 
-        // Execute deferred scripts (interleaved classic `defer` + non-`async`
-        // `<script type="module">` in exact document order per HTML §4.12.1.1),
-        // then collect Wave 2 (`<script async>` classic bodies that continued
-        // downloading in the background) and execute arrived `async` scripts.
+        // Fetch Wave 2 (`defer` + `async` external classic scripts together in
+        // parallel so completion order distinguishes fast async scripts from
+        // slow defer/async scripts per HTML §4.12.1.1).
+        let mut wave2_arrival_rank: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        if !post_parse_classic_tasks.is_empty() {
+            let (wave2_results, wave2_cut) = super::preload::fetch_classic_script_wave(
+                post_parse_classic_tasks,
+                transport.clone(),
+                doc_referrer.clone(),
+                script_deadline,
+                fetch_backstop,
+                ASYNC_ONLY_GRACE,
+                std::sync::Arc::clone(&self.nav_progress),
+            )
+            .await;
+            if wave2_cut {
+                tracing::warn!(
+                    "execute_scripts: post-parse fetch deadline reached after {}/{} script bodies",
+                    self.nav_progress.script_arrivals(),
+                    external_total,
+                );
+            }
+            let (wave2_timings, wave2_failed, wave2_arrival) = helpers::decode_classic_wave(
+                wave2_results,
+                meta_for,
+                doc_charset.as_deref(),
+                page_url_snap.as_ref(),
+                &mut fetched,
+                &mut intercept_ids,
+            );
+            for (rank, idx) in wave2_arrival.into_iter().enumerate() {
+                wave2_arrival_rank.entry(idx).or_insert(rank);
+            }
+            for (url, err_msg, failure, intercept_id) in wave2_failed {
+                let row_id =
+                    self.record_failed_network_event(&url, "GET", "Script", err_msg, failure);
+                if let Some(pre) = intercept_id {
+                    self.rekey_network_row(&row_id, &pre);
+                }
+            }
+            if let Some(js) = &mut self.js {
+                js.push_resource_timings(wave2_timings);
+            }
+        }
+
+        // Order async classic scripts by actual download completion order;
+        // any async classic script that completed BEFORE the slowest defer
+        // script runs prior to `deferred_queue` (HTML §4.12.1.1).
+        async_classic_indices.sort_by_key(|idx| {
+            (
+                wave2_arrival_rank.get(idx).copied().unwrap_or(usize::MAX),
+                *idx,
+            )
+        });
+        let max_defer_rank = deferred_queue
+            .iter()
+            .filter_map(|item| match item {
+                PostParseItem::Classic(c_idx) => wave2_arrival_rank.get(c_idx).copied(),
+                PostParseItem::Module(_) => None,
+            })
+            .max();
+        let (early_async_classic, late_async_classic): (Vec<usize>, Vec<usize>) =
+            match max_defer_rank {
+                Some(max_dr) => async_classic_indices
+                    .into_iter()
+                    .partition(|idx| wave2_arrival_rank.get(idx).is_some_and(|&r| r < max_dr)),
+                None => (Vec::new(), async_classic_indices),
+            };
+
+        if let Some(js) = &mut self.js {
+            let rs_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
+            let _ = js.execute_script(
+                "<ready-interactive>",
+                "globalThis.__documentReadyState__ = 'interactive';\n\
+                 try { var __rs = new Event('readystatechange', {bubbles:false,cancelable:false}); if (typeof __diting_markTrusted === 'function') __diting_markTrusted(__rs); document.dispatchEvent(__rs); } catch(e) {}",
+            );
+            js.disarm_watchdog(rs_wd);
+        }
+
         let post_parse_phase_ms = script_deadline_ms.min(rem_before(350).max(50));
         let post_parse_deadline =
             tokio::time::Instant::now() + tokio::time::Duration::from_millis(post_parse_phase_ms);
-        let mut evaluated_modules: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        let mut async_only_tasks_opt = Some(async_only_tasks);
-        'post_parse: for (wave_idx, queue) in [deferred_queue, async_queue].into_iter().enumerate()
-        {
-            if wave_idx == 1 {
-                if let Some(async_tasks) = async_only_tasks_opt.take() {
-                    if !async_tasks.is_empty() {
-                        let (wave2_results, wave2_cut) = super::preload::fetch_classic_script_wave(
-                            async_tasks,
-                            transport.clone(),
-                            doc_referrer.clone(),
-                            script_deadline,
-                            fetch_backstop,
-                            ASYNC_ONLY_GRACE,
-                            std::sync::Arc::clone(&self.nav_progress),
-                        )
-                        .await;
-                        if wave2_cut {
-                            tracing::warn!(
-                                "execute_scripts: async fetch deadline reached after {}/{} script bodies \
-                                 arrived; arrived async scripts still execute — raise via DITING_SCRIPT_DEADLINE_MS",
-                                self.nav_progress.script_arrivals(),
-                                external_total,
-                            );
-                        }
-                        let (wave2_timings, wave2_failed) =
-                            decode_wave(wave2_results, &mut fetched, &mut intercept_ids);
-                        for (url, err_msg, failure, intercept_id) in wave2_failed {
-                            let row_id = self.record_failed_network_event(
-                                &url, "GET", "Script", err_msg, failure,
-                            );
-                            if let Some(pre) = intercept_id {
-                                self.rekey_network_row(&row_id, &pre);
-                            }
-                        }
-                        if let Some(js) = &mut self.js {
-                            js.push_resource_timings(wave2_timings);
-                        }
-                    }
-                }
+        for c_idx in early_async_classic {
+            if tokio::time::Instant::now() >= post_parse_deadline {
+                break;
             }
-            for item in queue {
-                if tokio::time::Instant::now() >= post_parse_deadline {
-                    tracing::warn!(
-                        "execute_scripts: post-parse script deadline reached, skipping remaining deferred/async scripts"
+            let script = &all_to_execute[c_idx];
+            self.run_classic_with_ctx(
+                c_idx,
+                script.src.is_some(),
+                &script.inline,
+                script.nid,
+                &script.base_url,
+                -1,
+                script_deadline_ms,
+                ClassicScriptSecurity {
+                    nonce: script.nonce.as_deref(),
+                    integrity: script.integrity.as_deref(),
+                    crossorigin: script.crossorigin.as_deref(),
+                },
+                &mut fetched,
+                &intercept_ids,
+            );
+        }
+
+        for item in deferred_queue {
+            if tokio::time::Instant::now() >= post_parse_deadline {
+                tracing::warn!(
+                    "execute_scripts: post-parse script deadline reached, skipping remaining deferred scripts"
+                );
+                break;
+            }
+            match item {
+                PostParseItem::Classic(c_idx) => {
+                    let script = &all_to_execute[c_idx];
+                    self.run_classic_with_ctx(
+                        c_idx,
+                        script.src.is_some(),
+                        &script.inline,
+                        script.nid,
+                        &script.base_url,
+                        -1,
+                        script_deadline_ms,
+                        ClassicScriptSecurity {
+                            nonce: script.nonce.as_deref(),
+                            integrity: script.integrity.as_deref(),
+                            crossorigin: script.crossorigin.as_deref(),
+                        },
+                        &mut fetched,
+                        &intercept_ids,
                     );
-                    break 'post_parse;
                 }
-                match item {
-                    PostParseItem::Classic(c_idx) => {
-                        let script = &all_to_execute[c_idx];
-                        self.run_classic_with_ctx(
-                            c_idx,
-                            script.src.is_some(),
-                            &script.inline,
-                            script.nid,
-                            &script.base_url,
-                            -1,
-                            script_deadline_ms,
-                            ClassicScriptSecurity {
-                                nonce: script.nonce.as_deref(),
-                                integrity: script.integrity.as_deref(),
-                                crossorigin: script.crossorigin.as_deref(),
-                            },
-                            &mut fetched,
-                            &intercept_ids,
-                        );
-                    }
-                    PostParseItem::Module(m_idx) => {
-                        let Some(Some((batch_idx_opt, plan))) =
-                            planned_by_mod.get_mut(m_idx).map(Option::take)
-                        else {
-                            continue;
-                        };
-                        if let PlannedMod::Fail(nid) = plan {
-                            if !self.script_moved_from_prep_doc(nid) {
-                                self.fire_parser_script_event(nid, "error");
-                            }
-                            continue;
+                PostParseItem::Module(m_idx) => {
+                    let Some(Some((batch_idx_opt, plan))) =
+                        planned_by_mod.get_mut(m_idx).map(Option::take)
+                    else {
+                        continue;
+                    };
+                    if let PlannedMod::Fail(nid) = plan {
+                        if !self.script_moved_from_prep_doc(nid) {
+                            self.dispatch_parser_script_event_sync(nid, "error");
                         }
-                        let (Some(bi), Some(graph_res)) = (
-                            batch_idx_opt,
-                            batch_idx_opt.and_then(|i| loaded_graphs.get(i)),
-                        ) else {
-                            continue;
-                        };
-                        let budget = module_eval_budget_ms().min(rem_before(300).max(50));
-                        match (plan, graph_res) {
-                            (PlannedMod::Ext(url, nid, nonce), Ok(mid)) => {
-                                if self.script_moved_from_prep_doc(nid) {
-                                    continue;
-                                }
-                                if !evaluated_modules.insert(bi) {
-                                    self.fire_parser_script_event(nid, "load");
-                                    continue;
-                                }
-                                self.set_script_ctx(1, &url, nonce.as_deref(), Some(&url));
-                                let res = match self.js.as_mut() {
-                                    Some(js) => Some(
-                                        js.evaluate_loaded_module(
-                                            *mid,
-                                            budget,
-                                            &format!("Module {url}"),
-                                        )
-                                        .await,
-                                    ),
-                                    None => None,
-                                };
-                                self.set_script_ctx(0, "", None, None);
-                                if let Some(Ok(())) = res {
-                                    let em = std::collections::HashMap::new();
-                                    self.record_network_event(
-                                        &url, "GET", "Script", 200, &em, &em, 0,
-                                    );
-                                    self.fire_parser_script_event(nid, "load");
-                                } else if let Some(Err(e)) = res {
-                                    tracing::warn!("ES module error ({}): {}", url, e);
-                                    self.fire_parser_script_event(nid, "load");
-                                }
+                        continue;
+                    }
+                    let Some(graph_res) = batch_idx_opt.and_then(|i| loaded_graphs.get(i)) else {
+                        continue;
+                    };
+                    let budget = module_eval_budget_ms().min(rem_before(300).max(50));
+                    match (plan, graph_res) {
+                        (PlannedMod::Ext(url, nid, nonce), Ok(mid)) => {
+                            if self.script_moved_from_prep_doc(nid) {
+                                continue;
                             }
-                            (PlannedMod::Ext(url, nid, _), Err(e)) => {
+                            self.set_script_ctx(1, &url, nonce.as_deref(), Some(&url));
+                            let res = match self.js.as_mut() {
+                                Some(js) => Some(
+                                    js.evaluate_loaded_module(
+                                        *mid,
+                                        budget,
+                                        &format!("Module {url}"),
+                                    )
+                                    .await,
+                                ),
+                                None => None,
+                            };
+                            self.set_script_ctx(0, "", None, None);
+                            if let Some(Ok(())) = res {
+                                let em = std::collections::HashMap::new();
+                                self.record_network_event(&url, "GET", "Script", 200, &em, &em, 0);
+                                self.dispatch_parser_script_event_sync(nid, "load");
+                            } else if let Some(Err(e)) = res {
                                 tracing::warn!("ES module error ({}): {}", url, e);
-                                self.handle_module_graph_err(nid, e, &url, true);
+                                self.dispatch_parser_script_event_sync(nid, "load");
                             }
-                            (PlannedMod::Inl(nid, base, nonce), Ok(mid)) => {
-                                if self.script_moved_from_prep_doc(nid) {
-                                    continue;
-                                }
-                                self.set_script_ctx(1, &base, nonce.as_deref(), None);
-                                if let Some(js) = self.js.as_mut() {
-                                    if let Err(e) = js
-                                        .evaluate_loaded_module(*mid, budget, "Inline module")
-                                        .await
-                                    {
-                                        tracing::warn!("Inline ES module error: {}", e);
-                                    }
-                                }
-                                self.set_script_ctx(0, "", None, None);
+                        }
+                        (PlannedMod::Ext(url, nid, _), Err(e)) => {
+                            tracing::warn!("ES module error ({}): {}", url, e);
+                            self.handle_module_graph_err(nid, e, &url, true);
+                        }
+                        (PlannedMod::Inl(nid, base, nonce), Ok(mid)) => {
+                            if self.script_moved_from_prep_doc(nid) {
+                                continue;
                             }
-                            (PlannedMod::Inl(nid, base, _), Err(e)) => {
-                                tracing::warn!("Inline ES module error: {}", e);
-                                self.handle_module_graph_err(nid, e, &base, false);
-                            }
-                            (PlannedMod::Fail(nid), _) => {
-                                if !self.script_moved_from_prep_doc(nid) {
-                                    self.fire_parser_script_event(nid, "error");
+                            self.set_script_ctx(1, &base, nonce.as_deref(), None);
+                            if let Some(js) = self.js.as_mut() {
+                                if let Err(e) = js
+                                    .evaluate_loaded_module(*mid, budget, "Inline module")
+                                    .await
+                                {
+                                    tracing::warn!("Inline ES module error: {}", e);
                                 }
+                            }
+                            self.set_script_ctx(0, "", None, None);
+                        }
+                        (PlannedMod::Inl(nid, base, _), Err(e)) => {
+                            tracing::warn!("Inline ES module error: {}", e);
+                            self.handle_module_graph_err(nid, e, &base, false);
+                        }
+                        (PlannedMod::Fail(nid), _) => {
+                            if !self.script_moved_from_prep_doc(nid) {
+                                self.dispatch_parser_script_event_sync(nid, "error");
                             }
                         }
                     }
@@ -1434,23 +1425,7 @@ impl Page {
         }
 
         if let Some(js) = &mut self.js {
-            // Promote any completed speculative module preloads into the ready
-            // cache and drop still-pending unimported ones so leftover hung
-            // `<link rel="modulepreload">` fetches cannot stall post-load
-            // settle or `NetworkIdle`.
             js.clear_pending_module_preloads();
-            // Spec order: readyState -> interactive, fire DOMContentLoaded on
-            // both document and window. The window `load` event intentionally
-            // does NOT fire here: script elements — parser-inserted and
-            // dynamically-inserted alike — delay the load event until they
-            // execute (#44), so load waits for the settle loop below. A
-            // listener registered by a late-arriving dynamic script
-            // (proxydetect-style visual suites hang their whole scheduler on
-            // `window.addEventListener("load", …)`) must catch the event.
-            // A page's DOMContentLoaded listener can spin exactly like a
-            // script can — without a bound it would pin this synchronous
-            // execute_script (and the whole session thread) forever. 5s
-            // matches the per-script guard.
             let dcl_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
             let _ = js.execute_script("<dcl-events>",
                 "globalThis.__documentReadyState__ = 'interactive';\n\
@@ -1459,33 +1434,53 @@ impl Page {
         }
 
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
-            // Caller explicitly asked for DOMContentLoaded: flush immediate
-            // microtasks / DCL callbacks briefly and return without blocking
-            // on pre-load settle, `window.load`, or post-load settle.
             self.settle_until_idle(50).await;
             return;
         }
 
-        // (#44) Give dynamically-inserted scripts their landing window before
-        // load fires, bounded so `load` still fires inside `nav_deadline`.
+        if !late_async_classic.is_empty() {
+            self.settle_until_idle(250).await;
+        }
+        for c_idx in late_async_classic {
+            if tokio::time::Instant::now() >= post_parse_deadline {
+                break;
+            }
+            let script = &all_to_execute[c_idx];
+            self.run_classic_with_ctx(
+                c_idx,
+                script.src.is_some(),
+                &script.inline,
+                script.nid,
+                &script.base_url,
+                -1,
+                script_deadline_ms,
+                ClassicScriptSecurity {
+                    nonce: script.nonce.as_deref(),
+                    integrity: script.integrity.as_deref(),
+                    crossorigin: script.crossorigin.as_deref(),
+                },
+                &mut fetched,
+                &intercept_ids,
+            );
+        }
+
+        self.execute_async_modules_in_completion_order(
+            async_module_specs,
+            &module_sources,
+            nav_deadline,
+            post_parse_deadline,
+        )
+        .await;
+
         let pre_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(300));
         self.settle_pending_work_until(pre_load_ceil, None).await;
 
         if self.pending_parser_media.is_empty() {
             if let Some(js) = &mut self.js {
-                // (#44) Now that the settle loop has let dynamically-inserted
-                // scripts land and execute, the load lifecycle closes: readyState
-                // flips to complete and load fires. The dispatch fires every
-                // handler path exactly once, with a real Event: the window.onload
-                // property via __windowOnHandlers, and the `<body onload="...">`
-                // content attribute via the body-reflecting fallback in the
-                // window dispatch wrapper (the #37 contract — byte-WAF challenge
-                // pages drive their whole PoW from `<body onload="readygo()">`).
-                // A load listener can spin exactly like a script can, so the 5s
-                // watchdog bound carries over.
                 let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
                 let _ = js.execute_script("<load-events>",
                     "globalThis.__documentReadyState__ = 'complete';\n\
+                     try { var __rs = new Event('readystatechange', {bubbles:false,cancelable:false}); if (typeof __diting_markTrusted === 'function') __diting_markTrusted(__rs); document.dispatchEvent(__rs); } catch(e) {}\n\
                      try { var __ld = new Event('load', {bubbles:false,cancelable:false}); if (typeof __diting_markTrusted === 'function') __diting_markTrusted(__ld); window.dispatchEvent(__ld); } catch(e) {}");
                 js.disarm_watchdog(load_wd);
             }

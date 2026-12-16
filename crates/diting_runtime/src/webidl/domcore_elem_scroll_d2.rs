@@ -3,10 +3,11 @@
 //! `scrollBy`, writing-mode/RTL logical-axis mapping, `scroll-margin`,
 //! `scroll-padding`, flat-tree traversal, and `scroll`/`scrollend` event dispatch.
 
+pub(crate) mod promises;
+
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::convert::throw_type_error;
 use super::crypto_keys_d1p::set_bool;
 use super::domcore_elem_box_d2::{
     el_extent, el_scroll_extent, is_native_scroll_container, is_viewport_root,
@@ -292,7 +293,7 @@ pub(super) unsafe extern "C" fn cb_el_scroll_pos_set(info: *const FunctionCallba
     let pre_suppress =
         get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
     if !pre_suppress && should_smooth_scroll(scope, global, this, "auto") {
-        perform_scroll_to_coords(
+        let _ = perform_scroll_to_coords(
             scope,
             global,
             this,
@@ -396,6 +397,8 @@ pub(crate) fn cancel_smooth_scroll(scope: &mut v8::PinScope<'_, '_>, el: Local<'
         let _ = bump_smooth_gen(scope, el);
     }
     set_smooth_active(scope, el, false);
+    promises::clear_smooth_target(scope, el);
+    promises::settle_smooth_resolvers(scope, el, true);
 }
 
 pub(super) fn should_smooth_scroll(
@@ -423,9 +426,7 @@ pub(super) fn should_smooth_scroll(
             } else {
                 scroller
             };
-            call_global(scope, global, "getComputedStyle", &[styled_el.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .is_some_and(|cs| cs_str(scope, cs, "scrollBehavior") == "smooth")
+            promises::has_smooth_scroll_behavior_elem(scope, global, styled_el)
         }
     }
 }
@@ -546,6 +547,12 @@ pub(super) unsafe extern "C" fn cb_smooth_scroll_tick(info: *const FunctionCallb
     if cur_gen != gen_id {
         return;
     }
+    if promises::is_scroller_detached(scope, scroller) {
+        set_smooth_active(scope, scroller, false);
+        promises::clear_smooth_target(scope, scroller);
+        promises::settle_smooth_resolvers(scope, scroller, true);
+        return;
+    }
     let sx = st
         .get_index(scope, 1)
         .and_then(|v| v.number_value(scope))
@@ -597,22 +604,39 @@ pub(super) unsafe extern "C" fn cb_smooth_scroll_tick(info: *const FunctionCallb
         schedule_smooth_scroll(scope, global, scroller, sx, sy, tx, ty, step + 1, gen_id);
     } else {
         set_smooth_active(scope, scroller, false);
+        promises::clear_smooth_target(scope, scroller);
         dispatch_scroll_event_only(scope, global, scroller, "scrollend");
+        promises::settle_smooth_resolvers(scope, scroller, false);
     }
 }
 
-pub(crate) fn perform_scroll_to_coords<'s>(
+fn snap_near_int(v: f64) -> f64 {
+    let r = v.round();
+    if (v - r).abs() <= 1e-3 {
+        r
+    } else {
+        v
+    }
+}
+
+pub(crate) fn perform_scroll_to_coords_ex<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'s, v8::Object>,
     left_num: Option<f64>,
     top_num: Option<f64>,
     behavior: &str,
-) {
+    group_entry: Option<Local<'s, v8::Value>>,
+) -> (Option<Local<'s, v8::Promise>>, (f64, f64), bool) {
     if left_num.is_none() && top_num.is_none() {
         // CSSOM View: a no-op scrollTo({}) / scrollBy({}) with neither axis
         // specified must not interrupt an ongoing smooth scroll.
-        return;
+        let p = if group_entry.is_none() {
+            promises::make_resolved_scroll_promise(scope, false)
+        } else {
+            None
+        };
+        return (p, (0.0, 0.0), false);
     }
     let root = root_scroller(scope, global, this);
     let is_vp = is_viewport_root(scope, root);
@@ -620,7 +644,12 @@ pub(crate) fn perform_scroll_to_coords<'s>(
         && (has_no_layout_box(scope, global, root)
             || is_explicitly_unscrollable_box(scope, global, root))
     {
-        return;
+        let p = if group_entry.is_none() {
+            promises::make_resolved_scroll_promise(scope, false)
+        } else {
+            None
+        };
+        return (p, (0.0, 0.0), false);
     }
     let bl = get_prop(scope, root, "scrollLeft")
         .and_then(|v| v.number_value(scope))
@@ -631,16 +660,37 @@ pub(crate) fn perform_scroll_to_coords<'s>(
         .filter(|n| !n.is_nan())
         .unwrap_or(0.0);
     if should_smooth_scroll(scope, global, root, behavior) {
-        let tx = left_num
-            .map(|lv| clamp_scroll_target(scope, global, root, is_vp, true, lv))
-            .unwrap_or(bl);
-        let ty = top_num
-            .map(|tv| clamp_scroll_target(scope, global, root, is_vp, false, tv))
-            .unwrap_or(bt);
+        let tx = snap_near_int(
+            left_num
+                .map(|lv| clamp_scroll_target(scope, global, root, is_vp, true, lv))
+                .unwrap_or(bl),
+        );
+        let ty = snap_near_int(
+            top_num
+                .map(|tv| clamp_scroll_target(scope, global, root, is_vp, false, tv))
+                .unwrap_or(bt),
+        );
         if (tx - bl).abs() > 1e-6 || (ty - bt).abs() > 1e-6 {
-            let gen_id = bump_smooth_gen(scope, root);
-            set_smooth_active(scope, root, true);
-            schedule_smooth_scroll(scope, global, root, bl, bt, tx, ty, 0, gen_id);
+            let same_ongoing = is_smooth_active(scope, root)
+                && promises::matches_active_smooth_target(scope, root, tx, ty);
+            if !same_ongoing {
+                if is_smooth_active(scope, root) {
+                    promises::settle_smooth_resolvers(scope, root, true);
+                }
+                let gen_id = bump_smooth_gen(scope, root);
+                set_smooth_active(scope, root, true);
+                promises::set_smooth_target(scope, root, tx, ty);
+                schedule_smooth_scroll(scope, global, root, bl, bt, tx, ty, 0, gen_id);
+            }
+            if let Some(ge) = group_entry {
+                promises::push_smooth_entry(scope, root, ge);
+                return (None, (tx - bl, ty - bt), true);
+            }
+            if let Some((promise, res_fn)) = promises::new_deferred_promise(scope, global) {
+                promises::push_smooth_entry(scope, root, res_fn.into());
+                return (Some(promise), (tx - bl, ty - bt), true);
+            }
+            return (None, (tx - bl, ty - bt), true);
         } else if is_smooth_active(scope, root) {
             cancel_smooth_scroll(scope, root);
             let t_bool = v8::Boolean::new(scope, true);
@@ -650,17 +700,22 @@ pub(crate) fn perform_scroll_to_coords<'s>(
             set_bool(scope, root, "_scrollSuppress", false);
             dispatch_scroll_event_only(scope, global, root, "scrollend");
         }
-        return;
+        let p = if group_entry.is_none() {
+            promises::make_resolved_scroll_promise(scope, false)
+        } else {
+            None
+        };
+        return (p, (0.0, 0.0), false);
     }
     let was_smooth = is_smooth_active(scope, root);
     cancel_smooth_scroll(scope, root);
     let t_bool = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_scrollSuppress", t_bool.into());
     if let Some(lv) = left_num {
-        set_num(scope, this, "scrollLeft", lv);
+        set_num(scope, this, "scrollLeft", snap_near_int(lv));
     }
     if let Some(tv) = top_num {
-        set_num(scope, this, "scrollTop", tv);
+        set_num(scope, this, "scrollTop", snap_near_int(tv));
     }
     set_bool(scope, this, "_scrollSuppress", false);
     let al = get_prop(scope, root, "scrollLeft")
@@ -676,6 +731,23 @@ pub(crate) fn perform_scroll_to_coords<'s>(
     } else if was_smooth {
         dispatch_scroll_event_only(scope, global, root, "scrollend");
     }
+    let p = if group_entry.is_none() {
+        promises::make_resolved_scroll_promise(scope, false)
+    } else {
+        None
+    };
+    (p, (0.0, 0.0), false)
+}
+
+pub(crate) fn perform_scroll_to_coords<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'s, v8::Object>,
+    left_num: Option<f64>,
+    top_num: Option<f64>,
+    behavior: &str,
+) -> Option<Local<'s, v8::Promise>> {
+    perform_scroll_to_coords_ex(scope, global, this, left_num, top_num, behavior, None).0
 }
 
 /// CSSOM View §6.2 "Determine the scroll-into-view position" for one physical axis
@@ -960,6 +1032,7 @@ struct ScrollAlignCfg<'a> {
     is_root: bool,
     scrollport: (f64, f64, f64, f64),
     sm: (f64, f64, f64, f64),
+    pending_shift: (f64, f64),
     block: &'a str,
     inline: &'a str,
     behavior: &'a str,
@@ -971,20 +1044,22 @@ fn scroll_container_to_target<'s>(
     scroller: Local<'s, v8::Object>,
     target: Local<'_, v8::Object>,
     cfg: &ScrollAlignCfg<'_>,
-) {
+    group_entry: Option<Local<'s, v8::Value>>,
+) -> ((f64, f64), bool) {
     let ScrollAlignCfg {
         is_root,
         scrollport,
         sm,
+        pending_shift,
         block,
         inline,
         behavior,
     } = *cfg;
     let Some((et_raw, el_raw, ew_raw, eh_raw)) = rect_quad(scope, target) else {
-        return;
+        return ((0.0, 0.0), false);
     };
-    let et = et_raw - sm.0;
-    let el_l = el_raw - sm.3;
+    let et = et_raw - pending_shift.1 - sm.0;
+    let el_l = el_raw - pending_shift.0 - sm.3;
     let ew = (ew_raw + sm.3 + sm.1).max(0.0);
     let eh = (eh_raw + sm.0 + sm.2).max(0.0);
 
@@ -1029,14 +1104,25 @@ fn scroll_container_to_target<'s>(
     };
 
     if next_sl.is_some() || next_st.is_some() {
-        perform_scroll_to_coords(scope, global, scroller, next_sl, next_st, behavior);
+        let (_, delta, started_smooth) = perform_scroll_to_coords_ex(
+            scope,
+            global,
+            scroller,
+            next_sl,
+            next_st,
+            behavior,
+            group_entry,
+        );
+        return (delta, started_smooth);
     }
+    ((0.0, 0.0), false)
 }
 
 pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     if scope.is_execution_terminating() {
         return;
@@ -1059,6 +1145,7 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
     let mut behavior = "auto".to_string();
     if let Some(o) = opts {
         const PRE: &str = "Failed to execute 'scrollIntoView' on 'Element'";
+        v8::tc_scope!(let tc, scope);
         for (prop, allowed, dst) in [
             (
                 "behavior",
@@ -1077,31 +1164,51 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
             ),
             ("container", &["all", "nearest"][..], &mut container),
         ] {
-            if let Some(v) = get_prop(scope, o, prop) {
-                if !v.is_undefined() {
-                    let Some(s) = v.to_string(scope) else {
-                        return;
-                    };
-                    let val = s.to_rust_string_lossy(scope);
-                    if !allowed.contains(&val.as_str()) {
-                        throw_type_error(
-                            scope,
-                            &format!("{PRE}: Failed to read the '{prop}' property from 'ScrollIntoViewOptions': The provided value '{val}' is not a valid enum value."),
-                        );
-                        return;
+            let pk = v8_str(tc, prop);
+            let Some(v) = o.get(tc, pk.into()) else {
+                if let Some(exc) = tc.exception() {
+                    tc.reset();
+                    if let Some(p) = promises::make_rejected_promise(tc, exc) {
+                        rv.set(p.into());
                     }
-                    *dst = val;
                 }
+                return;
+            };
+            if !v.is_undefined() {
+                let Some(s) = v.to_string(tc) else {
+                    if let Some(exc) = tc.exception() {
+                        tc.reset();
+                        if let Some(p) = promises::make_rejected_promise(tc, exc) {
+                            rv.set(p.into());
+                        }
+                    }
+                    return;
+                };
+                let val = s.to_rust_string_lossy(tc);
+                if !allowed.contains(&val.as_str()) {
+                    let msg = format!("{PRE}: Failed to read the '{prop}' property from 'ScrollIntoViewOptions': The provided value '{val}' is not a valid enum value.");
+                    if let Some(p) = promises::make_type_error_rejected_promise(tc, &msg) {
+                        rv.set(p.into());
+                    }
+                    return;
+                }
+                *dst = val;
             }
         }
     }
 
     if has_no_layout_box(scope, global, this) {
+        if let Some(p) = promises::make_resolved_scroll_promise(scope, false) {
+            rv.set(p.into());
+        }
         return;
     }
     let owner_doc = get_prop(scope, this, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| get_prop(scope, global, "document"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let doc_root = owner_doc
+        .and_then(|d| get_prop(scope, d, "documentElement"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let Some(root) = owner_doc
         .and_then(|d| {
@@ -1111,32 +1218,49 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
         })
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
+        if let Some(p) = promises::make_resolved_scroll_promise(scope, false) {
+            rv.set(p.into());
+        }
         return;
     };
+
+    let Some((outer_promise, outer_res_fn)) = promises::new_deferred_promise(scope, global) else {
+        return;
+    };
+    let grp_state = v8::Array::new(scope, 2);
+    let z0 = v8::Integer::new(scope, 0);
+    let fl0 = v8::Boolean::new(scope, false);
+    grp_state.set_index(scope, 0, z0.into());
+    grp_state.set_index(scope, 1, fl0.into());
+    let grp_pair = v8::Array::new(scope, 2);
+    grp_pair.set_index(scope, 0, outer_res_fn.into());
+    grp_pair.set_index(scope, 1, grp_state.into());
+    let mut smooth_count: i32 = 0;
 
     let sm = scroll_margin_sides(scope, global, this);
-    let is_fixed_el = |sc: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> bool {
-        call_global(sc, global, "getComputedStyle", &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .is_some_and(|cs| cs_str(sc, cs, "position") == "fixed")
-    };
-    if is_fixed_el(scope, this) {
-        return;
-    }
-
     let mut hit_fixed = false;
     let mut scrolled_nearest = false;
-    let mut cur = flat_tree_parent(scope, this);
+    let mut pending_shift = (0.0f64, 0.0f64);
+    let mut cur = this;
     let mut steps = 0usize;
-    while let Some(node) = cur {
-        if node.strict_equals(root.into())
-            || steps >= 16_384
-            || ((steps & 0x3ff) == 0 && scope.is_execution_terminating())
-        {
+    loop {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
             break;
         }
         steps += 1;
-        let node_fixed = is_fixed_el(scope, node);
+        let next_cb =
+            promises::containing_block_step(scope, global, cur, doc_root, flat_tree_parent);
+        let node = match next_cb {
+            promises::ContainingBlock::Viewport => {
+                hit_fixed = true;
+                break;
+            }
+            promises::ContainingBlock::Root => break,
+            promises::ContainingBlock::Element(anc) => anc,
+        };
+        if node.strict_equals(root.into()) {
+            break;
+        }
         if is_native_scroll_container(scope, global, node) && !is_viewport_root(scope, node) {
             if let Some((bt, bl, bw, bh)) = rect_quad(scope, node) {
                 let (ct, cl, cw, ch) =
@@ -1150,11 +1274,24 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
                         is_root: false,
                         scrollport: (ct, cl, cw, ch),
                         sm,
+                        pending_shift,
                         block: &block,
                         inline: &inline,
                         behavior: &behavior,
                     };
-                    scroll_container_to_target(scope, global, node, this, &cfg);
+                    let (delta, started) = scroll_container_to_target(
+                        scope,
+                        global,
+                        node,
+                        this,
+                        &cfg,
+                        Some(grp_pair.into()),
+                    );
+                    if started {
+                        smooth_count += 1;
+                        pending_shift.0 += delta.0;
+                        pending_shift.1 += delta.1;
+                    }
                 }
             }
             if container == "nearest" {
@@ -1162,160 +1299,99 @@ pub(super) unsafe extern "C" fn cb_el_scroll_into_view(info: *const FunctionCall
                 break;
             }
         }
-        if node_fixed {
-            hit_fixed = true;
-            break;
-        }
-        cur = flat_tree_parent(scope, node).filter(|next| !next.strict_equals(node.into()));
+        cur = node;
     }
 
-    if hit_fixed || scrolled_nearest {
-        return;
-    }
-    let (vw, vh) = if is_iframe_doc_fast(scope, global, root) {
-        if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[root.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let iw = get_prop(scope, ivp, "w")
-                .and_then(|v| v.number_value(scope))
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(300.0);
-            let ih = get_prop(scope, ivp, "h")
-                .and_then(|v| v.number_value(scope))
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(150.0);
-            (iw, ih)
+    if !hit_fixed && !scrolled_nearest {
+        let (vw, vh) = if is_iframe_doc_fast(scope, global, root) {
+            if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[root.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let iw = get_prop(scope, ivp, "w")
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(300.0);
+                let ih = get_prop(scope, ivp, "h")
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(150.0);
+                (iw, ih)
+            } else {
+                implicit_root_viewport(scope, global)
+            }
         } else {
             implicit_root_viewport(scope, global)
+        };
+        let root_cfg = ScrollAlignCfg {
+            is_root: true,
+            scrollport: (0.0, 0.0, vw, vh),
+            sm,
+            pending_shift,
+            block: &block,
+            inline: &inline,
+            behavior: &behavior,
+        };
+        let (_, started) =
+            scroll_container_to_target(scope, global, root, this, &root_cfg, Some(grp_pair.into()));
+        if started {
+            smooth_count += 1;
         }
-    } else {
-        implicit_root_viewport(scope, global)
-    };
-    let root_cfg = ScrollAlignCfg {
-        is_root: true,
-        scrollport: (0.0, 0.0, vw, vh),
-        sm,
-        block: &block,
-        inline: &inline,
-        behavior: &behavior,
-    };
-    scroll_container_to_target(scope, global, root, this, &root_cfg);
-}
+    }
 
-/// WebIDL overload validation for `Element.prototype.{scroll, scrollTo, scrollBy}`:
-/// 0 args -> `(undefined, undefined, "auto")` (empty options dict);
-/// 1 arg -> `ScrollToOptions` dictionary (`undefined`/`null`/Object, validating `behavior`);
-/// >=2 args -> `(x, y, "auto")` coordinates.
-fn parse_scroll_args<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    args: &FunctionCallbackArguments<'s>,
-    method: &str,
-) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Value>, String)> {
-    let argc = args.length();
-    if argc == 0 {
-        let u = v8::undefined(scope);
-        return Some((u.into(), u.into(), "auto".to_string()));
+    if smooth_count == 0 {
+        promises::resolve_scroll_fn(scope, outer_res_fn, false);
+    } else {
+        let sc_v = v8::Integer::new(scope, smooth_count);
+        grp_state.set_index(scope, 0, sc_v.into());
     }
-    if argc == 1 {
-        let x = args.get(0);
-        if x.is_undefined() || x.is_null() {
-            let u = v8::undefined(scope);
-            return Some((u.into(), u.into(), "auto".to_string()));
-        }
-        if !x.is_object() {
-            throw_type_error(
-                scope,
-                &format!(
-                    "Failed to execute '{method}' on 'Element': The provided value is not of type 'ScrollToOptions'."
-                ),
-            );
-            return None;
-        }
-        let xo = Local::<v8::Object>::try_from(x).ok()?;
-        let bk = v8_str(scope, "behavior");
-        let bv = xo.get(scope, bk.into())?;
-        let mut behavior = "auto".to_string();
-        if !bv.is_undefined() {
-            let bs = bv.to_string(scope)?.to_rust_string_lossy(scope);
-            if !matches!(bs.as_str(), "auto" | "instant" | "smooth") {
-                throw_type_error(
-                    scope,
-                    &format!(
-                        "Failed to execute '{method}' on 'Element': Failed to read the 'behavior' property from 'ScrollToOptions': The provided value '{bs}' is not a valid enum value of type ScrollBehavior."
-                    ),
-                );
-                return None;
-            }
-            behavior = bs;
-        }
-        let lk = v8_str(scope, "left");
-        let left = xo.get(scope, lk.into())?;
-        let tk = v8_str(scope, "top");
-        let top = xo.get(scope, tk.into())?;
-        return Some((left, top, behavior));
-    }
-    Some((args.get(0), args.get(1), "auto".to_string()))
+    rv.set(outer_promise.into());
 }
 
 pub(super) unsafe extern "C" fn cb_el_scroll_to(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     if scope.is_execution_terminating() {
         return;
     }
     let this = args.this();
-    let Some((left, top, behavior)) = parse_scroll_args(scope, &args, "scrollTo") else {
-        return;
-    };
-    let left_num = if !left.is_undefined() {
-        let Some(n) = left.number_value(scope) else {
-            return;
+    let (left_num, top_num, behavior) =
+        match promises::eval_scroll_coords(scope, &args, "Element", "scrollTo") {
+            Ok(v) => v,
+            Err(exc) => {
+                if let Some(e) = exc {
+                    scope.throw_exception(e);
+                }
+                return;
+            }
         };
-        Some(if n.is_finite() { n } else { 0.0 })
-    } else {
-        None
-    };
-    let top_num = if !top.is_undefined() {
-        let Some(n) = top.number_value(scope) else {
-            return;
-        };
-        Some(if n.is_finite() { n } else { 0.0 })
-    } else {
-        None
-    };
     let global = scope.get_current_context().global(scope);
-    perform_scroll_to_coords(scope, global, this, left_num, top_num, &behavior);
+    if let Some(p) = perform_scroll_to_coords(scope, global, this, left_num, top_num, &behavior) {
+        rv.set(p.into());
+    }
 }
 
 pub(super) unsafe extern "C" fn cb_el_scroll_by(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     if scope.is_execution_terminating() {
         return;
     }
     let this = args.this();
-    let Some((dl_v, dt_v, behavior)) = parse_scroll_args(scope, &args, "scrollBy") else {
-        return;
-    };
-    let dl = if !dl_v.is_undefined() {
-        let Some(n) = dl_v.number_value(scope) else {
+    let (dl, dt, behavior) = match promises::eval_scroll_coords(scope, &args, "Element", "scrollBy")
+    {
+        Ok(v) => v,
+        Err(exc) => {
+            if let Some(e) = exc {
+                scope.throw_exception(e);
+            }
             return;
-        };
-        Some(if n.is_finite() { n } else { 0.0 })
-    } else {
-        None
-    };
-    let dt = if !dt_v.is_undefined() {
-        let Some(n) = dt_v.number_value(scope) else {
-            return;
-        };
-        Some(if n.is_finite() { n } else { 0.0 })
-    } else {
-        None
+        }
     };
     let global = scope.get_current_context().global(scope);
     let root = root_scroller(scope, global, this);
@@ -1329,5 +1405,7 @@ pub(super) unsafe extern "C" fn cb_el_scroll_by(info: *const FunctionCallbackInf
         .unwrap_or(0.0);
     let left_num = dl.map(|d| bl + d);
     let top_num = dt.map(|d| bt + d);
-    perform_scroll_to_coords(scope, global, this, left_num, top_num, &behavior);
+    if let Some(p) = perform_scroll_to_coords(scope, global, this, left_num, top_num, &behavior) {
+        rv.set(p.into());
+    }
 }

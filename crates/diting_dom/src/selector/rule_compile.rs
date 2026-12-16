@@ -130,6 +130,9 @@ fn strip_valid_unboxed_pseudo_element(part: &str) -> Option<&str> {
     {
         return None;
     }
+    if let Some((base, _)) = super::selector_pseudo::split_prefixed_pseudo_element(part) {
+        return Some(base);
+    }
     let valid = matches!(
         suffix,
         "backdrop"
@@ -148,16 +151,12 @@ fn strip_valid_unboxed_pseudo_element(part: &str) -> Option<&str> {
             | "checkmark"
             | "picker-icon"
             | "view-transition"
-    ) || ((suffix.starts_with("-webkit-") || suffix.starts_with("-moz-"))
-        && suffix
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        || ((suffix.starts_with("highlight(")
-            || suffix.starts_with("view-transition-group(")
-            || suffix.starts_with("view-transition-image-pair(")
-            || suffix.starts_with("view-transition-old(")
-            || suffix.starts_with("view-transition-new("))
-            && suffix.ends_with(')'));
+    ) || ((suffix.starts_with("highlight(")
+        || suffix.starts_with("view-transition-group(")
+        || suffix.starts_with("view-transition-image-pair(")
+        || suffix.starts_with("view-transition-old(")
+        || suffix.starts_with("view-transition-new("))
+        && suffix.ends_with(')'));
     valid.then(|| &part[..dc])
 }
 

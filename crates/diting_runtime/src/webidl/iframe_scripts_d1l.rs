@@ -481,16 +481,17 @@ pub(super) fn order_iframe_scripts<'s>(
         let Ok(el) = Local::<v8::Object>::try_from(v) else {
             continue;
         };
-        let ty = call_method(scope, el, "getAttribute", &[k_type.into()])
-            .filter(|x| x.boolean_value(scope))
-            .map(|x| x.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+        let raw_ty = call_method(scope, el, "getAttribute", &[k_type.into()])
+            .filter(|x| x.is_string())
+            .map(|x| x.to_rust_string_lossy(scope))
             .unwrap_or_default();
-        let is_mod = ty == "module";
+        let is_mod = raw_ty.eq_ignore_ascii_case("module");
+        let is_im = raw_ty.eq_ignore_ascii_case("importmap");
         let has_defer = call_method(scope, el, "hasAttribute", &[k_defer.into()])
             .is_some_and(|x| x.boolean_value(scope));
         let has_src = call_method(scope, el, "hasAttribute", &[k_src.into()])
             .is_some_and(|x| x.boolean_value(scope));
-        if is_mod || (has_defer && has_src && ty != "importmap") {
+        if is_mod || (has_defer && has_src && !is_im) {
             deferred.push(v);
         } else {
             immediate.push(v);
@@ -1121,10 +1122,14 @@ pub(super) fn is_script_type_executable(
     let tk = v8_str(scope, "type");
     let raw_ty = call_method(scope, script, "getAttribute", &[tk.into()])
         .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+        .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if raw_ty == "module" {
+    if raw_ty.eq_ignore_ascii_case("module") {
         return true;
+    }
+    let ty_lo = raw_ty.trim().to_ascii_lowercase();
+    if ty_lo == "module" {
+        return false;
     }
     let nm = v8_str(scope, "nomodule");
     if call_method(scope, script, "hasAttribute", &[nm.into()])
@@ -1134,7 +1139,7 @@ pub(super) fn is_script_type_executable(
     }
     raw_ty.is_empty()
         || matches!(
-            raw_ty.as_str(),
+            ty_lo.as_str(),
             "text/javascript"
                 | "application/javascript"
                 | "application/ecmascript"
@@ -1173,6 +1178,124 @@ pub(super) fn script_resolve_url_safe(
     u.and_then(|o| get_prop(tc, o, "href"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(tc))
+}
+
+pub(super) fn ct_has_charset(ct: &str) -> bool {
+    ct.split(';').skip(1).any(|p| {
+        let mut kv = p.splitn(2, '=');
+        let k = kv.next().unwrap_or("").trim();
+        let v = kv.next().unwrap_or("").trim().trim_matches('"');
+        k.eq_ignore_ascii_case("charset") && !v.is_empty()
+    })
+}
+
+pub(super) fn decode_script_body_with_fallback_charset<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    parsed: Local<'_, v8::Object>,
+    fallback_cs: &str,
+) -> Local<'s, v8::Value> {
+    let resp_ct = get_prop(scope, parsed, "headers")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|hdrs| {
+            get_prop(scope, hdrs, "content-type").or_else(|| get_prop(scope, hdrs, "Content-Type"))
+        })
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if !fallback_cs.is_empty()
+        && !fallback_cs.eq_ignore_ascii_case("utf-8")
+        && !fallback_cs.eq_ignore_ascii_case("utf8")
+        && !ct_has_charset(&resp_ct)
+    {
+        if let Some(b64) = get_prop(scope, parsed, "bodyBase64")
+            .filter(|v| v.is_string() && v.boolean_value(scope))
+        {
+            let bytes =
+                super::fetch_helpers_d1j::decode_base64_clean(&b64.to_rust_string_lossy(scope));
+            let eff_enc = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                "utf-8"
+            } else if bytes.starts_with(&[0xFE, 0xFF]) {
+                "utf-16be"
+            } else if bytes.starts_with(&[0xFF, 0xFE]) {
+                "utf-16le"
+            } else {
+                fallback_cs
+            };
+            if let Some(td_ctor) = get_prop(scope, global, "TextDecoder")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                v8::tc_scope!(let tc, scope);
+                let label = v8_str(tc, eff_enc);
+                if let Some(td) = td_ctor.new_instance(tc, &[label.into()]) {
+                    let ab = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+                    let ab_v = v8::ArrayBuffer::with_backing_store(tc, &ab);
+                    let len = ab_v.byte_length();
+                    if let Some(u8a) = v8::Uint8Array::new(tc, ab_v, 0, len) {
+                        if let Some(out) = call_method(tc, td, "decode", &[u8a.into()]) {
+                            if !tc.has_caught() {
+                                return out;
+                            }
+                            tc.reset();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    get_prop(scope, parsed, "body")
+        .filter(|v| v.boolean_value(scope))
+        .or_else(|| {
+            let b64 = get_prop(scope, parsed, "bodyBase64")
+                .filter(|v| v.is_string() && v.boolean_value(scope))?;
+            let decoded =
+                super::fetch_helpers_d1j::decode_base64_clean(&b64.to_rust_string_lossy(scope));
+            let text = String::from_utf8_lossy(&decoded);
+            Some(v8_str(scope, &text).into())
+        })
+        .unwrap_or_else(|| v8::undefined(scope).into())
+}
+
+pub(super) fn is_dynamic_module_fetch_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    err: Local<'_, v8::Value>,
+) -> bool {
+    Local::<v8::Object>::try_from(err).ok().is_some_and(|o| {
+        let nm = get_prop(scope, o, "name")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let msg = get_prop(scope, o, "message")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        nm == "TypeError"
+            && (msg.contains("Failed to fetch")
+                || msg.contains("returned HTTP")
+                || msg.contains("Refused to ")
+                || msg.contains("Blocked ")
+                || msg.contains("Failed to resolve")
+                || msg.contains("Invalid module"))
+    })
+}
+
+pub(super) fn capture_script_fallback_charset(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script: Local<'_, v8::Object>,
+) -> String {
+    let cs_k = v8_str(scope, "charset");
+    call_method(scope, script, "getAttribute", &[cs_k.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            get_prop(scope, global, "document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|d| get_prop(scope, d, "characterSet"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
 }
 
 pub(super) fn resolve_relative_urls_in_css(

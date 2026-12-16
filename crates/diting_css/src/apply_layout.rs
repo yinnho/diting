@@ -28,6 +28,24 @@ use crate::transition::{
     parse_translate_prop, Easing, TransitionSpec,
 };
 
+/// Parse an arbitrarily long CSS `<integer>` token and clamp to `i32::MIN..=i32::MAX`.
+pub(crate) fn parse_clamped_css_i32(v: &str) -> Option<i32> {
+    let s = v.trim();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let neg = bytes[0] == b'-';
+    let start = usize::from(bytes[0] == b'+' || neg);
+    if start >= bytes.len() || !bytes[start..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    match s.parse::<i32>() {
+        Ok(n) => Some(n),
+        Err(_) => Some(if neg { i32::MIN } else { i32::MAX }),
+    }
+}
+
 /// `apply_one` family: containers, overflow, shadows/filters, clamping, transforms.
 /// `None` = not this family's property; the caller tries the next one.
 pub(crate) fn apply_effects(
@@ -270,12 +288,13 @@ pub(crate) fn apply_effects(
             true
         }
         "z-index" => {
-            // `auto` (the initial value) stays None.
+            // `auto` (the initial value) stays None; valid arbitrarily long
+            // CSS integers clamp to i32::MIN..=i32::MAX (CSS Values 4).
             style.z_index = match v {
                 "auto" => None,
-                _ => match v.parse::<i32>() {
-                    n @ Ok(_) => n.ok(),
-                    Err(_) => return Some(false),
+                _ => match parse_clamped_css_i32(v) {
+                    Some(n) => Some(n),
+                    None => return Some(false),
                 },
             };
             true

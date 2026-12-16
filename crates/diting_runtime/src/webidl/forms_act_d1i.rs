@@ -313,6 +313,23 @@ pub(crate) fn enforce_radio_group_exclusivity(
     else {
         return;
     };
+    let fl = v8::Boolean::new(scope, false);
+    if !root.strict_equals(el.into()) && elem_tag(scope, root).eq_ignore_ascii_case("INPUT") {
+        let r_radio =
+            elem_attr(scope, root, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"));
+        if r_radio && elem_attr(scope, root, "name").as_deref() == Some(name.as_str()) {
+            let r_form = get_prop(scope, root, "form").unwrap_or_else(|| v8::null(scope).into());
+            let same_form = if el_form.is_null_or_undefined() && r_form.is_null_or_undefined() {
+                true
+            } else {
+                el_form.strict_equals(r_form)
+            };
+            if same_form && get_prop(scope, root, "checked").is_some_and(|v| v.boolean_value(scope))
+            {
+                set_prop(scope, root, "checked", fl.into());
+            }
+        }
+    }
     let sel = v8_str(scope, "input");
     let Some(all) = call_method(scope, root, "querySelectorAll", &[sel.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -322,7 +339,6 @@ pub(crate) fn enforce_radio_group_exclusivity(
     let len = get_prop(scope, all, "length")
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    let fl = v8::Boolean::new(scope, false);
     for i in 0..len {
         let Some(r) = all
             .get_index(scope, i)
@@ -1241,6 +1257,11 @@ pub(crate) unsafe extern "C" fn cb_form_reset_v2(info: *const FunctionCallbackIn
                     let _ = fi.delete(scope, nid);
                 }
                 super::html_input_sanitize_d1n::clear_cached_file_list(scope, global, f);
+                if let Some(swm) = get_prop(scope, global, "__diting_sharedFileList")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let _ = call_method(scope, swm, "delete", &[f.into()]);
+                }
             }
             clear_live(scope, f);
             if matches!(ftype.as_str(), "checkbox" | "radio") {

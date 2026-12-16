@@ -5,6 +5,8 @@
 //!
 //! Replaces lines 242–592 of `htmlelem.js`.
 
+pub(crate) mod extra;
+
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -24,7 +26,7 @@ use super::svg_values_d1q::{
 };
 
 pub(crate) fn htmlelem_form_iframe_external_refs() -> Vec<RawCb> {
-    vec![
+    let mut refs = vec![
         cb_htmlform_ctor,
         cb_form_elements_get,
         cb_form_length_get,
@@ -51,7 +53,9 @@ pub(crate) fn htmlelem_form_iframe_external_refs() -> Vec<RawCb> {
         cb_iframe_unused,
         cb_form_planned_nav,
         cb_form_px_ownkeys,
-    ]
+    ];
+    refs.extend_from_slice(&extra::extra_external_refs());
+    refs
 }
 
 pub(crate) fn collect_form_associated_controls<'s>(
@@ -935,7 +939,7 @@ pub(crate) fn install_form_and_iframe(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    if let Some((he_ctor, _)) = svg_proto(scope, global, "HTMLElement") {
+    if let Some((he_ctor, _he_proto)) = svg_proto(scope, global, "HTMLElement") {
         let he_slot = alloc_patch_slot(scope, global, he_ctor.into());
         if let Some((fc, fp)) = build_elem_sub_ctor(
             scope,

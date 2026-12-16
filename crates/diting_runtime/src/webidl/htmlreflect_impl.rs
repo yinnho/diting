@@ -91,7 +91,7 @@ fn parse_float_attr(v: Option<&str>) -> Option<f64> {
     let s = v?.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
     let b = s.as_bytes();
     let mut i = 0;
-    if i < b.len() && b[i] == b'-' {
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
         i += 1;
     }
     let digits_start = i;
@@ -216,6 +216,15 @@ fn parser_created(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bo
     };
     if nid.is_null_or_undefined() {
         return false;
+    }
+    let nk_ne = v8::String::new(scope, "__parserNonExecScripts").unwrap();
+    if let Some(ne) = global
+        .get(scope, nk_ne.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if call_m(scope, ne, "has", &[nid]).is_some_and(|v| v.boolean_value(scope)) {
+            return false;
+        }
     }
     call_m(scope, idx, "has", &[nid])
         .map(|v| v.boolean_value(scope))
@@ -522,11 +531,12 @@ pub(super) unsafe extern "C" fn cb_hr_get(info: *const FunctionCallbackInfo) {
                         .get_index(scope, i)
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     {
-                        if child
-                            .get(scope, ntk.into())
-                            .and_then(|v| v.int32_value(scope))
-                            == Some(3)
-                        {
+                        if matches!(
+                            child
+                                .get(scope, ntk.into())
+                                .and_then(|v| v.int32_value(scope)),
+                            Some(3 | 4)
+                        ) {
                             if let Some(dv) = child.get(scope, dk.into()) {
                                 if !dv.is_null_or_undefined() {
                                     out.push_str(&dv.to_rust_string_lossy(scope));

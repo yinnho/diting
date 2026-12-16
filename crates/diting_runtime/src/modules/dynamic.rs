@@ -111,31 +111,38 @@ pub fn import_module_dynamically<'s, 'i>(
         return Some(promise);
     }
 
-    // Fast path: the module is already loaded and fully evaluated — settle
-    // synchronously, no async machinery. A module still under TLA
-    // evaluation parks the resolver as a waiter instead.
+    // Fast path: the module is already in the map.
     if let Some(id) = map.get_id_typed(resolved_spec.as_str(), module_type) {
-        let module = map
-            .get_handle(id)
-            .map(|h| v8::Local::new(scope, h))
-            .expect("registered id has a handle");
-        if module.get_status() == v8::ModuleStatus::Evaluated {
-            let has_pending_tla = map
-                .pending_dyn_evaluations
-                .borrow()
-                .iter()
-                .any(|pending| pending.module_id == id);
-            if has_pending_tla {
-                map.pending_tla_waiters
-                    .borrow_mut()
-                    .entry(id)
-                    .or_default()
-                    .push(v8::Global::new(scope, resolver));
+        if let Some((_, exc)) = map.find_parse_error_dfs(id).map(|(i, e, _)| (i, e)) {
+            let exc_l = v8::Local::new(scope, exc);
+            let _ = resolver.reject(scope, exc_l);
+            return Some(promise);
+        }
+        if let Some(handle) = map.get_handle(id) {
+            let module = v8::Local::new(scope, handle);
+            if module.get_status() == v8::ModuleStatus::Errored {
+                let exc = module.get_exception();
+                let _ = resolver.reject(scope, exc);
                 return Some(promise);
             }
-            let namespace = module.get_module_namespace();
-            let _ = resolver.resolve(scope, namespace);
-            return Some(promise);
+            if module.get_status() == v8::ModuleStatus::Evaluated {
+                let has_pending_tla = map
+                    .pending_dyn_evaluations
+                    .borrow()
+                    .iter()
+                    .any(|pending| pending.module_id == id);
+                if has_pending_tla {
+                    map.pending_tla_waiters
+                        .borrow_mut()
+                        .entry(id)
+                        .or_default()
+                        .push(v8::Global::new(scope, resolver));
+                    return Some(promise);
+                }
+                let namespace = module.get_module_namespace();
+                let _ = resolver.resolve(scope, namespace);
+                return Some(promise);
+            }
         }
     }
 
@@ -245,13 +252,16 @@ impl ModuleMap {
                             // Graph complete: instantiate, then evaluate.
                             let root = load.root_module_id().expect("root registered before Done");
                             v8::tc_scope!(let tc, scope);
-                            if let Err(e) = self.instantiate_module(tc, root) {
+                            if let Err((_, _, e)) = self.instantiate_module_raw(tc, root) {
                                 match e {
                                     ModuleError::Exception(exception) => {
                                         let exception = v8::Local::new(tc, exception);
                                         self.dynamic_import_reject(tc, load.id(), exception);
                                     }
-                                    ModuleError::Terminated | ModuleError::Loader(_) => {
+                                    ModuleError::Loader(le) => {
+                                        self.dynamic_import_reject_loader(tc, load.id(), &le);
+                                    }
+                                    ModuleError::Terminated => {
                                         self.dynamic_import_map.borrow_mut().remove(&load.id());
                                         break 'terminated true;
                                     }
@@ -296,10 +306,15 @@ impl ModuleMap {
         load_id: super::ModuleLoadId,
         _resolver: v8::Global<v8::PromiseResolver>,
     ) -> Result<(), ModuleEvalError> {
-        let module = self
-            .get_handle(id)
-            .map(|h| v8::Local::new(scope, h))
-            .expect("registered id has a handle");
+        let Some(handle) = self.get_handle(id) else {
+            return Ok(());
+        };
+        let module = v8::Local::new(scope, handle);
+        if module.get_status() == v8::ModuleStatus::Errored {
+            let exc = module.get_exception();
+            self.dynamic_import_reject(scope, load_id, exc);
+            return Ok(());
+        }
         if !matches!(
             module.get_status(),
             v8::ModuleStatus::Instantiated | v8::ModuleStatus::Evaluated

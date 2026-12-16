@@ -450,6 +450,67 @@ impl CalcParser<'_> {
             let v = self.expr_value()?;
             return self.eat(b')').then_some(v);
         }
+        if self.starts_with_ignore_case("env(") {
+            self.i += 4;
+            self.skip_ws();
+            let name_start = self.i;
+            while self.i < self.s.len() {
+                let c = self.s[self.i];
+                if c.is_ascii_whitespace() || c == b',' || c == b')' {
+                    break;
+                }
+                self.i += 1;
+            }
+            let name = std::str::from_utf8(&self.s[name_start..self.i])
+                .ok()?
+                .trim();
+            if name.is_empty() {
+                return None;
+            }
+            let is_known_zero_len = matches!(
+                name,
+                "safe-area-inset-top"
+                    | "safe-area-inset-right"
+                    | "safe-area-inset-bottom"
+                    | "safe-area-inset-left"
+                    | "safe-area-max-inset-top"
+                    | "safe-area-max-inset-right"
+                    | "safe-area-max-inset-bottom"
+                    | "safe-area-max-inset-left"
+                    | "titlebar-area-x"
+                    | "titlebar-area-y"
+                    | "titlebar-area-width"
+                    | "titlebar-area-height"
+                    | "keyboard-inset-top"
+                    | "keyboard-inset-right"
+                    | "keyboard-inset-bottom"
+                    | "keyboard-inset-left"
+                    | "keyboard-inset-width"
+                    | "keyboard-inset-height"
+            );
+            self.skip_ws();
+            if is_known_zero_len {
+                // Consume optional fallback up to matching ')'.
+                let mut depth = 1i32;
+                while self.i < self.s.len() && depth > 0 {
+                    match self.s[self.i] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    self.i += 1;
+                }
+                return (depth == 0).then_some(CalcVal::Len {
+                    px: 0.0,
+                    percent: 0.0,
+                });
+            }
+            if self.eat(b',') {
+                let fb = self.expr_value()?;
+                return self.eat(b')').then_some(fb);
+            }
+            return None;
+        }
         for (prefix, f) in [
             ("min(", MathFn::Min),
             ("max(", MathFn::Max),

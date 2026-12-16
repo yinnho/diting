@@ -2,6 +2,11 @@
 //!
 //! Replaces `css_style_decl.js`.
 
+pub(super) mod helpers;
+mod serialize;
+
+use serialize::{get_prio_flag, join_bg_pos_layers, serialize_css_props};
+
 use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -9,7 +14,7 @@ use super::convert::throw_type_error;
 use super::css_rules_keyframes_d1m::{
     canonicalize_css_decl_value, canonicalize_flex_shorthand, canonicalize_overflow_shorthand,
     contains_var_ci, expand_box_shorthand, format_css_color_read_value, is_css_wide_keyword,
-    reconstruct_box_shorthand, shorthand_longhands, split_css_important,
+    reconstruct_box_shorthand, shorthand_longhands, split_bg_position_xy, split_css_important,
 };
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
@@ -127,170 +132,74 @@ fn clear_own_props(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>)
     }
 }
 
-fn get_prio_flag(
-    scope: &mut v8::PinScope<'_, '_>,
-    priorities: Option<Local<'_, v8::Object>>,
-    k: &str,
-) -> bool {
-    let Some(prios) = priorities else {
-        return false;
-    };
-    let kv = v8_str(scope, k);
-    prios
-        .get(scope, kv.into())
-        .is_some_and(|pv| pv.is_string() && pv.to_rust_string_lossy(scope) == "important")
+fn decl_rule_kind(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8::Object>) -> Option<String> {
+    get_prop(scope, raw, "_ruleKind")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
 }
 
-fn serialize_css_props(
+/// Clear pending-substitution (`var(...)`) shorthands that own `key`, returning
+/// `false` if an `!important` owning shorthand blocks a non-important write.
+fn clear_owning_var_shorthands(
     scope: &mut v8::PinScope<'_, '_>,
     props: Local<'_, v8::Object>,
-    priorities: Option<Local<'_, v8::Object>>,
-) -> String {
-    let entries = own_string_entries(scope, props);
-    if entries.is_empty() {
-        return String::new();
+    priorities: Local<'_, v8::Object>,
+    key: &str,
+    is_important: bool,
+    respect_existing_important: bool,
+) -> bool {
+    for &sh in helpers::owning_shorthands_for(key) {
+        let shv = v8_str(scope, sh);
+        if let Some(sv) = props
+            .get(scope, shv.into())
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+        {
+            let sh_imp = get_prio_flag(scope, Some(priorities), sh);
+            if respect_existing_important && sh_imp && !is_important {
+                return false;
+            }
+            if contains_var_ci(&sv) {
+                let _ = props.delete(scope, shv.into());
+                let _ = priorities.delete(scope, shv.into());
+            }
+        }
     }
-    let map: std::collections::HashMap<&str, &str> = entries
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let merge_overflow = map.contains_key("overflow-x")
-        && map.contains_key("overflow-y")
-        && get_prio_flag(scope, priorities, "overflow-x")
-            == get_prio_flag(scope, priorities, "overflow-y");
-    let merge_flex = map.contains_key("flex-grow")
-        && map.contains_key("flex-shrink")
-        && map.contains_key("flex-basis")
-        && get_prio_flag(scope, priorities, "flex-grow")
-            == get_prio_flag(scope, priorities, "flex-shrink")
-        && get_prio_flag(scope, priorities, "flex-grow")
-            == get_prio_flag(scope, priorities, "flex-basis");
+    true
+}
 
-    let mut emitted_overflow = false;
-    let mut emitted_flex = false;
-    const BOX_SHORTHANDS: &[&str] = &[
-        "padding",
-        "margin",
-        "inset",
-        "gap",
-        "border-width",
-        "border-style",
-        "border-color",
-    ];
-    let mut box_merge: [bool; 7] = [false; 7];
-    let mut box_emitted: [bool; 7] = [false; 7];
-    for (bi, &sh) in BOX_SHORTHANDS.iter().enumerate() {
-        if let Some(lhs) = shorthand_longhands(sh) {
-            if lhs.iter().all(|lh| map.contains_key(lh)) {
-                let p0 = get_prio_flag(scope, priorities, lhs[0]);
-                if lhs[1..]
-                    .iter()
-                    .all(|lh| get_prio_flag(scope, priorities, lh) == p0)
-                {
-                    box_merge[bi] = true;
-                }
-            }
+fn needs_logical_group_move(
+    scope: &mut v8::PinScope<'_, '_>,
+    props: Local<'_, v8::Object>,
+    key: &str,
+) -> bool {
+    let Some((gid, is_log)) = helpers::logical_prop_group(key) else {
+        return false;
+    };
+    let Some(keys) = props.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+    else {
+        return false;
+    };
+    let mut seen_key = false;
+    for i in 0..keys.length() {
+        let Some(kv) = keys.get_index(scope, i) else {
+            continue;
+        };
+        let ks = kv.to_rust_string_lossy(scope);
+        if ks == key {
+            seen_key = true;
+        } else if seen_key
+            && helpers::logical_prop_group(&ks).is_some_and(|(g, l)| g == gid && l != is_log)
+        {
+            return true;
         }
     }
-    let mut out = String::new();
-    let mut count = 0usize;
-    for (k, v) in &entries {
-        let mut handled_box = false;
-        for (bi, &sh) in BOX_SHORTHANDS.iter().enumerate() {
-            if !box_merge[bi] {
-                continue;
-            }
-            if let Some(lhs) = shorthand_longhands(sh) {
-                if lhs.contains(&k.as_str()) {
-                    handled_box = true;
-                    if !box_emitted[bi] {
-                        box_emitted[bi] = true;
-                        let vals: Vec<&str> = lhs.iter().map(|lh| map[lh]).collect();
-                        let sh_val = reconstruct_box_shorthand(&vals);
-                        if count > 0 {
-                            out.push_str("; ");
-                        }
-                        count += 1;
-                        out.push_str(sh);
-                        out.push_str(": ");
-                        out.push_str(&sh_val);
-                        if get_prio_flag(scope, priorities, lhs[0]) {
-                            out.push_str(" !important");
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        if handled_box {
-            continue;
-        }
-        if merge_overflow && (k == "overflow-x" || k == "overflow-y") {
-            if emitted_overflow {
-                continue;
-            }
-            emitted_overflow = true;
-            let ox = map["overflow-x"];
-            let oy = map["overflow-y"];
-            let sh = if ox == oy {
-                ox.to_string()
-            } else {
-                format!("{ox} {oy}")
-            };
-            if count > 0 {
-                out.push_str("; ");
-            }
-            count += 1;
-            out.push_str("overflow: ");
-            out.push_str(&sh);
-            if get_prio_flag(scope, priorities, "overflow-x") {
-                out.push_str(" !important");
-            }
-            continue;
-        }
-        if merge_flex && matches!(k.as_str(), "flex-grow" | "flex-shrink" | "flex-basis") {
-            if emitted_flex {
-                continue;
-            }
-            emitted_flex = true;
-            let g = map["flex-grow"];
-            let s = map["flex-shrink"];
-            let b = map["flex-basis"];
-            let sh = if g == s && s == b && is_css_wide_keyword(g) {
-                g.to_string()
-            } else {
-                format!("{g} {s} {b}")
-            };
-            if count > 0 {
-                out.push_str("; ");
-            }
-            count += 1;
-            out.push_str("flex: ");
-            out.push_str(&sh);
-            if get_prio_flag(scope, priorities, "flex-grow") {
-                out.push_str(" !important");
-            }
-            continue;
-        }
-        if count > 0 {
-            out.push_str("; ");
-        }
-        count += 1;
-        out.push_str(k);
-        out.push_str(": ");
-        out.push_str(v);
-        if get_prio_flag(scope, priorities, k) {
-            out.push_str(" !important");
-        }
-    }
-    if count > 0 {
-        out.push(';');
-    }
-    out
+    false
 }
 
 /// Set one property/priority slot into `props`/`priorities`, returning whether
-/// the stored value or priority actually changed.
+/// the stored value, priority, or logical declaration order changed.
 #[allow(clippy::too_many_arguments)]
 fn set_one_decl_slot(
     scope: &mut v8::PinScope<'_, '_>,
@@ -301,7 +210,18 @@ fn set_one_decl_slot(
     val_str: &str,
     is_important: bool,
     respect_existing_important: bool,
+    move_on_redeclare: bool,
 ) -> bool {
+    if !clear_owning_var_shorthands(
+        scope,
+        props,
+        priorities,
+        key,
+        is_important,
+        respect_existing_important,
+    ) {
+        return false;
+    }
     let kv = v8_str(scope, key);
     let was_imp = get_prio_flag(scope, Some(priorities), key);
     if respect_existing_important && was_imp && !is_important {
@@ -312,8 +232,13 @@ fn set_one_decl_slot(
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope));
     let same = old_opt.as_deref() == Some(val_str) && was_imp == is_important;
-    if same {
+    let should_move =
+        old_opt.is_some() && (move_on_redeclare || needs_logical_group_move(scope, props, key));
+    if same && !should_move {
         return false;
+    }
+    if should_move {
+        let _ = props.delete(scope, kv.into());
     }
     let _ = props.set(scope, kv.into(), val);
     if is_important {
@@ -331,6 +256,7 @@ fn parse_css_into(
     props: Local<'_, v8::Object>,
     priorities: Local<'_, v8::Object>,
     text_val: Local<'_, v8::Value>,
+    rule_kind: Option<&str>,
 ) {
     clear_own_props(scope, props);
     clear_own_props(scope, priorities);
@@ -342,20 +268,26 @@ fn parse_css_into(
         if let Some(colon) = decl.find(':') {
             if colon > 0 {
                 let raw_k = decl[..colon].trim();
+                if raw_k.contains('{')
+                    || raw_k.contains('}')
+                    || raw_k.contains('&')
+                    || raw_k.contains('@')
+                    || raw_k.bytes().any(|b| b.is_ascii_whitespace())
+                {
+                    continue;
+                }
                 let raw_after_colon = &decl[colon + 1..];
                 let k_str = normalize_css_prop_name(scope, global, raw_k, true);
-                if k_str.is_empty() {
+                if k_str.is_empty()
+                    || !helpers::is_known_css_property(&k_str, rule_kind)
+                    || !helpers::prop_allowed_in_rule_kind(rule_kind, &k_str)
+                {
                     continue;
                 }
                 let (raw_v, is_important) = if k_str.starts_with("--") {
                     let (stripped, imp) = split_css_important(raw_after_colon);
                     if stripped.is_empty() {
-                        if !imp && !raw_after_colon.is_empty() && raw_after_colon.trim().is_empty()
-                        {
-                            (" ", false)
-                        } else {
-                            continue;
-                        }
+                        (" ", imp)
                     } else {
                         (stripped, imp)
                     }
@@ -383,6 +315,7 @@ fn parse_css_into(
                             &ox,
                             is_important,
                             true,
+                            true,
                         );
                         let _ = set_one_decl_slot(
                             scope,
@@ -392,6 +325,36 @@ fn parse_css_into(
                             oyv.into(),
                             &oy,
                             is_important,
+                            true,
+                            true,
+                        );
+                    }
+                    continue;
+                }
+                if k_str == "background-position" && !contains_var_ci(raw_v) {
+                    if let Some((bx, by)) = split_bg_position_xy(raw_v) {
+                        let bxv = v8_str(scope, &bx);
+                        let byv = v8_str(scope, &by);
+                        let _ = set_one_decl_slot(
+                            scope,
+                            props,
+                            priorities,
+                            "background-position-x",
+                            bxv.into(),
+                            &bx,
+                            is_important,
+                            true,
+                            true,
+                        );
+                        let _ = set_one_decl_slot(
+                            scope,
+                            props,
+                            priorities,
+                            "background-position-y",
+                            byv.into(),
+                            &by,
+                            is_important,
+                            true,
                             true,
                         );
                     }
@@ -411,6 +374,7 @@ fn parse_css_into(
                             &g,
                             is_important,
                             true,
+                            true,
                         );
                         let _ = set_one_decl_slot(
                             scope,
@@ -420,6 +384,7 @@ fn parse_css_into(
                             sv.into(),
                             &s,
                             is_important,
+                            true,
                             true,
                         );
                         let _ = set_one_decl_slot(
@@ -431,6 +396,7 @@ fn parse_css_into(
                             &b,
                             is_important,
                             true,
+                            true,
                         );
                     }
                     continue;
@@ -438,6 +404,14 @@ fn parse_css_into(
                 if !contains_var_ci(raw_v) {
                     if let Some(expanded) = expand_box_shorthand(&k_str, raw_v) {
                         if let Some(pairs) = expanded {
+                            let _ = clear_owning_var_shorthands(
+                                scope,
+                                props,
+                                priorities,
+                                &k_str,
+                                is_important,
+                                true,
+                            );
                             for (lh, lv) in pairs {
                                 let lvv = v8_str(scope, &lv);
                                 let _ = set_one_decl_slot(
@@ -449,15 +423,22 @@ fn parse_css_into(
                                     &lv,
                                     is_important,
                                     true,
+                                    true,
                                 );
                             }
                         }
                         continue;
                     }
                 }
-                let Some(canon_v) = canonicalize_css_decl_value(&k_str, raw_v) else {
+                let Some(mut canon_v) = canonicalize_css_decl_value(&k_str, raw_v) else {
                     continue;
                 };
+                if rule_kind == Some("style-ext")
+                    && (k_str == "color" || k_str.ends_with("-color"))
+                    && raw_v.trim().starts_with('#')
+                {
+                    canon_v = raw_v.trim().to_string();
+                }
                 let kv = v8_str(scope, &k_str);
                 let vv = v8_str(scope, &canon_v);
                 let accepted =
@@ -465,6 +446,31 @@ fn parse_css_into(
                         .map(|v| v.boolean_value(scope))
                         .unwrap_or(false);
                 if accepted {
+                    let clear_lhs: &[&str] = if k_str == "background" {
+                        &[
+                            "background-color",
+                            "background-image",
+                            "background-position",
+                            "background-position-x",
+                            "background-position-y",
+                            "background-repeat",
+                            "background-size",
+                            "background-attachment",
+                            "background-origin",
+                            "background-clip",
+                        ]
+                    } else if contains_var_ci(&canon_v) {
+                        shorthand_longhands(&k_str).unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    for &lh in clear_lhs {
+                        let lhk = v8_str(scope, lh);
+                        if !get_prio_flag(scope, Some(priorities), lh) || is_important {
+                            let _ = props.delete(scope, lhk.into());
+                            let _ = priorities.delete(scope, lhk.into());
+                        }
+                    }
                     let _ = set_one_decl_slot(
                         scope,
                         props,
@@ -473,6 +479,7 @@ fn parse_css_into(
                         vv.into(),
                         &canon_v,
                         is_important,
+                        true,
                         true,
                     );
                 }
@@ -519,7 +526,8 @@ pub(super) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
         get_prop(scope, raw, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let priorities = ensure_priorities(scope, raw);
-        parse_css_into(scope, global, props, priorities, attr);
+        let rk = decl_rule_kind(scope, raw);
+        parse_css_into(scope, global, props, priorities, attr, rk.as_deref());
     }
     set_prop(scope, st, "last", attr);
 }
@@ -724,7 +732,11 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
     let priorities = ensure_priorities(scope, raw);
     let name_raw = args.get(0).to_rust_string_lossy(scope);
     let k_str = normalize_css_prop_name(scope, global, &name_raw, false);
-    if k_str.is_empty() {
+    let rk = decl_rule_kind(scope, raw);
+    if k_str.is_empty()
+        || !helpers::is_known_css_property(&k_str, rk.as_deref())
+        || !helpers::prop_allowed_in_rule_kind(rk.as_deref(), &k_str)
+    {
         return;
     }
     let kv = v8_str(scope, &k_str);
@@ -807,6 +819,7 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                 &ox,
                 is_important,
                 false,
+                false,
             );
             changed |= set_one_decl_slot(
                 scope,
@@ -816,6 +829,37 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                 oyv.into(),
                 &oy,
                 is_important,
+                false,
+                false,
+            );
+        } else if k_str == "background-position" && !contains_var_ci(&v_str) {
+            let Some((bx, by)) = split_bg_position_xy(v_str.trim()) else {
+                return;
+            };
+            let _ = props.delete(scope, kv.into());
+            let _ = priorities.delete(scope, kv.into());
+            let bxv = v8_str(scope, &bx);
+            let byv = v8_str(scope, &by);
+            changed |= set_one_decl_slot(
+                scope,
+                props,
+                priorities,
+                "background-position-x",
+                bxv.into(),
+                &bx,
+                is_important,
+                false,
+                false,
+            );
+            changed |= set_one_decl_slot(
+                scope,
+                props,
+                priorities,
+                "background-position-y",
+                byv.into(),
+                &by,
+                is_important,
+                false,
                 false,
             );
         } else if k_str == "flex" && !contains_var_ci(&v_str) {
@@ -836,6 +880,7 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                 &g,
                 is_important,
                 false,
+                false,
             );
             changed |= set_one_decl_slot(
                 scope,
@@ -845,6 +890,7 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                 sv.into(),
                 &s,
                 is_important,
+                false,
                 false,
             );
             changed |= set_one_decl_slot(
@@ -856,11 +902,14 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                 &b,
                 is_important,
                 false,
+                false,
             );
         } else if !contains_var_ci(&v_str) && expand_box_shorthand(&k_str, v_str.trim()).is_some() {
             let Some(Some(pairs)) = expand_box_shorthand(&k_str, v_str.trim()) else {
                 return;
             };
+            let _ =
+                clear_owning_var_shorthands(scope, props, priorities, &k_str, is_important, false);
             let _ = props.delete(scope, kv.into());
             let _ = priorities.delete(scope, kv.into());
             for (lh, lv) in pairs {
@@ -873,6 +922,7 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                     lvv.into(),
                     &lv,
                     is_important,
+                    false,
                     false,
                 );
             }
@@ -893,6 +943,15 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                             .map(|v| v.boolean_value(scope))
                             .unwrap_or(false);
                     if accepted {
+                        if contains_var_ci(&canon_str) {
+                            if let Some(lhs) = shorthand_longhands(&k_str) {
+                                for &lh in lhs {
+                                    let lhk = v8_str(scope, lh);
+                                    let _ = props.delete(scope, lhk.into());
+                                    let _ = priorities.delete(scope, lhk.into());
+                                }
+                            }
+                        }
                         let cv_str = cv.to_rust_string_lossy(scope);
                         changed |= set_one_decl_slot(
                             scope,
@@ -902,6 +961,7 @@ unsafe extern "C" fn cb_css_decl_set_property(info: *const FunctionCallbackInfo)
                             cv,
                             &cv_str,
                             is_important,
+                            false,
                             false,
                         );
                     }
@@ -1016,6 +1076,46 @@ fn read_decl_prop_value(
             }
         }
     }
+    if k_str == "background-position" {
+        let xk = v8_str(scope, "background-position-x");
+        let yk = v8_str(scope, "background-position-y");
+        if let (Some(xv), Some(yv)) = (
+            props.get(scope, xk.into()).filter(|v| v.is_string()),
+            props.get(scope, yk.into()).filter(|v| v.is_string()),
+        ) {
+            if get_prio_flag(scope, priorities, "background-position-x")
+                == get_prio_flag(scope, priorities, "background-position-y")
+            {
+                let xs = xv.to_rust_string_lossy(scope);
+                let ys = yv.to_rust_string_lossy(scope);
+                if !xs.is_empty() && !ys.is_empty() {
+                    return join_bg_pos_layers(&xs, &ys);
+                }
+            }
+        }
+        let bgk = v8_str(scope, "background");
+        if let Some(bgv) = props.get(scope, bgk.into()).filter(|v| v.is_string()) {
+            let bgs = bgv.to_rust_string_lossy(scope);
+            if let Some((bx, by)) = helpers::extract_bg_shorthand_position(&bgs) {
+                return join_bg_pos_layers(&bx, &by);
+            }
+        }
+        return String::new();
+    }
+    if k_str == "background-position-x" || k_str == "background-position-y" {
+        let bgk = v8_str(scope, "background");
+        if let Some(bgv) = props.get(scope, bgk.into()).filter(|v| v.is_string()) {
+            let bgs = bgv.to_rust_string_lossy(scope);
+            if let Some((bx, by)) = helpers::extract_bg_shorthand_position(&bgs) {
+                return if k_str == "background-position-x" {
+                    bx
+                } else {
+                    by
+                };
+            }
+        }
+        return String::new();
+    }
     if k_str == "flex" {
         let gk = v8_str(scope, "flex-grow");
         let sk = v8_str(scope, "flex-shrink");
@@ -1034,8 +1134,15 @@ fn read_decl_prop_value(
                 let ss = s.to_rust_string_lossy(scope);
                 let bs = b.to_rust_string_lossy(scope);
                 if !gs.is_empty() && !ss.is_empty() && !bs.is_empty() {
-                    if gs == ss && ss == bs && is_css_wide_keyword(&gs) {
-                        return gs;
+                    let any_wide = is_css_wide_keyword(&gs)
+                        || is_css_wide_keyword(&ss)
+                        || is_css_wide_keyword(&bs);
+                    if any_wide {
+                        return if gs == ss && ss == bs {
+                            gs
+                        } else {
+                            String::new()
+                        };
                     }
                     return format!("{gs} {ss} {bs}");
                 }
@@ -1043,7 +1150,7 @@ fn read_decl_prop_value(
         }
     }
     if let Some(lhs) = shorthand_longhands(k_str) {
-        if k_str != "overflow" && k_str != "flex" {
+        if !matches!(k_str, "overflow" | "flex" | "background-position") {
             let p0 = get_prio_flag(scope, priorities, lhs[0]);
             let mut vals = Vec::with_capacity(lhs.len());
             for &lh in lhs {
@@ -1059,6 +1166,10 @@ fn read_decl_prop_value(
                     return String::new();
                 }
                 vals.push(s);
+            }
+            let any_wide = vals.iter().any(|v| is_css_wide_keyword(v));
+            if any_wide && !vals.iter().all(|v| v == &vals[0]) {
+                return String::new();
             }
             let refs: Vec<&str> = vals.iter().map(String::as_str).collect();
             return reconstruct_box_shorthand(&refs);
@@ -1174,7 +1285,8 @@ unsafe extern "C" fn cb_css_decl_csstext_set(info: *const FunctionCallbackInfo) 
         get_prop(scope, raw, "_props").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let priorities = ensure_priorities(scope, raw);
-        parse_css_into(scope, global, props, priorities, args.get(0));
+        let rk = decl_rule_kind(scope, raw);
+        parse_css_into(scope, global, props, priorities, args.get(0), rk.as_deref());
     }
     css_decl_push(scope, raw);
 }

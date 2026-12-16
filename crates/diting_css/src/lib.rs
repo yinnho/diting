@@ -6,7 +6,10 @@
 
 mod color;
 mod color_modern;
-pub use color::{parse_color, parse_linear_gradient, LinearGradient};
+pub use color::{
+    canonicalize_specified_color, is_system_color_keyword, parse_color, parse_linear_gradient,
+    LinearGradient,
+};
 pub use color_modern::computed_image_text;
 pub use color_modern::ModernColor;
 mod content;
@@ -30,6 +33,7 @@ mod vars;
 #[cfg(test)]
 use calc::eval_calc_with;
 pub use calc::{eval_math_call, eval_width_expr};
+pub use vars::is_valid_var_syntax;
 mod anim_sample;
 mod apply_decl;
 mod apply_flex_grid;
