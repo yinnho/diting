@@ -22,12 +22,13 @@
 brew install yinnho/tap/diting
 # 或五平台通用安装脚本：
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
-DITING_BIND=127.0.0.1:8089 diting  # → HTTP、CDP 与原生 WebMCP 共用 :8089
+DITING_BIND=127.0.0.1:8089 diting  # → HTTP、CDP、Firecrawl v1/v2 与原生 WebMCP 共用 :8089
+diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（15 工具，零 Node.js）
 ```
 
 ![Diting v0.15.0 18 秒实测演示：23.38 MB 冷启动、-92.0% 上下文 Token、原生 WebMCP -86.8%、47 套件上游 WPT 72.38%](https://diting.aginx.net/videos/v0150-agent-race.gif)
 
-*47 套件交互式 WPT 看板：[diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [官网](https://diting.aginx.net/)*
+*47 套件交互式 WPT 看板（最新 **81.20%** / `8,256 / 10,167`）：[diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [官网](https://diting.aginx.net/)*
 
 ## 为什么 agent 需要自己的信息引擎
 
@@ -78,9 +79,9 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 - *评测口径*：竞品数据引自 Lexbench 当前官方 `0.4.2` 表，官方口径为三次尝试全部通过才算通过（`k=3`）。其中 Moli 1.1.28 为 2026 年 11 月的运行结果（`serve --realtime`）；Chrome for Testing、Lightpanda、Obscura 沿用 10 月 `four_engine_full_20261016b` 的结果。Diting 数据为同一数据集单次全量实测（`diting_dab532f4_full1928`，`seed=official20260709`，`--score-mode independent`，`k=1`，耗时 3 分 17 秒，至 `v0.15.0` 复核一致，二进制由 `cargo build --release -p diting-browser --features screenshot` 构建）。Diting 的运行次数和测试环境与官方 `k=3` 不同，且未列入官方表，因此本表**不构成官方排名**。
 - *旧版数据*：Lexbench 10 月报告中 Moli 1.1.17 为 1,795 / 1,928（93.10%），该成绩已被 Moli 1.1.28（100.00%）取代，不作为当前对比。
 
-## Web 平台兼容、多 Isolate 可抢占 Worker、WebMCP 与正文提取（`v0.15.0`）
+## Web 平台兼容、多 Isolate 可抢占 Worker、WebMCP 与正文提取
 
-- **官方上游 `web-platform-tests` Tier-A 47 套件核心集（`@ 006e026e82`，10,167 条可执行 testharness 用例——聚焦核心 Web 平台能力的 47 套件子集，非完整数万文件上游 WPT；通过 [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt` 原生发现直跑，完整 47 套件明细见 [`tools/diting-wpt-runner/SCORECARD.md`](tools/diting-wpt-runner/SCORECARD.md)）**：`v0.15.0` 单次无剔除实测 **7,359 / 10,167 用例通过（72.38%）**、**1,429,688 / 1,462,366 子断言通过（97.77%）**（不含 `encoding` 的其余 46 套件为 **6,079 / 8,855 = 68.65%**、子断言 **279,465 / 311,961 = 89.58%**）——其中 **5 个套件 100% 满分**（`html/webappapis/atob`、`structured-clone`、`timers`、`urlpattern`、`user-timing`）、**11 个套件 ≥ 90%**（`eventsource` 98.1%、`encoding` 97.6%、`domxpath` 96.6%、`compression` 94.7%、`webmessaging` 90.5%、`webmcp` 90.4%）、**19 个套件 ≥ 80%**（`xhr` 89.7%、`IndexedDB` 89.0%、`workers` 86.0%、`hr-time` 85.7%、`FileAPI` 85.3%、`cors` 84.0%、`webstorage` 82.5%、`fetch/data-urls` 80.0%；另有 `WebCryptoAPI` 77.8%、`fetch/api` 77.8%、`css/selectors` 75.2%、`dom` 70.2%、`streams` 68.2%、`content-security-policy` 65.5%、`css/css-properties-values-api` 65.4%、`html/semantics/forms` 64.8%、`css/cssom` 63.9%、`trusted-types` 63.7%）。
+- **官方上游 `web-platform-tests` Tier-A 47 套件核心集（`@ 006e026e82`，10,167 条可执行 testharness 用例——聚焦核心 Web 平台能力的 47 套件子集，非完整数万文件上游 WPT；通过 [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt` 原生发现直跑，完整 47 套件明细见 [`tools/diting-wpt-runner/SCORECARD.md`](tools/diting-wpt-runner/SCORECARD.md)）**：单次无剔除实测 **8,256 / 10,167 用例通过（81.20%）**、**1,449,414 / 1,465,330 子断言通过（98.91%）**（较 `v0.15.0` 的 72.38% 跃升 **+897 题 / +8.82 pp**；不含 `encoding` 的其余 46 套件为 **6,962 / 8,855 = 78.62%**、子断言 **299,145 / 314,925 = 94.99%**）——其中 **6 个套件 100% 满分**（`WebCryptoAPI` 338/338 · 70,992/70,992 子断言，含纯 Rust SHA-3/SHAKE/KMAC/ChaCha20-Poly1305/AES-OCB/Argon2/ML-KEM/ML-DSA、`html/webappapis/atob`、`structured-clone`、`timers`、`urlpattern`、`user-timing`）、**13 个套件 ≥ 90%**（`encoding` 98.6%、`eventsource` 98.1%、`domxpath` 96.6%、`compression` 94.7%、`subresource-integrity` 92.3%、`xhr` 90.6%、`webmessaging` 90.5%、`webmcp` 90.4%）、**28 个套件 ≥ 80%**（含 `dom/observable` 94.5%、`IndexedDB` 88.7%、`trusted-types` 87.1%、`workers` 85.6%、`css/selectors` 81.9%、`selection` 81.5%、`content-security-policy` 80.9%、`dom` 79.9%、`css/cssom` 76.2%、`websockets` 74.7% 支持 RFC 8441 HTTP/2 Extended CONNECT、`html/semantics/scripting-1` 72.2%）。
 
   ![Diting 信息引擎在官方上游 WPT Tier-A 47 套件（@ 006e026e82，10,167 条可执行用例，非完整上游 WPT）上的实测演进：从 43.97%（4,462/10,147）跃升至 v0.15.0 的 72.38%（7,359/10,167，+2,897 题），子断言 97.77%（1,429,688/1,462,366）；非 encoding 46 套件从 42.98% 升至 68.65%。仅展示 Diting 自身演进，不构成竞品排名。](web/charts/fig4-wpt-tier-a-evolution.png)
 - **官方上游 `web-platform-tests` 18 套件核心基线（`@ 645ac95d20`，`--upstream-wpt`）**：18 个核心套件实测 **867 / 870 用例通过（99.66%）**、**65,660 / 65,664 子断言通过（99.99%）**——**100% 追平真实 Chrome 157 在该上游版本上的 867 题理论上限**——其中 **17 / 18 个核心套件用例与子断言双 100% 满分**（`WebCryptoAPI` 183/183 · 53,727/53,727 子断言、`html/semantics/forms` 118/118 · 1,385/1,385、`dom` 80/80 · 6,994/6,994、`webmcp` 69/69 · 152/152、`fetch/api` 58/58 · 1,051/1,051、`FileAPI` 49/49 · 806/806、`url` 34/34 · 440/440、`xhr` 28/28 · 99/99、`html/webappapis/timers` 20/20 · 26/26、`webstorage` 18/18 · 130/130、`webmessaging` 12/12 · 30/30、`hr-time` 11/11 · 36/36、`html/semantics/scripting-1` 6/6、`css/css-properties-values-api` 4/4 · 45/45、`intersection-observer` 3/3 · 15/15、`content-security-policy` 1/1、`resource-timing` 1/1；`workers` 172/175 · 716/720，仅余 3 项在真实 Chrome 157 上同样失败）。
@@ -98,7 +99,8 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 - **完整 Web 栈，不依赖 Chromium**——V8 + 自有 Rust HTTP/CSS/布局/绘制栈装进一个二进制。截图与渲染内置，无需下载任何东西、无需沙箱
 - **真实 TLS 指纹**——生产级伪装，通过边缘检查；无指纹引擎吃 403 的地方我们过得去。CAPTCHA 与挑战页被检测、等待并如实上报，不会把挑战页当内容交出去
 - **有状态会话**——登录态可注入、可导出、跨重启存活。同一个会话 id 回来时还是登录的
-- **分层渲染**——静态页 ~100 ms 直出；只有页面真需要 JS 时才起 V8。每个响应都标明是哪一层服务的
+- **分层渲染与省 Token 提取**——静态页 ~100 ms 直出，只有页面真需要 JS 时才起 V8。`/fetch` 支持编号引用省 Token 模式（`format: "citations"` / `reference_links: true` 将内联链接折叠为 `[标题][1]`）、按标题层级 RAG `chunks` 分块、HTML 表格直出 JSON（`tables: true`）与 `exclude_selectors` 精准剔除
+- **Firecrawl v1/v2 原生兼容层**——本地单二进制内置 `/v1/scrape`、`/v1/search`、`/v1/map`（及 `/v2/*` 别名），直连自有 V8、21 引擎元搜索与站点地图发现：现有 Firecrawl SDK 客户端仅改 `BASE_URL` 即可无缝切到本地零 Chromium 运行
 - **聚合搜索**——7 类 21 个原生引擎（含中文互联网），并发查询、合并去重；命中带章节级摘要
 - **Flow**——agent 摸出来的多步操作沉淀为可重放的 JSON 文档：重跑零模型 token
 - **文档与视频产出**——markdown → 确定性 HTML + 图表（同输入同字节）；页面集导出 PDF / PPTX / DOCX 与确定性时间轴 MP4 视频
