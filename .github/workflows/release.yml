@@ -35,7 +35,10 @@ jobs:
           - os: macos-latest
             target: x86_64-apple-darwin
             rosetta: true
-          - os: ubuntu-latest
+          # Pin ubuntu-24.04 (glibc 2.39) instead of ubuntu-latest (Ubuntu 26.04 /
+          # glibc 2.43) so the x86_64 Linux binary runs on Debian 13 (trixie,
+          # glibc 2.41), Ubuntu 24.04+, and Glama's debian:trixie-slim container.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
           # windows-latest ships cmake + nasm + libclang (boring-sys2 bindgen);
           # pin shell: bash so `--features stealth,screenshot` is not split by
