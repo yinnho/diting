@@ -4,6 +4,10 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /src
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config libfontconfig1-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY Cargo.toml Cargo.lock README.md ./
 COPY crates ./crates
 COPY config ./config
@@ -22,7 +26,7 @@ LABEL org.opencontainers.image.title="Diting" \
       io.modelcontextprotocol.server.name="io.github.yinnho/diting"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
+    && apt-get install -y --no-install-recommends ca-certificates libfontconfig1 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/diting /usr/local/bin/diting
