@@ -124,7 +124,7 @@ name = "diting"
 path = "src/main.rs"
 
 [dev-dependencies]
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.30"
 
 [lints]
 workspace = true
