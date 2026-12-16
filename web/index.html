@@ -501,6 +501,63 @@ function copyInstall() {
     document.body.removeChild(ta);
   });
 }
+
+(function registerDitingHomeWebMCP() {
+  const tools = [
+    {
+      name: 'get_diting_summary',
+      description: 'Return Diting v0.15.0 verified benchmarks (47-suite upstream WPT Tier-A 72.38%, -92.0% agent context tokens, native WebMCP -86.8%, 23.38 MB cold RSS) and links.',
+      inputSchema: { type: 'object', properties: {} },
+      execute: async () => ({
+        version: 'v0.15.0',
+        license: 'Apache-2.0',
+        repo: 'https://github.com/yinnho/diting',
+        scorecard: 'https://diting.aginx.net/wpt.html',
+        wpt_tier_a_47: '7359/10167 (72.38%), subtests 1429688/1462366 (97.77%)',
+        agent_e2e_tokens: '1517 vs 18907 (-92.0%)',
+        webmcp_demo_tokens: '470 vs 3551 (-86.8%)',
+        cold_rss_mb: 23.38,
+      }),
+    },
+    {
+      name: 'get_diting_install_command',
+      description: 'Return verified Diting v0.15.0 installation commands and GitHub Release binary URLs for macOS, Linux, or Windows.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          platform: { type: 'string', enum: ['macos-arm64', 'macos-x86_64', 'linux-x86_64', 'linux-arm64', 'windows-x86_64'] },
+        },
+      },
+      execute: async (input) => {
+        const plat = (input && input.platform) || 'macos-arm64';
+        const targets = {
+          'macos-arm64': 'aarch64-apple-darwin',
+          'macos-x86_64': 'x86_64-apple-darwin',
+          'linux-x86_64': 'x86_64-unknown-linux-gnu',
+          'linux-arm64': 'aarch64-unknown-linux-musl',
+          'windows-x86_64': 'x86_64-pc-windows-msvc',
+        };
+        const t = targets[plat] || targets['macos-arm64'];
+        return {
+          version: 'v0.15.0',
+          platform: plat,
+          homebrew: plat.startsWith('windows') ? null : 'brew install yinnho/tap/diting',
+          installer: 'curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh',
+          start: 'DITING_BIND=127.0.0.1:8089 diting',
+          archive_url: `https://github.com/yinnho/diting/releases/download/v0.15.0/diting-0.15.0-${t}.tar.gz`,
+        };
+      },
+    },
+  ];
+  const ctxs = [];
+  if (document.modelContext && typeof document.modelContext.registerTool === 'function') ctxs.push(document.modelContext);
+  if (navigator.modelContext && navigator.modelContext !== document.modelContext && typeof navigator.modelContext.registerTool === 'function') ctxs.push(navigator.modelContext);
+  for (const ctx of ctxs) {
+    for (const tool of tools) {
+      try { ctx.registerTool(tool); } catch (_) {}
+    }
+  }
+})();
 </script>
 
 </body>

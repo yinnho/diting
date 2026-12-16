@@ -220,16 +220,25 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
     <h2 class="sec-title">All 47 Suites — Interactive Breakdown</h2>
     <p class="sec-desc">Click any column header to sort, filter by pass-rate tier, or search by suite name. Showing <strong id="visible-count">47</strong> of 47 suites.</p>
 
-    <div class="controls">
+    <form id="wpt-tool-form" toolname="filter_wpt_suites" tooldescription="Filter the interactive Diting v0.15.0 official upstream WPT Tier-A 47-suite scorecard table by suite name substring and pass-rate tier." class="controls">
       <div class="filter-group" id="filters">
-        <button class="fbtn active" data-filter="all">All (47)</button>
-        <button class="fbtn" data-filter="100">100% Perfect (5)</button>
-        <button class="fbtn" data-filter="90">&gt;= 90% (11)</button>
-        <button class="fbtn" data-filter="80">&gt;= 80% (19)</button>
-        <button class="fbtn" data-filter="improved">Gained in Ph9 (+)</button>
+        <button type="button" class="fbtn active" data-filter="all">All (47)</button>
+        <button type="button" class="fbtn" data-filter="100">100% Perfect (5)</button>
+        <button type="button" class="fbtn" data-filter="90">&gt;= 90% (11)</button>
+        <button type="button" class="fbtn" data-filter="80">&gt;= 80% (19)</button>
+        <button type="button" class="fbtn" data-filter="improved">Gained in Ph9 (+)</button>
       </div>
-      <input class="search-input" id="search" type="search" placeholder="Filter suite name (e.g. csp, css, worker)...">
-    </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <select id="tier-select" name="tier" aria-label="Pass-rate tier" style="background:var(--code-bg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;color:var(--text);font-size:13px;">
+          <option value="all">Tier: All (47)</option>
+          <option value="100">Tier: 100% Perfect (5)</option>
+          <option value="90">Tier: &gt;= 90% (11)</option>
+          <option value="80">Tier: &gt;= 80% (19)</option>
+          <option value="improved">Tier: Gained in Ph9</option>
+        </select>
+        <input class="search-input" id="search" name="query" type="search" placeholder="Filter suite name (e.g. csp, css, worker)..." aria-label="Filter suite name">
+      </div>
+    </form>
 
     <div class="table-wrap">
       <table>
@@ -377,9 +386,19 @@ document.querySelectorAll('.fbtn').forEach(btn => {
     document.querySelectorAll('.fbtn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     currentFilter = btn.dataset.filter;
+    const sel = document.getElementById('tier-select');
+    if (sel) sel.value = currentFilter;
     render();
   });
 });
+const tierSel = document.getElementById('tier-select');
+if (tierSel) {
+  tierSel.addEventListener('change', () => {
+    currentFilter = tierSel.value;
+    document.querySelectorAll('.fbtn').forEach(b => b.classList.toggle('active', b.dataset.filter === currentFilter));
+    render();
+  });
+}
 document.getElementById('search').addEventListener('input', render);
 document.querySelectorAll('th[data-sort]').forEach(th => {
   th.addEventListener('click', () => {
@@ -390,6 +409,120 @@ document.querySelectorAll('th[data-sort]').forEach(th => {
   });
 });
 render();
+
+// Native WebMCP tool registration on page load (document.modelContext + navigator.modelContext)
+(function registerDitingWebMCPTools() {
+  function runSuiteQuery(params) {
+    const q = String((params && params.query) || '').trim().toLowerCase();
+    const tier = String((params && params.tier) || 'all');
+    const matched = SUITES.filter(s => {
+      if (q && !s.suite.toLowerCase().includes(q)) return false;
+      if (tier === '100') return s.pass === s.total;
+      if (tier === '90') return s.rate >= 90;
+      if (tier === '80') return s.rate >= 80;
+      if (tier === 'improved') return s.d_ph8 > 0;
+      return true;
+    });
+    return {
+      version: 'v0.15.0',
+      commit: '4d279c2f',
+      wpt_commit: '006e026e82',
+      scope: '47 curated Tier-A core web-platform suites (10,167 executable testharness cases; not the full upstream WPT repo)',
+      overall: { pass: 7359, total: 10167, rate: 72.38, sub_pass: 1429688, sub_total: 1462366, sub_rate: 97.77 },
+      matched_count: matched.length,
+      suites: matched,
+    };
+  }
+
+  const wptForm = document.getElementById('wpt-tool-form');
+  if (wptForm) {
+    wptForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(wptForm);
+      const q = String(fd.get('query') || '');
+      const tier = String(fd.get('tier') || 'all');
+      const searchEl = document.getElementById('search');
+      if (searchEl) searchEl.value = q;
+      currentFilter = tier;
+      if (tierSel) tierSel.value = tier;
+      document.querySelectorAll('.fbtn').forEach(b => b.classList.toggle('active', b.dataset.filter === currentFilter));
+      render();
+      if (ev.agentInvoked && typeof ev.respondWith === 'function') {
+        ev.respondWith(Promise.resolve(runSuiteQuery({ query: q, tier })));
+      }
+    });
+  }
+
+  const tools = [
+    {
+      name: 'query_wpt_suites',
+      description: 'Query Diting v0.15.0 official upstream WPT Tier-A 47-suite pass rates, subtest pass rates, and baseline deltas by suite substring or pass-rate tier.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Optional suite name substring (e.g. dom, fetch, csp, workers, webmcp).' },
+          tier: { type: 'string', enum: ['all', '100', '90', '80', 'improved'], description: 'Pass-rate filter tier.' },
+        },
+      },
+      execute: async (input) => runSuiteQuery(input || {}),
+    },
+    {
+      name: 'get_diting_summary',
+      description: 'Return verified Diting v0.15.0 conformance metrics, AI agent context token reduction (-92.0%), native WebMCP token reduction (-86.8%), cold RSS (23.38 MB), and explicit scope caveats.',
+      inputSchema: { type: 'object', properties: {} },
+      execute: async () => ({
+        version: 'v0.15.0',
+        license: 'Apache-2.0',
+        repo: 'https://github.com/yinnho/diting',
+        scorecard: 'https://diting.aginx.net/wpt.html',
+        wpt_tier_a_47: { cases: '7359/10167 (72.38%)', subtests: '1429688/1462366 (97.77%)', non_encoding_46: '6079/8855 (68.65%)', note: 'Curated 47-suite subset, not full WPT repo' },
+        wpt_18_suite_baseline: '867/870 (99.66%, matches 100% of Chrome 157 ceiling)',
+        agent_e2e_10_tasks: { completion: '10/10', tokens: '1517 vs 18907 (-92.0%)', p50_ms: 88.9, cold_rss_mb: 23.38, peak_rss_mb: 101.9 },
+        native_webmcp: { wpt_60s: '71/71', demo_tokens: '470 vs 3551 (-86.8%)', stdio_bridge: 'examples/webmcp-demo/mcp_server.mjs' },
+        cdp_smoke: '62/62 runnable groups (100%), Playwright browser.new_context() verified',
+        security_hardening_rounds: 65,
+      }),
+    },
+    {
+      name: 'get_diting_install_command',
+      description: 'Return verified Diting v0.15.0 installation commands (Homebrew tap, install.sh, and GitHub Release binary URL) for macOS, Linux, or Windows.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          platform: { type: 'string', enum: ['macos-arm64', 'macos-x86_64', 'linux-x86_64', 'linux-arm64', 'windows-x86_64'] },
+        },
+      },
+      execute: async (input) => {
+        const plat = (input && input.platform) || 'macos-arm64';
+        const targets = {
+          'macos-arm64': 'aarch64-apple-darwin',
+          'macos-x86_64': 'x86_64-apple-darwin',
+          'linux-x86_64': 'x86_64-unknown-linux-gnu',
+          'linux-arm64': 'aarch64-unknown-linux-musl',
+          'windows-x86_64': 'x86_64-pc-windows-msvc',
+        };
+        const t = targets[plat] || targets['macos-arm64'];
+        return {
+          version: 'v0.15.0',
+          platform: plat,
+          homebrew: plat.startsWith('windows') ? null : 'brew install yinnho/tap/diting',
+          installer: 'curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh',
+          start: 'DITING_BIND=127.0.0.1:8089 diting',
+          archive_url: `https://github.com/yinnho/diting/releases/download/v0.15.0/diting-0.15.0-${t}.tar.gz`,
+        };
+      },
+    },
+  ];
+
+  const contexts = [];
+  if (document.modelContext && typeof document.modelContext.registerTool === 'function') contexts.push(document.modelContext);
+  if (navigator.modelContext && navigator.modelContext !== document.modelContext && typeof navigator.modelContext.registerTool === 'function') contexts.push(navigator.modelContext);
+  for (const ctx of contexts) {
+    for (const tool of tools) {
+      try { ctx.registerTool(tool); } catch (_) {}
+    }
+  }
+})();
 </script>
 </body>
 </html>
