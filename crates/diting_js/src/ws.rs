@@ -24,6 +24,8 @@ use tokio::sync::mpsc;
 
 use super::ops::SharedState;
 
+#[path = "ws_h2.rs"]
+mod ws_h2;
 #[path = "ws_helpers.rs"]
 mod ws_helpers;
 use ws_helpers::{
@@ -179,6 +181,7 @@ pub(crate) fn translate_ws_url(u: &url::Url) -> Option<url::Url> {
 /// The per-socket tokio task: dial (DNS → SSRF check → TCP/SOCKS → TLS),
 /// handshake, then shuttle messages until either side closes.
 struct WsConnectJob {
+    parsed_url: url::Url,
     host: String,
     port: u16,
     tls: bool,
@@ -196,7 +199,7 @@ struct WsConnectJob {
 
 enum WsStream {
     Plain(TcpStream),
-    Tls(Box<diting_net::wire::tls::SslStream<TcpStream>>),
+    Tls(Box<tokio_btls::SslStream<TcpStream>>),
 }
 
 impl AsyncRead for WsStream {
@@ -245,6 +248,8 @@ struct LenientUpgradeStream {
     inner: WsStream,
     checked_head: bool,
     tx_case: UpgradeHeaderCaser,
+    stream_mode: bool,
+    coop_written: usize,
 }
 
 impl AsyncRead for LenientUpgradeStream {
@@ -277,6 +282,20 @@ impl AsyncWrite for LenientUpgradeStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         if self.tx_case.is_done() || buf.is_empty() {
+            if self.stream_mode && !buf.is_empty() {
+                const COOP_WRITE_BUDGET: usize = 64 * 1024;
+                if self.coop_written >= COOP_WRITE_BUDGET {
+                    self.coop_written = 0;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let max = COOP_WRITE_BUDGET - self.coop_written;
+                let res = Pin::new(&mut self.inner).poll_write(cx, &buf[..buf.len().min(max)]);
+                if let Poll::Ready(Ok(n)) = res {
+                    self.coop_written += n;
+                }
+                return res;
+            }
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
         let mut preview = self.tx_case.clone();
@@ -292,6 +311,49 @@ impl AsyncWrite for LenientUpgradeStream {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+enum WsTransport {
+    Http1(LenientUpgradeStream),
+    Http2(ws_h2::H2WsIo),
+}
+
+impl AsyncRead for WsTransport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            WsTransport::Http1(s) => Pin::new(s).poll_read(cx, buf),
+            WsTransport::Http2(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for WsTransport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            WsTransport::Http1(s) => Pin::new(s).poll_write(cx, buf),
+            WsTransport::Http2(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            WsTransport::Http1(s) => Pin::new(s).poll_flush(cx),
+            WsTransport::Http2(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            WsTransport::Http1(s) => Pin::new(s).poll_shutdown(cx),
+            WsTransport::Http2(s) => Pin::new(s).poll_shutdown(cx),
+        }
     }
 }
 
@@ -328,7 +390,7 @@ impl WsConnectJob {
             .unwrap_or(self.host.as_str())
     }
 
-    async fn dial(&self) -> Result<WsStream, String> {
+    async fn dial(&self, alpn: &[u8]) -> Result<WsStream, String> {
         let dial_host = self.dial_host();
         // A configured proxy terminates TCP (and DNS for socks5h/http CONNECT)
         // at the proxy hop. Literal-IP/localhost SSRF checks already ran in
@@ -357,15 +419,20 @@ impl WsConnectJob {
                 };
                 return if self.tls {
                     Ok(WsStream::Tls(Box::new(
-                        tls_upgrade(stream.into_inner(), dial_host, !self.ignore_cert_errors)
-                            .await?,
+                        ws_h2::tls_upgrade_with_alpn(
+                            stream.into_inner(),
+                            dial_host,
+                            !self.ignore_cert_errors,
+                            alpn,
+                        )
+                        .await?,
                     )))
                 } else {
                     Ok(WsStream::Plain(stream.into_inner()))
                 };
             }
             if lower.starts_with("http://") {
-                return self.dial_via_http_proxy(proxy).await;
+                return self.dial_via_http_proxy(proxy, alpn).await;
             }
             if lower.starts_with("https://") {
                 return Err("https:// proxies are not supported for WebSocket yet".into());
@@ -432,14 +499,15 @@ impl WsConnectJob {
         let _ = tcp.set_nodelay(true);
         if self.tls {
             Ok(WsStream::Tls(Box::new(
-                tls_upgrade(tcp, dial_host, !self.ignore_cert_errors).await?,
+                ws_h2::tls_upgrade_with_alpn(tcp, dial_host, !self.ignore_cert_errors, alpn)
+                    .await?,
             )))
         } else {
             Ok(WsStream::Plain(tcp))
         }
     }
 
-    async fn dial_via_http_proxy(&self, proxy: &str) -> Result<WsStream, String> {
+    async fn dial_via_http_proxy(&self, proxy: &str, alpn: &[u8]) -> Result<WsStream, String> {
         let ep = parse_proxy_endpoint(proxy, 8080)?;
         let tcp = TcpStream::connect((ep.host.as_str(), ep.port))
             .await
@@ -487,11 +555,61 @@ impl WsConnectJob {
         let tcp = rd.unsplit(wr);
         if self.tls {
             Ok(WsStream::Tls(Box::new(
-                tls_upgrade(tcp, self.dial_host(), !self.ignore_cert_errors).await?,
+                ws_h2::tls_upgrade_with_alpn(tcp, self.dial_host(), !self.ignore_cert_errors, alpn)
+                    .await?,
             )))
         } else {
             Ok(WsStream::Plain(tcp))
         }
+    }
+
+    async fn open_ws_transport(
+        &self,
+    ) -> Result<
+        (
+            tokio_tungstenite::WebSocketStream<WsTransport>,
+            http::HeaderMap,
+        ),
+        String,
+    > {
+        let initial = self.dial(ws_h2::ALPN_H2_HTTP1).await?;
+        let h1_stream = match initial {
+            WsStream::Tls(tls) if ws_h2::is_alpn_h2(&tls) => {
+                match ws_h2::connect_ws_h2(*tls, &self.parsed_url, &self.request, self.stream_mode)
+                    .await?
+                {
+                    ws_h2::H2ConnectOutcome::Connected {
+                        io,
+                        response_headers,
+                    } => {
+                        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            WsTransport::Http2(io),
+                            tokio_tungstenite::tungstenite::protocol::Role::Client,
+                            None,
+                        )
+                        .await;
+                        return Ok((ws, response_headers));
+                    }
+                    ws_h2::H2ConnectOutcome::Unsupported => {
+                        // Peer spoke H2 over ALPN without RFC 8441 Extended
+                        // CONNECT: fall back cleanly to HTTP/1.1 Upgrade.
+                        self.dial(ws_h2::ALPN_HTTP1_ONLY).await?
+                    }
+                }
+            }
+            other => other,
+        };
+        let transport = WsTransport::Http1(LenientUpgradeStream {
+            inner: h1_stream,
+            checked_head: false,
+            tx_case: UpgradeHeaderCaser::default(),
+            stream_mode: self.stream_mode,
+            coop_written: 0,
+        });
+        let (ws, resp) = tokio_tungstenite::client_async(self.request.clone(), transport)
+            .await
+            .map_err(|e| format!("WebSocket handshake failed: {e}"))?;
+        Ok((ws, resp.headers().clone()))
     }
 
     async fn run(
@@ -506,27 +624,19 @@ impl WsConnectJob {
         let connect = async {
             let hs_lock = handshake_lock_for(self.dial_host(), self.port);
             let _hs_guard = hs_lock.lock().await;
-            let stream = LenientUpgradeStream {
-                inner: self.dial().await?,
-                checked_head: false,
-                tx_case: UpgradeHeaderCaser::default(),
-            };
-            let (ws, resp) = tokio_tungstenite::client_async(self.request.clone(), stream)
-                .await
-                .map_err(|e| format!("WebSocket handshake failed: {e}"))?;
-            // Persist Set-Cookie headers from the 101 opening handshake under
-            // the same subresource SameSite context as the outbound upgrade.
+            let (ws, resp_headers) = self.open_ws_transport().await?;
+            // Persist Set-Cookie headers from the opening handshake (101 or
+            // H2 200) under the same subresource SameSite context as the request.
             if let (Some(jar), Some(turl)) = (&self.cookie_jar, &self.translated_url) {
                 let send_ctx = diting_net::cookies::SendContext::subresource(self.cross_site);
-                for val in resp.headers().get_all("set-cookie") {
+                for val in resp_headers.get_all("set-cookie") {
                     if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
                         jar.set_cookie_in_context(s, turl, &send_ctx, "http");
                     }
                 }
             }
             // Validate negotiated Sec-WebSocket-Protocol (RFC 6455 §4.1).
-            let proto_vals: Vec<&str> = resp
-                .headers()
+            let proto_vals: Vec<&str> = resp_headers
                 .get_all("sec-websocket-protocol")
                 .iter()
                 .filter_map(|v| v.to_str().ok())
@@ -551,8 +661,7 @@ impl WsConnectJob {
             } else {
                 String::new()
             };
-            let negotiated_ext = resp
-                .headers()
+            let negotiated_ext = resp_headers
                 .get("sec-websocket-extensions")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
@@ -749,16 +858,6 @@ impl WsConnectJob {
             }
         }
     }
-}
-
-async fn tls_upgrade(
-    tcp: TcpStream,
-    host: &str,
-    verify_certs: bool,
-) -> Result<diting_net::wire::tls::SslStream<TcpStream>, String> {
-    diting_net::wire::tls::connect_stream_with_verify(tcp, host, verify_certs)
-        .await
-        .map_err(|e| format!("TLS handshake with '{host}' failed: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -981,6 +1080,7 @@ pub(crate) async fn op_ws_open_body(
         Err(e) => return ws_error_json(&format!("handshake request invalid: {e}")),
     };
     let job = WsConnectJob {
+        parsed_url: parsed.clone(),
         host,
         port,
         tls,

@@ -23,6 +23,9 @@ pub(crate) fn op_subtle_digest(#[string] algorithm: &str, #[buffer] data: &[u8])
         "SHA-512" => sha2::Sha512::digest(data).to_vec(),
         "SHA-512/224" => sha2::Sha512_224::digest(data).to_vec(),
         "SHA-512/256" => sha2::Sha512_256::digest(data).to_vec(),
+        "SHA3-256" => super::crypto_keccak::sha3_256(data).to_vec(),
+        "SHA3-384" => super::crypto_keccak::sha3_384(data).to_vec(),
+        "SHA3-512" => super::crypto_keccak::sha3_512(data).to_vec(),
         _ => vec![],
     }
 }

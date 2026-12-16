@@ -43,6 +43,13 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "handshake",
 ] }
 http = "1"
+bytes = "1"
+# RFC 8441 WebSockets over HTTP/2 (Extended CONNECT) + ALPN TLS handshake
+# over the same BoringSSL + HTTP/2 crates `diting_wire` already links.
+diting_wire_h2 = { path = "../diting_wire_h2" }
+btls = "0.5.6"
+tokio-btls = "0.5.6"
+webpki-root-certs = "1"
 # SOCKS tunneling for the WebSocket dial — vendored tokio-socks (0.5.3
 # upstream, crates/VENDORED.md); the crates.io crate pins thiserror 1.
 diting_socks = { path = "../diting_socks" }

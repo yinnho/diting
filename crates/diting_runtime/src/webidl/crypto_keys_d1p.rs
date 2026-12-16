@@ -34,16 +34,38 @@ pub(super) const KNOWN_USAGES: [&str; 12] = [
     "decapsulateBits",
 ];
 
-pub(super) const CIPHER_ALGS: [&str; 4] = ["RSA-OAEP", "AES-CTR", "AES-CBC", "AES-GCM"];
-pub(super) const WRAP_ALGS: [&str; 5] = ["RSA-OAEP", "AES-CTR", "AES-CBC", "AES-GCM", "AES-KW"];
-pub(super) const IMPORT_ALGS: [&str; 16] = [
+pub(super) const CIPHER_ALGS: [&str; 6] = [
+    "RSA-OAEP",
+    "AES-CTR",
+    "AES-CBC",
+    "AES-GCM",
+    "AES-OCB",
+    "ChaCha20-Poly1305",
+];
+pub(super) const WRAP_ALGS: [&str; 7] = [
+    "RSA-OAEP",
     "AES-CTR",
     "AES-CBC",
     "AES-GCM",
     "AES-KW",
+    "AES-OCB",
+    "ChaCha20-Poly1305",
+];
+pub(super) const IMPORT_ALGS: [&str; 32] = [
+    "AES-CTR",
+    "AES-CBC",
+    "AES-GCM",
+    "AES-KW",
+    "AES-OCB",
+    "ChaCha20-Poly1305",
     "HMAC",
+    "KMAC128",
+    "KMAC256",
     "PBKDF2",
     "HKDF",
+    "Argon2d",
+    "Argon2i",
+    "Argon2id",
     "RSASSA-PKCS1-v1_5",
     "RSA-PSS",
     "RSA-OAEP",
@@ -53,6 +75,15 @@ pub(super) const IMPORT_ALGS: [&str; 16] = [
     "Ed448",
     "X25519",
     "X448",
+    "ML-KEM-512",
+    "ML-KEM-768",
+    "ML-KEM-1024",
+    "MLKEM768-P256",
+    "MLKEM768-X25519",
+    "MLKEM1024-P384",
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87",
 ];
 
 // ============================================================================
@@ -722,9 +753,16 @@ pub(super) fn canon_algo_name(upper: &str) -> Option<&'static str> {
         "AES-CBC" => Some("AES-CBC"),
         "AES-GCM" => Some("AES-GCM"),
         "AES-KW" => Some("AES-KW"),
+        "AES-OCB" => Some("AES-OCB"),
+        "CHACHA20-POLY1305" => Some("ChaCha20-Poly1305"),
         "HMAC" => Some("HMAC"),
+        "KMAC128" => Some("KMAC128"),
+        "KMAC256" => Some("KMAC256"),
         "PBKDF2" => Some("PBKDF2"),
         "HKDF" => Some("HKDF"),
+        "ARGON2D" => Some("Argon2d"),
+        "ARGON2I" => Some("Argon2i"),
+        "ARGON2ID" => Some("Argon2id"),
         "RSASSA-PKCS1-V1_5" => Some("RSASSA-PKCS1-v1_5"),
         "RSA-PSS" => Some("RSA-PSS"),
         "RSA-OAEP" => Some("RSA-OAEP"),
@@ -734,6 +772,15 @@ pub(super) fn canon_algo_name(upper: &str) -> Option<&'static str> {
         "ED448" => Some("Ed448"),
         "X25519" => Some("X25519"),
         "X448" => Some("X448"),
+        "ML-KEM-512" => Some("ML-KEM-512"),
+        "ML-KEM-768" => Some("ML-KEM-768"),
+        "ML-KEM-1024" => Some("ML-KEM-1024"),
+        "MLKEM768-P256" => Some("MLKEM768-P256"),
+        "MLKEM768-X25519" => Some("MLKEM768-X25519"),
+        "MLKEM1024-P384" => Some("MLKEM1024-P384"),
+        "ML-DSA-44" => Some("ML-DSA-44"),
+        "ML-DSA-65" => Some("ML-DSA-65"),
+        "ML-DSA-87" => Some("ML-DSA-87"),
         _ => None,
     }
 }
@@ -744,6 +791,15 @@ pub(super) fn known_algo_name(upper: &str) -> Option<&'static str> {
         "SHA-256" => Some("SHA-256"),
         "SHA-384" => Some("SHA-384"),
         "SHA-512" => Some("SHA-512"),
+        "SHA3-256" => Some("SHA3-256"),
+        "SHA3-384" => Some("SHA3-384"),
+        "SHA3-512" => Some("SHA3-512"),
+        "CSHAKE128" => Some("cSHAKE128"),
+        "CSHAKE256" => Some("cSHAKE256"),
+        "TURBOSHAKE128" => Some("TurboSHAKE128"),
+        "TURBOSHAKE256" => Some("TurboSHAKE256"),
+        "KT128" => Some("KT128"),
+        "KT256" => Some("KT256"),
         _ => None,
     })
 }
@@ -901,9 +957,17 @@ pub(super) fn enforce_int_member<'s>(
             &format!("{pre}Missing required property"),
         ));
     }
-    let val = dict
-        .get(scope, mk.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
+    let val = {
+        v8::tc_scope!(let tc, scope);
+        match dict.get(tc, mk.into()) {
+            Some(v) if !tc.has_caught() => Ok(v),
+            _ => {
+                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                tc.reset();
+                Err(ex)
+            }
+        }
+    }?;
     let num = {
         v8::tc_scope!(let tc, scope);
         match val.number_value(tc) {
@@ -1093,7 +1157,7 @@ pub(super) fn require_format<'s>(
     let fmt = val_to_str(scope, fmt_val)?;
     if !matches!(
         fmt.as_str(),
-        "raw" | "raw-secret" | "raw-public" | "spki" | "pkcs8" | "jwk"
+        "raw" | "raw-secret" | "raw-public" | "raw-seed" | "spki" | "pkcs8" | "jwk"
     ) {
         return Err(sc_type_err(
             scope,

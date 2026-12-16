@@ -371,116 +371,9 @@ pub(crate) async fn run_stream_mode_loop<S>(
 
             let mut made_progress = false;
 
-            // 1. Feed any message waiting on poll_ready.
-            if let Some(msg) = pending_msg.take() {
-                match Pin::new(&mut ws).poll_ready(cx) {
-                    Poll::Ready(Ok(())) => {
-                        if Pin::new(&mut ws).start_send(msg).is_ok() {
-                            write_in_flight = true;
-                            write_deadline = Some(Box::pin(tokio::time::sleep(WS_WRITE_TIMEOUT)));
-                            made_progress = true;
-                        } else {
-                            write_failed = true;
-                        }
-                    }
-                    Poll::Ready(Err(_)) => {
-                        write_failed = true;
-                    }
-                    Poll::Pending => {
-                        pending_msg = Some(msg);
-                    }
-                }
-            }
-
-            // 2. Drive any in-flight write flush.
-            if write_in_flight {
-                match Pin::new(&mut ws).poll_flush(cx) {
-                    Poll::Ready(Ok(())) => {
-                        write_in_flight = false;
-                        write_deadline = None;
-                        if !write_is_close {
-                            let _ = inbound_tx.send(WsInbound::WriteDone);
-                        }
-                        write_is_close = false;
-                        made_progress = true;
-                        if let Some((code, reason)) = pending_close.take() {
-                            let frame = if code == 0 {
-                                None
-                            } else {
-                                Some(CloseFrame {
-                                    code: code.into(),
-                                    reason: reason.into(),
-                                })
-                            };
-                            pending_msg = Some(Message::Close(frame));
-                            write_is_close = true;
-                            close_sent = true;
-                            close_deadline = Some(Box::pin(tokio::time::sleep(
-                                std::time::Duration::from_secs(5),
-                            )));
-                        }
-                    }
-                    Poll::Ready(Err(_)) => {
-                        write_in_flight = false;
-                        write_deadline = None;
-                        write_failed = true;
-                    }
-                    Poll::Pending => {}
-                }
-            }
-
-            // 3. Dequeue next outbound command when ready.
-            if !write_in_flight && pending_msg.is_none() && !write_failed {
-                match outbound_rx.poll_recv(cx) {
-                    Poll::Ready(Some(WsOutbound::Text(t))) => {
-                        let n = t.len();
-                        let _ =
-                            outbound_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                                Some(c.saturating_sub(n))
-                            });
-                        if !close_sent {
-                            pending_msg = Some(Message::Text(t.into()));
-                            write_is_close = false;
-                            made_progress = true;
-                        }
-                    }
-                    Poll::Ready(Some(WsOutbound::Binary(b))) => {
-                        let n = b.len();
-                        let _ =
-                            outbound_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                                Some(c.saturating_sub(n))
-                            });
-                        if !close_sent {
-                            pending_msg = Some(Message::Binary(b.into()));
-                            write_is_close = false;
-                            made_progress = true;
-                        }
-                    }
-                    Poll::Ready(Some(WsOutbound::Close(code, reason))) => {
-                        if !close_sent {
-                            let frame = if code == 0 {
-                                None
-                            } else {
-                                Some(CloseFrame {
-                                    code: code.into(),
-                                    reason: reason.into(),
-                                })
-                            };
-                            pending_msg = Some(Message::Close(frame));
-                            write_is_close = true;
-                            close_sent = true;
-                            close_deadline = Some(Box::pin(tokio::time::sleep(
-                                std::time::Duration::from_secs(5),
-                            )));
-                            made_progress = true;
-                        }
-                    }
-                    Poll::Ready(None) => return Poll::Ready(()),
-                    Poll::Pending => {}
-                }
-            }
-
-            // 4. Poll inbound frames (paused when backpressured and no write/close active).
+            // 1. Poll inbound frames FIRST so remote Close frames are observed
+            // before an in-flight multi-megabyte write finishes flushing and
+            // emits WriteDone (paused when backpressured and no write/close active).
             let read_paused = !write_in_flight
                 && pending_msg.is_none()
                 && !close_sent
@@ -550,6 +443,115 @@ pub(crate) async fn run_stream_mode_loop<S>(
                             return Poll::Ready(());
                         }
                     }
+                }
+            }
+
+            // 2. Feed any message waiting on poll_ready.
+            if let Some(msg) = pending_msg.take() {
+                match Pin::new(&mut ws).poll_ready(cx) {
+                    Poll::Ready(Ok(())) => {
+                        if Pin::new(&mut ws).start_send(msg).is_ok() {
+                            write_in_flight = true;
+                            write_deadline = Some(Box::pin(tokio::time::sleep(WS_WRITE_TIMEOUT)));
+                            made_progress = true;
+                        } else {
+                            write_failed = true;
+                        }
+                    }
+                    Poll::Ready(Err(_)) => {
+                        write_failed = true;
+                    }
+                    Poll::Pending => {
+                        pending_msg = Some(msg);
+                    }
+                }
+            }
+
+            // 3. Drive any in-flight write flush.
+            if write_in_flight {
+                match Pin::new(&mut ws).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        write_in_flight = false;
+                        write_deadline = None;
+                        if !write_is_close {
+                            let _ = inbound_tx.send(WsInbound::WriteDone);
+                        }
+                        write_is_close = false;
+                        made_progress = true;
+                        if let Some((code, reason)) = pending_close.take() {
+                            let frame = if code == 0 {
+                                None
+                            } else {
+                                Some(CloseFrame {
+                                    code: code.into(),
+                                    reason: reason.into(),
+                                })
+                            };
+                            pending_msg = Some(Message::Close(frame));
+                            write_is_close = true;
+                            close_sent = true;
+                            close_deadline = Some(Box::pin(tokio::time::sleep(
+                                std::time::Duration::from_secs(5),
+                            )));
+                        }
+                    }
+                    Poll::Ready(Err(_)) => {
+                        write_in_flight = false;
+                        write_deadline = None;
+                        write_failed = true;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+
+            // 4. Dequeue next outbound command when ready.
+            if !write_in_flight && pending_msg.is_none() && !write_failed {
+                match outbound_rx.poll_recv(cx) {
+                    Poll::Ready(Some(WsOutbound::Text(t))) => {
+                        let n = t.len();
+                        let _ =
+                            outbound_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                                Some(c.saturating_sub(n))
+                            });
+                        if !close_sent {
+                            pending_msg = Some(Message::Text(t.into()));
+                            write_is_close = false;
+                            made_progress = true;
+                        }
+                    }
+                    Poll::Ready(Some(WsOutbound::Binary(b))) => {
+                        let n = b.len();
+                        let _ =
+                            outbound_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                                Some(c.saturating_sub(n))
+                            });
+                        if !close_sent {
+                            pending_msg = Some(Message::Binary(b.into()));
+                            write_is_close = false;
+                            made_progress = true;
+                        }
+                    }
+                    Poll::Ready(Some(WsOutbound::Close(code, reason))) => {
+                        if !close_sent {
+                            let frame = if code == 0 {
+                                None
+                            } else {
+                                Some(CloseFrame {
+                                    code: code.into(),
+                                    reason: reason.into(),
+                                })
+                            };
+                            pending_msg = Some(Message::Close(frame));
+                            write_is_close = true;
+                            close_sent = true;
+                            close_deadline = Some(Box::pin(tokio::time::sleep(
+                                std::time::Duration::from_secs(5),
+                            )));
+                            made_progress = true;
+                        }
+                    }
+                    Poll::Ready(None) => return Poll::Ready(()),
+                    Poll::Pending => {}
                 }
             }
 

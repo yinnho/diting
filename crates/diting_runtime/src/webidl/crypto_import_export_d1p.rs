@@ -5,8 +5,8 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_asym_d1p::{
     call_ec_import_op, ec_material, ec_usages_for, ecdsa_coord_len, ecdsa_jwk_alg, ecdsa_unflat,
-    kem_import, kem_pkcs8, kem_pub_len, kem_spki, make_ec_mat, rsa_face, rsa_import_key,
-    rsa_material,
+    kem_import, kem_pkcs8, kem_pub_len, kem_spki, kem_supports_der, make_ec_mat, rsa_face,
+    rsa_import_key, rsa_material,
 };
 use super::crypto_cipher_kdf_d1p::is_kdf;
 use super::crypto_keys_d1p::{
@@ -15,6 +15,10 @@ use super::crypto_keys_d1p::{
     key_material, make_key, normalize_algo, normalize_for, normalize_hash, read_usages_arg,
     require_buf_arg, require_crypto_key, require_format, require_hash_param, sc_dom_err, sc_reject,
     sc_resolve, sc_type_err, set_bool, set_str, val_to_str, IMPORT_ALGS, ULONG,
+};
+use super::crypto_subtle_d1p::crypto_modern_d1p::{
+    is_argon2, is_kmac, is_xof_digest, mldsa_export_key, mldsa_import_key, mldsa_pub_len,
+    xof_digest,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 
@@ -41,7 +45,7 @@ fn key_algorithm_for<'s>(
             set_prop(scope, out, "length", lv.into());
             Ok(out)
         }
-        "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW" => {
+        "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW" | "AES-OCB" => {
             if !matches!(bytes.len(), 16 | 24 | 32) {
                 return Err(sc_dom_err(
                     scope,
@@ -53,6 +57,27 @@ fn key_algorithm_for<'s>(
             let out = v8::Object::new(scope);
             set_str(scope, out, "name", alg_name);
             let lv = v8::Integer::new_from_unsigned(scope, (bytes.len() * 8) as u32);
+            set_prop(scope, out, "length", lv.into());
+            Ok(out)
+        }
+        "ChaCha20-Poly1305" => {
+            if bytes.len() != 32 {
+                return Err(sc_dom_err(
+                    scope,
+                    global,
+                    "ChaCha20-Poly1305 key data must be 256 bits",
+                    "DataError",
+                ));
+            }
+            let out = v8::Object::new(scope);
+            set_str(scope, out, "name", "ChaCha20-Poly1305");
+            Ok(out)
+        }
+        "KMAC128" | "KMAC256" => {
+            let out = v8::Object::new(scope);
+            set_str(scope, out, "name", alg_name);
+            let len = explicit_len.unwrap_or((bytes.len() * 8) as u64);
+            let lv = v8::Number::new(scope, len as f64);
             set_prop(scope, out, "length", lv.into());
             Ok(out)
         }
@@ -75,7 +100,7 @@ fn parse_aes_jwk_alg(s: &str) -> Option<(usize, &str)> {
         let m = rest.strip_prefix("256")?;
         (256, m)
     };
-    if matches!(mode, "GCM" | "CBC" | "CTR" | "KW") {
+    if matches!(mode, "GCM" | "CBC" | "CTR" | "KW" | "OCB") {
         Some((bits, mode))
     } else {
         None
@@ -177,11 +202,25 @@ pub(super) unsafe extern "C" fn cb_sc_digest(info: *const FunctionCallbackInfo) 
     let global = scope.get_current_context().global(scope);
     let res = (|| -> Result<Local<v8::Value>, Local<v8::Value>> {
         check_buf_arg_type(scope, args.get(1), "digest", 2)?;
-        let (name, _) = normalize_algo(scope, global, args.get(0))?;
+        let (name, alg) = normalize_algo(scope, global, args.get(0))?;
+        let canonical = super::crypto_keys_d1p::known_algo_name(&name.to_ascii_uppercase())
+            .map(|s| s.to_string())
+            .unwrap_or(name);
+        if is_xof_digest(&canonical) {
+            return xof_digest(scope, global, &canonical, alg, args.get(1));
+        }
         let in_b = require_buf_arg(scope, args.get(1), "digest", 2)?;
         if !matches!(
-            name.as_str(),
-            "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512" | "SHA-512/224" | "SHA-512/256"
+            canonical.as_str(),
+            "SHA-1"
+                | "SHA-256"
+                | "SHA-384"
+                | "SHA-512"
+                | "SHA-512/224"
+                | "SHA-512/256"
+                | "SHA3-256"
+                | "SHA3-384"
+                | "SHA3-512"
         ) {
             return Err(sc_dom_err(
                 scope,
@@ -190,7 +229,7 @@ pub(super) unsafe extern "C" fn cb_sc_digest(info: *const FunctionCallbackInfo) 
                 "NotSupportedError",
             ));
         }
-        let nv = v8_str(scope, &name);
+        let nv = v8_str(scope, &canonical);
         let db = vec_to_u8_array(scope, &in_b);
         let out = call_op_raw(scope, global, "op_subtle_digest", &[nv.into(), db.into()])?;
         let rb = read_bytes_from_val(scope, out);
@@ -234,6 +273,18 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
         let (maybe_kem, _) = normalize_algo(scope, global, algorithm)?;
         if kem_pub_len(&maybe_kem).is_some() {
             let k = kem_import(
+                scope,
+                global,
+                &format,
+                key_data,
+                &maybe_kem,
+                extractable,
+                &usages,
+            )?;
+            return Ok(k.into());
+        }
+        if mldsa_pub_len(&maybe_kem).is_some() {
+            let k = mldsa_import_key(
                 scope,
                 global,
                 &format,
@@ -397,7 +448,12 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
         }
 
         if is_kdf(&alg_name) {
-            if format != "raw" && format != "raw-secret" {
+            let fmt_ok = if is_argon2(&alg_name) {
+                format == "raw-secret"
+            } else {
+                format == "raw" || format == "raw-secret"
+            };
+            if !fmt_ok {
                 return Err(sc_dom_err(
                     scope,
                     global,
@@ -446,7 +502,19 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
             return Ok(k.into());
         }
 
+        let is_modern_sym = matches!(
+            alg_name.as_str(),
+            "AES-OCB" | "ChaCha20-Poly1305" | "KMAC128" | "KMAC256"
+        );
         let (bytes, jwk_opt) = match format.as_str() {
+            "raw" if is_modern_sym => {
+                return Err(sc_dom_err(
+                    scope,
+                    global,
+                    "Unsupported import key format for algorithm",
+                    "NotSupportedError",
+                ));
+            }
             "raw" | "raw-secret" => (require_buf_arg(scope, key_data, "importKey", 2)?, None),
             "jwk" => {
                 let Ok(jwk) = Local::<v8::Object>::try_from(key_data) else {
@@ -521,9 +589,56 @@ pub(super) unsafe extern "C" fn cb_sc_import_key(info: *const FunctionCallbackIn
             }
             check_key_usages(scope, global, &usages, &["sign", "verify"], false)?;
             expected_alg = Some(format!("HS{}", &hash[4..]));
+        } else if is_kmac(&alg_name) {
+            if let Some(l_val) = enforce_int_member(
+                scope,
+                alg,
+                "length",
+                "importKey",
+                "KmacImportParams",
+                ULONG,
+                true,
+            )? {
+                let b8 = (bytes.len() as u64) * 8;
+                if l_val > b8 || l_val <= b8.saturating_sub(8) {
+                    return Err(sc_dom_err(
+                        scope,
+                        global,
+                        "The optional KMAC key length must be shorter than the key data, and by no more than 7 bits.",
+                        "DataError",
+                    ));
+                }
+                explicit_len = Some(l_val);
+            }
+            check_key_usages(scope, global, &usages, &["sign", "verify"], false)?;
+            expected_alg = Some(
+                if alg_name == "KMAC128" {
+                    "K128"
+                } else {
+                    "K256"
+                }
+                .to_string(),
+            );
+        } else if alg_name == "ChaCha20-Poly1305" {
+            check_key_usages(
+                scope,
+                global,
+                &usages,
+                &["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+                false,
+            )?;
+            if bytes.len() != 32 {
+                return Err(sc_dom_err(
+                    scope,
+                    global,
+                    "ChaCha20-Poly1305 key data must be 256 bits",
+                    "DataError",
+                ));
+            }
+            expected_alg = Some("C20P".to_string());
         } else if matches!(
             alg_name.as_str(),
-            "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW"
+            "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW" | "AES-OCB"
         ) {
             let allowed: &[&str] = if alg_name == "AES-KW" {
                 &["wrapKey", "unwrapKey"]
@@ -635,6 +750,19 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
 
+        if mldsa_pub_len(&k_alg_name).is_some() {
+            return mldsa_export_key(
+                scope,
+                global,
+                key,
+                mat_val,
+                &k_alg_name,
+                &ktype,
+                ext,
+                &format,
+            );
+        }
+
         if kem_pub_len(&k_alg_name).is_some() {
             let mo = Local::<v8::Object>::try_from(mat_val)
                 .map_err(|_| sc_dom_err(scope, global, "", "InvalidAccessError"))?;
@@ -645,7 +773,37 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
                 .map(|v| read_bytes_from_val(scope, v))
                 .unwrap_or_default();
             return match format.as_str() {
+                "raw-public" => {
+                    if ktype != "public" {
+                        return Err(sc_dom_err(
+                            scope,
+                            global,
+                            "The key is not of the expected type",
+                            "InvalidAccessError",
+                        ));
+                    }
+                    Ok(bytes_to_ab(scope, &pub_b).into())
+                }
+                "raw-seed" => {
+                    if ktype != "private" {
+                        return Err(sc_dom_err(
+                            scope,
+                            global,
+                            "The key is not of the expected type",
+                            "InvalidAccessError",
+                        ));
+                    }
+                    Ok(bytes_to_ab(scope, &seed_b).into())
+                }
                 "spki" => {
+                    if !kem_supports_der(&k_alg_name) {
+                        return Err(sc_dom_err(
+                            scope,
+                            global,
+                            "Unsupported export key format for algorithm",
+                            "NotSupportedError",
+                        ));
+                    }
                     if ktype != "public" {
                         return Err(sc_dom_err(
                             scope,
@@ -657,6 +815,14 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
                     Ok(bytes_to_ab(scope, &kem_spki(&k_alg_name, &pub_b)).into())
                 }
                 "pkcs8" => {
+                    if !kem_supports_der(&k_alg_name) {
+                        return Err(sc_dom_err(
+                            scope,
+                            global,
+                            "Unsupported export key format for algorithm",
+                            "NotSupportedError",
+                        ));
+                    }
                     if ktype != "private" {
                         return Err(sc_dom_err(
                             scope,
@@ -842,7 +1008,11 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
         }
 
         let bytes = read_bytes_from_val(scope, mat_val);
-        if format == "raw" || format == "raw-secret" {
+        let is_modern_sym = matches!(
+            k_alg_name.as_str(),
+            "AES-OCB" | "ChaCha20-Poly1305" | "KMAC128" | "KMAC256"
+        );
+        if format == "raw-secret" || (format == "raw" && !is_modern_sym) {
             return Ok(bytes_to_ab(scope, &bytes).into());
         }
         if format == "jwk" {
@@ -850,6 +1020,12 @@ pub(super) unsafe extern "C" fn cb_sc_export_key(info: *const FunctionCallbackIn
             if let Some(mode) = k_alg_name.strip_prefix("AES-") {
                 let anm = format!("A{}{mode}", bytes.len() * 8);
                 set_str(scope, jwk, "alg", &anm);
+            } else if k_alg_name == "ChaCha20-Poly1305" {
+                set_str(scope, jwk, "alg", "C20P");
+            } else if k_alg_name == "KMAC128" {
+                set_str(scope, jwk, "alg", "K128");
+            } else if k_alg_name == "KMAC256" {
+                set_str(scope, jwk, "alg", "K256");
             } else if k_alg_name == "HMAC" {
                 let hname = k_alg_o
                     .and_then(|a| get_prop(scope, a, "hash"))

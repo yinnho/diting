@@ -72,6 +72,20 @@ mod mlkem;
 pub(crate) use mlkem::{
     op_subtle_mlkem_decap, op_subtle_mlkem_encap, op_subtle_mlkem_generate, op_subtle_mlkem_public,
 };
+mod crypto_aead;
+mod crypto_argon2;
+mod crypto_keccak;
+mod crypto_mldsa;
+mod crypto_pq_kem;
+pub(crate) use crypto_aead::{op_subtle_aes_ocb, op_subtle_chacha20_poly1305};
+pub(crate) use crypto_argon2::op_subtle_argon2;
+pub(crate) use crypto_keccak::{op_subtle_kmac, op_subtle_xof_digest};
+pub(crate) use crypto_mldsa::{
+    op_subtle_mldsa_generate, op_subtle_mldsa_public, op_subtle_mldsa_sign, op_subtle_mldsa_verify,
+};
+pub(crate) use crypto_pq_kem::{
+    op_subtle_kem_decap, op_subtle_kem_encap, op_subtle_kem_generate, op_subtle_kem_public,
+};
 mod cors;
 mod crypto_secret;
 mod referrer;
@@ -264,6 +278,19 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         op_subtle_mlkem_public(),
         op_subtle_mlkem_encap(),
         op_subtle_mlkem_decap(),
+        op_subtle_xof_digest(),
+        op_subtle_kmac(),
+        op_subtle_chacha20_poly1305(),
+        op_subtle_aes_ocb(),
+        op_subtle_argon2(),
+        op_subtle_kem_generate(),
+        op_subtle_kem_public(),
+        op_subtle_kem_encap(),
+        op_subtle_kem_decap(),
+        op_subtle_mldsa_generate(),
+        op_subtle_mldsa_public(),
+        op_subtle_mldsa_sign(),
+        op_subtle_mldsa_verify(),
         op_random_bytes(),
         url_ops::op_url_parse(),
         url_ops::op_url_set(),

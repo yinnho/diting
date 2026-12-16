@@ -3,6 +3,9 @@
 
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
+#[path = "crypto_modern_d1p.rs"]
+pub(super) mod crypto_modern_d1p;
+
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::crypto_asym_d1p::install_crypto_key_and_hooks;
 use super::crypto_cipher_kdf_d1p::{
@@ -216,7 +219,7 @@ unsafe extern "C" fn cb_derive_key_cont(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    let raw = v8_str(scope, "raw");
+    let raw = v8_str(scope, "raw-secret");
     let d_alg = ctx
         .get_index(scope, 2)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -281,7 +284,7 @@ pub(super) unsafe extern "C" fn cb_sc_derive_key(info: *const FunctionCallbackIn
             Some(v8::Number::new(scope, b as f64).into())
         } else if matches!(
             d_name.as_str(),
-            "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW"
+            "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW" | "AES-OCB"
         ) {
             let b = enforce_int_member(
                 scope,
@@ -301,6 +304,23 @@ pub(super) unsafe extern "C" fn cb_sc_derive_key(info: *const FunctionCallbackIn
                     "OperationError",
                 ));
             }
+            Some(v8::Number::new(scope, b as f64).into())
+        } else if d_name == "ChaCha20-Poly1305" {
+            Some(v8::Number::new(scope, 256.0).into())
+        } else if crypto_modern_d1p::is_kmac(&d_name) {
+            let l_opt = enforce_int_member(
+                scope,
+                d_alg,
+                "length",
+                "deriveKey",
+                "KmacImportParams",
+                ULONG,
+                true,
+            )?;
+            if l_opt == Some(0) {
+                return Err(sc_type_err(scope, "KMAC key length must not be zero"));
+            }
+            let b = l_opt.unwrap_or(if d_name == "KMAC128" { 128 } else { 256 });
             Some(v8::Number::new(scope, b as f64).into())
         } else if is_kdf(&d_name) {
             Some(v8::null(scope).into())
@@ -356,7 +376,7 @@ pub(super) unsafe extern "C" fn cb_sc_derive_key(info: *const FunctionCallbackIn
         let self_obj = args.this();
         match sa {
             SyncOrAsync::Sync(ab) => {
-                let raw = v8_str(scope, "raw");
+                let raw = v8_str(scope, "raw-secret");
                 call_self_method(
                     scope,
                     self_obj,
@@ -675,16 +695,34 @@ unsafe extern "C" fn cb_sc_illegal_ctor(info: *const FunctionCallbackInfo) {
 
 fn supports_list(op: &str) -> Option<&'static [&'static str]> {
     match op {
-        "digest" => Some(&["SHA-1", "SHA-256", "SHA-384", "SHA-512"]),
+        "digest" => Some(&[
+            "SHA-1", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-384", "SHA3-512",
+        ]),
         "generateKey" => Some(&[
+            "ChaCha20-Poly1305",
             "Ed25519",
             "Ed448",
-            "X25519",
-            "X448",
+            "ML-DSA-44",
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "ML-KEM-512",
             "ML-KEM-768",
             "ML-KEM-1024",
+            "MLKEM768-P256",
+            "MLKEM768-X25519",
+            "MLKEM1024-P384",
+            "X25519",
+            "X448",
         ]),
-        "sign" | "verify" => Some(&["Ed25519", "Ed448", "HMAC", "RSASSA-PKCS1-v1_5"]),
+        "sign" | "verify" => Some(&[
+            "Ed25519",
+            "Ed448",
+            "HMAC",
+            "ML-DSA-44",
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "RSASSA-PKCS1-v1_5",
+        ]),
         "encrypt" | "decrypt" => Some(&["RSA-OAEP"]),
         "wrapKey" | "unwrapKey" => Some(&["AES-KW", "RSA-OAEP"]),
         "importKey" => Some(&[
@@ -692,11 +730,25 @@ fn supports_list(op: &str) -> Option<&'static [&'static str]> {
             "AES-CTR",
             "AES-GCM",
             "AES-KW",
+            "AES-OCB",
+            "Argon2d",
+            "Argon2i",
+            "Argon2id",
+            "ChaCha20-Poly1305",
             "Ed25519",
             "Ed448",
             "HKDF",
+            "KMAC128",
+            "KMAC256",
+            "ML-DSA-44",
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "ML-KEM-512",
             "ML-KEM-768",
             "ML-KEM-1024",
+            "MLKEM768-P256",
+            "MLKEM768-X25519",
+            "MLKEM1024-P384",
             "PBKDF2",
             "X25519",
             "X448",
@@ -706,13 +758,24 @@ fn supports_list(op: &str) -> Option<&'static [&'static str]> {
             "AES-CTR",
             "AES-GCM",
             "AES-KW",
+            "AES-OCB",
+            "ChaCha20-Poly1305",
             "ECDH",
             "ECDSA",
             "Ed25519",
             "Ed448",
             "HMAC",
+            "KMAC128",
+            "KMAC256",
+            "ML-DSA-44",
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "ML-KEM-512",
             "ML-KEM-768",
             "ML-KEM-1024",
+            "MLKEM768-P256",
+            "MLKEM768-X25519",
+            "MLKEM1024-P384",
             "RSA-OAEP",
             "RSA-PSS",
             "RSASSA-PKCS1-v1_5",
@@ -724,17 +787,29 @@ fn supports_list(op: &str) -> Option<&'static [&'static str]> {
             "ECDSA",
             "Ed25519",
             "Ed448",
+            "ML-DSA-44",
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "ML-KEM-512",
             "ML-KEM-768",
             "ML-KEM-1024",
+            "MLKEM768-P256",
+            "MLKEM768-X25519",
+            "MLKEM1024-P384",
             "RSA-OAEP",
             "RSA-PSS",
             "RSASSA-PKCS1-v1_5",
             "X25519",
             "X448",
         ]),
-        "encapsulateBits" | "encapsulateKey" | "decapsulateBits" | "decapsulateKey" => {
-            Some(&["ML-KEM-768", "ML-KEM-1024"])
-        }
+        "encapsulateBits" | "encapsulateKey" | "decapsulateBits" | "decapsulateKey" => Some(&[
+            "ML-KEM-512",
+            "ML-KEM-768",
+            "ML-KEM-1024",
+            "MLKEM768-P256",
+            "MLKEM768-X25519",
+            "MLKEM1024-P384",
+        ]),
         _ => None,
     }
 }
@@ -779,6 +854,13 @@ fn sup_hash_bits(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) -> 
 
 fn sup_valid_hash(scope: &mut v8::PinScope<'_, '_>, d: Local<'_, v8::Object>) -> bool {
     sup_hash_bits(scope, d).is_some()
+}
+
+pub(super) fn sup_valid_hash_pub(
+    scope: &mut v8::PinScope<'_, '_>,
+    d: Local<'_, v8::Object>,
+) -> bool {
+    sup_valid_hash(scope, d)
 }
 
 fn sup_rsa_pub_exp_ok(
@@ -867,14 +949,49 @@ fn sup_derived_key_bits(
     if is_kdf(&dname) {
         return Some(None);
     }
-    let dd = dopt?;
-    if matches!(dname.as_str(), "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW") {
+    let dd = match dopt {
+        Some(d) => d,
+        None => {
+            return if dname == "ChaCha20-Poly1305" {
+                Some(Some(256))
+            } else if dname == "KMAC128" {
+                Some(Some(128))
+            } else if dname == "KMAC256" {
+                Some(Some(256))
+            } else {
+                None
+            };
+        }
+    };
+    if matches!(
+        dname.as_str(),
+        "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW" | "AES-OCB"
+    ) {
         let n = sup_num(scope, dd, "length")?;
         let t = n.trunc();
         if t == 128.0 || t == 192.0 || t == 256.0 {
             Some(Some(t as u64))
         } else {
             None
+        }
+    } else if dname == "ChaCha20-Poly1305" {
+        Some(Some(256))
+    } else if dname == "KMAC128" || dname == "KMAC256" {
+        let default_bits = if dname == "KMAC128" { 128 } else { 256 };
+        let l_prop = get_prop(scope, dd, "length").filter(|v| !v.is_undefined());
+        match l_prop {
+            None => Some(Some(default_bits)),
+            Some(v) => {
+                if v.is_symbol() {
+                    return None;
+                }
+                let n = v.number_value(scope)?;
+                if n.is_finite() && n.trunc() > 0.0 && n.trunc() <= ULONG as f64 {
+                    Some(Some(n.trunc() as u64))
+                } else {
+                    None
+                }
+            }
         }
     } else if dname == "HMAC" {
         let hbits = sup_hash_bits(scope, dd)?;
@@ -942,6 +1059,13 @@ fn sup_parse_alg<'a>(
     Some((name, dict_opt))
 }
 
+pub(super) fn sup_parse_alg_pub<'a>(
+    scope: &mut v8::PinScope<'_, '_>,
+    alg: Local<'a, v8::Value>,
+) -> Option<(String, Option<Local<'a, v8::Object>>)> {
+    sup_parse_alg(scope, alg)
+}
+
 unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -985,6 +1109,22 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
                     return;
                 }
             }
+            if (op == "sign" || op == "verify") && crypto_modern_d1p::mldsa_pub_len(&name).is_some()
+            {
+                rv.set_bool(crypto_modern_d1p::sup_mldsa_context_ok(scope, dict_opt));
+                return;
+            }
+            if (op == "encapsulateKey" || op == "decapsulateKey")
+                && args.length() >= 3
+                && !args.get(2).is_undefined()
+            {
+                rv.set_bool(crypto_modern_d1p::sup_kem_additional_alg_ok(
+                    scope,
+                    args.get(2),
+                    256,
+                ));
+                return;
+            }
             if (op == "encrypt" || op == "decrypt" || op == "wrapKey" || op == "unwrapKey")
                 && name == "RSA-OAEP"
             {
@@ -1005,10 +1145,18 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
     };
     let ok = match op.as_str() {
         "generateKey" => match name.as_str() {
-            "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW" => sup_num(scope, d, "length")
+            "AES-CBC" | "AES-CTR" | "AES-GCM" | "AES-KW" | "AES-OCB" => sup_num(scope, d, "length")
                 .is_some_and(|n| {
                     let t = n.trunc();
                     t == 128.0 || t == 192.0 || t == 256.0
+                }),
+            "KMAC128" | "KMAC256" => get_prop(scope, d, "length")
+                .filter(|v| !v.is_undefined())
+                .is_none_or(|v| {
+                    !v.is_symbol()
+                        && v.number_value(scope).is_some_and(|n| {
+                            n.is_finite() && n.trunc() > 0.0 && n.trunc() <= ULONG as f64
+                        })
                 }),
             "HMAC" => {
                 sup_valid_hash(scope, d)
@@ -1065,6 +1213,8 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
                                 (1.0..=128.0).contains(&t)
                             })
                     }
+                    "ChaCha20-Poly1305" => crypto_modern_d1p::sup_chacha20_params_ok(scope, d),
+                    "AES-OCB" => crypto_modern_d1p::sup_aes_ocb_params_ok(scope, d),
                     _ => false,
                 }
             }
@@ -1073,6 +1223,33 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
             "ECDSA" => sup_valid_hash(scope, d),
             "RSA-PSS" => sup_num(scope, d, "saltLength")
                 .is_some_and(|n| (0.0..=ULONG as f64).contains(&n.trunc())),
+            "KMAC128" | "KMAC256" => sup_num(scope, d, "outputLength")
+                .or_else(|| sup_num(scope, d, "length"))
+                .is_some_and(|n| {
+                    let t = n.trunc();
+                    (0.0..=ULONG as f64).contains(&t) && (t as u64).is_multiple_of(8)
+                }),
+            _ => false,
+        },
+        "digest" => match name.as_str() {
+            "cSHAKE128" | "cSHAKE256" | "KT128" | "KT256" => sup_num(scope, d, "outputLength")
+                .is_some_and(|n| {
+                    let t = n.trunc();
+                    (0.0..=ULONG as f64).contains(&t) && (t as u64).is_multiple_of(8)
+                }),
+            "TurboSHAKE128" | "TurboSHAKE256" => {
+                sup_num(scope, d, "outputLength").is_some_and(|n| {
+                    let t = n.trunc();
+                    (0.0..=ULONG as f64).contains(&t) && (t as u64).is_multiple_of(8)
+                }) && get_prop(scope, d, "domainSeparation")
+                    .filter(|v| !v.is_undefined())
+                    .is_none_or(|v| {
+                        !v.is_symbol()
+                            && v.number_value(scope).is_some_and(|n| {
+                                n.is_finite() && (1.0..=127.0).contains(&n.trunc())
+                            })
+                    })
+            }
             _ => false,
         },
         "importKey" => match name.as_str() {
@@ -1166,6 +1343,8 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
                                 t > 0.0 && t <= ULONG as f64
                             })
                     }
+                    "ChaCha20-Poly1305" => crypto_modern_d1p::sup_chacha20_params_ok(scope, d),
+                    "AES-OCB" => crypto_modern_d1p::sup_aes_ocb_params_ok(scope, d),
                     _ => false,
                 }
             } else {

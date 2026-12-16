@@ -16,6 +16,9 @@ use super::crypto_keys_d1p::{
     require_hash_param, sc_dom_err, sc_resolve, sc_type_err, to_bytes_vec, CIPHER_ALGS, OCTET,
     ULONG, WRAP_ALGS,
 };
+use super::crypto_subtle_d1p::crypto_modern_d1p::{
+    argon2_derive_bits, argon2_params, is_argon2, modern_aead_cipher, Argon2Parsed,
+};
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::RawCb;
 
@@ -38,7 +41,7 @@ impl<'s> SyncOrAsync<'s> {
 }
 
 pub(super) fn is_kdf(name: &str) -> bool {
-    name == "HKDF" || name == "PBKDF2"
+    name == "HKDF" || name == "PBKDF2" || is_argon2(name)
 }
 
 pub(super) fn hash_block_size(hash: &str) -> usize {
@@ -64,6 +67,7 @@ pub(super) struct KdfParsed {
     pub(super) salt: Vec<u8>,
     pub(super) info: Vec<u8>,
     pub(super) iterations: u64,
+    pub(super) argon2: Option<Argon2Parsed>,
 }
 
 pub(super) fn kdf_params<'s>(
@@ -73,6 +77,16 @@ pub(super) fn kdf_params<'s>(
     alg_obj: Local<'_, v8::Object>,
     method: &str,
 ) -> Result<KdfParsed, Local<'s, v8::Value>> {
+    if is_argon2(alg_name) {
+        let a2 = argon2_params(scope, alg_obj, method)?;
+        return Ok(KdfParsed {
+            hash: "",
+            salt: Vec::new(),
+            info: Vec::new(),
+            iterations: 0,
+            argon2: Some(a2),
+        });
+    }
     if alg_name == "HKDF" {
         let hash = require_hash_param(scope, global, alg_obj, method, "HkdfParams")?;
         let salt = require_buffer_member(scope, alg_obj, "salt", method, "HkdfParams")?;
@@ -82,6 +96,7 @@ pub(super) fn kdf_params<'s>(
             salt,
             info,
             iterations: 0,
+            argon2: None,
         });
     }
     let salt = require_buffer_member(scope, alg_obj, "salt", method, "Pbkdf2Params")?;
@@ -101,6 +116,7 @@ pub(super) fn kdf_params<'s>(
         salt,
         info: Vec::new(),
         iterations,
+        argon2: None,
     })
 }
 
@@ -113,6 +129,10 @@ pub(super) fn kdf_derive_bits<'s>(
     length_opt: Option<Local<'_, v8::Value>>,
     usage: &str,
 ) -> Result<SyncOrAsync<'s>, Local<'s, v8::Value>> {
+    if let Some(ref a2) = p.argon2 {
+        let ab = argon2_derive_bits(scope, global, alg_name, a2, base_key, length_opt, usage)?;
+        return Ok(SyncOrAsync::Sync(ab));
+    }
     let len_u = enforce_opt_ulong(scope, length_opt, usage)?;
     require_base_key(scope, global, base_key, alg_name, usage)?;
     let Some(length) = len_u else {
@@ -398,7 +418,7 @@ pub(super) enum CipherInput<'a, 's> {
 }
 
 impl<'a, 's> CipherInput<'a, 's> {
-    fn resolve(
+    pub(super) fn resolve(
         self,
         scope: &mut v8::PinScope<'s, '_>,
         cipher_op: &str,
@@ -537,6 +557,13 @@ pub(super) fn subtle_cipher<'s>(
         )?;
         let rb = read_bytes_from_val(scope, res);
         return Ok(SyncOrAsync::Sync(bytes_to_ab(scope, &rb)));
+    }
+
+    if alg_name == "ChaCha20-Poly1305" || alg_name == "AES-OCB" {
+        let ab = modern_aead_cipher(
+            scope, global, &alg_name, encrypt, alg, key, input_src, cipher_op,
+        )?;
+        return Ok(SyncOrAsync::Sync(ab));
     }
 
     if alg_name == "AES-GCM" {

@@ -4,8 +4,8 @@ use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::crypto_asym_d1p::{
-    ec_material, ec_usages_for, ecdsa_coord_len, ecdsa_unflat, kem_pub_len, make_ec_mat,
-    rsa_generate_key, rsa_material,
+    ec_material, ec_usages_for, ecdsa_coord_len, ecdsa_unflat, kem_pub_len, kem_seed_len,
+    make_ec_mat, rsa_generate_key, rsa_material,
 };
 use super::crypto_cipher_kdf_d1p::{hash_block_size, is_kdf, subtle_cipher, CipherInput};
 use super::crypto_keys_d1p::{
@@ -14,6 +14,10 @@ use super::crypto_keys_d1p::{
     off_thread_promise, read_usages_arg, require_base_key, require_buf_arg, require_crypto_key,
     require_hash_param, sc_dom_err, sc_reject, sc_resolve, sc_type_err, set_str, set_u8a,
     val_to_str, ULONG, USHORT,
+};
+use super::crypto_subtle_d1p::crypto_modern_d1p::{
+    chacha20_generate_key, is_kmac, kmac_generate_key, kmac_sign, kmac_verify, mldsa_generate_key,
+    mldsa_pub_len, mldsa_sign, mldsa_verify,
 };
 use super::fetch_helpers_d1j::{read_bytes_from_val, vec_to_u8_array};
 use super::finalize_window::RawCb;
@@ -79,10 +83,11 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
                 .cloned()
                 .collect();
             let nv = v8_str(scope, &alg_name);
-            let flat_v = call_op_raw(scope, global, "op_subtle_mlkem_generate", &[nv.into()])?;
+            let flat_v = call_op_raw(scope, global, "op_subtle_kem_generate", &[nv.into()])?;
             let flat = read_bytes_from_val(scope, flat_v);
-            let seed = flat.get(..64).unwrap_or(&[]);
-            let pub_b = flat.get(64..).unwrap_or(&[]);
+            let slen = kem_seed_len(&alg_name);
+            let seed = flat.get(..slen).unwrap_or(&[]);
+            let pub_b = flat.get(slen..).unwrap_or(&[]);
             let face_pub = v8::Object::new(scope);
             set_prop(scope, face_pub, "name", nv.into());
             let face_priv = v8::Object::new(scope);
@@ -120,13 +125,19 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
             return Ok(ValOrProm::Val(pair.into()));
         }
 
-        if alg_name.starts_with("ML-KEM") {
-            return Err(sc_dom_err(
-                scope,
-                global,
-                "Failed to execute 'generateKey' on 'SubtleCrypto': Algorithm: Unrecognized name",
-                "NotSupportedError",
-            ));
+        if mldsa_pub_len(&alg_name).is_some() {
+            let pair = mldsa_generate_key(scope, global, &alg_name, extractable, &usages)?;
+            return Ok(ValOrProm::Val(pair));
+        }
+
+        if is_kmac(&alg_name) {
+            let k = kmac_generate_key(scope, global, &alg_name, alg, extractable, &usages)?;
+            return Ok(ValOrProm::Val(k));
+        }
+
+        if alg_name == "ChaCha20-Poly1305" {
+            let k = chacha20_generate_key(scope, global, extractable, &usages)?;
+            return Ok(ValOrProm::Val(k));
         }
 
         if matches!(
@@ -178,7 +189,7 @@ pub(super) unsafe extern "C" fn cb_sc_generate_key(info: *const FunctionCallback
 
         if matches!(
             alg_name.as_str(),
-            "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW"
+            "AES-CTR" | "AES-CBC" | "AES-GCM" | "AES-KW" | "AES-OCB"
         ) {
             check_usage_strings(scope, "generateKey", &usages)?;
             let len_bits = enforce_int_member(
@@ -462,6 +473,16 @@ pub(super) unsafe extern "C" fn cb_sc_sign(info: *const FunctionCallbackInfo) {
             )));
         }
 
+        if mldsa_pub_len(&alg_name).is_some() {
+            let out = mldsa_sign(scope, global, &alg_name, alg, key, &data)?;
+            return Ok(ValOrProm::Val(out));
+        }
+
+        if is_kmac(&alg_name) {
+            let out = kmac_sign(scope, global, &alg_name, alg, key, &data)?;
+            return Ok(ValOrProm::Val(out));
+        }
+
         if alg_name == "HMAC" {
             require_base_key(scope, global, key, "HMAC", "sign")?;
             let bytes = key_raw_bytes(scope, global, key.into())?;
@@ -613,6 +634,14 @@ pub(super) unsafe extern "C" fn cb_sc_verify(info: *const FunctionCallbackInfo) 
                 "op_subtle_rsa_pkcs1v15_verify",
                 &[hv.into(), nv, ev, sb.into(), db.into()],
             );
+        }
+
+        if mldsa_pub_len(&alg_name).is_some() {
+            return mldsa_verify(scope, global, &alg_name, alg, key, &sig, &data);
+        }
+
+        if is_kmac(&alg_name) {
+            return kmac_verify(scope, global, &alg_name, alg, key, &sig, &data);
         }
 
         if alg_name == "HMAC" {

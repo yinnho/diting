@@ -721,21 +721,41 @@ pub(super) fn rsa_generate_key<'s>(
     ))
 }
 
-// ML-KEM helpers
+// ML-KEM & Hybrid-KEM helpers
 pub(super) fn kem_pub_len(name: &str) -> Option<usize> {
     match name {
+        "ML-KEM-512" => Some(800),
         "ML-KEM-768" => Some(1184),
         "ML-KEM-1024" => Some(1568),
+        "MLKEM768-P256" => Some(1249),
+        "MLKEM768-X25519" => Some(1216),
+        "MLKEM1024-P384" => Some(1665),
         _ => None,
     }
 }
 
 pub(super) fn kem_ct_len(name: &str) -> Option<usize> {
     match name {
+        "ML-KEM-512" => Some(768),
         "ML-KEM-768" => Some(1088),
         "ML-KEM-1024" => Some(1568),
+        "MLKEM768-P256" => Some(1153),
+        "MLKEM768-X25519" => Some(1120),
+        "MLKEM1024-P384" => Some(1665),
         _ => None,
     }
+}
+
+pub(super) fn kem_seed_len(name: &str) -> usize {
+    if name.starts_with("ML-KEM-") {
+        64
+    } else {
+        32
+    }
+}
+
+pub(super) fn kem_supports_der(name: &str) -> bool {
+    name.starts_with("ML-KEM-")
 }
 
 fn kem_oid(name: &str) -> [u8; 9] {
@@ -748,7 +768,11 @@ fn kem_oid(name: &str) -> [u8; 9] {
         0x03,
         0x04,
         0x04,
-        if name == "ML-KEM-768" { 2 } else { 3 },
+        match name {
+            "ML-KEM-512" => 1,
+            "ML-KEM-768" => 2,
+            _ => 3,
+        },
     ]
 }
 
@@ -793,8 +817,9 @@ pub(super) fn kem_import<'s>(
 ) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
     check_usage_strings(scope, "importKey", usages)?;
     let pub_len = kem_pub_len(name).unwrap_or(1184);
+    let seed_len = kem_seed_len(name);
     let (pub_b, seed_opt, ktype) = match format {
-        "raw" => {
+        "raw" | "raw-secret" => {
             return Err(sc_dom_err(
                 scope,
                 global,
@@ -802,7 +827,37 @@ pub(super) fn kem_import<'s>(
                 "NotSupportedError",
             ));
         }
+        "raw-public" => {
+            let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
+            if bytes.len() != pub_len {
+                return Err(sc_dom_err(scope, global, "", "DataError"));
+            }
+            (bytes, None, "public")
+        }
+        "raw-seed" => {
+            let seed = require_buf_arg(scope, key_data, "importKey", 2)?;
+            if seed.len() != seed_len {
+                return Err(sc_dom_err(scope, global, "", "DataError"));
+            }
+            let nv = v8_str(scope, name);
+            let su = vec_to_u8_array(scope, &seed);
+            let pv = call_op_raw(
+                scope,
+                global,
+                "op_subtle_kem_public",
+                &[nv.into(), su.into()],
+            )?;
+            (read_bytes_from_val(scope, pv), Some(seed), "private")
+        }
         "spki" => {
+            if !kem_supports_der(name) {
+                return Err(sc_dom_err(
+                    scope,
+                    global,
+                    "Unsupported import key format for algorithm",
+                    "NotSupportedError",
+                ));
+            }
             let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
             let hdr = &kem_spki(name, &vec![0u8; pub_len])[..22];
             if bytes.len() != 22 + pub_len || &bytes[..22] != hdr {
@@ -811,6 +866,14 @@ pub(super) fn kem_import<'s>(
             (bytes[22..].to_vec(), None, "public")
         }
         "pkcs8" => {
+            if !kem_supports_der(name) {
+                return Err(sc_dom_err(
+                    scope,
+                    global,
+                    "Unsupported import key format for algorithm",
+                    "NotSupportedError",
+                ));
+            }
             let bytes = require_buf_arg(scope, key_data, "importKey", 2)?;
             let hdr = &kem_pkcs8(name, &[0u8; 64])[..22];
             if bytes.len() != 86 || &bytes[..22] != hdr {
@@ -822,7 +885,7 @@ pub(super) fn kem_import<'s>(
             let pv = call_op_raw(
                 scope,
                 global,
-                "op_subtle_mlkem_public",
+                "op_subtle_kem_public",
                 &[nv.into(), su.into()],
             )?;
             (read_bytes_from_val(scope, pv), Some(seed), "private")
@@ -868,7 +931,7 @@ pub(super) fn kem_import<'s>(
                 } else {
                     jwk_member_bytes(scope, global, jwk, "priv")?
                 };
-                if raw.len() != 64 {
+                if raw.len() != seed_len {
                     return Err(sc_dom_err(scope, global, "", "DataError"));
                 }
                 let nv = v8_str(scope, name);
@@ -876,7 +939,7 @@ pub(super) fn kem_import<'s>(
                 let pv = call_op_raw(
                     scope,
                     global,
-                    "op_subtle_mlkem_public",
+                    "op_subtle_kem_public",
                     &[nv.into(), su.into()],
                 )?;
                 let got = read_bytes_from_val(scope, pv);

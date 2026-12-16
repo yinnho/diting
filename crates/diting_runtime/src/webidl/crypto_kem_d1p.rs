@@ -222,7 +222,7 @@ fn secret_from_shared<'s>(
     else {
         return out_p.into();
     };
-    let raw = v8_str(scope, "raw");
+    let raw = v8_str(scope, "raw-secret");
     let bu = vec_to_u8_array(scope, bytes);
     let imp_res = call_self_method(
         scope,
@@ -288,7 +288,7 @@ pub(super) unsafe extern "C" fn cb_sc_encapsulate_bits(info: *const FunctionCall
         let m = kem_use(scope, global, &alg_name, key, "encapsulateBits")?;
         let pub_v = get_prop(scope, m, "pub").unwrap_or_else(|| v8::undefined(scope).into());
         let nv = v8_str(scope, &alg_name);
-        let flat_v = call_op_raw(scope, global, "op_subtle_mlkem_encap", &[nv.into(), pub_v])?;
+        let flat_v = call_op_raw(scope, global, "op_subtle_kem_encap", &[nv.into(), pub_v])?;
         let flat = read_bytes_from_val(scope, flat_v);
         let n = kem_ct_len(&alg_name).unwrap_or(1088);
         let out = v8::Object::new(scope);
@@ -346,7 +346,7 @@ pub(super) unsafe extern "C" fn cb_sc_encapsulate_key(info: *const FunctionCallb
         let m = kem_use(scope, global, &alg_name, key, "encapsulateKey")?;
         let pub_v = get_prop(scope, m, "pub").unwrap_or_else(|| v8::undefined(scope).into());
         let nv = v8_str(scope, &alg_name);
-        let flat_v = call_op_raw(scope, global, "op_subtle_mlkem_encap", &[nv.into(), pub_v])?;
+        let flat_v = call_op_raw(scope, global, "op_subtle_kem_encap", &[nv.into(), pub_v])?;
         let flat = read_bytes_from_val(scope, flat_v);
         let n = kem_ct_len(&alg_name).unwrap_or(1088);
         let sk_prom_v = secret_from_shared(
@@ -401,7 +401,7 @@ pub(super) unsafe extern "C" fn cb_sc_decapsulate_bits(info: *const FunctionCall
         let out = call_op_raw(
             scope,
             global,
-            "op_subtle_mlkem_decap",
+            "op_subtle_kem_decap",
             &[nv.into(), seed_v, ctb.into()],
         )?;
         let rb = read_bytes_from_val(scope, out);
@@ -443,7 +443,7 @@ pub(super) unsafe extern "C" fn cb_sc_decapsulate_key(info: *const FunctionCallb
         let shared_v = call_op_raw(
             scope,
             global,
-            "op_subtle_mlkem_decap",
+            "op_subtle_kem_decap",
             &[nv.into(), seed_v, ctb.into()],
         )?;
         let shared = read_bytes_from_val(scope, shared_v);
@@ -552,6 +552,8 @@ pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallba
             .unwrap_or_default();
         let allowed: &[&str] = if kem_pub_len(&name).is_some() {
             &["encapsulateBits", "encapsulateKey"]
+        } else if super::crypto_subtle_d1p::crypto_modern_d1p::mldsa_pub_len(&name).is_some() {
+            &["verify"]
         } else if name == "ECDSA" || name == "ECDH" {
             ec_usages_for(&name, "public")
         } else if matches!(name.as_str(), "RSA-OAEP" | "RSASSA-PKCS1-v1_5" | "RSA-PSS") {
@@ -590,6 +592,7 @@ pub(super) unsafe extern "C" fn cb_sc_get_public_key(info: *const FunctionCallba
             }
         }
         if kem_pub_len(&name).is_some()
+            || super::crypto_subtle_d1p::crypto_modern_d1p::mldsa_pub_len(&name).is_some()
             || matches!(name.as_str(), "Ed25519" | "Ed448" | "X25519" | "X448")
         {
             let mat = key_material(scope, global, key.into())?;

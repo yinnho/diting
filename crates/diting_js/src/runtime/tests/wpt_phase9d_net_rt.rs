@@ -977,3 +977,110 @@ async fn wpt_phase9d_ws_mixed_content_and_iframe_csp() {
     );
     assert_eq!(v["iframeSpvDir"], "connect-src");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn phase11a_webcrypto_modern_algos_roundtrip() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    rt.set_url("https://example.test/crypto");
+
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const s = crypto.subtle;
+                const msg = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+                const hex = ab => Array.from(new Uint8Array(ab), b => b.toString(16).padStart(2, '0')).join('');
+
+                // 1. SHA3 & XOF digests (including explicit domainSeparation: undefined)
+                const sha3 = hex(await s.digest("SHA3-256", new Uint8Array(0)));
+                const cs = hex(await s.digest({ name: "cSHAKE128", outputLength: 128, customization: new TextEncoder().encode("Email Signature") }, msg));
+                const tsDef1 = hex(await s.digest({ name: "TurboSHAKE128", outputLength: 128 }, msg));
+                const tsDef2 = hex(await s.digest({ name: "TurboSHAKE128", outputLength: 128, domainSeparation: undefined }, msg));
+                const tsCustom = hex(await s.digest({ name: "TurboSHAKE128", outputLength: 128, domainSeparation: 0x07 }, msg));
+                const kt = hex(await s.digest({ name: "KT128", outputLength: 256, customization: new Uint8Array([9, 8]) }, msg));
+
+                // 2. ChaCha20-Poly1305 & AES-OCB
+                const c20k = await s.generateKey({ name: "ChaCha20-Poly1305" }, true, ["encrypt", "decrypt"]);
+                const c20iv = new Uint8Array(12);
+                const c20ct = await s.encrypt({ name: "ChaCha20-Poly1305", iv: c20iv, additionalData: new Uint8Array([42]) }, c20k, msg);
+                const c20pt = await s.decrypt({ name: "ChaCha20-Poly1305", iv: c20iv, additionalData: new Uint8Array([42]) }, c20k, c20ct);
+                const c20jwk = await s.exportKey("jwk", c20k);
+
+                const ocbk = await s.generateKey({ name: "AES-OCB", length: 128 }, true, ["encrypt", "decrypt"]);
+                const ocbiv = new Uint8Array(12);
+                const ocbct = await s.encrypt({ name: "AES-OCB", iv: ocbiv, tagLength: 96 }, ocbk, msg);
+                const ocbpt = await s.decrypt({ name: "AES-OCB", iv: ocbiv, tagLength: 96 }, ocbk, ocbct);
+                const ocbjwk = await s.exportKey("jwk", ocbk);
+
+                // 3. KMAC128
+                const kmk = await s.generateKey({ name: "KMAC128", length: 256 }, true, ["sign", "verify"]);
+                const kmsig = await s.sign({ name: "KMAC128", length: 256 }, kmk, msg);
+                const kmok = await s.verify({ name: "KMAC128", length: 256 }, kmk, kmsig, msg);
+                const kmjwk = await s.exportKey("jwk", kmk);
+
+                // 4. Argon2id
+                const a2k = await s.importKey("raw-secret", new TextEncoder().encode("password"), "Argon2id", false, ["deriveBits"]);
+                const a2b = await s.deriveBits({ name: "Argon2id", nonce: new Uint8Array(16), parallelism: 1, memory: 32, passes: 2 }, a2k, 256);
+
+                // 5. ML-KEM-512 & MLKEM768-X25519 + getPublicKey + structuredClone
+                const kem = await s.generateKey({ name: "ML-KEM-512" }, true, ["encapsulateBits", "decapsulateBits"]);
+                const enc = await s.encapsulateBits({ name: "ML-KEM-512" }, kem.publicKey);
+                const dec = await s.decapsulateBits({ name: "ML-KEM-512" }, kem.privateKey, enc.ciphertext);
+                const pubDerived = await s.getPublicKey(kem.privateKey, ["encapsulateBits"]);
+                const clonedPriv = structuredClone(kem.privateKey);
+                const decCloned = await s.decapsulateBits({ name: "ML-KEM-512" }, clonedPriv, enc.ciphertext);
+
+                const hyb = await s.generateKey({ name: "MLKEM768-X25519" }, true, ["encapsulateBits", "decapsulateBits"]);
+                const henc = await s.encapsulateBits({ name: "MLKEM768-X25519" }, hyb.publicKey);
+                const hdec = await s.decapsulateBits({ name: "MLKEM768-X25519" }, hyb.privateKey, henc.ciphertext);
+
+                // 6. ML-DSA-44 + JWK/PKCS8/SPKI + getPublicKey
+                const dsa = await s.generateKey({ name: "ML-DSA-44" }, true, ["sign", "verify"]);
+                const dsig = await s.sign({ name: "ML-DSA-44", context: new Uint8Array([1, 2]) }, dsa.privateKey, msg);
+                const dok = await s.verify({ name: "ML-DSA-44", context: new Uint8Array([1, 2]) }, dsa.publicKey, dsig, msg);
+                const dpub2 = await s.getPublicKey(dsa.privateKey, ["verify"]);
+                const dok2 = await s.verify({ name: "ML-DSA-44", context: new Uint8Array([1, 2]) }, dpub2, dsig, msg);
+                const djwk = await s.exportKey("jwk", dsa.privateKey);
+
+                return {
+                    sha3EmptyOk: sha3 === "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+                    csLen: cs.length,
+                    tsUndefMatch: tsDef1 === tsDef2 && tsDef1 !== tsCustom,
+                    ktLen: kt.length,
+                    c20Ok: hex(c20pt) === hex(msg) && c20jwk.alg === "C20P",
+                    ocbOk: hex(ocbpt) === hex(msg) && ocbjwk.alg === "A128OCB",
+                    kmOk: kmok && kmjwk.alg === "K128",
+                    a2Len: a2b.byteLength,
+                    kemOk: hex(enc.sharedKey) === hex(dec) && hex(enc.sharedKey) === hex(decCloned) && pubDerived.type === "public",
+                    hybOk: hex(henc.sharedKey) === hex(hdec),
+                    dsaOk: dok && dok2 && djwk.kty === "AKP" && djwk.alg === "ML-DSA-44",
+                    supportsOk: SubtleCrypto.supports("digest", "SHA3-256")
+                        && SubtleCrypto.supports("encrypt", { name: "ChaCha20-Poly1305", iv: new Uint8Array(12) })
+                        && !SubtleCrypto.supports("encrypt", "ChaCha20-Poly1305")
+                        && SubtleCrypto.supports("sign", "ML-DSA-44")
+                        && SubtleCrypto.supports("encapsulateBits", "ML-KEM-512")
+                        && SubtleCrypto.supports("encapsulateKey", "ML-KEM-512", "ChaCha20-Poly1305")
+                        && !SubtleCrypto.supports("digest", "NONEXISTENT-ALG"),
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let v = res.value.unwrap();
+    assert_eq!(v["sha3EmptyOk"], true);
+    assert_eq!(v["csLen"], 32);
+    assert_eq!(v["tsUndefMatch"], true);
+    assert_eq!(v["ktLen"], 64);
+    assert_eq!(v["c20Ok"], true);
+    assert_eq!(v["ocbOk"], true);
+    assert_eq!(v["kmOk"], true);
+    assert_eq!(v["a2Len"], 32);
+    assert_eq!(v["kemOk"], true);
+    assert_eq!(v["hybOk"], true);
+    assert_eq!(v["dsaOk"], true);
+    assert_eq!(v["supportsOk"], true);
+}

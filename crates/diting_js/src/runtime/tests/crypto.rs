@@ -70,8 +70,8 @@ async fn mlkem_encapsulation_roundtrips() {
             out.eq1024 = same(e1024.sharedKey, b1024);
             try { await crypto.subtle.decapsulateBits({ name: 'ML-KEM-768' }, pair.privateKey, new Uint8Array(4)); }
             catch (e) { out.short = e.name + ':' + e.message; }
-            try { await crypto.subtle.generateKey({ name: 'ML-KEM-512' }, true, ['encapsulateBits', 'decapsulateBits']); }
-            catch (e) { out.k512 = e.name + ': ' + e.message; }
+            const p512 = await crypto.subtle.generateKey({ name: 'ML-KEM-512' }, true, ['encapsulateBits', 'decapsulateBits']);
+            out.k512 = p512.publicKey.algorithm.name;
             return out;
         }"#;
     let result = rt
@@ -133,10 +133,7 @@ async fn mlkem_encapsulation_roundtrips() {
     assert_eq!(v["ct1024"], serde_json::json!(1568));
     assert_eq!(v["eq1024"], serde_json::json!(true));
     assert_eq!(v["short"].as_str().unwrap(), "DataError:");
-    assert_eq!(
-        v["k512"].as_str().unwrap(),
-        "NotSupportedError: Failed to execute 'generateKey' on 'SubtleCrypto': Algorithm: Unrecognized name"
-    );
+    assert_eq!(v["k512"].as_str().unwrap(), "ML-KEM-512");
 }
 
 #[test]
@@ -174,7 +171,7 @@ fn subtle_supports_matches_chrome() {
             "aesObj": true,
             "aes192": true,
             "ml": true,
-            "ml512": false,
+            "ml512": true,
             "der": false,
             "inst": "TypeError: crypto.subtle.supports is not a function",
             "len": 2,
