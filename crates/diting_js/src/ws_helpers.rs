@@ -2,7 +2,19 @@
 //! parsing, RFC 7617 Basic Auth extraction, `targetAddressSpace` IP
 //! classification (WICG Local Network Access), and `op_ws_open` option decoding.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::Poll;
+
+use futures_util::{Sink, Stream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+
+use super::{WsInbound, WsOutbound, WS_WRITE_TIMEOUT};
 
 pub(crate) fn b64_encode(data: &[u8]) -> String {
     use base64::Engine as _;
@@ -213,15 +225,17 @@ pub(crate) struct WsOpenOptions {
     pub(crate) protocols: Vec<String>,
     pub(crate) target_address_space: Option<AddressSpace>,
     pub(crate) skip_doc_csp: bool,
+    pub(crate) stream_mode: bool,
 }
 
 /// Decodes either the legacy JSON string-array form (`["p1","p2"]`) or the
-/// extended JSON object form (`{"protocols":[...],"targetAddressSpace":"local","skipDocCsp":true}`).
+/// extended JSON object form (`{"protocols":[...],"targetAddressSpace":"local","skipDocCsp":true,"streamMode":true}`).
 pub(crate) fn parse_ws_open_options(raw: &str) -> WsOpenOptions {
     let mut out = WsOpenOptions {
         protocols: Vec::new(),
         target_address_space: None,
         skip_doc_csp: false,
+        stream_mode: false,
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return out;
@@ -247,6 +261,9 @@ pub(crate) fn parse_ws_open_options(raw: &str) -> WsOpenOptions {
             }
             if let Some(skip) = map.get("skipDocCsp").and_then(|v| v.as_bool()) {
                 out.skip_doc_csp = skip;
+            }
+            if let Some(sm) = map.get("streamMode").and_then(|v| v.as_bool()) {
+                out.stream_mode = sm;
             }
         }
         _ => {}
@@ -279,4 +296,267 @@ pub(crate) fn strip_ws_userinfo(parsed: &url::Url) -> String {
     let _ = clean.set_username("");
     let _ = clean.set_password(None);
     clean.to_string()
+}
+
+/// RFC 6455 §4.1 step 4: serialize WebSocket opening handshakes to the same
+/// `(host, port)` pair so a second handshake waits until the first settles.
+pub(crate) fn handshake_lock_for(host: &str, port: u16) -> Arc<tokio::sync::Mutex<()>> {
+    type LockMap = std::sync::Mutex<HashMap<(String, u16), Arc<tokio::sync::Mutex<()>>>>;
+    static LOCKS: OnceLock<LockMap> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() > 256 {
+        g.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    g.entry((host.to_ascii_lowercase(), port))
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Returns true if `host` is a loopback host (`localhost`, `*.localhost`,
+/// `127.0.0.1`, `::1`).
+pub(crate) fn is_loopback_ws_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.to_ascii_lowercase().ends_with(".localhost")
+        || h == "127.0.0.1"
+        || h == "::1"
+}
+
+/// Concurrent read/write WebSocket loop for `WebSocketStream` (`streamMode`):
+/// - Emits `WsInbound::WriteDone` only after a frame is flushed to the OS socket
+///   (applying real TCP send backpressure and detecting incomplete writes on close).
+/// - Pauses reading from TCP while `inbound_count >= 1` (applying real TCP
+///   receive backpressure until JS consumes the queued message).
+/// - Polls reads concurrently while a large write is stalled in `poll_flush`,
+///   so remote Close frames are observed immediately instead of waiting for timeout.
+pub(crate) async fn run_stream_mode_loop<S>(
+    mut ws: tokio_tungstenite::WebSocketStream<S>,
+    inbound_tx: mpsc::UnboundedSender<WsInbound>,
+    inbound_count: Arc<AtomicUsize>,
+    inbound_bytes: Arc<AtomicUsize>,
+    inbound_notify: Arc<tokio::sync::Notify>,
+    outbound_bytes: Arc<AtomicUsize>,
+    mut outbound_rx: mpsc::UnboundedReceiver<WsOutbound>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut close_sent = false;
+    let mut close_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut write_in_flight = false;
+    let mut write_is_close = false;
+    let mut write_failed = false;
+    let mut write_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut pending_close: Option<(u16, String)> = None;
+    let mut pending_msg: Option<Message> = None;
+    let mut notified: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>> = None;
+
+    std::future::poll_fn(|cx| {
+        loop {
+            if let Some(sl) = close_deadline.as_mut() {
+                if sl.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+            }
+            if let Some(sl) = write_deadline.as_mut() {
+                if sl.as_mut().poll(cx).is_ready() {
+                    let _ = inbound_tx.send(WsInbound::Error("WebSocket write timed out".into()));
+                    let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
+                    return Poll::Ready(());
+                }
+            }
+
+            let mut made_progress = false;
+
+            // 1. Feed any message waiting on poll_ready.
+            if let Some(msg) = pending_msg.take() {
+                match Pin::new(&mut ws).poll_ready(cx) {
+                    Poll::Ready(Ok(())) => {
+                        if Pin::new(&mut ws).start_send(msg).is_ok() {
+                            write_in_flight = true;
+                            write_deadline = Some(Box::pin(tokio::time::sleep(WS_WRITE_TIMEOUT)));
+                            made_progress = true;
+                        } else {
+                            write_failed = true;
+                        }
+                    }
+                    Poll::Ready(Err(_)) => {
+                        write_failed = true;
+                    }
+                    Poll::Pending => {
+                        pending_msg = Some(msg);
+                    }
+                }
+            }
+
+            // 2. Drive any in-flight write flush.
+            if write_in_flight {
+                match Pin::new(&mut ws).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        write_in_flight = false;
+                        write_deadline = None;
+                        if !write_is_close {
+                            let _ = inbound_tx.send(WsInbound::WriteDone);
+                        }
+                        write_is_close = false;
+                        made_progress = true;
+                        if let Some((code, reason)) = pending_close.take() {
+                            let frame = if code == 0 {
+                                None
+                            } else {
+                                Some(CloseFrame {
+                                    code: code.into(),
+                                    reason: reason.into(),
+                                })
+                            };
+                            pending_msg = Some(Message::Close(frame));
+                            write_is_close = true;
+                            close_sent = true;
+                            close_deadline = Some(Box::pin(tokio::time::sleep(
+                                std::time::Duration::from_secs(5),
+                            )));
+                        }
+                    }
+                    Poll::Ready(Err(_)) => {
+                        write_in_flight = false;
+                        write_deadline = None;
+                        write_failed = true;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+
+            // 3. Dequeue next outbound command when ready.
+            if !write_in_flight && pending_msg.is_none() && !write_failed {
+                match outbound_rx.poll_recv(cx) {
+                    Poll::Ready(Some(WsOutbound::Text(t))) => {
+                        let n = t.len();
+                        let _ =
+                            outbound_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                                Some(c.saturating_sub(n))
+                            });
+                        if !close_sent {
+                            pending_msg = Some(Message::Text(t.into()));
+                            write_is_close = false;
+                            made_progress = true;
+                        }
+                    }
+                    Poll::Ready(Some(WsOutbound::Binary(b))) => {
+                        let n = b.len();
+                        let _ =
+                            outbound_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                                Some(c.saturating_sub(n))
+                            });
+                        if !close_sent {
+                            pending_msg = Some(Message::Binary(b.into()));
+                            write_is_close = false;
+                            made_progress = true;
+                        }
+                    }
+                    Poll::Ready(Some(WsOutbound::Close(code, reason))) => {
+                        if !close_sent {
+                            let frame = if code == 0 {
+                                None
+                            } else {
+                                Some(CloseFrame {
+                                    code: code.into(),
+                                    reason: reason.into(),
+                                })
+                            };
+                            pending_msg = Some(Message::Close(frame));
+                            write_is_close = true;
+                            close_sent = true;
+                            close_deadline = Some(Box::pin(tokio::time::sleep(
+                                std::time::Duration::from_secs(5),
+                            )));
+                            made_progress = true;
+                        }
+                    }
+                    Poll::Ready(None) => return Poll::Ready(()),
+                    Poll::Pending => {}
+                }
+            }
+
+            // 4. Poll inbound frames (paused when backpressured and no write/close active).
+            let read_paused = !write_in_flight
+                && pending_msg.is_none()
+                && !close_sent
+                && !write_failed
+                && inbound_count.load(Ordering::Relaxed) >= 1;
+            if read_paused {
+                let mut n = notified
+                    .take()
+                    .unwrap_or_else(|| Box::pin(inbound_notify.clone().notified_owned()));
+                if n.as_mut().poll(cx).is_ready() || inbound_count.load(Ordering::Relaxed) == 0 {
+                    made_progress = true;
+                } else {
+                    notified = Some(n);
+                }
+            } else {
+                notified = None;
+                match Pin::new(&mut ws).poll_next(cx) {
+                    Poll::Ready(Some(Ok(Message::Text(t)))) => {
+                        let ev = WsInbound::Text(t.as_str().to_owned());
+                        let sz = ev.payload_bytes();
+                        if inbound_tx.send(ev).is_err() {
+                            return Poll::Ready(());
+                        }
+                        inbound_count.fetch_add(1, Ordering::Relaxed);
+                        inbound_bytes.fetch_add(sz, Ordering::Relaxed);
+                        made_progress = true;
+                    }
+                    Poll::Ready(Some(Ok(Message::Binary(b)))) => {
+                        let ev = WsInbound::Binary(b.into());
+                        let sz = ev.payload_bytes();
+                        if inbound_tx.send(ev).is_err() {
+                            return Poll::Ready(());
+                        }
+                        inbound_count.fetch_add(1, Ordering::Relaxed);
+                        inbound_bytes.fetch_add(sz, Ordering::Relaxed);
+                        made_progress = true;
+                    }
+                    Poll::Ready(Some(Ok(Message::Ping(p)))) => {
+                        if !close_sent && !write_in_flight && pending_msg.is_none() {
+                            pending_msg = Some(Message::Pong(p));
+                            write_is_close = true;
+                        }
+                        made_progress = true;
+                    }
+                    Poll::Ready(Some(Ok(Message::Pong(_) | Message::Frame(_)))) => {
+                        made_progress = true;
+                    }
+                    Poll::Ready(Some(Ok(Message::Close(cf)))) => {
+                        let (code, reason) = cf
+                            .map(|f| (u16::from(f.code), f.reason.to_string()))
+                            .unwrap_or((1005, String::new()));
+                        let _ = inbound_tx.send(WsInbound::Close(code, reason, true));
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(Some(Err(e))) => {
+                        let _ = inbound_tx.send(WsInbound::Error(e.to_string()));
+                        let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(None) => {
+                        let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending => {
+                        if write_failed {
+                            let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
+                            return Poll::Ready(());
+                        }
+                    }
+                }
+            }
+
+            if !made_progress {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await;
 }

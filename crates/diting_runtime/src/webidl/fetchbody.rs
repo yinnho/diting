@@ -291,7 +291,9 @@ fn form_from_bytes<'s>(
             return None;
         };
         let name_js: Local<v8::Value> = v8::String::new(scope, &name).unwrap().into();
-        if let Some(fname) = extract_quoted_param(cd, "filename") {
+        if let Some(fname) =
+            extract_quoted_param(cd, "filename").or_else(|| extract_mime_param(cd_val, "filename"))
+        {
             let ftype = head
                 .lines()
                 .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
@@ -314,7 +316,8 @@ fn form_from_bytes<'s>(
                 }
             }
         } else {
-            let val_s = decode_utf8(content);
+            // Fetch §2.2.5 multipart/form-data: UTF-8 decode without BOM.
+            let val_s = String::from_utf8_lossy(content);
             let val_js: Local<v8::Value> = v8::String::new(scope, &val_s).unwrap().into();
             call_method(scope, fd, "append", &[name_js, val_js]);
         }
@@ -529,6 +532,9 @@ pub(super) fn own_stream<'s>(
         .data(state.into())
         .build(scope)?;
     let src = v8::Object::new(scope);
+    let tk = v8::String::new(scope, "type").unwrap();
+    let tv: Local<v8::Value> = v8::String::new(scope, "bytes").unwrap().into();
+    src.set(scope, tk.into(), tv);
     let pk = v8::String::new(scope, "pull").unwrap();
     src.set(scope, pk.into(), pull_fn.into());
 
@@ -545,9 +551,22 @@ pub(super) fn own_stream<'s>(
     Some(stream.into())
 }
 
-pub(super) fn drain_body<'s>(
+fn pack_drain_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Local<'s, v8::Value>,
+    wrap_null_proto: bool,
+) -> Local<'s, v8::Value> {
+    if !wrap_null_proto {
+        return bytes;
+    }
+    let bk: Local<v8::Name> = v8::String::new(scope, "b").unwrap().into();
+    v8::Object::with_prototype_and_properties(scope, v8::null(scope).into(), &[bk], &[bytes]).into()
+}
+
+fn drain_body_inner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     rec: Local<'_, v8::Object>,
+    wrap_null_proto: bool,
 ) -> Option<Local<'s, v8::Promise>> {
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
@@ -557,7 +576,8 @@ pub(super) fn drain_body<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         let empty = u8_from_slice(scope, &[]);
-        resolver.resolve(scope, empty.into());
+        let packed = pack_drain_bytes(scope, empty.into(), wrap_null_proto);
+        resolver.resolve(scope, packed);
         return Some(promise);
     };
     let bytes_k = v8::String::new(scope, "bytes").unwrap();
@@ -565,7 +585,8 @@ pub(super) fn drain_body<'s>(
         .get(scope, bytes_k.into())
         .filter(|v| !v.is_undefined())
     {
-        resolver.resolve(scope, bytes);
+        let packed = pack_drain_bytes(scope, bytes, wrap_null_proto);
+        resolver.resolve(scope, packed);
         return Some(promise);
     }
     let sk = v8::String::new(scope, "stream").unwrap();
@@ -574,7 +595,8 @@ pub(super) fn drain_body<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         let empty = u8_from_slice(scope, &[]);
-        resolver.resolve(scope, empty.into());
+        let packed = pack_drain_bytes(scope, empty.into(), wrap_null_proto);
+        resolver.resolve(scope, packed);
         return Some(promise);
     };
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
@@ -588,60 +610,60 @@ pub(super) fn drain_body<'s>(
     }
     let Some(reader) = reader_v.and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
         let empty = u8_from_slice(&mut tc, &[]);
-        resolver.resolve(&tc, empty.into());
+        let packed = pack_drain_bytes(&mut tc, empty.into(), wrap_null_proto);
+        resolver.resolve(&tc, packed);
         return Some(promise);
     };
 
-    // Pump reader.read() recursively via runtime callbacks.
-    // Use Promise.withResolvers() so resolve/reject are plain JS functions storable in Array.
     let global = tc.get_current_context().global(&tc);
-    let pk = v8::String::new(&tc, "Promise").unwrap();
-    let Some(p_ctor) = global
-        .get(&tc, pk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return Some(promise);
-    };
-    let Some(wr) = call_method(&mut tc, p_ctor, "withResolvers", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return Some(promise);
-    };
-    let prk = v8::String::new(&tc, "promise").unwrap();
-    let rsk = v8::String::new(&tc, "resolve").unwrap();
-    let rjk = v8::String::new(&tc, "reject").unwrap();
-    let Some(out_p) = wr
-        .get(&tc, prk.into())
-        .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
-    else {
-        return Some(promise);
-    };
-    let res_fn = wr
-        .get(&tc, rsk.into())
-        .unwrap_or_else(|| v8::undefined(&tc).into());
-    let rej_fn = wr
-        .get(&tc, rjk.into())
-        .unwrap_or_else(|| v8::undefined(&tc).into());
-
-    let state = v8::Array::new(&tc, 4);
+    let rs_r = super::streams_d1k::rs_rec_priv(&mut tc, stream);
+    let state = v8::Array::new(&tc, 6);
     state.set_index(&tc, 0, reader.into());
     state.set_index(&tc, 1, v8::Array::new(&tc, 0).into());
-    state.set_index(&tc, 2, res_fn);
-    state.set_index(&tc, 3, rej_fn);
+    state.set_index(&tc, 2, resolver.into());
+    state.set_index(&tc, 3, v8::Boolean::new(&tc, wrap_null_proto).into());
+    let rs_v: Local<v8::Value> = rs_r
+        .map(Into::into)
+        .unwrap_or_else(|| v8::undefined(&tc).into());
+    state.set_index(&tc, 4, rs_v);
 
     let Some(step_fn) = v8::Function::builder_raw(cb_body_drain_step)
         .length(1)
         .data(state.into())
         .build(&tc)
     else {
-        return Some(out_p);
+        return Some(promise);
     };
-    if let Some(read_p) = call_method(&mut tc, reader, "read", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        call_method(&mut tc, read_p, "then", &[step_fn.into(), rej_fn]);
+    let Some(rej_fn) = v8::Function::builder_raw(cb_body_drain_reject)
+        .length(1)
+        .data(state.into())
+        .build(&tc)
+    else {
+        return Some(promise);
+    };
+    state.set_index(&tc, 5, rej_fn.into());
+
+    if let Some(r) = rs_r {
+        if let Some(read_p) =
+            super::streams_reader_d1k::rs_read_internal_null_proto(&mut tc, global, r)
+        {
+            let _ = read_p.then2(&tc, step_fn, rej_fn);
+        }
+    } else if let Some(read_p) = call_method(&mut tc, reader, "read", &[]) {
+        if let Ok(pr) = Local::<v8::Promise>::try_from(read_p) {
+            let _ = pr.then2(&tc, step_fn, rej_fn);
+        } else if let Ok(po) = Local::<v8::Object>::try_from(read_p) {
+            call_method(&mut tc, po, "then", &[step_fn.into(), rej_fn.into()]);
+        }
     }
-    Some(out_p)
+    Some(promise)
+}
+
+pub(super) fn drain_body<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rec: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Promise>> {
+    drain_body_inner(scope, rec, false)
 }
 
 pub(super) fn consume_body<'s>(
@@ -671,7 +693,7 @@ pub(super) fn consume_body<'s>(
         rec.set(scope, uk.into(), tv);
         rec.set(scope, clk.into(), tv);
     }
-    drain_body(scope, rec)
+    drain_body_inner(scope, rec, true)
 }
 
 /// Tag: 0=arrayBuffer, 1=blob, 2=formData, 3=json, 4=text, 5=bytes.
@@ -891,6 +913,14 @@ unsafe extern "C" fn cb_body_stream_pull(info: *const FunctionCallbackInfo) {
         }
     }
     call_method(scope, ctrl, "close", &[]);
+    let brk = v8::String::new(scope, "byobRequest").unwrap();
+    if let Some(br) = ctrl
+        .get(scope, brk.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+        call_method(scope, br, "respond", &[zero]);
+    }
 }
 
 unsafe extern "C" fn cb_body_textstream_start(info: *const FunctionCallbackInfo) {
@@ -910,6 +940,22 @@ unsafe extern "C" fn cb_body_textstream_start(info: *const FunctionCallbackInfo)
     call_method(scope, ctrl, "close", &[]);
 }
 
+unsafe extern "C" fn cb_body_drain_reject(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe scope, info);
+    let Ok(state) = Local::<v8::Array>::try_from(args.data()) else {
+        return;
+    };
+    if let Some(resolver) = state
+        .get_index(scope, 2)
+        .and_then(super::crypto_keys_d1p::as_resolver)
+    {
+        resolver.reject(scope, args.get(0));
+    }
+}
+
 unsafe extern "C" fn cb_body_drain_step(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -918,7 +964,23 @@ unsafe extern "C" fn cb_body_drain_step(info: *const FunctionCallbackInfo) {
     let Ok(state) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
+    let Some(resolver) = state
+        .get_index(scope, 2)
+        .and_then(super::crypto_keys_d1p::as_resolver)
+    else {
+        return;
+    };
+    let wrap_null_proto = state
+        .get_index(scope, 3)
+        .is_some_and(|v| v.boolean_value(scope));
     let Ok(r) = Local::<v8::Object>::try_from(args.get(0)) else {
+        let msg = v8::String::new(
+            scope,
+            "Failed to read body stream: chunk is not a Uint8Array.",
+        )
+        .unwrap();
+        let err = v8::Exception::type_error(scope, msg);
+        resolver.reject(scope, err);
         return;
     };
     let dk = v8::String::new(scope, "done").unwrap();
@@ -943,13 +1005,8 @@ unsafe extern "C" fn cb_body_drain_step(info: *const FunctionCallbackInfo) {
             }
         }
         let out = u8_from_slice(scope, &all);
-        if let Some(res_fn) = state
-            .get_index(scope, 2)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            let u: Local<v8::Value> = v8::undefined(scope).into();
-            res_fn.call(scope, u, &[out.into()]);
-        }
+        let packed = pack_drain_bytes(scope, out.into(), wrap_null_proto);
+        resolver.resolve(scope, packed);
         return;
     }
     let val = r
@@ -968,35 +1025,47 @@ unsafe extern "C" fn cb_body_drain_step(info: *const FunctionCallbackInfo) {
         {
             let _ = call_method(scope, reader, "cancel", &[err]);
         }
-        if let Some(rej_fn) = state
-            .get_index(scope, 3)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        {
-            let u: Local<v8::Value> = v8::undefined(scope).into();
-            let _ = rej_fn.call(scope, u, &[err]);
-        }
+        resolver.reject(scope, err);
         return;
     }
     let len = chunks.length();
     chunks.set_index(scope, len, val);
+    let Some(rej_fn) = state
+        .get_index(scope, 5)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
+        return;
+    };
+    let Some(step_fn) = v8::Function::builder_raw(cb_body_drain_step)
+        .length(1)
+        .data(state.into())
+        .build(scope)
+    else {
+        return;
+    };
+    if let Some(rs_r) = state
+        .get_index(scope, 4)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        let global = scope.get_current_context().global(scope);
+        if let Some(read_p) =
+            super::streams_reader_d1k::rs_read_internal_null_proto(scope, global, rs_r)
+        {
+            let _ = read_p.then2(scope, step_fn, rej_fn);
+        }
+        return;
+    }
     let Some(reader) = state
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
         return;
     };
-    let rej_fn = state
-        .get_index(scope, 3)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(step_fn) = v8::Function::builder_raw(cb_body_drain_step)
-        .length(1)
-        .data(state.into())
-        .build(scope)
-    {
-        if let Some(read_p) = call_method(scope, reader, "read", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            call_method(scope, read_p, "then", &[step_fn.into(), rej_fn]);
+    if let Some(read_p) = call_method(scope, reader, "read", &[]) {
+        if let Ok(pr) = Local::<v8::Promise>::try_from(read_p) {
+            let _ = pr.then2(scope, step_fn, rej_fn);
+        } else if let Ok(po) = Local::<v8::Object>::try_from(read_p) {
+            call_method(scope, po, "then", &[step_fn.into(), rej_fn.into()]);
         }
     }
 }
@@ -1018,7 +1087,16 @@ unsafe extern "C" fn cb_body_consume_finish(info: *const FunctionCallbackInfo) {
         .get_index(scope, 1)
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let bytes = read_u8_vec(scope, args.get(0)).unwrap_or_default();
+    let raw_arg = args.get(0);
+    let bytes_val = if raw_arg.is_uint8_array() {
+        raw_arg
+    } else if let Ok(bo) = Local::<v8::Object>::try_from(raw_arg) {
+        let bk = v8::String::new(scope, "b").unwrap();
+        bo.get(scope, bk.into()).unwrap_or(raw_arg)
+    } else {
+        raw_arg
+    };
+    let bytes = read_u8_vec(scope, bytes_val).unwrap_or_default();
     match tag {
         0 => {
             // arrayBuffer

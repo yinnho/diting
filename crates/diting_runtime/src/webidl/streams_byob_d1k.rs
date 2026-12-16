@@ -18,9 +18,12 @@ use super::streams_d1k::{
     init_reader_closed_resolver, mk_iter_res, rs_desired_size, rs_finalize_close, rs_from_aux,
     rs_pull_if_needed, rs_rec, st_wm,
 };
-use super::streams_qs_d1k::{p_reject_native, p_to_promise};
+use super::streams_qs_d1k::{
+    construct_view, p_reject_native, p_to_promise, transfer_array_buffer,
+    view_element_size_and_ctor,
+};
 use super::streams_reader_d1k::{cb_rs_reader_closed, reader_cache_closed};
-use super::streams_ts_d1k::rs_has_error;
+use super::streams_ts_d1k::{reject_pending_byob, rs_has_error};
 
 pub(crate) fn streams_byob_external_refs() -> [RawCb; 8] {
     [
@@ -55,106 +58,6 @@ fn byob_req_rec_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Priva
 fn byob_req_view_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8_str(scope, "diting:byob_req_view");
     v8::Private::for_api(scope, Some(k))
-}
-
-fn view_element_size_and_ctor<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    view_val: Local<'s, v8::Value>,
-) -> (usize, Option<Local<'s, v8::Function>>) {
-    if view_val.is_data_view() {
-        let ctor = get_prop(scope, global, "DataView")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
-        return (1, ctor);
-    }
-    let elem_sz = Local::<v8::Object>::try_from(view_val)
-        .ok()
-        .and_then(|o| get_prop(scope, o, "BYTES_PER_ELEMENT"))
-        .and_then(|v| v.uint32_value(scope))
-        .map(|n| n as usize)
-        .filter(|&n| n > 0)
-        .unwrap_or(1);
-    let ctor_name = if view_val.is_uint8_array() {
-        "Uint8Array"
-    } else if view_val.is_int8_array() {
-        "Int8Array"
-    } else if view_val.is_uint8_clamped_array() {
-        "Uint8ClampedArray"
-    } else if view_val.is_int16_array() {
-        "Int16Array"
-    } else if view_val.is_uint16_array() {
-        "Uint16Array"
-    } else if view_val.is_int32_array() {
-        "Int32Array"
-    } else if view_val.is_uint32_array() {
-        "Uint32Array"
-    } else if view_val.is_float32_array() {
-        "Float32Array"
-    } else if view_val.is_float64_array() {
-        "Float64Array"
-    } else if view_val.is_big_int64_array() {
-        "BigInt64Array"
-    } else if view_val.is_big_uint64_array() {
-        "BigUint64Array"
-    } else if view_val.is_float16_array() {
-        "Float16Array"
-    } else {
-        "Uint8Array"
-    };
-    let ctor =
-        get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Function>::try_from(v).ok());
-    (elem_sz, ctor)
-}
-
-fn construct_view<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    ctor_opt: Option<Local<'_, v8::Function>>,
-    ab: Local<'_, v8::ArrayBuffer>,
-    byte_offset: usize,
-    byte_length: usize,
-    elem_size: usize,
-) -> Option<Local<'s, v8::Value>> {
-    if let Some(ctor) = ctor_opt {
-        let is_dv =
-            get_prop(scope, global, "DataView").is_some_and(|dv| dv.strict_equals(ctor.into()));
-        let off_v = v8::Number::new(scope, byte_offset as f64);
-        let len_arg = if is_dv {
-            byte_length
-        } else {
-            byte_length / elem_size.max(1)
-        };
-        let len_v = v8::Number::new(scope, len_arg as f64);
-        if let Some(inst) = ctor.new_instance(scope, &[ab.into(), off_v.into(), len_v.into()]) {
-            return Some(inst.into());
-        }
-    }
-    v8::Uint8Array::new(scope, ab, byte_offset, byte_length).map(Into::into)
-}
-
-fn transfer_array_buffer<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ab: Local<'s, v8::ArrayBuffer>,
-) -> Result<Local<'s, v8::ArrayBuffer>, Local<'s, v8::Value>> {
-    if ab.was_detached() {
-        let msg = v8_str(scope, "Cannot perform transfer on a detached ArrayBuffer");
-        return Err(v8::Exception::type_error(scope, msg));
-    }
-    v8::tc_scope!(let tc, scope);
-    let transferred = call_method(tc, ab.into(), "transfer", &[])
-        .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok());
-    if tc.has_caught() {
-        let ex = tc.exception().unwrap_or_else(|| {
-            let m = v8_str(tc, "ArrayBuffer is not detachable");
-            v8::Exception::type_error(tc, m)
-        });
-        tc.reset();
-        return Err(ex);
-    }
-    transferred.ok_or_else(|| {
-        let msg = v8_str(tc, "ArrayBuffer is not detachable");
-        v8::Exception::type_error(tc, msg)
-    })
 }
 
 pub(crate) fn invalidate_byob_request(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Array>) {
@@ -206,7 +109,10 @@ fn drain_byte_queue_into(
         {
             let _ = call_method(scope, qs.into(), "shift", &[]);
         }
-        let chunk_bytes = if let Ok(abv) = Local::<v8::ArrayBufferView>::try_from(head) {
+        let head_abv = Local::<v8::ArrayBufferView>::try_from(head).ok();
+        let orig_ab = head_abv.as_ref().and_then(|abv| abv.buffer(scope));
+        let orig_off = head_abv.as_ref().map_or(0, |abv| abv.byte_offset());
+        let chunk_bytes = if let Some(abv) = head_abv {
             let mut tmp = vec![0u8; abv.byte_length()];
             abv.copy_contents(&mut tmp);
             tmp
@@ -222,19 +128,25 @@ fn drain_byte_queue_into(
         }
         copied += take;
         if chunk_bytes.len() > take {
-            let rem = &chunk_bytes[take..];
-            let rem_ab = v8::ArrayBuffer::new(scope, rem.len());
-            let rbs = rem_ab.get_backing_store();
-            for (i, &b) in rem.iter().enumerate() {
-                rbs[i].set(b);
-            }
-            if let Some(rem_u8) = v8::Uint8Array::new(scope, rem_ab, 0, rem.len()) {
+            let rem_len = chunk_bytes.len() - take;
+            let rem_u8_opt = if let Some(ab) = orig_ab {
+                v8::Uint8Array::new(scope, ab, orig_off + take, rem_len)
+            } else {
+                let rem = &chunk_bytes[take..];
+                let rem_ab = v8::ArrayBuffer::new(scope, rem.len());
+                let rbs = rem_ab.get_backing_store();
+                for (i, &b) in rem.iter().enumerate() {
+                    rbs[i].set(b);
+                }
+                v8::Uint8Array::new(scope, rem_ab, 0, rem.len())
+            };
+            if let Some(rem_u8) = rem_u8_opt {
                 let _ = call_method(scope, q.into(), "unshift", &[rem_u8.into()]);
                 if let Some(qs) = rec
                     .get_index(scope, 14)
                     .and_then(|v| Local::<v8::Array>::try_from(v).ok())
                 {
-                    let rsz = v8::Number::new(scope, rem.len() as f64);
+                    let rsz = v8::Number::new(scope, rem_len as f64);
                     let _ = call_method(scope, qs.into(), "unshift", &[rsz.into()]);
                 }
             }
@@ -299,11 +211,51 @@ fn commit_pull_into_descriptor(
     let Some(resolver) = desc.get_index(scope, 8).and_then(as_resolver) else {
         return;
     };
-    let view_len = if done {
-        0
-    } else {
-        bytes_filled - (bytes_filled % elem_size.max(1))
-    };
+    let view_len = bytes_filled - (bytes_filled % elem_size.max(1));
+    if !done && bytes_filled > view_len {
+        let rem_len = bytes_filled - view_len;
+        let src_bs = ab.get_backing_store();
+        let mut rem_bytes = Vec::with_capacity(rem_len);
+        for i in 0..rem_len {
+            let idx = byte_offset + view_len + i;
+            rem_bytes.push(if idx < src_bs.len() {
+                src_bs[idx].get()
+            } else {
+                0
+            });
+        }
+        let rem_ab = v8::ArrayBuffer::new(scope, rem_len);
+        let rbs = rem_ab.get_backing_store();
+        for (i, &b) in rem_bytes.iter().enumerate() {
+            rbs[i].set(b);
+        }
+        if let Some(rem_u8) = v8::Uint8Array::new(scope, rem_ab, 0, rem_len) {
+            if !try_fill_byob_from_enqueue(scope, global, rec, rem_u8.into()) {
+                if let Some(q) = rec
+                    .get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    let _ = call_method(scope, q.into(), "unshift", &[rem_u8.into()]);
+                    if let Some(qs) = rec
+                        .get_index(scope, 14)
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    {
+                        let rsz = v8::Number::new(scope, rem_len as f64);
+                        let _ = call_method(scope, qs.into(), "unshift", &[rsz.into()]);
+                    }
+                    let cur = rec
+                        .get_index(scope, 15)
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0);
+                    rec.set_index(
+                        scope,
+                        15,
+                        v8::Number::new(scope, cur + rem_len as f64).into(),
+                    );
+                }
+            }
+        }
+    }
     let view_val = construct_view(
         scope,
         global,
@@ -337,6 +289,31 @@ pub(crate) fn try_fill_byob_from_enqueue(
     };
     if byob_q.length() == 0 {
         return false;
+    }
+    if let Some(first_desc) = byob_q
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        if first_desc
+            .get_index(scope, 0)
+            .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+            .is_some_and(|ab| ab.was_detached())
+        {
+            throw_type_error(scope, "Cannot enqueue when BYOB request buffer is detached");
+            return true;
+        }
+        if first_desc
+            .get_index(scope, 9)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0)
+            == 1
+        {
+            // WHATWG ReadableByteStreamControllerEnqueue: discard autoAllocate descriptor
+            // so caller's chunk is delivered directly without copying into the larger buffer.
+            invalidate_byob_request(scope, rec);
+            let _ = call_method(scope, byob_q.into(), "shift", &[]);
+            return false;
+        }
     }
     let Ok(abv) = Local::<v8::ArrayBufferView>::try_from(chunk) else {
         return false;
@@ -440,7 +417,7 @@ pub(crate) fn try_fill_byob_from_enqueue(
     true
 }
 
-/// Settle pending BYOB pull-into descriptors on close / error / releaseLock.
+/// Settle pending BYOB pull-into descriptors on close.
 pub(crate) fn settle_pending_byob_on_close(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -473,37 +450,6 @@ pub(crate) fn settle_pending_byob_on_close(
             commit_pull_into_descriptor(scope, global, rec, desc, false);
         } else {
             commit_pull_into_descriptor(scope, global, rec, desc, true);
-        }
-    }
-}
-
-pub(crate) fn reject_pending_byob(
-    scope: &mut v8::PinScope<'_, '_>,
-    rec: Local<'_, v8::Array>,
-    err: Local<'_, v8::Value>,
-) {
-    invalidate_byob_request(scope, rec);
-    let Some(byob_q) = rec
-        .get_index(scope, 21)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    if byob_q.length() == 0 {
-        return;
-    }
-    let fresh = v8::Array::new(scope, 0);
-    rec.set_index(scope, 21, fresh.into());
-    for i in 0..byob_q.length() {
-        if let Some(res) = byob_q
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            .and_then(|d| d.get_index(scope, 8))
-            .and_then(as_resolver)
-        {
-            if res.get_promise(scope).state() == v8::PromiseState::Pending {
-                let _ = res.reject(scope, err);
-            }
         }
     }
 }
@@ -1011,14 +957,30 @@ unsafe extern "C" fn cb_byte_ctrl_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
-            ctrl_close_impl(scope, rec);
-            let q_empty = rec
-                .get_index(scope, 1)
+            if let Some(first_desc) = rec
+                .get_index(scope, 21)
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                .is_none_or(|q| q.length() == 0);
-            if q_empty {
-                settle_pending_byob_on_close(scope, global, rec);
+                .filter(|q| q.length() > 0)
+                .and_then(|q| q.get_index(scope, 0))
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                let filled = first_desc
+                    .get_index(scope, 4)
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0) as usize;
+                let elem_sz = first_desc
+                    .get_index(scope, 6)
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(1) as usize;
+                if filled > 0 && !filled.is_multiple_of(elem_sz.max(1)) {
+                    let msg = v8_str(scope, "Insufficient bytes to fill element");
+                    let err = v8::Exception::type_error(scope, msg);
+                    ctrl_error_impl(scope, rec, err);
+                    scope.throw_exception(err);
+                    return;
+                }
             }
+            ctrl_close_impl(scope, rec);
         }
         1 => {
             let chunk = args.get(0);
@@ -1029,16 +991,16 @@ unsafe extern "C" fn cb_byte_ctrl_method(info: *const FunctionCallbackInfo) {
                 );
                 return;
             }
+            let mut enq_val = chunk;
             if let Ok(abv) = Local::<v8::ArrayBufferView>::try_from(chunk) {
                 let is_sab = Local::<v8::Object>::try_from(chunk)
                     .ok()
                     .and_then(|o| get_prop(scope, o, "buffer"))
                     .is_some_and(|b| b.is_shared_array_buffer());
+                let ab_opt = abv.buffer(scope);
                 if is_sab
                     || abv.byte_length() == 0
-                    || abv
-                        .buffer(scope)
-                        .is_none_or(|b| b.was_detached() || !b.is_detachable())
+                    || ab_opt.is_none_or(|b| b.was_detached() || !b.is_detachable())
                 {
                     throw_type_error(
                         scope,
@@ -1046,8 +1008,36 @@ unsafe extern "C" fn cb_byte_ctrl_method(info: *const FunctionCallbackInfo) {
                     );
                     return;
                 }
+                if rec
+                    .get_index(scope, 21)
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .filter(|q| q.length() > 0)
+                    .and_then(|q| q.get_index(scope, 0))
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    .and_then(|d| d.get_index(scope, 0))
+                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+                    .is_some_and(|b| b.was_detached())
+                {
+                    throw_type_error(scope, "Cannot enqueue when BYOB request buffer is detached");
+                    return;
+                }
+                if let Some(ab) = ab_opt {
+                    let orig_off = abv.byte_offset();
+                    let orig_len = abv.byte_length();
+                    match transfer_array_buffer(scope, ab) {
+                        Ok(tab) => {
+                            if let Some(u8v) = v8::Uint8Array::new(scope, tab, orig_off, orig_len) {
+                                enq_val = u8v.into();
+                            }
+                        }
+                        Err(ex) => {
+                            scope.throw_exception(ex);
+                            return;
+                        }
+                    }
+                }
             }
-            ctrl_enqueue_impl(scope, rec, chunk);
+            ctrl_enqueue_impl(scope, rec, enq_val);
         }
         2 => {
             let err = args.get(0);
@@ -1121,6 +1111,10 @@ unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
+    let buf_byte_len = desc
+        .get_index(scope, 1)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0) as usize;
     let byte_offset = desc
         .get_index(scope, 2)
         .and_then(|v| v.uint32_value(scope))
@@ -1161,7 +1155,20 @@ unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
             return;
         }
         let bw = num.trunc() as usize;
-        if bw == 0 && !is_closed {
+        if desc
+            .get_index(scope, 0)
+            .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+            .is_some_and(|b| b.was_detached())
+        {
+            throw_type_error(scope, "BYOB request view buffer is detached");
+            return;
+        }
+        if is_closed {
+            if bw != 0 {
+                throw_type_error(scope, "bytesWritten must be 0 for a closed stream");
+                return;
+            }
+        } else if bw == 0 {
             throw_type_error(scope, "bytesWritten must be non-zero for an open stream");
             return;
         }
@@ -1178,9 +1185,10 @@ unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
             4,
             v8::Integer::new_from_unsigned(scope, new_filled as u32).into(),
         );
-        if is_closed && bw == 0 {
+        if is_closed {
             let _ = call_method(scope, byob_q.into(), "shift", &[]);
             commit_pull_into_descriptor(scope, global, rec, desc, true);
+            settle_pending_byob_on_close(scope, global, rec);
         } else if new_filled >= min_fill {
             let _ = call_method(scope, byob_q.into(), "shift", &[]);
             commit_pull_into_descriptor(scope, global, rec, desc, false);
@@ -1198,6 +1206,14 @@ unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
         let Ok(view) = Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
             return;
         };
+        let is_sab = Local::<v8::Object>::try_from(args.get(0))
+            .ok()
+            .and_then(|o| get_prop(scope, o, "buffer"))
+            .is_some_and(|b| b.is_shared_array_buffer());
+        if is_sab {
+            throw_type_error(scope, "view buffer cannot be a SharedArrayBuffer");
+            return;
+        }
         let Some(ab) = view.buffer(scope) else {
             throw_type_error(scope, "view has no transferable ArrayBuffer");
             return;
@@ -1208,14 +1224,28 @@ unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
         }
         let v_off = view.byte_offset();
         let v_len = view.byte_length();
+        if is_closed {
+            if v_len != 0 {
+                throw_type_error(scope, "view byteLength must be 0 for a closed stream");
+                return;
+            }
+        } else if v_len == 0 {
+            throw_type_error(scope, "view byteLength must be non-zero for an open stream");
+            return;
+        }
         if v_off != byte_offset + filled {
             let msg = v8_str(scope, "New view byteOffset does not match pull-into offset");
             let err = v8::Exception::range_error(scope, msg);
             scope.throw_exception(err);
             return;
         }
-        if v_len == 0 && !is_closed {
-            throw_type_error(scope, "view byteLength must be non-zero for an open stream");
+        if ab.byte_length() != buf_byte_len {
+            let msg = v8_str(
+                scope,
+                "New view buffer byteLength does not match pull-into buffer",
+            );
+            let err = v8::Exception::range_error(scope, msg);
+            scope.throw_exception(err);
             return;
         }
         if filled.saturating_add(v_len) > byte_length {
@@ -1242,9 +1272,10 @@ unsafe extern "C" fn cb_byob_req_method(info: *const FunctionCallbackInfo) {
             4,
             v8::Integer::new_from_unsigned(scope, new_filled as u32).into(),
         );
-        if is_closed && v_len == 0 {
+        if is_closed {
             let _ = call_method(scope, byob_q.into(), "shift", &[]);
             commit_pull_into_descriptor(scope, global, rec, desc, true);
+            settle_pending_byob_on_close(scope, global, rec);
         } else if new_filled >= min_fill {
             let _ = call_method(scope, byob_q.into(), "shift", &[]);
             commit_pull_into_descriptor(scope, global, rec, desc, false);

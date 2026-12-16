@@ -12,7 +12,7 @@ use super::crypto_keys_d1p::as_resolver;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::event_hooks_d1j::is_instance_of_ctor;
 use super::finalize_window::{wm_set, RawCb};
-use super::streams_byob_d1k::{byob_reader_read, maybe_setup_auto_allocate, reject_pending_byob};
+use super::streams_byob_d1k::{byob_reader_read, maybe_setup_auto_allocate};
 use super::streams_d1k::{
     cb_stream_runtime_cb, ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl, illegal_ctor_throw,
     init_reader_closed_resolver, mk_iter_res, rs_cancel_impl, rs_desired_size, rs_finalize_close,
@@ -21,7 +21,7 @@ use super::streams_d1k::{
 use super::streams_qs_d1k::{
     def_data_prop, null_proto_obj, p_reject_native, p_then1, p_then2, p_to_promise,
 };
-use super::streams_ts_d1k::{rs_has_error, settle_any_box_err};
+use super::streams_ts_d1k::{reject_pending_byob, rs_has_error, settle_any_box_err};
 
 pub(crate) fn streams_reader_external_refs() -> [RawCb; 3] {
     [cb_rs_from, cb_rs_async_iter_next, cb_rs_async_iter_return]
@@ -146,9 +146,7 @@ pub(crate) unsafe extern "C" fn cb_rs_ctrl_desired(info: *const FunctionCallback
         }
         return;
     }
-    let is_byte =
-        get_prop(scope, args.this(), "_isByteCtrl").is_some_and(|v| v.boolean_value(scope));
-    rv.set(v8::Integer::new(scope, if is_byte { 0 } else { 1 }).into());
+    throw_type_error(scope, "Illegal invocation");
 }
 
 pub(crate) unsafe extern "C" fn cb_rs_ctrl_method(info: *const FunctionCallbackInfo) {
@@ -160,6 +158,7 @@ pub(crate) unsafe extern "C" fn cb_rs_ctrl_method(info: *const FunctionCallbackI
     let (slot, kind) = (packed >> 2, packed & 3);
     let global = scope.get_current_context().global(scope);
     let Some((_, rec)) = rs_from_aux(scope, global, slot, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
         return;
     };
     match kind {
@@ -861,7 +860,7 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
             }
             Some(v8::undefined(scope).into())
         }
-        // 4: async iterator next() resolved -> releaseLock if done
+        // 4: async iterator next() resolved -> releaseLock & mark finished if done
         4 => {
             let res_v = args.get(0);
             let done = Local::<v8::Object>::try_from(res_v)
@@ -869,6 +868,12 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 .and_then(|o| get_prop(scope, o, "done"))
                 .is_some_and(|v| v.boolean_value(scope));
             if done {
+                if let Some(st) = ctx
+                    .get_index(scope, 4)
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
+                }
                 let slot = ctx
                     .get_index(scope, 2)
                     .and_then(|v| v.int32_value(scope))
@@ -884,9 +889,15 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
             }
             Some(res_v)
         }
-        // 5: async iterator next() rejected -> releaseLock & rethrow
+        // 5: async iterator next() rejected -> releaseLock, mark finished & rethrow
         5 => {
             let err = args.get(0);
+            if let Some(st) = ctx
+                .get_index(scope, 4)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
+            }
             let slot = ctx
                 .get_index(scope, 2)
                 .and_then(|v| v.int32_value(scope))
@@ -902,6 +913,39 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
             scope.throw_exception(err);
             None
         }
+        // 7: queued async iterator next() step after previous ongoingPromise settled
+        7 => {
+            let st = ctx
+                .get_index(scope, 2)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+            async_iter_run_next(scope, global, st)
+        }
+        // 8: queued async iterator return(val) step after previous ongoingPromise settled
+        8 => {
+            let st = ctx
+                .get_index(scope, 2)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+            let val = ctx
+                .get_index(scope, 3)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            async_iter_run_return(scope, global, st, val)
+        }
+        // 9: clear st[3] ongoingPromise if still matching this step
+        9 => {
+            if let (Some(st), Some(my_p)) = (
+                ctx.get_index(scope, 2)
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+                ctx.get_index(scope, 3),
+            ) {
+                if st
+                    .get_index(scope, 3)
+                    .is_some_and(|c| c.strict_equals(my_p))
+                {
+                    st.set_index(scope, 3, v8::null(scope).into());
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -909,6 +953,114 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
 // =========================================================================
 // ReadableStreamAsyncIteratorPrototype (%AsyncIteratorPrototype% subclass)
 // =========================================================================
+
+fn async_iter_track_ongoing(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Array>,
+    p: Local<'_, v8::Promise>,
+) {
+    st.set_index(scope, 3, p.into());
+    let clr_c = v8::Array::new(scope, 4);
+    clr_c.set_index(scope, 0, v8::Integer::new(scope, 23).into());
+    clr_c.set_index(scope, 1, v8::Integer::new(scope, 9).into());
+    clr_c.set_index(scope, 2, st.into());
+    clr_c.set_index(scope, 3, p.into());
+    let clr_f = mk_fn(scope, cb_stream_runtime_cb, "", 0, clr_c.into());
+    if let Some(tp) = p.then2(scope, clr_f, clr_f) {
+        tp.mark_as_handled();
+    }
+}
+
+fn async_iter_run_next<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) -> Option<Local<'s, v8::Value>> {
+    if st
+        .get_index(scope, 4)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let done_o = mk_iter_res(scope, undef, true);
+        return p_to_promise(scope, Some(done_o.into())).map(Into::into);
+    }
+    let slot = st
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let reader = st
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
+        let read_p = rs_reader_read_default(scope, global, rec)?;
+        let ok_c = v8::Array::new(scope, 5);
+        ok_c.set_index(scope, 0, v8::Integer::new(scope, 23).into());
+        ok_c.set_index(scope, 1, v8::Integer::new(scope, 4).into());
+        ok_c.set_index(scope, 2, v8::Integer::new(scope, slot).into());
+        ok_c.set_index(scope, 3, reader.into());
+        ok_c.set_index(scope, 4, st.into());
+        let ok_f = mk_fn(scope, cb_stream_runtime_cb, "", 1, ok_c.into());
+
+        let er_c = v8::Array::new(scope, 5);
+        er_c.set_index(scope, 0, v8::Integer::new(scope, 23).into());
+        er_c.set_index(scope, 1, v8::Integer::new(scope, 5).into());
+        er_c.set_index(scope, 2, v8::Integer::new(scope, slot).into());
+        er_c.set_index(scope, 3, reader.into());
+        er_c.set_index(scope, 4, st.into());
+        let er_f = mk_fn(scope, cb_stream_runtime_cb, "", 1, er_c.into());
+
+        p_then2(scope, Some(read_p), ok_f, er_f).map(Into::into)
+    } else {
+        st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let done_o = mk_iter_res(scope, undef, true);
+        p_to_promise(scope, Some(done_o.into())).map(Into::into)
+    }
+}
+
+fn async_iter_run_return<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+    val: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let o = mk_iter_res(scope, val, true);
+    if st
+        .get_index(scope, 4)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return p_to_promise(scope, Some(o.into())).map(Into::into);
+    }
+    st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
+    let slot = st
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let prevent_cancel = st
+        .get_index(scope, 2)
+        .is_some_and(|v| v.boolean_value(scope));
+    let mut cancel_p = None;
+    if let Some(reader) = st
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
+            if !prevent_cancel {
+                cancel_p = rs_cancel_impl(scope, global, rec, val);
+            }
+            rs_reader_release_lock(scope, global, slot, reader, rec);
+        }
+    }
+    if let Some(cp) = cancel_p {
+        let rc = v8::Array::new(scope, 2);
+        rc.set_index(scope, 0, v8::Integer::new(scope, 21).into());
+        rc.set_index(scope, 1, o.into());
+        let rf = mk_fn(scope, cb_stream_runtime_cb, "", 0, rc.into());
+        p_then1(scope, Some(cp), rf).map(Into::into)
+    } else {
+        p_to_promise(scope, Some(o.into())).map(Into::into)
+    }
+}
 
 pub(crate) unsafe extern "C" fn cb_rs_async_iter_next(info: *const FunctionCallbackInfo) {
     let info = unsafe { &*info };
@@ -930,42 +1082,22 @@ pub(crate) unsafe extern "C" fn cb_rs_async_iter_next(info: *const FunctionCallb
         }
         return;
     };
-    let slot = st
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let Some(reader) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
-        if let Some(read_p) = rs_reader_read_default(scope, global, rec) {
-            let ok_c = v8::Array::new(scope, 4);
-            ok_c.set_index(scope, 0, v8::Integer::new(scope, 23).into());
-            ok_c.set_index(scope, 1, v8::Integer::new(scope, 4).into());
-            ok_c.set_index(scope, 2, v8::Integer::new(scope, slot).into());
-            ok_c.set_index(scope, 3, reader.into());
-            let ok_f = mk_fn(scope, cb_stream_runtime_cb, "", 1, ok_c.into());
-
-            let er_c = v8::Array::new(scope, 4);
-            er_c.set_index(scope, 0, v8::Integer::new(scope, 23).into());
-            er_c.set_index(scope, 1, v8::Integer::new(scope, 5).into());
-            er_c.set_index(scope, 2, v8::Integer::new(scope, slot).into());
-            er_c.set_index(scope, 3, reader.into());
-            let er_f = mk_fn(scope, cb_stream_runtime_cb, "", 1, er_c.into());
-
-            if let Some(p) = p_then2(scope, Some(read_p), ok_f, er_f) {
-                rv.set(p.into());
-            }
-        }
+    let next_p = if let Some(ongoing) = st
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
+    {
+        let q_c = v8::Array::new(scope, 3);
+        q_c.set_index(scope, 0, v8::Integer::new(scope, 23).into());
+        q_c.set_index(scope, 1, v8::Integer::new(scope, 7).into());
+        q_c.set_index(scope, 2, st.into());
+        let q_f = mk_fn(scope, cb_stream_runtime_cb, "", 0, q_c.into());
+        ongoing.then2(scope, q_f, q_f)
     } else {
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
-        let done_o = mk_iter_res(scope, undef, true);
-        if let Some(p) = p_to_promise(scope, Some(done_o.into())) {
-            rv.set(p.into());
-        }
+        async_iter_run_next(scope, global, st).and_then(|v| Local::<v8::Promise>::try_from(v).ok())
+    };
+    if let Some(p) = next_p {
+        async_iter_track_ongoing(scope, st, p);
+        rv.set(p.into());
     }
 }
 
@@ -989,36 +1121,24 @@ pub(crate) unsafe extern "C" fn cb_rs_async_iter_return(info: *const FunctionCal
         }
         return;
     };
-    let slot = st
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    let prevent_cancel = st
-        .get_index(scope, 2)
-        .is_some_and(|v| v.boolean_value(scope));
     let val = args.get(0);
-    let mut cancel_p = None;
-    if let Some(reader) = st
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let ret_p = if let Some(ongoing) = st
+        .get_index(scope, 3)
+        .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
     {
-        if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
-            if !prevent_cancel {
-                cancel_p = rs_cancel_impl(scope, global, rec, val);
-            }
-            rs_reader_release_lock(scope, global, slot, reader, rec);
-        }
-    }
-    let o = mk_iter_res(scope, val, true);
-    if let Some(cp) = cancel_p {
-        let rc = v8::Array::new(scope, 2);
-        rc.set_index(scope, 0, v8::Integer::new(scope, 21).into());
-        rc.set_index(scope, 1, o.into());
-        let rf = mk_fn(scope, cb_stream_runtime_cb, "", 0, rc.into());
-        if let Some(p) = p_then1(scope, Some(cp), rf) {
-            rv.set(p.into());
-        }
-    } else if let Some(p) = p_to_promise(scope, Some(o.into())) {
+        let q_c = v8::Array::new(scope, 4);
+        q_c.set_index(scope, 0, v8::Integer::new(scope, 23).into());
+        q_c.set_index(scope, 1, v8::Integer::new(scope, 8).into());
+        q_c.set_index(scope, 2, st.into());
+        q_c.set_index(scope, 3, val);
+        let q_f = mk_fn(scope, cb_stream_runtime_cb, "", 0, q_c.into());
+        ongoing.then2(scope, q_f, q_f)
+    } else {
+        async_iter_run_return(scope, global, st, val)
+            .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
+    };
+    if let Some(p) = ret_p {
+        async_iter_track_ongoing(scope, st, p);
         rv.set(p.into());
     }
 }

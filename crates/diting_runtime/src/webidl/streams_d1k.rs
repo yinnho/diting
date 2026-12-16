@@ -30,8 +30,8 @@ use super::streams_reader_d1k::{
 };
 use super::streams_ts_d1k::{cb_ts_ctor, handle_ts_runtime_cb};
 use super::streams_wt_d1k::{
-    cb_ws_ctor, cb_ws_ctrl_ctor, cb_ws_ctrl_error, cb_ws_locked, cb_ws_method,
-    install_writable_transform,
+    cb_ts_ctrl_member, cb_ws_ctor, cb_ws_ctrl_ctor, cb_ws_ctrl_error, cb_ws_ctrl_signal,
+    cb_ws_locked, cb_ws_method, install_writable_transform,
 };
 use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
 
@@ -48,6 +48,8 @@ pub(crate) fn streams_d1k_external_refs() -> Vec<RawCb> {
         cb_rs_reader_method,
         cb_ws_ctrl_ctor,
         cb_ws_ctrl_error,
+        cb_ws_ctrl_signal,
+        cb_ts_ctrl_member,
         cb_ws_ctor,
         cb_ws_locked,
         cb_ws_method,
@@ -104,6 +106,38 @@ pub(crate) fn rs_tee_clone_branch2<'s>(
     rs_tee_inner(scope, global, slot, stream, rec, true)
 }
 
+pub(crate) fn attach_tee_closed_watcher(
+    scope: &mut v8::PinScope<'_, '_>,
+    rec: Local<'_, v8::Array>,
+    tee_st: Local<'_, v8::Array>,
+) {
+    let next_gen = tee_st
+        .get_index(scope, 22)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        .wrapping_add(1);
+    let gen_v = v8::Integer::new(scope, next_gen);
+    tee_st.set_index(scope, 22, gen_v.into());
+    if let Some(rc_p) = rec
+        .get_index(scope, 8)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .and_then(|b| b.get_index(scope, 0))
+    {
+        let ok_c = v8::Array::new(scope, 1);
+        ok_c.set_index(scope, 0, v8::Integer::new(scope, 0).into());
+        let noop = mk_fn(scope, cb_stream_runtime_cb, "", 0, ok_c.into());
+        let er_c = v8::Array::new(scope, 4);
+        er_c.set_index(scope, 0, v8::Integer::new(scope, 17).into());
+        er_c.set_index(scope, 1, tee_st.into());
+        er_c.set_index(scope, 2, v8::Boolean::new(scope, true).into());
+        er_c.set_index(scope, 3, gen_v.into());
+        let on_err = mk_fn(scope, cb_stream_runtime_cb, "", 1, er_c.into());
+        if let Some(p) = p_then2(scope, Some(rc_p), noop, on_err) {
+            p.mark_as_handled();
+        }
+    }
+}
+
 fn rs_tee_inner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -113,9 +147,12 @@ fn rs_tee_inner<'s>(
     clone_branch2: bool,
 ) -> Option<Local<'s, v8::Array>> {
     let rs_ctor = st_ctor(scope, global, slot, 3)?;
+    let is_byte = rec
+        .get_index(scope, 11)
+        .is_some_and(|v| v.boolean_value(scope));
     let reader = rs_create_reader(scope, global, slot, this, rec, false)?;
     let cbox = super::streams_ts_d1k::mk_resolver_box(scope)?;
-    let tee_st = v8::Array::new(scope, 16);
+    let tee_st = v8::Array::new(scope, 23);
     let nv = v8::null(scope);
     let fv = v8::Boolean::new(scope, false);
     let undef = v8::undefined(scope);
@@ -136,6 +173,13 @@ fn rs_tee_inner<'s>(
     tee_st.set_index(scope, 13, slot_v.into());
     tee_st.set_index(scope, 14, v8::Boolean::new(scope, clone_branch2).into());
     tee_st.set_index(scope, 15, rec.into());
+    tee_st.set_index(scope, 16, v8::Boolean::new(scope, is_byte).into());
+    tee_st.set_index(scope, 17, nv.into());
+    tee_st.set_index(scope, 18, fv.into());
+    tee_st.set_index(scope, 19, this.into());
+    tee_st.set_index(scope, 20, fv.into());
+    tee_st.set_index(scope, 21, fv.into());
+    tee_st.set_index(scope, 22, v8::Integer::new(scope, 0).into());
     let pair = v8::Array::new(scope, 2);
     for i in 0..2 {
         let sctx = v8::Array::new(scope, 3);
@@ -144,16 +188,21 @@ fn rs_tee_inner<'s>(
         sctx.set_index(scope, 0, k8.into());
         sctx.set_index(scope, 1, tee_st.into());
         sctx.set_index(scope, 2, bi.into());
-        let pctx = v8::Array::new(scope, 2);
+        let pctx = v8::Array::new(scope, 3);
         let k15 = v8::Integer::new(scope, 15);
         pctx.set_index(scope, 0, k15.into());
         pctx.set_index(scope, 1, tee_st.into());
+        pctx.set_index(scope, 2, bi.into());
         let cctx = v8::Array::new(scope, 3);
         let k19 = v8::Integer::new(scope, 19);
         cctx.set_index(scope, 0, k19.into());
         cctx.set_index(scope, 1, tee_st.into());
         cctx.set_index(scope, 2, bi.into());
         let src = null_proto_obj(scope);
+        if is_byte {
+            let bstr = v8_str(scope, "bytes");
+            def_data_prop(scope, src, "type", bstr.into());
+        }
         let sf = mk_fn(scope, cb_stream_runtime_cb, "start", 1, sctx.into());
         let pf = mk_fn(scope, cb_stream_runtime_cb, "pull", 1, pctx.into());
         let cf = mk_fn(scope, cb_stream_runtime_cb, "cancel", 1, cctx.into());
@@ -165,7 +214,20 @@ fn rs_tee_inner<'s>(
             pair.set_index(scope, i, rs.into());
         }
     }
+    // WHATWG Streams §4.2.19: upon rejection of reader.[[closedPromise]],
+    // immediately error both tee branches and resolve cancelPromise.
+    attach_tee_closed_watcher(scope, rec, tee_st);
     Some(pair)
+}
+
+pub(crate) fn rs_rec_priv<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    let pk = rs_rec_priv_key(scope);
+    stream
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
 }
 
 pub(crate) fn is_rs_disturbed(
@@ -366,12 +428,12 @@ pub(crate) fn ctrl_enqueue_impl<'s>(
                 return;
             }
         };
+        // WHATWG Streams §4.2.5 step 10: after size(chunk), only abort enqueue
+        // if stream state is no longer readable (closed/errored), NOT if
+        // closeRequested (rec[17]) became true during size().
         if rec
             .get_index(scope, 2)
             .is_some_and(|v| v.boolean_value(scope))
-            || rec
-                .get_index(scope, 17)
-                .is_some_and(|v| v.boolean_value(scope))
         {
             return;
         }
@@ -1216,10 +1278,12 @@ unsafe extern "C" fn cb_rs_method(info: *const FunctionCallbackInfo) {
             {
                 let _ = it.set_prototype(scope, iter_proto);
             }
-            let st = v8::Array::new(scope, 3);
+            let st = v8::Array::new(scope, 5);
             st.set_index(scope, 0, v8::Integer::new(scope, slot).into());
             st.set_index(scope, 1, reader.into());
             st.set_index(scope, 2, v8::Boolean::new(scope, prevent_cancel).into());
+            st.set_index(scope, 3, v8::null(scope).into());
+            st.set_index(scope, 4, v8::Boolean::new(scope, false).into());
             let priv_k = async_iter_priv_key(scope);
             let _ = it.set_private(scope, priv_k, st.into());
             rv.set(it.into());

@@ -431,6 +431,7 @@ pub(super) fn encode_ws_open_payload(
     protocols: &[String],
     target_addr_space: Option<&str>,
     skip_doc_csp: bool,
+    stream_mode: bool,
 ) -> String {
     let mut parr = String::from("[");
     for (i, p) in protocols.iter().enumerate() {
@@ -440,7 +441,7 @@ pub(super) fn encode_ws_open_payload(
         parr.push_str(&json_escape_str(p));
     }
     parr.push(']');
-    if target_addr_space.is_none() && !skip_doc_csp {
+    if target_addr_space.is_none() && !skip_doc_csp && !stream_mode {
         return parr;
     }
     let mut obj = format!("{{\"protocols\":{parr}");
@@ -450,6 +451,9 @@ pub(super) fn encode_ws_open_payload(
     }
     if skip_doc_csp {
         obj.push_str(",\"skipDocCsp\":true");
+    }
+    if stream_mode {
+        obj.push_str(",\"streamMode\":true");
     }
     obj.push('}');
     obj

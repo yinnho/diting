@@ -27,8 +27,9 @@ use super::ops::SharedState;
 #[path = "ws_helpers.rs"]
 mod ws_helpers;
 use ws_helpers::{
-    b64_encode, classify_ip_address_space, parse_proxy_endpoint, parse_ws_open_options,
-    strip_ws_userinfo, ws_basic_auth_header, AddressSpace, UpgradeHeaderCaser,
+    b64_encode, classify_ip_address_space, handshake_lock_for, is_loopback_ws_host,
+    parse_proxy_endpoint, parse_ws_open_options, run_stream_mode_loop, strip_ws_userinfo,
+    ws_basic_auth_header, AddressSpace, UpgradeHeaderCaser,
 };
 
 /// Sockets a single page realm may hold. A page that leaks sockets (or
@@ -69,15 +70,21 @@ pub(crate) enum WsInbound {
     Binary(Vec<u8>),
     Error(String),
     Close(u16, String, bool),
+    WriteDone,
 }
 
 impl WsInbound {
-    fn payload_bytes(&self) -> usize {
+    pub(crate) fn counts_toward_backpressure(&self) -> bool {
+        !matches!(self, WsInbound::WriteDone)
+    }
+
+    pub(crate) fn payload_bytes(&self) -> usize {
         match self {
             WsInbound::Text(t) => t.len(),
             WsInbound::Binary(b) => b.len(),
             WsInbound::Error(e) => e.len(),
             WsInbound::Close(_, r, _) => r.len(),
+            WsInbound::WriteDone => 0,
             WsInbound::Open {
                 protocol,
                 extensions,
@@ -127,6 +134,7 @@ impl WsInbound {
                 obj.insert("wasClean".into(), (*was_clean).into());
                 serde_json::Value::Object(obj).to_string()
             }
+            WsInbound::WriteDone => "{\"kind\":\"write_done\"}".to_string(),
         }
     }
 }
@@ -146,6 +154,7 @@ pub(crate) struct WsSocket {
     /// Payload bytes currently buffered in `inbound`, capped by
     /// `WS_INBOUND_MAX_BYTES`.
     pub inbound_bytes: Arc<AtomicUsize>,
+    pub inbound_notify: Arc<tokio::sync::Notify>,
     pub close_sent: std::sync::atomic::AtomicBool,
 }
 
@@ -182,6 +191,7 @@ struct WsConnectJob {
     translated_url: Option<url::Url>,
     cross_site: bool,
     target_address_space: Option<AddressSpace>,
+    stream_mode: bool,
 }
 
 enum WsStream {
@@ -489,10 +499,13 @@ impl WsConnectJob {
         inbound_tx: mpsc::UnboundedSender<WsInbound>,
         inbound_count: Arc<AtomicUsize>,
         inbound_bytes: Arc<AtomicUsize>,
+        inbound_notify: Arc<tokio::sync::Notify>,
         outbound_bytes: Arc<AtomicUsize>,
         mut outbound_rx: mpsc::UnboundedReceiver<WsOutbound>,
     ) {
         let connect = async {
+            let hs_lock = handshake_lock_for(self.dial_host(), self.port);
+            let _hs_guard = hs_lock.lock().await;
             let stream = LenientUpgradeStream {
                 inner: self.dial().await?,
                 checked_head: false,
@@ -590,6 +603,20 @@ impl WsConnectJob {
                 return;
             }
         };
+
+        if self.stream_mode {
+            run_stream_mode_loop(
+                ws,
+                inbound_tx,
+                inbound_count,
+                inbound_bytes,
+                inbound_notify,
+                outbound_bytes,
+                outbound_rx,
+            )
+            .await;
+            return;
+        }
 
         let mut close_sent = false;
         let mut close_deadline: Option<tokio::time::Instant> = None;
@@ -966,6 +993,7 @@ pub(crate) async fn op_ws_open_body(
         translated_url: translate_ws_url(&parsed),
         cross_site: ws_cross_site,
         target_address_space,
+        stream_mode: open_opts.stream_mode,
     };
 
     let id = {
@@ -985,6 +1013,7 @@ pub(crate) async fn op_ws_open_body(
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let inbound_count = Arc::new(AtomicUsize::new(0));
         let inbound_bytes = Arc::new(AtomicUsize::new(0));
+        let inbound_notify = Arc::new(tokio::sync::Notify::new());
         let outbound_bytes = Arc::new(AtomicUsize::new(0));
         gs.ws_registry.sockets.insert(
             id,
@@ -995,10 +1024,18 @@ pub(crate) async fn op_ws_open_body(
                 inbound: Rc::new(RefCell::new(in_rx)),
                 inbound_count: inbound_count.clone(),
                 inbound_bytes: inbound_bytes.clone(),
+                inbound_notify: inbound_notify.clone(),
                 close_sent: std::sync::atomic::AtomicBool::new(false),
             },
         );
-        tokio::spawn(job.run(in_tx, inbound_count, inbound_bytes, outbound_bytes, out_rx));
+        tokio::spawn(job.run(
+            in_tx,
+            inbound_count,
+            inbound_bytes,
+            inbound_notify,
+            outbound_bytes,
+            out_rx,
+        ));
         id
     };
     let mut obj = serde_json::Map::new();
@@ -1036,7 +1073,14 @@ fn translated_cookie_header_and_site(
             .unwrap_or(document_url);
         match url::Url::parse(site_src) {
             Ok(doc) if matches!(doc.scheme(), "http" | "https") => {
-                !diting_net::site::is_same_site(&doc, &secure_form)
+                let same = diting_net::site::is_same_site(&doc, &secure_form)
+                    || doc.host_str().is_some_and(|dh| {
+                        is_loopback_ws_host(dh)
+                            && secure_form
+                                .host_str()
+                                .is_some_and(|sh| sh.eq_ignore_ascii_case(dh))
+                    });
+                !same
             }
             _ => true,
         }
@@ -1107,19 +1151,22 @@ pub(crate) async fn op_ws_next_message_body(gs_cell: SharedState, id: u64) -> St
                     let mut rx = sock.inbound.borrow_mut();
                     match rx.poll_recv(cx) {
                         Poll::Ready(Some(ev)) => {
-                            // Saturating decrement: connect-error events bypass
+                            // Saturating decrement: connect-error and write_done events bypass
                             // `deliver()` so `inbound_count`/`inbound_bytes` may already be 0.
-                            let sz = ev.payload_bytes();
-                            let _ = sock.inbound_count.try_update(
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                                |n| Some(n.saturating_sub(1)),
-                            );
-                            let _ = sock.inbound_bytes.try_update(
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                                |n| Some(n.saturating_sub(sz)),
-                            );
+                            if ev.counts_toward_backpressure() {
+                                let sz = ev.payload_bytes();
+                                let _ = sock.inbound_count.try_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |n| Some(n.saturating_sub(1)),
+                                );
+                                let _ = sock.inbound_bytes.try_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |n| Some(n.saturating_sub(sz)),
+                                );
+                                sock.inbound_notify.notify_one();
+                            }
                             Taken::Event(ev)
                         }
                         Poll::Ready(None) => Taken::Dead,

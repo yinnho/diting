@@ -91,6 +91,7 @@ pub(super) fn make_streaming_fetch_body<'s>(
                     }
                 };
                 return new ReadableStream({
+                    type: 'bytes',
                     start(ctrl) {
                         ctrlRef = ctrl;
                         if (signal && signal.aborted) {
@@ -141,6 +142,9 @@ pub(super) fn make_streaming_fetch_body<'s>(
                                 }
                                 recordRtOnce();
                                 ctrl.close();
+                                if (ctrl.byobRequest) {
+                                    try { ctrl.byobRequest.respond(0); } catch (_) {}
+                                }
                                 return;
                             }
                         }, (e) => {
@@ -302,6 +306,17 @@ pub(super) fn build_validated_fetch_req<'s>(
         );
     }
     if let Some(io) = orig_init {
+        if let Some(rs_ctor) = get_prop(scope, global, "ReadableStream")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .filter(|c| c.is_function())
+        {
+            if let Some(bv) = get_prop(scope, io, "body") {
+                if super::event_hooks_d1j::is_instance_of_ctor(scope, bv, rs_ctor) {
+                    super::v8_util::set_priv_bool(scope, meta, "diting:fetch_stream_upload", true);
+                    super::v8_util::set_priv_val(scope, meta, "diting:fetch_upload_stream", bv);
+                }
+            }
+        }
         for sym in [
             super::v8_util::PRIV_FETCH_SW_HOP,
             super::v8_util::PRIV_FETCH_RESOURCE_TYPE,

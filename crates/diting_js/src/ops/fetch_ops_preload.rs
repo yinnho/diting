@@ -167,10 +167,37 @@ pub(crate) fn decompress_wire_body(
                     .map_err(|e| format!("Content-Encoding zstd init error: {e}"))?;
                 read_bounded(dec, body_limit)?
             }
-            _ => cur,
+            _ => break,
         };
     }
     Ok(cur)
+}
+
+/// Decompress a buffered response body when needed. Hard safety rejections
+/// (decompression bomb or >4 nested layers) return `Err(reason)`; ordinary
+/// Content-Encoding decode errors return `Ok((Vec::new(), Some(reason)))` so
+/// `fetch()` still resolves headers & Resource Timing while body consumption
+/// surfaces the `TypeError`.
+pub(crate) fn decode_buffered_wire_body(
+    raw_bytes: Vec<u8>,
+    content_encoding: &str,
+    body_limit: usize,
+    is_compressed: bool,
+    is_head: bool,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    if !is_compressed || raw_bytes.is_empty() || is_head {
+        return Ok((raw_bytes, None));
+    }
+    match decompress_wire_body(&raw_bytes, content_encoding, body_limit) {
+        Ok(dec) => Ok((dec, None)),
+        Err(reason)
+            if reason.contains("exceeded limit")
+                || reason.contains("exceeded maximum allowed layers") =>
+        {
+            Err(reason)
+        }
+        Err(reason) => Ok((Vec::new(), Some(reason))),
+    }
 }
 
 pub(crate) struct FetchWalkJsonInput<'a> {
@@ -185,6 +212,7 @@ pub(crate) struct FetchWalkJsonInput<'a> {
     pub(crate) headers: &'a HashMap<String, String>,
     pub(crate) response_type: Option<&'a str>,
     pub(crate) cors_tainted: bool,
+    pub(crate) cors_exposed: bool,
     pub(crate) next_hop_protocol: &'a str,
     pub(crate) from_cache: bool,
     pub(crate) revalidated_304: bool,
@@ -193,9 +221,11 @@ pub(crate) struct FetchWalkJsonInput<'a> {
     pub(crate) redirect_count: usize,
     pub(crate) redirect_start_ms: f64,
     pub(crate) redirect_end_ms: f64,
+    pub(crate) response_start_ms: f64,
     pub(crate) tao_passed: bool,
     pub(crate) is_opaque_no_cors: bool,
     pub(crate) server_timing: &'a str,
+    pub(crate) body_decode_error: Option<&'a str>,
 }
 
 pub(crate) fn build_fetch_walk_json(i: &FetchWalkJsonInput<'_>) -> String {
@@ -215,6 +245,7 @@ pub(crate) fn build_fetch_walk_json(i: &FetchWalkJsonInput<'_>) -> String {
         map.insert("responseType".into(), serde_json::json!(rt));
     }
     map.insert("corsTainted".into(), serde_json::json!(i.cors_tainted));
+    map.insert("corsExposed".into(), serde_json::json!(i.cors_exposed));
     map.insert(
         "nextHopProtocol".into(),
         serde_json::json!(i.next_hop_protocol),
@@ -237,12 +268,19 @@ pub(crate) fn build_fetch_walk_json(i: &FetchWalkJsonInput<'_>) -> String {
         serde_json::json!(i.redirect_start_ms),
     );
     map.insert("redirectEndMs".into(), serde_json::json!(i.redirect_end_ms));
+    map.insert(
+        "responseStartMs".into(),
+        serde_json::json!(i.response_start_ms),
+    );
     map.insert("taoPassed".into(), serde_json::json!(i.tao_passed));
     map.insert(
         "isOpaqueNoCors".into(),
         serde_json::json!(i.is_opaque_no_cors),
     );
     map.insert("serverTiming".into(), serde_json::json!(i.server_timing));
+    if let Some(de) = i.body_decode_error {
+        map.insert("bodyDecodeError".into(), serde_json::json!(de));
+    }
     serde_json::Value::Object(map).to_string()
 }
 
@@ -423,6 +461,7 @@ pub(super) async fn serve_document_script_preload(
         headers: &resp_headers,
         response_type: None,
         cors_tainted: is_cross_origin,
+        cors_exposed: !is_cross_origin || mode == "cors",
         next_hop_protocol: "",
         from_cache: resp.from_cache,
         revalidated_304: false,
@@ -431,9 +470,11 @@ pub(super) async fn serve_document_script_preload(
         redirect_count,
         redirect_start_ms: 0.0,
         redirect_end_ms: 0.0,
+        response_start_ms: 0.0,
         tao_passed,
         is_opaque_no_cors: mode == "no-cors" && is_cross_origin,
         server_timing: &server_timing,
+        body_decode_error: None,
     });
     if !settle_key.is_empty() {
         push_fetch_settlement(state, settle_key, json.clone());
@@ -503,6 +544,109 @@ pub(crate) fn check_manual_redirect_gate(
         ));
     }
     None
+}
+
+/// Parse a `Referrer-Policy` HTTP header value per Referrer Policy §8.1,
+/// returning the last valid policy token (including `"same-origin"`).
+pub(crate) fn parse_referrer_policy_header(hdr: &str) -> Option<String> {
+    let mut last: Option<&str> = None;
+    for tok in hdr.split(',') {
+        let t = tok.trim().to_ascii_lowercase();
+        if matches!(
+            t.as_str(),
+            "no-referrer"
+                | "no-referrer-when-downgrade"
+                | "same-origin"
+                | "origin"
+                | "strict-origin"
+                | "origin-when-cross-origin"
+                | "strict-origin-when-cross-origin"
+                | "unsafe-url"
+        ) {
+            last = Some(match t.as_str() {
+                "no-referrer" => "no-referrer",
+                "no-referrer-when-downgrade" => "no-referrer-when-downgrade",
+                "same-origin" => "same-origin",
+                "origin" => "origin",
+                "strict-origin" => "strict-origin",
+                "origin-when-cross-origin" => "origin-when-cross-origin",
+                "strict-origin-when-cross-origin" => "strict-origin-when-cross-origin",
+                _ => "unsafe-url",
+            });
+        }
+    }
+    last.map(str::to_string)
+}
+
+/// Spec-complete Referer derivation for scripted fetch() / redirect hops,
+/// including `"same-origin"` (which omits the Referer on cross-origin hops).
+pub(crate) fn compute_hop_referer(
+    policy: &str,
+    referrer_init: &str,
+    document: &Url,
+    target: &Url,
+) -> String {
+    let referrer = if referrer_init.is_empty() || referrer_init == "no-referrer" {
+        return String::new();
+    } else if referrer_init == "about:client" {
+        document.clone()
+    } else {
+        match Url::parse(referrer_init) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+            _ => return String::new(),
+        }
+    };
+    let full = |u: &Url| -> String {
+        let mut u = u.clone();
+        u.set_fragment(None);
+        let _ = u.set_username("");
+        let _ = u.set_password(None);
+        u.to_string()
+    };
+    let origin = format!("{}/", referrer.origin().ascii_serialization());
+    let same_origin = referrer.origin() == target.origin();
+    let downgrade = referrer.scheme() == "https" && target.scheme() != "https";
+    let eff = if policy.is_empty() {
+        "strict-origin-when-cross-origin"
+    } else {
+        policy
+    };
+    match eff {
+        "no-referrer" => String::new(),
+        "unsafe-url" => full(&referrer),
+        "origin" => origin,
+        "same-origin" => {
+            if same_origin {
+                full(&referrer)
+            } else {
+                String::new()
+            }
+        }
+        "strict-origin" => {
+            if downgrade {
+                String::new()
+            } else {
+                origin
+            }
+        }
+        "no-referrer-when-downgrade" => {
+            if downgrade {
+                String::new()
+            } else {
+                full(&referrer)
+            }
+        }
+        "origin-when-cross-origin" | "strict-origin-when-cross-origin" => {
+            if same_origin {
+                full(&referrer)
+            } else if downgrade && eff == "strict-origin-when-cross-origin" {
+                String::new()
+            } else {
+                origin
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -581,8 +725,7 @@ pub(crate) async fn populate_browser_hop_headers(
     {
         if let Ok(target) = Url::parse(current_url) {
             let doc = Url::parse(document_url).unwrap_or_else(|_| target.clone());
-            let ref_val =
-                super::super::fetch_referer(referrer_policy, referrer_init, &doc, &target);
+            let ref_val = compute_hop_referer(referrer_policy, referrer_init, &doc, &target);
             if !ref_val.is_empty() {
                 hop_headers.insert("referer".into(), ref_val);
             }
@@ -731,4 +874,128 @@ pub(crate) fn store_shared_http_cache(
         via_proxy: false,
     };
     hc.fetch_cache_store(url, Some(req_headers), &net_resp);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_terminal_fetch_caches(
+    http_cache: &Arc<std::sync::Mutex<super::super::http_cache::HttpCache>>,
+    http_client: Option<&diting_net::HttpClient>,
+    page_origin: &str,
+    current_url: &str,
+    method: &str,
+    eff_cache_mode: &str,
+    status: u16,
+    status_text: &str,
+    resp_headers: &HashMap<String, String>,
+    custom_headers: &HashMap<String, String>,
+    req_hdrs: &HashMap<String, String>,
+    resp_bytes: &[u8],
+    encoded_body_size: usize,
+    content_encoding: &str,
+    tao_passed: bool,
+    next_hop_protocol: &str,
+) {
+    if let Ok(mut cache) = http_cache.lock() {
+        cache.store(
+            page_origin,
+            current_url,
+            method,
+            eff_cache_mode,
+            status,
+            status_text,
+            resp_headers,
+            custom_headers,
+            resp_bytes,
+            encoded_body_size,
+            content_encoding,
+            tao_passed,
+            next_hop_protocol,
+        );
+    }
+    store_shared_http_cache(
+        http_client,
+        eff_cache_mode,
+        method,
+        status,
+        content_encoding,
+        current_url,
+        req_hdrs,
+        resp_headers,
+        resp_bytes,
+    );
+}
+
+/// Build the terminal JSON envelope for a completed `fetch_url_walk` response,
+/// applying `redirect: "manual"` `opaqueredirect` filtering when needed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_terminal_walk_json(
+    manual_redirect_hit: bool,
+    status: u16,
+    status_text: Option<&str>,
+    body_text: &str,
+    resp_body_base64: &str,
+    url: &str,
+    current_url: &str,
+    redirects_followed: usize,
+    redirect_chain: &[String],
+    resp_headers: &HashMap<String, String>,
+    cors_tainted: bool,
+    cors_exposed: bool,
+    next_hop_protocol: &str,
+    from_cache: bool,
+    revalidated_304: bool,
+    encoded_body_size: usize,
+    content_encoding: &str,
+    redirect_start_ms: f64,
+    redirect_end_ms: f64,
+    response_start_ms: f64,
+    tao_passed: bool,
+    is_opaque_no_cors: bool,
+    server_timing: &str,
+    body_decode_error: Option<&str>,
+) -> String {
+    let empty_hdrs = HashMap::new();
+    build_fetch_walk_json(&FetchWalkJsonInput {
+        status: if manual_redirect_hit { 0 } else { status },
+        status_text: if manual_redirect_hit {
+            Some("")
+        } else {
+            status_text
+        },
+        body: if manual_redirect_hit { "" } else { body_text },
+        body_base64: if manual_redirect_hit {
+            ""
+        } else {
+            resp_body_base64
+        },
+        url: if manual_redirect_hit {
+            current_url
+        } else {
+            url
+        },
+        final_url: current_url,
+        redirected: !manual_redirect_hit && redirects_followed > 0,
+        redirect_chain,
+        headers: if manual_redirect_hit {
+            &empty_hdrs
+        } else {
+            resp_headers
+        },
+        response_type: manual_redirect_hit.then_some("opaqueredirect"),
+        cors_tainted,
+        cors_exposed,
+        next_hop_protocol,
+        from_cache,
+        revalidated_304,
+        encoded_body_size,
+        content_encoding,
+        redirect_count: redirects_followed,
+        redirect_start_ms,
+        redirect_end_ms,
+        response_start_ms,
+        tao_passed,
+        is_opaque_no_cors,
+        server_timing,
+        body_decode_error,
+    })
 }

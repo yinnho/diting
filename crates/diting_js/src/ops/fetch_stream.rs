@@ -379,11 +379,12 @@ pub(crate) fn spawn_live_fetch_stream(
                     if chunk.is_empty() {
                         continue;
                     }
-                    if tx
-                        .send(StreamChunkEvent::Chunk(chunk.to_vec()))
-                        .await
-                        .is_err()
-                    {
+                    let send_ok = tokio::select! {
+                        biased;
+                        _ = abort_rx.wait_for(|v| *v) => false,
+                        res = tx.send(StreamChunkEvent::Chunk(chunk.to_vec())) => res.is_ok(),
+                    };
+                    if !send_ok {
                         break;
                     }
                 }

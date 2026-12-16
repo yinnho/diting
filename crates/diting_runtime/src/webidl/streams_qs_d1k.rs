@@ -453,6 +453,21 @@ pub(crate) fn p_then2<'s>(
     pr.then2(scope, on_ok, on_err)
 }
 
+/// WebIDL `PromiseCall` reaction: always wraps `val` via a fresh `PromiseResolver::resolve`
+/// so returned `Promise`/thenable values run `PromiseResolveThenableJob` while plain
+/// values settle synchronously on the first microtask turn.
+pub(crate) fn p_resolve_then2<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Option<Local<'s, v8::Value>>,
+    on_ok: Local<'s, v8::Function>,
+    on_err: Local<'s, v8::Function>,
+) -> Option<Local<'s, v8::Promise>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let v = val.unwrap_or_else(|| v8::undefined(scope).into());
+    let _ = resolver.resolve(scope, v);
+    resolver.get_promise(scope).then2(scope, on_ok, on_err)
+}
+
 /// Attach a single fulfillment handler via native `v8::Promise::then` (monkeypatch-safe).
 pub(crate) fn p_then1<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -464,6 +479,7 @@ pub(crate) fn p_then1<'s>(
 }
 
 /// Create a deferred promise box `[promise, resolve, reject]`.
+#[allow(dead_code)]
 pub(crate) fn mk_promise_box<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -525,10 +541,57 @@ pub(crate) fn settle_box_err(
     }
 }
 
+fn tee_ensure_reader_mode<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ts: Local<'_, v8::Array>,
+    want_byob: bool,
+) -> Option<Local<'s, v8::Object>> {
+    let cur_byob = ts
+        .get_index(scope, 20)
+        .is_some_and(|v| v.boolean_value(scope));
+    if cur_byob == want_byob {
+        return ts
+            .get_index(scope, 0)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    let slot = ts
+        .get_index(scope, 13)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(-1);
+    let orig_stream = ts
+        .get_index(scope, 19)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    let orig_rec = ts
+        .get_index(scope, 15)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+    if let Some(old_reader) = ts
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        super::streams_reader_d1k::rs_reader_release_lock(
+            scope, global, slot, old_reader, orig_rec,
+        );
+    }
+    let new_reader = super::streams_d1k::rs_create_reader(
+        scope,
+        global,
+        slot,
+        orig_stream,
+        orig_rec,
+        want_byob,
+    )?;
+    ts.set_index(scope, 0, new_reader.into());
+    ts.set_index(scope, 20, v8::Boolean::new(scope, want_byob).into());
+    super::streams_d1k::attach_tee_closed_watcher(scope, orig_rec, ts);
+    Some(new_reader)
+}
+
 fn tee_pull_step<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     ts: Local<'_, v8::Array>,
+    for_branch2: bool,
 ) -> Option<Local<'s, v8::Value>> {
     if ts
         .get_index(scope, 3)
@@ -536,18 +599,51 @@ fn tee_pull_step<'s>(
     {
         let tv = v8::Boolean::new(scope, true);
         ts.set_index(scope, 4, tv.into());
+        if for_branch2 {
+            ts.set_index(scope, 21, tv.into());
+        }
         return p_to_promise(scope, None).map(Into::into);
     }
     let tv = v8::Boolean::new(scope, true);
     let fv = v8::Boolean::new(scope, false);
     ts.set_index(scope, 3, tv.into());
     ts.set_index(scope, 4, fv.into());
-    // Use internal null-prototype read so patched Object.prototype.then / Promise.prototype.then
-    // are never invoked during tee() (WHATWG Streams non-observability).
-    let rp: Local<v8::Value> = if let Some(rec) = ts
+    ts.set_index(scope, 21, fv.into());
+
+    let is_byte = ts
+        .get_index(scope, 16)
+        .is_some_and(|v| v.boolean_value(scope));
+    let mut is_byob_pull = false;
+    let rp: Local<v8::Value> = if is_byte {
+        let ctrl_idx = if for_branch2 { 2 } else { 1 };
+        let byob_len = ts
+            .get_index(scope, ctrl_idx)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|c| get_prop(scope, c, "byobRequest"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|br| get_prop(scope, br, "view"))
+            .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
+            .map(|v| v.byte_length())
+            .filter(|&n| n > 0);
+        if let Some(vlen) = byob_len {
+            is_byob_pull = true;
+            let byob_reader = tee_ensure_reader_mode(scope, global, ts, true)?;
+            let ab = v8::ArrayBuffer::new(scope, vlen);
+            let fresh_view = v8::Uint8Array::new(scope, ab, 0, vlen)?;
+            super::blob_form_d1e::call_method(scope, byob_reader, "read", &[fresh_view.into()])?
+        } else {
+            let _ = tee_ensure_reader_mode(scope, global, ts, false)?;
+            let rec = ts
+                .get_index(scope, 15)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
+            super::streams_reader_d1k::rs_read_internal_null_proto(scope, global, rec)?.into()
+        }
+    } else if let Some(rec) = ts
         .get_index(scope, 15)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
+        // Use internal null-prototype read so patched Object.prototype.then / Promise.prototype.then
+        // are never invoked during tee() (WHATWG Streams non-observability).
         super::streams_reader_d1k::rs_read_internal_null_proto(scope, global, rec)?.into()
     } else {
         let reader = ts
@@ -555,10 +651,13 @@ fn tee_pull_step<'s>(
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
         super::blob_form_d1e::call_method(scope, reader, "read", &[])?
     };
-    let c_ok = v8::Array::new(scope, 2);
+
+    let c_ok = v8::Array::new(scope, 4);
     let k16 = v8::Integer::new(scope, 16);
     c_ok.set_index(scope, 0, k16.into());
     c_ok.set_index(scope, 1, ts.into());
+    c_ok.set_index(scope, 2, v8::Boolean::new(scope, is_byob_pull).into());
+    c_ok.set_index(scope, 3, v8::Boolean::new(scope, for_branch2).into());
     let f_ok = super::dom_wrap_sel_d1h::mk_fn(
         scope,
         super::streams_d1k::cb_stream_runtime_cb,
@@ -567,10 +666,11 @@ fn tee_pull_step<'s>(
         c_ok.into(),
     );
 
-    let c_er = v8::Array::new(scope, 2);
+    let c_er = v8::Array::new(scope, 3);
     let k17 = v8::Integer::new(scope, 17);
     c_er.set_index(scope, 0, k17.into());
     c_er.set_index(scope, 1, ts.into());
+    c_er.set_index(scope, 2, fv.into());
     let f_er = super::dom_wrap_sel_d1h::mk_fn(
         scope,
         super::streams_d1k::cb_stream_runtime_cb,
@@ -586,7 +686,7 @@ fn clone_uint8_chunk<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let Ok(u8a) = Local::<v8::Uint8Array>::try_from(val) else {
+    let Ok(u8a) = Local::<v8::ArrayBufferView>::try_from(val) else {
         return val;
     };
     let len = u8a.byte_length();
@@ -597,6 +697,93 @@ fn clone_uint8_chunk<'s>(
     v8::Uint8Array::new(scope, ab, 0, len)
         .map(Into::into)
         .unwrap_or(val)
+}
+
+fn deliver_byob_or_enqueue(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctrl: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    use super::blob_form_d1e::call_method;
+    if let (Some(br), Ok(src_view)) = (
+        get_prop(scope, ctrl, "byobRequest").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        Local::<v8::ArrayBufferView>::try_from(val),
+    ) {
+        if let Some(dst_view) =
+            get_prop(scope, br, "view").and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
+        {
+            let n = src_view.byte_length();
+            if n > 0 && dst_view.byte_length() >= n {
+                if let Some(dst_ab) = dst_view.buffer(scope) {
+                    let mut tmp = vec![0u8; n];
+                    src_view.copy_contents(&mut tmp);
+                    let off = dst_view.byte_offset();
+                    let bs = dst_ab.get_backing_store();
+                    for (i, &b) in tmp.iter().enumerate() {
+                        if off + i < bs.len() {
+                            bs[off + i].set(b);
+                        }
+                    }
+                    let nv = v8::Integer::new_from_unsigned(scope, n as u32);
+                    v8::tc_scope!(let tc, scope);
+                    let _ = call_method(tc, br, "respond", &[nv.into()]);
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    v8::tc_scope!(let tc, scope);
+    let _ = call_method(tc, ctrl, "enqueue", &[val]);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn tee_error_branches(
+    scope: &mut v8::PinScope<'_, '_>,
+    ts: Local<'_, v8::Array>,
+    err: Local<'_, v8::Value>,
+) {
+    use super::blob_form_d1e::call_method;
+    let canceled1 = ts
+        .get_index(scope, 5)
+        .is_some_and(|v| v.boolean_value(scope));
+    let canceled2 = ts
+        .get_index(scope, 6)
+        .is_some_and(|v| v.boolean_value(scope));
+    if !canceled1 {
+        if let Some(c) = ts
+            .get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, c, "error", &[err]);
+        }
+    }
+    if !canceled2 {
+        if let Some(c) = ts
+            .get_index(scope, 2)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let _ = call_method(scope, c, "error", &[err]);
+        }
+    }
+    if (!canceled1 || !canceled2)
+        && !ts
+            .get_index(scope, 12)
+            .is_some_and(|v| v.boolean_value(scope))
+    {
+        let tv = v8::Boolean::new(scope, true);
+        ts.set_index(scope, 12, tv.into());
+        if let Some(cbox) = ts
+            .get_index(scope, 9)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        {
+            super::streams_ts_d1k::settle_any_box_ok(scope, cbox, None);
+        }
+    }
 }
 
 pub(crate) fn handle_tee_runtime_cb<'s>(
@@ -611,14 +798,30 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
         .get_index(scope, 1)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())?;
     match kind {
-        15 => tee_pull_step(scope, global, ts),
+        15 => {
+            let for_b2 = ctx
+                .get_index(scope, 2)
+                .and_then(|v| v.uint32_value(scope))
+                .is_some_and(|i| i == 1);
+            tee_pull_step(scope, global, ts, for_b2)
+        }
         16 => {
             let fv = v8::Boolean::new(scope, false);
             let was_read_again = ts
                 .get_index(scope, 4)
                 .is_some_and(|v| v.boolean_value(scope));
+            let was_read_again_b2 = ts
+                .get_index(scope, 21)
+                .is_some_and(|v| v.boolean_value(scope));
+            let is_byob_pull = ctx
+                .get_index(scope, 2)
+                .is_some_and(|v| v.boolean_value(scope));
+            let for_b2 = ctx
+                .get_index(scope, 3)
+                .is_some_and(|v| v.boolean_value(scope));
             ts.set_index(scope, 3, fv.into());
             ts.set_index(scope, 4, fv.into());
+            ts.set_index(scope, 21, fv.into());
             let canceled1 = ts
                 .get_index(scope, 5)
                 .is_some_and(|v| v.boolean_value(scope));
@@ -636,14 +839,24 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                 .get_index(scope, 2)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if done {
-                if !canceled1 {
-                    if let Some(c) = c1 {
-                        let _ = call_method(scope, c, "close", &[]);
-                    }
-                }
-                if !canceled2 {
-                    if let Some(c) = c2 {
-                        let _ = call_method(scope, c, "close", &[]);
+                for (canceled, ctrl_opt) in [(canceled1, c1), (canceled2, c2)] {
+                    if !canceled {
+                        if let Some(c) = ctrl_opt {
+                            v8::tc_scope!(let tc, scope);
+                            let _ = call_method(tc, c, "close", &[]);
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
+                            if let Some(br) = get_prop(tc, c, "byobRequest")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let z = v8::Integer::new(tc, 0);
+                                let _ = call_method(tc, br, "respond", &[z.into()]);
+                                if tc.has_caught() {
+                                    tc.reset();
+                                }
+                            }
+                        }
                     }
                 }
                 if !ts
@@ -663,57 +876,138 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                 let val = res_o
                     .and_then(|o| get_prop(scope, o, "value"))
                     .unwrap_or_else(|| v8::undefined(scope).into());
-                let val2 = if !canceled1 && !canceled2 && val.is_uint8_array() {
-                    clone_uint8_chunk(scope, val)
+                let is_byte = ts
+                    .get_index(scope, 16)
+                    .is_some_and(|v| v.boolean_value(scope));
+                if is_byob_pull {
+                    let (for_c, for_ctrl, oth_c, oth_ctrl) = if for_b2 {
+                        (canceled2, c2, canceled1, c1)
+                    } else {
+                        (canceled1, c1, canceled2, c2)
+                    };
+                    let cloned_other = if !oth_c {
+                        clone_uint8_chunk(scope, val)
+                    } else {
+                        val
+                    };
+                    if !for_c {
+                        if let Some(c) = for_ctrl {
+                            deliver_byob_or_enqueue(scope, c, val);
+                        }
+                    }
+                    if !oth_c {
+                        if let Some(c) = oth_ctrl {
+                            v8::tc_scope!(let tc, scope);
+                            let _ = call_method(tc, c, "enqueue", &[cloned_other]);
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
+                        }
+                    }
                 } else {
-                    val
-                };
-                if !canceled1 {
-                    if let Some(c) = c1 {
-                        let _ = call_method(scope, c, "enqueue", &[val]);
+                    let val2 = if !canceled1 && !canceled2 && (val.is_uint8_array() || is_byte) {
+                        clone_uint8_chunk(scope, val)
+                    } else {
+                        val
+                    };
+                    if !canceled1 {
+                        if let Some(c) = c1 {
+                            v8::tc_scope!(let tc, scope);
+                            let _ = call_method(tc, c, "enqueue", &[val]);
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
+                        }
+                    }
+                    if !canceled2 {
+                        if let Some(c) = c2 {
+                            v8::tc_scope!(let tc, scope);
+                            let _ = call_method(tc, c, "enqueue", &[val2]);
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
+                        }
                     }
                 }
-                if !canceled2 {
-                    if let Some(c) = c2 {
-                        let _ = call_method(scope, c, "enqueue", &[val2]);
-                    }
+                if ts
+                    .get_index(scope, 18)
+                    .is_some_and(|v| v.boolean_value(scope))
+                {
+                    ts.set_index(scope, 18, fv.into());
+                    let derr = ts
+                        .get_index(scope, 17)
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    tee_error_branches(scope, ts, derr);
+                    return None;
                 }
                 if was_read_again && (!canceled1 || !canceled2) {
                     let slot = ts
                         .get_index(scope, 13)
                         .and_then(|v| v.int32_value(scope))
                         .unwrap_or(-1);
-                    let still_demanded = [10u32, 11u32].into_iter().any(|bi| {
+                    let demand_for = |sc: &mut v8::PinScope<'_, '_>, bi: u32| -> bool {
                         let c_flag = if bi == 10 { canceled1 } else { canceled2 };
                         !c_flag
                             && ts
-                                .get_index(scope, bi)
+                                .get_index(sc, bi)
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                .and_then(|rs| super::streams_d1k::rs_rec(scope, global, slot, rs))
-                                .and_then(|r| r.get_index(scope, 6))
-                                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                                .is_some_and(|p| p.length() > 0)
-                    });
-                    if still_demanded {
-                        let _ = tee_pull_step(scope, global, ts);
+                                .and_then(|rs| super::streams_d1k::rs_rec(sc, global, slot, rs))
+                                .is_some_and(|r| {
+                                    let p_def = r
+                                        .get_index(sc, 6)
+                                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                                        .is_some_and(|p| p.length() > 0);
+                                    let p_byob = r
+                                        .get_index(sc, 21)
+                                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                                        .is_some_and(|p| p.length() > 0);
+                                    p_def || p_byob
+                                })
+                    };
+                    let d1 = demand_for(scope, 10);
+                    let d2 = demand_for(scope, 11);
+                    if was_read_again_b2 && d2 {
+                        let _ = tee_pull_step(scope, global, ts, true);
+                    } else if d1 {
+                        let _ = tee_pull_step(scope, global, ts, false);
+                    } else if d2 {
+                        let _ = tee_pull_step(scope, global, ts, true);
                     }
                 }
             }
             None
         }
         17 => {
+            let from_closed = ctx
+                .get_index(scope, 2)
+                .is_some_and(|v| v.boolean_value(scope));
+            if from_closed {
+                let want_gen = ctx
+                    .get_index(scope, 3)
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                let cur_gen = ts
+                    .get_index(scope, 22)
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                if want_gen != cur_gen {
+                    return None;
+                }
+            }
+            let reading = ts
+                .get_index(scope, 3)
+                .is_some_and(|v| v.boolean_value(scope));
+            let err = args.get(0);
+            if from_closed && reading {
+                ts.set_index(scope, 17, err);
+                ts.set_index(scope, 18, v8::Boolean::new(scope, true).into());
+                return None;
+            }
             let fv = v8::Boolean::new(scope, false);
             ts.set_index(scope, 3, fv.into());
             ts.set_index(scope, 4, fv.into());
-            let err = args.get(0);
-            for i in [1u32, 2u32] {
-                if let Some(c) = ts
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let _ = call_method(scope, c, "error", &[err]);
-                }
-            }
+            ts.set_index(scope, 18, fv.into());
+            tee_error_branches(scope, ts, err);
             None
         }
         19 => {
@@ -805,24 +1099,51 @@ fn ws_writer_rec_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Priv
 
 pub(crate) fn ws_init_writer(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     rec: Local<'_, v8::Array>,
     w: Local<'_, v8::Object>,
 ) {
     let tv = v8::Boolean::new(scope, true);
     rec.set_index(scope, 1, tv.into());
     rec.set_index(scope, 14, w.into());
-    if let Some(cbox) = mk_promise_box(scope, global) {
-        if super::streams_ts_d1k::ws_has_error(scope, rec) {
-            let err = rec
-                .get_index(scope, 4)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            settle_box_err(scope, cbox, err, true);
-        } else if rec
-            .get_index(scope, 11)
-            .is_some_and(|v| v.boolean_value(scope))
-        {
-            settle_box_ok(scope, cbox, None);
+    let st = super::streams_ts_d1k::ws_state(scope, rec);
+    let close_req = rec
+        .get_index(scope, 15)
+        .is_some_and(|v| v.boolean_value(scope));
+    let bp = rec
+        .get_index(scope, 10)
+        .is_some_and(|v| v.boolean_value(scope));
+    if let Some(rbox) = super::streams_ts_d1k::mk_resolver_box(scope) {
+        match st {
+            super::streams_ts_d1k::WS_WRITABLE => {
+                if close_req || !bp {
+                    super::streams_ts_d1k::settle_any_box_ok(scope, rbox, None);
+                }
+            }
+            super::streams_ts_d1k::WS_CLOSED => {
+                super::streams_ts_d1k::settle_any_box_ok(scope, rbox, None);
+            }
+            _ => {
+                let err = rec
+                    .get_index(scope, 4)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                super::streams_ts_d1k::settle_any_box_err(scope, rbox, err, true);
+            }
+        }
+        rec.set_index(scope, 9, rbox.into());
+    }
+    if let Some(cbox) = super::streams_ts_d1k::mk_resolver_box(scope) {
+        match st {
+            super::streams_ts_d1k::WS_ERRORED => {
+                let err = rec
+                    .get_index(scope, 4)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                super::streams_ts_d1k::settle_any_box_err(scope, cbox, err, true);
+            }
+            super::streams_ts_d1k::WS_CLOSED => {
+                super::streams_ts_d1k::settle_any_box_ok(scope, cbox, None);
+            }
+            _ => {}
         }
         rec.set_index(scope, 13, cbox.into());
     }
@@ -948,4 +1269,104 @@ pub(crate) fn install_ws_writer<'s>(
     seal_ctor_proto(scope, global, ctor.into());
     super::blob_form_d1e::set_prop(scope, global, "WritableStreamDefaultWriter", ctor.into());
     let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
+}
+
+pub(crate) fn view_element_size_and_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    view_val: Local<'s, v8::Value>,
+) -> (usize, Option<Local<'s, v8::Function>>) {
+    if view_val.is_data_view() {
+        let ctor = get_prop(scope, global, "DataView")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+        return (1, ctor);
+    }
+    let elem_sz = Local::<v8::Object>::try_from(view_val)
+        .ok()
+        .and_then(|o| get_prop(scope, o, "BYTES_PER_ELEMENT"))
+        .and_then(|v| v.uint32_value(scope))
+        .map(|n| n as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or(1);
+    let ctor_name = if view_val.is_uint8_array() {
+        "Uint8Array"
+    } else if view_val.is_int8_array() {
+        "Int8Array"
+    } else if view_val.is_uint8_clamped_array() {
+        "Uint8ClampedArray"
+    } else if view_val.is_int16_array() {
+        "Int16Array"
+    } else if view_val.is_uint16_array() {
+        "Uint16Array"
+    } else if view_val.is_int32_array() {
+        "Int32Array"
+    } else if view_val.is_uint32_array() {
+        "Uint32Array"
+    } else if view_val.is_float32_array() {
+        "Float32Array"
+    } else if view_val.is_float64_array() {
+        "Float64Array"
+    } else if view_val.is_big_int64_array() {
+        "BigInt64Array"
+    } else if view_val.is_big_uint64_array() {
+        "BigUint64Array"
+    } else if view_val.is_float16_array() {
+        "Float16Array"
+    } else {
+        "Uint8Array"
+    };
+    let ctor =
+        get_prop(scope, global, ctor_name).and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    (elem_sz, ctor)
+}
+
+pub(crate) fn construct_view<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ctor_opt: Option<Local<'_, v8::Function>>,
+    ab: Local<'_, v8::ArrayBuffer>,
+    byte_offset: usize,
+    byte_length: usize,
+    elem_size: usize,
+) -> Option<Local<'s, v8::Value>> {
+    if let Some(ctor) = ctor_opt {
+        let is_dv =
+            get_prop(scope, global, "DataView").is_some_and(|dv| dv.strict_equals(ctor.into()));
+        let off_v = v8::Number::new(scope, byte_offset as f64);
+        let len_arg = if is_dv {
+            byte_length
+        } else {
+            byte_length / elem_size.max(1)
+        };
+        let len_v = v8::Number::new(scope, len_arg as f64);
+        if let Some(inst) = ctor.new_instance(scope, &[ab.into(), off_v.into(), len_v.into()]) {
+            return Some(inst.into());
+        }
+    }
+    v8::Uint8Array::new(scope, ab, byte_offset, byte_length).map(Into::into)
+}
+
+pub(crate) fn transfer_array_buffer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ab: Local<'s, v8::ArrayBuffer>,
+) -> Result<Local<'s, v8::ArrayBuffer>, Local<'s, v8::Value>> {
+    if ab.was_detached() {
+        let msg = v8_str(scope, "Cannot perform transfer on a detached ArrayBuffer");
+        return Err(v8::Exception::type_error(scope, msg));
+    }
+    v8::tc_scope!(let tc, scope);
+    let transferred = super::blob_form_d1e::call_method(tc, ab.into(), "transfer", &[])
+        .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok());
+    if tc.has_caught() {
+        let ex = tc.exception().unwrap_or_else(|| {
+            let m = v8_str(tc, "ArrayBuffer is not detachable");
+            v8::Exception::type_error(tc, m)
+        });
+        tc.reset();
+        return Err(ex);
+    }
+    transferred.ok_or_else(|| {
+        let msg = v8_str(tc, "ArrayBuffer is not detachable");
+        v8::Exception::type_error(tc, msg)
+    })
 }

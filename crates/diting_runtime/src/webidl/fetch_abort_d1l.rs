@@ -314,6 +314,18 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
         }
         // 2: opCall resolved(raw), 3: opCall rejected(e)
         2 | 3 => {
+            if let Some(ka) = ctx
+                .get_index(scope, 4)
+                .and_then(|v| v.number_value(scope))
+                .filter(|&n| n > 0.0)
+            {
+                let cur = get_prop(scope, global, "__diting_keepaliveBytes")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0);
+                let next_v = v8::Number::new(scope, (cur - ka).max(0.0));
+                install_hidden_val(scope, global, "__diting_keepaliveBytes", next_v.into());
+                set_prop(scope, global, "__diting_keepaliveBytes", next_v.into());
+            }
             if let (Some(fk), Some(cb)) = (
                 ctx.get_index(scope, 1),
                 ctx.get_index(scope, 2)
@@ -432,37 +444,85 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             let is_head = ctx
                 .get_index(scope, 10)
                 .is_some_and(|v| v.boolean_value(scope));
-            let resp_body =
-                if is_head || matches!(status, 101 | 204 | 205 | 304) || is_null_filtered {
-                    if has_stream_id {
-                        let _ = call_global(
-                            scope,
-                            global,
-                            "__recordFetchTiming",
-                            &[t0, uv, init_v, parsed.into()],
-                        );
+            let resp_body = if is_head
+                || matches!(status, 101 | 204 | 205 | 304)
+                || is_null_filtered
+            {
+                if let Some(sid) = get_prop(scope, parsed, "streamId").filter(|v| v.is_number()) {
+                    let _ = call_global(
+                        scope,
+                        global,
+                        "__recordFetchTiming",
+                        &[t0, uv, init_v, parsed.into()],
+                    );
+                    // For opaque/null-filtered streaming fetches (e.g. `no-cors` with
+                    // AbortSignal), hook signal abort onto `__DITING_STREAM_ABORT` so
+                    // aborting after receiving headers still closes the wire connection.
+                    if let (Some(sig_obj), Some(ops_v)) = (
+                        sig.and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                        ctx.get_index(scope, 9),
+                    ) {
+                        let ab_ctx = v8::Array::new(scope, 3);
+                        ab_ctx.set_index(scope, 0, v8::Integer::new(scope, 9).into());
+                        ab_ctx.set_index(scope, 1, ops_v);
+                        ab_ctx.set_index(scope, 2, sid);
+                        let on_ab = mk_fn(scope, cb_fetch_step, "", 0, ab_ctx.into());
+                        if get_prop(scope, sig_obj, "aborted")
+                            .is_some_and(|v| v.boolean_value(scope))
+                        {
+                            let _ = on_ab.call(scope, v8::undefined(scope).into(), &[]);
+                        } else {
+                            let ev_k = v8_str(scope, "abort");
+                            let opts = v8::Object::new(scope);
+                            let tv = v8::Boolean::new(scope, true);
+                            set_prop(scope, opts, "once", tv.into());
+                            let _ = call_method(
+                                scope,
+                                sig_obj,
+                                "addEventListener",
+                                &[ev_k.into(), on_ab.into(), opts.into()],
+                            );
+                        }
                     }
-                    v8::null(scope).into()
-                } else if let Some(sid) =
-                    get_prop(scope, parsed, "streamId").filter(|v| v.is_number())
-                {
-                    let ops_v = ctx.get_index(scope, 9);
-                    let rt_meta = v8::Object::new(scope);
-                    set_prop(scope, rt_meta, "t0", t0);
-                    set_prop(scope, rt_meta, "url", uv);
-                    set_prop(scope, rt_meta, "init", init_v);
-                    set_prop(scope, rt_meta, "parsed", parsed.into());
-                    make_streaming_fetch_body(scope, global, ops_v, sid, sig, Some(rt_meta.into()))
-                } else if let Some(b64) =
-                    get_prop(scope, parsed, "bodyBase64").filter(|v| v.boolean_value(scope))
-                {
-                    call_global(scope, global, "_base64ToUint8Array", &[b64])
-                        .unwrap_or_else(|| v8_str(scope, "").into())
+                }
+                v8::null(scope).into()
+            } else if let Some(sid) = get_prop(scope, parsed, "streamId").filter(|v| v.is_number())
+            {
+                let ops_v = ctx.get_index(scope, 9);
+                let rt_meta = v8::Object::new(scope);
+                set_prop(scope, rt_meta, "t0", t0);
+                set_prop(scope, rt_meta, "url", uv);
+                set_prop(scope, rt_meta, "init", init_v);
+                set_prop(scope, rt_meta, "parsed", parsed.into());
+                make_streaming_fetch_body(scope, global, ops_v, sid, sig, Some(rt_meta.into()))
+            } else if let Some(dec_err) =
+                get_prop(scope, parsed, "bodyDecodeError").filter(|v| v.is_string())
+            {
+                let rs_ctor = get_prop(scope, global, "ReadableStream")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
+                if let Some(rc) = rs_ctor {
+                    let d_ctx = v8::Array::new(scope, 2);
+                    d_ctx.set_index(scope, 0, v8::Integer::new(scope, 10).into());
+                    d_ctx.set_index(scope, 1, dec_err);
+                    let pull_fn = mk_fn(scope, cb_fetch_step, "pull", 1, d_ctx.into());
+                    let src = v8::Object::new(scope);
+                    set_prop(scope, src, "pull", pull_fn.into());
+                    rc.new_instance(scope, &[src.into()])
+                        .map(Into::into)
+                        .unwrap_or_else(|| v8::null(scope).into())
                 } else {
-                    get_prop(scope, parsed, "body")
-                        .filter(|v| v.boolean_value(scope))
-                        .unwrap_or_else(|| v8_str(scope, "").into())
-                };
+                    v8::null(scope).into()
+                }
+            } else if let Some(b64) =
+                get_prop(scope, parsed, "bodyBase64").filter(|v| v.boolean_value(scope))
+            {
+                call_global(scope, global, "_base64ToUint8Array", &[b64])
+                    .unwrap_or_else(|| v8_str(scope, "").into())
+            } else {
+                get_prop(scope, parsed, "body")
+                    .filter(|v| v.boolean_value(scope))
+                    .unwrap_or_else(|| v8_str(scope, "").into())
+            };
             let sresp = v8_str(scope, "resp");
             let _ = call_global(scope, global, "_fetchStage", &[sresp.into(), fk]);
 
@@ -597,6 +657,68 @@ pub(super) unsafe extern "C" fn cb_fetch_step(info: *const FunctionCallbackInfo)
             ) {
                 let inc = ctx.get_index(scope, 3);
                 call_with_incumbent(scope, global, cb, val, inc);
+            }
+        }
+        // 8: abort listener cancelling an in-flight ReadableStream upload body
+        8 => {
+            if let (Some(stream), Some(sig)) = (
+                ctx.get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                ctx.get_index(scope, 2)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            ) {
+                let reason =
+                    get_prop(scope, sig, "reason").unwrap_or_else(|| v8::undefined(scope).into());
+                if let Some(rec) = super::streams_d1k::rs_rec_priv(scope, stream) {
+                    let _ = super::streams_d1k::rs_cancel_impl(scope, global, rec, reason);
+                } else {
+                    let _ = call_method(scope, stream, "cancel", &[reason]);
+                }
+            }
+        }
+        // 9: abort listener closing an opaque/null-filtered live fetch stream
+        9 => {
+            if let (Some(ops), Some(sid_v)) = (
+                ctx.get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+                ctx.get_index(scope, 2),
+            ) {
+                let sid_str = sid_v.to_rust_string_lossy(scope);
+                let sid_s = v8_str(scope, &sid_str);
+                let act = v8_str(scope, "__DITING_STREAM_ABORT");
+                let empty_obj = v8_str(scope, "{}");
+                let empty = v8_str(scope, "");
+                if let Some(p) = call_method(
+                    scope,
+                    ops,
+                    "op_fetch_url",
+                    &[
+                        sid_s.into(),
+                        act.into(),
+                        empty_obj.into(),
+                        empty.into(),
+                        empty.into(),
+                        empty.into(),
+                        empty.into(),
+                        empty.into(),
+                    ],
+                ) {
+                    if let Ok(pr) = Local::<v8::Promise>::try_from(p) {
+                        pr.mark_as_handled();
+                    }
+                }
+            }
+        }
+        // 10: lazy pull() callback for responses with invalid Content-Encoding
+        10 => {
+            if let Ok(ctrl) = Local::<v8::Object>::try_from(args.get(0)) {
+                let msg = ctx
+                    .get_index(scope, 1)
+                    .filter(|v| v.is_string())
+                    .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                    .unwrap_or_else(|| v8_str(scope, "Content-Encoding decode error"));
+                let err = v8::Exception::type_error(scope, msg);
+                let _ = call_method(scope, ctrl, "error", &[err]);
             }
         }
         _ => {}

@@ -51,6 +51,40 @@ fn fetch_ops<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
+fn lookup_shared_worker_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    wid: &str,
+) -> Option<String> {
+    let map = get_prop(scope, global, "__sharedWorkerInstances")
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
+    let arr = map.as_array(scope);
+    let mut i = 1u32;
+    while i < arr.length() {
+        if let Some(inst) = arr
+            .get_index(scope, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let matches_wid = get_prop(scope, inst, "wid")
+                .filter(|v| v.is_string())
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == wid);
+            if matches_wid {
+                if let Some(url_s) = get_prop(scope, inst, "shim")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|sh| get_prop(scope, sh, "_url"))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(url_s);
+                }
+            }
+        }
+        i += 2;
+    }
+    None
+}
+
 fn p_reject<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -171,6 +205,7 @@ pub(super) fn continue_network_fetch<'s>(
         .filter(|v| !v.is_null_or_undefined());
     let mut body_str = String::new();
     let mut body_is_b64 = false;
+    let mut body_byte_len: usize = 0;
 
     if let Some(bv) = raw_body {
         let is_fd = get_prop(scope, global, "FormData")
@@ -190,6 +225,7 @@ pub(super) fn continue_network_fetch<'s>(
             let base_boundary = make_boundary(scope, global);
             let (raw, boundary) =
                 super::fetch_helpers_d1j::serialize_formdata_multipart(scope, bv, &base_boundary);
+            body_byte_len = raw.len();
             body_str = encode_base64(&raw);
             body_is_b64 = true;
             if !has_header_ci(scope, hdr_obj, "content-type") {
@@ -201,6 +237,7 @@ pub(super) fn continue_network_fetch<'s>(
                 body_str = call_method(scope, uo, "toString", &[])
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
+                body_byte_len = body_str.len();
             }
             if !has_header_ci(scope, hdr_obj, "content-type") {
                 let ct = v8_str(scope, "application/x-www-form-urlencoded;charset=UTF-8");
@@ -220,21 +257,49 @@ pub(super) fn continue_network_fetch<'s>(
                 if let Some(bb) =
                     get_prop(scope, bo, "_bytes").map(|v| read_bytes_from_val(scope, v))
                 {
+                    body_byte_len = bb.len();
                     body_str = encode_base64(&bb);
                 }
             }
             body_is_b64 = true;
         } else if bv.is_array_buffer() || bv.is_array_buffer_view() {
             let bytes = read_bytes_from_val(scope, bv);
+            body_byte_len = bytes.len();
             body_str = encode_base64(&bytes);
             body_is_b64 = true;
         } else {
             body_str = bv.to_rust_string_lossy(scope);
+            body_byte_len = body_str.len();
             if !has_header_ci(scope, hdr_obj, "content-type") {
                 let ct = v8_str(scope, "text/plain;charset=UTF-8");
                 set_prop(scope, hdr_obj, "content-type", ct.into());
             }
         }
+    }
+
+    // Fetch §4.3 step 6: rolling 64 KiB in-flight keepalive body quota.
+    let is_keepalive = get_prop(scope, init, "keepalive").is_some_and(|v| v.boolean_value(scope))
+        || req_obj
+            .and_then(|r| get_prop(scope, r, "keepalive"))
+            .is_some_and(|v| v.boolean_value(scope));
+    let mut keepalive_charge: usize = 0;
+    if is_keepalive {
+        const KEEPALIVE_QUOTA_BYTES: usize = 65_536;
+        let cur = get_prop(scope, global, "__diting_keepaliveBytes")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0)
+            .max(0.0) as usize;
+        if cur.saturating_add(body_byte_len) > KEEPALIVE_QUOTA_BYTES {
+            return p_reject_type_err(
+                scope,
+                global,
+                "Failed to fetch: Keepalive request body exceeds 64 KiB quota.",
+            );
+        }
+        keepalive_charge = body_byte_len;
+        let next_v = v8::Number::new(scope, (cur + keepalive_charge) as f64);
+        install_hidden_val(scope, global, "__diting_keepaliveBytes", next_v.into());
+        set_prop(scope, global, "__diting_keepaliveBytes", next_v.into());
     }
 
     if body_is_b64 && !body_str.is_empty() {
@@ -265,6 +330,10 @@ pub(super) fn continue_network_fetch<'s>(
     if super::v8_util::get_priv_bool(scope, init, super::v8_util::PRIV_FETCH_FORCE_PREFLIGHT) {
         let one = v8_str(scope, "1");
         set_prop(scope, hdr_obj, "__diting_force_preflight", one.into());
+    }
+    if super::v8_util::get_priv_bool(scope, init, "diting:fetch_stream_upload") {
+        let one = v8_str(scope, "1");
+        set_prop(scope, hdr_obj, "__diting_stream_upload", one.into());
     }
     let hdrs_json =
         v8::json::stringify(scope, hdr_obj.into()).unwrap_or_else(|| v8_str(scope, "{}"));
@@ -444,7 +513,8 @@ pub(super) fn continue_network_fetch<'s>(
         && fetch_redirect != "manual"
     {
         "stream_sig"
-    } else if rt_init != "xmlhttprequest"
+    } else if !is_keepalive
+        && rt_init != "xmlhttprequest"
         && rt_init != "beacon"
         && fetch_integrity.trim().is_empty()
         && fetch_redirect != "manual"
@@ -503,20 +573,23 @@ pub(super) fn continue_network_fetch<'s>(
     );
     let _ = call_global(scope, global, "__armFetchProbeHeartbeat", &[]);
 
-    let ok_ctx = v8::Array::new(scope, 4);
+    let ka_v: Local<v8::Value> = v8::Number::new(scope, keepalive_charge as f64).into();
+    let ok_ctx = v8::Array::new(scope, 5);
     let k2 = v8::Integer::new(scope, 2);
     ok_ctx.set_index(scope, 0, k2.into());
     ok_ctx.set_index(scope, 1, fk_v.into());
     ok_ctx.set_index(scope, 2, res_outer);
     ok_ctx.set_index(scope, 3, inc_val);
+    ok_ctx.set_index(scope, 4, ka_v);
     let op_ok = mk_fn(scope, cb_fetch_step, "", 1, ok_ctx.into());
 
-    let er_ctx = v8::Array::new(scope, 4);
+    let er_ctx = v8::Array::new(scope, 5);
     let k3 = v8::Integer::new(scope, 3);
     er_ctx.set_index(scope, 0, k3.into());
     er_ctx.set_index(scope, 1, fk_v.into());
     er_ctx.set_index(scope, 2, rej_outer);
     er_ctx.set_index(scope, 3, inc_val);
+    er_ctx.set_index(scope, 4, ka_v);
     let op_er = mk_fn(scope, cb_fetch_step, "", 1, er_ctx.into());
     if let (Ok(pr), Ok(f1), Ok(f2)) = (
         Local::<v8::Promise>::try_from(Local::<v8::Value>::from(op_call)),
@@ -539,7 +612,14 @@ pub(super) fn continue_network_fetch<'s>(
     let init_url_v = super::v8_util::get_priv_val(scope, init, "diting:fetch_initiator_url")
         .filter(|v| v.is_string())
         .unwrap_or_else(|| {
-            let s = super::perf_rt_d2::capture_initiator_url(scope, global);
+            let sw_u =
+                super::v8_util::get_priv_val(scope, init, super::v8_util::PRIV_FETCH_WORKER_WID)
+                    .filter(|v| v.is_string())
+                    .and_then(|v| {
+                        let w = v.to_rust_string_lossy(scope);
+                        lookup_shared_worker_url(scope, global, &w)
+                    });
+            let s = sw_u.unwrap_or_else(|| super::perf_rt_d2::capture_initiator_url(scope, global));
             v8_str(scope, &s).into()
         });
     let res_ctx = v8::Array::new(scope, 12);
@@ -622,8 +702,6 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         reject_type_err(scope, global, &mut rv, "Illegal invocation");
         return;
     }
-    let captured_init_url = super::perf_rt_d2::capture_initiator_url(scope, global);
-    let captured_init_url_v: Local<v8::Value> = v8_str(scope, &captured_init_url).into();
     if args.length() < 1 {
         reject_type_err(
             scope,
@@ -644,6 +722,18 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
         return;
     }
     let orig_init = Local::<v8::Object>::try_from(args.get(1)).ok();
+    let sw_init_url = orig_init
+        .and_then(|io| {
+            super::v8_util::get_priv_val(scope, io, super::v8_util::PRIV_FETCH_WORKER_WID)
+        })
+        .filter(|v| v.is_string())
+        .and_then(|v| {
+            let w = v.to_rust_string_lossy(scope);
+            lookup_shared_worker_url(scope, global, &w)
+        });
+    let captured_init_url =
+        sw_init_url.unwrap_or_else(|| super::perf_rt_d2::capture_initiator_url(scope, global));
+    let captured_init_url_v: Local<v8::Value> = v8_str(scope, &captured_init_url).into();
     let rt_init = get_prop(scope, global, "_initiatorHint")
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
@@ -978,11 +1068,39 @@ unsafe extern "C" fn cb_fetch_entry(info: *const FunctionCallbackInfo) {
 
     // Drain validated Request body asynchronously when body was supplied
     if needs_req_take {
+        // If this is a ReadableStream upload with an AbortSignal, cancel the
+        // stream immediately if the signal aborts while draining.
+        if let (Some(sig_obj), Some(up_stream)) = (
+            signal.and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            super::v8_util::get_priv_val(scope, init, "diting:fetch_upload_stream")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+        ) {
+            let c_ab = v8::Array::new(scope, 3);
+            c_ab.set_index(scope, 0, v8::Integer::new(scope, 8).into());
+            c_ab.set_index(scope, 1, up_stream.into());
+            c_ab.set_index(scope, 2, sig_obj.into());
+            let on_ab = mk_fn(scope, cb_fetch_step, "", 0, c_ab.into());
+            let ev_k = v8_str(scope, "abort");
+            let opts = v8::Object::new(scope);
+            let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+            set_prop(scope, opts, "once", tv);
+            let _ = call_method(
+                scope,
+                sig_obj,
+                "addEventListener",
+                &[ev_k.into(), on_ab.into(), opts.into()],
+            );
+        }
         if let Some(take_p) = call_global(scope, global, "__diting_reqTake", &[input]) {
+            let take_raced = if let Some(sig) = signal.filter(|v| v.boolean_value(scope)) {
+                call_global(scope, global, "_raceAbortSignal", &[sig, take_p]).unwrap_or(take_p)
+            } else {
+                take_p
+            };
             if let Some(pctor) = get_prop(scope, global, "Promise")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                if let Some(pr) = call_method(scope, pctor, "resolve", &[take_p])
+                if let Some(pr) = call_method(scope, pctor, "resolve", &[take_raced])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
                     let c = v8::Array::new(scope, 9);

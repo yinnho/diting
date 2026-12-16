@@ -1091,8 +1091,12 @@ unsafe extern "C" fn cb_ws_ctor(info: *const FunctionCallbackInfo) {
         p2,
     );
 
-    let pjson_s =
-        super::ws_stream_d2::encode_ws_open_payload(&list, target_addr_space.as_deref(), false);
+    let pjson_s = super::ws_stream_d2::encode_ws_open_payload(
+        &list,
+        target_addr_space.as_deref(),
+        false,
+        false,
+    );
     let pjson: Local<v8::Value> = v8_str(scope, &pjson_s).into();
 
     if let Some(pctor) =

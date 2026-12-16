@@ -342,6 +342,12 @@ pub(crate) fn capture_initiator_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> String {
+    if !super::perf_entries_d1n::is_window_global(scope, global) {
+        let (_, page_href) = page_origin_and_href(scope, global);
+        if !page_href.is_empty() && page_href != "about:blank" {
+            return page_href;
+        }
+    }
     if let Some(st) = v8::StackTrace::current_stack_trace(scope, 32) {
         let count = st.get_frame_count();
         if count > 0 {
@@ -494,11 +500,18 @@ fn data_url_content_type(url_s: &str) -> String {
 }
 
 fn normalize_content_encoding(raw: &str) -> String {
-    let t = raw.trim().to_ascii_lowercase();
-    if t.is_empty() || t == "identity" {
-        String::new()
-    } else {
-        t
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains(',') {
+        return "multiple".to_string();
+    }
+    let t = trimmed.to_ascii_lowercase();
+    match t.as_str() {
+        "br" | "dcb" | "dcz" | "deflate" | "gzip" | "zstd" => t,
+        "x-gzip" => "gzip".to_string(),
+        _ => "@unknown".to_string(),
     }
 }
 
@@ -681,6 +694,34 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
         }
     }
 
+    if raw_status == 0 && !is_data_or_blob {
+        tao_passed = false;
+    }
+
+    let cors_exposed = if is_opaque || (raw_status == 0 && !is_data_or_blob) {
+        false
+    } else if let Some(b) = parsed
+        .and_then(|p| get_prop(scope, p, "corsExposed"))
+        .filter(|v| v.is_boolean())
+    {
+        b.boolean_value(scope)
+    } else if is_data_or_blob {
+        true
+    } else {
+        let same_origin =
+            !url_origin.is_empty() && url_origin != "null" && url_origin == page_origin;
+        let cors_tainted = parsed
+            .and_then(|p| get_prop(scope, p, "corsTainted"))
+            .is_some_and(|v| v.boolean_value(scope));
+        if same_origin && !cors_tainted {
+            true
+        } else {
+            headers
+                .and_then(|h| get_header_ci(scope, h, "access-control-allow-origin"))
+                .is_some_and(|v| !v.trim().is_empty())
+        }
+    };
+
     // Exact decoded byte count (NEVER UTF-16 code units!).
     let mut decoded_size = 0usize;
     if let Some(p) = parsed {
@@ -725,7 +766,35 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
         })
         .unwrap_or(decoded_size);
 
-    let exposed_status = if is_opaque { 0 } else { raw_status };
+    let exposed_status = if !cors_exposed { 0 } else { raw_status };
+    let exposed_encoded = if cors_exposed { encoded_size } else { 0 };
+    let exposed_decoded = if cors_exposed { decoded_size } else { 0 };
+    let exposed_ct = if !cors_exposed {
+        String::new()
+    } else if scheme == "data" {
+        headers
+            .and_then(|h| get_header_ci(scope, h, "content-type"))
+            .map(|s| minimize_content_type(&s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| data_url_content_type(&url_s))
+    } else {
+        parsed
+            .and_then(|p| get_prop(scope, p, "contentType"))
+            .filter(|v| v.is_string())
+            .map(|v| minimize_content_type(&v.to_rust_string_lossy(scope)))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                headers
+                    .and_then(|h| get_header_ci(scope, h, "content-type"))
+                    .map(|s| minimize_content_type(&s))
+            })
+            .unwrap_or_default()
+    };
+    let exposed_ce = if cors_exposed {
+        content_encoding
+    } else {
+        String::new()
+    };
 
     let o = v8::Object::new(scope);
     let nv = v8_str(scope, &url_s);
@@ -740,6 +809,15 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
     set_prop(scope, o, "initiatorType", iv.into());
     set_prop(scope, o, "responseStatus", rsv.into());
     set_prop(scope, o, "responseEnd", rev.into());
+
+    let ev_sz = v8::Number::new(scope, exposed_encoded as f64);
+    let dv_sz = v8::Number::new(scope, exposed_decoded as f64);
+    let ctv = v8_str(scope, &exposed_ct);
+    let cev = v8_str(scope, &exposed_ce);
+    set_prop(scope, o, "encodedBodySize", ev_sz.into());
+    set_prop(scope, o, "decodedBodySize", dv_sz.into());
+    set_prop(scope, o, "contentType", ctv.into());
+    set_prop(scope, o, "contentEncoding", cev.into());
 
     let init_url_s = opts
         .and_then(|op| get_prop(scope, op, "initiatorUrl"))
@@ -775,32 +853,41 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
             "finalResponseHeadersStart",
             "firstInterimResponseStart",
             "transferSize",
-            "encodedBodySize",
-            "decodedBodySize",
         ] {
             set_prop(scope, o, k, z.into());
         }
-        for k in [
-            "nextHopProtocol",
-            "contentEncoding",
-            "contentType",
-            "deliveryType",
-        ] {
+        for k in ["nextHopProtocol", "deliveryType"] {
             set_prop(scope, o, k, emp.into());
         }
         let empty_st = v8::Array::new(scope, 0);
         set_prop(scope, o, "serverTiming", empty_st.into());
     } else {
         let (redir_start, redir_end, fetch_start) = if has_redirects {
-            let rs = parsed
-                .and_then(|p| get_prop(scope, p, "redirectStart"))
+            let rs_off = parsed
+                .and_then(|p| get_prop(scope, p, "redirectStartMs"))
                 .and_then(|v| v.number_value(scope))
-                .filter(|n| n.is_finite() && *n >= t0)
+                .filter(|n| n.is_finite() && *n >= 0.0);
+            let re_off = parsed
+                .and_then(|p| get_prop(scope, p, "redirectEndMs"))
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite() && *n > 0.0);
+            let rs = rs_off
+                .map(|off| (t0 + off).min(end_t))
+                .or_else(|| {
+                    parsed
+                        .and_then(|p| get_prop(scope, p, "redirectStart"))
+                        .and_then(|v| v.number_value(scope))
+                        .filter(|n| n.is_finite() && *n >= t0)
+                })
                 .unwrap_or(t0);
-            let re = parsed
-                .and_then(|p| get_prop(scope, p, "redirectEnd"))
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| n.is_finite() && *n >= rs)
+            let re = re_off
+                .map(|off| (t0 + off).clamp(rs, end_t))
+                .or_else(|| {
+                    parsed
+                        .and_then(|p| get_prop(scope, p, "redirectEnd"))
+                        .and_then(|v| v.number_value(scope))
+                        .filter(|n| n.is_finite() && *n >= rs)
+                })
                 .unwrap_or(rs);
             (rs, re, re)
         } else {
@@ -821,11 +908,18 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
         set_prop(scope, o, "secureConnectionStart", sec_v.into());
         set_prop(scope, o, "requestStart", fs_v.into());
         let resp_start = parsed
-            .and_then(|p| get_prop(scope, p, "responseStart"))
+            .and_then(|p| get_prop(scope, p, "responseStartMs"))
             .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite() && *n >= fetch_start)
-            .unwrap_or(fetch_start)
-            .min(end_t);
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|off| (t0 + off).clamp(fetch_start, end_t))
+            .or_else(|| {
+                parsed
+                    .and_then(|p| get_prop(scope, p, "responseStart"))
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|n| n.is_finite() && *n >= fetch_start)
+                    .map(|n| n.min(end_t))
+            })
+            .unwrap_or(fetch_start);
         let rsp_v = v8::Number::new(scope, resp_start);
         set_prop(scope, o, "responseStart", rsp_v.into());
         set_prop(scope, o, "finalResponseHeadersStart", rsp_v.into());
@@ -843,14 +937,10 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
             revalidated_304,
             &scheme,
             raw_status,
-            encoded_size,
+            exposed_encoded,
         );
         let xv = v8::Number::new(scope, xfer as f64);
-        let ev = v8::Number::new(scope, encoded_size as f64);
-        let dv = v8::Number::new(scope, decoded_size as f64);
         set_prop(scope, o, "transferSize", xv.into());
-        set_prop(scope, o, "encodedBodySize", ev.into());
-        set_prop(scope, o, "decodedBodySize", dv.into());
 
         let proto = if is_data_or_blob || raw_status == 0 {
             String::new()
@@ -882,38 +972,6 @@ unsafe extern "C" fn cb_record_fetch_timing_ex(info: *const FunctionCallbackInfo
             });
         let dlv = v8_str(scope, &delivery);
         set_prop(scope, o, "deliveryType", dlv.into());
-
-        let ct_str = if is_opaque {
-            String::new()
-        } else if scheme == "data" {
-            headers
-                .and_then(|h| get_header_ci(scope, h, "content-type"))
-                .map(|s| minimize_content_type(&s))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| data_url_content_type(&url_s))
-        } else {
-            parsed
-                .and_then(|p| get_prop(scope, p, "contentType"))
-                .filter(|v| v.is_string())
-                .map(|v| minimize_content_type(&v.to_rust_string_lossy(scope)))
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    headers
-                        .and_then(|h| get_header_ci(scope, h, "content-type"))
-                        .map(|s| minimize_content_type(&s))
-                })
-                .unwrap_or_default()
-        };
-        let ctv = v8_str(scope, &ct_str);
-        set_prop(scope, o, "contentType", ctv.into());
-
-        let ce_str = if is_opaque {
-            String::new()
-        } else {
-            content_encoding
-        };
-        let cev = v8_str(scope, &ce_str);
-        set_prop(scope, o, "contentEncoding", cev.into());
 
         let st_hdr = parsed
             .and_then(|p| get_prop(scope, p, "serverTiming"))
@@ -1024,16 +1082,31 @@ pub(super) fn build_rust_resource_rec<'s>(
         .split_once(':')
         .map(|(s, _)| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let init_url_s = get_prop(scope, r, "initiatorUrl")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| capture_initiator_url(scope, global));
-    let iuv = v8_str(scope, &init_url_s);
-    set_prop(scope, rec, "initiatorUrl", iuv.into());
-
+    let tao_passed = if raw_status == 0 && !matches!(scheme.as_str(), "data" | "blob") {
+        false
+    } else {
+        tao_passed
+    };
     let z = v8::Number::new(scope, 0.0);
     let emp = v8_str(scope, "");
+
+    let decoded = if is_opaque {
+        0
+    } else {
+        get_prop(scope, r, "bodySize")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(0.0) as usize
+    };
+    let encoded = if is_opaque {
+        0
+    } else {
+        get_prop(scope, r, "encodedBodySize")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n as usize)
+            .unwrap_or(decoded)
+    };
 
     if !tao_passed {
         set_prop(scope, rec, "fetchStart", st_v.into());
@@ -1066,15 +1139,6 @@ pub(super) fn build_rust_resource_rec<'s>(
         let empty_st = v8::Array::new(scope, 0);
         set_prop(scope, rec, "serverTiming", empty_st.into());
     } else {
-        let decoded = get_prop(scope, r, "bodySize")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .unwrap_or(0.0) as usize;
-        let encoded = get_prop(scope, r, "encodedBodySize")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .map(|n| n as usize)
-            .unwrap_or(decoded);
         let xfer = compute_transfer_size(true, from_cache, false, &scheme, raw_status, encoded);
         let xv = v8::Number::new(scope, xfer as f64);
         let ebs = v8::Number::new(scope, encoded as f64);

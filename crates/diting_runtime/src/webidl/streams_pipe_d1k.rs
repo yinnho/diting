@@ -314,41 +314,55 @@ fn pipe_do_shutdown_action<'s>(
         let prevent_cancel = pst
             .get_index(scope, 9)
             .is_some_and(|v| v.boolean_value(scope));
-        let mut proms: Vec<Local<v8::Promise>> = Vec::new();
-        if !prevent_abort {
+        let mut proms: Vec<(i32, Local<v8::Promise>)> = Vec::new();
+        // WHATWG Streams §4.2.15 abortAlgorithm: only abort dest if writable,
+        // and only cancel source if readable (so already-errored streams do not
+        // overwrite the AbortSignal reason).
+        if !prevent_abort
+            && super::streams_ts_d1k::ws_state(scope, ws_rec) == super::streams_ts_d1k::WS_WRITABLE
+        {
             if let Some(ap) = ws_abort_internal(scope, global, ws_rec, orig_err)
                 .and_then(|v| p_to_promise(scope, Some(v)))
             {
                 ap.mark_as_handled();
-                proms.push(ap);
+                proms.push((0, ap));
             }
         }
-        if !prevent_cancel {
+        let rs_readable = !rs_has_error(scope, rec)
+            && !rec
+                .get_index(scope, 2)
+                .is_some_and(|v| v.boolean_value(scope));
+        if !prevent_cancel && rs_readable {
             if let Some(cp) = rs_cancel_impl(scope, global, rec, orig_err)
                 .and_then(|v| p_to_promise(scope, Some(v)))
             {
                 cp.mark_as_handled();
-                proms.push(cp);
+                proms.push((1, cp));
             }
         }
         if proms.is_empty() {
             pipe_finalize(scope, global, pst, true, orig_err);
             return;
         }
-        // Wait for all abort/cancel promises to settle; prefer first rejection else orig_err.
-        let join_st = v8::Array::new(scope, 4);
+        // Wait for all abort/cancel promises to settle; prefer abort() rejection
+        // over cancel() rejection (WHATWG Streams §4.2.9 Promise.all([abort, cancel])).
+        let join_st = v8::Array::new(scope, 6);
+        let fv = v8::Boolean::new(scope, false);
         join_st.set_index(scope, 0, v8::Integer::new(scope, proms.len() as i32).into());
-        join_st.set_index(scope, 1, v8::Boolean::new(scope, false).into());
+        join_st.set_index(scope, 1, fv.into());
         join_st.set_index(scope, 2, orig_err);
-        join_st.set_index(scope, 3, v8::Boolean::new(scope, is_error).into());
-        for p in proms {
+        join_st.set_index(scope, 3, fv.into());
+        join_st.set_index(scope, 4, orig_err);
+        join_st.set_index(scope, 5, orig_err);
+        for (tag, p) in proms {
+            let tag_v: Local<v8::Value> = v8::Integer::new(scope, tag).into();
             let ok_cb = mk_pipe_cb(
                 scope,
                 8,
                 pst,
                 Some(join_st.into()),
                 Some(v8::Boolean::new(scope, false).into()),
-                None,
+                Some(tag_v),
                 1,
             );
             let er_cb = mk_pipe_cb(
@@ -357,7 +371,7 @@ fn pipe_do_shutdown_action<'s>(
                 pst,
                 Some(join_st.into()),
                 Some(v8::Boolean::new(scope, true).into()),
-                None,
+                Some(tag_v),
                 1,
             );
             attach_handled_then2(scope, p, ok_cb, er_cb);
@@ -458,6 +472,9 @@ fn pipe_shutdown_with_action<'s>(
                 && !ws_rec
                     .get_index(scope, 11)
                     .is_some_and(|v| v.boolean_value(scope))
+                && !ws_rec
+                    .get_index(scope, 15)
+                    .is_some_and(|v| v.boolean_value(scope))
         });
     if ws_writable {
         if let Some(cur_w) = pst
@@ -549,6 +566,29 @@ fn pipe_pump_step(
             }
             continue;
         }
+        if rec
+            .get_index(scope, 2)
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            if rs_has_error(scope, rec) {
+                let err = rec
+                    .get_index(scope, 3)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                let prevent_abort = pst
+                    .get_index(scope, 8)
+                    .is_some_and(|v| v.boolean_value(scope));
+                let act = if prevent_abort { ACT_NONE } else { ACT_ABORT };
+                pipe_shutdown_with_action(scope, global, pst, act, true, err);
+            } else {
+                let prevent_close = pst
+                    .get_index(scope, 7)
+                    .is_some_and(|v| v.boolean_value(scope));
+                let act = if prevent_close { ACT_NONE } else { ACT_CLOSE };
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                pipe_shutdown_with_action(scope, global, pst, act, false, undef);
+            }
+            return;
+        }
 
         let Some(read_p) = rs_read_internal_null_proto(scope, global, rec) else {
             return;
@@ -639,7 +679,12 @@ pub(crate) fn rs_pipe_to_start<'s>(
     );
     pst.set_index(scope, 11, nv.into());
     pst.set_index(scope, 12, fv.into());
-    pst.set_index(scope, 13, nv.into());
+    // WHATWG Streams §4.2.9 step 11: `currentWrite` starts as a promise resolved
+    // with undefined so pre-aborted shutdown waits for destination `start()`.
+    let init_cw: Local<v8::Value> = p_to_promise(scope, None)
+        .map(Into::into)
+        .unwrap_or_else(|| nv.into());
+    pst.set_index(scope, 13, init_cw);
     pst.set_index(scope, 14, outer_res.into());
     pst.set_index(scope, 15, fv.into());
     pst.set_index(scope, 16, fv.into());
@@ -914,6 +959,12 @@ pub(crate) fn handle_pipe_runtime_cb<'s>(
         }
         // 5: AbortSignal fired
         5 => {
+            if pst
+                .get_index(scope, 17)
+                .is_some_and(|v| v.boolean_value(scope))
+            {
+                return;
+            }
             let reason = pst
                 .get_index(scope, 10)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -962,13 +1013,14 @@ pub(crate) fn handle_pipe_runtime_cb<'s>(
             let this_failed = ctx
                 .get_index(scope, 4)
                 .is_some_and(|v| v.boolean_value(scope));
-            if this_failed
-                && !join_st
-                    .get_index(scope, 1)
-                    .is_some_and(|v| v.boolean_value(scope))
-            {
-                join_st.set_index(scope, 1, v8::Boolean::new(scope, true).into());
-                join_st.set_index(scope, 2, args.get(0));
+            let tag = ctx
+                .get_index(scope, 5)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if this_failed {
+                let (flag_idx, err_idx) = if tag == 0 { (1, 2) } else { (3, 4) };
+                join_st.set_index(scope, flag_idx, v8::Boolean::new(scope, true).into());
+                join_st.set_index(scope, err_idx, args.get(0));
             }
             let rem = join_st
                 .get_index(scope, 0)
@@ -977,7 +1029,19 @@ pub(crate) fn handle_pipe_runtime_cb<'s>(
                 - 1;
             join_st.set_index(scope, 0, v8::Integer::new(scope, rem).into());
             if rem <= 0 {
-                let err = join_st.get_index(scope, 2).unwrap_or(undef);
+                let err = if join_st
+                    .get_index(scope, 1)
+                    .is_some_and(|v| v.boolean_value(scope))
+                {
+                    join_st.get_index(scope, 2).unwrap_or(undef)
+                } else if join_st
+                    .get_index(scope, 3)
+                    .is_some_and(|v| v.boolean_value(scope))
+                {
+                    join_st.get_index(scope, 4).unwrap_or(undef)
+                } else {
+                    join_st.get_index(scope, 5).unwrap_or(undef)
+                };
                 pipe_finalize(scope, global, pst, true, err);
             }
         }
@@ -1104,13 +1168,41 @@ pub(crate) fn handle_tee_clone_step<'s>(
     }
     if !canceled1 {
         if let Some(c) = c1 {
-            let _ = call_method(scope, c, "enqueue", &[val]);
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, c, "enqueue", &[val]);
+            if tc.has_caught() {
+                tc.reset();
+            }
         }
     }
     if !canceled2 {
         if let Some(c) = c2 {
-            let _ = call_method(scope, c, "enqueue", &[val2]);
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, c, "enqueue", &[val2]);
+            if tc.has_caught() {
+                tc.reset();
+            }
         }
+    }
+    if ts
+        .get_index(scope, 18)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        ts.set_index(scope, 18, v8::Boolean::new(scope, false).into());
+        let derr = ts
+            .get_index(scope, 17)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        if !canceled1 {
+            if let Some(c) = c1 {
+                let _ = call_method(scope, c, "error", &[derr]);
+            }
+        }
+        if !canceled2 {
+            if let Some(c) = c2 {
+                let _ = call_method(scope, c, "error", &[derr]);
+            }
+        }
+        return None;
     }
     if was_read_again && (!canceled1 || !canceled2) {
         let slot = ts

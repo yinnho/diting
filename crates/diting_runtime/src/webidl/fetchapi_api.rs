@@ -548,8 +548,10 @@ unsafe extern "C" fn cb_body_async_method(info: *const FunctionCallbackInfo) {
     else {
         return;
     };
-    // Fetch §5.2: if the Response's AbortSignal is already aborted, lock/disturb
-    // the body and reject immediately with `signal.reason`.
+    // Fetch §5.2: if the Response's AbortSignal is already aborted and the body
+    // has not been read or locked, reject with `signal.reason` without marking
+    // the body disturbed (calling text() twice on an aborted response must
+    // reject with AbortError both times).
     if is_res && !is_disturbed(&mut tc, rec) && !is_locked(&mut tc, rec) {
         let sig_k = v8::String::new(&tc, "__diting_abortSignal").unwrap();
         if let Some(sig) = args
@@ -562,23 +564,6 @@ unsafe extern "C" fn cb_body_async_method(info: *const FunctionCallbackInfo) {
                 .get(&tc, ab_k.into())
                 .is_some_and(|v| v.boolean_value(&tc))
             {
-                let bk = v8::String::new(&tc, "body").unwrap();
-                if rec.get(&tc, bk.into()).is_some_and(|v| !v.is_null()) {
-                    let uk = v8::String::new(&tc, "used").unwrap();
-                    let clk = v8::String::new(&tc, "consumedLocked").unwrap();
-                    let tv: Local<v8::Value> = v8::Boolean::new(&tc, true).into();
-                    rec.set(&tc, uk.into(), tv);
-                    rec.set(&tc, clk.into(), tv);
-                    let sk = v8::String::new(&tc, "stream").unwrap();
-                    if let Some(st) = rec
-                        .get(&tc, bk.into())
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|b| b.get(&tc, sk.into()))
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let _ = super::value_families::call_method(&mut tc, st, "getReader", &[]);
-                    }
-                }
                 let reas_k = v8::String::new(&tc, "reason").unwrap();
                 let reason = sig
                     .get(&tc, reas_k.into())

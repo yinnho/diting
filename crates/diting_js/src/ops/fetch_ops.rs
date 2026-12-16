@@ -574,6 +574,8 @@ pub(crate) async fn op_fetch_url_body(
     take_header_ci(&mut custom_headers, "__diting_sync_timeout_ms");
     let force_preflight =
         take_header_ci(&mut custom_headers, "__diting_force_preflight").as_deref() == Some("1");
+    let is_stream_upload =
+        take_header_ci(&mut custom_headers, "__diting_stream_upload").as_deref() == Some("1");
     let preload_dest = take_header_ci(&mut custom_headers, "__diting_preload_dest");
     let custom_rt = take_header_ci(&mut custom_headers, "__diting_resource_type");
     let fetch_rt = custom_rt.as_deref().unwrap_or("Fetch");
@@ -772,6 +774,7 @@ pub(crate) async fn op_fetch_url_body(
         preflight_cache,
         http_cache,
         force_preflight,
+        is_stream_upload,
     };
 
     let mut outcome = match fetch_url_walk(&mut deps).await {
@@ -1077,6 +1080,7 @@ pub(super) fn op_fetch_url_sync(
     take_header_ci(&mut custom_headers, "__diting_body_b64");
     let force_preflight =
         take_header_ci(&mut custom_headers, "__diting_force_preflight").as_deref() == Some("1");
+    take_header_ci(&mut custom_headers, "__diting_stream_upload");
     take_header_ci(&mut custom_headers, "__diting_preload_dest");
     take_header_ci(&mut custom_headers, "__diting_resource_type");
     take_header_ci(&mut custom_headers, "__diting_sw_hop");
@@ -1155,6 +1159,7 @@ pub(super) fn op_fetch_url_sync(
         preflight_cache,
         http_cache,
         force_preflight,
+        is_stream_upload: false,
     };
 
     let (tx, rx) = std::sync::mpsc::channel();
