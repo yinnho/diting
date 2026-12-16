@@ -1,0 +1,12 @@
+.git
+target
+docs
+bench
+examples
+scripts
+tools
+web/charts
+*.png
+*.gif
+*.mp4
+*.log

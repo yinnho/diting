@@ -16,6 +16,7 @@ brew install yinnho/tap/diting
 # or universal 5-platform installer:
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
 DITING_BIND=127.0.0.1:8089 diting  # → HTTP, CDP & native WebMCP on :8089
+diting mcp                         # → built-in MCP JSON-RPC 2.0 stdio server (14 tools, zero Node.js)
 ```
 
 ![Diting v0.15.0 18-second Agent Race: 23.38 MB cold RSS, -92.0% LLM context tokens, -86.8% WebMCP tokens, 72.38% across 47 upstream WPT Tier-A suites](https://diting.aginx.net/videos/v0150-agent-race.gif)
@@ -115,8 +116,28 @@ curl -X POST :8089/fetch -d '{"url":"https://example.com"}' | jq -r .content
 curl -X POST :8089/search -d '{"q":"rust browser engine"}' | jq '.results[:3]'
 curl -X POST :8089/session/create -d '{"url":"https://example.com"}'  # → session_id
 curl -X POST :8089/flow/run -d '{"steps":[{"op":"goto","url":"https://example.com"},{"op":"extract"}]}'  # 0 LLM tokens
-node examples/webmcp-demo/mcp_server.mjs  # bridge page WebMCP tools over standard MCP JSON-RPC 2.0 stdio
+diting mcp  # built-in MCP JSON-RPC 2.0 stdio server (14 tools: fetch, search, sessions, native WebMCP, flows)
+node examples/webmcp-demo/mcp_server.mjs  # optional CDP-to-MCP dynamic page-tool bridge
 ```
+
+### MCP client config (Claude Desktop / Claude Code / Cursor / VS Code)
+
+No Node.js wrapper or separate HTTP daemon required — point any MCP client straight at the single binary:
+
+```json
+{
+  "mcpServers": {
+    "diting": {
+      "command": "diting",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Built-in tools (`tools/list`): `diting_fetch`, `diting_search`, `diting_session_create`, `diting_session_navigate`, `diting_session_snapshot`, `diting_session_click`, `diting_session_input`, `diting_session_eval`, `diting_session_verdict`, `diting_session_close`, `diting_webmcp_list`, `diting_webmcp_call`, `diting_flow_run`, `diting_health`.
+
+[![yinnho/diting MCP server](https://glama.ai/mcp/servers/yinnho/diting/badges/score.svg)](https://glama.ai/mcp/servers/yinnho/diting)
 
 Playwright attaches over CDP on the same port. `/json/version` reports `diting`; the page user agent stays Chrome.
 

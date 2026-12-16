@@ -34,6 +34,7 @@ mod har;
 mod host_guard;
 mod html_md;
 mod htmlq;
+mod mcp;
 mod page;
 mod panel;
 mod panic_guard;
@@ -209,13 +210,15 @@ fn first_unknown_flag(args: &[String]) -> Option<String> {
 }
 
 const CLI_HELP: &str = "\
-diting — agent-owned browser face (HTTP)
+diting — agent-owned browser & information engine (HTTP / CDP / MCP)
 
 USAGE:
     diting [FLAGS]
+    diting mcp [FLAGS]
     diting doctor
 
-SUBCOMMAND:
+SUBCOMMANDS:
+    mcp                       run built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
     doctor                    diagnose this box (env knobs, net, fonts), then exit
 
 FLAGS:
@@ -234,17 +237,27 @@ Run `diting doctor` for the full environment-knob report.";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| {
-                    tracing_subscriber::EnvFilter::new(
-                        "diting=info,diting_page::page=warn,diting_net::wreq_client=warn,diting::console=error",
-                    )
-                }),
-        );
-    subscriber.init();
+    let args: Vec<String> = std::env::args().collect();
+    let is_mcp = args.get(1).map(String::as_str) == Some("mcp");
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(
+            "diting=info,diting_page::page=warn,diting_net::wreq_client=warn,diting::console=error",
+        )
+    });
+    if is_mcp {
+        // MCP stdio transport owns stdout exclusively for JSON-RPC 2.0 frames.
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_env_filter(env_filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter(env_filter)
+            .init();
+    }
 
     // Before anything else can die: the crash hook must be in place before
     // the first isolate construction, not after (device died mid-search with no
@@ -254,7 +267,6 @@ async fn main() -> anyhow::Result<()> {
     // CLI subcommands exit before the server boots — doctor especially must
     // not pay the V8 warmup below (self-hosters run it to debug a box that
     // may not even reach the network).
-    let args: Vec<String> = std::env::args().collect();
 
     // Metadata flags exit before anything boots — before #98 these were
     // silently ignored and `diting --version` left a listening engine
@@ -376,120 +388,23 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let app = Router::new()
-        .route("/", get(status_handler))
-        .route("/status", get(status_handler))
-        .route("/health", get(health_handler))
-        .route("/doctor", get(doctor_handler))
-        // Human-takeover live view — embedded so a bare local binary serves it
-        // (the hosted deployment also fronts it via nginx; same file). The
-        // challenge handoff in session punish detection points here.
-        .route("/live", get(live_handler))
-        .route("/live.html", get(live_handler))
-        .route("/open", post(open_handler))
-        .route("/fetch", post(fetch_handler))
-        .route("/click", post(click_handler))
-        .route("/eval", post(eval_handler))
-        .route("/search", post(search_handler))
-        .route("/engines", get(engines_handler))
-        .route("/download", post(download_handler))
-        .route("/v1/scrape", post(firecrawl_compat::scrape_handler))
-        .route("/session/create", post(session_create_handler))
-        // Flow vars legitimately carry base64 images (doudian-upload's
-        // images array — same payload class as /session/:id/files), so the
-        // same raised ceiling applies; axum's 2 MiB default rejected a
-        // 5-image upload run with a bare 413.
-        .route(
-            "/flow/run",
-            post(flow_run_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
-        )
-        .route("/session/:id/clone", post(session_clone_handler))
-        .route("/import/curl", post(import_curl_handler))
-        .route("/session/list", get(session_list_handler))
-        .route("/session/:id/navigate", post(session_navigate_handler))
-        .route("/session/:id/preload", post(session_preload_handler))
-        .route("/session/:id/state", post(session_state_handler))
-        .route(
-            "/session/:id/snapshot",
-            get(session_snapshot_handler).post(session_snapshot_handler),
-        )
-        .route("/session/:id/cookies", get(session_cookies_handler))
-        .route(
-            "/session/:id/cookie_trace",
-            get(session_cookie_trace_handler),
-        )
-        .route("/session/:id/storage", get(session_storage_handler))
-        .route("/session/:id/console", get(session_console_handler))
-        .route("/session/:id/dialog", post(session_dialog_handler))
-        .route("/session/:id/export", get(session_export_handler))
-        .route("/session/:id/network", get(session_network_handler))
-        .route("/session/:id/net-watch", post(session_net_watch_handler))
-        .route(
-            "/session/:id/net-watch/hits",
-            get(session_net_watch_hits_handler),
-        )
-        .route("/session/:id/challenges", get(session_challenges_handler))
-        .route("/session/:id/verdict", get(session_verdict_handler))
-        .route("/session/:id/har", get(session_har_handler))
-        .route("/session/:id/click", post(session_click_handler))
-        .route("/session/:id/click_xy", post(session_click_xy_handler))
-        .route("/session/:id/drag", post(session_drag_handler))
-        .route("/session/:id/input", post(session_input_handler))
-        // File content rides in the JSON body as base64 — the axum default
-        // 2 MiB cap would reject real product images outright.
-        .route(
-            "/session/:id/files",
-            post(session_set_files_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
-        )
-        .route("/session/:id/scroll", post(session_scroll_handler))
-        .route("/session/:id/viewport", post(session_viewport_handler))
-        .route("/session/:id/screenshot", post(session_screenshot_handler))
-        .route("/session/:id/qr", get(session_qr_handler))
-        .route("/session/:id/qr/live", get(session_qr_live_handler))
-        .route("/session/:id/wait", post(session_wait_handler))
-        .route(
-            "/session/:id/eval",
-            post(session_eval_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
-        )
-        .route("/sessions", get(sessions_handler))
-        .route("/session/:id/close", post(session_close_handler))
-        .route("/accounts", get(accounts_handler))
-        .route("/accounts/:name", delete(account_delete_handler))
-        .route("/account/verify", post(account_verify_handler))
-        .route("/account/login", post(account_login_handler))
-        .route(
-            "/account/import_browser",
-            post(account_import_browser_handler),
-        );
-    #[cfg(feature = "authoring")]
-    let app = app
-        .route("/render", post(routers::render::render_handler))
-        .route(
-            "/render_markdown",
-            post(routers::render::render_markdown_handler),
-        );
-    #[cfg(feature = "screenshot")]
-    let app = app.route(
-        "/screenshot",
-        post(screenshot_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
-    );
-    #[cfg(all(feature = "screenshot", feature = "authoring"))]
-    let app = app
-        .route(
-            "/video",
-            post(video_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
-        )
-        .route(
-            "/pdf",
-            post(pdf_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
-        );
+    let app = build_core_router();
 
-    // CDP (Playwright `connectOverCDP`) and native W3C WebDriver Classic (Selenium): same port.
-    let app = app
-        .merge(cdp::routes_with_initial_page())
-        .merge(webdriver::routes());
+    if is_mcp {
+        let app = app.layer(panic_guard::layer());
+        tracing::info!(
+            "diting MCP stdio server ready (v{})",
+            env!("CARGO_PKG_VERSION")
+        );
+        mcp::run(app).await?;
+        let _ = crate::session::SESSIONS
+            .lock()
+            .await
+            .flush_for_shutdown()
+            .await;
+        server::persist_shared_cookies();
+        return Ok(());
+    }
 
     // #162: the gate layers on AFTER every route above (screenshot routes
     // included) so it
@@ -611,6 +526,124 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     plugin_mgr.shutdown_all().await;
     Ok(())
+}
+
+/// Core HTTP + CDP + WebDriver router, shared by the HTTP daemon and the
+/// built-in in-process `diting mcp` stdio face.
+pub(crate) fn build_core_router() -> Router {
+    let app = Router::new()
+        .route("/", get(status_handler))
+        .route("/status", get(status_handler))
+        .route("/health", get(health_handler))
+        .route("/doctor", get(doctor_handler))
+        // Human-takeover live view — embedded so a bare local binary serves it
+        // (the hosted deployment also fronts it via nginx; same file). The
+        // challenge handoff in session punish detection points here.
+        .route("/live", get(live_handler))
+        .route("/live.html", get(live_handler))
+        .route("/open", post(open_handler))
+        .route("/fetch", post(fetch_handler))
+        .route("/click", post(click_handler))
+        .route("/eval", post(eval_handler))
+        .route("/search", post(search_handler))
+        .route("/engines", get(engines_handler))
+        .route("/download", post(download_handler))
+        .route("/v1/scrape", post(firecrawl_compat::scrape_handler))
+        .route("/session/create", post(session_create_handler))
+        // Flow vars legitimately carry base64 images (doudian-upload's
+        // images array — same payload class as /session/:id/files), so the
+        // same raised ceiling applies; axum's 2 MiB default rejected a
+        // 5-image upload run with a bare 413.
+        .route(
+            "/flow/run",
+            post(flow_run_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
+        )
+        .route("/session/:id/clone", post(session_clone_handler))
+        .route("/import/curl", post(import_curl_handler))
+        .route("/session/list", get(session_list_handler))
+        .route("/session/:id/navigate", post(session_navigate_handler))
+        .route("/session/:id/preload", post(session_preload_handler))
+        .route("/session/:id/state", post(session_state_handler))
+        .route(
+            "/session/:id/snapshot",
+            get(session_snapshot_handler).post(session_snapshot_handler),
+        )
+        .route("/session/:id/cookies", get(session_cookies_handler))
+        .route(
+            "/session/:id/cookie_trace",
+            get(session_cookie_trace_handler),
+        )
+        .route("/session/:id/storage", get(session_storage_handler))
+        .route("/session/:id/console", get(session_console_handler))
+        .route("/session/:id/dialog", post(session_dialog_handler))
+        .route("/session/:id/export", get(session_export_handler))
+        .route("/session/:id/network", get(session_network_handler))
+        .route("/session/:id/net-watch", post(session_net_watch_handler))
+        .route(
+            "/session/:id/net-watch/hits",
+            get(session_net_watch_hits_handler),
+        )
+        .route("/session/:id/challenges", get(session_challenges_handler))
+        .route("/session/:id/verdict", get(session_verdict_handler))
+        .route("/session/:id/har", get(session_har_handler))
+        .route("/session/:id/click", post(session_click_handler))
+        .route("/session/:id/click_xy", post(session_click_xy_handler))
+        .route("/session/:id/drag", post(session_drag_handler))
+        .route("/session/:id/input", post(session_input_handler))
+        // File content rides in the JSON body as base64 — the axum default
+        // 2 MiB cap would reject real product images outright.
+        .route(
+            "/session/:id/files",
+            post(session_set_files_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
+        )
+        .route("/session/:id/scroll", post(session_scroll_handler))
+        .route("/session/:id/viewport", post(session_viewport_handler))
+        .route("/session/:id/screenshot", post(session_screenshot_handler))
+        .route("/session/:id/qr", get(session_qr_handler))
+        .route("/session/:id/qr/live", get(session_qr_live_handler))
+        .route("/session/:id/wait", post(session_wait_handler))
+        .route(
+            "/session/:id/eval",
+            post(session_eval_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
+        )
+        .route("/sessions", get(sessions_handler))
+        .route("/session/:id/close", post(session_close_handler))
+        .route("/accounts", get(accounts_handler))
+        .route("/accounts/:name", delete(account_delete_handler))
+        .route("/account/verify", post(account_verify_handler))
+        .route("/account/login", post(account_login_handler))
+        .route(
+            "/account/import_browser",
+            post(account_import_browser_handler),
+        );
+    #[cfg(feature = "authoring")]
+    let app = app
+        .route("/render", post(routers::render::render_handler))
+        .route(
+            "/render_markdown",
+            post(routers::render::render_markdown_handler),
+        );
+    #[cfg(feature = "screenshot")]
+    let app = app.route(
+        "/screenshot",
+        post(screenshot_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
+    );
+    #[cfg(all(feature = "screenshot", feature = "authoring"))]
+    let app = app
+        .route(
+            "/video",
+            post(video_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
+        )
+        .route(
+            "/pdf",
+            post(pdf_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
+        );
+
+    // CDP (Playwright `connectOverCDP`) and native W3C WebDriver Classic (Selenium): same port.
+    app.merge(cdp::routes_with_initial_page())
+        .merge(webdriver::routes())
 }
 
 /// #88: upgrades must not cost live sessions. On SIGTERM/SIGINT the live
@@ -1087,6 +1120,10 @@ mod tests {
             Some("-x".to_string())
         );
         assert_eq!(first_unknown_flag(&a(&["diting", "-"])), None);
+        assert_eq!(
+            first_unknown_flag(&a(&["diting", "mcp", "--allow-private-network"])),
+            None
+        );
     }
 
     // 0.3.0 tmall report P2: /health must answer "which build am I talking

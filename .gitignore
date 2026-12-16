@@ -69,7 +69,11 @@ __pycache__/
 !/ARCHITECTURE.md
 !/CODE_OF_CONDUCT.md
 !/CONTRIBUTING.md
+!/Dockerfile
+!/.dockerignore
+!/glama.json
 !/PLUGIN_PROTOCOL.md
+!/server.json
 !/.cargo/
 !/.config/
 !/.github/

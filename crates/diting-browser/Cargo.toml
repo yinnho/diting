@@ -53,6 +53,7 @@ axum = { version = "0.7", features = ["ws"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "catch-panic"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
@@ -123,9 +124,6 @@ name = "diting"
 path = "src/main.rs"
 
 [dev-dependencies]
-# auth.rs gate tests drive the axum Router via ServiceExt::oneshot (same
-# version axum 0.7.9 already compiles into the tree).
-tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.24"
 
 [lints]
