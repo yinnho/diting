@@ -737,7 +737,15 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     let Some(sw_req): Option<Local<v8::Value>> = ({
         v8::tc_scope!(let tc, scope);
         let built = if is_req {
-            req_ctor.new_instance(tc, &[input, init.into()])
+            // Clone `input` rather than calling `new Request(input, init)`,
+            // which consumes `input`'s body and breaks network fallback
+            // (`__diting_reqTake(input)`) whenever a ServiceWorker fetch
+            // listener lets a POST/FormData request pass through unhandled.
+            Local::<v8::Object>::try_from(input)
+                .ok()
+                .and_then(|ro| call_method(tc, ro, "clone", &[]))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .or_else(|| req_ctor.new_instance(tc, &[input, init.into()]))
         } else {
             let rinit = v8::Object::new(tc);
             let mv = v8_str(tc, method);

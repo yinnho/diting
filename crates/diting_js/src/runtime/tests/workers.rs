@@ -1818,3 +1818,95 @@ async fn test_webmcp_tool_interface_wait_and_validation() {
         })
     );
 }
+
+/// Regression test: an unhandled ServiceWorker `fetch` listener must NOT consume
+/// the outgoing `Request` body before network fallback (`POST` with `FormData`
+/// previously threw `Cannot construct a Request with a Request object that has
+/// already been used`).
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn test_sw_unhandled_fetch_preserves_post_formdata_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap_or(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "accept timeout",
+                    )))
+            else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /sw.js ") {
+                let sw =
+                    "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n\
+                          self.addEventListener('fetch', e => { void e.request.url; });\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sw.len(),
+                    sw
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else if first.starts_with("POST /upload ") {
+                let has_field = req.contains("name=\"tag\"") && req.contains("hello-sw-body");
+                let body = if has_field {
+                    "ok:body-intact"
+                } else {
+                    "err:missing-body"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                break;
+            } else {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{port}/app"));
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                await navigator.serviceWorker.register('/sw.js');
+                await navigator.serviceWorker.ready;
+                const fd = new FormData();
+                fd.append('tag', 'hello-sw-body');
+                const r = await fetch('/upload', { method: 'POST', body: fd });
+                return { status: r.status, text: await r.text(), hasController: !!navigator.serviceWorker.controller };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let _ = server.await;
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "status": 200,
+            "text": "ok:body-intact",
+            "hasController": true,
+        })
+    );
+}
