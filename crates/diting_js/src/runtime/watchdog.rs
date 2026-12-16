@@ -851,13 +851,22 @@ impl super::JsRuntime {
         self.runtime.revive();
     }
 
-    pub fn execute_script_guarded(&mut self, _name: &str, source: &str) -> Result<(), String> {
+    pub fn execute_script_guarded(&mut self, name: &str, source: &str) -> Result<(), String> {
         // Every classic script, not only sources ≥10KB. A 1KB file can
         // still park the thread in a synchronous XHR (Nintendo
         // softPickup.js). Without this wall the phase budget is already
         // gone by the time the transport times out, and the footer
         // scripts after it never run.
-        self.execute_script_with_timeout(source, std::time::Duration::from_secs(5))
+        let script_name = if name.is_empty() || name == "<inline>" {
+            "<script>"
+        } else {
+            name
+        };
+        self.execute_script_named_with_timeout(
+            script_name,
+            source,
+            std::time::Duration::from_secs(5),
+        )
     }
 
     pub fn execute_script_with_timeout(
@@ -865,10 +874,19 @@ impl super::JsRuntime {
         source: &str,
         timeout: std::time::Duration,
     ) -> Result<(), String> {
+        self.execute_script_named_with_timeout("<script>", source, timeout)
+    }
+
+    fn execute_script_named_with_timeout(
+        &mut self,
+        name: &str,
+        source: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
         self.recover_heap_limit();
         if timeout.is_zero() {
             self.runtime
-                .execute_script("<script>", source)
+                .execute_script(name, source)
                 .map_err(|e| format!("JS error: {}", e))?;
             return Ok(());
         }
@@ -881,7 +899,7 @@ impl super::JsRuntime {
         // `disarm_watchdog`: the heal below is this guard's own (and a
         // classic-script kill is not a watchdog_fired_total pump fire).
         let token = self.arm_watchdog(timeout);
-        let result = self.runtime.execute_script("<script>", source);
+        let result = self.runtime.execute_script(name, source);
         let _ = token.stop();
         // The 5s thread may have armed a termination the script's own
         // catch already absorbed (sync XHR throws, then the script

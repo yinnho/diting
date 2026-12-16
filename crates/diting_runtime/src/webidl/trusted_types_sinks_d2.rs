@@ -1,6 +1,9 @@
 //! Prototype sink wrappers for W3C Trusted Types, `Function` family code-like
 //! wrappers, `SharedWorker`, `javascript:` URLs, and HTML §2.6.9 nonce hiding.
 
+#[path = "trusted_types_sinks_ext_d2.rs"]
+mod ext;
+
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::domcore_node_d2::{nid_val, ops_obj};
@@ -9,13 +12,13 @@ use super::html_insert_d1l::{read_tt_kind, read_tt_val_v8_str};
 use super::trusted_types_d2::{
     check_element_attribute_tt, get_crypto_nonce_slot, get_trusted_type_compliant_string,
     get_trusted_type_compliant_string_ex, is_script_element, is_skip_attr_tt_check, priv_key,
-    set_crypto_nonce_slot, tt_sink_flags, with_skip_attr_tt_check, PRIV_SCRIPT_TEXT,
-    PRIV_SVG_SCRIPT_HREF,
+    set_crypto_nonce_slot, tt_sink_flags, with_skip_attr_tt_check, PRIV_SCRIPT_TAINTED,
+    PRIV_SCRIPT_TEXT, PRIV_SVG_SCRIPT_HREF,
 };
 use super::worker_d1m::call_method;
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
 
-pub(crate) fn trusted_types_sinks_d2_external_refs() -> [RawCb; 12] {
+pub(crate) fn trusted_types_sinks_d2_external_refs() -> [RawCb; 23] {
     [
         cb_tt_setter_wrap,
         cb_tt_method_wrap,
@@ -29,6 +32,17 @@ pub(crate) fn trusted_types_sinks_d2_external_refs() -> [RawCb; 12] {
         cb_nonce_get_wrap,
         cb_nonce_set_wrap,
         cb_clone_node_nonce_wrap,
+        ext::EXT_REFS[0],
+        ext::EXT_REFS[1],
+        ext::EXT_REFS[2],
+        ext::EXT_REFS[3],
+        ext::EXT_REFS[4],
+        ext::EXT_REFS[5],
+        ext::EXT_REFS[6],
+        ext::EXT_REFS[7],
+        ext::EXT_REFS[8],
+        ext::EXT_REFS[9],
+        ext::EXT_REFS[10],
     ]
 }
 
@@ -81,7 +95,19 @@ unsafe extern "C" fn cb_tt_setter_wrap(info: *const FunctionCallbackInfo) {
         .ok()
         .is_some_and(|o| read_tt_kind(scope, o) == Some(kind));
     if !is_expected_tt && tt_sink_flags(scope, global) == 0 {
-        let _ = orig.call(scope, this.into(), &[val_arg]);
+        if save_script_text || (kind == 0 && is_script_element(scope, this)) {
+            let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
+            let _ = this.delete_private(scope, pk);
+            let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+            let tv = v8::Boolean::new(scope, true);
+            let _ = this.set_private(scope, tpk, tv.into());
+        }
+        if orig.call(scope, this.into(), &[val_arg]).is_none() {
+            return;
+        }
+        if kind == 0 && ext::is_doc_head(scope, global, this) {
+            ext::scan_head_meta_csp(scope, global, this);
+        }
         return;
     }
     let Some((compliant, _)) =
@@ -92,10 +118,23 @@ unsafe extern "C" fn cb_tt_setter_wrap(info: *const FunctionCallbackInfo) {
     if save_script_text {
         let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
         let _ = this.set_private(scope, pk, compliant.into());
+        let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+        let _ = this.delete_private(scope, tpk);
+    } else if kind == 0 && is_script_element(scope, this) {
+        let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
+        let _ = this.delete_private(scope, pk);
+        let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+        let tv = v8::Boolean::new(scope, true);
+        let _ = this.set_private(scope, tpk, tv.into());
     }
-    with_skip_attr_tt_check(|| {
-        let _ = orig.call(scope, this.into(), &[compliant.into()]);
-    });
+    let ok =
+        with_skip_attr_tt_check(|| orig.call(scope, this.into(), &[compliant.into()])).is_some();
+    if !ok {
+        return;
+    }
+    if kind == 0 && ext::is_doc_head(scope, global, this) {
+        ext::scan_head_meta_csp(scope, global, this);
+    }
 }
 
 unsafe extern "C" fn cb_tt_method_wrap(info: *const FunctionCallbackInfo) {
@@ -145,6 +184,9 @@ unsafe extern "C" fn cb_tt_method_wrap(info: *const FunctionCallbackInfo) {
         fwd[arg_idx as usize] = compliant.into();
     }
     if let Some(res) = with_skip_attr_tt_check(|| orig.call(scope, args.this().into(), &fwd)) {
+        if sink == "Element insertAdjacentHTML" && ext::is_doc_head(scope, global, args.this()) {
+            ext::scan_head_meta_csp(scope, global, args.this());
+        }
         rv.set(res);
     }
 }
@@ -161,14 +203,20 @@ unsafe extern "C" fn cb_tt_attr_setter_wrap(info: *const FunctionCallbackInfo) {
         return;
     };
     let this = args.this();
-    let mut val = args.get(0);
+    // `Attr.prototype.value` is typed as WebIDL `DOMString` (not a Trusted Type
+    // union), so Trusted Type objects stringify first and still consult the
+    // default policy per W3C Trusted Types §4.1.1.
+    let Some(val_s) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let mut val: Local<v8::Value> = val_s.into();
     if let Some(owner) =
         get_prop(scope, this, "ownerElement").and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let attr_local = get_prop(scope, this, "localName")
             .or_else(|| get_prop(scope, this, "name"))
             .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
         let attr_ns = get_prop(scope, this, "namespaceURI")
             .filter(|v| v.is_string())
@@ -208,9 +256,11 @@ unsafe extern "C" fn cb_tt_attr_node_wrap(info: *const FunctionCallbackInfo) {
         .is_some_and(|v| v.boolean_value(scope));
     let this = args.this();
     let owner_opt = if is_nnm {
-        get_prop(scope, this, "_owner")
-            .or_else(|| get_prop(scope, this, "_el"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        ext::lookup_nnm_owner(scope, global, this).or_else(|| {
+            get_prop(scope, this, "_owner")
+                .or_else(|| get_prop(scope, this, "_el"))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
     } else {
         Some(this)
     };
@@ -218,7 +268,7 @@ unsafe extern "C" fn cb_tt_attr_node_wrap(info: *const FunctionCallbackInfo) {
         let attr_local = get_prop(scope, attr, "localName")
             .or_else(|| get_prop(scope, attr, "name"))
             .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
         let attr_ns = get_prop(scope, attr, "namespaceURI")
             .filter(|v| v.is_string())
@@ -235,7 +285,9 @@ unsafe extern "C" fn cb_tt_attr_node_wrap(info: *const FunctionCallbackInfo) {
             return;
         };
         if checked.to_rust_string_lossy(scope) != cur_val.to_rust_string_lossy(scope) {
-            set_prop(scope, attr, "value", checked.into());
+            with_skip_attr_tt_check(|| {
+                set_prop(scope, attr, "value", checked.into());
+            });
         }
     }
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
@@ -570,7 +622,7 @@ unsafe extern "C" fn cb_clone_node_nonce_wrap(info: *const FunctionCallbackInfo)
 
 // ---- Snapshot installation helpers ----
 
-fn get_proto_obj<'s>(
+pub(super) fn get_proto_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     ctor_name: &str,
@@ -581,7 +633,7 @@ fn get_proto_obj<'s>(
         .and_then(|p| Local::<v8::Object>::try_from(p).ok())
 }
 
-fn wrap_accessor_setter<'s, 'i>(
+pub(super) fn wrap_accessor_setter<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
@@ -630,7 +682,7 @@ fn wrap_accessor_setter<'s, 'i>(
     );
 }
 
-fn wrap_accessor_getter(
+pub(super) fn wrap_accessor_getter(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
@@ -677,7 +729,7 @@ fn wrap_accessor_getter(
     );
 }
 
-fn wrap_method<'s, 'i>(
+pub(super) fn wrap_method<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
@@ -846,6 +898,7 @@ pub fn install_trusted_types_sinks(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
+    ext::ensure_html_script_text_accessors(scope, global);
     let setter_specs: &[(&str, &str, i32, &str, bool, bool, bool)] = &[
         (
             "Element",
@@ -917,24 +970,6 @@ pub fn install_trusted_types_sinks(
             "HTMLScriptElement innerText",
             true,
             false,
-            true,
-        ),
-        (
-            "Node",
-            "textContent",
-            1,
-            "HTMLScriptElement textContent",
-            true,
-            true,
-            true,
-        ),
-        (
-            "HTMLElement",
-            "innerText",
-            1,
-            "HTMLScriptElement innerText",
-            true,
-            true,
             true,
         ),
     ];
@@ -1175,6 +1210,7 @@ pub fn install_trusted_types_sinks(
             |_, o| o.into(),
         );
     }
+    ext::install_trusted_types_sinks_ext(scope, global);
     super::worklet_d2::install_worklets(scope, global);
     super::js_nav_d2::install_js_nav(scope, global);
 }

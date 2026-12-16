@@ -11,12 +11,14 @@ use super::worker_d1m::call_method;
 use v8::Local;
 
 pub(super) const PRIV_SCRIPT_TEXT: &str = "diting#tt_script_text";
+pub(super) const PRIV_SCRIPT_TAINTED: &str = "diting#tt_script_tainted";
 pub(super) const PRIV_SVG_SCRIPT_HREF: &str = "diting#svg_script_href";
 const PRIV_CRYPTO_NONCE: &str = "diting#crypto_nonce";
 const PRIV_TT_DEFAULT_POLICY: &str = "diting.tt.defaultPolicy";
 
 thread_local! {
     static SKIP_ATTR_TT_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static SKIP_DOC_TT_POLICY_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 struct SkipAttrTtGuard;
@@ -34,6 +36,19 @@ pub(crate) fn with_skip_attr_tt_check<R>(f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn is_skip_attr_tt_check() -> bool {
     SKIP_ATTR_TT_DEPTH.with(|c| c.get() > 0)
+}
+
+struct SkipDocTtPolicyGuard;
+impl Drop for SkipDocTtPolicyGuard {
+    fn drop(&mut self) {
+        SKIP_DOC_TT_POLICY_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn with_skip_doc_tt_policy_check<R>(f: impl FnOnce() -> R) -> R {
+    SKIP_DOC_TT_POLICY_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+    let _g = SkipDocTtPolicyGuard;
+    f()
 }
 
 pub(crate) enum EvalDefaultPolicyResult {
@@ -78,7 +93,7 @@ pub(crate) fn tt_type_name(kind: i32) -> &'static str {
 
 /// Sorted allowlist of HTML/SVG/MathML event handler content attributes
 /// (`GlobalEventHandlers`, `WindowEventHandlers`, `HTMLMediaElement`,
-/// `SVGAnimationElement`, plus `fullscreen` handlers).
+/// `SVGAnimationElement`, plus `fullscreen` / pointer / webkit handlers).
 const EVENT_HANDLER_CONTENT_ATTRS: &[&str] = &[
     "onabort",
     "onafterprint",
@@ -87,8 +102,11 @@ const EVENT_HANDLER_CONTENT_ATTRS: &[&str] = &[
     "onanimationiteration",
     "onanimationstart",
     "onauxclick",
+    "onbeforecopy",
+    "onbeforecut",
     "onbeforeinput",
     "onbeforematch",
+    "onbeforepaste",
     "onbeforeprint",
     "onbeforetoggle",
     "onbeforeunload",
@@ -102,6 +120,7 @@ const EVENT_HANDLER_CONTENT_ATTRS: &[&str] = &[
     "onclick",
     "onclose",
     "oncommand",
+    "oncontentvisibilityautostatechange",
     "oncontextlost",
     "oncontextmenu",
     "oncontextrestored",
@@ -152,6 +171,7 @@ const EVENT_HANDLER_CONTENT_ATTRS: &[&str] = &[
     "onmouseout",
     "onmouseover",
     "onmouseup",
+    "onmousewheel",
     "onoffline",
     "ononline",
     "onopenerchange",
@@ -167,6 +187,15 @@ const EVENT_HANDLER_CONTENT_ATTRS: &[&str] = &[
     "onpause",
     "onplay",
     "onplaying",
+    "onpointercancel",
+    "onpointerdown",
+    "onpointerenter",
+    "onpointerleave",
+    "onpointermove",
+    "onpointerout",
+    "onpointerover",
+    "onpointerrawupdate",
+    "onpointerup",
     "onpopstate",
     "onportalactivate",
     "onprogress",
@@ -177,6 +206,9 @@ const EVENT_HANDLER_CONTENT_ATTRS: &[&str] = &[
     "onresize",
     "onscroll",
     "onscrollend",
+    "onscrollsnapchange",
+    "onscrollsnapchanging",
+    "onsearch",
     "onsecuritypolicyviolation",
     "onseeked",
     "onseeking",
@@ -205,6 +237,12 @@ const EVENT_HANDLER_CONTENT_ATTRS: &[&str] = &[
     "onvolumechange",
     "onwaiting",
     "onwaitingforkey",
+    "onwebkitanimationend",
+    "onwebkitanimationiteration",
+    "onwebkitanimationstart",
+    "onwebkitfullscreenchange",
+    "onwebkitfullscreenerror",
+    "onwebkittransitionend",
     "onwheel",
 ];
 
@@ -275,6 +313,64 @@ pub(crate) fn tt_prop_expected_kind(
     }
 }
 
+const PRIV_SVG_SCRIPTS_SEEDED: &str = "diting#tt_svg_scripts_seeded";
+
+pub(super) fn seed_parser_svg_scripts_once(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let seeded_pk = priv_key(scope, PRIV_SVG_SCRIPTS_SEEDED);
+    if global.has_private(scope, seeded_pk) == Some(true) {
+        return;
+    }
+    v8::tc_scope!(let tc, scope);
+    let Some(doc) =
+        get_prop(tc, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let ready = get_prop(tc, doc, "readyState")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(tc))
+        .unwrap_or_default();
+    let sel = v8_str(tc, "svg script");
+    let Some(list) = call_method(tc, doc, "querySelectorAll", &[sel.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return;
+    };
+    let len = get_prop(tc, list, "length")
+        .and_then(|v| v.uint32_value(tc))
+        .unwrap_or(0);
+    if len == 0 && ready == "loading" {
+        return;
+    }
+    let tv = v8::Boolean::new(tc, true);
+    let _ = global.set_private(tc, seeded_pk, tv.into());
+    let st_pk = priv_key(tc, PRIV_SCRIPT_TEXT);
+    let taint_pk = priv_key(tc, PRIV_SCRIPT_TAINTED);
+    for i in 0..len {
+        let Some(el) = list
+            .get_index(tc, i)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            continue;
+        };
+        if el.has_private(tc, st_pk) == Some(true) || el.has_private(tc, taint_pk) == Some(true) {
+            continue;
+        }
+        if let Some(txt) = get_prop(tc, el, "textContent").filter(|v| v.is_string()) {
+            let _ = el.set_private(tc, st_pk, txt);
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
 pub(crate) fn tt_sink_flags(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -287,6 +383,9 @@ pub(crate) fn tt_sink_flags(
         .unwrap_or(0);
     if tc.has_caught() {
         tc.reset();
+    }
+    if flags != 0 {
+        seed_parser_svg_scripts_once(tc, global);
     }
     flags
 }
@@ -312,18 +411,13 @@ pub(crate) fn capture_js_callsite(scope: &mut v8::PinScope<'_, '_>) -> (String, 
             || script == "<anonymous>"
             || script == "undefined"
             || script.starts_with("<subresource-boot")
-            || matches!(
-                script.as_str(),
-                "<iframe-load>"
-                    | "<script-event>"
-                    | "<dcl-events>"
-                    | "<load-events>"
-                    | "<csp-flush>"
-            )
+            || (script.starts_with('<')
+                && script.ends_with('>')
+                && !matches!(script.as_str(), "<script>" | "<inline>"))
         {
             continue;
         }
-        if script == "<inline>" || script.starts_with("<inline>") {
+        if script == "<script>" || script == "<inline>" || script.starts_with("<inline>") {
             let global = scope.get_current_context().global(scope);
             script = get_prop(scope, global, "document")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -351,6 +445,9 @@ pub(crate) fn capture_js_callsite(scope: &mut v8::PinScope<'_, '_>) -> (String, 
 }
 
 pub(crate) fn format_callsite_sample(scope: &mut v8::PinScope<'_, '_>, sample: &str) -> String {
+    if SKIP_DOC_TT_POLICY_DEPTH.with(|c| c.get() > 0) {
+        return "\x01SW_SKIP\x01".to_string();
+    }
     let (file, line, col) = capture_js_callsite(scope);
     if file.is_empty() && line == 0 && col == 0 {
         sample.to_string()
@@ -402,13 +499,11 @@ pub(crate) fn record_tt_violation_with_callsite(
     super::csp_report_d2::flush_csp_violations(tc, global);
 }
 
-fn find_default_policy_cb<'s>(
+fn find_default_policy_cb_on_factory<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    tt: Local<'_, v8::Object>,
     kind: i32,
 ) -> Option<Local<'s, v8::Function>> {
-    let tt = get_prop(scope, global, "trustedTypes")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let def_priv = priv_key(scope, PRIV_TT_DEFAULT_POLICY);
     let def_pol = tt
         .get_private(scope, def_priv)
@@ -424,6 +519,42 @@ fn find_default_policy_cb<'s>(
         _ => "url",
     };
     get_prop(scope, rec, slot_k).and_then(|v| Local::<v8::Function>::try_from(v).ok())
+}
+
+fn find_default_policy_cb<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    kind: i32,
+) -> Option<Local<'s, v8::Function>> {
+    let tt = get_prop(scope, global, "trustedTypes")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    find_default_policy_cb_on_factory(scope, tt, kind)
+}
+
+fn invoke_default_policy_on_factory(
+    scope: &mut v8::PinScope<'_, '_>,
+    tt: Local<'_, v8::Object>,
+    kind: i32,
+    input_str: &str,
+    sink_name: &str,
+) -> EvalDefaultPolicyResult {
+    let Some(cb_fn) = find_default_policy_cb_on_factory(scope, tt, kind) else {
+        return EvalDefaultPolicyResult::Rejected;
+    };
+    let in_v = v8_str(scope, input_str);
+    let ty_v = v8_str(scope, tt_type_name(kind));
+    let sk_v = v8_str(scope, sink_name);
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let Some(res) = cb_fn.call(scope, undef, &[in_v.into(), ty_v.into(), sk_v.into()]) else {
+        return EvalDefaultPolicyResult::Threw;
+    };
+    if res.is_null_or_undefined() {
+        return EvalDefaultPolicyResult::Rejected;
+    }
+    let Some(res_s) = res.to_string(scope) else {
+        return EvalDefaultPolicyResult::Threw;
+    };
+    EvalDefaultPolicyResult::Allowed(res_s.to_rust_string_lossy(scope))
 }
 
 pub(crate) fn invoke_default_policy_raw(
@@ -480,6 +611,9 @@ pub(super) fn get_trusted_type_compliant_string_ex<'s>(
     } else {
         input.to_string(scope)?
     };
+    if is_skip_attr_tt_check() {
+        return Some((raw_v8, false));
+    }
     let flags = tt_sink_flags(scope, global);
     if flags == 0 {
         return Some((raw_v8, false));
@@ -669,6 +803,209 @@ fn strip_function_ctor_sample_prefix(src: &str) -> &str {
     src
 }
 
+fn find_active_shared_worker_meta<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(meta) = get_prop(scope, global, "self")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|s| get_prop(scope, s, "__diting_swCspMeta"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return Some(meta);
+    }
+    let map = get_prop(scope, global, "__diting_swMetaByUrl")
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
+    if map.size() == 0 {
+        return None;
+    }
+    let trace = v8::StackTrace::current_stack_trace(scope, 8)?;
+    for i in 0..trace.get_frame_count().min(8) {
+        let Some(frame) = trace.get_frame(scope, i) else {
+            continue;
+        };
+        let script = frame
+            .get_script_name_or_source_url(scope)
+            .or_else(|| frame.get_script_name(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if script.is_empty() || script == "<anonymous>" {
+            continue;
+        }
+        let sk = v8_str(scope, &script);
+        if let Some(meta) = map
+            .get(scope, sk.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return Some(meta);
+        }
+        if !script.starts_with('<') {
+            return None;
+        }
+    }
+    None
+}
+
+fn sw_check_eval(
+    scope: &mut v8::PinScope<'_, '_>,
+    sw_meta: Local<'_, v8::Object>,
+    is_wasm: bool,
+    is_trusted_script: bool,
+    sample: &str,
+) -> bool {
+    v8::tc_scope!(let tc, scope);
+    let (file, raw_line, col) = capture_js_callsite(tc);
+    // `worker_classic_d1m.rs` wraps classic SharedWorker scripts in a 3-line
+    // `new Function(..., "with (__diting_wscope) {\n" + code)` preamble.
+    let line = if !file.is_empty() && raw_line > 3 {
+        raw_line - 3
+    } else {
+        raw_line
+    };
+    let wv = v8::Boolean::new(tc, is_wasm);
+    let tv = v8::Boolean::new(tc, is_trusted_script);
+    let sv = v8_str(tc, sample);
+    let fv = v8_str(tc, &file);
+    let lv = v8::Integer::new_from_unsigned(tc, line);
+    let cv = v8::Integer::new_from_unsigned(tc, col);
+    let ok = call_method(
+        tc,
+        sw_meta,
+        "checkEval",
+        &[
+            wv.into(),
+            tv.into(),
+            sv.into(),
+            fv.into(),
+            lv.into(),
+            cv.into(),
+        ],
+    )
+    .is_none_or(|v| v.boolean_value(tc));
+    if tc.has_caught() {
+        tc.reset();
+    }
+    ok
+}
+
+fn sw_record_tt_sink(
+    scope: &mut v8::PinScope<'_, '_>,
+    sw_meta: Local<'_, v8::Object>,
+    sink_name: &str,
+    sample: &str,
+) {
+    v8::tc_scope!(let tc, scope);
+    let (file, line, col) = capture_js_callsite(tc);
+    let sk = v8_str(tc, sink_name);
+    let sv = v8_str(tc, sample);
+    let fv = v8_str(tc, &file);
+    let lv = v8::Integer::new_from_unsigned(tc, line);
+    let cv = v8::Integer::new_from_unsigned(tc, col);
+    let _ = call_method(
+        tc,
+        sw_meta,
+        "checkTtSink",
+        &[sk.into(), sv.into(), fv.into(), lv.into(), cv.into()],
+    );
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn evaluate_shared_worker_codegen<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sw_meta: Local<'_, v8::Object>,
+    source: Local<'s, v8::Value>,
+    is_code_like: bool,
+) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
+    let allow_as_is = || v8::ModifyCodeGenerationFromStringsResult {
+        codegen_allowed: true,
+        modified_source: None,
+    };
+    let deny = || v8::ModifyCodeGenerationFromStringsResult {
+        codegen_allowed: false,
+        modified_source: None,
+    };
+    if let Ok(obj) = Local::<v8::Object>::try_from(source) {
+        if read_tt_kind(scope, obj) == Some(1) {
+            let inner = read_tt_val_string(scope, obj);
+            if !sw_check_eval(scope, sw_meta, false, true, &inner) {
+                return deny();
+            }
+            return v8::ModifyCodeGenerationFromStringsResult {
+                codegen_allowed: true,
+                modified_source: v8::String::new(scope, &inner),
+            };
+        }
+    }
+    if !source.is_string() {
+        return allow_as_is();
+    }
+    let gate_state = {
+        v8::tc_scope!(let tc, scope);
+        let st = call_method(tc, sw_meta, "evalFlags", &[])
+            .and_then(|v| v.int32_value(tc))
+            .unwrap_or(0);
+        if tc.has_caught() {
+            tc.reset();
+        }
+        st
+    };
+    if gate_state == 0 {
+        return allow_as_is();
+    }
+    let tt_enforced = (gate_state & 2) != 0;
+    let tt_ro = (gate_state & 4) != 0;
+    let all_trusted = is_code_like || crate::vm::is_trusted_function_args(scope);
+    let in_fn_ctor = crate::vm::is_in_function_ctor(scope);
+    let sink_name = if in_fn_ctor { "Function" } else { "eval" };
+    let raw_src = source.to_rust_string_lossy(scope);
+    let src_str = if in_fn_ctor && raw_src.starts_with('(') && raw_src.ends_with(')') {
+        raw_src[1..raw_src.len() - 1].to_string()
+    } else {
+        raw_src
+    };
+    let report_sample = if in_fn_ctor {
+        strip_function_ctor_sample_prefix(&src_str)
+    } else {
+        src_str.as_str()
+    };
+    let mut is_trusted_script = all_trusted;
+    if (tt_enforced || tt_ro) && !all_trusted {
+        let sw_tt = get_prop(scope, sw_meta, "surf")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|s| get_prop(scope, s, "trustedTypes"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let dp_res = match sw_tt {
+            Some(tt) => invoke_default_policy_on_factory(scope, tt, 1, &src_str, sink_name),
+            None => EvalDefaultPolicyResult::Rejected,
+        };
+        match dp_res {
+            EvalDefaultPolicyResult::Allowed(out) => {
+                if out != src_str {
+                    sw_record_tt_sink(scope, sw_meta, sink_name, report_sample);
+                    if tt_enforced {
+                        return deny();
+                    }
+                } else {
+                    is_trusted_script = true;
+                }
+            }
+            EvalDefaultPolicyResult::Threw => return deny(),
+            EvalDefaultPolicyResult::Rejected => {
+                sw_record_tt_sink(scope, sw_meta, sink_name, report_sample);
+                if tt_enforced {
+                    return deny();
+                }
+            }
+        }
+    }
+    if !sw_check_eval(scope, sw_meta, false, is_trusted_script, report_sample) {
+        return deny();
+    }
+    allow_as_is()
+}
+
 pub(crate) fn evaluate_codegen_from_strings<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: Local<'s, v8::Value>,
@@ -686,6 +1023,9 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
         return allow_as_is();
     }
     let global = scope.get_current_context().global(scope);
+    if let Some(sw_meta) = find_active_shared_worker_meta(scope, global) {
+        return evaluate_shared_worker_codegen(scope, sw_meta, source, is_code_like);
+    }
 
     // 1. Direct `TrustedScript` passed to `eval(ts)`: unwrap even with no CSP.
     if let Ok(obj) = Local::<v8::Object>::try_from(source) {
@@ -772,6 +1112,10 @@ pub(crate) fn evaluate_wasm_codegen(
     source: Local<'_, v8::String>,
 ) -> bool {
     let global = scope.get_current_context().global(scope);
+    if let Some(sw_meta) = find_active_shared_worker_meta(scope, global) {
+        let sample = source.to_rust_string_lossy(scope);
+        return sw_check_eval(scope, sw_meta, true, false, &sample);
+    }
     if (read_eval_gate_state(scope, global) & 1) == 0 {
         return true;
     }

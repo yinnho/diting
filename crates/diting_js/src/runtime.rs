@@ -421,9 +421,14 @@ impl JsRuntime {
         }
     }
 
-    pub fn execute_script(&mut self, _name: &str, source: &str) -> Result<(), String> {
+    pub fn execute_script(&mut self, name: &str, source: &str) -> Result<(), String> {
+        let script_name = if name.is_empty() || name == "<inline>" {
+            "<script>"
+        } else {
+            name
+        };
         self.runtime
-            .execute_script("<script>", source)
+            .execute_script(script_name, source)
             .map_err(|e| format!("JS error: {}", e))?;
         Ok(())
     }

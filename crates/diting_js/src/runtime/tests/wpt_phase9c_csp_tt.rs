@@ -841,3 +841,167 @@ async fn worker_tt_spv_dispatch_and_reporting_observer() {
     assert_eq!(seen[0]["sample"], "eval|worker_eval_payload");
     assert_eq!(seen[1]["dir"], "connect-src");
 }
+
+#[test]
+fn phase10c_tt_sinks_attr_value_doc_write_meta_csp_and_window_brand() {
+    let mut rt = setup_csp_runtime(
+        "<html><head></head><body><div id='d'></div><iframe id='f'></iframe></body></html>",
+        "https://app.example/page.html",
+        &["require-trusted-types-for 'script'"],
+        &[],
+        "",
+        "",
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                // 1. Window.trustedTypes getter brand check + isolated iframe factory
+                const g = Object.getOwnPropertyDescriptor(window, 'trustedTypes').get;
+                let badReceiverThrew = false;
+                try { g.call({}); } catch (e) { badReceiverThrew = e instanceof TypeError; }
+                const ifr = document.getElementById('f');
+                const iframeTtDistinct = ifr.contentWindow.trustedTypes !== window.trustedTypes;
+
+                // 2. Attr.value stringifies TrustedScript and consults defaultPolicy
+                let dpSinks = [];
+                const p = trustedTypes.createPolicy('p1', {
+                    createHTML: s => s,
+                    createScript: s => s,
+                });
+                trustedTypes.createPolicy('default', {
+                    createHTML: (s, _, sink) => { dpSinks.push(sink); return s; },
+                    createScript: (s, _, sink) => { dpSinks.push(sink); return s; },
+                });
+                const d = document.getElementById('d');
+                d.setAttribute('onclick', p.createScript('1'));
+                const attr = d.getAttributeNode('onclick');
+                attr.value = p.createScript('2');
+
+                // 3. setAttributeNS ignores uppercase localName
+                let upperThrew = false;
+                try { ifr.setAttributeNS(null, 'SRCDOC', 'plain'); } catch (_) { upperThrew = true; }
+
+                // 4. Document.write stream reset after document.body.innerText = ''
+                document.body.innerText = '';
+                document.write(p.createHTML('abc'));
+                const w1 = document.body.innerText;
+                document.body.innerText = '';
+                document.write(p.createHTML('def'), p.createHTML('ghi'));
+                const w2 = document.body.innerText;
+
+                // 5. outerHTML on documentElement preserves NoModificationAllowedError
+                let outerErr = '';
+                try { document.documentElement.outerHTML = p.createHTML('<p>x</p>'); }
+                catch (e) { outerErr = e.name || ''; }
+
+                // 6. HTMLElement.prototype.innerText drops trust without throwing + script.setHTML empty
+                const sc = document.createElement('script');
+                let innerTextDirectThrew = false;
+                try {
+                    Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText').set.call(sc, '1+1');
+                } catch (_) { innerTextDirectThrew = true; }
+                let setHtmlText = '';
+                if (typeof sc.setHTML === 'function') {
+                    sc.setHTML('alert(1)');
+                    setHtmlText = sc.text;
+                }
+
+                // 7. Dynamic <meta> CSP inserted into document.head
+                const meta = document.createElement('meta');
+                meta.httpEquiv = 'Content-Security-Policy';
+                meta.content = "img-src 'none'";
+                document.head.appendChild(meta);
+                const imgBlocked = !globalThis.__diting_checkElementCsp('img', 'https://app.example/a.png');
+
+                return {
+                    badReceiverThrew,
+                    iframeTtDistinct,
+                    dpSinks,
+                    upperThrew,
+                    w1,
+                    w2,
+                    outerErr,
+                    innerTextDirectThrew,
+                    setHtmlText,
+                    imgBlocked,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(out["badReceiverThrew"], true);
+    assert_eq!(out["iframeTtDistinct"], true);
+    assert_eq!(out["dpSinks"], serde_json::json!(["Element onclick"]));
+    assert_eq!(out["upperThrew"], false);
+    assert_eq!(out["w1"], "abc");
+    assert_eq!(out["w2"], "defghi");
+    assert_eq!(out["outerErr"], "NoModificationAllowedError");
+    assert_eq!(out["innerTextDirectThrew"], false);
+    assert_eq!(out["setHtmlText"], "");
+    assert_eq!(out["imgBlocked"], true);
+}
+
+#[test]
+fn phase10c_csp3_trailing_dot_source_file_query_and_blob_self() {
+    use crate::security::{CspPolicyList, ViolationCtx};
+    use url::Url;
+
+    // 1. Trailing dot host-source
+    let mut csp = CspPolicyList::default();
+    csp.add_header_value("connect-src https://example.test.:8443");
+    let doc = Url::parse("https://example.test:8443/").unwrap();
+    let target = Url::parse("https://example.test.:8443/api").unwrap();
+    assert!(csp.allows_connect(Some(&doc), &target));
+
+    // 2. sourceFile strips ?query and clears invalid URLs
+    let mut sf_csp = CspPolicyList::default();
+    sf_csp.add_header_value("require-trusted-types-for 'script'");
+    let ctx_q = ViolationCtx {
+        doc_url: Some(&doc),
+        doc_uri: doc.as_str(),
+        referrer: "",
+        source_file: "https://dummy.test/app.js?secret=1#frag",
+        line: 3,
+        col: 4,
+    };
+    sf_csp.record_tt_sink_violation(ctx_q, "eval", "x");
+    let ctx_bad = ViolationCtx {
+        doc_url: Some(&doc),
+        doc_uri: doc.as_str(),
+        referrer: "",
+        source_file: "relative.js",
+        line: 1,
+        col: 1,
+    };
+    sf_csp.record_tt_sink_violation(ctx_bad, "eval", "y");
+    let vs = sf_csp.take_violations();
+    assert_eq!(vs[0].source_file, "https://dummy.test/app.js");
+    assert_eq!(vs[1].source_file, "");
+
+    // 3. Cross-origin frame-src strips blockedURI to origin
+    let mut f_csp = CspPolicyList::default();
+    f_csp.add_header_value("frame-src 'self'");
+    let xo = Url::parse("https://other.test:8443/secret/path?x=1").unwrap();
+    assert!(!f_csp.check_url_and_record(
+        ViolationCtx::simple(Some(&doc), doc.as_str(), ""),
+        "frame",
+        &xo,
+        None,
+        false,
+    ));
+    let fvs = f_csp.take_violations();
+    assert_eq!(fvs[0].blocked_uri, "https://other.test:8443");
+
+    // 4. `blob:` worker `'self'` unwrapping + `violated_directive == effective_directive`
+    let mut b_csp = CspPolicyList::default();
+    b_csp.add_header_value("script-src 'self'");
+    let blob_doc = Url::parse("blob:https://example.test:8443/uuid-1234").unwrap();
+    let same_target = Url::parse("https://example.test:8443/ok.js").unwrap();
+    let cross_target = Url::parse("https://evil.test/bad.js").unwrap();
+    assert!(b_csp
+        .check_policy_violations(Some(&blob_doc), "script-elem", &same_target)
+        .is_empty());
+    let bvs = b_csp.check_policy_violations(Some(&blob_doc), "script-elem", &cross_target);
+    assert_eq!(bvs.len(), 1);
+    assert_eq!(bvs[0].effective_directive, "script-src-elem");
+    assert_eq!(bvs[0].violated_directive, "script-src-elem");
+}

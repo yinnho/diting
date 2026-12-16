@@ -6,8 +6,11 @@
 //! - `globalThis.__diting_flushCspViolations()`
 //! - `globalThis.__diting_checkElementCsp(kind, url, nonceOrSample)`
 
+#[path = "csp_report_extra_d2.rs"]
+mod extra;
+
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::convert::{fail, illegal_constructor, illegal_invocation, throw_type_error};
+use super::convert::{fail, illegal_constructor, illegal_invocation};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
@@ -38,7 +41,7 @@ const CSP_BODY_FIELDS: [&str; 11] = [
     "columnNumber",
 ];
 
-pub(crate) fn csp_report_d2_external_refs() -> [RawCb; 17] {
+pub(crate) fn csp_report_d2_external_refs() -> [RawCb; 21] {
     [
         cb_illegal_ctor_csp,
         cb_report_body_to_json,
@@ -55,8 +58,12 @@ pub(crate) fn csp_report_d2_external_refs() -> [RawCb; 17] {
         cb_check_element_csp,
         cb_csp_load_iframe_src,
         cb_iframe_blocked_load,
-        cb_wasm_streaming_entry,
         cb_noop_catch,
+        extra::EXT_REFS[0],
+        extra::EXT_REFS[1],
+        extra::EXT_REFS[2],
+        extra::EXT_REFS[3],
+        extra::EXT_REFS[4],
     ]
 }
 
@@ -338,8 +345,9 @@ fn resolve_report_to_endpoint(
         return None;
     }
     let resolve = |raw: &str| -> Option<String> {
+        let base_s = base_url.strip_prefix("blob:").unwrap_or(base_url);
         let u = url::Url::parse(raw)
-            .or_else(|_| url::Url::parse(base_url).and_then(|b| b.join(raw)))
+            .or_else(|_| url::Url::parse(base_s).and_then(|b| b.join(raw)))
             .ok()?;
         matches!(u.scheme(), "http" | "https").then(|| u.to_string())
     };
@@ -407,6 +415,12 @@ fn post_csp_report(
         }
         return;
     };
+    let body_json = body_s.to_rust_string_lossy(tc);
+    if content_type == "application/csp-report"
+        && extra::should_suppress_duplicate_csp_report(tc, global, endpoint_url, &body_json)
+    {
+        return;
+    }
     let Some(fetch_fn) =
         get_prop(tc, global, "fetch").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
@@ -449,13 +463,28 @@ fn deliver_network_reports(
     v: Local<'_, v8::Object>,
 ) {
     let doc_uri = str_prop(scope, v, "documentURI");
+    let resolve_base = {
+        let cand = doc_uri.strip_prefix("blob:").unwrap_or(&doc_uri);
+        if url::Url::parse(cand)
+            .ok()
+            .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+        {
+            cand.to_string()
+        } else {
+            let loc = get_prop(scope, global, "location")
+                .and_then(|l| Local::<v8::Object>::try_from(l).ok())
+                .map(|l| str_prop(scope, l, "href"))
+                .unwrap_or_default();
+            loc.strip_prefix("blob:").unwrap_or(&loc).to_string()
+        }
+    };
     let report_to = str_prop(scope, v, "reportTo");
     let rep_ep = str_prop(scope, v, "reportingEndpoints");
     let rep_to_hdr = str_prop(scope, v, "reportToHeader");
 
     // CSP3 §5.3.2: matching `report-to` endpoint supersedes `report-uri`.
     if let Some(ep_url) =
-        resolve_report_to_endpoint(scope, &report_to, &rep_ep, &rep_to_hdr, &doc_uri)
+        resolve_report_to_endpoint(scope, &report_to, &rep_ep, &rep_to_hdr, &resolve_base)
     {
         let ua = get_prop(scope, global, "navigator")
             .and_then(|n| Local::<v8::Object>::try_from(n).ok())
@@ -522,7 +551,7 @@ fn deliver_network_reports(
     }
     let wrapper = v8::Object::new(scope);
     set_prop(scope, wrapper, "csp-report", inner.into());
-    let base = url::Url::parse(&doc_uri).ok();
+    let base = url::Url::parse(&resolve_base).ok();
     for i in 0..uris.length() {
         let Some(raw) = uris
             .get_index(scope, i)
@@ -1094,6 +1123,10 @@ unsafe extern "C" fn cb_check_element_csp(info: *const FunctionCallbackInfo) {
     } else {
         args.get(2).to_rust_string_lossy(scope)
     };
+    if kind == "img" && extra::consume_prechecked_img_csp(scope, global, &url) {
+        rv.set_bool(true);
+        return;
+    }
     rv.set_bool(check_element_csp(scope, global, &kind, &url, &extra));
 }
 
@@ -1164,111 +1197,6 @@ unsafe extern "C" fn cb_csp_load_iframe_src(info: *const FunctionCallbackInfo) {
                     }
                 }
             }
-        }
-    }
-}
-
-unsafe extern "C" fn cb_wasm_streaming_entry(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
-
-    if let Ok(step_arr) = Local::<v8::Array>::try_from(args.data()) {
-        let step = step_arr
-            .get_index(scope, 0)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        let import_obj = step_arr
-            .get_index(scope, 1)
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        if step == 10 || step == 11 {
-            let Ok(resp) = Local::<v8::Object>::try_from(args.get(0)) else {
-                throw_type_error(scope, "Argument 0 must be a Response");
-                return;
-            };
-            if !get_prop(scope, resp, "ok").is_some_and(|v| v.boolean_value(scope)) {
-                throw_type_error(
-                    scope,
-                    "HTTP error status code in WebAssembly streaming compilation",
-                );
-                return;
-            }
-            let ct = get_prop(scope, resp, "headers")
-                .and_then(|h| Local::<v8::Object>::try_from(h).ok())
-                .and_then(|h| {
-                    let ck = v8_str(scope, "content-type");
-                    call_method(scope, h, "get", &[ck.into()])
-                })
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            if !ct
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("application/wasm")
-            {
-                throw_type_error(
-                    scope,
-                    "Incorrect response MIME type. Expected 'application/wasm'.",
-                );
-                return;
-            }
-            let Some(ab_p) = call_method(scope, resp, "arrayBuffer", &[])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            else {
-                throw_type_error(scope, "Response missing arrayBuffer()");
-                return;
-            };
-            let next_data = v8::Array::new(scope, 2);
-            let next_step = v8::Integer::new(scope, if step == 10 { 20 } else { 21 });
-            next_data.set_index(scope, 0, next_step.into());
-            next_data.set_index(scope, 1, import_obj);
-            if let Some(cb) = mk_runtime_fn(scope, cb_wasm_streaming_entry, next_data.into(), 1) {
-                if let Some(p2) = call_method(scope, ab_p, "then", &[cb.into()]) {
-                    rv.set(p2);
-                }
-            }
-            return;
-        }
-        let Some(wasm) = get_prop(scope, global, "WebAssembly")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        else {
-            return;
-        };
-        let bytes = args.get(0);
-        let res = if step == 20 {
-            call_method(scope, wasm, "compile", &[bytes])
-        } else if import_obj.is_undefined() {
-            call_method(scope, wasm, "instantiate", &[bytes])
-        } else {
-            call_method(scope, wasm, "instantiate", &[bytes, import_obj])
-        };
-        if let Some(p) = res {
-            rv.set(p);
-        }
-        return;
-    }
-
-    let is_inst = args.data().int32_value(scope).unwrap_or(0) == 1;
-    let Some(resolved) = get_prop(scope, global, "Promise")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|pc| call_method(scope, pc, "resolve", &[args.get(0)]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let step_data = v8::Array::new(scope, 2);
-    let step_v = v8::Integer::new(scope, if is_inst { 11 } else { 10 });
-    step_data.set_index(scope, 0, step_v.into());
-    step_data.set_index(scope, 1, args.get(1));
-    if let Some(cb) = mk_runtime_fn(scope, cb_wasm_streaming_entry, step_data.into(), 1) {
-        if let Some(p) = call_method(scope, resolved, "then", &[cb.into()]) {
-            rv.set(p);
         }
     }
 }
@@ -1414,26 +1342,7 @@ fn install_reporting_interfaces(scope: &mut v8::PinScope<'_, '_>, global: Local<
     }
 }
 
-pub fn install_wasm_compile_streaming(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-) {
-    let Some(wasm) =
-        get_prop(scope, global, "WebAssembly").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    for (name, flag) in [("compileStreaming", 0i32), ("instantiateStreaming", 1i32)] {
-        if !get_prop(scope, wasm, name).is_some_and(|v| v.is_function()) {
-            let dv: Local<v8::Value> = v8::Integer::new(scope, flag).into();
-            if let Some(f) = make_native_fn(scope, cb_wasm_streaming_entry, name, 1, Some(dv)) {
-                let k = v8_str(scope, name);
-                let _ =
-                    wasm.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-            }
-        }
-    }
-}
+pub use extra::install_wasm_compile_streaming;
 
 pub(crate) fn install_reporting_interfaces_if_missing(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1477,4 +1386,5 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
                 global.define_own_property(scope, k.into(), w.into(), PropertyAttribute::DONT_ENUM);
         }
     }
+    extra::install_csp_extra_wrappers(scope, global);
 }

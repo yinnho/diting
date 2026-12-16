@@ -4,7 +4,7 @@
 //! `sendBeacon`, dynamic `<script>`, `<link>`, `<style>`, `<iframe>`, `<meta>`,
 //! `eval`/`Function`/`WebAssembly`, and `trustedTypes`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -36,6 +36,9 @@ thread_local! {
     /// for enforced `frame-ancestors` violations without changing its signature.
     static FRAME_REPORT_META: RefCell<HashMap<String, (String, String, u16)>> =
         RefCell::new(HashMap::new());
+    /// Depth counter suppressing spurious `connect-src` checks during
+    /// `ServiceWorkerContainer.prototype.register` (which already validated `worker-src`).
+    static SKIP_CONNECT_CSP_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Optional leading `\0file\0line\0col\0rest` callsite framing used by V8
@@ -117,6 +120,9 @@ pub(super) fn op_csp_allows_url(
     #[string] url: String,
     #[string] nonce: String,
 ) -> bool {
+    if kind == "connect" && SKIP_CONNECT_CSP_DEPTH.with(|c| c.get() > 0) {
+        return true;
+    }
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
     if gs.csp.borrow().is_empty() {
@@ -357,6 +363,9 @@ pub(super) fn op_csp_tt_policy_check(
     #[string] policy_name: String,
     is_dup: bool,
 ) -> bool {
+    if policy_name.starts_with("\x01SW_SKIP\x01") {
+        return true;
+    }
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
     if gs.csp.borrow().is_empty() {
@@ -386,16 +395,113 @@ pub(super) fn op_csp_check_policy(
     #[string] kind: String,
     #[string] target_url: String,
 ) -> String {
+    if kind == "__skip_connect_push__" {
+        SKIP_CONNECT_CSP_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+        return String::new();
+    }
+    if kind == "__skip_connect_pop__" {
+        SKIP_CONNECT_CSP_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+        return String::new();
+    }
     if policy_header.trim().is_empty() {
         return String::new();
+    }
+    let mut csp = CspPolicyList::default();
+    csp.add_header_value(&policy_header);
+    if kind == "__policy_flags__" {
+        let mut flags = 0i32;
+        if csp.needs_eval_gate() {
+            flags |= 1;
+        }
+        if csp.tt_sink_flags().0 {
+            flags |= 2;
+        }
+        return flags.to_string();
+    }
+    if matches!(
+        kind.as_str(),
+        "__check_eval__" | "__check_wasm__" | "__check_tt_sink__" | "__check_tt_policy__"
+    ) {
+        let (source_file, line, col, actual_base) = split_callsite_prefix(&base_url);
+        let doc_url = Url::parse(actual_base).ok();
+        let ctx = ViolationCtx {
+            doc_url: doc_url.as_ref(),
+            doc_uri: actual_base,
+            referrer: "",
+            source_file,
+            line,
+            col,
+        };
+        match kind.as_str() {
+            "__check_eval__" => {
+                let (flag_s, sample) = target_url.split_once('\0').unwrap_or(("0", &target_url));
+                let _ = csp.check_eval_and_record(ctx, false, flag_s == "1", sample);
+            }
+            "__check_wasm__" => {
+                let _ = csp.check_eval_and_record(ctx, true, false, &target_url);
+            }
+            "__check_tt_sink__" => {
+                let (sink, sample) = target_url.split_once('\0').unwrap_or((&target_url, ""));
+                let _ = csp.record_tt_sink_violation(ctx, sink, sample);
+            }
+            _ => {
+                let (dup_s, pname) = target_url.split_once('\0').unwrap_or(("0", &target_url));
+                let _ = csp.check_tt_policy_create(ctx, pname, dup_s == "1");
+            }
+        }
+        let violations = csp.take_violations();
+        if violations.is_empty() {
+            return String::new();
+        }
+        let items: Vec<serde_json::Value> = violations
+            .into_iter()
+            .map(|v| {
+                serde_json::json!({
+                    "effectiveDirective": v.effective_directive,
+                    "violatedDirective": v.violated_directive,
+                    "originalPolicy": v.original_policy,
+                    "blockedURI": v.blocked_uri,
+                    "sample": v.sample,
+                    "sourceFile": v.source_file,
+                    "lineNumber": v.line_number,
+                    "columnNumber": v.column_number,
+                    "reportTo": v.report_to.unwrap_or_default(),
+                    "reportUris": v.report_uris,
+                })
+            })
+            .collect();
+        return serde_json::Value::Array(items).to_string();
     }
     let Ok(target) = Url::parse(&target_url) else {
         return String::new();
     };
     let doc_url = Url::parse(&base_url).ok();
-    let mut csp = CspPolicyList::default();
-    csp.add_header_value(&policy_header);
-    let violations = csp.check_policy_violations(doc_url.as_ref(), &kind, &target);
+    let (base_kind, is_redirect) = match kind.strip_suffix(":redirect") {
+        Some(k) => (k, true),
+        None => (kind.as_str(), false),
+    };
+    if is_redirect {
+        let ctx = ViolationCtx::simple(doc_url.as_ref(), &base_url, "");
+        let _ = csp.check_url_and_record(ctx, base_kind, &target, None, true);
+        let violations = csp.take_violations();
+        if violations.is_empty() {
+            return String::new();
+        }
+        let items: Vec<serde_json::Value> = violations
+            .into_iter()
+            .map(|v| {
+                serde_json::json!({
+                    "effectiveDirective": v.effective_directive,
+                    "violatedDirective": v.violated_directive,
+                    "originalPolicy": v.original_policy,
+                    "reportTo": v.report_to.unwrap_or_default(),
+                    "reportUris": v.report_uris,
+                })
+            })
+            .collect();
+        return serde_json::Value::Array(items).to_string();
+    }
+    let violations = csp.check_policy_violations(doc_url.as_ref(), base_kind, &target);
     if violations.is_empty() {
         return String::new();
     }
@@ -515,6 +621,7 @@ fn resolve_frame_report_to_endpoint(
 /// and with an empty `referrer` (CSP3 §5.3 + §6.1.4).
 #[allow(clippy::too_many_arguments)]
 fn deliver_frame_ancestors_reports(
+    http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
     proxy_url: Option<String>,
     frame_url: Option<&Url>,
     frame_url_str: &str,
@@ -592,8 +699,14 @@ fn deliver_frame_ancestors_reports(
             }
         }
     }
+    let origin_hdr = frame_url
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|| "null".to_string());
     for (ep_url, content_type, body) in posts {
+        let hc = http_client.clone();
         let proxy = proxy_url.clone();
+        let origin_h = origin_hdr.clone();
         handle.spawn(async move {
             let Ok(parsed) = Url::parse(&ep_url) else {
                 return;
@@ -601,12 +714,17 @@ fn deliver_frame_ancestors_reports(
             if validate_fetch_url(&parsed).is_err() {
                 return;
             }
-            let Ok(client) = select_request_client(&ep_url, proxy.as_deref()).await else {
-                return;
+            let client = match &hc {
+                Some(c) => c.request_client(&ep_url).await,
+                None => match select_request_client(&ep_url, proxy.as_deref()).await {
+                    Ok(c) => c,
+                    Err(_) => return,
+                },
             };
             let _ = client
                 .post(ep_url.as_str())
                 .header("Content-Type", content_type)
+                .header("Origin", origin_h.as_str())
                 .body(body)
                 .send()
                 .await;
@@ -650,14 +768,15 @@ pub(super) fn op_csp_report_frame_ancestors(
     if violations.is_empty() {
         return;
     }
-    let proxy_url = {
+    let (http_client, proxy_url) = {
         let shared = state.borrow::<SharedState>().clone();
         let gs = shared.borrow();
-        gs.http_client
-            .as_ref()
-            .and_then(|c| c.proxy_url().map(str::to_string))
+        let hc = gs.http_client.clone();
+        let proxy = hc.as_ref().and_then(|c| c.proxy_url().map(str::to_string));
+        (hc, proxy)
     };
     deliver_frame_ancestors_reports(
+        http_client,
         proxy_url,
         frame_u.as_ref(),
         &frame_url,
@@ -685,16 +804,17 @@ pub(super) fn op_csp_allows_framing(
         csp.add_header_value(&csp_header);
         let violations = csp.check_frame_ancestors_violations(frame_u.as_ref(), &ancestors);
         if !violations.is_empty() {
-            let proxy_url = {
+            let (http_client, proxy_url) = {
                 let shared = state.borrow::<SharedState>().clone();
                 let gs = shared.borrow();
-                gs.http_client
-                    .as_ref()
-                    .and_then(|c| c.proxy_url().map(str::to_string))
+                let hc = gs.http_client.clone();
+                let proxy = hc.as_ref().and_then(|c| c.proxy_url().map(str::to_string));
+                (hc, proxy)
             };
             let (rep_ep, rep_to, status) =
                 meta.unwrap_or_else(|| (String::new(), String::new(), 200));
             deliver_frame_ancestors_reports(
+                http_client,
                 proxy_url,
                 frame_u.as_ref(),
                 &frame_url,

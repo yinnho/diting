@@ -344,6 +344,7 @@ fn parse_source_expr(raw: &str) -> Option<SourceExpr> {
 }
 
 fn is_valid_host_label_chars(h: &str) -> bool {
+    let h = h.strip_suffix('.').unwrap_or(h);
     !h.is_empty()
         && !h.starts_with('.')
         && !h.ends_with('.')
@@ -437,6 +438,12 @@ fn source_matches_url(
     target: &Url,
     is_redirect: bool,
 ) -> bool {
+    let blob_inner = doc_url.and_then(|du| {
+        du.as_str()
+            .strip_prefix("blob:")
+            .and_then(|inner| Url::parse(inner).ok())
+    });
+    let doc_url = blob_inner.as_ref().or(doc_url);
     let target_scheme = target.scheme().to_ascii_lowercase();
     match expr {
         SourceExpr::None
@@ -1111,14 +1118,13 @@ impl CspPolicyList {
             .unwrap_or_else(|| ctx.doc_uri.to_string());
         let source_file = if ctx.source_file.is_empty() {
             String::new()
-        } else if let Ok(u) = Url::parse(ctx.source_file) {
+        } else if let Ok(mut u) = Url::parse(ctx.source_file) {
+            if matches!(u.scheme(), "http" | "https" | "ws" | "wss") {
+                u.set_query(None);
+            }
             strip_url_for_report(&u)
         } else {
-            ctx.source_file
-                .split('#')
-                .next()
-                .unwrap_or(ctx.source_file)
-                .to_string()
+            String::new()
         };
         QueuedCspViolation {
             document_uri,
@@ -1181,7 +1187,7 @@ impl CspPolicyList {
         let Some((eff_name, chain, ext_kind)) = url_directive_chain(kind) else {
             return true;
         };
-        let blocked_uri = if is_redirect
+        let blocked_uri = if (is_redirect || eff_name == "frame-src")
             && ctx.doc_url.is_some_and(|du| {
                 matches!(target_url.scheme(), "http" | "https")
                     && du.origin() != target_url.origin()
@@ -1405,11 +1411,11 @@ impl CspPolicyList {
         };
         let mut out = Vec::new();
         for p in &self.policies {
-            if let Some((violated_dir, srcs)) = p.effective_named(chain) {
+            if let Some((_, srcs)) = p.effective_named(chain) {
                 if !sources_allow_url(srcs, doc_url, target_url) {
                     out.push(CspViolation {
                         effective_directive: eff_name.to_string(),
-                        violated_directive: violated_dir.to_string(),
+                        violated_directive: eff_name.to_string(),
                         original_policy: p.raw_policy.clone(),
                         report_to: p.report_to.clone(),
                         report_uris: p.report_uris.clone(),

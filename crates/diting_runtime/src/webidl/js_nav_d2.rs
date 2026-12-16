@@ -228,10 +228,12 @@ fn eval_in_iframe(
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, cdoc, "open", &[]);
-            let hv = v8_str(tc, &html);
-            let _ = call_method(tc, cdoc, "write", &[hv.into()]);
-            let _ = call_method(tc, cdoc, "close", &[]);
+            super::trusted_types_d2::with_skip_attr_tt_check(|| {
+                let _ = call_method(tc, cdoc, "open", &[]);
+                let hv = v8_str(tc, &html);
+                let _ = call_method(tc, cdoc, "write", &[hv.into()]);
+                let _ = call_method(tc, cdoc, "close", &[]);
+            });
             if tc.has_caught() {
                 tc.reset();
             }
@@ -321,7 +323,24 @@ unsafe extern "C" fn cb_js_nav_microtask(info: *const FunctionCallbackInfo) {
             }
         }
         match outcome {
-            EvalDefaultPolicyResult::Allowed(new_body) => final_body = new_body,
+            EvalDefaultPolicyResult::Allowed(new_body) => {
+                // W3C Trusted Types §4.2.1 Pre-Navigation Check: re-parse
+                // `"javascript:" + result` as a URL; failure reports a TT
+                // violation and aborts (when enforced) without rethrowing.
+                if url::Url::parse(&format!("javascript:{new_body}")).is_err() {
+                    let cs = (!file.is_empty() || line > 0 || col > 0).then_some((
+                        file.as_str(),
+                        line,
+                        col,
+                    ));
+                    record_tt_violation_with_callsite(scope, global, "Location href", &body, cs);
+                    if enforced {
+                        return;
+                    }
+                } else {
+                    final_body = new_body;
+                }
+            }
             EvalDefaultPolicyResult::Threw | EvalDefaultPolicyResult::Rejected => {
                 let cs =
                     (!file.is_empty() || line > 0 || col > 0).then_some((file.as_str(), line, col));
