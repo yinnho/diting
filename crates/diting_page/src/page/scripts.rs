@@ -1278,12 +1278,11 @@ impl Page {
             })
             .max();
         let (early_async_classic, late_async_classic): (Vec<usize>, Vec<usize>) =
-            match max_defer_rank {
-                Some(max_dr) => async_classic_indices
-                    .into_iter()
-                    .partition(|idx| wave2_arrival_rank.get(idx).is_some_and(|&r| r < max_dr)),
-                None => (Vec::new(), async_classic_indices),
-            };
+            async_classic_indices.into_iter().partition(|idx| {
+                all_to_execute[*idx].blocking_render
+                    || max_defer_rank
+                        .is_some_and(|dr| wave2_arrival_rank.get(idx).is_some_and(|&r| r < dr))
+            });
 
         if let Some(js) = &mut self.js {
             let rs_wd = js.arm_watchdog(std::time::Duration::from_secs(5));

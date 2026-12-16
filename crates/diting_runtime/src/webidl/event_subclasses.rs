@@ -820,6 +820,12 @@ fn details_has_direct_summary(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8
     false
 }
 
+fn is_html_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    super::blob_form_d1e::get_prop(scope, el, "namespaceURI")
+        .filter(|v| v.is_string())
+        .is_none_or(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml")
+}
+
 fn classify_activation_el(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
@@ -829,7 +835,14 @@ fn classify_activation_el(
     {
         return None;
     }
-    match el_tag_upper(scope, el).as_str() {
+    let tag = el_tag_upper(scope, el);
+    if !is_html_el(scope, el) {
+        if tag == "A" && el_has_attr(scope, el, "href") {
+            return Some(ActKind::Link);
+        }
+        return None;
+    }
+    match tag.as_str() {
         "INPUT" => {
             let ty = el_attr_str(scope, el, "type")
                 .unwrap_or_default()
@@ -874,7 +887,10 @@ fn find_single_activation_target<'s>(
         if let Some(kind) = classify_activation_el(scope, n) {
             return Some((n, kind));
         }
-        if step == 0 && el_tag_upper(scope, n) == "DETAILS" && !details_has_direct_summary(scope, n)
+        if step == 0
+            && is_html_el(scope, n)
+            && el_tag_upper(scope, n) == "DETAILS"
+            && !details_has_direct_summary(scope, n)
         {
             return Some((n, ActKind::Summary));
         }
@@ -1090,6 +1106,7 @@ fn run_single_activation_behavior(
                 if super::blob_form_d1e::get_prop(scope, n, "nodeType")
                     .and_then(|v| v.int32_value(scope))
                     == Some(1)
+                    && is_html_el(scope, n)
                     && super::blob_form_d1e::call_method(scope, n, "matches", &[sel_v.into()])
                         .is_some_and(|v| v.boolean_value(scope))
                 {

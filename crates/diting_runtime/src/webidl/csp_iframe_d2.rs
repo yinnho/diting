@@ -821,28 +821,36 @@ function handlePrefetchLinkEl(el) {
   }
 }
 
-function scanPrefetchSubtree(node) {
+function walkSubtreeForTag(node, lo, hi, fn) {
   if (!node || typeof node !== 'object') return;
   const nt = node.nodeType;
   if (nt !== 1 && nt !== 11) return;
-  if (nt === 1) handlePrefetchLinkEl(node);
-  if (typeof node.querySelectorAll === 'function') {
-    const links = node.querySelectorAll('link[rel]');
-    for (let i = 0; i < links.length; i++) handlePrefetchLinkEl(links[i]);
+  if (nt === 1) {
+    const ln = node.localName || node.tagName;
+    if (ln === lo || ln === hi) fn(node);
+  }
+  let ch = node.firstElementChild;
+  if (!ch) return;
+  const stack = [ch];
+  while (stack.length) {
+    const el = stack.pop();
+    const ln = el.localName || el.tagName;
+    if (ln === lo || ln === hi) fn(el);
+    const sib = el.nextElementSibling;
+    if (sib) stack.push(sib);
+    const fc = el.firstElementChild;
+    if (fc) stack.push(fc);
   }
 }
 
+function scanPrefetchSubtree(node) {
+  walkSubtreeForTag(node, 'link', 'LINK', handlePrefetchLinkEl);
+}
+
 function markNonParserScripts(node) {
-  if (!node || typeof node !== 'object') return;
-  const nt = node.nodeType;
-  if (nt !== 1 && nt !== 11) return;
-  if (nt === 1 && String(node.localName || node.tagName || '').toLowerCase() === 'script') {
-    node._ditingNonParserScript = true;
-  }
-  if (typeof node.querySelectorAll === 'function') {
-    const ss = node.querySelectorAll('script');
-    for (let i = 0; i < ss.length; i++) ss[i]._ditingNonParserScript = true;
-  }
+  walkSubtreeForTag(node, 'script', 'SCRIPT', (el) => {
+    el._ditingNonParserScript = true;
+  });
 }
 
 for (const [proto, meth] of [
@@ -853,32 +861,54 @@ for (const [proto, meth] of [
 ]) {
   if (proto && typeof proto[meth] === 'function' && !proto[meth].__ditingCspScanWrapped) {
     const orig = proto[meth];
+    const isSingle = meth === 'appendChild' || meth === 'insertBefore';
     const wrapped = function() {
-      try {
-        if (meth === 'appendChild' || meth === 'insertBefore') {
-          markNonParserScripts(arguments[0]);
-        } else {
-          for (let i = 0; i < arguments.length; i++) markNonParserScripts(arguments[i]);
+      const a0 = arguments[0];
+      if (isSingle) {
+        if (a0 && typeof a0 === 'object') {
+          const nt = a0.nodeType;
+          if (nt === 1) {
+            const ln = a0.localName || a0.tagName;
+            if (ln === 'script' || ln === 'SCRIPT') a0._ditingNonParserScript = true;
+            if (a0.firstElementChild) markNonParserScripts(a0);
+          } else if (nt === 11) {
+            markNonParserScripts(a0);
+          }
         }
-      } catch (_) {}
+      } else {
+        for (let i = 0; i < arguments.length; i++) markNonParserScripts(arguments[i]);
+      }
       const res = orig.apply(this, arguments);
       try {
         if (this && (this === globalThis.document || this.isConnected)) {
-          if (meth === 'appendChild' || meth === 'insertBefore') {
-            scanPrefetchSubtree(arguments[0]);
-            if (hasDocCsp()) scanInsertedSubtreeForCsp(arguments[0]);
+          const csp = hasDocCsp();
+          if (isSingle) {
+            if (a0 && typeof a0 === 'object') {
+              const nt = a0.nodeType;
+              if (nt === 1) {
+                const ln = a0.localName || a0.tagName;
+                if (ln === 'link' || ln === 'LINK') handlePrefetchLinkEl(a0);
+                if (a0.firstElementChild) scanPrefetchSubtree(a0);
+              } else if (nt === 11) {
+                scanPrefetchSubtree(a0);
+              }
+              if (csp) scanInsertedSubtreeForCsp(a0);
+            }
           } else {
             for (let i = 0; i < arguments.length; i++) {
               scanPrefetchSubtree(arguments[i]);
-              if (hasDocCsp()) scanInsertedSubtreeForCsp(arguments[i]);
+              if (csp) scanInsertedSubtreeForCsp(arguments[i]);
             }
           }
         }
       } catch (_) {}
       return res;
     };
+    try {
+      Object.defineProperty(wrapped, 'length', { value: orig.length, configurable: true });
+      Object.defineProperty(wrapped, 'name', { value: orig.name || meth, configurable: true });
+    } catch (_) {}
     wrapped.__ditingCspScanWrapped = true;
-    try { Object.defineProperty(wrapped, 'name', { value: meth, configurable: true }); } catch (_) {}
     try { proto[meth] = wrapped; } catch (_) {}
   }
 }

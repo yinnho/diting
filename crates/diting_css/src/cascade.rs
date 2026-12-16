@@ -672,15 +672,18 @@ pub fn cascade_element(
         {
             style.position = Some(PositionMode::Absolute);
         }
-        if scheme_dark_of(&style) {
-            if style.color == pre_dialog_color.0 && style.color_modern == pre_dialog_color.1 {
-                style.color = Some(Color(255, 255, 255, 255));
-            }
-            if style.background_color == pre_dialog_bg.0
-                && style.background_color_modern == pre_dialog_bg.1
-            {
-                style.background_color = Some(Color(18, 18, 18, 255));
-            }
+        let (ua_fg, ua_bg) = if scheme_dark_of(&style) {
+            (Color(255, 255, 255, 255), Color(18, 18, 18, 255))
+        } else {
+            (Color(0, 0, 0, 255), Color(255, 255, 255, 255))
+        };
+        if style.color == pre_dialog_color.0 && style.color_modern == pre_dialog_color.1 {
+            style.color = Some(ua_fg);
+        }
+        if style.background_color == pre_dialog_bg.0
+            && style.background_color_modern == pre_dialog_bg.1
+        {
+            style.background_color = Some(ua_bg);
         }
     }
     // HTML UA `!important`: `input[type="hidden" i]` and `audio:not([controls])`
