@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & Wiki
+    url: https://github.com/yinnho/diting/wiki
+    about: Installation, HTTP API, CDP/Playwright, WebMCP, and benchmark guides.
+  - name: Q&A and Discussions
+    url: https://github.com/yinnho/diting/discussions
+    about: Ask questions, share agent integrations, or discuss architecture.
+  - name: Report a Security Vulnerability
+    url: https://github.com/yinnho/diting/security/advisories/new
+    about: Privately report security issues (please do not open public issues).

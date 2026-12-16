@@ -67,6 +67,8 @@ __pycache__/
 /*
 !.gitattributes
 !/ARCHITECTURE.md
+!/CODE_OF_CONDUCT.md
+!/CONTRIBUTING.md
 !/PLUGIN_PROTOCOL.md
 !/.cargo/
 !/.config/

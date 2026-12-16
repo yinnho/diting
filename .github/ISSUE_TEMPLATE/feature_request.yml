@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest an engine, protocol, WebMCP, or CLI capability
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: Diting is a local, self-hosted, single-binary Rust + V8 information engine for AI agents (no hosted SaaS or Chromium wrapper).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case / problem to solve
+      description: What agent workflow or web-platform capability does this unlock?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design or API
+      description: HTTP route, CDP method, CLI flag, or engine behavior you have in mind.

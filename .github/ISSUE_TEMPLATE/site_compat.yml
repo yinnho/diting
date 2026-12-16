@@ -1,0 +1,36 @@
+name: Site or WPT compatibility report
+description: Report a website rendering/extraction issue or an upstream WPT test failure
+labels: ["compat"]
+body:
+  - type: input
+    id: target
+    attributes:
+      label: URL or WPT test path
+      description: Public URL or upstream WPT path (e.g. `fetch/api/basic/headers.any.js`).
+    validations:
+      required: true
+  - type: dropdown
+    id: face
+    attributes:
+      label: Protocol face used
+      options:
+        - HTTP REST (/fetch, /session)
+        - CDP / Playwright (connectOverCDP)
+        - Native WebMCP
+        - diting-wpt-runner
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Observed vs. expected behavior
+      description: Include Diting output, error message, or screenshot if helpful.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Diting version
+      placeholder: v0.15.0
+    validations:
+      required: true

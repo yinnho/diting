@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a crash, incorrect behavior, or regression in HTTP, CDP, WebMCP, or the engine
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      description: Command, curl/Playwright snippet, or minimal HTML/JS fixture.
+      placeholder: |
+        curl -sS -X POST http://127.0.0.1:8089/fetch \
+          -H 'Content-Type: application/json' \
+          -d '{"url":"https://example.com","format":"markdown"}'
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Diting version & commit
+      description: Output of `diting --version` or `curl -sS http://127.0.0.1:8089/health`.
+      placeholder: v0.15.0 (4d279c2f)
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS & architecture
+      placeholder: macOS arm64 / Linux x86_64 / Windows x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      render: shell
