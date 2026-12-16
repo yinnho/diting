@@ -5,11 +5,15 @@
 **The information engine built for agents.** One Rust binary, zero Chromium, zero Docker. See, read, find, act, remember.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh | sh
-diting  # → HTTP on :8089, everything below is plain REST
+brew install yinnho/tap/diting
+# or universal 5-platform installer:
+curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
+DITING_BIND=127.0.0.1:8089 diting  # → HTTP, CDP & native WebMCP on :8089
 ```
 
-![Diting rendering its homepage at diting.aginx.net](web/readme-demo.png)
+![Diting v0.15.0 18-second Agent Race: 23.38 MB cold RSS, -92.0% LLM context tokens, -86.8% WebMCP tokens, 72.38% across 47 upstream WPT Tier-A suites](https://diting.aginx.net/videos/v0150-agent-race.gif)
+
+*Live interactive 47-suite WPT scorecard: [diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [Homepage](https://diting.aginx.net/)*
 
 ## Why agents need their own information engine
 

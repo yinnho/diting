@@ -11,16 +11,20 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/yinnho/diting)](https://github.com/yinnho/diting/releases/latest)
 [![skills.sh](https://skills.sh/b/yinnho/diting)](https://skills.sh/yinnho/diting)
-[![X](https://img.shields.io/badge/X-%40diting-black?logo=x)](https://x.com/diting)
+[![X](https://img.shields.io/badge/X-%40aginxbrowser-black?logo=x)](https://x.com/aginxbrowser)
 
 > 人有 Chrome，Agent 有 Diting。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh | sh
-diting  # → HTTP 服务在 :8089，以下全部是普通 REST
+brew install yinnho/tap/diting
+# 或五平台通用安装脚本：
+curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
+DITING_BIND=127.0.0.1:8089 diting  # → HTTP、CDP 与原生 WebMCP 共用 :8089
 ```
 
-![Diting 渲染的官网首页 diting.aginx.net](web/readme-demo.png)
+![Diting v0.15.0 18 秒实测演示：23.38 MB 冷启动、-92.0% 上下文 Token、原生 WebMCP -86.8%、47 套件上游 WPT 72.38%](https://diting.aginx.net/videos/v0150-agent-race.gif)
+
+*47 套件交互式 WPT 看板：[diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [官网](https://diting.aginx.net/)*
 
 ## 为什么 agent 需要自己的信息引擎
 

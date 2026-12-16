@@ -240,10 +240,10 @@ footer a { color: var(--accent); }
     <div class="install-box">
       <div class="install-label">Install locally on macOS, Linux, or Windows — plain HTTP &amp; CDP on :8089</div>
       <div class="install-cmd">
-        <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh &amp;&amp; sh install.sh &amp;&amp; diting</code>
+        <code id="install-cmd">brew install yinnho/tap/diting &amp;&amp; DITING_BIND=127.0.0.1:8089 diting</code>
         <button class="copy-btn" onclick="copyInstall()" id="copy-btn">Copy</button>
       </div>
-      <div class="install-hint">Review <a href="https://raw.githubusercontent.com/yinnho/diting/main/install.sh">install.sh</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.15.0">v0.15.0 releases (5 platforms)</a> · <a href="/wpt.html">47-suite WPT scorecard</a> · <a href="#quickstart">HTTP &amp; Playwright quick start</a></div>
+      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms) · <a href="https://github.com/yinnho/diting/releases/tag/v0.15.0">v0.15.0 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a> · <a href="#quickstart">HTTP &amp; Playwright quick start</a></div>
     </div>
 
     <div class="stats">
@@ -284,6 +284,9 @@ footer a { color: var(--accent); }
     </div>
 
     <div class="chart-grid">
+      <div style="border-radius:12px; overflow:hidden; border:1px solid var(--border); background:#0b111b;">
+        <video src="/videos/v0150-agent-race.mp4" poster="/videos/v0150-agent-race-poster.png" controls autoplay muted loop playsinline style="width:100%; display:block;"></video>
+      </div>
       <div class="chart-frame">
         <img src="/charts/fig4-wpt-tier-a-evolution-en.png" alt="Diting v0.15.0 official upstream WPT Tier-A 47-suite progress from 43.97% to 72.38% (7,359 / 10,167 cases, 97.77% subtests)">
       </div>
