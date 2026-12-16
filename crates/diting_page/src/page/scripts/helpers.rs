@@ -54,11 +54,12 @@ pub(super) fn decode_classic_script_body(
 }
 
 /// Parse an encoded cached-error marker emitted by `ModuleMap::instantiate_module`:
-/// `"Module load error: __DITING_MOD_ERR__:<err_slot_id>:<filename>"`.
+/// `"Module load error: __DITING_MOD_ERR__:<err_slot_id>:<filename>[\n<detail>]"`.
 pub(super) fn parse_mod_err_marker(err: &str) -> Option<(usize, &str)> {
     let pos = err.find("__DITING_MOD_ERR__:")?;
     let rest = &err[pos + "__DITING_MOD_ERR__:".len()..];
-    let (id_str, file) = rest.split_once(':')?;
+    let first_line = rest.split('\n').next().unwrap_or(rest);
+    let (id_str, file) = first_line.split_once(':')?;
     let err_id = id_str.parse::<usize>().ok()?;
     Some((err_id, file))
 }

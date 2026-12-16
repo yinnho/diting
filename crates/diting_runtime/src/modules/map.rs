@@ -600,11 +600,19 @@ impl ModuleMap {
     ) -> Result<(), super::ModuleError> {
         match self.instantiate_module_raw(scope, id) {
             Ok(()) => Ok(()),
-            Err((Some(err_id), url, super::ModuleError::Exception(_))) => {
+            Err((Some(err_id), url, super::ModuleError::Exception(exc_g))) => {
                 let clean = strip_inline_module_marker(&url);
-                Err(super::ModuleError::Loader(ModuleLoaderError::generic(
-                    format!("__DITING_MOD_ERR__:{err_id}:{clean}"),
-                )))
+                let exc_local = v8::Local::new(scope, exc_g);
+                let detail = exc_local
+                    .to_string(scope)
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let msg = if detail.is_empty() {
+                    format!("__DITING_MOD_ERR__:{err_id}:{clean}")
+                } else {
+                    format!("__DITING_MOD_ERR__:{err_id}:{clean}\n{detail}")
+                };
+                Err(super::ModuleError::Loader(ModuleLoaderError::generic(msg)))
             }
             Err((_, _, other)) => Err(other),
         }

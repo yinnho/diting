@@ -449,7 +449,7 @@ impl SigInputEntry {
     }
 }
 
-fn parse_sf_quoted_string<'a>(s: &'a str) -> Option<(String, &'a str)> {
+fn parse_sf_quoted_string(s: &str) -> Option<(String, &str)> {
     let rest = s.strip_prefix('"')?;
     let mut out = String::new();
     let mut chars = rest.char_indices();
@@ -466,14 +466,14 @@ fn parse_sf_quoted_string<'a>(s: &'a str) -> Option<(String, &'a str)> {
     None
 }
 
-fn parse_sf_params<'a>(mut s: &'a str) -> Option<(Vec<SfParam>, &'a str)> {
+fn parse_sf_params(mut s: &str) -> Option<(Vec<SfParam>, &str)> {
     let mut params = Vec::new();
     loop {
-        let trimmed = s.trim_start_matches(|c: char| c == ' ' || c == '\t');
+        let trimmed = s.trim_start_matches([' ', '\t']);
         let Some(after_semi) = trimmed.strip_prefix(';') else {
             break;
         };
-        s = after_semi.trim_start_matches(|c: char| c == ' ' || c == '\t');
+        s = after_semi.trim_start_matches([' ', '\t']);
         let key_end = s
             .find(|c: char| {
                 !(c.is_ascii_lowercase()
@@ -498,7 +498,7 @@ fn parse_sf_params<'a>(mut s: &'a str) -> Option<(Vec<SfParam>, &'a str)> {
                 s = rem;
             } else {
                 let val_end = after_eq
-                    .find(|c: char| c == ';' || c == ' ' || c == '\t' || c == ')')
+                    .find([';', ' ', '\t', ')'])
                     .unwrap_or(after_eq.len());
                 let raw_val = &after_eq[..val_end];
                 if raw_val.is_empty() {
@@ -541,7 +541,7 @@ fn parse_signature_input_header(raw: &str) -> Vec<SigInputEntry> {
         let mut components = Vec::new();
         let mut ok = true;
         loop {
-            cur = cur.trim_start_matches(|c: char| c == ' ' || c == '\t');
+            cur = cur.trim_start_matches([' ', '\t']);
             if let Some(after_close) = cur.strip_prefix(')') {
                 cur = after_close;
                 break;

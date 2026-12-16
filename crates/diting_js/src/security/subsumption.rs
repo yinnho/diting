@@ -33,16 +33,13 @@ pub fn validate_required_csp(raw: &str) -> Option<String> {
     }
     let mut saw_directive = false;
     for part in raw.split(';') {
-        let dir = part.trim_matches(|c: char| c == ' ' || c == '\t');
+        let dir = part.trim_matches([' ', '\t']);
         if dir.is_empty() {
             continue;
         }
         saw_directive = true;
-        let (name, val) = match dir.find(|c: char| c == ' ' || c == '\t') {
-            Some(i) => (
-                &dir[..i],
-                dir[i..].trim_matches(|c: char| c == ' ' || c == '\t'),
-            ),
+        let (name, val) = match dir.find([' ', '\t']) {
+            Some(i) => (&dir[..i], dir[i..].trim_matches([' ', '\t'])),
             None => (dir, ""),
         };
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {

@@ -758,6 +758,8 @@ pub(super) fn find_owner_iframe_csp<'s>(
     Some((iframe_csp, doc, win))
 }
 
+// Carries the V8 handles (global, iframe CSP/doc/win) and sink descriptor directly to avoid an extra helper struct across callers.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_iframe_tt_sink<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

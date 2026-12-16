@@ -439,19 +439,6 @@ function hasDocCsp() {
   return false;
 }
 
-// 0. Report `prefetch` as supported on `HTMLLinkElement.relList`.
-const dtlProto = globalThis.DOMTokenList && DOMTokenList.prototype;
-if (dtlProto && typeof dtlProto.supports === 'function' && !dtlProto.supports.__ditingPrefetchWrapped) {
-  const origSup = dtlProto.supports;
-  const wrappedSup = function supports(token) {
-    const ok = origSup.apply(this, arguments);
-    if (!ok && String(token || '').toLowerCase() === 'prefetch') return true;
-    return ok;
-  };
-  wrappedSup.__ditingPrefetchWrapped = true;
-  try { dtlProto.supports = wrappedSup; } catch (_) {}
-}
-
 // 1. Hide CSP-blocked inline `<style>` elements from `document.styleSheets`.
 if (typeof globalThis._elementSheet === 'function' && !globalThis._elementSheet.__ditingCspWrapped) {
   const origElemSheet = globalThis._elementSheet;

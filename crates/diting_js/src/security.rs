@@ -494,6 +494,7 @@ fn directive_allows_external_integrity(sources: &[SourceExpr], integrity: Option
     hashes_ok && keys_ok
 }
 
+#[allow(clippy::too_many_arguments)] // CSP3 external-source match takes URL, nonce, integrity, raw URL, kind, and redirect flag.
 fn directive_allows_external(
     sources: &[SourceExpr],
     doc_url: Option<&Url>,
@@ -1457,7 +1458,6 @@ fn sources_allow_url(sources: &[SourceExpr], doc_url: Option<&Url>, target_url: 
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
     use sha2::{Digest, Sha256, Sha384};
 
     #[test]
