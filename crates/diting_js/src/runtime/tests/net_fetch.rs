@@ -2545,3 +2545,92 @@ async fn phase3_fetch_and_eventsource_spec_edges() {
     assert_eq!(v["b64Text"], "Hello", "{v}");
     assert_eq!(v["cachedSigAborted"], false, "{v}");
 }
+
+/// Networking completions (`fetch` / `XMLHttpRequest`) must not be starved behind
+/// a deep SPA macrotask/timer backlog (`qlen > 8`), while still yielding to a
+/// shallow responsive macrotask queue per HTML §8.1.7.3.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn fetch_settlement_does_not_starve_behind_deep_macrotask_queue() {
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 202 Accepted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{port}/compose"));
+    let out = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // Flood the macrotask queue with 25 tasks that each burn ~15ms,
+                // simulating a heavy SPA layout-poll timer backlog (qlen > 8).
+                let tasksDoneWhenXhrLoaded = -1;
+                let tasksDone = 0;
+                const burn = (ms) => {
+                    const end = performance.now() + ms;
+                    while (performance.now() < end) {}
+                };
+                for (let i = 0; i < 25; i++) {
+                    _runAsMacrotask(() => {
+                        burn(15);
+                        tasksDone++;
+                    });
+                }
+                const xhrRes = await new Promise((resolve, reject) => {
+                    const x = new XMLHttpRequest();
+                    x.open('POST', '/init', true);
+                    x.onload = () => {
+                        tasksDoneWhenXhrLoaded = tasksDone;
+                        resolve({ status: x.status, body: x.responseText });
+                    };
+                    x.onerror = () => reject(new Error('xhr error'));
+                    x.send(null);
+                });
+
+                // Also verify a normal fetch completes cleanly on the same backlog.
+                const f = await fetch('/init', { method: 'POST' });
+                return {
+                    xhrStatus: xhrRes.status,
+                    xhrBody: xhrRes.body,
+                    fetchStatus: f.status,
+                    tasksDoneWhenXhrLoaded,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+
+    let v = out.value.unwrap();
+    assert_eq!(v["xhrStatus"], 202, "{v}");
+    assert_eq!(v["xhrBody"], r#"{"ok":true}"#, "{v}");
+    assert_eq!(v["fetchStatus"], 202, "{v}");
+    let done_at_load = v["tasksDoneWhenXhrLoaded"].as_i64().unwrap_or(99);
+    assert!(
+        done_at_load < 25,
+        "XHR response must settle before all 25 queued macrotasks drain (got {done_at_load}/25)"
+    );
+}

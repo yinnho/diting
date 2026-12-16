@@ -470,6 +470,84 @@ fn on_demand_burst_borrowed_layout_resolves_fresh_after_cooldown_expires() {
 
 #[cfg(feature = "screenshot")]
 #[test]
+fn on_demand_burst_cooldown_stays_active_across_cooldown_boundary() {
+    use super::layout_run::ensure_layout_run;
+    use super::state::JsState;
+
+    let body: String = (0..650)
+        .map(|i| format!("<div id='b{i}' style='height:10px'>row {i}</div>"))
+        .collect();
+    let dom = diting_dom::parse_html(&format!("<html><body>{body}</body></html>"));
+    assert!(dom.len() > 600);
+
+    let gs = JsState {
+        layout_policy: crate::LayoutPolicy::OnDemand,
+        ..Default::default()
+    };
+
+    let e0 = dom.layout_epoch();
+    ensure_layout_run(&gs, &dom, e0);
+    assert_eq!(gs.solves.get(), 1);
+
+    // Simulate a previous heavy solve whose 1200ms cooldown (> 500ms burst window)
+    // just expired 50ms ago. The first fresh solve after cooldown expiry must keep
+    // burst_count >= 2 and arm a fresh non-zero cooldown rather than resetting to 1
+    // and double-solving on the very next DOM mutation.
+    gs.last_layout_solve_at.set(Some((
+        std::time::Instant::now() - std::time::Duration::from_millis(1250),
+        std::time::Duration::from_millis(1200),
+        2,
+    )));
+    let body_id = dom.query_selector("body").unwrap().unwrap();
+    let append_div = |dom: &diting_dom::DomTree| {
+        let el = dom.new_node(diting_dom::NodeData::Element {
+            name: diting_html5ever::QualName::new(
+                None,
+                diting_html5ever::ns!(html),
+                diting_html5ever::LocalName::from("div"),
+            ),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        dom.append_child(body_id, el);
+    };
+
+    append_div(&dom);
+    let e1 = dom.layout_epoch();
+    ensure_layout_run(&gs, &dom, e1);
+    assert_eq!(
+        gs.solves.get(),
+        2,
+        "expired cooldown must run one fresh solve"
+    );
+    let (_, next_cooldown, next_count) = gs.last_layout_solve_at.get().expect("solve timestamp");
+    assert!(
+        next_count >= 3,
+        "burst_count must continue across cooldown boundary, got {next_count}"
+    );
+    assert!(
+        next_cooldown >= std::time::Duration::from_millis(80),
+        "post-boundary solve must immediately re-arm cooldown, got {next_cooldown:?}"
+    );
+
+    // A second mutation immediately after must borrow instead of double-solving.
+    append_div(&dom);
+    let e2 = dom.layout_epoch();
+    ensure_layout_run(&gs, &dom, e2);
+    assert_eq!(
+        gs.solves.get(),
+        2,
+        "immediate next mutation must reuse cooldown instead of running a back-to-back solve"
+    );
+    assert!(gs.layout_burst_borrowed.get());
+}
+
+#[cfg(feature = "screenshot")]
+#[test]
 fn on_demand_borrowed_layout_does_not_report_zero_rect_for_new_connected_node() {
     use super::dom_style::dom_cmd_geometry;
     use super::layout_run::ensure_layout_run;

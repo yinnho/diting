@@ -734,7 +734,11 @@ pub(crate) fn ensure_styles_needed(
     let run = layout_run_all(gs, dom, false);
     let solve_elapsed = solve_start.elapsed();
     let burst_count = match (prev, gap_since_prev) {
-        (Some((_, _, count)), Some(gap)) if gap < LAYOUT_BURST_WINDOW => count.saturating_add(1),
+        (Some((_, prev_cooldown, count)), Some(gap))
+            if gap.saturating_sub(prev_cooldown) < LAYOUT_BURST_WINDOW =>
+        {
+            count.saturating_add(1)
+        }
         _ => 1,
     };
     let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD {
@@ -796,7 +800,9 @@ pub(crate) fn ensure_layout_run_needed(
         let run = layout_run_all(gs, dom, true);
         let solve_elapsed = solve_start.elapsed();
         let burst_count = match (prev, gap_since_prev) {
-            (Some((_, _, count)), Some(gap)) if gap < LAYOUT_BURST_WINDOW => {
+            (Some((_, prev_cooldown, count)), Some(gap))
+                if gap.saturating_sub(prev_cooldown) < LAYOUT_BURST_WINDOW =>
+            {
                 count.saturating_add(1)
             }
             _ => 1,

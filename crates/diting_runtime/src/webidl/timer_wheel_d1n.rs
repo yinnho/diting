@@ -1248,21 +1248,35 @@ pub(super) unsafe extern "C" fn cb_tb_drain_step(info: *const FunctionCallbackIn
     }
 }
 
-/// True when the macrotask queue currently has pending items and is not stalled.
+/// True when the macrotask queue currently has a shallow, responsive batch of
+/// pending items and is not stalled.
 /// Used by task sources such as `fetch()` settlement (HTML §8.1.7.3) so async
-/// op completions do not preempt already-queued MessageChannel/timer macrotasks.
+/// op completions do not preempt a shallow pending MessageChannel/timer turn,
+/// while never starving completed network responses behind a deep or sluggish
+/// SPA timer backlog (networking and timer task sources are distinct queues).
 pub(super) fn mt_queue_pending(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    let qlen = get_prop(scope, global, "__MT_STATE")
+    const MAX_FETCH_DEFER_QLEN: f64 = 8.0;
+    const MAX_FETCH_DEFER_LAG_MS: f64 = 50.0;
+    let Some(state) = get_prop(scope, global, "__MT_STATE")
         .filter(|v| v.is_function())
         .and_then(|_| call_global(scope, global, "__MT_STATE", &[]))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|o| get_prop(scope, o, "qlen"))
+    else {
+        return false;
+    };
+    let qlen = get_prop(scope, state, "qlen")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    if qlen <= 0.0 {
+    if qlen <= 0.0 || qlen > MAX_FETCH_DEFER_QLEN {
+        return false;
+    }
+    let lag = get_prop(scope, state, "lag")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    if lag >= MAX_FETCH_DEFER_LAG_MS {
         return false;
     }
     !get_prop(scope, global, "__diting_mt_stalled")
