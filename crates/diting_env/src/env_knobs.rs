@@ -26,6 +26,8 @@ pub const DEFAULT_LOCAL_SOCKS_ADDR: &str = "127.0.0.1:8800";
 pub enum ProxySource {
     /// Explicitly configured via `DITING_PROXY`.
     Env,
+    /// Inherited from standard `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` env vars.
+    StandardEnv,
     /// Auto-detected local SOCKS5 stunnel at [`DEFAULT_LOCAL_SOCKS_ADDR`].
     LocalDefault,
 }
@@ -86,6 +88,7 @@ fn local_socks_proxy_up(addr: &str) -> bool {
 
 fn resolve_proxy_with(
     env_val: Option<&str>,
+    standard_env_val: Option<&str>,
     probe_local: impl FnOnce() -> bool,
 ) -> Option<(String, ProxySource)> {
     if let Some(raw) = env_val {
@@ -95,6 +98,12 @@ fn resolve_proxy_with(
                 return None;
             }
             return Some((normalize_proxy_url(trimmed), ProxySource::Env));
+        }
+    }
+    if let Some(raw) = standard_env_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !is_proxy_disabled_sentinel(trimmed) {
+            return Some((normalize_proxy_url(trimmed), ProxySource::StandardEnv));
         }
     }
     if probe_local() {
@@ -109,15 +118,20 @@ fn resolve_proxy_with(
 /// Resolve the engine-wide upstream proxy URL and its source.
 ///
 /// Order:
-/// 1. `DITING_PROXY` (canonical knob; `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
-///    are ignored by design). Set to `none`/`off`/`direct` to explicitly
-///    disable proxying including local auto-detection. `socks5://` is
-///    normalized to `socks5h://`.
-/// 2. Local default SOCKS5 stunnel at [`DEFAULT_LOCAL_SOCKS_ADDR`] when
+/// 1. `DITING_PROXY` (canonical knob; highest priority). Set to
+///    `none`/`off`/`direct`/`0`/`false` to explicitly disable proxying
+///    including standard proxy env fallback and local auto-detection.
+///    `socks5://` is normalized to `socks5h://`.
+/// 2. Standard proxy env vars (`HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` /
+///    `http_proxy` / `ALL_PROXY` / `all_proxy`), still governed by the engine's
+///    unified `diting_env::routing` policy (`NO_PROXY`, loopback/RFC1918
+///    direct, and direct-first hedged racing in `Auto` mode).
+/// 3. Local default SOCKS5 stunnel at [`DEFAULT_LOCAL_SOCKS_ADDR`] when
 ///    listening (30s cached TCP probe).
 pub fn resolve_proxy() -> Option<(String, ProxySource)> {
     let env_val = std::env::var("DITING_PROXY").ok();
-    resolve_proxy_with(env_val.as_deref(), || {
+    let std_val = first_standard_proxy_env().map(|(_, v)| v);
+    resolve_proxy_with(env_val.as_deref(), std_val.as_deref(), || {
         local_socks_proxy_up(DEFAULT_LOCAL_SOCKS_ADDR)
     })
 }
@@ -188,28 +202,32 @@ pub fn en_variant_language(url: &str) -> bool {
     false
 }
 
-/// First standard proxy env var that is set, as "NAME=value". Used to warn
-/// that the engine ignores these: every engine client pins the transport's
-/// implicit env/system proxy matcher off (see `client_builder_no_env_proxy`),
-/// so `DITING_PROXY` is the only knob that routes engine traffic
-/// through a proxy. Without the warning, a shell-level proxy (clash, corp
-/// egress) silently looks "configured" while the engine fetches direct.
-pub fn standard_proxy_env() -> Option<String> {
+fn first_standard_proxy_env() -> Option<(&'static str, String)> {
     for name in [
-        "HTTP_PROXY",
-        "http_proxy",
         "HTTPS_PROXY",
         "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
         "ALL_PROXY",
         "all_proxy",
     ] {
         if let Ok(v) = std::env::var(name) {
-            if !v.is_empty() {
-                return Some(format!("{name}={v}"));
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some((name, trimmed.to_string()));
             }
         }
     }
     None
+}
+
+/// First standard proxy env var that is set, as `"NAME=value"`. Transport
+/// clients keep `diting_wire`'s implicit env/system proxy matcher pinned off
+/// (see `client_builder_no_env_proxy`) so all proxy routing remains governed
+/// by [`resolve_proxy`] + `diting_env::routing` (`NO_PROXY`, loopback/private
+/// IP direct, `DITING_PROXY=none` opt-out, and `Auto` hedged racing).
+pub fn standard_proxy_env() -> Option<String> {
+    first_standard_proxy_env().map(|(name, v)| format!("{name}={v}"))
 }
 
 /// Deep-stack budget (MB) shared by every thread that hosts a V8 isolate
@@ -604,12 +622,16 @@ mod tests {
 
     #[test]
     fn resolve_proxy_precedence_and_opt_out() {
-        // Explicit env wins over local probe and normalizes socks5://.
+        // Explicit DITING_PROXY wins over both standard env and local probe and normalizes socks5://.
         let mut probed = false;
-        let got = super::resolve_proxy_with(Some("socks5://10.0.0.1:1080"), || {
-            probed = true;
-            true
-        });
+        let got = super::resolve_proxy_with(
+            Some("socks5://10.0.0.1:1080"),
+            Some("http://127.0.0.1:8118"),
+            || {
+                probed = true;
+                true
+            },
+        );
         assert!(!probed, "explicit DITING_PROXY must not probe local socket");
         assert_eq!(
             got,
@@ -619,27 +641,48 @@ mod tests {
             ))
         );
 
-        // Explicit opt-out sentinels disable local fallback too.
+        // Explicit opt-out sentinels disable BOTH standard proxy env and local fallback.
         for sentinel in ["none", "OFF", "direct", "0", "false", "  None "] {
             let mut probed = false;
-            let got = super::resolve_proxy_with(Some(sentinel), || {
-                probed = true;
-                true
-            });
+            let got =
+                super::resolve_proxy_with(Some(sentinel), Some("http://127.0.0.1:8118"), || {
+                    probed = true;
+                    true
+                });
             assert!(!probed, "{sentinel:?} must suppress local probe");
             assert_eq!(got, None, "{sentinel:?} must disable proxy");
         }
 
-        // Unset or blank falls back to local default when listening.
+        // Standard proxy env fallback wins over local probe when DITING_PROXY is unset/blank.
+        for unset in [None, Some(""), Some("   ")] {
+            let mut probed = false;
+            let got = super::resolve_proxy_with(unset, Some("socks5://127.0.0.1:7890"), || {
+                probed = true;
+                true
+            });
+            assert!(
+                !probed,
+                "standard proxy env must avoid probing local default"
+            );
+            assert_eq!(
+                got,
+                Some((
+                    "socks5h://127.0.0.1:7890".to_string(),
+                    super::ProxySource::StandardEnv
+                ))
+            );
+        }
+
+        // Unset or blank for both falls back to local default when listening.
         for unset in [None, Some(""), Some("   ")] {
             assert_eq!(
-                super::resolve_proxy_with(unset, || true),
+                super::resolve_proxy_with(unset, None, || true),
                 Some((
                     format!("socks5h://{}", super::DEFAULT_LOCAL_SOCKS_ADDR),
                     super::ProxySource::LocalDefault
                 ))
             );
-            assert_eq!(super::resolve_proxy_with(unset, || false), None);
+            assert_eq!(super::resolve_proxy_with(unset, None, || false), None);
         }
     }
 

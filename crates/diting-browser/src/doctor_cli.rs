@@ -218,6 +218,14 @@ fn env_checks() -> Vec<Check> {
                 format!("{p} (env DITING_PROXY)"),
             ));
         }
+        Some((p, crate::config::ProxySource::StandardEnv)) => {
+            let via = crate::config::standard_proxy_env().unwrap_or_else(|| p.clone());
+            out.push(check(
+                Status::Info,
+                "proxy",
+                format!("{p} (from standard env {via}; override with DITING_PROXY or disable with DITING_PROXY=none)"),
+            ));
+        }
         Some((p, crate::config::ProxySource::LocalDefault)) => {
             out.push(check(
                 Status::Info,
@@ -229,18 +237,8 @@ fn env_checks() -> Vec<Check> {
             out.push(check(
                 Status::Info,
                 "proxy",
-                "none — direct only (set DITING_PROXY or run local socks5 on 127.0.0.1:8800)",
+                "none — direct only (set DITING_PROXY, HTTPS_PROXY, or run local socks5 on 127.0.0.1:8800)",
             ));
-            // The engine ignores standard proxy env vars (every client pins
-            // the implicit matcher off); say so before a shell proxy looks
-            // "configured" while fetches go direct.
-            if let Some(env) = crate::config::standard_proxy_env() {
-                out.push(check(
-                    Status::Info,
-                    "proxy",
-                    format!("{env} set — ignored by the engine; set DITING_PROXY to use it"),
-                ));
-            }
         }
     }
     // #65: three persistent faces, three switches — report each one's state

@@ -112,6 +112,8 @@ use server::do_fetch;
 #[derive(Debug, Serialize)]
 pub struct ErrorResponse {
     pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<&'static str>,
 }
 
 pub enum AppError {
@@ -129,19 +131,55 @@ pub enum AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
-            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
-            AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
-            AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
-            AppError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg),
-            AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
-            AppError::BadGateway(msg) => (StatusCode::BAD_GATEWAY, msg),
-            AppError::GatewayTimeout(msg) => (StatusCode::GATEWAY_TIMEOUT, msg),
-            AppError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
-            AppError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+        let (status, error_kind, message) = match self {
+            AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg),
+            AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
+            AppError::PayloadTooLarge(msg) => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", msg)
+            }
+            AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg),
+            AppError::BadGateway(msg) => (StatusCode::BAD_GATEWAY, "network", msg),
+            AppError::GatewayTimeout(msg) => (StatusCode::GATEWAY_TIMEOUT, "timeout", msg),
+            AppError::ServiceUnavailable(msg) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", msg)
+            }
+            AppError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", msg),
         };
-        (status, Json(ErrorResponse { error: message })).into_response()
+        (
+            status,
+            Json(ErrorResponse {
+                error: message,
+                error_kind: Some(error_kind),
+            }),
+        )
+            .into_response()
+    }
+}
+
+fn app_error_from_net_failure(
+    kind: &diting::diting_net::NetFailure,
+    msg: &str,
+) -> Option<AppError> {
+    use diting::diting_net::NetFailure;
+    match kind {
+        NetFailure::TimedOut => Some(AppError::GatewayTimeout(msg.to_string())),
+        NetFailure::BlockedByClient | NetFailure::BlockedByInspector => {
+            Some(AppError::Forbidden(msg.to_string()))
+        }
+        NetFailure::ConnectionRefused
+        | NetFailure::NameNotResolved
+        | NetFailure::ConnectionReset
+        | NetFailure::EmptyResponse
+        | NetFailure::ContentLengthMismatch
+        | NetFailure::IncompleteChunkedEncoding
+        | NetFailure::UnsafePort
+        | NetFailure::InternetDisconnected
+        | NetFailure::Aborted => Some(AppError::BadGateway(msg.to_string())),
+        NetFailure::CorsMissingAllowOrigin
+        | NetFailure::CorsAllowOriginMismatch(_)
+        | NetFailure::Other => None,
     }
 }
 
@@ -152,20 +190,106 @@ impl<E: Into<anyhow::Error>> From<E> for AppError {
         if msg.starts_with("rate limit:") {
             // Stance gate (crate::rate) must surface as 429, not the generic
             // catch-all — the status IS part of the message.
-            AppError::TooManyRequests(msg)
-        } else if msg.starts_with("robots.txt ") {
+            return AppError::TooManyRequests(msg);
+        }
+        if msg.starts_with("robots.txt ") {
             // Robots denials from the redirect-hop re-check inside smart_fetch
             // (#175) travel as anyhow strings; the prefix is the type. Same
             // Forbidden the pre-fetch gate gives — and matched BEFORE the
             // connect/dns arms because a DenyAll reason embeds transport
             // error text ("unreachable (dns ... )") that would otherwise
             // reclassify a policy answer as a gateway error.
-            AppError::Forbidden(msg)
-        } else if msg.contains("timeout") || msg.contains("timed out") {
+            return AppError::Forbidden(msg);
+        }
+
+        // Prefer typed transport/navigation errors carried in the anyhow chain
+        // before falling back to string matching.
+        for cause in e.chain() {
+            if let Some(crate_err) = cause.downcast_ref::<crate::error::Error>() {
+                match crate_err {
+                    crate::error::Error::Timeout(_) => return AppError::GatewayTimeout(msg),
+                    crate::error::Error::ElementNotFound(_) => return AppError::NotFound(msg),
+                    crate::error::Error::NavigationFailed { kind, .. } => {
+                        if let Some(mapped) = app_error_from_net_failure(kind, &msg) {
+                            return mapped;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(page_err) = cause.downcast_ref::<diting::diting_browser::page::PageError>()
+            {
+                if matches!(
+                    page_err,
+                    diting::diting_browser::page::PageError::InvalidUrl(_)
+                ) {
+                    return AppError::BadRequest(msg);
+                }
+                if let Some(mapped) = app_error_from_net_failure(&page_err.failure(), &msg) {
+                    return mapped;
+                }
+            }
+            if let Some(net_err) = cause.downcast_ref::<diting::diting_net::NetError>() {
+                match net_err {
+                    diting::diting_net::NetError::Transport { kind, .. } => {
+                        if let Some(mapped) = app_error_from_net_failure(kind, &msg) {
+                            return mapped;
+                        }
+                    }
+                    diting::diting_net::NetError::TooManyRedirects(_) => {
+                        return AppError::BadGateway(msg);
+                    }
+                    diting::diting_net::NetError::Network(_) => {}
+                }
+            }
+            if let Some(wire_err) = cause.downcast_ref::<diting::diting_net::wire::Error>() {
+                if wire_err.is_timeout() {
+                    return AppError::GatewayTimeout(msg);
+                }
+                if wire_err.is_connect()
+                    || wire_err.is_dns()
+                    || wire_err.is_proxy_connect()
+                    || wire_err.is_connection_reset()
+                    || wire_err.is_incomplete_body()
+                    || wire_err.is_incomplete_chunks()
+                    || wire_err.is_incomplete_message()
+                {
+                    return AppError::BadGateway(msg);
+                }
+            }
+        }
+
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("timeout")
+            || lower.contains("timed out")
+            || lower.contains("timedout")
+            || (lower.contains("exceeded") && lower.contains("deadline"))
+            || lower.contains("deadline has elapsed")
+            || lower.contains("starved")
+        {
             AppError::GatewayTimeout(msg)
-        } else if msg.contains("resolve") || msg.contains("connect") || msg.contains("dns") {
+        } else if lower.contains("resolve")
+            || lower.contains("connect")
+            || lower.contains("dns")
+            || lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("handshake")
+            || lower.contains("certificate")
+            || lower.contains("reset by peer")
+            || lower.contains("broken pipe")
+            || lower.contains("unexpected eof")
+            || lower.contains("early eof")
+            || lower.contains("error sending request")
+            || lower.contains("sendrequest")
+            || lower.contains("upstream proxy")
+            || lower.contains("network error")
+        {
             AppError::BadGateway(msg)
-        } else if msg.contains("selector") || msg.contains("parse") {
+        } else if lower.contains("selector")
+            || lower.contains("parse")
+            || lower.contains("invalid url")
+            || lower.contains("unsupported scheme")
+        {
             AppError::BadRequest(msg)
         } else {
             AppError::Internal(msg)
@@ -489,24 +613,22 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Standard proxy env vars do NOT configure this engine (the transport's
-    // implicit env matcher is pinned off on every engine client); make that
-    // visible once at startup instead of letting a shell proxy look
-    // "configured" while fetches go direct (obscura#491).
+    // Surface the resolved upstream proxy source once at startup so operators
+    // can see whether DITING_PROXY, standard HTTPS_PROXY/HTTP_PROXY/ALL_PROXY,
+    // or the local default stunnel is active for unified routing.
     match config::resolve_proxy() {
+        Some((p, config::ProxySource::StandardEnv)) => {
+            let via = config::standard_proxy_env().unwrap_or_else(|| p.clone());
+            tracing::info!(
+                "proxy: using {p} from standard env ({via}) for unified routing (override with DITING_PROXY or disable with DITING_PROXY=none)"
+            );
+        }
         Some((p, config::ProxySource::LocalDefault)) => {
             tracing::info!(
                 "proxy: auto-detected local default {p} for unified routing (set DITING_PROXY=none to disable)"
             );
         }
-        Some(_) => {}
-        None => {
-            if let Some(env) = config::standard_proxy_env() {
-                tracing::warn!(
-                    "{env} is set but ignored — set DITING_PROXY to route engine traffic through a proxy"
-                );
-            }
-        }
+        Some((_, config::ProxySource::Env)) | None => {}
     }
 
     // Periodically persist the process-global shared cookie jar and reap
@@ -1158,5 +1280,67 @@ mod tests {
         let v8 = body["v8"].as_str().expect("v8 version present");
         assert!(v8.contains('.'), "V8 version expected, got: {v8}");
         assert_eq!(body["tls"], diting::diting_net::DEFAULT_TLS_FINGERPRINT);
+    }
+
+    #[tokio::test]
+    async fn app_error_classifies_typed_and_message_transport_failures() {
+        use http_body_util::BodyExt as _;
+
+        async fn decode(err: AppError) -> (StatusCode, serde_json::Value) {
+            let resp = err.into_response();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body)
+        }
+
+        // Typed NetFailure::TimedOut -> 504 + error_kind: "timeout".
+        let (st, body) = decode(AppError::from(crate::error::Error::NavigationFailed {
+            kind: diting::diting_net::NetFailure::TimedOut,
+            message: "request aborted".into(),
+        }))
+        .await;
+        assert_eq!(st, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body["error_kind"], "timeout");
+
+        // Typed NetFailure::ConnectionRefused -> 502 + error_kind: "network".
+        let (st, body) = decode(AppError::from(crate::error::Error::NavigationFailed {
+            kind: diting::diting_net::NetFailure::ConnectionRefused,
+            message: "peer refused".into(),
+        }))
+        .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error_kind"], "network");
+
+        // Navigation deadline message -> 504 + error_kind: "timeout" (never opaque 500).
+        let (st, body) = decode(AppError::from(anyhow::anyhow!(
+            "navigation error: Network error: navigation exceeded 8000ms deadline before commit"
+        )))
+        .await;
+        assert_eq!(st, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body["error_kind"], "timeout");
+
+        // TLS handshake / uppercase Connect error -> 502 + error_kind: "network".
+        let (st, body) = decode(AppError::from(anyhow::anyhow!(
+            "navigation error: Network error: client error (Connect): TLS handshake eof"
+        )))
+        .await;
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error_kind"], "network");
+
+        // Policy errors must stay 403 / 429 even if they embed transport words.
+        let (st, body) = decode(AppError::from(anyhow::anyhow!(
+            "robots.txt denied https://example.com/ (unreachable dns timeout)"
+        )))
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(body["error_kind"], "forbidden");
+
+        let (st, body) = decode(AppError::from(anyhow::anyhow!(
+            "rate limit: slow down on example.com"
+        )))
+        .await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error_kind"], "rate_limited");
     }
 }
