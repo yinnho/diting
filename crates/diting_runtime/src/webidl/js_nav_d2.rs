@@ -149,14 +149,21 @@ fn eval_in_blank_popup(
 ) {
     let main_ctx = scope.get_current_context();
     let tok = main_ctx.get_security_token(scope);
+    let mq = main_ctx
+        .get_microtask_queue()
+        .map(|q| (q as *const v8::MicrotaskQueue).cast_mut());
     let global_tmpl = v8::ObjectTemplate::new(scope);
     let pctx = v8::Context::new(
         scope,
         v8::ContextOptions {
             global_template: Some(global_tmpl),
+            microtask_queue: mq,
             ..Default::default()
         },
     );
+    if let Some(parent_slots) = main_ctx.get_slot::<crate::vm::RealmSlots>() {
+        pctx.set_slot(parent_slots);
+    }
     pctx.set_security_token(tok);
     let pctx_g = v8::Global::new(scope, pctx);
     let global_g = v8::Global::new(scope, global);
@@ -196,6 +203,9 @@ fn eval_in_blank_popup(
     if tc.has_caught() {
         tc.reset();
     }
+    // Clear `ContextAnnex` slots on the ephemeral popup context before it drops
+    // so it cannot pin the parent `RealmSlots` until V8 GCs `pctx_l`.
+    pctx_l.clear_all_slots();
 }
 
 fn eval_in_iframe(

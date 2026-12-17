@@ -492,14 +492,18 @@ pub use xpath_api::install_xpath_api;
 /// Isolate slot holding the shared [`OpState`] cell installed by [`crate::Vm`].
 pub(crate) type OpStateSlot = Rc<RefCell<OpState>>;
 
-/// Borrow the isolate's [`OpState`] from inside any native WebIDL callback.
+/// Borrow the active realm's [`OpState`] from inside any native WebIDL callback.
 ///
-/// Returns `None` if no `OpState` was installed on this isolate (e.g. during
+/// Resolves from the active `RealmSlots` installed on the isolate when a `Vm`
+/// context is entered, falling back to the legacy `OpStateSlot` if present.
+/// Returns `None` if no `OpState` was installed on this context (e.g. during
 /// snapshot bake or in a bare `Vm::new()` without ops).
 pub fn with_op_state<R>(
     scope: &v8::Isolate,
     f: impl FnOnce(&Rc<RefCell<OpState>>) -> R,
 ) -> Option<R> {
-    let slot = scope.get_slot::<OpStateSlot>()?.clone();
+    let slot = crate::vm::active_realm_slots(scope)
+        .and_then(|realm| realm.op_state.borrow().clone())
+        .or_else(|| scope.get_slot::<OpStateSlot>().cloned())?;
     Some(f(&slot))
 }

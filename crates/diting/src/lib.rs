@@ -18,6 +18,7 @@ pub use diting_env::{
     route_table, routing,
 };
 pub use diting_js;
+pub use diting_js::SharedIsolateScope;
 #[cfg(feature = "screenshot")]
 pub use diting_layout;
 pub use diting_net;
@@ -26,6 +27,19 @@ pub use diting_page as diting_browser;
 // inside diting_layout (fonts and layout reference each other).
 #[cfg(feature = "screenshot")]
 pub use diting_layout::diting_fonts;
+
+/// Construct a thread-scoped [`SharedIsolateScope`] backed by one snapshot-
+/// restored V8 Isolate so multiple [`diting_js::runtime::JsRuntime`] contexts on
+/// the same thread share one Isolate cleanly.
+pub fn enter_shared_isolate_scope() -> Result<SharedIsolateScope, String> {
+    diting_js::enter_shared_isolate_scope()
+}
+
+/// Clear any pending isolate-wide V8 termination on the calling thread's
+/// active [`SharedIsolateScope`] between cooperative session turns.
+pub fn cancel_current_shared_isolate_termination() {
+    diting_js::cancel_current_shared_isolate_termination();
+}
 
 /// Source revision the engine was built from (build.rs git rev-parse;
 /// DITING_BUILD_COMMIT overrides for the .git-less 86quan tree).

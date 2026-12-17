@@ -5,6 +5,7 @@
 //! keeps each file below the production-line ratchet without cutting a live
 //! algorithm into artificial pieces.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -15,7 +16,7 @@ use crate::modules::load::RecursiveLoad;
 use crate::modules::map::ModuleMap;
 use crate::modules::{ModuleError, ModuleId};
 
-use super::{IsolateEnterGuard, LoopError, Triplet};
+use super::{LoopError, RealmSlots, SharedIsolate, Triplet};
 
 /// Drive multiple side ESM dependency graphs concurrently over one shared
 /// [`ModuleMap`], instantiating each root as soon as its transitive static
@@ -23,8 +24,9 @@ use super::{IsolateEnterGuard, LoopError, Triplet};
 /// that already instantiated keep `Ok(ModuleId)` and only still-pending
 /// graphs receive a timeout error.
 pub(super) async fn drive_side_es_modules_batch(
-    isolate: &mut v8::OwnedIsolate,
+    shared: &Rc<RefCell<SharedIsolate>>,
     context: &v8::Global<v8::Context>,
+    realm_slots: &Rc<RealmSlots>,
     map: Rc<ModuleMap>,
     roots: Vec<(String, Option<String>)>,
     mut deadline: Pin<&mut dyn Future<Output = ()>>,
@@ -55,12 +57,14 @@ pub(super) async fn drive_side_es_modules_batch(
                     }
                     Poll::Ready(Some(Ok(item))) => {
                         let err = {
-                            let _enter = IsolateEnterGuard::new(isolate);
-                            let r = {
-                                v8::scope_with_context!(cs, isolate, context);
-                                load.register(cs, &item)
-                            };
-                            r.err().map(|e| module_error_to_eval(isolate, context, e))
+                            let mut shared_guard = shared.borrow_mut();
+                            shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
+                                let r = {
+                                    v8::scope_with_context!(cs, isolate, ctx);
+                                    load.register(cs, &item)
+                                };
+                                r.err().map(|e| module_error_to_eval(isolate, ctx, e))
+                            })
                         };
                         if let Some(e) = err {
                             outcomes[idx] = Some(Err(e));
@@ -71,15 +75,17 @@ pub(super) async fn drive_side_es_modules_batch(
                     Poll::Ready(None) => {
                         let root = load.root_module_id().expect("root registered before Done");
                         let outcome = {
-                            let _enter = IsolateEnterGuard::new(isolate);
-                            let r = {
-                                v8::scope_with_context!(cs, isolate, context);
-                                map.instantiate_module(cs, root)
-                            };
-                            match r {
-                                Ok(()) => Ok(root),
-                                Err(e) => Err(module_error_to_eval(isolate, context, e)),
-                            }
+                            let mut shared_guard = shared.borrow_mut();
+                            shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
+                                let r = {
+                                    v8::scope_with_context!(cs, isolate, ctx);
+                                    map.instantiate_module(cs, root)
+                                };
+                                match r {
+                                    Ok(()) => Ok(root),
+                                    Err(e) => Err(module_error_to_eval(isolate, ctx, e)),
+                                }
+                            })
                         };
                         outcomes[idx] = Some(outcome);
                         loads[idx] = None;

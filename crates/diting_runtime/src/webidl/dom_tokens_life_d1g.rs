@@ -909,7 +909,19 @@ unsafe extern "C" fn cb_wrap_fin_cb(info: *const FunctionCallbackInfo) {
     let parts = info.get_parts();
     let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
     v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+    // On a SharedIsolate, V8 GC can deliver a closed context's
+    // FinalizationRegistry task during a sibling context's foreground drain.
+    // Check THIS context's own slot directly (never fall back to the isolate's
+    // ActiveRealmSlot, which belongs to the sibling): once `teardown_context`
+    // has cleared the slot / OpState, the DOM tree is already dropped.
+    let current_ctx = scope.get_current_context();
+    let realm_alive = current_ctx
+        .get_slot::<crate::vm::RealmSlots>()
+        .is_some_and(|r| r.op_state.borrow().is_some());
+    if !realm_alive {
+        return;
+    }
+    let global = current_ctx.global(scope);
     v8::tc_scope!(let tc, scope);
     let nid_v = args.get(0);
     if cache_live_lookup(tc, global, nid_v).is_some() {

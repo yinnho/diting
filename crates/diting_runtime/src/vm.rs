@@ -18,25 +18,29 @@
 //! shell baked once, restored per instance) are wired in. See
 //! [`crate::driver`], [`crate::snapshot`], and the PRELUDE below.
 
-use crate::driver::{AfterTicks, OpDriver};
-use crate::modules::dynamic;
+use crate::driver::AfterTicks;
 use crate::modules::eval::ModuleEvalError;
 use crate::modules::load::RecursiveLoad;
-use crate::modules::map::{initialize_import_meta_object_callback, ModuleMap, ModuleSlot};
+use crate::modules::map::ModuleMap;
 use crate::modules::{ModuleId, ModuleLoader};
 use crate::settle::SettleQueue;
-use crate::snapshot::{self, SnapshotError};
+use crate::snapshot::SnapshotError;
 
 mod bake;
 mod entry;
+mod shared_isolate;
 use bake::install_faces;
 pub use bake::{create_snapshot, create_snapshot_with_hooks, SnapshotHook};
 use entry::{
     deliver_batch, drive_side_es_modules_batch, eval_string_impl, execute_script_impl,
     module_error_to_eval, read_rejection_handler,
 };
+pub use shared_isolate::SharedIsolate;
+pub(crate) use shared_isolate::{
+    active_realm_slots, realm_slots_from_scope, ActiveRealmGuard, ActiveRealmSlot, RealmSlots,
+    RejectionState,
+};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Once;
@@ -136,30 +140,6 @@ impl LoopActivity {
     }
 }
 
-/// The driver lives in an isolate slot behind Rc<RefCell>: raw V8 function
-/// callbacks have no closure capture, so `__diting_spawn` recovers the
-/// isolate from the callback parts and finds the driver here (deno's ops
-/// reach their OpCtx external the same way). RefCell because spawn can
-/// fire from inside JS microtasks while the loop holds no borrow — the
-/// loop drops its borrow before any JS runs (pinned by a test).
-type DriverSlot = Rc<RefCell<OpDriver>>;
-
-/// Promise-rejection tracking, the deno_core `exception_state.rs` law in our
-/// shape: the raw V8 promise-reject callback appends (promise, reason) pairs
-/// here; [`Vm::poll`] fires the JS handlers after the microtask drain.
-/// Single-threaded next to the isolate like the DriverSlot.
-#[derive(Default)]
-struct RejectionState {
-    /// Rejected with no handler, oldest first — unhandledrejection events
-    /// waiting to fire.
-    pending: VecDeque<(v8::Global<v8::Promise>, v8::Global<v8::Value>)>,
-    /// Rejected, dispatched as unhandled, THEN handled late —
-    /// rejectionhandled events, oldest first.
-    pending_handled: VecDeque<(v8::Global<v8::Promise>, v8::Global<v8::Value>)>,
-}
-
-type RejectionSlot = Rc<RefCell<RejectionState>>;
-
 /// Isolate slot counter allowing internal engine shims (`script_prep_d1l`,
 /// `timer_belt_d1n`, `worker_*`) to invoke V8 `eval`/`Function` without
 /// tripping page CSP `'unsafe-eval'` or Trusted Types `'script'` blocks.
@@ -193,11 +173,11 @@ fn enter_counter<T: 'static>(
 }
 
 #[derive(Clone)]
-struct InternalCodegenBypassSlot(InternalCodegenBypass);
+pub(super) struct InternalCodegenBypassSlot(pub(super) InternalCodegenBypass);
 #[derive(Clone)]
-struct TrustedFunctionArgsSlot(TrustedFunctionArgs);
+pub(super) struct TrustedFunctionArgsSlot(pub(super) TrustedFunctionArgs);
 #[derive(Clone)]
-struct InFunctionCtorSlot(InFunctionCtor);
+pub(super) struct InFunctionCtorSlot(pub(super) InFunctionCtor);
 
 /// Perform a microtask checkpoint on the current context's own
 /// [`v8::MicrotaskQueue`] (falling back to the isolate's default queue if the
@@ -255,7 +235,7 @@ pub(crate) fn is_in_function_ctor(scope: &v8::Isolate) -> bool {
         .is_some_and(|s| s.0.get() > 0)
 }
 
-fn modify_code_generation_callback<'s>(
+pub(super) fn modify_code_generation_callback<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: v8::Local<'s, v8::Value>,
     is_code_like: bool,
@@ -269,7 +249,7 @@ fn modify_code_generation_callback<'s>(
     crate::webidl::trusted_types_d2::evaluate_codegen_from_strings(scope, source, is_code_like)
 }
 
-unsafe extern "C" fn allow_wasm_code_generation_callback(
+pub(super) unsafe extern "C" fn allow_wasm_code_generation_callback(
     context: v8::Local<v8::Context>,
     source: v8::Local<v8::String>,
 ) -> bool {
@@ -280,32 +260,30 @@ unsafe extern "C" fn allow_wasm_code_generation_callback(
     crate::webidl::trusted_types_d2::evaluate_wasm_codegen(scope, source)
 }
 
-/// The raw V8 promise-reject callback (installed in [`Vm::build`]).
+/// The raw V8 promise-reject callback (installed once per [`SharedIsolate`]).
 ///
-/// Law verbatim from deno_core 0.411 `exception_state.rs::
-/// track_promise_rejection` (MIT, 2018-2026 Deno authors):
-/// `PromiseRejectWithNoHandler` → queue the (promise, reason) pair;
-/// `PromiseHandlerAddedAfterReject` → retain-remove from the pending queue,
-/// and when it was ALREADY dispatched (not found), queue a rejectionhandled
-/// pair using the promise's own result as the reason. The two AfterResolved
-/// events never warn (deno #1272). One divergence: deno gates the
-/// rejectionhandled enqueue on a registered handled-callback (an enqueue-time
-/// scope dance); we queue unconditionally and no-op at dispatch when nobody
-/// listens — same observable events.
+/// Resolves the target realm's [`RejectionState`] via the rejected promise's
+/// creation context (`Context::get_slot::<RealmSlots>()`), falling back to the
+/// isolate's [`ActiveRealmSlot`] — guaranteeing strict per-context rejection
+/// isolation when multiple contexts share one V8 Isolate.
 ///
 /// SAFETY: V8 invokes this on the isolate's thread under its callback
 /// contract; the scope macro opens the handle scope Global creation needs.
-/// No panics across the boundary — a missing slot is a silent no-op (the
-/// promise would simply never fire an event, loud in every rejection test).
+/// No panics across the boundary — a missing slot is a silent no-op.
 pub(crate) unsafe extern "C" fn promise_reject_callback(message: v8::PromiseRejectMessage) {
     use v8::PromiseRejectEvent::*;
     // SAFETY: `message` is alive for this callback; the macro enters the
     // scope V8 requires.
     v8::callback_scope!(unsafe scope, &message);
-    let Some(slot) = scope.get_slot::<RejectionSlot>() else {
+    let promise = message.get_promise();
+    let Some(realm) = promise
+        .get_creation_context(scope)
+        .and_then(|ctx| ctx.get_slot::<RealmSlots>())
+        .or_else(|| active_realm_slots(scope))
+    else {
         return;
     };
-    let promise = message.get_promise();
+    let slot = &realm.rejections;
     match message.get_event() {
         PromiseRejectWithNoHandler => {
             let error = message.get_value().unwrap_or_else(|| {
@@ -344,15 +322,14 @@ pub(crate) unsafe extern "C" fn promise_reject_callback(message: v8::PromiseReje
 
 /// `__diting_spawn(id, ticks, payload)` — the JS→Rust op entry.
 ///
-/// `pub(crate)` because [`crate::snapshot::EXTERNAL_REFERENCES`] pins this
+/// `pub(crate)` because [`crate::snapshot::external_references`] pins this
 /// exact function pointer into every blob; the two are one contract.
 ///
 /// SAFETY: V8 invokes this under the API-callback contract (valid
 /// FunctionCallbackInfo pointer, an open handle scope, on the isolate's
 /// thread). We only touch the isolate through the recovered reference and
-/// never outlive the call. No panics across this boundary — a panic inside
-/// `extern "C"` is UB (abort), so a missing slot is a silent no-op: the
-/// promise would hang, and every driver test would fail loudly anyway.
+/// never outlive the call. No panics across this boundary — a missing active
+/// realm is a silent no-op.
 pub(crate) unsafe extern "C" fn spawn_callback(info: *const v8::FunctionCallbackInfo) {
     let info = unsafe { &*info };
     let parts = info.get_parts();
@@ -371,8 +348,8 @@ pub(crate) unsafe extern "C" fn spawn_callback(info: *const v8::FunctionCallback
         .try_cast::<v8::String>()
         .map(|s| s.to_rust_string_lossy(isolate))
         .unwrap_or_default();
-    if let Some(driver) = isolate.get_slot::<DriverSlot>() {
-        driver.borrow_mut().spawn(AfterTicks {
+    if let Some(realm) = active_realm_slots(isolate) {
+        realm.driver.borrow_mut().spawn(AfterTicks {
             ticks,
             triplet: Triplet {
                 promise_id: id as i32,
@@ -389,31 +366,19 @@ pub(crate) unsafe extern "C" fn spawn_callback(info: *const v8::FunctionCallback
 /// to this at their hand-written glue.
 pub type AsyncOpOutcome = Result<String, String>;
 
-/// The shared body of a hand-written async op (campaign batch 10c):
-/// park the body future on the isolate's op driver against a promise id
-/// the JS async stub already allocated in the ring table. The stub
-/// (installed by [`crate::op_reg::OpSet::install_onto`] over the raw
-/// wrapper — deno_core's `setUpAsyncStub` law, confirmed by
-/// cargo-expanding its slow stub) allocates the promise, prepends the
-/// id, and returns the promise; the raw wrapper decodes
-/// `(promise_id, user args...)` and lands here. No V8 scope is needed:
-/// the promise never gets built on the Rust side, settlement rides the
-/// pipeline every driver completion rides — [`Vm::poll`] drives →
-/// completion triplet → `__diting_settle` → the ring entry resolves or
-/// rejects.
+/// Park an async op future on the currently active realm's [`OpDriver`]
+/// against a promise id already allocated in the JS ring table.
 ///
-/// Returns false when the isolate has no driver slot (not our shell);
-/// the raw wrapper then just returns — the stub's promise would hang,
-/// loud in every test that exercises an async op.
+/// Returns false when the isolate has no active realm (not our shell).
 pub fn spawn_async_op(
     isolate: &v8::Isolate,
     promise_id: i32,
     fut: impl Future<Output = AsyncOpOutcome> + 'static,
 ) -> bool {
-    let Some(driver) = isolate.get_slot::<DriverSlot>() else {
+    let Some(realm) = active_realm_slots(isolate) else {
         return false;
     };
-    driver.borrow_mut().spawn(async move {
+    realm.driver.borrow_mut().spawn(async move {
         match fut.await {
             Ok(payload) => Triplet {
                 promise_id,
@@ -470,29 +435,21 @@ impl Drop for ActiveJsGuard<'_> {
     }
 }
 
-/// A bare V8 isolate driven by our loop. Single-threaded by design, like
-/// everything that lives next to an isolate.
+/// One V8 browsing-context realm driven by our loop (one `v8::Global<v8::Context>`,
+/// explicit `v8::MicrotaskQueueHandle`, and `Rc<RealmSlots>`), backed by a
+/// [`SharedIsolate`]. Single-threaded by design, like everything that lives
+/// next to an isolate.
 pub struct Vm {
-    /// V8 Inspector bridge — MUST drop before `context` and `isolate`.
-    inspector: Option<crate::inspector::InspectorBridge>,
-    /// V8 Global handles — drop before `isolate` so `v8__Global__Reset`
-    /// releases their storage cells cleanly while the isolate is still alive,
-    /// instead of leaving them pinned through `v8::Isolate::Dispose()`.
-    settle_fn: v8::Global<v8::Function>,
-    context: v8::Global<v8::Context>,
-    isolate: v8::OwnedIsolate,
+    /// V8 Global handles — cleared & dropped in `Vm::drop` while `SharedIsolate`
+    /// is still alive.
+    settle_fn: Option<v8::Global<v8::Function>>,
+    context: Option<v8::Global<v8::Context>>,
+    /// Per-Context explicit `v8::MicrotaskQueueHandle` — MUST drop before
+    /// `OwnedIsolate` disposes (and after `context`).
+    microtask_queue: Option<v8::MicrotaskQueueHandle>,
     queue: SettleQueue<Triplet>,
-    /// Installed ops, kept alive past `isolate` disposal — the `v8::External`
-    /// wrappers in installed JS functions hold raw pointers into these boxes
-    /// (op_reg's law), and `OpSet` owns no `v8::Global` handles.
-    ops: Option<crate::op_reg::OpSet>,
-    /// The foreground-task registry entry (wasm async compilation and other
-    /// engine-side completions land here from any thread; the loop drains
-    /// at pass top — [`crate::foreground`]).
-    fg: std::sync::Arc<crate::foreground::ForegroundEntry>,
-    /// The registry key (the raw isolate pointer). Drop deregisters — the
-    /// key is only unique while the isolate lives.
-    fg_key: usize,
+    /// Per-Context slot bundle attached via `Context::set_slot::<RealmSlots>`.
+    realm_slots: Rc<RealmSlots>,
     /// True while this isolate is synchronously executing JS (via
     /// `execute_script` or `inspector_dispatch`).
     active_js: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -500,6 +457,15 @@ pub struct Vm {
     /// intentional CDP interruption from watchdog timeouts and cleanly revive
     /// the isolate.
     cdp_terminated: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Unique V8 Inspector context-group id allocated from `SharedIsolate`.
+    context_group_id: i32,
+    /// Backing V8 Isolate (1:1 for `Vm::new` / `Vm::from_snapshot`, or 1:N via
+    /// `Vm::new_in_shared_isolate`). Drops AFTER all V8 handles on this `Vm`.
+    shared: Rc<RefCell<SharedIsolate>>,
+    /// Installed ops — dropped LAST (after `shared` in single-context mode, or
+    /// right after this context's teardown on a shared isolate). `OpSet` owns
+    /// no `v8::Global` handles.
+    ops: Option<crate::op_reg::OpSet>,
 }
 
 impl Default for Vm {
@@ -508,32 +474,32 @@ impl Default for Vm {
     }
 }
 
-/// Deregister from the foreground-task registry BEFORE the isolate drops —
-/// a later isolate can reuse the address, and a stale entry would route its
-/// posts into a dead queue.
 impl Drop for Vm {
     fn drop(&mut self) {
-        crate::foreground::deregister(self.fg_key);
-        // #276 memory forensics: prove realms die with their sessions —
-        // the registry length is the live-isolate count.
-        if std::env::var("DITING_REALM_HEAP_STATS")
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false)
-        {
-            eprintln!(
-                "isolate dropped key={:x} registry_len={}",
-                self.fg_key,
-                crate::foreground::registry_len()
-            );
+        let keep_isolate_alive = Rc::strong_count(&self.shared) > 1;
+        let wedged = self.shared.borrow().is_wedged();
+        if wedged {
+            if let Some(ops) = self.ops.take() {
+                shared_isolate::leak_wedged(ops);
+            }
         }
+        let mut shared = self.shared.borrow_mut();
+        shared.teardown_context(
+            &mut self.context,
+            &mut self.settle_fn,
+            &mut self.microtask_queue,
+            &mut self.ops,
+            &self.realm_slots,
+            self.context_group_id,
+            keep_isolate_alive,
+        );
     }
 }
 
 impl Vm {
     pub fn new() -> Self {
-        // A fresh isolate cannot fail to build — only the restore path has
-        // error shapes, and those belong to from_snapshot.
-        Self::build(None).expect("fresh isolate creation is infallible")
+        let shared = SharedIsolate::new();
+        Self::new_in_shared_isolate(shared)
     }
 
     /// Revive a dormant shell baked by [`create_snapshot`]. The container
@@ -545,100 +511,137 @@ impl Vm {
     /// `Cow` — the blob must outlive the isolate, and a copy per isolate
     /// was 4.4MiB of dead weight per session (#311).
     pub fn from_snapshot(bytes: &'static [u8]) -> Result<Self, SnapshotError> {
-        Self::build(Some(bytes))
+        let shared = SharedIsolate::from_snapshot(bytes)?;
+        Ok(Self::new_in_shared_isolate(shared))
     }
 
-    fn build(snapshot: Option<&'static [u8]>) -> Result<Self, SnapshotError> {
-        ensure_v8();
-        let mut isolate = match snapshot {
-            None => v8::Isolate::new(Default::default()),
-            Some(bytes) => {
-                let parts = snapshot::deconstruct(bytes)?;
-                let params = v8::Isolate::create_params()
-                    .snapshot_blob(v8::StartupData::from(parts.v8_blob))
-                    .external_references(snapshot::external_references());
-                v8::Isolate::new(params)
-            }
-        };
-        // deno_core setup.rs `isolate_ptr_to_key` law: transmute the
-        // repr(transparent) UnsafeRawIsolatePtr to the usize the platform's
-        // post_task will hand back as the isolate key.
-        let fg_key = {
-            const _: () = assert!(
-                std::mem::size_of::<v8::UnsafeRawIsolatePtr>() == std::mem::size_of::<usize>()
-            );
-            // SAFETY: pointer-sized transparent wrapper, asserted above.
-            unsafe {
-                std::mem::transmute::<v8::UnsafeRawIsolatePtr, usize>(isolate.as_raw_isolate_ptr())
-            }
-        };
-        // Register BEFORE any other V8 call. Everything below — context
-        // deserialization included — allocates, and allocating can trip GC
-        // observers that post foreground tasks; an unregistered isolate's
-        // posts are dropped, so a late registration is a silent-drop window
-        // (deno #35408: registration must be unconditional from isolate
-        // birth; a missing entry may only ever mean shutdown deregistered).
-        let fg = crate::foreground::register(fg_key);
-        // Microtasks run exactly when the loop drains them — never
-        // implicitly at some V8-internal checkpoint. The loop owns the
-        // schedule. (Runtime policy, not heap state — set on both paths.)
-        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
-        // The op driver goes in before any JS runs — __diting_spawn finds
-        // it through this slot.
-        isolate.set_slot::<DriverSlot>(Rc::new(RefCell::new(OpDriver::new())));
-        // Rejection tracking from the first JS on: the raw callback finds
-        // its queue through this slot (deno installs both at JsRuntime init).
-        isolate.set_slot::<RejectionSlot>(Rc::new(RefCell::new(RejectionState::default())));
-        isolate.set_slot::<InternalCodegenBypassSlot>(InternalCodegenBypassSlot(Rc::new(
-            Cell::new(0),
-        )));
-        isolate.set_slot::<TrustedFunctionArgsSlot>(TrustedFunctionArgsSlot(Rc::new(Cell::new(0))));
-        isolate.set_slot::<InFunctionCtorSlot>(InFunctionCtorSlot(Rc::new(Cell::new(0))));
-        isolate.set_promise_reject_callback(promise_reject_callback);
-        if snapshot.is_some() {
-            isolate
-                .set_modify_code_generation_from_strings_callback(modify_code_generation_callback);
-            isolate.set_allow_wasm_code_generation_callback(allow_wasm_code_generation_callback);
-        }
-
-        let context = {
-            v8::scope!(let scope, &mut isolate);
-            // On a snapshot-backed isolate this returns the blob's default
-            // context — the dressed shell. On a fresh isolate it is a new
-            // context the prelude dresses below.
-            let context = v8::Context::new(scope, Default::default());
-            if snapshot.is_some() {
-                context.set_allow_generation_from_strings(false);
-            }
-            v8::Global::new(scope, context)
-        };
-        if snapshot.is_none() {
-            // Restores already carry the faces in the blob.
-            install_faces(&mut isolate, &context);
-        }
-        let settle_fn = {
-            v8::scope_with_context!(cs, &mut isolate, &context);
-            let name = v8::String::new(cs, "__diting_settle").unwrap();
-            let settle_fn = cs
-                .get_current_context()
-                .global(cs)
-                .get(cs, name.into())
-                .and_then(|f| f.try_cast::<v8::Function>().ok())
-                .expect("context has __diting_settle — without it this is not our shell");
-            v8::Global::new(cs, settle_fn)
-        };
-        Ok(Self {
-            inspector: None,
-            settle_fn,
+    /// Create a brand-new isolated Window realm (`v8::Context` + explicit
+    /// `v8::MicrotaskQueueHandle` + [`RealmSlots`]) inside an existing
+    /// [`SharedIsolate`].
+    pub fn new_in_shared_isolate(shared: Rc<RefCell<SharedIsolate>>) -> Self {
+        let (
             context,
-            isolate,
+            settle_fn,
+            microtask_queue,
+            realm_slots,
+            context_group_id,
+            active_js,
+            cdp_terminated,
+        ) = {
+            let mut guard = shared.borrow_mut();
+            assert!(
+                !guard.is_wedged(),
+                "cannot create a Vm context on a wedged SharedIsolate"
+            );
+            let context_group_id = guard.alloc_context_group_id();
+            let realm_slots = Rc::new(RealmSlots::new(context_group_id));
+            let is_snapshot = guard.is_snapshot;
+            let active_js = guard.active_js.clone();
+            // Each Vm owns its own per-context `cdp_terminated` flag so a
+            // targeted `pause_eval::terminate_execution(s_a)` on a shared
+            // isolate never poisons a sibling context's `take_cdp_terminated`.
+            let cdp_terminated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let active_realm_slot = guard.active_realm.clone();
+
+            let (context, settle_fn, microtask_queue) = {
+                let iso = guard.isolate_mut();
+                let _enter = IsolateEnterGuard::new(iso);
+                let _realm = ActiveRealmGuard::enter(&active_realm_slot, &realm_slots);
+
+                let microtask_queue = v8::MicrotaskQueue::new(iso, v8::MicrotasksPolicy::Explicit);
+                let mq_ptr = (microtask_queue.as_ref() as *const v8::MicrotaskQueue).cast_mut();
+
+                let context = {
+                    v8::scope!(let scope, iso);
+                    // On a snapshot-backed isolate this deserializes the blob's
+                    // default context (`Context[0]`) with our explicit queue;
+                    // on a fresh isolate it creates a bare context dressed below.
+                    let ctx = v8::Context::new(
+                        scope,
+                        v8::ContextOptions {
+                            microtask_queue: Some(mq_ptr),
+                            ..Default::default()
+                        },
+                    );
+                    if is_snapshot {
+                        ctx.set_allow_generation_from_strings(false);
+                    }
+                    ctx.set_slot::<RealmSlots>(realm_slots.clone());
+                    v8::Global::new(scope, ctx)
+                };
+
+                if !is_snapshot {
+                    // Restores already carry the faces in the blob.
+                    install_faces(iso, &context);
+                }
+
+                let settle_fn = {
+                    v8::scope_with_context!(cs, iso, &context);
+                    let name = v8::String::new(cs, "__diting_settle").unwrap();
+                    let settle_fn = cs
+                        .get_current_context()
+                        .global(cs)
+                        .get(cs, name.into())
+                        .and_then(|f| f.try_cast::<v8::Function>().ok())
+                        .expect("context has __diting_settle — without it this is not our shell");
+                    let undef: v8::Local<v8::Value> = v8::undefined(cs).into();
+                    cs.set_continuation_preserved_embedder_data(undef);
+                    v8::Global::new(cs, settle_fn)
+                };
+
+                (context, settle_fn, microtask_queue)
+            };
+
+            guard.active_contexts += 1;
+            (
+                context,
+                settle_fn,
+                microtask_queue,
+                realm_slots,
+                context_group_id,
+                active_js,
+                cdp_terminated,
+            )
+        };
+
+        Self {
+            settle_fn: Some(settle_fn),
+            context: Some(context),
+            microtask_queue: Some(microtask_queue),
             queue: SettleQueue::new(),
+            realm_slots,
+            active_js,
+            cdp_terminated,
+            context_group_id,
+            shared,
             ops: None,
-            fg,
-            fg_key,
-            active_js: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            cdp_terminated: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })
+        }
+    }
+
+    /// Access the backing [`SharedIsolate`].
+    pub fn shared_isolate(&self) -> Rc<RefCell<SharedIsolate>> {
+        Rc::clone(&self.shared)
+    }
+
+    /// True when this `Vm` shares its backing V8 Isolate with sibling contexts
+    /// or an external `SharedIsolate` pool handle.
+    pub fn is_shared_isolate(&self) -> bool {
+        self.shared.borrow().active_contexts > 1 || Rc::strong_count(&self.shared) > 1
+    }
+
+    /// Unique V8 Inspector context-group id assigned to this `Vm` context.
+    pub fn context_group_id(&self) -> i32 {
+        self.context_group_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn realm_slots(&self) -> &Rc<RealmSlots> {
+        &self.realm_slots
+    }
+
+    #[inline]
+    fn context_ref(&self) -> &v8::Global<v8::Context> {
+        self.context.as_ref().expect("Vm context is alive")
     }
 
     /// A completed op enters the pipeline. Settlement happens on the next
@@ -647,8 +650,9 @@ impl Vm {
         self.queue.push(triplet);
     }
 
-    /// Lazily attach the native V8 Inspector to this isolate, set the live
-    /// notification sink, and return the pause bypass handle.
+    /// Lazily attach the native V8 Inspector to this isolate, register this
+    /// context's group, set its live notification sink, and return the pause
+    /// bypass handle.
     pub fn attach_inspector(
         &mut self,
         sink: crate::inspector::NotificationSink,
@@ -656,23 +660,22 @@ impl Vm {
         std::sync::mpsc::Sender<crate::inspector::InspectorCommand>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        if self.inspector.is_none() {
-            let bridge = crate::inspector::InspectorBridge::create(
-                &mut self.isolate,
-                &self.context,
-                self.active_js.clone(),
-                self.cdp_terminated.clone(),
-            );
-            self.inspector = Some(bridge);
-        }
-        let bridge = self.inspector.as_ref().expect("just created");
-        bridge.set_notification_sink(sink);
+        let ctx = self.context_ref();
+        let group_id = self.context_group_id;
+        let mut shared = self.shared.borrow_mut();
+        let bridge = shared.ensure_inspector_for_context(ctx, group_id);
+        bridge.set_notification_sink(group_id, sink);
         bridge.pause_handle()
     }
 
     /// Thread-safe handle for IO-lane V8 Inspector interrupts & termination.
     pub fn inspector_interrupt_handle(&self) -> Option<crate::inspector::InspectorInterruptHandle> {
-        self.inspector.as_ref().map(|b| b.interrupt_handle())
+        let group_id = self.context_group_id;
+        self.shared
+            .borrow()
+            .inspector
+            .as_ref()
+            .map(|b| b.interrupt_handle(group_id))
     }
 
     /// Expose isolate handle + active-JS / CDP-terminated flags even before
@@ -686,41 +689,44 @@ impl Vm {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         (
-            self.isolate.thread_safe_handle(),
+            self.shared.borrow().isolate_handle(),
             self.active_js.clone(),
             self.cdp_terminated.clone(),
         )
     }
 
     pub fn take_cdp_terminated(&self) -> bool {
-        self.cdp_terminated
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        let local = self
+            .cdp_terminated
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        let shared = self
+            .shared
+            .borrow()
+            .cdp_terminated
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        local || shared
     }
 
     /// Dispatch a CDP protocol JSON message directly into the V8 Inspector
     /// session (`Debugger.*`, `Profiler.*`, `Runtime.*`).
     pub fn inspector_dispatch(&mut self, call_id: i32, message: &str) -> Result<String, String> {
-        if self.inspector.is_none() {
-            let bridge = crate::inspector::InspectorBridge::create(
-                &mut self.isolate,
-                &self.context,
-                self.active_js.clone(),
-                self.cdp_terminated.clone(),
-            );
-            self.inspector = Some(bridge);
-        }
         let res = {
             let _active = ActiveJsGuard::new(&self.active_js);
-            let bridge = self.inspector.as_ref().expect("just created");
-            let r = bridge.dispatch(call_id, message);
-            bridge.drain_interrupt_queue();
-            r
+            let ctx = self.context.as_ref().expect("Vm context is alive");
+            let mut shared = self.shared.borrow_mut();
+            shared.inspector_dispatch_for_context(
+                ctx,
+                &self.realm_slots,
+                self.context_group_id,
+                call_id,
+                message,
+            )
         };
-        if self
-            .cdp_terminated
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            self.isolate.cancel_terminate_execution();
+        if self.take_cdp_terminated() {
+            self.shared
+                .borrow_mut()
+                .isolate_mut()
+                .cancel_terminate_execution();
         }
         res
     }
@@ -737,61 +743,50 @@ impl Vm {
     /// `__diting_spawn` does from JS. Its completion settles on a later
     /// [`Vm::poll`].
     pub fn spawn_op(&mut self, fut: impl Future<Output = Triplet> + 'static) {
-        let driver = self
-            .isolate
-            .get_slot::<DriverSlot>()
-            .expect("Vm::new installs the driver slot")
-            .clone();
-        driver.borrow_mut().spawn(fut);
+        self.realm_slots.driver.borrow_mut().spawn(fut);
     }
 
     /// Async ops in flight (started, no completion yet).
     pub fn pending_ops(&self) -> usize {
-        self.isolate
-            .get_slot::<DriverSlot>()
-            .expect("Vm::new installs the driver slot")
-            .borrow()
-            .pending_ops()
+        self.realm_slots.driver.borrow().pending_ops()
     }
 
     /// Install sync ops onto the context's globalThis and return the shared
     /// state cell — hosts `put()` their state into it before first JS runs
     /// (`op_state().borrow_mut().put(..)` face). The op set is owned by the
-    /// Vm for the isolate's lifetime (the Externals point into it).
-    /// Enter/exit discipline: same as eval_string.
+    /// Vm for the context's lifetime (the Externals point into it).
     pub fn install_ops(
         &mut self,
         decls: Vec<crate::op_reg::OpDecl>,
     ) -> std::rc::Rc<std::cell::RefCell<crate::state::OpState>> {
         let set = crate::op_reg::OpSet::new(decls);
         let state = set.state();
-        self.isolate
-            .set_slot::<crate::webidl::OpStateSlot>(state.clone());
+        *self.realm_slots.op_state.borrow_mut() = Some(state.clone());
         {
-            let _enter = IsolateEnterGuard::new(&mut self.isolate);
-            v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-            let global = cs.get_current_context().global(cs);
-            set.install_onto(cs, global);
+            let ctx = self.context.as_ref().expect("Vm context is alive");
+            let mut shared = self.shared.borrow_mut();
+            shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, _| {
+                v8::scope_with_context!(cs, iso, ctx);
+                let global = cs.get_current_context().global(cs);
+                set.install_onto(cs, global);
+            });
         }
         self.ops = Some(set);
         state
     }
 
-    /// Install an [`OpState`] cell directly onto this isolate so native WebIDL
-    /// callbacks can borrow host state via [`crate::webidl::with_op_state`]
-    /// even when no JS op table is installed.
+    /// Install an [`OpState`] cell directly onto this context's realm slots so
+    /// native WebIDL callbacks can borrow host state via
+    /// [`crate::webidl::with_op_state`] even when no JS op table is installed.
     pub fn set_op_state(&mut self, state: std::rc::Rc<std::cell::RefCell<crate::state::OpState>>) {
-        self.isolate.set_slot::<crate::webidl::OpStateSlot>(state);
+        *self.realm_slots.op_state.borrow_mut() = Some(state);
     }
 
     /// Install sync ops into a NAMESPACE OBJECT reached by walking
     /// `globalThis.path[0].path[1]…` (10d flip: diting's snapshot scripts
     /// capture `const _OPS = Deno.core.ops` at bake time — the ops must
     /// land in THAT object, never on globalThis, where they would become
-    /// enumerable window properties and change the fingerprint face). The
-    /// shell script bakes the empty namespace; every segment must exist
-    /// here, or the host forgot to bake its shell — a loud panic, not a
-    /// silent empty ops table.
+    /// enumerable window properties and change the fingerprint face).
     pub fn install_ops_under(
         &mut self,
         decls: Vec<crate::op_reg::OpDecl>,
@@ -799,24 +794,26 @@ impl Vm {
     ) -> std::rc::Rc<std::cell::RefCell<crate::state::OpState>> {
         let set = crate::op_reg::OpSet::new(decls);
         let state = set.state();
-        self.isolate
-            .set_slot::<crate::webidl::OpStateSlot>(state.clone());
+        *self.realm_slots.op_state.borrow_mut() = Some(state.clone());
         {
-            let _enter = IsolateEnterGuard::new(&mut self.isolate);
-            v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-            let mut target = cs.get_current_context().global(cs);
-            for seg in path {
-                let key = v8::String::new(cs, seg)
-                    .unwrap_or_else(|| panic!("namespace segment {seg} does not fit a string"));
-                let next = target
-                    .get(cs, key.into())
-                    .and_then(|v| v.try_cast::<v8::Object>().ok())
-                    .unwrap_or_else(|| {
-                        panic!("namespace {seg} missing on the global object — bake the shell script before installing ops under it")
-                    });
-                target = next;
-            }
-            set.install_onto(cs, target);
+            let ctx = self.context.as_ref().expect("Vm context is alive");
+            let mut shared = self.shared.borrow_mut();
+            shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, _| {
+                v8::scope_with_context!(cs, iso, ctx);
+                let mut target = cs.get_current_context().global(cs);
+                for seg in path {
+                    let key = v8::String::new(cs, seg)
+                        .unwrap_or_else(|| panic!("namespace segment {seg} does not fit a string"));
+                    let next = target
+                        .get(cs, key.into())
+                        .and_then(|v| v.try_cast::<v8::Object>().ok())
+                        .unwrap_or_else(|| {
+                            panic!("namespace {seg} missing on the global object — bake the shell script before installing ops under it")
+                        });
+                    target = next;
+                }
+                set.install_onto(cs, target);
+            });
         }
         self.ops = Some(set);
         state
@@ -826,26 +823,18 @@ impl Vm {
     /// isolate-level faces (near-heap-limit guard family) go through here.
     /// The closure must not run JS and must not stash the reference.
     pub fn with_isolate<R>(&mut self, f: impl FnOnce(&mut v8::OwnedIsolate) -> R) -> R {
-        let _enter = IsolateEnterGuard::new(&mut self.isolate);
-        f(&mut self.isolate)
+        let mut shared = self.shared.borrow_mut();
+        let active_realm = shared.active_realm.clone();
+        let _realm = ActiveRealmGuard::enter(&active_realm, &self.realm_slots);
+        shared.with_isolate(f)
     }
 
-    /// Install the module machinery: the map goes in the isolate slot,
-    /// V8's module host callbacks get registered. Must run before any
-    /// module face; scripts and ops work without it (a Vm that never sees
-    /// ESM never pays for it). The slot is how the extern-C and
-    /// builder-shape callbacks reach the map — same trick as the driver
-    /// slot, one map per Vm (single-context isolate; deno_core needs a
-    /// per-realm annex, we don't).
+    /// Install the per-Context module machinery (`ModuleMap` stored in this
+    /// context's [`RealmSlots`]). V8's isolate-level module callbacks are
+    /// installed once on [`SharedIsolate`] and dispatch via `Context::get_slot`.
     pub fn install_modules(&mut self, loader: Rc<dyn ModuleLoader>) {
         let map = Rc::new(ModuleMap::new(loader));
-        self.isolate.set_slot::<ModuleSlot>(map);
-        self.isolate
-            .set_host_import_module_dynamically_callback(dynamic::import_module_dynamically);
-        self.isolate
-            .set_host_initialize_import_meta_object_callback(
-                initialize_import_meta_object_callback,
-            );
+        *self.realm_slots.modules.borrow_mut() = Some(map);
     }
 
     /// Load a side ESM module whose ROOT source is given inline (the
@@ -860,17 +849,19 @@ impl Vm {
         code: String,
     ) -> Result<ModuleId, ModuleEvalError> {
         let map = self
-            .isolate
-            .get_slot::<ModuleSlot>()
-            .cloned()
+            .realm_slots
+            .modules
+            .borrow()
+            .clone()
             .expect("Vm::install_modules runs before module loads");
         let mut load = RecursiveLoad::new_side(map.clone(), name, Some(code));
         let Vm {
-            isolate, context, ..
+            shared,
+            context,
+            realm_slots,
+            ..
         } = self;
-        // `context` destructures as &mut Global<Context>, which has no
-        // Handle impl — reborrow to the shared reference the macro wants.
-        let context: &v8::Global<v8::Context> = context;
+        let context: &v8::Global<v8::Context> = context.as_ref().expect("Vm context is alive");
         let map = map.clone();
         std::future::poll_fn(move |cx| {
             loop {
@@ -880,16 +871,17 @@ impl Vm {
                         return Poll::Ready(Err(ModuleEvalError::Threw(e.message().to_string())));
                     }
                     Poll::Ready(Some(Ok(item))) => {
-                        // Enter/exit per registration — see eval_string;
-                        // awaits between passes mean the TLS slot cannot be
-                        // held across the whole drive.
+                        // Borrow SharedIsolate ONLY for the synchronous V8 step
+                        // — never across `poll_next` / `.await`.
                         let err = {
-                            let _enter = IsolateEnterGuard::new(isolate);
-                            let r = {
-                                v8::scope_with_context!(cs, isolate, context);
-                                load.register(cs, &item)
-                            };
-                            r.err().map(|e| module_error_to_eval(isolate, context, e))
+                            let mut shared_guard = shared.borrow_mut();
+                            shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
+                                let r = {
+                                    v8::scope_with_context!(cs, isolate, ctx);
+                                    load.register(cs, &item)
+                                };
+                                r.err().map(|e| module_error_to_eval(isolate, ctx, e))
+                            })
                         };
                         if let Some(e) = err {
                             return Poll::Ready(Err(e));
@@ -898,15 +890,17 @@ impl Vm {
                     Poll::Ready(None) => {
                         let root = load.root_module_id().expect("root registered before Done");
                         let outcome = {
-                            let _enter = IsolateEnterGuard::new(isolate);
-                            let r = {
-                                v8::scope_with_context!(cs, isolate, context);
-                                map.instantiate_module(cs, root)
-                            };
-                            match r {
-                                Ok(()) => Ok(root),
-                                Err(e) => Err(module_error_to_eval(isolate, context, e)),
-                            }
+                            let mut shared_guard = shared.borrow_mut();
+                            shared_guard.enter_realm(context, realm_slots, |isolate, ctx, _| {
+                                let r = {
+                                    v8::scope_with_context!(cs, isolate, ctx);
+                                    map.instantiate_module(cs, root)
+                                };
+                                match r {
+                                    Ok(()) => Ok(root),
+                                    Err(e) => Err(module_error_to_eval(isolate, ctx, e)),
+                                }
+                            })
                         };
                         return Poll::Ready(outcome);
                     }
@@ -917,7 +911,7 @@ impl Vm {
     }
 
     /// Load and instantiate a batch of side ESM module graphs concurrently
-    /// over the shared [`ModuleMap`], preserving any already-instantiated
+    /// over this context's [`ModuleMap`], preserving any already-instantiated
     /// roots if `deadline` resolves before stragglers finish.
     pub async fn load_side_es_modules_batch(
         &mut self,
@@ -925,15 +919,19 @@ impl Vm {
         deadline: std::pin::Pin<&mut dyn Future<Output = ()>>,
     ) -> Vec<Result<ModuleId, ModuleEvalError>> {
         let map = self
-            .isolate
-            .get_slot::<ModuleSlot>()
-            .cloned()
+            .realm_slots
+            .modules
+            .borrow()
+            .clone()
             .expect("Vm::install_modules runs before module loads");
         let Vm {
-            isolate, context, ..
+            shared,
+            context,
+            realm_slots,
+            ..
         } = self;
-        let context: &v8::Global<v8::Context> = context;
-        drive_side_es_modules_batch(isolate, context, map, roots, deadline).await
+        let context: &v8::Global<v8::Context> = context.as_ref().expect("Vm context is alive");
+        drive_side_es_modules_batch(shared, context, realm_slots, map, roots, deadline).await
     }
 
     /// Evaluate an instantiated module. The returned future borrows
@@ -942,13 +940,17 @@ impl Vm {
     /// `mod_evaluate` shape.
     pub fn mod_evaluate(&mut self, id: ModuleId) -> crate::modules::eval::ModEvaluateFuture {
         let map = self
-            .isolate
-            .get_slot::<ModuleSlot>()
-            .cloned()
+            .realm_slots
+            .modules
+            .borrow()
+            .clone()
             .expect("Vm::install_modules runs before module evaluation");
-        let _enter = IsolateEnterGuard::new(&mut self.isolate);
-        v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-        map.mod_evaluate(cs, id)
+        let ctx = self.context.as_ref().expect("Vm context is alive");
+        let mut shared = self.shared.borrow_mut();
+        shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, _| {
+            v8::scope_with_context!(cs, iso, ctx);
+            map.mod_evaluate(cs, id)
+        })
     }
 
     /// Extract the uncaught V8 exception from a module that settled in
@@ -958,42 +960,41 @@ impl Vm {
         &mut self,
         id: ModuleId,
     ) -> Option<v8::Global<v8::Value>> {
-        let map = self.isolate.get_slot::<ModuleSlot>().cloned()?;
+        let map = self.realm_slots.modules.borrow().clone()?;
         let handle = map.get_handle(id)?;
-        let rej_slot = self.isolate.get_slot::<RejectionSlot>().cloned();
+        let ctx = self.context.as_ref().expect("Vm context is alive");
         let exc = {
-            let _enter = IsolateEnterGuard::new(&mut self.isolate);
-            v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-            let module = v8::Local::new(cs, handle);
-            if module.get_status() != v8::ModuleStatus::Errored {
-                return None;
-            }
-            v8::Global::new(cs, module.get_exception())
-        };
-        if let Some(rej_slot) = rej_slot {
-            rej_slot
-                .borrow_mut()
-                .pending
-                .retain(|(_, reason)| reason != &exc);
-        }
+            let mut shared = self.shared.borrow_mut();
+            shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, _| {
+                v8::scope_with_context!(cs, iso, ctx);
+                let module = v8::Local::new(cs, handle);
+                if module.get_status() != v8::ModuleStatus::Errored {
+                    return None;
+                }
+                Some(v8::Global::new(cs, module.get_exception()))
+            })
+        }?;
+        self.realm_slots
+            .rejections
+            .borrow_mut()
+            .pending
+            .retain(|(_, reason)| reason != &exc);
         Some(exc)
     }
 
     /// True while a static module evaluation (TLA) is in flight — the
     /// host loop's keep-pumping condition.
     pub fn has_pending_module_evaluation(&self) -> bool {
-        self.isolate
-            .get_slot::<ModuleSlot>()
-            .map(|m| m.has_pending_module_evaluation())
+        let map = self.realm_slots.modules.borrow().clone();
+        map.map(|m| m.has_pending_module_evaluation())
             .unwrap_or(false)
     }
 
     /// True while any dynamic import is unresolved (loading, evaluating,
     /// or waiting on TLA).
     pub fn has_pending_dynamic_imports(&self) -> bool {
-        self.isolate
-            .get_slot::<ModuleSlot>()
-            .map(|m| m.has_pending_dynamic_imports())
+        let map = self.realm_slots.modules.borrow().clone();
+        map.map(|m| m.has_pending_dynamic_imports())
             .unwrap_or(false)
     }
 
@@ -1002,13 +1003,16 @@ impl Vm {
     /// future; module-side wakeups wake the loop). The poll-driven
     /// [`Vm::poll`] wraps this with an advisory flag waker.
     pub fn poll_modules(&mut self, cx: &mut Context<'_>) -> Result<(), LoopError> {
-        let Some(map) = self.isolate.get_slot::<ModuleSlot>().cloned() else {
+        let Some(map) = self.realm_slots.modules.borrow().clone() else {
             return Ok(());
         };
         let r = {
-            let _enter = IsolateEnterGuard::new(&mut self.isolate);
-            v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-            map.poll_progress(cx, cs)
+            let ctx = self.context.as_ref().expect("Vm context is alive");
+            let mut shared = self.shared.borrow_mut();
+            shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, _| {
+                v8::scope_with_context!(cs, iso, ctx);
+                map.poll_progress(cx, cs)
+            })
         };
         r.map_err(|e| match e {
             ModuleEvalError::Terminated => LoopError::Terminated,
@@ -1021,207 +1025,171 @@ impl Vm {
     /// parking is the queue's job. The interrupt itself is one-shot
     /// (pinned in tests); [`Vm::revive`] is the belt-and-suspenders cancel.
     pub fn terminate(&mut self) {
-        self.isolate.terminate_execution();
+        self.shared.borrow_mut().isolate_mut().terminate_execution();
     }
 
     /// The recovery arm: clear the terminate flag. The next [`Vm::poll`]
     /// re-delivers whatever parked — this pair is the closed loop.
     pub fn revive(&mut self) {
-        self.isolate.cancel_terminate_execution();
+        self.shared
+            .borrow_mut()
+            .isolate_mut()
+            .cancel_terminate_execution();
     }
 
-    /// Heap statistics snapshot for this realm (env-gated memory
-    /// forensics, #276 memory work): the embedder reads used/total right
-    /// after snapshot restore and after realm init to decompose the
-    /// per-isolate cost. Zero cost when the knob is off — one struct copy.
+    /// Heap statistics snapshot for this isolate (env-gated memory
+    /// forensics, #276 memory work).
     pub fn heap_statistics(&mut self) -> v8::HeapStatistics {
-        self.isolate.get_heap_statistics()
+        self.shared.borrow_mut().heap_statistics()
     }
 
     /// Full GC with compaction, sized for the post-init shrink
-    /// (`DITING_REALM_SHRINK`, #276): measured on the tip release
-    /// binary it costs ~2ms and returns ~1.4MB per realm (physical
-    /// 6.62→5.18MB), i.e. ~16MB across a 25-realm crawl — trades ~2ms
-    /// per realm build for that, so it ships default-OFF.
+    /// (`DITING_REALM_SHRINK`, #276).
     pub fn shrink_heap(&mut self) {
-        self.isolate.low_memory_notification();
+        self.shared.borrow_mut().shrink_heap();
     }
 
     /// Report a net change (in bytes) in embedder-owned memory associated with
-    /// this isolate (native DOM, images, canvases, stylesheets, retained
-    /// response bodies) so V8's GC accounts for off-heap pressure when
-    /// scheduling major collections.
-    ///
-    /// Enters the isolate because positive deltas consult `LocalHeap::Current()`
-    /// and may trigger GC.
+    /// this isolate so V8's GC accounts for off-heap pressure when scheduling
+    /// major collections.
     pub fn adjust_external_memory(&mut self, change_in_bytes: i64) -> i64 {
-        let _enter = IsolateEnterGuard::new(&mut self.isolate);
-        self.isolate
-            .adjust_amount_of_external_allocated_memory(change_in_bytes)
+        self.shared
+            .borrow_mut()
+            .with_isolate(|iso| iso.adjust_amount_of_external_allocated_memory(change_in_bytes))
     }
 
-    /// Cross-thread terminate/cancel handle (the watchdog family's face —
-    /// v8-native `IsolateHandle`, same type deno handed out through
-    /// `v8_isolate().thread_safe_handle()`).
+    /// Cross-thread terminate/cancel handle (the watchdog family's face).
     pub fn isolate_handle(&self) -> v8::IsolateHandle {
-        self.isolate.thread_safe_handle()
+        self.shared.borrow().isolate_handle()
     }
 
     /// Evaluate a named script and keep the result VALUE (the embedder's
     /// execute_script — deno's shape). The name rides the script origin, so
-    /// it surfaces in Error.stack for failing scripts; `eval_string` keeps
-    /// frames origin-less for the driver/test surface. Terminations and
-    /// exceptions map like every other entry face.
+    /// it surfaces in Error.stack for failing scripts.
     pub fn execute_script(
         &mut self,
         name: &str,
         source: &str,
     ) -> Result<v8::Global<v8::Value>, LoopError> {
-        let Vm {
-            isolate,
-            context,
-            active_js,
-            inspector,
-            ..
-        } = self;
-        let _active = ActiveJsGuard::new(active_js);
-        // Enter/exit discipline — see eval_string.
-        let _enter = IsolateEnterGuard::new(isolate);
-        let result = execute_script_impl(isolate, context, name, source);
-        if let Some(ref bridge) = inspector {
-            bridge.drain_interrupt_queue();
-        }
-        result
+        let _active = ActiveJsGuard::new(&self.active_js);
+        let ctx = self.context.as_ref().expect("Vm context is alive");
+        let mut shared = self.shared.borrow_mut();
+        shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, inspector| {
+            let result = execute_script_impl(iso, ctx, name, source);
+            if let Some(bridge) = inspector {
+                bridge.drain_interrupt_queue();
+            }
+            result
+        })
     }
 
     /// A handle scope entered on the vm's context — the `deno_core::scope!`
     /// shape the host uses to convert Globals (v8_to_json class of work).
-    /// The closure's current context is the vm's; every Local it makes dies
-    /// at the boundary, so return data or Globals, not Locals.
     pub fn with_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R) -> R {
-        let isolate = &mut self.isolate;
-        // Enter/exit discipline — see eval_string.
-        let _enter = IsolateEnterGuard::new(isolate);
-        v8::scope_with_context!(cs, isolate, &self.context);
-        f(cs)
+        let ctx = self.context.as_ref().expect("Vm context is alive");
+        let mut shared = self.shared.borrow_mut();
+        shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, _| {
+            v8::scope_with_context!(cs, iso, ctx);
+            f(cs)
+        })
     }
 
     /// One loop pass: drive async op futures (completions enter the
-    /// queue), deliver queued settlements into JS, then drain microtasks
-    /// (promise continuations queued by this round's resolves).
-    ///
-    /// The driver borrow ends before delivery on purpose: JS that runs
-    /// during settle/drain may spawn new ops, and the spawn callback needs
-    /// the driver free (pinned by the chained-op test).
-    ///
-    /// `Ok(true)` = something was delivered. `Err` = a batch parked; the
-    /// pass stops there — under termination the microtask drain would
-    /// refuse anyway, and after a tick throw the poison policy owns what
-    /// happens next. The drive still ran: an op completing under terminate
-    /// parks in the queue instead of evaporating (#226/#240, the law).
+    /// queue), deliver queued settlements into JS, then drain this context's
+    /// explicit microtask queue.
     pub fn poll(&mut self) -> Result<bool, LoopError> {
         let flag_waker = {
-            let driver = self
-                .isolate
-                .get_slot::<DriverSlot>()
-                .expect("Vm::new installs the driver slot")
-                .clone();
-            // The sync face's "waker" is the advisory flag (see
-            // register_loop_waker): spawn wakes the flag, the poll-driven
-            // embedder re-drives until idle.
+            let driver = &self.realm_slots.driver;
             let flag_waker = driver.borrow().flag_waker();
             driver.borrow_mut().register_loop_waker(&flag_waker.clone());
             driver.borrow_mut().drive(&mut self.queue);
             flag_waker
         };
-        // Same flag wakes for foreground posts on the sync face.
-        crate::foreground::set_waker(&self.fg, &flag_waker);
-        // Module progress (dynamic imports) rides between the Rust drive
-        // and JS delivery: its loads are Rust-side futures like ops, its
-        // settlements land in JS like triplets. A sink waker is enough:
-        // the sync face re-polls every pass, so a wake has nothing to
-        // schedule.
+        let fg_entry = self.shared.borrow().fg_entry.clone();
+        crate::foreground::set_waker(&fg_entry, self.context_group_id, &flag_waker);
         {
             let mut cx = Context::from_waker(std::task::Waker::noop());
             self.poll_modules(&mut cx)?;
         }
-        // Enter/exit discipline — see eval_string. The early-return on a
-        // parked batch must NOT skip the exit, so the drain moves inside.
         let (delivered, rej_res) = {
-            let _enter = IsolateEnterGuard::new(&mut self.isolate);
-            // Pre-phase: drain foreground tasks (same law as poll_event_loop —
-            // the sync embedder parks between polls, so every queued post runs
-            // now or never).
-            let _ran_fg = crate::foreground::drain(&self.fg);
-            let delivered = self.deliver_round();
-            let rej_res = if delivered.is_ok() {
-                self.drain_microtasks();
-                self.dispatch_rejections()
-            } else {
-                Ok(())
-            };
-            (delivered, rej_res)
+            let Vm {
+                settle_fn,
+                context,
+                queue,
+                realm_slots,
+                shared,
+                ..
+            } = self;
+            let ctx = context.as_ref().expect("Vm context is alive");
+            let sfn = settle_fn.as_ref().expect("Vm settle_fn is alive");
+            let mut shared_guard = shared.borrow_mut();
+            shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
+                let _ran_fg = crate::foreground::drain(&fg_entry);
+                let delivered =
+                    queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));
+                let rej_res = if delivered.is_ok() {
+                    {
+                        v8::scope_with_context!(scope, iso, ctx);
+                        perform_current_microtask_checkpoint(scope);
+                    }
+                    dispatch_rejections_in(iso, ctx, &realm_slots.rejections)
+                } else {
+                    Ok(())
+                };
+                (delivered, rej_res)
+            })
         };
         let d = delivered?;
         rej_res?;
         Ok(d)
     }
 
-    /// The reactor face (10d): one pass driven by the CALLER's waker. Op
-    /// bodies parked on tokio (timers, network) receive `cx`'s waker through
-    /// `drive_with`, so the reactor wakes this loop directly — a parked
-    /// host task needs no polling cadence of its own. Module machinery
-    /// gets the same waker. Everything else is a `poll` pass.
-    ///
-    /// The host parks in its own `poll_fn` on `LoopActivity::idle() ==
-    /// false`; a wake means "call me again".
+    /// The reactor face (10d): one pass driven by the CALLER's waker.
     pub fn poll_event_loop(&mut self, cx: &mut Context<'_>) -> Result<LoopActivity, LoopError> {
         {
-            let driver = self
-                .isolate
-                .get_slot::<DriverSlot>()
-                .expect("Vm::new installs the driver slot")
-                .clone();
-            // deno's state.waker.register(cx.waker()) law: spawns from inside
-            // a pass (and completions racing the park) re-schedule THIS task.
+            let driver = &self.realm_slots.driver;
             driver.borrow_mut().register_loop_waker(cx.waker());
             driver.borrow_mut().drive_with(&mut self.queue, cx.waker());
         }
-        // Foreground posts wake this same task (deno setup.rs law).
-        crate::foreground::set_waker(&self.fg, cx.waker());
+        let fg_entry = self.shared.borrow().fg_entry.clone();
+        crate::foreground::set_waker(&fg_entry, self.context_group_id, cx.waker());
         self.poll_modules(cx)?;
-        // Enter/exit discipline — see eval_string. The early-return on a
-        // parked batch or rejection dispatch must NEVER skip `isolate.exit()`,
-        // or `OwnedIsolate::drop` will hit `Disposing the isolate that is entered by a thread`.
         let (delivered, rej_res) = {
-            let _enter = IsolateEnterGuard::new(&mut self.isolate);
-            // Pre-phase: drain foreground tasks (deno poll_event_loop phase 0).
-            // Runs BEFORE any delivery — an async wasm compile resolving here is
-            // what unblocks the promises this pass is about to settle.
-            let _ran_fg = crate::foreground::drain(&self.fg);
-            let delivered = self.deliver_round();
-            let rej_res = if delivered.is_ok() {
-                self.drain_microtasks();
-                self.dispatch_rejections()
-            } else {
-                Ok(())
-            };
-            (delivered, rej_res)
+            let Vm {
+                settle_fn,
+                context,
+                queue,
+                realm_slots,
+                shared,
+                ..
+            } = self;
+            let ctx = context.as_ref().expect("Vm context is alive");
+            let sfn = settle_fn.as_ref().expect("Vm settle_fn is alive");
+            let mut shared_guard = shared.borrow_mut();
+            shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
+                let _ran_fg = crate::foreground::drain(&fg_entry);
+                let delivered =
+                    queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));
+                let rej_res = if delivered.is_ok() {
+                    {
+                        v8::scope_with_context!(scope, iso, ctx);
+                        perform_current_microtask_checkpoint(scope);
+                    }
+                    dispatch_rejections_in(iso, ctx, &realm_slots.rejections)
+                } else {
+                    Ok(())
+                };
+                (delivered, rej_res)
+            })
         };
         let delivered = delivered?;
         rej_res?;
-        let pending_rejections = self
-            .isolate
-            .get_slot::<RejectionSlot>()
-            .map(|slot| {
-                let st = slot.borrow();
-                !st.pending.is_empty() || !st.pending_handled.is_empty()
-            })
-            .unwrap_or(false);
-        // V8's own counter + our queue: both faces of "engine work still in
-        // flight" (background threads compiling, foreground posts waiting).
-        let pending_background =
-            self.isolate.has_pending_background_tasks() || crate::foreground::has_pending(&self.fg);
+        let pending_rejections = {
+            let st = self.realm_slots.rejections.borrow();
+            !st.pending.is_empty() || !st.pending_handled.is_empty()
+        };
+        let pending_background = self.shared.borrow_mut().has_pending_background_tasks()
+            || crate::foreground::has_pending(&fg_entry);
         Ok(LoopActivity {
             delivered,
             pending_ops: self.pending_ops(),
@@ -1232,143 +1200,93 @@ impl Vm {
         })
     }
 
-    fn deliver_round(&mut self) -> Result<bool, LoopError> {
-        let Vm {
-            isolate,
-            context,
-            settle_fn,
-            queue,
-            ..
-        } = self;
-        queue.deliver(BATCH_CAP, |batch| {
-            deliver_batch(isolate, context, settle_fn, batch)
+    /// Run a script in the context and return its value as a string
+    /// (`String(v)` semantics; null and undefined stay distinct).
+    pub fn eval_string(&mut self, source: &str) -> Result<String, LoopError> {
+        let ctx = self.context.as_ref().expect("Vm context is alive");
+        let mut shared = self.shared.borrow_mut();
+        shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, _| {
+            eval_string_impl(iso, ctx, source)
         })
     }
+}
 
-    fn drain_microtasks(&mut self) {
-        // No is_execution_terminating() gate here: that flag reads true only
-        // WHILE the termination exception is unwinding — after our boundary
-        // caught and cleared it, the flag is false whether or not the
-        // terminate request is still armed (pinned in the tests). Delivery
-        // failures are the loop's only terminate signal.
-        v8::scope_with_context!(scope, &mut self.isolate, &self.context);
-        perform_current_microtask_checkpoint(scope);
-    }
-
-    /// Phase 2c — fire pending promise-rejection events, AFTER the microtask
-    /// drain (deno_core `jsruntime.rs::dispatch_rejections` law): handled
-    /// pairs first (rejectionhandled fires before any later
-    /// unhandledrejection), then the unhandled batch, swapped out WHOLE so
-    /// rejections arriving inside the handlers queue for the next round.
-    ///
-    /// The handlers are read live from the context globals each round
-    /// (PRELUDE registration face) — absent handler = drain silently (a bare
-    /// V8 fired no event either). Handled-phase exceptions are ignored, deno
-    /// law (`dispatch_handled_rejections` never opens a try-catch); an
-    /// unhandled-phase exception or termination propagates to the loop with
-    /// the un-fired remainder re-queued — deno drops the tail; we park it,
-    /// the settle-queue law applied to its sibling queue.
-    ///
-    /// Enter/exit discipline: the caller holds the isolate entered (both
-    /// `poll` faces call this inside their enter/exit block).
-    fn dispatch_rejections(&mut self) -> Result<(), LoopError> {
-        let Some(slot) = self.isolate.get_slot::<RejectionSlot>() else {
-            return Ok(());
-        };
-        let slot = slot.clone();
-
-        // Phase 1 — rejectionhandled. Pop-per-item: the borrow must be DOWN
-        // while JS runs (the promise-reject callback re-enters the slot from
-        // any rejection born inside a listener).
-        loop {
-            let item = slot.borrow_mut().pending_handled.pop_front();
-            let Some((promise, reason)) = item else { break };
-            let handler = {
-                v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-                read_rejection_handler(cs, "__ditingHandledRejectionHandler")
-            };
-            if let Some(handler) = handler {
-                v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-                let f = v8::Local::new(cs, &handler);
-                let recv: v8::Local<v8::Value> = v8::undefined(cs).into();
-                let args: [v8::Local<v8::Value>; 2] = [
-                    v8::Local::<v8::Promise>::new(cs, &promise).into(),
-                    v8::Local::new(cs, &reason),
-                ];
-                // Return ignored — see the law note above.
-                let _ = f.call(cs, recv, &args);
-            }
-        }
-
-        // Phase 2 — unhandled, swap out whole.
-        let batch: Vec<(v8::Global<v8::Promise>, v8::Global<v8::Value>)> = {
-            let mut st = slot.borrow_mut();
-            std::mem::take(&mut st.pending).into()
-        };
-        if batch.is_empty() {
-            return Ok(());
-        }
+/// Phase 2c — fire pending promise-rejection events for one context, AFTER
+/// its microtask drain. Caller holds the isolate entered and `ActiveRealmGuard`
+/// active.
+fn dispatch_rejections_in(
+    isolate: &mut v8::OwnedIsolate,
+    context: &v8::Global<v8::Context>,
+    slot: &Rc<RefCell<RejectionState>>,
+) -> Result<(), LoopError> {
+    // Phase 1 — rejectionhandled. Pop-per-item so the borrow is DOWN while JS runs.
+    loop {
+        let item = slot.borrow_mut().pending_handled.pop_front();
+        let Some((promise, reason)) = item else { break };
         let handler = {
-            v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-            read_rejection_handler(cs, "__ditingUnhandledRejectionHandler")
+            v8::scope_with_context!(cs, isolate, context);
+            read_rejection_handler(cs, "__ditingHandledRejectionHandler")
         };
-        let Some(handler) = handler else {
-            return Ok(()); // nobody listens: drained, like a bare V8
-        };
-
-        let mut failure: Option<Option<String>> = None;
-        {
-            v8::scope_with_context!(cs, &mut self.isolate, &self.context);
-            v8::tc_scope!(let tc, cs);
-            let f = v8::Local::new(tc, &handler);
-            let recv: v8::Local<v8::Value> = v8::undefined(tc).into();
-            for (i, (promise, reason)) in batch.iter().enumerate() {
-                let args: [v8::Local<v8::Value>; 2] = [
-                    v8::Local::<v8::Promise>::new(tc, promise).into(),
-                    v8::Local::new(tc, reason),
-                ];
-                if f.call(tc, recv, &args).is_none() {
-                    // Park the un-fired remainder, order kept, ahead of
-                    // anything queued during the handler run.
-                    let mut st = slot.borrow_mut();
-                    for (p, r) in batch[i..].iter().rev() {
-                        st.pending.push_front((p.clone(), r.clone()));
-                    }
-                    failure = Some(if tc.has_terminated() {
-                        None
-                    } else {
-                        Some(match tc.message() {
-                            Some(m) => m.get(tc).to_rust_string_lossy(tc),
-                            None => "<no message>".into(),
-                        })
-                    });
-                    break;
-                }
-            }
-        }
-        match failure {
-            None => Ok(()),
-            Some(None) => Err(LoopError::Terminated),
-            Some(Some(msg)) => Err(LoopError::TickThrew(msg)),
+        if let Some(handler) = handler {
+            v8::scope_with_context!(cs, isolate, context);
+            let f = v8::Local::new(cs, &handler);
+            let recv: v8::Local<v8::Value> = v8::undefined(cs).into();
+            let args: [v8::Local<v8::Value>; 2] = [
+                v8::Local::<v8::Promise>::new(cs, &promise).into(),
+                v8::Local::new(cs, &reason),
+            ];
+            let _ = f.call(cs, recv, &args);
         }
     }
 
-    /// Run a script in the context and return its value as a string
-    /// (`String(v)` semantics; null and undefined stay distinct). The
-    /// driver/test probe surface.
-    pub fn eval_string(&mut self, source: &str) -> Result<String, LoopError> {
-        let Vm {
-            isolate, context, ..
-        } = self;
-        // Enter/exit discipline: in this v8 crate an OwnedIsolate is
-        // ENTERED at construction and stays the thread's current isolate
-        // until dropped — the NEWEST live isolate wins the TLS slot. With
-        // more than one Vm alive (one blob, many restores — the dormant
-        // shell shape), flipping the entry back before our scopes open is
-        // on us; ContextScope::new checks TLS current, not ownership.
-        // Balanced around the whole call, callbacks included.
-        let _enter = IsolateEnterGuard::new(isolate);
-        eval_string_impl(isolate, context, source)
+    // Phase 2 — unhandled, swap out whole.
+    let batch: Vec<(v8::Global<v8::Promise>, v8::Global<v8::Value>)> = {
+        let mut st = slot.borrow_mut();
+        std::mem::take(&mut st.pending).into()
+    };
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let handler = {
+        v8::scope_with_context!(cs, isolate, context);
+        read_rejection_handler(cs, "__ditingUnhandledRejectionHandler")
+    };
+    let Some(handler) = handler else {
+        return Ok(());
+    };
+
+    let mut failure: Option<Option<String>> = None;
+    {
+        v8::scope_with_context!(cs, isolate, context);
+        v8::tc_scope!(let tc, cs);
+        let f = v8::Local::new(tc, &handler);
+        let recv: v8::Local<v8::Value> = v8::undefined(tc).into();
+        for (i, (promise, reason)) in batch.iter().enumerate() {
+            let args: [v8::Local<v8::Value>; 2] = [
+                v8::Local::<v8::Promise>::new(tc, promise).into(),
+                v8::Local::new(tc, reason),
+            ];
+            if f.call(tc, recv, &args).is_none() {
+                let mut st = slot.borrow_mut();
+                for (p, r) in batch[i..].iter().rev() {
+                    st.pending.push_front((p.clone(), r.clone()));
+                }
+                failure = Some(if tc.has_terminated() {
+                    None
+                } else {
+                    Some(match tc.message() {
+                        Some(m) => m.get(tc).to_rust_string_lossy(tc),
+                        None => "<no message>".into(),
+                    })
+                });
+                break;
+            }
+        }
+    }
+    match failure {
+        None => Ok(()),
+        Some(None) => Err(LoopError::Terminated),
+        Some(Some(msg)) => Err(LoopError::TickThrew(msg)),
     }
 }
 

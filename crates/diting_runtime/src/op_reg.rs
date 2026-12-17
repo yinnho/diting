@@ -105,6 +105,18 @@ impl OpSet {
         self.state.clone()
     }
 
+    /// Detach the live `OpState` cell from every boxed `OpCtx` without moving
+    /// any `Box<OpCtx>` heap address, so the original `Rc<RefCell<OpState>>`
+    /// drops synchronously on `Vm::drop` while `v8::External` pointers remain
+    /// memory-safe until V8 GCs the retired context.
+    pub(crate) fn detach_state(&mut self) {
+        let empty = Rc::new(RefCell::new(OpState::new()));
+        for ctx in &mut self.ctxs {
+            ctx.state = empty.clone();
+        }
+        self.state = empty;
+    }
+
     pub fn len(&self) -> usize {
         self.ctxs.len()
     }

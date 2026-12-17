@@ -33,6 +33,7 @@ use super::super::interact::{
 use super::super::record::{inject_storage_js, RecordedAction};
 use super::super::snapshot::extract_snapshot;
 use super::super::state::{drain_console_publish, publish_network, NavFrameShared};
+use super::pool::{with_active_session, SessionLaunch, WorkerTaskContext};
 
 /// Bounds on `SessionActor.recorder` so long-running sessions or repeated large
 /// `SetContent`/`Eval` payloads cannot pin unbounded heap memory.
@@ -137,33 +138,50 @@ fn try_inject_storage(page: &mut crate::page::Page, pending: &mut Option<Value>)
     *pending = None;
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn session_thread(
+struct WorkerActiveSessionReg {
     session_id: String,
-    start_url: Option<String>,
-    use_proxy: bool,
-    cookies: Vec<String>,
-    storage: Option<Value>,
-    account: Option<(String, String)>,
-    cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
-    http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
-    storage_partition: Option<String>,
-    proxy_url: Option<String>,
-    nav_shared: std::sync::Arc<NavFrameShared>,
-    mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
-) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(4)
-        .thread_keep_alive(std::time::Duration::from_secs(2))
-        .build()
-        .expect("failed to build session runtime");
+}
 
-    let close_reply: Option<oneshot::Sender<()>> = rt.block_on(async {
-        let local = tokio::task::LocalSet::new();
+impl WorkerActiveSessionReg {
+    fn register(
+        session_id: String,
+        active_slot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Self {
+        super::pause_eval::register_worker_active_session(&session_id, active_slot);
+        Self { session_id }
+    }
+}
 
-        local
-            .run_until(async {
+impl Drop for WorkerActiveSessionReg {
+    fn drop(&mut self) {
+        super::pause_eval::clear_worker_active_session(&self.session_id);
+    }
+}
+
+pub(super) async fn run_session_actor_task(
+    launch: SessionLaunch,
+    worker_ctx: WorkerTaskContext,
+) -> Option<oneshot::Sender<()>> {
+    let SessionLaunch {
+        session_id,
+        start_url,
+        use_proxy,
+        cookies,
+        storage,
+        account,
+        cookie_jar,
+        http_cache,
+        storage_partition,
+        proxy_url,
+        nav_shared,
+        mut cmd_rx,
+    } = launch;
+    let active_slot = std::sync::Arc::clone(worker_ctx.active_session_id());
+    let _active_reg =
+        WorkerActiveSessionReg::register(session_id.clone(), std::sync::Arc::clone(&active_slot));
+    let active_sid = session_id.clone();
+
+    with_active_session(active_slot, active_sid, async move {
                 // Account sessions build on the account's private jar
                 // (account.rs): same-account sessions share it (two tabs,
                 // one profile), other accounts and the anonymous shared jar
@@ -366,8 +384,8 @@ pub(super) fn session_thread(
                 // ~1505ms (measured), which is the "eval takes seconds" class
                 // of report.
                 let mut drain_budget: u64 = 0;
-                // #276: consecutive quiet 200ms pump slices — the idle-shrink clock.
-                let mut idle_slices: u32 = 0;
+                // #276: cumulative quiet pump time (ms) — the idle-shrink clock.
+                let mut idle_ms: u64 = 0;
                 let mut shrunk_this_idle = false;
                 let mut last_v8_active_ns: u64 = 0;
                 // #278: defer on-demand layout release until the session goes idle
@@ -427,15 +445,17 @@ pub(super) fn session_thread(
                     if actor.page.inner.heap_guard_strikes() >= 3 {
                         tracing::warn!(
                             url = %actor.page.url(),
-                            "realm dropped: heap guard struck 3 times — isolate released, session thread exiting"
+                            "realm dropped: heap guard struck 3 times — isolate released, session task exiting"
                         );
+                        worker_ctx.cordon();
                         break;
                     }
                     trim_recorder(&mut actor.recorder);
                     let cmd = if let Some(replay) = actor.pending_replay.pop_front() {
                         replay
                     } else {
-                        let slice_ms = if !actor.pending_awaits.is_empty() {
+                        let shared_worker = worker_ctx.active_sessions() > 1;
+                        let base_slice_ms = if !actor.pending_awaits.is_empty() {
                             15
                         } else if drain_budget > 0 {
                             if !actor.console_subs.is_empty() {
@@ -447,6 +467,11 @@ pub(super) fn session_thread(
                             2000
                         } else {
                             200
+                        };
+                        let slice_ms = if shared_worker {
+                            base_slice_ms.min(20)
+                        } else {
+                            base_slice_ms
                         };
                         let parser_gate = actor.page.inner.parser_gate();
                         let cmd = tokio::select! {
@@ -472,7 +497,7 @@ pub(super) fn session_thread(
                             if v8_now != last_v8_active_ns {
                                 last_v8_active_ns = v8_now;
                                 shrunk_this_idle = false;
-                                idle_slices = 0;
+                                idle_ms = 0;
                             }
                             actor.follow_page_navigation().await;
                             // A document.write outside any command — a
@@ -500,9 +525,8 @@ pub(super) fn session_thread(
                             // parked) rather than repeating full V8 GC every 1s
                             // forever on quiescent tabs.
                             if drain_budget == 0 && !shrunk_this_idle {
-                                if idle_slices < 5 {
-                                    idle_slices += 1;
-                                } else {
+                                idle_ms = idle_ms.saturating_add(slice_ms);
+                                if idle_ms >= 1000 {
                                     if diting::env_knobs::realm_shrink() {
                                         actor.page.shrink_js_heap();
                                     }
@@ -531,6 +555,9 @@ pub(super) fn session_thread(
                                     actor.page.set_timer_background(level);
                                     timer_background = level;
                                 }
+                            }
+                            if shared_worker {
+                                tokio::task::yield_now().await;
                             }
                             continue;
                         }
@@ -603,7 +630,10 @@ pub(super) fn session_thread(
                         SessionCommand::RequestPostData { request_id, reply } => actor.on_request_post_data(request_id, reply),
                         SessionCommand::LoadNetworkResource { url, reply } => actor.on_load_network_resource(url, reply).await,
                         SessionCommand::LoadAppManifest { url, reply } => actor.on_load_app_manifest(url, reply).await,
-                        SessionCommand::AttachInspector { sink, reply } => actor.on_attach_inspector(sink, reply),
+                        SessionCommand::AttachInspector { sink, reply } => {
+                            worker_ctx.cordon();
+                            actor.on_attach_inspector(sink, reply);
+                        }
                         SessionCommand::V8Inspector { call_id, message, reply } => actor.on_v8_inspector(call_id, message, reply),
                         SessionCommand::Emulate { op, reply } => actor.on_emulate(op, reply).await,
                         SessionCommand::Page { op, reply } => actor.on_page_op(op, reply).await,
@@ -683,7 +713,7 @@ pub(super) fn session_thread(
                         layout_release_pending = true;
                     }
                     drain_budget = 1500;
-                    idle_slices = 0;
+                    idle_ms = 0;
                     shrunk_this_idle = false;
                     last_v8_active_ns = actor.page.inner.v8_active_ns();
                     // 11f duty enforcement on the command path. v8_active_ns
@@ -704,37 +734,21 @@ pub(super) fn session_thread(
                     if duty_spent > 0 && actor.page.inner.js_busy_frozen() {
                         tokio::time::sleep(std::time::Duration::from_nanos(duty_spent.saturating_mul(3))).await;
                     }
+                    if worker_ctx.active_sessions() > 1 {
+                        tokio::task::yield_now().await;
+                    }
                 }
+                drop(actor);
                 close_reply
-            })
-            .await
-    });
-    // Wait briefly for short-lived blocking/DNS tasks to finish cleanly
-    // instead of keeping blocking pool threads alive for 10s in the background.
-    rt.shutdown_timeout(std::time::Duration::from_millis(50));
-    // Clear thread-local DOM/CSS/text caches BEFORE returning pages to the OS
-    // so their heap buffers are purged in the same `mi_collect(true)` pass.
-    diting::clear_thread_caches();
-    // The page and its isolate are gone: return their pages to the OS.
-    if std::env::var("DITING_REALM_HEAP_STATS")
-        .map(|v| v != "0" && !v.is_empty())
-        .unwrap_or(false)
-    {
-        eprintln!("actor task ended");
-    }
-    crate::release_mem::release_to_os();
-    // Acknowledge Close only after Page, V8 isolate, runtime, and TLS caches
-    // are dropped and purged so callers observe post-teardown RSS synchronously.
-    if let Some(reply) = close_reply {
-        let _ = reply.send(());
-    }
+    })
+    .await
 }
 
-/// The session thread's per-session state, one handler method per
-/// [`SessionCommand`]. `session_thread` owns the setup and the command loop
-/// (pump slices, nav replay, post-command drain); the handlers below own
-/// the commands. Each handler destructures the fields it touches, so its
-/// body reads exactly like the match arm it used to be.
+/// The session task's per-session state, one handler method per
+/// [`SessionCommand`]. [`run_session_actor_task`] owns the setup and the
+/// command loop (pump slices, nav replay, post-command drain); the handlers
+/// below own the commands. Each handler destructures the fields it touches,
+/// so its body reads exactly like the match arm it used to be.
 struct SessionActor {
     session_id: String,
     account: Option<(String, String)>,

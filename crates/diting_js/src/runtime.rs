@@ -26,11 +26,16 @@ use diting_runtime::ModuleId;
 mod drop_serialized;
 mod heap_guard;
 mod pump;
+mod shared_scope;
 mod watchdog;
 
 pub use crate::worker_thread::WorkerIsolateHook;
 pub(crate) use drop_serialized::{SerializedDropRuntime, ISOLATE_CONSTRUCT_LOCK};
-use heap_guard::{install_heap_limit_guard, HeapLimitState};
+use heap_guard::{install_heap_limit_guard, HeapLimitState, RealmHeapGuard};
+use shared_scope::current_shared_isolate;
+pub use shared_scope::{
+    cancel_current_shared_isolate_termination, enter_shared_isolate_scope, SharedIsolateScope,
+};
 pub use watchdog::{is_zombie_thread, set_zombie_thread_for_test, spawn_watchdog, WatchdogToken};
 
 // The eval/callFunctionOn wrapper-source builders (the eval trampoline,
@@ -73,8 +78,7 @@ pub(crate) fn install_worker_heap_guard(
     isolate_handle: IsolateHandle,
 ) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
     let st = std::sync::Arc::new(HeapLimitState::default());
-    install_heap_limit_guard(vm, isolate_handle, st.clone());
-    st
+    install_heap_limit_guard(vm, isolate_handle, st)
 }
 
 pub struct JsRuntime {
@@ -94,8 +98,13 @@ pub struct JsRuntime {
     isolate_handle: IsolateHandle,
     /// Set by the near-heap-limit callback when it had to terminate a script.
     /// The next V8 entry point recovers the isolate (cancel termination,
-    /// restore the real limit) before running more JS.
+    /// restore the real limit) before running more JS. Shared across sibling
+    /// contexts when backed by a `SharedIsolate`.
     heap_limit_state: std::sync::Arc<HeapLimitState>,
+    /// Per-realm heap-guard strike counter and unwind handle (also registered
+    /// in this realm's `OpState` so the shared near-heap-limit callback blames
+    /// the exact allocating context).
+    realm_heap_guard: RealmHeapGuard,
     /// How many times a watchdog had to terminate the isolate. Read before/after
     /// an event-loop pump to detect that a page is storming (a terminated
     /// microtask loop re-queues itself on the next pump, so pumping it again
@@ -173,6 +182,14 @@ impl Drop for JsRuntime {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             self.runtime.mark_isolate_wedged();
+        } else if self.runtime.is_shared_isolate() {
+            // Reconcile off-heap memory reported by this realm back to 0 so
+            // long-lived shared isolates never accumulate phantom external
+            // memory across context churn.
+            let tracked = self.external_memory_bytes.replace(0);
+            if tracked > 0 && !self.runtime.shared_isolate().borrow().is_wedged() {
+                self.runtime.adjust_external_memory(-(tracked as i64));
+            }
         }
     }
 }
@@ -245,12 +262,35 @@ pub(crate) fn v8_flags_before_first_isolate() {
     });
 }
 
+/// Process-wide V8 flags, snapshot external-string table, and native WebIDL
+/// embedder registries required before restoring any snapshot-backed isolate.
+/// Must be called under `ISOLATE_CONSTRUCT_LOCK`.
+pub(crate) fn ensure_embedder_initialized() {
+    v8_flags_before_first_isolate();
+    diting_runtime::snapshot::ensure_script_consts(crate::snapshot_sources::SNAPSHOT_SRC_ASCII);
+    diting_runtime::webidl::register_embedder_registry(&crate::webapi::tables_gen::REGISTRY);
+    diting_runtime::webidl::register_window_order(crate::webapi::finalize_gen::WINDOW_ORDER);
+    diting_runtime::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
+    diting_runtime::webidl::register_font_metrics_host(diting_runtime::webidl::FontMetricsHost {
+        measure: crate::font_metrics::measure_text_host,
+    });
+    crate::webapi::reflect::register();
+}
+
 impl JsRuntime {
+    /// True when this runtime shares its backing V8 Isolate with a
+    /// [`SharedIsolateScope`] or sibling contexts.
+    pub fn is_shared_isolate(&self) -> bool {
+        self.runtime.is_shared_isolate()
+    }
+
     /// #276 idle shrink: flush compiled module source strings and full-GC the
     /// realm (delegates to Vm::shrink_heap).
     pub fn shrink_heap(&mut self) {
         self.module_loader.clear_ready_cache();
-        self.runtime.shrink_heap();
+        if !self.runtime.shared_isolate().borrow().is_wedged() {
+            self.runtime.shrink_heap();
+        }
     }
 
     /// Report a signed external-memory delta (in bytes) directly to this realm's
@@ -349,30 +389,21 @@ impl JsRuntime {
         let _tokio_context = enter_tokio_context();
 
         let t_construct = std::time::Instant::now();
-        let (mut runtime, lock_ms, restore_ms) = {
+        let (mut runtime, lock_ms, restore_ms) = if let Some(shared) = current_shared_isolate() {
+            // Attaching a new `v8::Context` inside an already-constructed
+            // thread-local `SharedIsolate` does not touch V8's process-wide
+            // isolate lifecycle, so it bypasses `ISOLATE_CONSTRUCT_LOCK`.
+            let t_restore = std::time::Instant::now();
+            let vm = Vm::new_in_shared_isolate(shared);
+            (vm, 0u128, t_restore.elapsed().as_micros())
+        } else {
             let t_lock = std::time::Instant::now();
             let _construct_guard = ISOLATE_CONSTRUCT_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let lock_ms = t_lock.elapsed().as_micros();
             let t_restore = std::time::Instant::now();
-            v8_flags_before_first_isolate();
-            diting_runtime::snapshot::ensure_script_consts(
-                crate::snapshot_sources::SNAPSHOT_SRC_ASCII,
-            );
-            diting_runtime::webidl::register_embedder_registry(
-                &crate::webapi::tables_gen::REGISTRY,
-            );
-            diting_runtime::webidl::register_window_order(
-                crate::webapi::finalize_gen::WINDOW_ORDER,
-            );
-            diting_runtime::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
-            diting_runtime::webidl::register_font_metrics_host(
-                diting_runtime::webidl::FontMetricsHost {
-                    measure: crate::font_metrics::measure_text_host,
-                },
-            );
-            crate::webapi::reflect::register();
+            ensure_embedder_initialized();
             let vm = Vm::from_snapshot(SNAPSHOT).expect("our snapshot container revives");
             (vm, lock_ms, t_restore.elapsed().as_micros())
         };
@@ -473,15 +504,18 @@ impl JsRuntime {
         }
         let isolate_handle = runtime.isolate_handle();
         let stale_termination = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        op_state
-            .borrow_mut()
-            .put(StaleTerminationFlag(stale_termination.clone()));
-        op_state.borrow_mut().put(isolate_handle.clone());
-        let heap_limit_state = std::sync::Arc::new(HeapLimitState::default());
-        install_heap_limit_guard(
+        let termination_unwound = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let realm_heap_guard = RealmHeapGuard::new(termination_unwound.clone());
+        {
+            let mut ost = op_state.borrow_mut();
+            ost.put(StaleTerminationFlag(stale_termination.clone()));
+            ost.put(isolate_handle.clone());
+            ost.put(realm_heap_guard.clone());
+        }
+        let heap_limit_state = install_heap_limit_guard(
             &mut runtime,
             isolate_handle.clone(),
-            heap_limit_state.clone(),
+            std::sync::Arc::new(HeapLimitState::default()),
         );
 
         JsRuntime {
@@ -495,13 +529,14 @@ impl JsRuntime {
             realm: remote_eval::take_realm_serial(),
             isolate_handle,
             heap_limit_state,
+            realm_heap_guard,
             watchdog_fired_total: std::cell::Cell::new(0),
             pump_task_watchdog_ms: std::cell::Cell::new(Self::PUMP_TASK_WATCHDOG_MS),
             stall_log_at: std::cell::Cell::new(None),
             stall_log_folded: std::cell::Cell::new(0),
             v8_active_ns: std::cell::Cell::new(0),
             stale_termination,
-            termination_unwound: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            termination_unwound,
             watchdog_wedge: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             module_evaluations: HashMap::new(),
             module_loader,
@@ -510,6 +545,9 @@ impl JsRuntime {
     }
 
     pub fn execute_script(&mut self, name: &str, source: &str) -> Result<(), String> {
+        if self.runtime.is_shared_isolate() {
+            self.recover_heap_limit();
+        }
         let script_name = if name.is_empty() || name == "<inline>" {
             "<script>"
         } else {
@@ -534,7 +572,6 @@ impl JsRuntime {
         use std::future::Future;
         self.recover_heap_limit();
         self.heal_termination_at_loop_entry();
-        let isolate = self.isolate_handle.clone();
         let stale = self.stale_termination.clone();
         let unwound_flag = self.termination_unwound.clone();
         let notify = self.bridge_waker_notify.clone();
@@ -546,7 +583,9 @@ impl JsRuntime {
                 notified.set(notify.notified());
             }
             if stale.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                isolate.cancel_terminate_execution();
+                if !self.runtime.shared_isolate().borrow().is_wedged() {
+                    self.runtime.revive();
+                }
                 unwound_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 tracing::warn!("#50: cleared stale V8 termination before event-loop poll");
             }
@@ -557,6 +596,24 @@ impl JsRuntime {
             let poll_result = self.runtime.poll_event_loop(cx);
             self.v8_active_ns
                 .set(self.v8_active_ns.get() + poll_t0.elapsed().as_nanos() as u64);
+            // Shared-isolate turn safety: if this poll was interrupted by a
+            // watchdog (either via `LoopError::Terminated` or a late stale
+            // fire), cancel V8's isolate-wide termination BEFORE yielding to
+            // `LocalSet` so sibling contexts never inherit it.
+            if self.runtime.is_shared_isolate()
+                && !self
+                    .watchdog_wedge
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                && !self.runtime.shared_isolate().borrow().is_wedged()
+            {
+                let was_terminated =
+                    matches!(&poll_result, Err(diting_runtime::LoopError::Terminated));
+                let was_stale = stale.swap(false, std::sync::atomic::Ordering::SeqCst);
+                if was_terminated || was_stale {
+                    self.runtime.revive();
+                    unwound_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
             match poll_result {
                 Ok(_) if stop.as_mut().is_some_and(|f| f(self)) => std::task::Poll::Ready(Ok(true)),
                 Ok(activity) if activity.idle() => {

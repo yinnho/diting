@@ -4,14 +4,14 @@
 //! `create_snapshot*` together while leaving `vm.rs` focused on live isolate
 //! lifecycle and event-loop dispatch.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::driver::OpDriver;
 use crate::snapshot;
 
 use super::{
-    ensure_v8, promise_reject_callback, spawn_callback, DriverSlot, RejectionSlot, RejectionState,
+    ensure_v8, promise_reject_callback, spawn_callback, ActiveRealmSlot, InFunctionCtorSlot,
+    InternalCodegenBypassSlot, RealmSlots, TrustedFunctionArgsSlot,
 };
 
 /// The JS face of settlement — our own promise table, ring-shaped.
@@ -175,8 +175,13 @@ pub fn create_snapshot_with_hooks(
     ensure_v8();
     snapshot::register_script_consts(consts);
     let mut isolate = v8::Isolate::snapshot_creator(Some(snapshot::external_references()), None);
-    isolate.set_slot::<DriverSlot>(Rc::new(RefCell::new(OpDriver::new())));
-    isolate.set_slot::<RejectionSlot>(Rc::new(RefCell::new(RejectionState::default())));
+    let realm_slots = Rc::new(RealmSlots::new(0));
+    isolate.set_slot::<ActiveRealmSlot>(ActiveRealmSlot(Rc::new(RefCell::new(Some(
+        realm_slots.clone(),
+    )))));
+    isolate.set_slot::<InternalCodegenBypassSlot>(InternalCodegenBypassSlot(Rc::new(Cell::new(0))));
+    isolate.set_slot::<TrustedFunctionArgsSlot>(TrustedFunctionArgsSlot(Rc::new(Cell::new(0))));
+    isolate.set_slot::<InFunctionCtorSlot>(InFunctionCtorSlot(Rc::new(Cell::new(0))));
     isolate.set_promise_reject_callback(promise_reject_callback);
 
     let context = {
@@ -218,6 +223,9 @@ pub fn create_snapshot_with_hooks(
             }
         }
     }
+    // Release any Global handles queued during snapshot script execution before
+    // `create_blob` asserts zero live persistent handles.
+    realm_slots.clear_globals();
     {
         v8::scope_with_context!(cs, &mut isolate, &context);
         let local = cs.get_current_context();

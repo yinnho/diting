@@ -456,6 +456,19 @@ pub fn realm_shrink() -> bool {
         .unwrap_or(true)
 }
 
+/// `DITING_CONTEXTS_PER_ISOLATE` (default `4`, clamped `1..=32`): maximum
+/// concurrent browser sessions multiplexed as independent `v8::Context`s onto
+/// one shared `v8::Isolate` worker thread. Setting `1` reverts to legacy
+/// dedicated 1:1 Isolate-per-session mode.
+pub fn contexts_per_isolate() -> usize {
+    const DEFAULT: usize = 4;
+    std::env::var("DITING_CONTEXTS_PER_ISOLATE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| (1..=32).contains(&n))
+        .unwrap_or(DEFAULT)
+}
+
 /// `DITING_REALM_HEAP_STATS`: log each realm's V8 heap statistics at
 /// two points (post snapshot restore, post realm init) so the per-isolate
 /// memory cost can be decomposed (#276 memory work). Off by default.
@@ -690,6 +703,23 @@ mod tests {
                 super::js_maglev_invocation_count(),
                 2_000,
                 "{bad:?} should fall back to default Maglev invocation count"
+            );
+        }
+
+        let _r3 = EnvRestore::take("DITING_CONTEXTS_PER_ISOLATE");
+        assert_eq!(super::contexts_per_isolate(), 4);
+        std::env::set_var("DITING_CONTEXTS_PER_ISOLATE", "1");
+        assert_eq!(super::contexts_per_isolate(), 1);
+        std::env::set_var("DITING_CONTEXTS_PER_ISOLATE", " 8 ");
+        assert_eq!(super::contexts_per_isolate(), 8);
+        std::env::set_var("DITING_CONTEXTS_PER_ISOLATE", "32");
+        assert_eq!(super::contexts_per_isolate(), 32);
+        for bad in ["0", "33", "-1", "abc", ""] {
+            std::env::set_var("DITING_CONTEXTS_PER_ISOLATE", bad);
+            assert_eq!(
+                super::contexts_per_isolate(),
+                4,
+                "{bad:?} should fall back to default contexts_per_isolate"
             );
         }
     }

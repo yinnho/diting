@@ -21,12 +21,39 @@ pub(super) struct HeapLimitState {
     /// Set by the first near-limit trip, cleared by the safe-point recovery
     /// in `recover_heap_limit`. While set, the next trip terminates.
     pub(super) pressured: std::sync::atomic::AtomicBool,
+    /// True when the near-heap-limit callback already resolved the active
+    /// realm's [`RealmHeapGuard`] via `with_op_state` and credited its strike
+    /// and unwind flag directly (preventing double-counting or blaming an
+    /// innocent sibling realm on a `SharedIsolate`).
+    tripped_credited_to_realm: std::sync::atomic::AtomicBool,
+}
+
+/// Isolate slot storing the single [`HeapLimitState`] shared by all contexts
+/// attached to one [`diting_runtime::SharedIsolate`].
+struct SharedHeapStateSlot(std::sync::Arc<HeapLimitState>);
+
+/// Per-realm heap-guard accounting stored on [`JsRuntime`] AND inserted into
+/// that realm's `OpState` so the isolate-wide near-heap-limit callback can
+/// credit termination strikes and stack-unwind flags to the exact context that
+/// was executing when the heap limit tripped.
+#[derive(Clone)]
+pub(super) struct RealmHeapGuard {
     /// Terminations this realm has survived (hosted-incident 10-14): the
     /// pre-teardown guard terminated the current task, canceled, and let
     /// the session climb the wall again — one heavy SPA per realm rode that
     /// loop for hours and 7GB of RSS. The session actor polls
     /// [`JsRuntime::heap_guard_strikes`] and drops the realm on the third.
-    strikes: std::sync::atomic::AtomicUsize,
+    strikes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    termination_unwound: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RealmHeapGuard {
+    pub(super) fn new(termination_unwound: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            strikes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            termination_unwound,
+        }
+    }
 }
 
 /// V8's default response to hitting the heap limit is to abort the whole
@@ -53,54 +80,116 @@ unsafe extern "C" fn near_heap_limit_thunk(
     initial_heap_limit: usize,
 ) -> usize {
     // SAFETY: `data` is the HeapCbSlot's slot-storage pointer, handed to V8
-    // by install_heap_limit_guard below; the slot outlives every callback
+    // by rearm_heap_limit_guard below; the slot outlives every callback
     // firing because removal always precedes slot replacement.
     let slot = unsafe { &*(data as *const HeapCbSlot) };
     (slot.0.borrow_mut())(current_heap_limit, initial_heap_limit)
 }
 
+/// Install the isolate-wide near-heap-limit callback AT MOST ONCE per
+/// [`diting_runtime::SharedIsolate`]. Subsequent contexts attaching to the
+/// same shared isolate reuse its existing [`SharedHeapStateSlot`] without
+/// touching or overwriting `HeapCbSlot`.
 pub(super) fn install_heap_limit_guard(
     runtime: &mut Vm,
     isolate_handle: IsolateHandle,
     state: std::sync::Arc<HeapLimitState>,
-) {
-    let body = move |current_limit: usize, _initial_limit: usize| {
-        let _ = state.restore_limit.compare_exchange(
-            0,
-            current_limit,
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        // #50 probe: the second captured repro showed tick_fn terminating
-        // with NO watchdog fire anywhere near it — this guard is the only
-        // other silent terminate_execution() call site. Make it visible.
-        let t_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        if !state
-            .pressured
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            eprintln!(
-                "[heapguard] near-heap-limit at {} bytes (initial {}) — lending {}MB, pressure GC at the next safe point t={t_ms}",
-                current_limit,
-                _initial_limit,
-                HEAP_PRESSURE_HEADROOM_BYTES / 1024 / 1024
-            );
-            return current_limit.saturating_add(HEAP_PRESSURE_HEADROOM_BYTES);
-        }
-        state
-            .tripped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        eprintln!(
-            "[heapguard] near-heap-limit tripped at {} bytes (initial {}) — pressure GC did not free enough; terminating t={t_ms}",
-            current_limit, _initial_limit
-        );
-        isolate_handle.terminate_execution();
-        current_limit.saturating_add(HEAP_LIMIT_RECOVERY_HEADROOM_BYTES)
-    };
+) -> std::sync::Arc<HeapLimitState> {
+    let shared = runtime.shared_isolate();
+    let already_installed = shared.borrow().has_heap_guard();
+    if already_installed {
+        return runtime
+            .with_isolate(|isolate| {
+                isolate
+                    .get_slot::<SharedHeapStateSlot>()
+                    .map(|slot| slot.0.clone())
+            })
+            .unwrap_or(state);
+    }
+    shared.borrow_mut().set_heap_guard_installed();
     runtime.with_isolate(|isolate| {
+        isolate.set_slot::<SharedHeapStateSlot>(SharedHeapStateSlot(state.clone()));
+    });
+    rearm_heap_limit_guard(runtime, isolate_handle, state.clone());
+    state
+}
+
+/// Register (or re-register after `uninstall_heap_limit_guard`) the raw V8
+/// near-heap-limit callback on `runtime`'s backing isolate.
+fn rearm_heap_limit_guard(
+    runtime: &mut Vm,
+    isolate_handle: IsolateHandle,
+    state: std::sync::Arc<HeapLimitState>,
+) {
+    runtime.with_isolate(|isolate| {
+        // SAFETY: `raw_isolate` points to this `OwnedIsolate` and is only
+        // dereferenced inside `near_heap_limit_thunk`, which V8 invokes
+        // synchronously on the isolate's own thread while the isolate is live.
+        let raw_isolate = unsafe { isolate.as_raw_isolate_ptr() };
+        let body = move |current_limit: usize, _initial_limit: usize| {
+            let _ = state.restore_limit.compare_exchange(
+                0,
+                current_limit,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            // #50 probe: the second captured repro showed tick_fn terminating
+            // with NO watchdog fire anywhere near it — this guard is the only
+            // other silent terminate_execution() call site. Make it visible.
+            let t_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            if !state
+                .pressured
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                eprintln!(
+                    "[heapguard] near-heap-limit at {} bytes (initial {}) — lending {}MB, pressure GC at the next safe point t={t_ms}",
+                    current_limit,
+                    _initial_limit,
+                    HEAP_PRESSURE_HEADROOM_BYTES / 1024 / 1024
+                );
+                return current_limit.saturating_add(HEAP_PRESSURE_HEADROOM_BYTES);
+            }
+            // Attribute the strike + unwind flag to whichever context is
+            // currently entered on this isolate (shared-isolate safe; uses
+            // `try_borrow` so an op already holding OpState never panics).
+            // SAFETY: V8 invokes this callback synchronously on the isolate
+            // thread while the isolate is alive; `with_op_state` only reads
+            // rusty_v8's Rust-side isolate annex slots (no V8 C++ re-entry).
+            let iso_ref = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&raw_isolate) };
+            let credited = diting_runtime::webidl::with_op_state(iso_ref, |op_state| {
+                let Ok(st) = op_state.try_borrow() else {
+                    return false;
+                };
+                let Some(realm_guard) = st.try_borrow::<RealmHeapGuard>() else {
+                    return false;
+                };
+                realm_guard
+                    .strikes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                realm_guard
+                    .termination_unwound
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            })
+            .unwrap_or(false);
+            if credited {
+                state
+                    .tripped_credited_to_realm
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            state
+                .tripped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            eprintln!(
+                "[heapguard] near-heap-limit tripped at {} bytes (initial {}) — pressure GC did not free enough; terminating t={t_ms}",
+                current_limit, _initial_limit
+            );
+            isolate_handle.terminate_execution();
+            current_limit.saturating_add(HEAP_LIMIT_RECOVERY_HEADROOM_BYTES)
+        };
         // Belt-and-suspenders: recover_heap_limit removes before re-arming,
         // but a future call path that forgets must not leave V8 holding a
         // data pointer into a dropped slot box.
@@ -114,8 +203,8 @@ pub(super) fn install_heap_limit_guard(
     });
 }
 
-/// The remove half of [`install_heap_limit_guard`]: unregister the raw V8
-/// callback AND take the slot out — the belt in install only removes when
+/// The remove half of [`rearm_heap_limit_guard`]: unregister the raw V8
+/// callback AND take the slot out — the belt in rearm only removes when
 /// the slot exists, so a remove that left the slot behind would fatal V8's
 /// CHECK on the next re-arm (remove of an unregistered callback).
 fn uninstall_heap_limit_guard(runtime: &mut Vm, restore_limit: usize) {
@@ -140,7 +229,7 @@ impl JsRuntime {
     /// limit, instead of letting an allocation-looping page ride
     /// terminate→GC→climb forever.
     pub fn heap_guard_strikes(&self) -> usize {
-        self.heap_limit_state
+        self.realm_heap_guard
             .strikes
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -151,6 +240,9 @@ impl JsRuntime {
     /// page boots and nothing collects until pressure arrives; a JS-heavy page
     /// sat at ~175 MB of mostly dead heap (#307).
     pub fn trim_heap(&mut self) {
+        if self.runtime.shared_isolate().borrow().is_wedged() {
+            return;
+        }
         self.sync_external_memory();
         let used = self
             .runtime
@@ -178,6 +270,9 @@ impl JsRuntime {
         if !pressured && !tripped {
             return false;
         }
+        if self.runtime.shared_isolate().borrow().is_wedged() {
+            return true;
+        }
         // The callback always runs with a positive limit, so this is the
         // original ceiling whenever either flag was set; a 0 restore would
         // poison the isolate, so guard anyway.
@@ -186,22 +281,31 @@ impl JsRuntime {
             .restore_limit
             .swap(0, std::sync::atomic::Ordering::SeqCst);
         if tripped {
-            self.heap_limit_state
-                .strikes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let credited = self
+                .heap_limit_state
+                .tripped_credited_to_realm
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            if !credited {
+                // Fallback when the callback could not credit a specific active
+                // realm (e.g. manual test driving or OpState borrowed during
+                // allocation): credit this runtime directly.
+                self.realm_heap_guard
+                    .strikes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // #227: the guard's terminate_execution carries no stale flag,
+                // so the #39/#50 heals are blind to it — a dispatch window
+                // beheaded at the heap wall leaks _mtDepth and every later
+                // macrotask chain defer-spins on it forever. Forward the unwind
+                // for the next loop entry (this runs at loop entry already, so
+                // the heal in the same pass consumes it).
+                self.termination_unwound
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             self.runtime.revive();
-            // #227: the guard's terminate_execution carries no stale flag,
-            // so the #39/#50 heals are blind to it — a dispatch window
-            // beheaded at the heap wall leaks _mtDepth and every later
-            // macrotask chain defer-spins on it forever. Forward the unwind
-            // for the next loop entry (this runs at loop entry already, so
-            // the heal in the same pass consumes it).
-            self.termination_unwound
-                .store(true, std::sync::atomic::Ordering::SeqCst);
             if restore_limit > 0 {
                 uninstall_heap_limit_guard(&mut self.runtime, restore_limit);
             }
-            install_heap_limit_guard(
+            rearm_heap_limit_guard(
                 &mut self.runtime,
                 self.isolate_handle.clone(),
                 self.heap_limit_state.clone(),
@@ -217,7 +321,7 @@ impl JsRuntime {
             if restore_limit > 0 {
                 uninstall_heap_limit_guard(&mut self.runtime, restore_limit);
             }
-            install_heap_limit_guard(
+            rearm_heap_limit_guard(
                 &mut self.runtime,
                 self.isolate_handle.clone(),
                 self.heap_limit_state.clone(),

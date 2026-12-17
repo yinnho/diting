@@ -161,14 +161,25 @@ struct EvalState {
 }
 
 #[derive(Default)]
-struct PendingEvalTable {
+pub(crate) struct PendingEvalTable {
     next_id: u64,
     entries: HashMap<u64, EvalState>,
+}
+
+impl PendingEvalTable {
+    /// Drop every unsettled `EvalState` (and its `OneshotSender`, signaling
+    /// `Terminated` to any awaiting `ModEvaluateFuture`) on context teardown.
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 type PendingEvalSlot = Rc<RefCell<PendingEvalTable>>;
 
 fn ensure_pending_eval_slot(scope: &mut v8::PinScope<'_, '_>) -> PendingEvalSlot {
+    if let Some(realm) = crate::vm::realm_slots_from_scope(scope) {
+        return realm.pending_eval.clone();
+    }
     if let Some(slot) = scope.get_slot::<PendingEvalSlot>() {
         return slot.clone();
     }
@@ -212,7 +223,9 @@ fn take_state(
     if !lossless {
         return None;
     }
-    let slot = scope.get_slot::<PendingEvalSlot>()?.clone();
+    let slot = crate::vm::realm_slots_from_scope(scope)
+        .map(|realm| realm.pending_eval.clone())
+        .or_else(|| scope.get_slot::<PendingEvalSlot>().cloned())?;
     let mut table = slot.borrow_mut();
     let state = table.entries.remove(&id)?;
     let still_pending = !table.entries.is_empty();
@@ -404,7 +417,6 @@ fn value_to_message(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::map::ModuleSlot;
     use crate::modules::{ModuleLoadResponse, ModuleLoader, ModuleLoaderError};
     use crate::vm::Vm;
     use std::sync::Arc;
@@ -452,8 +464,12 @@ mod tests {
         vm.install_modules(loader);
 
         let map_weak = vm
-            .with_isolate(|iso| iso.get_slot::<ModuleSlot>().map(Rc::downgrade))
-            .expect("ModuleSlot installed");
+            .realm_slots()
+            .modules
+            .borrow()
+            .as_ref()
+            .map(Rc::downgrade)
+            .expect("ModuleMap installed in RealmSlots");
 
         let id = block_on_sync(vm.load_side_es_module_from_code(
             "https://t.test/unsettled.js",
@@ -462,9 +478,7 @@ mod tests {
         .expect("module loads");
 
         let mut eval_fut = Box::pin(vm.mod_evaluate(id));
-        let eval_slot_weak = vm
-            .with_isolate(|iso| iso.get_slot::<PendingEvalSlot>().map(Rc::downgrade))
-            .expect("PendingEvalSlot installed");
+        let eval_slot_weak = Rc::downgrade(&vm.realm_slots().pending_eval);
 
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(eval_fut.as_mut().poll(&mut cx), Poll::Pending));
@@ -547,11 +561,7 @@ mod tests {
             other => panic!("expected Threw, got {other:?}"),
         }
         assert!(!vm.has_pending_module_evaluation());
-        let remaining = vm.with_isolate(|iso| {
-            iso.get_slot::<PendingEvalSlot>()
-                .map(|s| s.borrow().entries.len())
-                .unwrap_or(0)
-        });
+        let remaining = vm.realm_slots().pending_eval.borrow().entries.len();
         assert_eq!(remaining, 0);
     }
 

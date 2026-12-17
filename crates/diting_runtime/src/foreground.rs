@@ -32,11 +32,13 @@ struct QueuedTask {
     due: Option<Instant>,
 }
 
-/// One isolate's foreground-task queue + its loop waker. Registered in the
-/// global [`REGISTRY`] keyed by the raw isolate pointer.
+/// One isolate's foreground-task queue + its per-context loop wakers.
+/// Registered in the global [`REGISTRY`] keyed by the raw isolate pointer.
 pub(crate) struct ForegroundEntry {
     tasks: Mutex<Vec<QueuedTask>>,
-    waker: Mutex<Option<Waker>>,
+    /// Per-context wakers keyed by `context_group_id` so multiple contexts
+    /// sharing one V8 Isolate never clobber each other's poll waker.
+    wakers: Mutex<HashMap<i32, Waker>>,
 }
 
 // Every lock here recovers from poison (#336): posts arrive from V8 worker
@@ -156,13 +158,15 @@ fn queue(qt: QueuedTask, key: usize) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(qt);
-    let waker = entry
-        .waker
+    let wakers: Vec<Waker> = entry
+        .wakers
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    if let Some(waker) = waker.as_ref() {
-        waker.wake_by_ref();
+        .values()
+        .cloned()
+        .collect();
+    for waker in wakers {
+        waker.wake();
     }
 }
 
@@ -191,7 +195,7 @@ pub fn platform() -> v8::SharedRef<v8::Platform> {
 pub(crate) fn register(isolate_ptr: usize) -> Arc<ForegroundEntry> {
     let entry = Arc::new(ForegroundEntry {
         tasks: Mutex::new(Vec::new()),
-        waker: Mutex::new(None),
+        wakers: Mutex::new(HashMap::new()),
     });
     registry()
         .lock()
@@ -207,9 +211,46 @@ pub(crate) fn deregister(isolate_ptr: usize) {
         .remove(&isolate_ptr);
 }
 
-/// Fresh waker every pass, like the op driver's loop_waker cell.
-pub(crate) fn set_waker(entry: &ForegroundEntry, waker: &Waker) {
-    *entry.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker.clone());
+#[cfg(test)]
+pub(crate) fn is_registered(isolate_ptr: usize) -> bool {
+    registry()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&isolate_ptr)
+}
+
+#[cfg(test)]
+pub(crate) fn wake_all_for_test(entry: &ForegroundEntry) -> usize {
+    let wakers: Vec<Waker> = entry
+        .wakers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    let n = wakers.len();
+    for waker in wakers {
+        waker.wake();
+    }
+    n
+}
+
+/// Register or refresh a context's waker for foreground task wakeups.
+pub(crate) fn set_waker(entry: &ForegroundEntry, context_id: i32, waker: &Waker) {
+    entry
+        .wakers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(context_id, waker.clone());
+}
+
+/// Remove a context's waker when that context is torn down.
+pub(crate) fn remove_waker(entry: &ForegroundEntry, context_id: i32) {
+    entry
+        .wakers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&context_id);
 }
 
 /// Run every DUE task now, re-queueing the not-yet-due tail. MUST be called

@@ -37,15 +37,21 @@ type PauseEntry = (InspectorHandle, Arc<AtomicBool>);
 static PAUSE_HANDLES: LazyLock<RwLock<HashMap<String, PauseEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+type WorkerActiveSession = Arc<Mutex<Option<String>>>;
+
 struct IsolateInterruptEntry {
     realm_id: i64,
     isolate_handle: IsolateHandle,
     active_js: Arc<AtomicBool>,
     cdp_terminated: Arc<AtomicBool>,
     inspector: Option<InspectorInterruptHandle>,
+    worker_active_session: Option<WorkerActiveSession>,
 }
 
 static ISOLATE_INTERRUPTS: LazyLock<RwLock<HashMap<String, IsolateInterruptEntry>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+static WORKER_ACTIVE_SESSIONS: LazyLock<RwLock<HashMap<String, WorkerActiveSession>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 const PAUSED_LAYOUT_METRICS: &str = "(function(){\
@@ -81,6 +87,26 @@ pub(crate) fn notify_enqueued() {
     });
 }
 
+pub(crate) fn register_worker_active_session(
+    engine_session: &str,
+    active_session: WorkerActiveSession,
+) {
+    if let Ok(mut map) = WORKER_ACTIVE_SESSIONS.write() {
+        map.insert(engine_session.to_string(), Arc::clone(&active_session));
+    }
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
+        if let Some(entry) = map.get_mut(engine_session) {
+            entry.worker_active_session = Some(active_session);
+        }
+    }
+}
+
+pub(crate) fn clear_worker_active_session(engine_session: &str) {
+    if let Ok(mut map) = WORKER_ACTIVE_SESSIONS.write() {
+        map.remove(engine_session);
+    }
+}
+
 pub(crate) fn register_isolate_handle(
     engine_session: &str,
     realm_id: i64,
@@ -89,11 +115,37 @@ pub(crate) fn register_isolate_handle(
     cdp_terminated: Arc<AtomicBool>,
     inspector: Option<InspectorInterruptHandle>,
 ) {
+    let worker_active_session = WORKER_ACTIVE_SESSIONS
+        .read()
+        .ok()
+        .and_then(|map| map.get(engine_session).cloned());
+    register_isolate_handle_scoped(
+        engine_session,
+        realm_id,
+        isolate_handle,
+        active_js,
+        cdp_terminated,
+        inspector,
+        worker_active_session,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_isolate_handle_scoped(
+    engine_session: &str,
+    realm_id: i64,
+    isolate_handle: IsolateHandle,
+    active_js: Arc<AtomicBool>,
+    cdp_terminated: Arc<AtomicBool>,
+    inspector: Option<InspectorInterruptHandle>,
+    worker_active_session: Option<WorkerActiveSession>,
+) {
     if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
-        let preserved = map
-            .get(engine_session)
+        let existing = map.get(engine_session);
+        let preserved_inspector = existing
             .filter(|e| e.realm_id == realm_id)
             .and_then(|e| e.inspector.clone());
+        let preserved_worker = existing.and_then(|e| e.worker_active_session.clone());
         map.insert(
             engine_session.to_string(),
             IsolateInterruptEntry {
@@ -101,7 +153,8 @@ pub(crate) fn register_isolate_handle(
                 isolate_handle,
                 active_js,
                 cdp_terminated,
-                inspector: inspector.or(preserved),
+                inspector: inspector.or(preserved_inspector),
+                worker_active_session: worker_active_session.or(preserved_worker),
             },
         );
     }
@@ -131,15 +184,31 @@ pub(crate) fn clear_session_worker_handles(engine_session: &str) {
     }
 }
 
+fn is_active_on_worker(
+    engine_session: &str,
+    worker_active_session: Option<&WorkerActiveSession>,
+) -> bool {
+    match worker_active_session {
+        Some(active) => {
+            active.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(engine_session)
+        }
+        None => true,
+    }
+}
+
 pub(crate) fn is_active_js(engine_session: &str) -> bool {
-    ISOLATE_INTERRUPTS
-        .read()
-        .ok()
-        .and_then(|map| {
-            map.get(engine_session)
-                .map(|e| e.active_js.load(Ordering::SeqCst))
+    let entry = ISOLATE_INTERRUPTS.read().ok().and_then(|map| {
+        map.get(engine_session).map(|e| {
+            (
+                e.active_js.load(Ordering::SeqCst),
+                e.worker_active_session.clone(),
+            )
         })
-        .unwrap_or(false)
+    });
+    let Some((active, worker_active)) = entry else {
+        return false;
+    };
+    active && is_active_on_worker(engine_session, worker_active.as_ref())
 }
 
 pub(crate) fn terminate_execution(engine_session: &str) -> bool {
@@ -158,11 +227,36 @@ pub(crate) fn terminate_execution(engine_session: &str) -> bool {
                 e.active_js.clone(),
                 e.cdp_terminated.clone(),
                 e.inspector.clone(),
+                e.worker_active_session.clone(),
             )
         })
     });
-    let terminated = if let Some((handle, active_js, flag, inspector)) = entry {
-        if !active_js.load(Ordering::SeqCst) && !is_paused {
+    let worker_active_session = entry
+        .as_ref()
+        .and_then(|(_, _, _, _, w)| w.clone())
+        .or_else(|| {
+            WORKER_ACTIVE_SESSIONS
+                .read()
+                .ok()
+                .and_then(|m| m.get(engine_session).cloned())
+        });
+    // Hold the worker's `active_session_id` mutex across the active-turn check
+    // AND `handle.terminate_execution()` so `ActiveSessionGuard::drop` cannot
+    // race past us and yield the shared Isolate to a sibling before the
+    // termination lands. Once `ActiveSessionGuard::drop` acquires this mutex
+    // afterwards, it cancels any stray isolate-wide termination before the next
+    // sibling turn begins.
+    let _worker_turn_guard = if let Some(slot) = worker_active_session.as_ref() {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_deref() != Some(engine_session) {
+            return false;
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    let terminated = if let Some((handle, active_js, flag, inspector, _)) = entry {
+        if !active_js.load(Ordering::Acquire) && !is_paused {
             false
         } else if let Some(insp) = inspector {
             insp.terminate_execution()
@@ -174,6 +268,7 @@ pub(crate) fn terminate_execution(engine_session: &str) -> bool {
     } else {
         false
     };
+    drop(_worker_turn_guard);
     if let Ok(map) = PAUSE_HANDLES.read() {
         if let Some(((tx, paused), _)) = map.get(engine_session) {
             if paused.load(Ordering::SeqCst) {
@@ -235,18 +330,31 @@ pub(crate) fn is_normal_paused(engine_session: &str) -> bool {
 }
 
 pub(crate) fn clear_pause_handle(engine_session: &str) {
-    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
-        if let Some(entry) = map.get_mut(engine_session) {
-            entry.inspector = None;
-        }
-    }
+    let worker_active = ISOLATE_INTERRUPTS
+        .write()
+        .ok()
+        .and_then(|mut map| {
+            map.get_mut(engine_session).map(|entry| {
+                entry.inspector = None;
+                entry.worker_active_session.clone()
+            })
+        })
+        .flatten()
+        .or_else(|| {
+            WORKER_ACTIVE_SESSIONS
+                .read()
+                .ok()
+                .and_then(|m| m.get(engine_session).cloned())
+        });
     let removed = PAUSE_HANDLES
         .write()
         .ok()
         .and_then(|mut map| map.remove(engine_session));
     if let Some(((tx, paused), normal)) = removed {
         normal.store(false, Ordering::SeqCst);
-        if paused.load(Ordering::SeqCst) {
+        if paused.load(Ordering::SeqCst)
+            && is_active_on_worker(engine_session, worker_active.as_ref())
+        {
             let call_id = PAUSE_EVAL_CALL_ID.fetch_add(1, Ordering::Relaxed);
             let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
             let _ = tx.send(diting::diting_js::InspectorCommand {
@@ -718,5 +826,79 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             None
         }
         other => Some(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminate_execution_targets_only_active_session_on_shared_worker() {
+        let handle = std::thread::Builder::new()
+            .name("test-pause-eval-iso".to_string())
+            .stack_size(crate::server::v8_stack_size())
+            .spawn(|| {
+                let mut js = diting::diting_js::runtime::JsRuntime::new();
+                let (iso_handle, active_js, cdp_terminated) = js.isolate_interrupt_state();
+                let worker_active: WorkerActiveSession =
+                    Arc::new(Mutex::new(Some("test_pause_eval_s_b".to_string())));
+
+                // Simulate sibling `s_b` executing JS on the shared isolate.
+                active_js.store(true, Ordering::SeqCst);
+                register_isolate_handle_scoped(
+                    "test_pause_eval_s_a",
+                    1,
+                    iso_handle.clone(),
+                    active_js.clone(),
+                    cdp_terminated.clone(),
+                    None,
+                    Some(worker_active.clone()),
+                );
+
+                // `s_a` is not the active worker session: must not report active JS,
+                // must not interrupt the shared isolate, and must not poison shared
+                // `cdp_terminated`.
+                assert!(!is_active_js("test_pause_eval_s_a"));
+                assert!(!terminate_execution("test_pause_eval_s_a"));
+                assert!(!cdp_terminated.load(Ordering::SeqCst));
+
+                // Also verify legacy 6-arg `register_isolate_handle` inherits the
+                // worker active-session binding from `register_worker_active_session`.
+                register_worker_active_session("test_pause_eval_inherit", worker_active.clone());
+                register_isolate_handle(
+                    "test_pause_eval_inherit",
+                    1,
+                    iso_handle.clone(),
+                    active_js.clone(),
+                    cdp_terminated.clone(),
+                    None,
+                );
+                assert!(!terminate_execution("test_pause_eval_inherit"));
+                assert!(!cdp_terminated.load(Ordering::SeqCst));
+
+                // Isolate remains completely healthy for the active sibling.
+                active_js.store(false, Ordering::SeqCst);
+                assert_eq!(js.evaluate("1 + 2").unwrap().as_f64(), Some(3.0));
+
+                // Once `s_a` owns the active turn and is executing JS, termination
+                // must set `cdp_terminated` and fire the isolate interrupt.
+                *worker_active.lock().unwrap() = Some("test_pause_eval_s_a".to_string());
+                active_js.store(true, Ordering::SeqCst);
+                assert!(is_active_js("test_pause_eval_s_a"));
+                assert!(terminate_execution("test_pause_eval_s_a"));
+                assert!(cdp_terminated.load(Ordering::SeqCst));
+
+                // Clean up pending termination and registry entries.
+                iso_handle.cancel_terminate_execution();
+                cdp_terminated.store(false, Ordering::SeqCst);
+                active_js.store(false, Ordering::SeqCst);
+                clear_isolate_handle("test_pause_eval_s_a");
+                clear_worker_active_session("test_pause_eval_s_a");
+                clear_isolate_handle("test_pause_eval_inherit");
+                clear_worker_active_session("test_pause_eval_inherit");
+            })
+            .expect("spawn test thread");
+        handle.join().expect("test thread panicked");
     }
 }

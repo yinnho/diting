@@ -46,6 +46,19 @@ pub struct WatchdogToken {
     /// out, so a push costs one atomic op — no re-arm ceremony.
     pushed: std::sync::Arc<std::sync::atomic::AtomicU64>,
     base: std::time::Instant,
+    /// Isolate handle retained so an orphaned `Drop` on a shared isolate can
+    /// clear V8's isolate-wide termination flag before yielding to `LocalSet`.
+    handle: IsolateHandle,
+    /// Shared stale-termination flag paired with `handle`.
+    stale_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Per-realm unwind flag forwarded on orphaned shared-isolate drop.
+    termination_unwound: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// When true (shared-isolate realms), an orphaned `Drop` that observes a
+    /// fired or stale termination cancels V8's termination flag immediately so
+    /// sibling contexts on the same `SharedIsolate` never inherit it.
+    auto_revive_on_drop: bool,
+    /// Set by `stop()` so `Drop` does not repeat `cancel_and_join()`.
+    stopped: bool,
 }
 
 /// Threads whose isolate swallowed a terminate (rusty_v8 #2088 shape): the
@@ -285,6 +298,8 @@ pub fn spawn_watchdog(
     } else {
         None
     };
+    let token_handle = handle.clone();
+    let stale_flag = stale.clone();
     let pair_c = pair.clone();
     let fired_c = fired.clone();
     let resurfaced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -418,6 +433,11 @@ pub fn spawn_watchdog(
         owner,
         pushed,
         base,
+        handle: token_handle,
+        stale_flag,
+        termination_unwound: None,
+        auto_revive_on_drop: false,
+        stopped: false,
     }
 }
 
@@ -496,7 +516,23 @@ impl Drop for WatchdogToken {
     /// while we were blocked on the lock) is healed by the
     /// retry-on-terminated path in `evaluate`.
     fn drop(&mut self) {
-        self.cancel_and_join();
+        if self.stopped {
+            return;
+        }
+        let wedged = self.cancel_and_join();
+        if !wedged && self.auto_revive_on_drop {
+            let fired = self.fired.load(std::sync::atomic::Ordering::SeqCst);
+            let stale = self
+                .stale_flag
+                .as_ref()
+                .is_some_and(|s| s.swap(false, std::sync::atomic::Ordering::SeqCst));
+            if fired || stale {
+                if let Some(unwound) = &self.termination_unwound {
+                    unwound.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.handle.cancel_terminate_execution();
+            }
+        }
     }
 }
 
@@ -505,7 +541,8 @@ impl WatchdogToken {
     /// isolate). The caller must then clear the termination flag via
     /// [`JsRuntime::cancel_termination`] before the next eval.
     pub fn stop(mut self) -> bool {
-        self.cancel_and_join();
+        self.stopped = true;
+        let _ = self.cancel_and_join();
         self.fired.load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -513,8 +550,9 @@ impl WatchdogToken {
     /// the #332-bounded ceremony, then halt the stack-dump sampler. Joining
     /// before the sampler stops guarantees the sampler halts only AFTER the
     /// watchdog can no longer fire, so its last in-flight request can at
-    /// worst dump a healthy stack once.
-    fn cancel_and_join(&mut self) {
+    /// worst dump a healthy stack once. Returns `true` if the cancel ceremony
+    /// wedged (#332).
+    fn cancel_and_join(&mut self) -> bool {
         // Before the mutex: the post-fire grace poll in the watchdog thread
         // reads this flag, and the mutex is in that thread's hands until the
         // grace ends.
@@ -525,7 +563,8 @@ impl WatchdogToken {
             self.join.take(),
             std::time::Instant::now() + WATCHDOG_CANCEL_GRACE,
         );
-        if !signalled || !joined {
+        let wedged = !signalled || !joined;
+        if wedged {
             eprintln!(
                 "[watchdog] #332 wedge: the watchdog did not finish its cancel \
                  ceremony within {}ms (signalled={signalled}, joined={joined} — \
@@ -536,6 +575,9 @@ impl WatchdogToken {
             );
             if let Some(w) = &self.wedge_flag {
                 w.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if std::thread::current().id() == self.owner {
+                super::shared_scope::mark_current_shared_isolate_wedged();
             }
             // A zombie-verdict entry, if one landed, stays: without a join
             // there is no proof the thread is gone, and waiters must keep
@@ -552,6 +594,7 @@ impl WatchdogToken {
         if let Some(stop) = self.sampler_stop.take() {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        wedged
     }
 
     /// Whether this watchdog has already terminated the isolate, without
@@ -609,12 +652,17 @@ impl super::JsRuntime {
     /// `budget` elapses, forcing V8 to throw an uncatchable error and hand
     /// control back. Always balance with [`Self::disarm_watchdog`].
     pub fn arm_watchdog(&mut self, budget: std::time::Duration) -> WatchdogToken {
-        spawn_watchdog(
+        let mut token = spawn_watchdog(
             self.runtime.isolate_handle(),
             budget,
             Some(self.stale_termination.clone()),
             Some(self.watchdog_wedge.clone()),
-        )
+        );
+        if self.runtime.is_shared_isolate() {
+            token.auto_revive_on_drop = true;
+            token.termination_unwound = Some(self.termination_unwound.clone());
+        }
+        token
     }
 
     /// #224/#100: the pump-family arm (`settle_pending_work`, netidle,
@@ -637,6 +685,25 @@ impl super::JsRuntime {
     /// usable again, and return `true`.
     pub fn disarm_watchdog(&mut self, token: WatchdogToken) -> bool {
         let fired = token.stop();
+        if self
+            .watchdog_wedge
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // Flip `SharedIsolateScope::is_wedged()` immediately so the worker
+            // pool cordons this worker without waiting for `JsRuntime::drop`.
+            self.runtime.mark_isolate_wedged();
+            if fired {
+                self.watchdog_fired_total
+                    .set(self.watchdog_fired_total.get() + 1);
+            }
+            return fired;
+        }
+        let stale_shared = if self.runtime.is_shared_isolate() {
+            self.stale_termination
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        } else {
+            false
+        };
         if fired {
             // The heal in run_event_loop owns stale-clearing at poll
             // boundaries; this swap only covers the flag the watchdog set
@@ -658,6 +725,13 @@ impl super::JsRuntime {
                 "V8 watchdog fired: terminated a synchronous overrun ({} fires this realm)",
                 self.watchdog_fired_total.get()
             );
+        } else if stale_shared {
+            // Shared-isolate turn safety: cancel any pending isolate-wide
+            // termination before returning/yielding to `LocalSet` so sibling
+            // contexts on this `SharedIsolate` never inherit it.
+            self.termination_unwound
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.runtime.revive();
         }
         fired
     }
@@ -900,15 +974,37 @@ impl super::JsRuntime {
         // classic-script kill is not a watchdog_fired_total pump fire).
         let token = self.arm_watchdog(timeout);
         let result = self.runtime.execute_script(name, source);
-        let _ = token.stop();
+        let token_fired = token.stop();
+        if self
+            .watchdog_wedge
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.runtime.mark_isolate_wedged();
+            return match result {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if token_fired || msg.contains("execution terminated") {
+                        tracing::warn!(
+                            "Script killed after {}s timeout (watchdog wedged)",
+                            timeout.as_secs()
+                        );
+                        Ok(())
+                    } else {
+                        Err(format!("JS error: {}", msg))
+                    }
+                }
+            };
+        }
         // The 5s thread may have armed a termination the script's own
         // catch already absorbed (sync XHR throws, then the script
         // returns Ok). Clear it before the next script, or that script's
-        // sync XHR aborts immediately.
-        let fired = self
+        // sync XHR aborts immediately — and on a shared isolate, clear before
+        // returning so sibling contexts never inherit it.
+        let stale_fired = self
             .stale_termination
             .swap(false, std::sync::atomic::Ordering::SeqCst);
-        if fired {
+        if token_fired || stale_fired {
             self.runtime.revive();
             self.termination_unwound
                 .store(true, std::sync::atomic::Ordering::SeqCst);

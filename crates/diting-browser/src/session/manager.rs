@@ -1,6 +1,6 @@
 //! The session actor: [`SessionManager`] owns the id -> handle map
-//! (create/send/close/evict/revive) and spawns [`actor::session_thread`], the
-//! per-session loop that owns the Browser + Page and executes commands.
+//! (create/send/close/evict/revive) and schedules per-session actor tasks onto
+//! [`pool`], which multiplexes sessions onto bounded isolate worker threads.
 //! Split from the session module root (ARCHITECTURE.md P2); behavior
 //! unchanged.
 use std::collections::HashMap;
@@ -31,6 +31,7 @@ mod actor;
 pub(crate) use actor::to_cdp_cookie;
 pub(crate) mod pause_eval;
 mod persist;
+mod pool;
 
 #[cfg(test)]
 pub(crate) use persist::RESTORE_SESSIONS_ENV_LOCK;
@@ -443,35 +444,21 @@ impl SessionManager {
         // the flag down and an empty frame.
         let nav_shared = std::sync::Arc::new(NavFrameShared::default());
 
-        let thread_id = session_id.to_string();
-        let thread_url = start_url.map(|s| s.to_string());
-        let thread_account = account.clone();
-        let thread_nav = std::sync::Arc::clone(&nav_shared);
-        let thread = std::thread::Builder::new()
-            .name(format!("session-{}", &thread_id[..8.min(thread_id.len())]))
-            // Deep stack for the V8 isolate — see server::v8_stack_size.
-            // A default 2 MB thread dies on minified SPA recursion
-            // (juejin.cn class) before the page renders.
-            .stack_size(crate::server::v8_stack_size())
-            .spawn(move || {
-                actor::session_thread(
-                    thread_id,
-                    thread_url,
-                    use_proxy,
-                    cookies,
-                    storage,
-                    thread_account,
-                    cookie_jar,
-                    http_cache,
-                    storage_partition,
-                    proxy_url,
-                    thread_nav,
-                    cmd_rx,
-                );
-            })
-            .expect("failed to spawn session thread")
-            .thread()
-            .id();
+        let launch = pool::SessionLaunch {
+            session_id: session_id.to_string(),
+            start_url: start_url.map(str::to_string),
+            use_proxy,
+            cookies,
+            storage,
+            account: account.clone(),
+            cookie_jar,
+            http_cache,
+            storage_partition,
+            proxy_url,
+            nav_shared: std::sync::Arc::clone(&nav_shared),
+            cmd_rx,
+        };
+        let thread = pool::spawn_session(launch, false);
 
         self.sessions.insert(
             session_id.to_string(),

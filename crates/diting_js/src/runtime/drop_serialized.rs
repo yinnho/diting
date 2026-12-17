@@ -56,31 +56,63 @@ impl SerializedDropRuntime {
         }
     }
 
-    /// #332: arm the leak-degrade path (see `leak_isolate`).
+    /// #332: arm the leak-degrade path (see `leak_isolate`). Also marks the
+    /// backing `SharedIsolate` wedged immediately so `SharedIsolateScope::is_wedged()`
+    /// flips to `true` right away (letting worker pools cordon immediately).
     pub(crate) fn mark_isolate_wedged(&mut self) {
         self.leak_isolate = true;
+        self.vm.shared_isolate().borrow_mut().mark_wedged();
     }
 }
 
 impl Drop for SerializedDropRuntime {
     fn drop(&mut self) {
         if self.leak_isolate {
+            // Mark the backing SharedIsolate wedged before checking
+            // `is_shared_isolate()` (drop the temporary `Rc` first so
+            // `strong_count` reflects only real owners).
+            self.vm.shared_isolate().borrow_mut().mark_wedged();
+            let is_shared = self.vm.is_shared_isolate();
             eprintln!(
                 "[watchdog] #332: isolate teardown SKIPPED — its handle mutex is \
                  wedged inside a watchdog's terminate_execution; leaking one \
                  realm's heap"
             );
-            // The ManuallyDrop field is never taken, so the Vm leaks instead
-            // of blocking the session thread in dispose forever.
+            if is_shared {
+                // On a shared isolate, `Vm::drop` observes `shared.is_wedged()`
+                // and skips all V8 entry while decrementing `active_contexts`
+                // and safely leaking V8 handles.
+                // SAFETY: `self` is being dropped and nothing touches `self.vm`
+                // afterwards; `ManuallyDrop` suppresses the automatic drop.
+                unsafe { std::mem::ManuallyDrop::drop(&mut self.vm) };
+            }
+            // Dedicated isolate: the ManuallyDrop field is never dropped, so
+            // the Vm leaks instead of blocking the session thread forever.
             return;
         }
-        let _guard = ISOLATE_CONSTRUCT_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: `self` is being dropped and nothing touches the field
+        let shared = self.vm.shared_isolate();
+        let is_wedged = shared.borrow().is_wedged();
+        // `shared` above holds 1 strong ref + `self.vm` holds 1 strong ref;
+        // `strong_count == 2` means dropping `self.vm` is the final owner and
+        // will run `OwnedIsolate::Dispose()`. Context-only teardown inside a
+        // live `SharedIsolate` (or a sibling-wedged teardown that skips V8)
+        // needs no global `ISOLATE_CONSTRUCT_LOCK`.
+        let disposes_isolate = !is_wedged && std::rc::Rc::strong_count(&shared) == 2;
+        drop(shared);
+
+        let _guard = if disposes_isolate {
+            Some(
+                ISOLATE_CONSTRUCT_LOCK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        } else {
+            None
+        };
+        // SAFETY: `self` is being dropped and nothing touches `self.vm`
         // afterwards; `ManuallyDrop` suppressed the automatic drop, so this
-        // read-then-drop runs the isolate teardown exactly once — here,
-        // under the construction lock rather than after it.
-        unsafe { std::mem::drop(std::ptr::read(&*self.vm)) }
+        // runs teardown exactly once — under `ISOLATE_CONSTRUCT_LOCK` if and
+        // only if this drop disposes the `OwnedIsolate`.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.vm) };
     }
 }

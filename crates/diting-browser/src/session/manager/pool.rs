@@ -1,0 +1,717 @@
+//! Bounded `IsolateWorkerPool` multiplexing up to `K` (`DITING_CONTEXTS_PER_ISOLATE`,
+//! default 4) concurrent `SessionActor` tasks onto each worker OS thread's single
+//! `current_thread` Tokio runtime + `LocalSet` + thread-local `SharedIsolateScope`.
+//!
+//! Each session owns an independent `Page` / `JsRuntime` / `v8::Context` on its
+//! worker's shared `v8::OwnedIsolate` (or a dedicated 1:1 worker when
+//! `dedicated == true` or `DITING_CONTEXTS_PER_ISOLATE == 1`). When the last
+//! session on a worker closes, the worker removes itself under the pool lock,
+//! drains its `LocalSet`, disposes `SharedIsolateScope` (returning V8 pages to
+//! `0K`), clears thread-local caches, runs `release_to_os()`, and only then
+//! acknowledges the closing session's `oneshot` reply.
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+
+use super::super::commands::SessionCommand;
+use super::super::state::NavFrameShared;
+use super::actor;
+
+/// Owned parameters required to start one [`actor::run_session_actor_task`] on
+/// an isolate worker thread.
+pub(super) struct SessionLaunch {
+    pub(super) session_id: String,
+    pub(super) start_url: Option<String>,
+    pub(super) use_proxy: bool,
+    pub(super) cookies: Vec<String>,
+    pub(super) storage: Option<Value>,
+    pub(super) account: Option<(String, String)>,
+    pub(super) cookie_jar: Option<Arc<diting::diting_net::CookieJar>>,
+    pub(super) http_cache: Option<Arc<diting::diting_net::HttpCache>>,
+    pub(super) storage_partition: Option<String>,
+    pub(super) proxy_url: Option<String>,
+    pub(super) nav_shared: Arc<NavFrameShared>,
+    pub(super) cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+}
+
+/// Lock-free / shared worker metadata exposed to both the pool registry and
+/// each `SessionActor` task running on that worker's `LocalSet`.
+pub(super) struct WorkerShared {
+    active_atomic: AtomicUsize,
+    cordoned: AtomicBool,
+    active_session_id: Arc<Mutex<Option<String>>>,
+}
+
+impl WorkerShared {
+    fn new(cordoned: bool) -> Self {
+        Self {
+            active_atomic: AtomicUsize::new(0),
+            cordoned: AtomicBool::new(cordoned),
+            active_session_id: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(super) fn is_cordoned(&self) -> bool {
+        self.cordoned.load(Ordering::Acquire)
+    }
+
+    pub(super) fn cordon(&self) {
+        self.cordoned.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Per-task handle into the owning isolate worker, passed to
+/// [`actor::run_session_actor_task`].
+pub(super) struct WorkerTaskContext {
+    shared: Arc<WorkerShared>,
+}
+
+impl WorkerTaskContext {
+    fn new(shared: Arc<WorkerShared>) -> Self {
+        Self { shared }
+    }
+
+    /// Lock-free snapshot of concurrent sessions hosted on this worker thread.
+    pub(super) fn active_sessions(&self) -> usize {
+        self.shared.active_atomic.load(Ordering::Acquire)
+    }
+
+    /// Prevent any new sessions from joining this worker (used on inspector
+    /// attachment, wedged isolate detection, or repeated heap-guard strikes).
+    pub(super) fn cordon(&self) {
+        self.shared.cordon();
+    }
+
+    /// Shared slot naming whichever session currently holds this worker's
+    /// synchronous poll/V8 turn (consumed by `pause_eval::terminate_execution`).
+    pub(super) fn active_session_id(&self) -> &Arc<Mutex<Option<String>>> {
+        &self.shared.active_session_id
+    }
+}
+
+/// Panic-safe swap guard for one synchronous `Future::poll` turn on a worker.
+/// Swapping `stashed` with the worker slot avoids per-poll heap allocations
+/// and preserves nesting if a poll ever re-enters.
+struct ActiveSessionGuard<'a> {
+    slot: &'a Mutex<Option<String>>,
+    stashed: &'a mut Option<String>,
+}
+
+impl<'a> ActiveSessionGuard<'a> {
+    fn enter(slot: &'a Mutex<Option<String>>, stashed: &'a mut Option<String>) -> Self {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(&mut *guard, stashed);
+        drop(guard);
+        Self { slot, stashed }
+    }
+}
+
+impl Drop for ActiveSessionGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut *guard, self.stashed);
+        }
+        // Any `pause_eval::terminate_execution` targeting this session held
+        // `self.slot` until `handle.terminate_execution()` completed; clear any
+        // stray isolate-wide termination right after releasing the slot so the
+        // next sibling turn on this SharedIsolate always starts clean.
+        diting::cancel_current_shared_isolate_termination();
+    }
+}
+
+struct WithActiveSession<F> {
+    slot: Arc<Mutex<Option<String>>>,
+    session_id: Option<String>,
+    fut: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for WithActiveSession<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _guard = ActiveSessionGuard::enter(&this.slot, &mut this.session_id);
+        this.fut.as_mut().poll(cx)
+    }
+}
+
+/// Run `fut` while keeping `slot` set to `Some(session_id)` for every
+/// synchronous `Future::poll` turn and automatically clearing it across every
+/// `.await` yield, completion, or panic unwind.
+pub(super) fn with_active_session<F: Future>(
+    slot: Arc<Mutex<Option<String>>>,
+    session_id: String,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    WithActiveSession {
+        slot,
+        session_id: Some(session_id),
+        fut: Box::pin(fut),
+    }
+}
+
+struct WorkerEntry<T> {
+    id: u64,
+    thread_id: std::thread::ThreadId,
+    launch_tx: mpsc::UnboundedSender<T>,
+    active_sessions: usize,
+    closing: bool,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    shared: Arc<WorkerShared>,
+}
+
+struct PoolInner<T> {
+    workers: Vec<WorkerEntry<T>>,
+}
+
+struct IsolateWorkerPool<T> {
+    inner: Mutex<PoolInner<T>>,
+}
+
+impl<T> IsolateWorkerPool<T> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(PoolInner {
+                workers: Vec::new(),
+            }),
+        }
+    }
+
+    fn checkout_or_spawn<F>(
+        &self,
+        mut item: T,
+        dedicated: bool,
+        max_contexts: usize,
+        spawn_worker: F,
+    ) -> std::thread::ThreadId
+    where
+        F: FnOnce(
+            u64,
+            Arc<WorkerShared>,
+            mpsc::UnboundedReceiver<T>,
+            oneshot::Receiver<()>,
+            bool,
+        ) -> std::thread::ThreadId,
+    {
+        let force_dedicated = dedicated || max_contexts <= 1;
+        if !force_dedicated {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let candidate = inner
+                    .workers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| {
+                        !w.closing
+                            && !w.shared.is_cordoned()
+                            && w.active_sessions < max_contexts
+                            && !diting::diting_js::runtime::is_zombie_thread(w.thread_id)
+                    })
+                    .min_by_key(|(_, w)| w.active_sessions)
+                    .map(|(idx, _)| idx);
+                let Some(idx) = candidate else {
+                    break;
+                };
+                match inner.workers[idx].launch_tx.send(item) {
+                    Ok(()) => {
+                        let w = &mut inner.workers[idx];
+                        w.active_sessions += 1;
+                        w.shared
+                            .active_atomic
+                            .store(w.active_sessions, Ordering::Release);
+                        return w.thread_id;
+                    }
+                    Err(err) => {
+                        inner.workers[idx].closing = true;
+                        inner.workers.remove(idx);
+                        item = err.0;
+                    }
+                }
+            }
+        }
+
+        // Spawn the worker OS thread outside `self.inner.lock()`, then insert
+        // its slot and send the initial launch while holding the lock so the
+        // worker can never complete its first session before its slot exists.
+        let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(WorkerShared::new(force_dedicated));
+        shared.active_atomic.store(1, Ordering::Release);
+        let (launch_tx, launch_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let use_shared_isolate = !force_dedicated;
+        let thread_id = spawn_worker(
+            worker_id,
+            Arc::clone(&shared),
+            launch_rx,
+            shutdown_rx,
+            use_shared_isolate,
+        );
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = WorkerEntry {
+            id: worker_id,
+            thread_id,
+            launch_tx,
+            active_sessions: 1,
+            closing: false,
+            shutdown_tx: Some(shutdown_tx),
+            shared,
+        };
+        if let Err(err) = entry.launch_tx.send(item) {
+            drop(err);
+            return thread_id;
+        }
+        inner.workers.push(entry);
+        thread_id
+    }
+
+    /// Decrement `worker_id`'s active count under the pool lock. When it hits
+    /// `0`, marks the worker `closing`, removes it from the pool so no new
+    /// session can race in, and returns `Some(shutdown_tx)` to stop the worker
+    /// accept loop.
+    fn finish_session(&self, worker_id: u64) -> Option<oneshot::Sender<()>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = inner.workers.iter().position(|w| w.id == worker_id)?;
+        let w = &mut inner.workers[idx];
+        w.active_sessions = w.active_sessions.saturating_sub(1);
+        w.shared
+            .active_atomic
+            .store(w.active_sessions, Ordering::Release);
+        if w.active_sessions == 0 {
+            w.closing = true;
+            let shutdown_tx = w.shutdown_tx.take();
+            inner.workers.remove(idx);
+            shutdown_tx
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn worker_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .workers
+            .len()
+    }
+}
+
+static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
+
+static POOL: LazyLock<IsolateWorkerPool<SessionLaunch>> = LazyLock::new(IsolateWorkerPool::new);
+
+/// Schedule `launch` onto an isolate worker thread and return that OS thread's
+/// [`std::thread::ThreadId`].
+///
+/// When `dedicated` is `true` or `DITING_CONTEXTS_PER_ISOLATE <= 1`, spawns a
+/// cordoned 1:1 worker thread (exact legacy behavior). Otherwise packs up to
+/// `DITING_CONTEXTS_PER_ISOLATE` sessions onto the least-loaded eligible worker.
+pub(super) fn spawn_session(launch: SessionLaunch, dedicated: bool) -> std::thread::ThreadId {
+    let max_contexts = diting::env_knobs::contexts_per_isolate();
+    POOL.checkout_or_spawn(launch, dedicated, max_contexts, spawn_worker_thread)
+}
+
+fn spawn_worker_thread(
+    worker_id: u64,
+    shared: Arc<WorkerShared>,
+    launch_rx: mpsc::UnboundedReceiver<SessionLaunch>,
+    shutdown_rx: oneshot::Receiver<()>,
+    use_shared_isolate: bool,
+) -> std::thread::ThreadId {
+    std::thread::Builder::new()
+        .name(format!("diting-iso-w{worker_id}"))
+        // Deep stack for the V8 isolate — see server::v8_stack_size.
+        // A default 2 MB thread dies on minified SPA recursion
+        // (juejin.cn class) before the page renders.
+        .stack_size(crate::server::v8_stack_size())
+        .spawn(move || {
+            run_isolate_worker(
+                worker_id,
+                shared,
+                launch_rx,
+                shutdown_rx,
+                use_shared_isolate,
+            );
+        })
+        .expect("failed to spawn isolate worker thread")
+        .thread()
+        .id()
+}
+
+/// Panic-safe completion guard for one spawned `SessionActor` task inside
+/// [`run_isolate_worker`]. Guarantees `POOL.finish_session` runs even on task
+/// unwind so a worker slot can never leak.
+struct SessionCompletionGuard {
+    worker_id: u64,
+    shared: Arc<WorkerShared>,
+    iso_scope: Rc<RefCell<Option<diting::SharedIsolateScope>>>,
+    final_reply: Rc<RefCell<Option<oneshot::Sender<()>>>>,
+    close_reply: Option<oneshot::Sender<()>>,
+    normal_exit: bool,
+}
+
+impl Drop for SessionCompletionGuard {
+    fn drop(&mut self) {
+        let wedged = self
+            .iso_scope
+            .borrow()
+            .as_ref()
+            .is_some_and(|scope| scope.is_wedged());
+        if !self.normal_exit
+            || wedged
+            || diting::diting_js::runtime::is_zombie_thread(std::thread::current().id())
+        {
+            self.shared.cordon();
+        }
+        let reply = self.close_reply.take();
+        if let Some(shutdown_tx) = POOL.finish_session(self.worker_id) {
+            if let Some(tx) = reply {
+                *self.final_reply.borrow_mut() = Some(tx);
+            }
+            let _ = shutdown_tx.send(());
+        } else {
+            crate::release_mem::release_to_os();
+            if let Some(tx) = reply {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+fn run_isolate_worker(
+    worker_id: u64,
+    shared: Arc<WorkerShared>,
+    mut launch_rx: mpsc::UnboundedReceiver<SessionLaunch>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+    use_shared_isolate: bool,
+) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(4)
+        .thread_keep_alive(Duration::from_secs(2))
+        .build()
+        .expect("failed to build isolate worker runtime");
+
+    let final_close_reply: Option<oneshot::Sender<()>> = rt.block_on(async {
+        let local = tokio::task::LocalSet::new();
+        let iso_scope: Rc<RefCell<Option<diting::SharedIsolateScope>>> = if use_shared_isolate {
+            match diting::enter_shared_isolate_scope() {
+                Ok(scope) => Rc::new(RefCell::new(Some(scope))),
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id,
+                        "failed to enter SharedIsolateScope ({err}); cordoning worker for dedicated fallback"
+                    );
+                    shared.cordon();
+                    Rc::new(RefCell::new(None))
+                }
+            }
+        } else {
+            Rc::new(RefCell::new(None))
+        };
+        let final_reply: Rc<RefCell<Option<oneshot::Sender<()>>>> = Rc::new(RefCell::new(None));
+
+        local
+            .run_until(async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_launch = launch_rx.recv() => {
+                            let Some(launch) = maybe_launch else {
+                                break;
+                            };
+                            let task_shared = Arc::clone(&shared);
+                            let task_iso_scope = Rc::clone(&iso_scope);
+                            let task_final_reply = Rc::clone(&final_reply);
+                            tokio::task::spawn_local(async move {
+                                let mut guard = SessionCompletionGuard {
+                                    worker_id,
+                                    shared: Arc::clone(&task_shared),
+                                    iso_scope: task_iso_scope,
+                                    final_reply: task_final_reply,
+                                    close_reply: None,
+                                    normal_exit: false,
+                                };
+                                let worker_ctx = WorkerTaskContext::new(task_shared);
+                                let close_reply =
+                                    actor::run_session_actor_task(launch, worker_ctx).await;
+                                guard.close_reply = close_reply;
+                                guard.normal_exit = true;
+                                drop(guard);
+                            });
+                        }
+                        _ = &mut shutdown_rx => {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
+
+        // Drop LocalSet before disposing SharedIsolateScope so every completed
+        // task frame has released its context before the OwnedIsolate tears down.
+        drop(local);
+        let taken_scope = iso_scope.borrow_mut().take();
+        drop(taken_scope);
+
+        let reply = final_reply.borrow_mut().take();
+        reply
+    });
+
+    // Wait briefly for short-lived blocking/DNS tasks to finish cleanly
+    // instead of keeping blocking pool threads alive for 10s in the background.
+    rt.shutdown_timeout(Duration::from_millis(50));
+    // Clear thread-local DOM/CSS/text caches BEFORE returning pages to the OS
+    // so their heap buffers are purged in the same `mi_collect(true)` pass.
+    diting::clear_thread_caches();
+    if std::env::var("DITING_REALM_HEAP_STATS")
+        .map(|v| v != "0" && !v.is_empty())
+        .unwrap_or(false)
+    {
+        eprintln!("isolate worker {worker_id} ended");
+    }
+    crate::release_mem::release_to_os();
+    // Acknowledge Close on the last session only after Page, V8 OwnedIsolate,
+    // runtime, and TLS caches are dropped and purged so callers observe
+    // post-teardown RSS synchronously.
+    if let Some(reply) = final_close_reply {
+        let _ = reply.send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockWorker {
+        id: u64,
+        thread_id: std::thread::ThreadId,
+        shared: Arc<WorkerShared>,
+        launch_rx: mpsc::UnboundedReceiver<String>,
+        shutdown_rx: oneshot::Receiver<()>,
+        use_shared_isolate: bool,
+    }
+
+    fn fresh_thread_id() -> std::thread::ThreadId {
+        let h = std::thread::spawn(|| {});
+        let id = h.thread().id();
+        let _ = h.join();
+        id
+    }
+
+    fn spawn_mock(
+        pool: &IsolateWorkerPool<String>,
+        workers: &Arc<Mutex<Vec<MockWorker>>>,
+        label: &str,
+        dedicated: bool,
+        max_contexts: usize,
+    ) -> std::thread::ThreadId {
+        let workers = Arc::clone(workers);
+        pool.checkout_or_spawn(
+            label.to_string(),
+            dedicated,
+            max_contexts,
+            move |id, shared, launch_rx, shutdown_rx, use_shared_isolate| {
+                let thread_id = fresh_thread_id();
+                workers.lock().unwrap().push(MockWorker {
+                    id,
+                    thread_id,
+                    shared,
+                    launch_rx,
+                    shutdown_rx,
+                    use_shared_isolate,
+                });
+                thread_id
+            },
+        )
+    }
+
+    #[test]
+    fn pool_multiplexes_up_to_k_sessions_on_one_worker_and_cleans_up_on_close() {
+        let pool = IsolateWorkerPool::<String>::new();
+        let workers: Arc<Mutex<Vec<MockWorker>>> = Arc::new(Mutex::new(Vec::new()));
+        let k = 3;
+
+        let t1 = spawn_mock(&pool, &workers, "s1", false, k);
+        let t2 = spawn_mock(&pool, &workers, "s2", false, k);
+        let t3 = spawn_mock(&pool, &workers, "s3", false, k);
+        assert_eq!(pool.worker_count(), 1);
+        assert_eq!(t1, t2);
+        assert_eq!(t2, t3);
+
+        // K+1 overflows onto a second worker.
+        let t4 = spawn_mock(&pool, &workers, "s4", false, k);
+        assert_eq!(pool.worker_count(), 2);
+        assert_ne!(t4, t1);
+
+        let (w0_id, w1_id) = {
+            let mut ws = workers.lock().unwrap();
+            assert_eq!(ws.len(), 2);
+            assert!(ws[0].use_shared_isolate);
+            assert!(!ws[0].shared.is_cordoned());
+            assert_eq!(ws[0].shared.active_atomic.load(Ordering::Acquire), 3);
+            assert_eq!(ws[0].launch_rx.try_recv().unwrap(), "s1");
+            assert_eq!(ws[0].launch_rx.try_recv().unwrap(), "s2");
+            assert_eq!(ws[0].launch_rx.try_recv().unwrap(), "s3");
+            assert!(ws[0].launch_rx.try_recv().is_err());
+
+            assert!(ws[1].use_shared_isolate);
+            assert_eq!(ws[1].shared.active_atomic.load(Ordering::Acquire), 1);
+            assert_eq!(ws[1].launch_rx.try_recv().unwrap(), "s4");
+            (ws[0].id, ws[1].id)
+        };
+
+        // Closing the first two sessions on worker 0 keeps it alive.
+        assert!(pool.finish_session(w0_id).is_none());
+        assert!(pool.finish_session(w0_id).is_none());
+        assert_eq!(pool.worker_count(), 2);
+        {
+            let mut ws = workers.lock().unwrap();
+            assert_eq!(ws[0].shared.active_atomic.load(Ordering::Acquire), 1);
+            assert!(ws[0].shutdown_rx.try_recv().is_err());
+        }
+
+        // Closing the last session on worker 0 removes it and signals shutdown.
+        let shutdown_0 = pool
+            .finish_session(w0_id)
+            .expect("last session must return shutdown_tx");
+        assert_eq!(pool.worker_count(), 1);
+        shutdown_0.send(()).unwrap();
+        {
+            let mut ws = workers.lock().unwrap();
+            assert_eq!(ws[0].shared.active_atomic.load(Ordering::Acquire), 0);
+            assert_eq!(ws[0].shutdown_rx.try_recv(), Ok(()));
+        }
+
+        // Closing worker 1 leaves the pool empty; a subsequent session spawns cleanly.
+        let shutdown_1 = pool
+            .finish_session(w1_id)
+            .expect("worker 1 last session must return shutdown_tx");
+        shutdown_1.send(()).unwrap();
+        assert_eq!(pool.worker_count(), 0);
+
+        let t5 = spawn_mock(&pool, &workers, "s5", false, k);
+        assert_eq!(pool.worker_count(), 1);
+        assert_ne!(t5, t1);
+        assert_ne!(t5, t4);
+        let w2_id = workers.lock().unwrap()[2].id;
+        assert!(pool.finish_session(w2_id).is_some());
+        assert_eq!(pool.worker_count(), 0);
+    }
+
+    #[test]
+    fn cordoned_worker_routes_new_sessions_to_fresh_worker() {
+        let pool = IsolateWorkerPool::<String>::new();
+        let workers: Arc<Mutex<Vec<MockWorker>>> = Arc::new(Mutex::new(Vec::new()));
+        let k = 4;
+
+        let t1 = spawn_mock(&pool, &workers, "s1", false, k);
+        assert_eq!(pool.worker_count(), 1);
+
+        // Cordoning worker 0 isolates all subsequent sessions even while below K.
+        {
+            let ws = workers.lock().unwrap();
+            ws[0].shared.cordon();
+        }
+
+        let t2 = spawn_mock(&pool, &workers, "s2", false, k);
+        assert_eq!(pool.worker_count(), 2);
+        assert_ne!(t2, t1);
+
+        // Additional non-dedicated sessions pack onto the fresh uncordoned worker 1.
+        let t3 = spawn_mock(&pool, &workers, "s3", false, k);
+        assert_eq!(t3, t2);
+        assert_eq!(pool.worker_count(), 2);
+
+        // Dedicated sessions spawn pre-cordoned 1:1 workers without shared isolate.
+        let t4 = spawn_mock(&pool, &workers, "s4", true, k);
+        assert_ne!(t4, t1);
+        assert_ne!(t4, t2);
+        assert_eq!(pool.worker_count(), 3);
+
+        // Next shared session joins worker 1 (neither cordoned worker 0 nor dedicated worker 2).
+        let t5 = spawn_mock(&pool, &workers, "s5", false, k);
+        assert_eq!(t5, t2);
+        assert_eq!(pool.worker_count(), 3);
+
+        let (w0_id, w1_id, w2_id) = {
+            let ws = workers.lock().unwrap();
+            assert_eq!(ws[0].thread_id, t1);
+            assert_eq!(ws[0].shared.active_atomic.load(Ordering::Acquire), 1);
+            assert!(ws[0].shared.is_cordoned());
+
+            assert_eq!(ws[1].thread_id, t2);
+            assert_eq!(ws[1].shared.active_atomic.load(Ordering::Acquire), 3);
+            assert!(!ws[1].shared.is_cordoned());
+            assert!(ws[1].use_shared_isolate);
+
+            assert_eq!(ws[2].thread_id, t4);
+            assert_eq!(ws[2].shared.active_atomic.load(Ordering::Acquire), 1);
+            assert!(ws[2].shared.is_cordoned());
+            assert!(!ws[2].use_shared_isolate);
+            (ws[0].id, ws[1].id, ws[2].id)
+        };
+
+        assert!(pool.finish_session(w0_id).is_some());
+        assert!(pool.finish_session(w1_id).is_none());
+        assert!(pool.finish_session(w1_id).is_none());
+        assert!(pool.finish_session(w1_id).is_some());
+        assert!(pool.finish_session(w2_id).is_some());
+        assert_eq!(pool.worker_count(), 0);
+    }
+
+    #[test]
+    fn with_active_session_tracks_poll_turns_without_clobbering_siblings() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let slot_a = Arc::clone(&slot);
+        let slot_b = Arc::clone(&slot);
+
+        rt.block_on(async {
+            let local = tokio::task::LocalSet::new();
+            local
+                .run_until(async {
+                    let h_a = tokio::task::spawn_local(with_active_session(
+                        Arc::clone(&slot_a),
+                        "s_a".to_string(),
+                        async move {
+                            for _ in 0..5 {
+                                assert_eq!(slot_a.lock().unwrap().as_deref(), Some("s_a"));
+                                tokio::task::yield_now().await;
+                                assert_eq!(slot_a.lock().unwrap().as_deref(), Some("s_a"));
+                            }
+                        },
+                    ));
+                    let h_b = tokio::task::spawn_local(with_active_session(
+                        Arc::clone(&slot_b),
+                        "s_b".to_string(),
+                        async move {
+                            for _ in 0..5 {
+                                assert_eq!(slot_b.lock().unwrap().as_deref(), Some("s_b"));
+                                tokio::task::yield_now().await;
+                                assert_eq!(slot_b.lock().unwrap().as_deref(), Some("s_b"));
+                            }
+                        },
+                    ));
+                    h_a.await.unwrap();
+                    h_b.await.unwrap();
+                })
+                .await;
+        });
+        assert_eq!(*slot.lock().unwrap(), None);
+    }
+}

@@ -68,6 +68,13 @@ impl GothamState {
             .and_then(|b| b.downcast().ok())
             .map(|b| *b)
     }
+
+    /// Drops every stored state entry immediately while leaving the empty map
+    /// alive (used on shared-isolate context teardown so heavy state drops
+    /// synchronously even while `OpSet` waits for V8 context GC).
+    pub fn clear(&mut self) {
+        self.data.clear();
+    }
 }
 
 fn missing<T: 'static>() -> ! {
@@ -118,5 +125,11 @@ impl OpState {
 
     pub fn try_take<T: 'static>(&mut self) -> Option<T> {
         self.gotham_state.try_take()
+    }
+
+    /// Drops every stored state entry immediately while keeping the empty
+    /// `OpState` shell valid.
+    pub fn clear(&mut self) {
+        self.gotham_state.clear();
     }
 }

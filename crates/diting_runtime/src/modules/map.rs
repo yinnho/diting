@@ -631,7 +631,7 @@ impl ModuleMap {
     ) -> Option<v8::Local<'s, v8::Module>> {
         // SAFETY: CallbackScope can be safely constructed from Local<Context>
         v8::callback_scope!(unsafe scope, context);
-        let module_map = module_map_from(scope);
+        let module_map = module_map_from_context(context, scope);
 
         let referrer_global = v8::Global::new(scope, referrer);
         let specifier_str = specifier.to_rust_string_lossy(scope);
@@ -699,19 +699,50 @@ impl ModuleMap {
     pub fn has_pending_module_evaluation(&self) -> bool {
         self.pending_mod_evaluation.get()
     }
+
+    /// Release every `v8::Global` handle and break internal `Rc<ModuleMap>`
+    /// cycles (`pending_dynamic_loads`) during per-context teardown so V8 can
+    /// collect the context immediately without waiting on an isolate drop.
+    pub(crate) fn clear_globals(&self) {
+        {
+            let mut data = self.data.borrow_mut();
+            data.handles.clear();
+            data.handles_inverted.clear();
+            data.info.clear();
+            data.by_name.clear();
+            data.main_module_id = None;
+        }
+        self.dynamic_import_map.borrow_mut().clear();
+        self.pending_dynamic_loads.borrow_mut().clear();
+        self.pending_dyn_evaluations.borrow_mut().clear();
+        self.pending_tla_waiters.borrow_mut().clear();
+        self.waker.borrow_mut().take();
+        self.pending_mod_evaluation.set(false);
+    }
 }
 
-/// The isolate slot type: callbacks recover the map with no closure
-/// capture, same trick as the op driver's slot.
+/// Legacy isolate slot type kept as a fallback for bare-isolate callers.
 pub(crate) type ModuleSlot = Rc<ModuleMap>;
 
-pub(crate) fn module_map_from(scope: &mut v8::PinCallbackScope<'_, '_>) -> Option<Rc<ModuleMap>> {
+pub(crate) fn module_map_from_context(
+    context: v8::Local<'_, v8::Context>,
+    scope: &v8::Isolate,
+) -> Option<Rc<ModuleMap>> {
+    if let Some(realm) = context
+        .get_slot::<crate::vm::RealmSlots>()
+        .or_else(|| crate::vm::active_realm_slots(scope))
+    {
+        return realm.modules.borrow().clone();
+    }
     scope.get_slot::<ModuleSlot>().cloned()
 }
 
 /// The PinScope flavor — trait-shape callbacks (Function builders, the
-/// dynamic-import host hook) and Vm-side code read the slot this way.
+/// dynamic-import host hook) and Vm-side code read the realm's module map here.
 pub(crate) fn module_map_from_scope(scope: &v8::PinScope) -> Option<Rc<ModuleMap>> {
+    if let Some(realm) = crate::vm::realm_slots_from_scope(scope) {
+        return realm.modules.borrow().clone();
+    }
     scope.get_slot::<ModuleSlot>().cloned()
 }
 
@@ -779,7 +810,7 @@ pub extern "C" fn initialize_import_meta_object_callback(
     ) {
         return;
     }
-    let Some(module_map) = module_map_from(scope) else {
+    let Some(module_map) = module_map_from_context(context, scope) else {
         return;
     };
     let module_global = v8::Global::new(scope, module);

@@ -81,16 +81,37 @@ struct AudioWorkletRealm {
 }
 
 #[derive(Default)]
-struct WorkletRegistry {
+pub(crate) struct WorkletRegistry {
     next_job_id: u64,
     next_aw_id: u64,
     jobs: HashMap<u64, WorkletJob>,
     audio_worklets: HashMap<u64, AudioWorkletRealm>,
 }
 
-type WorkletSlot = Rc<RefCell<WorkletRegistry>>;
+impl WorkletRegistry {
+    pub(crate) fn clear_with_scope(&mut self, scope: &mut v8::PinScope<'_, '_, ()>) {
+        for realm in self.audio_worklets.values() {
+            let local_ctx = Local::new(scope, &realm.context);
+            local_ctx.clear_all_slots();
+        }
+        self.clear();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.jobs.clear();
+        self.audio_worklets.clear();
+    }
+}
+
+pub(crate) type WorkletSlot = Rc<RefCell<WorkletRegistry>>;
 
 fn ensure_worklet_reg(scope: &mut v8::PinScope<'_, '_>) -> WorkletSlot {
+    if let Some(realm) = crate::vm::realm_slots_from_scope(scope) {
+        let mut slot = realm.worklets.borrow_mut();
+        return slot
+            .get_or_insert_with(|| Rc::new(RefCell::new(WorkletRegistry::default())))
+            .clone();
+    }
     if let Some(slot) = scope.get_slot::<WorkletSlot>() {
         return slot.clone();
     }
@@ -100,6 +121,9 @@ fn ensure_worklet_reg(scope: &mut v8::PinScope<'_, '_>) -> WorkletSlot {
 }
 
 fn worklet_reg(scope: &v8::PinScope<'_, '_>) -> Option<WorkletSlot> {
+    if let Some(realm) = crate::vm::realm_slots_from_scope(scope) {
+        return realm.worklets.borrow().clone();
+    }
     scope.get_slot::<WorkletSlot>().cloned()
 }
 
@@ -524,13 +548,20 @@ fn ensure_audio_worklet_realm(
     let ops_val = get_prop(scope, global, "_OPS");
 
     let global_tmpl = v8::ObjectTemplate::new(scope);
+    let mq = main_ctx
+        .get_microtask_queue()
+        .map(|q| (q as *const v8::MicrotaskQueue).cast_mut());
     let wctx = v8::Context::new(
         scope,
         v8::ContextOptions {
             global_template: Some(global_tmpl),
+            microtask_queue: mq,
             ..Default::default()
         },
     );
+    if let Some(parent_slots) = main_ctx.get_slot::<crate::vm::RealmSlots>() {
+        wctx.set_slot(parent_slots);
+    }
     wctx.set_security_token(tok);
     // Delegate eval/Function to `allow_code_gen_from_strings_callback`
     // (`trusted_types_d2::evaluate_codegen_from_strings`) with NO `trustedTypes`.

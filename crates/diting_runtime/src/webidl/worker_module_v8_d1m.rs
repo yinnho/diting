@@ -106,9 +106,32 @@ pub(crate) struct WorkerModuleRegistry {
     pub(super) by_global: HashMap<v8::Global<v8::Object>, u64>,
 }
 
+impl WorkerModuleRegistry {
+    /// Clear `ContextAnnex` slots on every child worker module context and drop
+    /// all `v8::Global`-bearing tables before context teardown.
+    pub(crate) fn clear_with_scope(&mut self, scope: &mut v8::PinScope<'_, '_, ()>) {
+        for realm in self.realms.values() {
+            let local_ctx = Local::new(scope, &realm.context);
+            local_ctx.clear_all_slots();
+        }
+        self.clear();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.realms.clear();
+        self.by_global.clear();
+    }
+}
+
 pub(crate) type WorkerModuleSlot = Rc<RefCell<WorkerModuleRegistry>>;
 
 fn ensure_registry(scope: &mut v8::PinScope<'_, '_>) -> WorkerModuleSlot {
+    if let Some(realm) = crate::vm::realm_slots_from_scope(scope) {
+        let mut slot = realm.worker_modules.borrow_mut();
+        return slot
+            .get_or_insert_with(|| Rc::new(RefCell::new(WorkerModuleRegistry::default())))
+            .clone();
+    }
     if let Some(slot) = scope.get_slot::<WorkerModuleSlot>() {
         return slot.clone();
     }
@@ -118,6 +141,9 @@ fn ensure_registry(scope: &mut v8::PinScope<'_, '_>) -> WorkerModuleSlot {
 }
 
 pub(super) fn registry_from_scope(scope: &v8::PinScope<'_, '_>) -> Option<WorkerModuleSlot> {
+    if let Some(realm) = crate::vm::realm_slots_from_scope(scope) {
+        return realm.worker_modules.borrow().clone();
+    }
     scope.get_slot::<WorkerModuleSlot>().cloned()
 }
 
@@ -1099,11 +1125,18 @@ fn populate_worker_context(
     wself_raw: Local<'_, v8::Object>,
 ) -> Option<(v8::Global<v8::Context>, v8::Global<v8::Object>)> {
     let global_tmpl = v8::ObjectTemplate::new(scope);
+    let mq = main_ctx
+        .get_microtask_queue()
+        .map(|q| (q as *const v8::MicrotaskQueue).cast_mut());
     let ctx_opts = v8::ContextOptions {
         global_template: Some(global_tmpl),
+        microtask_queue: mq,
         ..Default::default()
     };
     let wctx = v8::Context::new(scope, ctx_opts);
+    if let Some(parent_slots) = main_ctx.get_slot::<crate::vm::RealmSlots>() {
+        wctx.set_slot(parent_slots);
+    }
     let tok = main_ctx.get_security_token(scope);
     wctx.set_security_token(tok);
     let proto_opt = wself_raw.get_prototype(scope);
