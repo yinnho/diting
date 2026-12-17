@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   scan:
@@ -15,10 +16,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: hashgraph-online/ai-plugin-scanner-action@a18c14cfbf6b787db97e6aa4207d5d469a5672a0 # v1.2.815
+      - uses: hashgraph-online/ai-plugin-scanner-action@5dcda50129c310b1c3c6865e57c1904e45d5cd14 # v1.2.827
         with:
           plugin_dir: "."
           config: ".github/plugin-scanner.toml"
           trust_repository_policy: true
+          report_to_hol: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           min_score: 80
           fail_on_severity: high

@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Diting v0.16.1 — Verifiable Upstream WPT Tier-A 47-Suite Scorecard (81.20%)</title>
-<meta name="description" content="Full suite-by-suite scorecard for Diting (current release v0.16.1; measured on v0.16.0 / 5c113cca) on 47 curated Tier-A official upstream web-platform-tests suites (10,167 executable testharness cases): 8,256 / 10,167 cases (81.20%), 1,449,414 / 1,465,330 subtests (98.91%), and WebCryptoAPI 338/338 (100.0%).">
-<meta property="og:title" content="Diting v0.16.1 — Upstream WPT Tier-A 47-Suite Scorecard (81.20%)">
-<meta property="og:description" content="8,256 / 10,167 executable testharness cases (81.20%), 1,449,414 / 1,465,330 subtests (98.91%), and WebCryptoAPI 338/338 (100.0%) in a single v0.16.0 run — current release v0.16.1 (7.0 MB cold footprint, 1→N V8 pooling), single-binary Rust+V8 web engine, zero Chromium.">
+<title>Diting v0.16.2 — Verifiable Upstream WPT Tier-A 47-Suite Scorecard (81.20%)</title>
+<meta name="description" content="Full suite-by-suite scorecard for Diting (current release v0.16.2; measured on v0.16.0 / 5c113cca) on 47 curated Tier-A official upstream web-platform-tests suites (10,167 executable testharness cases): 8,256 / 10,167 cases (81.20%), 1,449,414 / 1,465,330 subtests (98.91%), and WebCryptoAPI 338/338 (100.0%).">
+<meta property="og:title" content="Diting v0.16.2 — Upstream WPT Tier-A 47-Suite Scorecard (81.20%)">
+<meta property="og:description" content="8,256 / 10,167 executable testharness cases (81.20%), 1,449,414 / 1,465,330 subtests (98.91%), and WebCryptoAPI 338/338 (100.0%) in a single v0.16.0 run — current release v0.16.2 (7.0 MB cold footprint, 1→N V8 pooling, 3x–10x faster heavy SPAs), single-binary Rust+V8 web engine, zero Chromium.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://diting.aginx.net/wpt.html">
 <meta property="og:image" content="https://diting.aginx.net/charts/fig4-wpt-tier-a-evolution-en.png">
@@ -172,9 +172,9 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
 
 <header class="hero">
   <div class="container">
-    <span class="badge">Current Release v0.16.1 · WPT Measured on v0.16.0 / 5c113cca (0-reg polish 34410c5b) · 2026-12-17</span>
+    <span class="badge">Current Release v0.16.2 · WPT Measured on v0.16.0 / 5c113cca (0-reg polish 34410c5b) · 2026-12-18</span>
     <h1>Official Upstream WPT <span class="accent">Tier-A 47-Suite Scorecard</span></h1>
-    <p class="sub">Suite-by-suite results of <strong>Diting</strong> (current release <strong>v0.16.1</strong>; full 47-suite run measured on <strong>v0.16.0</strong> — single-binary Rust + V8 information engine, zero Chromium) running unmodified official <code>web-platform-tests/wpt</code> suites via <code>tools/diting-wpt-runner --upstream-wpt</code> against official Python <code>wptserve</code>.</p>
+    <p class="sub">Suite-by-suite results of <strong>Diting</strong> (current release <strong>v0.16.2</strong>; full 47-suite run measured on <strong>v0.16.0</strong> — single-binary Rust + V8 information engine, zero Chromium) running unmodified official <code>web-platform-tests/wpt</code> suites via <code>tools/diting-wpt-runner --upstream-wpt</code> against official Python <code>wptserve</code>.</p>
 
     <div class="kpi-grid">
       <div class="kpi">
@@ -307,7 +307,7 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
   <div class="container">
     <h2 class="sec-title">Reproduce Locally</h2>
     <p class="sec-desc">Zero modified tests, zero <code>/etc/hosts</code> edits — build the single binary and run against unmodified upstream WPT yourself.</p>
-    <pre><span class="c"># 1. Build Diting v0.16.1 + standalone upstream WPT runner</span>
+    <pre><span class="c"># 1. Build Diting v0.16.2 + standalone upstream WPT runner</span>
 cargo build --release -p diting-browser --features stealth,screenshot
 cargo build --release --manifest-path tools/diting-wpt-runner/Cargo.toml
 
@@ -325,7 +325,7 @@ node examples/webmcp-demo/benchmark_vs_dom.mjs --rounds 5</pre>
 
 <footer>
   <div class="container">
-    <p><a href="/">首页</a> · <a href="/en.html">English Home</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="/blog/en.html">Blog</a> · <a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.16.1">v0.16.1 Release</a></p>
+    <p><a href="/">首页</a> · <a href="/en.html">English Home</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="/blog/en.html">Blog</a> · <a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.16.2">v0.16.2 Release</a></p>
     <p style="margin-top:10px; font-size:12.5px; color:#5b6f85;">Diting Information Engine · Apache-2.0 Open Source · Verified 2026-12-17</p>
   </div>
 </footer>
@@ -473,10 +473,10 @@ render();
     },
     {
       name: 'get_diting_summary',
-      description: 'Return verified Diting v0.16.1 metrics (7.0 MB cold PhysFP / 12.9 MB RSS, 1→N V8 pooling at +4.30–5.58 MB/session, ~55 MB heavy GitHub SPA, 81.20% WPT Tier-A measured on v0.16.0, WebCryptoAPI 100%, Firecrawl v1/v2 API, 15-tool built-in MCP stdio, -92.0% agent context tokens) and explicit scope caveats.',
+      description: 'Return verified Diting v0.16.2 metrics (7.0 MB cold PhysFP / 12.9 MB RSS, 1→N V8 pooling at +4.30–5.58 MB/session, ~55 MB heavy GitHub SPA, 3x–10x faster heavy SPA navigation with 0 watchdog hangs, 81.20% WPT Tier-A measured on v0.16.0, WebCryptoAPI 100%, Firecrawl v1/v2 API, 15-tool built-in MCP stdio, -92.0% agent context tokens) and explicit scope caveats.',
       inputSchema: { type: 'object', properties: {} },
       execute: async () => ({
-        version: 'v0.16.1',
+        version: 'v0.16.2',
         license: 'Apache-2.0',
         repo: 'https://github.com/yinnho/diting',
         scorecard: 'https://diting.aginx.net/wpt.html',
@@ -499,7 +499,7 @@ render();
     },
     {
       name: 'get_diting_install_command',
-      description: 'Return verified Diting v0.16.1 installation commands (Homebrew tap, install.sh, built-in diting mcp, and GitHub Release binary URL) for macOS, Linux, or Windows.',
+      description: 'Return verified Diting v0.16.2 installation commands (Homebrew tap, install.sh, built-in diting mcp, and GitHub Release binary URL) for macOS, Linux, or Windows.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -517,13 +517,13 @@ render();
         };
         const t = targets[plat] || targets['macos-arm64'];
         return {
-          version: 'v0.16.1',
+          version: 'v0.16.2',
           platform: plat,
           homebrew: plat.startsWith('windows') ? null : 'brew install yinnho/tap/diting',
           installer: 'curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh',
           start: 'DITING_BIND=127.0.0.1:8089 diting',
           mcp_stdio: 'diting mcp',
-          archive_url: `https://github.com/yinnho/diting/releases/download/v0.16.1/diting-0.16.1-${t}.tar.gz`,
+          archive_url: `https://github.com/yinnho/diting/releases/download/v0.16.2/diting-0.16.2-${t}.tar.gz`,
         };
       },
     },

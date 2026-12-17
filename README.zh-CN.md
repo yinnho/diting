@@ -36,6 +36,7 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 
 - 出可用文本比 headless Chrome **快 5.4× ～ 7.6×**（同 20 页同网络自测：好网络 p50 532 ms vs 4,053 ms；弱网络 p50 2,192 ms vs 11,854 ms）
 - **冷启动物理内存仅 7.0 MB（12.9 MB RSS、12 线程），并发单会话边际增量压至 +4.3～5.6 MB（`v0.16.1`）**：通过 V8 指针压缩（`v8_enable_pointer_compression`）、`mimalloc v3`、稀疏 CSS/样式缓存与 `1 Isolate → N Contexts` 池化（`DITING_CONTEXTS_PER_ISOLATE` 默认 `4`，高密度可设 `8`），**10 路并发 V8 会话整进程仅 76.3 MB（`K=4`）/ 64.0 MB（`K=8`）**（单会话边际 `+5.58 MB` / `+4.30 MB`），重型 GitHub SPA 压至 **~55 MB**（-74.5%），全关 10 个会话后回落至 **19.4–21.0 MB**——对比 Chrome 是**每页** ~2 GB
+- **重型公网 SPA 提速 3×–10×、零 Watchdog 卡死与纯 Rust 视频元数据（`v0.16.2`）**：根治 `IntersectionObserver` 微任务活锁与 `var()` 选择器空转（B 站/腾讯网/网易/知乎 0 次 watchdog 挂死、导航快 3×–10×），会话与 Flow 导航支持 `wait_until`（`domcontentloaded` / `load` / `networkidle`），统一 `DITING_PROXY` 与标准 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 路由，`/fetch` 传输失败返回标准 HTTP `502`/`504`（含 `error_kind`），并用零依赖纯 Rust 解析 MP4/MOV/WebM 容器头直供 `HTMLVideoElement`/`HTMLAudioElement`（支持 `blob:`/`data:`/`<source>`、`TimeRanges` 与 `seeking`/`seeked`）
 - 相比传统「CDP 截图 + DOM 快照循环」，多步交互任务**节省 92.0% 模型上下文 Token**
 - Chrome 的 dump-DOM 有 5/40 次连 DOM 都出不来，我们 **0 次硬失败**
 

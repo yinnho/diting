@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Diting v0.16.1 — Self-Hosted Firecrawl &amp; Playwright Alternative in One Rust + V8 Binary (Zero Chromium)</title>
-<meta name="description" content="Diting v0.16.1 is an open-source information engine built for AI agents: 7.0 MB cold physical footprint (12.9 MB RSS, -78.5%), 1-Isolate-to-N-Contexts pooling (+4.3–5.6 MB/session), 81.20% upstream WPT Tier-A (WebCryptoAPI 100%), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in MCP stdio, native WebMCP, CDP/Playwright, and 21-engine search — one Rust + V8 binary, zero Chromium.">
+<title>Diting v0.16.2 — Self-Hosted Firecrawl &amp; Playwright Alternative in One Rust + V8 Binary (Zero Chromium)</title>
+<meta name="description" content="Diting v0.16.2 is an open-source information engine built for AI agents: 7.0 MB cold physical footprint (12.9 MB RSS, -78.5%), 1-Isolate-to-N-Contexts pooling (+4.3–5.6 MB/session), 3x–10x faster heavy SPA navigation with 0 watchdog hangs, pure-Rust MP4/WebM video metadata, 81.20% upstream WPT Tier-A (WebCryptoAPI 100%), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in MCP stdio, native WebMCP, CDP/Playwright, and 21-engine search — one Rust + V8 binary, zero Chromium.">
 <meta name="keywords" content="firecrawl alternative, playwright alternative, information engine for AI agents, agent browser, headless web engine, HTTP API, CDP, WebMCP, MCP server, html to markdown, web scraping, screenshot without Chromium, stealth TLS fingerprint, Rust V8, WPT">
-<meta property="og:title" content="Diting v0.16.1 — Self-Hosted Firecrawl &amp; Playwright Alternative for AI Agents">
+<meta property="og:title" content="Diting v0.16.2 — Self-Hosted Firecrawl &amp; Playwright Alternative for AI Agents">
 <meta property="og:description" content="One Rust + V8 binary, zero Chromium. 7.0 MB cold physical footprint (12.9 MB RSS, -78.5%), 10 concurrent V8 sessions in 64.0–76.3 MB, ~55 MB heavy GitHub SPA (-74.5%), 81.20% across 47 upstream WPT Tier-A suites (WebCryptoAPI 100%), Firecrawl v1/v2 API, 15-tool built-in MCP stdio, and native WebMCP.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://diting.aginx.net/en.html">
@@ -25,7 +25,7 @@
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Diting",
-  "softwareVersion": "0.16.1",
+  "softwareVersion": "0.16.2",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "macOS, Linux, Windows",
   "description": "Open-source information engine built for AI agents: 7.0 MB cold physical footprint (12.9 MB RSS), 1-Isolate-to-N-Contexts V8 pooling, live page extraction, multi-Isolate preemptible Workers, CPU screenshots, 21-engine meta-search, 0-token flows, Firecrawl v1/v2 API, 15-tool built-in MCP stdio, native WebMCP, and HTTP + CDP protocol faces in one Rust binary with zero Chromium.",
@@ -237,7 +237,7 @@ footer a { color: var(--accent); }
 
 <header class="hero">
   <div class="container">
-    <span class="badge">v0.16.1 Released · 7.0 MB Cold Footprint · 1→N V8 Pooling · 81.20% WPT Tier-A · 15-Tool MCP · Zero Chromium</span>
+    <span class="badge">v0.16.2 Released · 7.0 MB Cold Footprint · 1→N V8 Pooling · 3×–10× Faster Heavy SPAs · 81.20% WPT Tier-A · 15-Tool MCP</span>
     <h1>The Information Engine for Agents.<br><span class="accent">See, read, find, act, remember.</span></h1>
     <p class="sub">One local Rust + V8 binary with 7.0 MB cold physical footprint, 1-Isolate-to-N-Contexts pooling (+4.3–5.6 MB/session), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in <code>diting mcp</code>, multi-Isolate Workers, 21-engine meta-search, native WebMCP, and CDP/Playwright — zero Chromium, zero Docker.</p>
     <p class="tagline">Engine-first, local/self-hosted, Apache-2.0 open source.</p>
@@ -248,7 +248,7 @@ footer a { color: var(--accent); }
         <code id="install-cmd">brew install yinnho/tap/diting &amp;&amp; DITING_BIND=127.0.0.1:8089 diting</code>
         <button class="copy-btn" onclick="copyInstall()" id="copy-btn">Copy</button>
       </div>
-      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms) · <code>diting mcp</code> (15 tools, zero Node.js) · <a href="https://github.com/yinnho/diting/releases/tag/v0.16.1">v0.16.1 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a></div>
+      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms) · <code>diting mcp</code> (15 tools, zero Node.js) · <a href="https://github.com/yinnho/diting/releases/tag/v0.16.2">v0.16.2 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a></div>
     </div>
 
     <div class="stats">
@@ -262,7 +262,7 @@ footer a { color: var(--accent); }
 
 <section id="benchmarks">
   <div class="container">
-    <h2 class="section-title">Verified v0.16.1 Benchmarks — Reproducible Locally</h2>
+    <h2 class="section-title">Verified v0.16.2 Benchmarks — Reproducible Locally</h2>
     <p class="section-desc">Every figure below comes from real measurements on our Apache-2.0 engine binary with in-repo runners and explicit scope disclosures.</p>
 
     <div class="bench-grid">
@@ -371,7 +371,7 @@ footer a { color: var(--accent); }
 
     <div class="cta-row">
       <a class="cta-btn" href="/wpt.html">Explore Full 47-Suite WPT Scorecard →</a>
-      <a class="cta-btn secondary" href="https://github.com/yinnho/diting/releases/tag/v0.16.1">Read v0.16.1 Release Notes</a>
+      <a class="cta-btn secondary" href="https://github.com/yinnho/diting/releases/tag/v0.16.2">Read v0.16.2 Release Notes</a>
     </div>
 
     <p class="perf-note">Methodology note: The 47 Tier-A suites (10,167 executable testharness cases) are a curated core web-platform subset, not the full multi-ten-thousand-file upstream WPT repo. Speed vs. headless Chrome (5.4x on slow network to 7.6x on good network) and Lexbench 0.4.2 (1,926 / 1,928 = 99.90%, single run k=1 vs. official k=3 table) are self-tests, not third-party rankings.</p>
@@ -458,7 +458,7 @@ footer a { color: var(--accent); }
 
 <section id="wedge" class="pain">
   <div class="container">
-    <h2 class="section-title">Architecture Highlights in v0.16.1</h2>
+    <h2 class="section-title">Architecture Highlights in v0.16.2</h2>
     <p class="section-desc">Built like a real web engine where correctness matters, without dragging in a 400 MB desktop browser runtime.</p>
     <div class="wb-grid">
       <div class="wb-card">
@@ -558,7 +558,7 @@ console.log(await page.title());</pre>
   <div class="container">
     <div class="brand"><span class="dot"></span>Diting</div>
     <p>Local-first, single-binary information engine for AI agents.</p>
-    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="/wpt.html">WPT Scorecard</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.16.1">v0.16.1 Release</a> · <a href="https://x.com/aginxbrowser">X</a> · <a href="/blog/en.html">Blog</a> · <a href="/">中文首页</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a></p>
+    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="/wpt.html">WPT Scorecard</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.16.2">v0.16.2 Release</a> · <a href="https://x.com/aginxbrowser">X</a> · <a href="/blog/en.html">Blog</a> · <a href="/">中文首页</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a></p>
     <p style="margin-top:18px; font-size:13px; color:#5b6f85;">© 2026 OpenCarrier · Apache-2.0 Open Source</p>
   </div>
 </footer>
@@ -585,10 +585,10 @@ function copyInstall() {
   const tools = [
     {
       name: 'get_diting_summary',
-      description: 'Return Diting v0.16.1 verified benchmarks (7.0 MB cold PhysFP / 12.9 MB RSS, 1-Isolate-to-N-Contexts pooling at +4.30–5.58 MB/session, ~55 MB heavy GitHub SPA, 47-suite upstream WPT Tier-A 81.20%, WebCryptoAPI 100%, Firecrawl v1/v2, 15-tool MCP stdio, -92.0% agent context tokens) and links.',
+      description: 'Return Diting v0.16.2 verified benchmarks (7.0 MB cold PhysFP / 12.9 MB RSS, 1-Isolate-to-N-Contexts pooling at +4.30–5.58 MB/session, ~55 MB heavy GitHub SPA, 3x–10x faster heavy SPA navigation with 0 watchdog hangs, pure-Rust MP4/WebM video metadata, 47-suite upstream WPT Tier-A 81.20%, WebCryptoAPI 100%, Firecrawl v1/v2, 15-tool MCP stdio, -92.0% agent context tokens) and links.',
       inputSchema: { type: 'object', properties: {} },
       execute: async () => ({
-        version: 'v0.16.1',
+        version: 'v0.16.2',
         license: 'Apache-2.0',
         repo: 'https://github.com/yinnho/diting',
         scorecard: 'https://diting.aginx.net/wpt.html',
@@ -607,7 +607,7 @@ function copyInstall() {
     },
     {
       name: 'get_diting_install_command',
-      description: 'Return verified Diting v0.16.1 installation commands and GitHub Release binary URLs for macOS, Linux, or Windows.',
+      description: 'Return verified Diting v0.16.2 installation commands and GitHub Release binary URLs for macOS, Linux, or Windows.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -625,13 +625,13 @@ function copyInstall() {
         };
         const t = targets[plat] || targets['macos-arm64'];
         return {
-          version: 'v0.16.1',
+          version: 'v0.16.2',
           platform: plat,
           homebrew: plat.startsWith('windows') ? null : 'brew install yinnho/tap/diting',
           installer: 'curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh',
           start: 'DITING_BIND=127.0.0.1:8089 diting',
           mcp_stdio: 'diting mcp',
-          archive_url: `https://github.com/yinnho/diting/releases/download/v0.16.1/diting-0.16.1-${t}.tar.gz`,
+          archive_url: `https://github.com/yinnho/diting/releases/download/v0.16.2/diting-0.16.2-${t}.tar.gz`,
         };
       },
     },
