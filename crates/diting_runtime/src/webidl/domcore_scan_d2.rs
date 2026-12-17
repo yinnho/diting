@@ -9,7 +9,7 @@
 use v8::Local;
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
-use super::domcore_node_d2::{nid_val, sr_slot_arr};
+use super::domcore_node_d2::{nid_val, ops_obj, sr_slot_arr};
 
 #[inline]
 fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
@@ -42,6 +42,85 @@ pub(crate) fn scan_bits_of(
 ) -> Option<i32> {
     let kk = istr(scope, b"k");
     sc.get(scope, kk.into()).and_then(|v| v.int32_value(scope))
+}
+
+#[inline]
+pub(super) fn scan_has_bit(
+    scope: &mut v8::PinScope<'_, '_>,
+    scan_v: Local<'_, v8::Value>,
+    mask: i32,
+) -> bool {
+    Local::<v8::Object>::try_from(scan_v)
+        .ok()
+        .and_then(|o| scan_bits_of(scope, o))
+        .is_some_and(|b| (b & mask) != 0)
+}
+
+#[inline]
+pub(super) fn run_pre_script_exec_hooks(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    parent: Local<'_, v8::Object>,
+    node_o: Local<'_, v8::Object>,
+    scan_v: Local<'_, v8::Value>,
+) {
+    if !scan_has_bit(scope, scan_v, 0x008) {
+        return;
+    }
+    super::domcore_move_before_d2::set_scan_els_flag(
+        scope,
+        global,
+        scan_v,
+        b"s",
+        "_ditingNonParserScript",
+        true,
+    );
+    if scan_has_bit(scope, scan_v, 0x10000) {
+        super::trusted_types_sinks_d2::ext::pre_prepare_inserted_script_tt(
+            scope, global, parent, node_o,
+        );
+    }
+}
+
+#[inline]
+pub(super) fn run_post_scan_csp_and_prefetch(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    node_v: Local<'_, v8::Value>,
+    scan_v: Local<'_, v8::Value>,
+) {
+    let bits = Local::<v8::Object>::try_from(scan_v)
+        .ok()
+        .and_then(|o| scan_bits_of(scope, o))
+        .unwrap_or(0);
+    if (bits & 0x001) == 0 {
+        return;
+    }
+    if (bits & 0x010) != 0 {
+        let _ = call_global(scope, global, "__diting_scanPrefetchSubtree", &[node_v]);
+    }
+    if (bits & 0x10000) != 0 {
+        let _ = call_global(
+            scope,
+            global,
+            "__diting_scanInsertedSubtreeForCsp",
+            &[node_v],
+        );
+    }
+}
+
+pub(super) fn sync_doc_base_uri(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if let (Some(ops), Some(doc_base)) = (
+        ops_obj(scope, global),
+        get_prop(scope, global, "document")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .and_then(|d| get_prop(scope, d, "baseURI"))
+            .filter(|v| v.is_string()),
+    ) {
+        let cmd = v8_str(scope, "script_ctx_sync_doc_base");
+        let em = v8_str(scope, "");
+        let _ = call_method(scope, ops, "op_dom", &[cmd.into(), doc_base, em.into()]);
+    }
 }
 
 pub(crate) fn post_remove_scan_reactions_ex(

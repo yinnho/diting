@@ -37,8 +37,8 @@ use entry::{
 };
 pub use shared_isolate::SharedIsolate;
 pub(crate) use shared_isolate::{
-    active_realm_slots, realm_slots_from_scope, ActiveRealmGuard, ActiveRealmSlot, RealmSlots,
-    RejectionState,
+    active_op_state_fast, active_realm_slots, realm_slots_from_scope, ActiveRealmGuard,
+    ActiveRealmSlot, RealmSlots, RejectionState,
 };
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -546,7 +546,8 @@ impl Vm {
             let (context, settle_fn, microtask_queue) = {
                 let iso = guard.isolate_mut();
                 let _enter = IsolateEnterGuard::new(iso);
-                let _realm = ActiveRealmGuard::enter(&active_realm_slot, &realm_slots);
+                let iso_ptr = &**iso as *const v8::Isolate;
+                let _realm = ActiveRealmGuard::enter(iso_ptr, &active_realm_slot, &realm_slots);
 
                 let microtask_queue = v8::MicrotaskQueue::new(iso, v8::MicrotasksPolicy::Explicit);
                 let mq_ptr = (microtask_queue.as_ref() as *const v8::MicrotaskQueue).cast_mut();
@@ -824,9 +825,7 @@ impl Vm {
     /// The closure must not run JS and must not stash the reference.
     pub fn with_isolate<R>(&mut self, f: impl FnOnce(&mut v8::OwnedIsolate) -> R) -> R {
         let mut shared = self.shared.borrow_mut();
-        let active_realm = shared.active_realm.clone();
-        let _realm = ActiveRealmGuard::enter(&active_realm, &self.realm_slots);
-        shared.with_isolate(f)
+        shared.with_isolate_in_realm(&self.realm_slots, f)
     }
 
     /// Install the per-Context module machinery (`ModuleMap` stored in this

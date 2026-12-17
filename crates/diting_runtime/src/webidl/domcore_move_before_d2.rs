@@ -93,6 +93,26 @@ pub(crate) fn req_dom_node_arg<'s>(
     Local::<v8::Object>::try_from(val).ok()
 }
 
+/// Fast variant of [`req_dom_node_arg`] when the caller already holds the
+/// cached `Element.prototype` (`sr_arr[3]`): elements match in one prototype
+/// walk without `global.get("Node")`, returning `(node, is_element)`.
+pub(crate) fn req_dom_node_arg_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    args: &FunctionCallbackArguments<'s>,
+    ep: Option<Local<'_, v8::Value>>,
+    mth: &str,
+) -> Option<(Local<'s, v8::Object>, bool)> {
+    if args.length() >= 1 {
+        if let Ok(obj) = Local::<v8::Object>::try_from(args.get(0)) {
+            if ep.is_some_and(|p| has_proto_fast(scope, obj, p)) {
+                return Some((obj, true));
+            }
+        }
+    }
+    req_dom_node_arg(scope, global, args, 0, "Node", mth).map(|c| (c, false))
+}
+
 /// Validates a nullable `Node?` argument at `idx` (0-based): `null`/`undefined`
 /// yields `Ok(None)`; a valid `Node` yields `Ok(Some(obj))`; anything else
 /// throws WebIDL `TypeError` and yields `Err(())`.
@@ -134,6 +154,27 @@ pub(crate) fn opt_dom_node_arg<'s>(
     Ok(Local::<v8::Object>::try_from(val).ok())
 }
 
+/// Fast Rust `DomTree` probe for DOM §4.2.4 pre-insertion validation: returns
+/// `Some((is_host_including_inclusive_ancestor, node_type))` when both nodes
+/// have valid `DomTree` `_nid`s.
+#[inline]
+pub(crate) fn probe_pre_insert_nids(
+    scope: &mut v8::PinScope<'_, '_>,
+    parent: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> Option<(bool, u8)> {
+    if parent.strict_equals(node.into()) {
+        return Some((true, 0));
+    }
+    let p = nid_val(scope, parent)
+        .int32_value(scope)
+        .filter(|&i| i >= 0)?;
+    let n = nid_val(scope, node)
+        .int32_value(scope)
+        .filter(|&i| i >= 0)?;
+    super::reflect::probe_dom_pre_insert(scope, p as u32, n as u32)
+}
+
 /// Returns `true` if `node` is a host-including inclusive ancestor of `parent`
 /// (DOM §4.2.2: follows both `parentNode` and `ShadowRoot.host`).
 pub(crate) fn is_host_including_inclusive_ancestor(
@@ -142,7 +183,25 @@ pub(crate) fn is_host_including_inclusive_ancestor(
     node: Local<'_, v8::Object>,
 ) -> bool {
     let node_v: Local<v8::Value> = node.into();
+    if parent.strict_equals(node_v) {
+        return true;
+    }
     let nnid = nid_val(scope, node);
+    if let Some(n_i) = nnid.int32_value(scope).filter(|&i| i >= 0) {
+        if let Some(p_i) = nid_val(scope, parent)
+            .int32_value(scope)
+            .filter(|&i| i >= 0)
+        {
+            if p_i == n_i {
+                return true;
+            }
+            if let Some((is_anc, _)) =
+                super::reflect::probe_dom_pre_insert(scope, p_i as u32, n_i as u32)
+            {
+                return is_anc;
+            }
+        }
+    }
     let mut cur = Some(parent);
     for _ in 0..4096 {
         let Some(c) = cur else {

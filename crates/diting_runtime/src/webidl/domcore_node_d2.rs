@@ -280,6 +280,59 @@ fn ensure_children_changed_protos(
     }
 }
 
+pub(crate) const ELEM_KIND_OTHER: u8 = 0;
+pub(crate) const ELEM_KIND_SCRIPT: u8 = 1;
+pub(crate) const ELEM_KIND_STYLE: u8 = 2;
+pub(crate) const ELEM_KIND_INPUT: u8 = 3;
+
+/// Classify an element's direct prototype against the cached special-element
+/// slots (`HTMLScriptElement` / `SVGScriptElement` / `HTMLStyleElement` /
+/// `HTMLInputElement`) in a single `unwrap_platform_proxy` + `get_prototype`
+/// pass, reusing a caller-fetched `sr_arr`.
+pub(crate) fn elem_special_kind(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    obj: Local<'_, v8::Object>,
+) -> u8 {
+    let Some(arr) = sr_arr.or_else(|| sr_slot_arr(scope, global)) else {
+        return ELEM_KIND_OTHER;
+    };
+    ensure_children_changed_protos(scope, global, arr);
+    let Some(to) = super::dispatch::unwrap_platform_proxy(scope, obj) else {
+        return ELEM_KIND_OTHER;
+    };
+    let Some(proto) = to.get_prototype(scope) else {
+        return ELEM_KIND_OTHER;
+    };
+    if arr
+        .get_index(scope, 9)
+        .filter(|v| v.is_object())
+        .is_some_and(|p| proto.strict_equals(p))
+        || arr
+            .get_index(scope, 10)
+            .filter(|v| v.is_object())
+            .is_some_and(|p| proto.strict_equals(p))
+    {
+        return ELEM_KIND_SCRIPT;
+    }
+    if arr
+        .get_index(scope, 11)
+        .filter(|v| v.is_object())
+        .is_some_and(|p| proto.strict_equals(p))
+    {
+        return ELEM_KIND_STYLE;
+    }
+    if arr
+        .get_index(scope, 12)
+        .filter(|v| v.is_object())
+        .is_some_and(|p| proto.strict_equals(p))
+    {
+        return ELEM_KIND_INPUT;
+    }
+    ELEM_KIND_OTHER
+}
+
 pub(crate) fn is_style_elem_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

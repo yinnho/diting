@@ -153,6 +153,29 @@ pub fn register_reflect_host(host: ReflectHost) {
     let _ = REFLECT_HOST.set(host);
 }
 
+/// Direct `DomTree` pre-insertion probe: given `(parent_nid, node_nid)`, returns
+/// `Some((is_host_including_inclusive_ancestor, node_type))` when both nodes
+/// live in the active realm's `DomTree`, or `None` to fall back to JS walking.
+pub type PreInsertProbeFn = fn(&v8::Isolate, u32, u32) -> Option<(bool, u8)>;
+
+static PRE_INSERT_PROBE: OnceLock<PreInsertProbeFn> = OnceLock::new();
+
+/// Register the embedder's direct `DomTree` pre-insertion validator so DOM
+/// tree mutators (`appendChild`/`insertBefore`/`replaceChild`/`moveBefore`)
+/// skip per-step JS `parentNode` / `nodeType` getter round-trips.
+pub fn register_dom_pre_insert_probe(f: PreInsertProbeFn) {
+    let _ = PRE_INSERT_PROBE.set(f);
+}
+
+#[inline]
+pub(crate) fn probe_dom_pre_insert(
+    scope: &v8::Isolate,
+    parent_nid: u32,
+    node_nid: u32,
+) -> Option<(bool, u8)> {
+    (PRE_INSERT_PROBE.get()?)(scope, parent_nid, node_nid)
+}
+
 pub(crate) fn reflect_external_refs() -> [RawCb; 5] {
     [
         cb_reflect_get,

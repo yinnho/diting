@@ -131,7 +131,35 @@ impl RealmSlots {
         self.pending_eval.borrow_mut().clear();
         *self.driver.borrow_mut() = OpDriver::new();
         self.op_state.borrow_mut().take();
+        ACTIVE_OP_STATE.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
     }
+}
+
+thread_local! {
+    /// Fast thread-local mirror of `(isolate_ptr, active_realm.op_state)`
+    /// updated on `ActiveRealmGuard::enter`/`Drop`. Lets `webidl::with_op_state`
+    /// resolve the active realm's `OpState` in a single pointer compare + `Rc`
+    /// clone without touching V8's `Isolate::get_slot` or `RealmSlots`'s `RefCell`.
+    static ACTIVE_OP_STATE: RefCell<Option<(usize, Rc<RefCell<OpState>>)>> =
+        const { RefCell::new(None) };
+}
+
+/// Fast path for [`crate::webidl::with_op_state`]: matches `scope` against the
+/// thread-local active realm cache before falling back to V8 isolate slots.
+#[inline]
+pub(crate) fn active_op_state_fast(scope: &v8::Isolate) -> Option<Rc<RefCell<OpState>>> {
+    let addr = scope as *const v8::Isolate as usize;
+    ACTIVE_OP_STATE.with(|cell| {
+        let guard = cell.borrow();
+        let (cached_addr, state) = guard.as_ref()?;
+        if *cached_addr == addr {
+            Some(state.clone())
+        } else {
+            None
+        }
+    })
 }
 
 /// Isolate-level slot pointing at the currently entered `Vm`'s [`RealmSlots`].
@@ -163,18 +191,28 @@ pub(crate) fn realm_slots_from_scope(scope: &v8::PinScope<'_, '_>) -> Option<Rc<
 pub(crate) struct ActiveRealmGuard {
     slot: Rc<RefCell<Option<Rc<RealmSlots>>>>,
     prev: Option<Rc<RealmSlots>>,
+    prev_op_state: Option<(usize, Rc<RefCell<OpState>>)>,
 }
 
 impl ActiveRealmGuard {
     #[inline]
     pub(crate) fn enter(
+        isolate: *const v8::Isolate,
         slot: &Rc<RefCell<Option<Rc<RealmSlots>>>>,
         realm: &Rc<RealmSlots>,
     ) -> Self {
         let prev = slot.borrow_mut().replace(realm.clone());
+        let next_op_state = realm
+            .op_state
+            .borrow()
+            .as_ref()
+            .map(|st| (isolate as usize, st.clone()));
+        let prev_op_state =
+            ACTIVE_OP_STATE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_op_state));
         Self {
             slot: slot.clone(),
             prev,
+            prev_op_state,
         }
     }
 
@@ -188,6 +226,10 @@ impl Drop for ActiveRealmGuard {
     #[inline]
     fn drop(&mut self) {
         *self.slot.borrow_mut() = self.prev.take();
+        let prev_op_state = self.prev_op_state.take();
+        ACTIVE_OP_STATE.with(|cell| {
+            *cell.borrow_mut() = prev_op_state;
+        });
     }
 }
 
@@ -429,6 +471,25 @@ impl SharedIsolate {
         f(iso)
     }
 
+    /// Raw isolate access under both enter/exit and `ActiveRealmGuard`
+    /// discipline so callbacks invoked during the closure resolve `realm_slots`.
+    pub(super) fn with_isolate_in_realm<R>(
+        &mut self,
+        realm_slots: &Rc<RealmSlots>,
+        f: impl FnOnce(&mut v8::OwnedIsolate) -> R,
+    ) -> R {
+        let SharedIsolate {
+            isolate,
+            active_realm,
+            ..
+        } = self;
+        let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
+        let _enter = IsolateEnterGuard::new(iso);
+        let iso_ptr = &**iso as *const v8::Isolate;
+        let _realm = ActiveRealmGuard::enter(iso_ptr, active_realm, realm_slots);
+        f(iso)
+    }
+
     /// Snapshot of V8 heap statistics for this isolate.
     pub fn heap_statistics(&mut self) -> v8::HeapStatistics {
         self.with_isolate(|iso| iso.get_heap_statistics())
@@ -484,7 +545,8 @@ impl SharedIsolate {
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let _realm = ActiveRealmGuard::enter(active_realm, realm_slots);
+        let iso_ptr = &**iso as *const v8::Isolate;
+        let _realm = ActiveRealmGuard::enter(iso_ptr, active_realm, realm_slots);
         let _cped = TurnExitCpedGuard::new(iso, context, !_realm.was_nested());
         f(iso, context, inspector.as_ref())
     }
@@ -532,7 +594,8 @@ impl SharedIsolate {
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let _realm = ActiveRealmGuard::enter(active_realm, realm_slots);
+        let iso_ptr = &**iso as *const v8::Isolate;
+        let _realm = ActiveRealmGuard::enter(iso_ptr, active_realm, realm_slots);
         let _cped = TurnExitCpedGuard::new(iso, context, !_realm.was_nested());
         let bridge = inspector.get_or_insert_with(|| {
             InspectorBridge::create(iso, active_js.clone(), cdp_terminated.clone())
@@ -588,7 +651,8 @@ impl SharedIsolate {
         if let Some(iso) = isolate.as_mut() {
             let _enter = IsolateEnterGuard::new(iso);
             {
-                let _realm = ActiveRealmGuard::enter(active_realm, realm_slots);
+                let iso_ptr = &**iso as *const v8::Isolate;
+                let _realm = ActiveRealmGuard::enter(iso_ptr, active_realm, realm_slots);
                 if let Some(ctx_global) = context.as_ref() {
                     v8::scope_with_context!(cs, iso, ctx_global);
                     let undef: v8::Local<v8::Value> = v8::undefined(cs).into();

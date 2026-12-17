@@ -437,8 +437,9 @@ pub use perf_api_d1n::install_performance;
 pub use plugins_d1h::install_plugins;
 pub use prelude_bridge::install_prelude_bridge;
 pub use reflect::{
-    install_reflect_fn, register_reflect_host, ConstGetterVal, ReflectEntry, ReflectHost,
-    ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,
+    install_reflect_fn, register_dom_pre_insert_probe, register_reflect_host, ConstGetterVal,
+    PreInsertProbeFn, ReflectEntry, ReflectHost, ReflectIfacePlan, ReflectKind, ReflectSpec,
+    WrapConv,
 };
 pub use registry::{register_embedder_registry, register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 pub use runtime_shims::{
@@ -502,8 +503,10 @@ pub fn with_op_state<R>(
     scope: &v8::Isolate,
     f: impl FnOnce(&Rc<RefCell<OpState>>) -> R,
 ) -> Option<R> {
-    let slot = crate::vm::active_realm_slots(scope)
-        .and_then(|realm| realm.op_state.borrow().clone())
+    let slot = crate::vm::active_op_state_fast(scope)
+        .or_else(|| {
+            crate::vm::active_realm_slots(scope).and_then(|realm| realm.op_state.borrow().clone())
+        })
         .or_else(|| scope.get_slot::<OpStateSlot>().cloned())?;
     Some(f(&slot))
 }

@@ -304,6 +304,41 @@ impl DomTree {
             .or_else(|| inner.template_hosts_by_contents.get(&node).copied())
     }
 
+    /// Returns `true` if `node` is an inclusive ancestor of `parent` along
+    /// `parent` and `ShadowRoot.host` links (matching JS `parentNode` / `host`
+    /// traversal in `check_pre_insert_valid`).
+    pub fn is_host_including_inclusive_ancestor(&self, parent: NodeId, node: NodeId) -> bool {
+        if parent == node {
+            return true;
+        }
+        let inner = self.inner.borrow();
+        let node_can_be_ancestor = inner
+            .nodes
+            .get(node.index())
+            .and_then(|entry| entry.as_ref())
+            .is_some_and(|entry| entry.first_child.is_some())
+            || inner.shadow_roots_by_host.contains_key(&node);
+        if !node_can_be_ancestor {
+            return false;
+        }
+        let mut current = Some(parent);
+        for _ in 0..=inner.nodes.len() {
+            let Some(cur) = current else {
+                return false;
+            };
+            if cur == node {
+                return true;
+            }
+            current = inner
+                .nodes
+                .get(cur.index())
+                .and_then(|entry| entry.as_ref())
+                .and_then(|entry| entry.parent)
+                .or_else(|| inner.shadow_roots.get(&cur).map(|root| root.host));
+        }
+        true
+    }
+
     /// DOM insertion rejects a node when it is a host-including inclusive
     /// ancestor of the destination parent. Ordinary parent links are not enough
     /// for this check because a ShadowRoot's or `<template>` content fragment's

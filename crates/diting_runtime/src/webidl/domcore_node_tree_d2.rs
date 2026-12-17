@@ -12,15 +12,20 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 pub(crate) use super::domcore_move_before_d2::perform_atomic_move_before;
 use super::domcore_move_before_d2::{
     is_host_including_inclusive_ancestor, notify_frag_insert, opt_dom_node_arg,
-    pre_remove_for_move_or_insert, req_dom_node_arg, validate_fragment_for_doc,
+    pre_remove_for_move_or_insert, probe_pre_insert_nids, req_dom_node_arg, req_dom_node_arg_fast,
+    validate_fragment_for_doc,
 };
 use super::domcore_node_d2::{
-    dom_checked, has_proto_fast, is_input_elem_fast, is_native_shadow_root, is_script_elem_fast,
-    is_style_elem_fast, maybe_mark_parser_script_started_before_mutation, nid_val,
-    notify_element_children_changed, ops_obj, sr_slot_arr, throw_dom_in_node_realm, wrap_node,
+    dom_checked, elem_special_kind, has_proto_fast, is_input_elem_fast, is_native_shadow_root,
+    is_script_elem_fast, is_style_elem_fast, maybe_mark_parser_script_started_before_mutation,
+    nid_val, notify_element_children_changed, ops_obj, sr_slot_arr, throw_dom_in_node_realm,
+    wrap_node, ELEM_KIND_INPUT, ELEM_KIND_OTHER, ELEM_KIND_SCRIPT, ELEM_KIND_STYLE,
 };
 use super::domcore_scan_d2::{
     ce_ever_fast, post_insert_scan_reactions_ex, post_remove_scan_reactions_ex, scan_bits_of,
+};
+pub(super) use super::domcore_scan_d2::{
+    run_post_scan_csp_and_prefetch, run_pre_script_exec_hooks, scan_has_bit, sync_doc_base_uri,
 };
 
 fn is_unwrappable_fragment(
@@ -137,8 +142,13 @@ pub(crate) fn check_pre_insert_valid(
     is_replace: bool,
     mth: &str,
 ) -> bool {
+    let probe = probe_pre_insert_nids(scope, parent, node);
     // Step 2: Host-including inclusive ancestor check (BEFORE NotFoundError step 3!).
-    if is_host_including_inclusive_ancestor(scope, parent, node) {
+    let is_anc = probe.map_or_else(
+        || is_host_including_inclusive_ancestor(scope, parent, node),
+        |(anc, _)| anc,
+    );
+    if is_anc {
         throw_dom_in_node_realm(
             scope,
             parent,
@@ -155,9 +165,12 @@ pub(crate) fn check_pre_insert_valid(
             return false;
         }
     }
-    let nt = get_prop(scope, node, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let nt = match probe {
+        Some((_, t)) if t != 0 => t as i32,
+        _ => get_prop(scope, node, "nodeType")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0),
+    };
     // Step 4: Reject Document (9), Attr (2), or unknown node types.
     if !matches!(nt, 1 | 3 | 4 | 7 | 8 | 10 | 11) {
         throw_dom_in_node_realm(
@@ -296,18 +309,6 @@ fn istr<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::Str
     v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
 }
 
-#[inline]
-pub(super) fn scan_has_bit(
-    scope: &mut v8::PinScope<'_, '_>,
-    scan_v: Local<'_, v8::Value>,
-    mask: i32,
-) -> bool {
-    Local::<v8::Object>::try_from(scan_v)
-        .ok()
-        .and_then(|o| scan_bits_of(scope, o))
-        .is_some_and(|b| (b & mask) != 0)
-}
-
 pub(super) fn mark_foreign_doc_active(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -344,73 +345,6 @@ fn note_cross_doc_move_before_reparent(
         super::iframe_scripts_d1l::mark_subtree_moved_between_docs(
             scope, global, child, old_doc, dest_doc,
         );
-    }
-}
-
-#[inline]
-pub(super) fn run_pre_script_exec_hooks(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    parent: Local<'_, v8::Object>,
-    node_o: Local<'_, v8::Object>,
-    scan_v: Local<'_, v8::Value>,
-) {
-    if !scan_has_bit(scope, scan_v, 0x008) {
-        return;
-    }
-    super::domcore_move_before_d2::set_scan_els_flag(
-        scope,
-        global,
-        scan_v,
-        b"s",
-        "_ditingNonParserScript",
-        true,
-    );
-    if scan_has_bit(scope, scan_v, 0x10000) {
-        super::trusted_types_sinks_d2::ext::pre_prepare_inserted_script_tt(
-            scope, global, parent, node_o,
-        );
-    }
-}
-
-#[inline]
-pub(super) fn run_post_scan_csp_and_prefetch(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    node_v: Local<'_, v8::Value>,
-    scan_v: Local<'_, v8::Value>,
-) {
-    let bits = Local::<v8::Object>::try_from(scan_v)
-        .ok()
-        .and_then(|o| scan_bits_of(scope, o))
-        .unwrap_or(0);
-    if (bits & 0x001) == 0 {
-        return;
-    }
-    if (bits & 0x010) != 0 {
-        let _ = call_global(scope, global, "__diting_scanPrefetchSubtree", &[node_v]);
-    }
-    if (bits & 0x10000) != 0 {
-        let _ = call_global(
-            scope,
-            global,
-            "__diting_scanInsertedSubtreeForCsp",
-            &[node_v],
-        );
-    }
-}
-
-pub(super) fn sync_doc_base_uri(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    if let (Some(ops), Some(doc_base)) = (
-        ops_obj(scope, global),
-        get_prop(scope, global, "document")
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|d| get_prop(scope, d, "baseURI"))
-            .filter(|v| v.is_string()),
-    ) {
-        let cmd = v8_str(scope, "script_ctx_sync_doc_base");
-        let em = v8_str(scope, "");
-        let _ = call_method(scope, ops, "op_dom", &[cmd.into(), doc_base, em.into()]);
     }
 }
 
@@ -462,7 +396,12 @@ fn append_child_single(
             super::selection_text_d1n::adjust_ranges_for_pre_remove(scope, global, old_p, c, None);
         }
     }
-    if this_is_elem {
+    let this_kind = if this_is_elem {
+        elem_special_kind(scope, global, sr_arr, this)
+    } else {
+        ELEM_KIND_OTHER
+    };
+    if this_kind == ELEM_KIND_SCRIPT {
         maybe_mark_parser_script_started_before_mutation(scope, global, this);
     }
     note_cross_doc_move_before_reparent(scope, global, this, c);
@@ -473,19 +412,27 @@ fn append_child_single(
         return false;
     };
     let c_v: Local<v8::Value> = c.into();
-    if this_is_elem {
+    if this_kind == ELEM_KIND_SCRIPT || this_kind == ELEM_KIND_STYLE {
         notify_element_children_changed(scope, global, this);
     }
-    run_pre_script_exec_hooks(scope, global, this, c, scan_v);
+    let bits = Local::<v8::Object>::try_from(scan_v)
+        .ok()
+        .and_then(|o| scan_bits_of(scope, o))
+        .unwrap_or(0);
+    if (bits & 0x008) != 0 {
+        run_pre_script_exec_hooks(scope, global, this, c, scan_v);
+    }
     post_insert_scan_reactions_ex(scope, global, sr_arr, c_v, scan_v, c_is_elem);
-    if c_is_elem && is_input_elem_fast(scope, global, c) {
+    if c_is_elem && elem_special_kind(scope, global, sr_arr, c) == ELEM_KIND_INPUT {
         super::forms_act_d1i::enforce_radio_group_exclusivity(scope, c);
     }
-    run_post_scan_csp_and_prefetch(scope, global, c_v, scan_v);
-    if scan_has_bit(scope, scan_v, 0x800) {
+    if (bits & 0x001) != 0 && (bits & 0x10010) != 0 {
+        run_post_scan_csp_and_prefetch(scope, global, c_v, scan_v);
+    }
+    if (bits & 0x800) != 0 {
         super::html_controls_sel_d1n::maybe_ask_select_reset(scope, global, this, Some(c));
     }
-    if scan_has_bit(scope, scan_v, 0x1000) {
+    if (bits & 0x1000) != 0 {
         sync_doc_base_uri(scope, global);
     }
     true
@@ -498,21 +445,23 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let Some(c) = req_dom_node_arg(scope, global, &args, 0, "Node", "appendChild") else {
-        return;
-    };
-    let c_v: Local<v8::Value> = c.into();
-    let this = args.this();
-    let batch = args.get(1);
     let sr_arr = sr_slot_arr(scope, global);
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
         .filter(|v| v.is_object());
+    let (c, c_is_elem) = match req_dom_node_arg_fast(scope, global, &args, ep, "appendChild") {
+        Some(v) => v,
+        None => return,
+    };
+    let c_v: Local<v8::Value> = c.into();
+    let this = args.this();
+    let batch = args.get(1);
     let this_is_elem = ep.is_some_and(|p| has_proto_fast(scope, this, p));
     if !check_can_have_children(scope, this, this_is_elem, "appendChild") {
         return;
     }
-    if is_iframe_doc_obj(scope, this) {
+    let pnid = nid_val(scope, this);
+    if !pnid.is_number() && is_iframe_doc_obj(scope, this) {
         if !check_pre_insert_valid(
             scope,
             global,
@@ -575,8 +524,6 @@ pub(super) unsafe extern "C" fn cb_node_append_child(info: *const FunctionCallba
             return;
         }
     }
-    let pnid = nid_val(scope, this);
-    let c_is_elem = ep.is_some_and(|p| has_proto_fast(scope, c, p));
     if is_unwrappable_fragment(scope, global, c, c_is_elem) {
         if !check_pre_insert_valid(
             scope,
@@ -660,12 +607,18 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
     let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     v8::callback_scope!(unsafe scope, info);
     let global = scope.get_current_context().global(scope);
-    let Some(c) = req_dom_node_arg(scope, global, &args, 0, "Node", "removeChild") else {
-        return;
+    let sr_arr = sr_slot_arr(scope, global);
+    let ep = sr_arr
+        .and_then(|a| a.get_index(scope, 3))
+        .filter(|v| v.is_object());
+    let (c, c_is_elem) = match req_dom_node_arg_fast(scope, global, &args, ep, "removeChild") {
+        Some(v) => v,
+        None => return,
     };
     let c_v: Local<v8::Value> = c.into();
     let this = args.this();
-    if is_iframe_doc_obj(scope, this) {
+    let pnid = nid_val(scope, this);
+    if !pnid.is_number() && is_iframe_doc_obj(scope, this) {
         let nl: Local<v8::Value> = v8::null(scope).into();
         if get_prop(scope, this, "_root").is_some_and(|r| r.strict_equals(c_v)) {
             let fl = v8::Boolean::new(scope, false);
@@ -689,7 +642,6 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         );
         return;
     }
-    let pnid = nid_val(scope, this);
     let cnid = nid_val(scope, c);
     let has_iters = get_prop(scope, global, "__diting_activeNodeIters")
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
@@ -712,7 +664,10 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
             }
             v8::Integer::new(scope, -1).into()
         };
-    maybe_mark_parser_script_started_before_mutation(scope, global, this);
+    let this_kind = elem_special_kind(scope, global, sr_arr, this);
+    if this_kind == ELEM_KIND_SCRIPT {
+        maybe_mark_parser_script_started_before_mutation(scope, global, this);
+    }
     let is_batch = args.get(1).boolean_value(scope);
     let Some(scan_v) = super::dom_tokens_life_d1g::run_scan_op(
         scope,
@@ -741,20 +696,15 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
         }
         super::face_d1q::sync_face_after_dom_mutation(scope, global, c_v);
         super::html_dialog_d2::on_dialog_removed_subtree(scope, global);
-        if is_style_elem_fast(scope, global, c) {
+        if c_is_elem && elem_special_kind(scope, global, sr_arr, c) == ELEM_KIND_STYLE {
             super::cssom_sheets_d1h::detach_style_sheet_obj(scope, global, c);
         }
-        if is_style_elem_fast(scope, global, this) {
+        if this_kind == ELEM_KIND_STYLE {
             super::cssom_sheets_d1h::detach_style_sheet_obj(scope, global, this);
         }
         rv.set(c_v);
         return;
     }
-    let sr_arr = sr_slot_arr(scope, global);
-    let c_is_elem = sr_arr
-        .and_then(|a| a.get_index(scope, 3))
-        .filter(|v| v.is_object())
-        .is_some_and(|p| has_proto_fast(scope, c, p));
     let mut bits = 0i32;
     let scan_ok = Local::<v8::Object>::try_from(scan_v).ok().filter(|o| {
         if let Some(b) = scan_bits_of(scope, *o) {
@@ -782,7 +732,7 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
     if (bits & 0x4000) != 0 {
         super::css_state_d2::on_link_removed(scope, global, c);
     }
-    if c_is_elem && is_style_elem_fast(scope, global, c) {
+    if c_is_elem && elem_special_kind(scope, global, sr_arr, c) == ELEM_KIND_STYLE {
         super::cssom_sheets_d1h::detach_style_sheet_obj(scope, global, c);
     } else if (bits & 0x020) != 0 {
         if let Some(y_arr) = scan_ok
@@ -800,7 +750,7 @@ pub(super) unsafe extern "C" fn cb_node_remove_child(info: *const FunctionCallba
             }
         }
     }
-    if is_style_elem_fast(scope, global, this) {
+    if this_kind == ELEM_KIND_STYLE {
         super::cssom_sheets_d1h::detach_style_sheet_obj(scope, global, this);
     }
     rv.set(c_v);
