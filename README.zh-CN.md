@@ -35,9 +35,21 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 现有的"浏览器自动化"是给人调试或一次性抓取用的。agent 需要的是五件事一体——**看、读、搜、操作、记忆**——而且要便宜：
 
 - 出可用文本比 headless Chrome **快 5.4× ～ 7.6×**（同 20 页同网络自测：好网络 p50 532 ms vs 4,053 ms；弱网络 p50 2,192 ms vs 11,854 ms）
-- **静态 Tier-0 冷启动 ~25 MB、V8 会话冷启动 43.5 MB、10 项多步 Agent 任务连续跑完峰值仅 101.9 MB**（`/health` `rss_bytes` 整进程内核 RSS 实测）；重 JS 页也只要 ~150 MB，而 Chrome 是**每页** ~2 GB
+- **冷启动物理内存仅 7.0 MB（12.9 MB RSS、12 线程），并发单会话边际增量压至 +4.3～5.6 MB（`v0.16.1`）**：通过 V8 指针压缩（`v8_enable_pointer_compression`）、`mimalloc v3`、稀疏 CSS/样式缓存与 `1 Isolate → N Contexts` 池化（`DITING_CONTEXTS_PER_ISOLATE` 默认 `4`，高密度可设 `8`），**10 路并发 V8 会话整进程仅 76.3 MB（`K=4`）/ 64.0 MB（`K=8`）**（单会话边际 `+5.58 MB` / `+4.30 MB`），重型 GitHub SPA 压至 **~55 MB**（-74.5%），全关 10 个会话后回落至 **19.4–21.0 MB**——对比 Chrome 是**每页** ~2 GB
 - 相比传统「CDP 截图 + DOM 快照循环」，多步交互任务**节省 92.0% 模型上下文 Token**
 - Chrome 的 dump-DOM 有 5/40 次连 DOM 都出不来，我们 **0 次硬失败**
+
+| 内存占用实测（`v0.16.1`，macOS `vmmap` PhysFP / RSS，release 二进制，`DITING_EPHEMERAL=1`） | 优化前（`v0.16.0`） | `v0.16.1`（`K=4` 默认） | `v0.16.1`（`K=8` 高密度） | 降幅 |
+| --- | ---: | ---: | ---: | --- |
+| **冷启动空载（0 session）** | 32.5 MB（58.3 MB RSS） | **7.0 MB**（12.9 MB RSS，12T） | **7.0 MB**（12.9 MB RSS，12T） | **-78.5% PhysFP** |
+| **3 并发 V8 会话** | 47.5 MB（20T，Batch 1） | **33.7 MB**（18T） | **33.4 MB**（18T） | **-29.1% / -29.7%** |
+| **5 并发 V8 会话** | 70.5 MB（22T，Batch 1） | **49.7 MB**（18T） | **41.9 MB**（18T） | **-29.5% / -40.6%** |
+| **10 并发 V8 会话** | 125.0 MB（164.1 MB RSS，26T） | **76.3 MB**（113.9 MB RSS，19T） | **64.0 MB**（102.4 MB RSS，18T） | **-39.0% / -48.8%** |
+| **单会话边际增量（1 → 10）** | +11.0 MB / 会话 | **+5.58 MB / 会话** | **+4.30 MB / 会话** | **密度提升 2.0× – 2.6×** |
+| **重型 GitHub SPA** | ~218 MB | **~55 MB** | **~55 MB** | **-74.5%** |
+| **全关 10 会话后残留** | 203.9 MB（`v0.16.0`） | **21.0 MB** | **19.4 MB** | **-90.5%** |
+
+*通过 `DITING_CONTEXTS_PER_ISOLATE=1` 可一键切回严格 1:1 Isolate 隔离，设为 `8` 可获更高多标签密度；池内每个 Context 均保持独立 `globalThis`、`document`、存储与显式 `v8::MicrotaskQueue`。*
 
 ![Diting 信息引擎 vs Headless Chrome：速度与资源占用（自测）。产出 Agent 可用文本 p50：好网络 532 ms vs 4,053 ms（快 7.6×），弱网络 2,192 ms vs 11,854 ms（快 5.4×）；重度 JS 页面内存 ~150 MB vs 每页 ~2 GB。团队自测，非第三方基准。](web/charts/fig3-selftest-efficiency.png)
 
