@@ -567,11 +567,20 @@ fn all_targets(hub: &Hub, client: u64, session: Option<&str>) -> Vec<Value> {
     infos
 }
 
-/// Seed one initial `about:blank` page target at CDP server startup (owned by
-/// synthetic client `0` so no client disconnect tears it down), matching Chrome's
-/// initial tab for drivers like Pydoll that inspect `/json/list` / `Target.getTargets`
-/// before creating their own tab.
-pub(super) async fn seed_initial_page(hub: SharedHub) {
+/// Lazily seed one initial `about:blank` page target on first CDP discovery or
+/// browser connect (owned by synthetic client `0` so no client disconnect tears
+/// it down), matching Chrome's initial tab for drivers like Pydoll without
+/// spawning an idle session thread at server boot.
+pub(super) async fn ensure_initial_page(hub: &SharedHub, gate: Option<&tokio::sync::OnceCell<()>>) {
+    if let Some(cell) = gate {
+        cell.get_or_init(|| seed_initial_page(hub.clone())).await;
+    }
+}
+
+async fn seed_initial_page(hub: SharedHub) {
+    if !hub.lock().await.pages.is_empty() {
+        return;
+    }
     let id = json!(0);
     let params = json!({ "url": "about:blank" });
     let _ = create_target(hub, 0, &id, None, &params).await;
@@ -722,11 +731,16 @@ async fn create_target(
         .await;
         url = requested_url.to_string();
     }
+    // Keep `about:blank` targets on the deferred blank realm: `add_preload_script`
+    // stores these hooks so they run automatically on first JS touch
+    // (`materialize_deferred_realm`) or on the next navigation, avoiding an eager
+    // V8 Isolate at boot or on blank `Target.createTarget`.
+    let run_init_now = !requested_url.trim().eq_ignore_ascii_case("about:blank");
     let _ = send_command(&engine, |reply| SessionCommand::Page {
         op: crate::session::PageOp::AddInitScript {
             identifier: "__diting_ti_natives".to_string(),
             source: super::text_input::TEXT_INPUT_NATIVES_JS.to_string(),
-            run_immediately: true,
+            run_immediately: run_init_now,
         },
         reply,
     })
@@ -735,7 +749,7 @@ async fn create_target(
         op: crate::session::PageOp::AddInitScript {
             identifier: "__diting_popup_hook".to_string(),
             source: super::popup::hook_js(),
-            run_immediately: true,
+            run_immediately: run_init_now,
         },
         reply,
     })
@@ -1470,4 +1484,83 @@ fn browser_info(target: &str) -> Value {
 /// page or socket closed while the command ran.
 fn no_session(session: &str) -> String {
     format!("no such session {session}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn has_live_js(engine: &str) -> bool {
+        !matches!(
+            send_command(engine, |reply| SessionCommand::StartWorkerEval {
+                wid: "__probe__".to_string(),
+                expr: String::new(),
+                is_call: false,
+                args_json: "[]".to_string(),
+                await_promise: false,
+                reply,
+            })
+            .await,
+            Err(err) if err.to_string() == "Page has no live JS runtime"
+        )
+    }
+
+    #[tokio::test]
+    async fn lazy_initial_page_seeds_once_without_eager_v8_isolate() {
+        let hub: SharedHub = std::sync::Arc::new(tokio::sync::Mutex::new(Hub::default()));
+        let gate = tokio::sync::OnceCell::new();
+
+        assert!(hub.lock().await.pages.is_empty());
+        ensure_initial_page(&hub, Some(&gate)).await;
+
+        let (tid, engine, url) = {
+            let guard = hub.lock().await;
+            assert_eq!(guard.pages.len(), 1);
+            let page = guard.pages.values().next().unwrap();
+            (
+                page.target_id.clone(),
+                page.engine_session.clone(),
+                page.url.clone(),
+            )
+        };
+        assert_eq!(url, "about:blank");
+        assert!(
+            !has_live_js(&engine).await,
+            "seeded about:blank target must not eagerly materialize a V8 isolate"
+        );
+
+        // Repeat calls do not seed a second page, and closing the page does
+        // not cause a future access to re-seed it.
+        ensure_initial_page(&hub, Some(&gate)).await;
+        assert_eq!(hub.lock().await.pages.len(), 1);
+        assert!(close_http_target(hub.clone(), &tid).await);
+        assert!(hub.lock().await.pages.is_empty());
+        ensure_initial_page(&hub, Some(&gate)).await;
+        assert!(hub.lock().await.pages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blank_create_target_defers_v8_and_runs_init_hooks_on_first_eval() {
+        let hub: SharedHub = std::sync::Arc::new(tokio::sync::Mutex::new(Hub::default()));
+        let tid = create_http_target(hub.clone(), "about:blank")
+            .await
+            .expect("create blank target");
+        let engine = hub.lock().await.pages[&tid].engine_session.clone();
+        assert!(
+            !has_live_js(&engine).await,
+            "blank createTarget must keep deferred blank realm until JS runs"
+        );
+
+        let hooks_ready = send_command(&engine, |reply| SessionCommand::Eval {
+            script: "typeof globalThis.__diting_ti_cap === 'function' && globalThis.__diting_popup_hooked === true".to_string(),
+            timeout_ms: Some(5000),
+            reply,
+        })
+        .await
+        .expect("eval materializes deferred realm");
+        assert_eq!(hooks_ready, json!(true));
+        assert!(has_live_js(&engine).await);
+
+        assert!(close_http_target(hub, &tid).await);
+    }
 }

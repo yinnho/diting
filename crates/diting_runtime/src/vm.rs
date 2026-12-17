@@ -459,14 +459,18 @@ impl Drop for ActiveJsGuard<'_> {
 /// A bare V8 isolate driven by our loop. Single-threaded by design, like
 /// everything that lives next to an isolate.
 pub struct Vm {
-    /// V8 Inspector bridge — MUST drop before `isolate`.
+    /// V8 Inspector bridge — MUST drop before `context` and `isolate`.
     inspector: Option<crate::inspector::InspectorBridge>,
-    isolate: v8::OwnedIsolate,
-    context: v8::Global<v8::Context>,
+    /// V8 Global handles — drop before `isolate` so `v8__Global__Reset`
+    /// releases their storage cells cleanly while the isolate is still alive,
+    /// instead of leaving them pinned through `v8::Isolate::Dispose()`.
     settle_fn: v8::Global<v8::Function>,
+    context: v8::Global<v8::Context>,
+    isolate: v8::OwnedIsolate,
     queue: SettleQueue<Triplet>,
-    /// Installed ops, kept for the isolate's lifetime — the Externals in
-    /// the installed functions point into these boxes (op_reg's law).
+    /// Installed ops, kept alive past `isolate` disposal — the `v8::External`
+    /// wrappers in installed JS functions hold raw pointers into these boxes
+    /// (op_reg's law), and `OpSet` owns no `v8::Global` handles.
     ops: Option<crate::op_reg::OpSet>,
     /// The foreground-task registry entry (wasm async compilation and other
     /// engine-side completions land here from any thread; the loop drains
@@ -611,9 +615,9 @@ impl Vm {
         };
         Ok(Self {
             inspector: None,
-            isolate,
-            context,
             settle_fn,
+            context,
+            isolate,
             queue: SettleQueue::new(),
             ops: None,
             fg,
@@ -1027,6 +1031,19 @@ impl Vm {
     /// per realm build for that, so it ships default-OFF.
     pub fn shrink_heap(&mut self) {
         self.isolate.low_memory_notification();
+    }
+
+    /// Report a net change (in bytes) in embedder-owned memory associated with
+    /// this isolate (native DOM, images, canvases, stylesheets, retained
+    /// response bodies) so V8's GC accounts for off-heap pressure when
+    /// scheduling major collections.
+    ///
+    /// Enters the isolate because positive deltas consult `LocalHeap::Current()`
+    /// and may trigger GC.
+    pub fn adjust_external_memory(&mut self, change_in_bytes: i64) -> i64 {
+        let _enter = IsolateEnterGuard::new(&mut self.isolate);
+        self.isolate
+            .adjust_amount_of_external_allocated_memory(change_in_bytes)
     }
 
     /// Cross-thread terminate/cancel handle (the watchdog family's face —
@@ -1863,5 +1880,31 @@ mod shrink_tests {
         assert!(caught.is_err());
         assert_eq!(vm.eval_string("40 + 2").unwrap(), "42");
         drop(vm);
+    }
+
+    #[test]
+    fn adjust_external_memory_tracks_deltas_and_multi_vm_drop_order() {
+        let mut vm1 = Vm::new();
+        let mut vm2 = Vm::new();
+
+        let base1 = vm1.adjust_external_memory(0);
+        let delta1 = 4 * 1024 * 1024_i64;
+        assert_eq!(vm1.adjust_external_memory(delta1), base1 + delta1);
+        assert_eq!(vm1.adjust_external_memory(0), base1 + delta1);
+
+        let base2 = vm2.adjust_external_memory(0);
+        let delta2 = 1024 * 1024_i64;
+        assert_eq!(vm2.adjust_external_memory(delta2), base2 + delta2);
+        assert_eq!(vm2.adjust_external_memory(0), base2 + delta2);
+
+        // Adjusting vm2 must not perturb vm1, and subtracting restores baselines.
+        assert_eq!(vm1.adjust_external_memory(0), base1 + delta1);
+        assert_eq!(vm1.adjust_external_memory(-delta1), base1);
+        assert_eq!(vm2.adjust_external_memory(-delta2), base2);
+
+        // OwnedIsolate requires LIFO drop order on the same thread; Vm drops
+        // its Global handles (`settle_fn`, `context`) cleanly before `isolate`.
+        drop(vm2);
+        drop(vm1);
     }
 }

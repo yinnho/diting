@@ -53,6 +53,23 @@ pub fn ensure_nofile_limit() {
     });
 }
 
+/// Cap glibc C-malloc arenas once per process on Linux/gnu unless the operator
+/// explicitly set `MALLOC_ARENA_MAX`. Rust allocations use mimalloc, while C
+/// libraries (V8, BoringSSL, SQLite) share glibc malloc; limiting arenas avoids
+/// short-lived session threads fanning out to `8 * cores` fragmented arenas.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_glibc_arenas() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            // SAFETY: `mallopt` only tunes glibc's global allocator parameters.
+            unsafe {
+                let _ = libc::mallopt(libc::M_ARENA_MAX, 2);
+            }
+        }
+    });
+}
+
 /// Raise the process soft open-file limit (`RLIMIT_NOFILE`) on Unix.
 ///
 /// macOS defaults `rlim_cur` to 256 while `rlim_max` is `RLIM_INFINITY`. Four
@@ -60,6 +77,8 @@ pub fn ensure_nofile_limit() {
 /// fail DNS resolution with `EMFILE` (`net::ERR_NAME_NOT_RESOLVED`). Returns
 /// `Some((previous, raised))` when the limit increased.
 pub fn raise_nofile_limit() -> Option<(u64, u64)> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_glibc_arenas();
     #[cfg(unix)]
     {
         // SAFETY: `getrlimit` / `setrlimit` operate on a stack `rlimit` struct

@@ -18,19 +18,58 @@
 // that adds ~150ms of pure waste. With the cache, the first fetch on a
 // given proxy pays the build cost once and every subsequent fetch reuses
 // the same connection pool.
+const MAX_FETCH_CLIENTS: usize = 16;
+
+pub(super) struct BoundedClientCache<V> {
+    clients: std::collections::HashMap<String, V>,
+    order: std::collections::VecDeque<String>,
+    max_entries: usize,
+}
+
+impl<V> BoundedClientCache<V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            clients: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        self.clients.get(key)
+    }
+
+    fn insert(&mut self, key: String, val: V) {
+        if self.max_entries == 0 || self.clients.contains_key(&key) {
+            return;
+        }
+        while self.clients.len() >= self.max_entries {
+            let evicted_key = self
+                .order
+                .pop_front()
+                .or_else(|| self.clients.keys().next().cloned());
+            let Some(k) = evicted_key else {
+                break;
+            };
+            self.clients.remove(&k);
+        }
+        self.clients.insert(key.clone(), val);
+        self.order.push_back(key);
+    }
+}
+
 pub(super) static FETCH_CLIENT_CACHE: std::sync::OnceLock<
-    std::sync::RwLock<std::collections::HashMap<String, diting_net::wire::Client>>,
+    std::sync::RwLock<BoundedClientCache<diting_net::wire::Client>>,
 > = std::sync::OnceLock::new();
 
 /// Shared HTTP client cache for any code in diting-js that needs a
 /// diting_net::wire::Client (op_fetch_url for JS-side fetch/XHR, the ES module
-/// loader for dynamic imports). Keyed by proxy URL ("" = direct).
-/// One client per distinct proxy, reused for every request, so the
-/// connection pool actually warms up.
+/// loader for dynamic imports). Keyed by proxy URL ("" = direct), capped at
+/// `MAX_FETCH_CLIENTS` distinct proxy pools with FIFO eviction.
 pub fn cached_request_client(proxy_url: Option<&str>) -> Result<diting_net::wire::Client, String> {
     let key = proxy_url.unwrap_or("").to_string();
-    let cache =
-        FETCH_CLIENT_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    let cache = FETCH_CLIENT_CACHE
+        .get_or_init(|| std::sync::RwLock::new(BoundedClientCache::new(MAX_FETCH_CLIENTS)));
     if let Ok(read) = cache.read() {
         if let Some(client) = read.get(&key) {
             return Ok(client.clone());
@@ -38,7 +77,7 @@ pub fn cached_request_client(proxy_url: Option<&str>) -> Result<diting_net::wire
     }
     let client = build_request_client(proxy_url)?;
     if let Ok(mut write) = cache.write() {
-        write.entry(key).or_insert_with(|| client.clone());
+        write.insert(key, client.clone());
     }
     Ok(client)
 }
@@ -115,4 +154,48 @@ pub(super) fn build_request_client(
     builder
         .build()
         .map_err(|e| format!("failed to build fetch client: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_client_cache_enforces_cap_with_fifo_eviction() {
+        let mut cache = BoundedClientCache::new(3);
+        cache.insert("p0".to_string(), 0usize);
+        cache.insert("p1".to_string(), 1usize);
+        cache.insert("p2".to_string(), 2usize);
+        // Duplicate insert must not evict or duplicate order entries.
+        cache.insert("p0".to_string(), 99usize);
+        assert_eq!(cache.clients.len(), 3);
+        assert_eq!(cache.order.len(), 3);
+        assert_eq!(cache.get("p0"), Some(&0));
+
+        // Inserting a 4th distinct key evicts the oldest ("p0").
+        cache.insert("p3".to_string(), 3usize);
+        assert_eq!(cache.clients.len(), 3);
+        assert!(cache.get("p0").is_none());
+        assert_eq!(cache.get("p1"), Some(&1));
+        assert_eq!(cache.get("p2"), Some(&2));
+        assert_eq!(cache.get("p3"), Some(&3));
+
+        // Process-global FETCH_CLIENT_CACHE stays capped at MAX_FETCH_CLIENTS.
+        for i in 0..(MAX_FETCH_CLIENTS + 4) {
+            let proxy = format!("http://127.0.0.1:{}", 18_100 + i);
+            assert!(cached_request_client(Some(&proxy)).is_ok());
+        }
+        let guard = FETCH_CLIENT_CACHE
+            .get()
+            .expect("cache initialized")
+            .read()
+            .expect("cache readable");
+        assert!(
+            guard.clients.len() <= MAX_FETCH_CLIENTS,
+            "FETCH_CLIENT_CACHE grew to {} (cap {})",
+            guard.clients.len(),
+            MAX_FETCH_CLIENTS
+        );
+        assert!(guard.order.len() <= MAX_FETCH_CLIENTS);
+    }
 }

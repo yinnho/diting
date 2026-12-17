@@ -328,10 +328,16 @@ impl NavFrameShared {
     }
 
     /// The load is over (landed or failed) — sender-side old-frame answers
-    /// stand down and polls go through the channel again.
+    /// stand down, polls go through the channel again, and the pre-navigation
+    /// PNG buffer is released immediately instead of staying pinned until the
+    /// next navigation.
     pub(super) fn end(&self) {
         self.in_flight
             .store(false, std::sync::atomic::Ordering::Release);
+        #[cfg(feature = "screenshot")]
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = std::sync::Arc::new(NavFrameSnapshot::default());
+        }
     }
 }
 
@@ -468,5 +474,40 @@ impl SnapshotStore {
                 ids
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::NavFrameShared;
+    use crate::page::BandFrameCache;
+
+    #[test]
+    fn nav_frame_end_clears_cached_png_and_url() {
+        let shared = NavFrameShared::default();
+        shared.begin(
+            "https://example.com/before".to_string(),
+            Some(BandFrameCache {
+                sig: (1, 2, 3, 4, 0.0, 0.0, 1280.0, 800.0, 1.0),
+                width: 1280,
+                height: 800,
+                png: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+            }),
+        );
+        assert!(shared.in_flight.load(Ordering::Acquire));
+        {
+            let snap = shared.state.lock().unwrap().clone();
+            assert_eq!(snap.url, "https://example.com/before");
+            assert!(snap.frame.is_some());
+        }
+
+        shared.end();
+
+        assert!(!shared.in_flight.load(Ordering::Acquire));
+        let snap = shared.state.lock().unwrap().clone();
+        assert!(snap.url.is_empty());
+        assert!(snap.frame.is_none());
     }
 }

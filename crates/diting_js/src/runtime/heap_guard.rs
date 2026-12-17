@@ -127,6 +127,12 @@ fn uninstall_heap_limit_guard(runtime: &mut Vm, restore_limit: usize) {
     });
 }
 
+/// Minimum V8 `used_heap_size` (16 MiB) before [`JsRuntime::trim_heap`] triggers
+/// `low_memory_notification()`. Lowered from 48 MiB so moderate SPA settles
+/// (20–40 MiB heaps) compact immediately instead of staying un-compacted
+/// indefinitely (#307).
+const TRIM_HEAP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+
 impl JsRuntime {
     /// How many times the heap guard terminated a task in this realm's
     /// lifetime (hosted-incident 10-14). The session actor drops the realm
@@ -139,16 +145,17 @@ impl JsRuntime {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The page just settled: hand V8 a low-memory notification (full GC, free
-    /// pages returned) when the load left a big heap behind. Scripts allocate
-    /// freely while a page boots and nothing collects until pressure arrives;
-    /// a JS-heavy page sat at ~175 MB of mostly dead heap (#307).
+    /// The page just settled: reconcile off-heap memory with V8 and hand V8 a
+    /// low-memory notification (full GC, free pages returned) when the load
+    /// left more than 16 MiB of JS heap behind. Scripts allocate freely while a
+    /// page boots and nothing collects until pressure arrives; a JS-heavy page
+    /// sat at ~175 MB of mostly dead heap (#307).
     pub fn trim_heap(&mut self) {
-        const WORTH_A_GC: usize = 48 << 20;
+        self.sync_external_memory();
         let used = self
             .runtime
             .with_isolate(|isolate| isolate.get_heap_statistics().used_heap_size());
-        if used > WORTH_A_GC {
+        if used > TRIM_HEAP_THRESHOLD_BYTES {
             self.runtime
                 .with_isolate(|isolate| isolate.low_memory_notification());
         }
@@ -221,5 +228,41 @@ impl JsRuntime {
             );
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JsRuntime, TRIM_HEAP_THRESHOLD_BYTES};
+
+    #[test]
+    fn trim_heap_threshold_and_sync_external_memory_track_js_state() {
+        assert_eq!(TRIM_HEAP_THRESHOLD_BYTES, 16 * 1024 * 1024);
+
+        let mut rt = JsRuntime::new();
+        let base = rt.adjust_external_memory(0);
+        rt.state
+            .borrow()
+            .ext_sheets
+            .borrow_mut()
+            .insert("https://example.test/app.css".into(), "a".repeat(65_536));
+        rt.sync_external_memory();
+        let after_add = rt.adjust_external_memory(0);
+        assert!(
+            after_add >= base + 65_536,
+            "sync_external_memory should report external sheet bytes: base={base} after={after_add}"
+        );
+
+        // Idempotent when JsState has not changed.
+        rt.sync_external_memory();
+        assert_eq!(rt.adjust_external_memory(0), after_add);
+
+        // Clearing the sheet produces a negative delta back to baseline.
+        rt.state.borrow().ext_sheets.borrow_mut().clear();
+        rt.sync_external_memory();
+        assert_eq!(rt.adjust_external_memory(0), base);
+
+        // trim_heap runs cleanly on a fresh realm (below 16 MiB floor).
+        rt.trim_heap();
     }
 }

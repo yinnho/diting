@@ -629,6 +629,17 @@ impl DomTree {
     pub fn read_view(&self) -> DomReadView<'_> {
         DomReadView(self.inner.borrow())
     }
+
+    /// Drop persisted cascade and selector-match caches so an idle document
+    /// does not retain compiled selector buckets, rule hit sets, or per-node
+    /// style memos between commands. The next style pass rebuilds them
+    /// transparently with identical output.
+    pub fn clear_idle_caches(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.style_memo = None;
+        inner.match_cache = None;
+        inner.match_dirty = MatchDirty::default();
+    }
 }
 
 /// Zero-copy read-only view into `DomTree` for the duration of a single
@@ -775,5 +786,25 @@ impl DomReadView<'_> {
 impl Default for DomTree {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clear_idle_caches_drops_style_memo_and_match_cache_and_rebuilds_identically() {
+        let tree = crate::parse_html("<div class=\"card\"><span>hi</span></div>");
+        tree.set_style_memo(Box::new(123u32));
+        let before = tree.rule_match_sets_incremental(&["div.card", "span"], 1);
+        assert!(tree.inner.borrow().style_memo.is_some());
+        assert!(tree.inner.borrow().match_cache.is_some());
+
+        tree.clear_idle_caches();
+        assert!(tree.inner.borrow().style_memo.is_none());
+        assert!(tree.inner.borrow().match_cache.is_none());
+
+        let after = tree.rule_match_sets_incremental(&["div.card", "span"], 1);
+        assert_eq!(before.hits, after.hits);
+        assert!(tree.inner.borrow().match_cache.is_some());
     }
 }

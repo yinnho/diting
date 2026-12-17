@@ -585,7 +585,7 @@ pub(super) struct RasterCache;
 static RASTER_CACHE: std::sync::LazyLock<Mutex<HashMap<RasterKey, Arc<TextRaster>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static RASTER_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
-pub(super) static RASTER_CACHE_MAX: AtomicUsize = AtomicUsize::new(48 * 1024 * 1024);
+pub(super) static RASTER_CACHE_MAX: AtomicUsize = AtomicUsize::new(16 * 1024 * 1024);
 static RASTER_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static RASTER_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -658,6 +658,17 @@ impl RasterCache {
     }
 }
 
+/// Drop all cached rasterized text tiles and reclaim their heap memory.
+///
+/// Intended for idle/memory-pressure reclamation: future raster calls
+/// repopulate the cache transparently with identical output.
+pub fn clear_raster_cache() {
+    let mut map = RASTER_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    map.clear();
+    map.shrink_to_fit();
+    RASTER_CACHE_BYTES.store(0, Ordering::Relaxed);
+}
+
 const MAX_GLYPH_TILE_PX: usize = 1 << 26;
 /// Upper bound on font size (px) rasterized via `diting_swash` outline scaler.
 /// Without this cap, a zero-advance combining glyph at `font-size: 500000px`
@@ -704,5 +715,27 @@ impl TextRaster {
             }
         }
         bbox
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raster_cache_default_cap_is_16_mib_and_clear_reclaims() {
+        let _held = super::super::tests::isolated();
+        assert_eq!(RASTER_CACHE_MAX.load(Ordering::Relaxed), 16 * 1024 * 1024);
+        let book = crate::diting_fonts::font_book();
+        let first = book.rasterize("clear-test", 16.0, false, [0, 0, 0, 255], 20.0, false, None);
+        let hit = book.rasterize("clear-test", 16.0, false, [0, 0, 0, 255], 20.0, false, None);
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(RASTER_CACHE_BYTES.load(Ordering::Relaxed) > 0);
+
+        clear_raster_cache();
+        assert_eq!(RASTER_CACHE_BYTES.load(Ordering::Relaxed), 0);
+
+        let after = book.rasterize("clear-test", 16.0, false, [0, 0, 0, 255], 20.0, false, None);
+        assert!(!Arc::ptr_eq(&first, &after));
     }
 }

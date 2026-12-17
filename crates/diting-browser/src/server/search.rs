@@ -561,30 +561,118 @@ fn search_cache_key(req: &SearchRequest) -> String {
 /// bodies) are large, so this stays well under the /fetch cache's 256.
 const SEARCH_CACHE_CAPACITY: usize = 64;
 const MAX_CACHED_SEARCH_BYTES: usize = 2 * 1024 * 1024;
+/// Default total byte budget for `SEARCH_CACHE` (16 MiB; overridable via
+/// `DITING_SEARCH_CACHE_MB`).
+const DEFAULT_SEARCH_CACHE_MB: usize = 16;
 
 static SEARCH_CACHE: std::sync::LazyLock<super::TtlCache<SearchResponse>> =
     std::sync::LazyLock::new(|| super::TtlCache::new(SEARCH_CACHE_CAPACITY));
+/// Serializes byte-budget eviction + insert so concurrent `/search` puts never
+/// interleave between reclaiming space and inserting into `SEARCH_CACHE`.
+static SEARCH_CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn parse_search_cache_budget_bytes(raw: Option<&str>, default_mb: usize) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(default_mb)
+        .saturating_mul(1024 * 1024)
+}
+
+fn search_cache_max_bytes() -> usize {
+    parse_search_cache_budget_bytes(
+        std::env::var("DITING_SEARCH_CACHE_MB").ok().as_deref(),
+        DEFAULT_SEARCH_CACHE_MB,
+    )
+}
+
+fn search_response_approx_bytes(resp: &SearchResponse) -> usize {
+    let results_bytes: usize = resp
+        .results
+        .iter()
+        .map(|r| {
+            r.title
+                .len()
+                .saturating_add(r.url.len())
+                .saturating_add(r.snippet.len())
+                .saturating_add(r.content.as_deref().map_or(0, str::len))
+                .saturating_add(r.fetch_error.as_deref().map_or(0, str::len))
+                .saturating_add(r.image_url.as_deref().map_or(0, str::len))
+                .saturating_add(r.source_url.as_deref().map_or(0, str::len))
+                .saturating_add(r.engines.iter().map(String::len).sum::<usize>())
+        })
+        .fold(0usize, usize::saturating_add);
+    let err_bytes: usize = resp
+        .engine_errors
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .fold(0usize, usize::saturating_add);
+    resp.query
+        .len()
+        .saturating_add(results_bytes)
+        .saturating_add(err_bytes)
+}
 
 fn search_cache_get(key: &str) -> Option<SearchResponse> {
     SEARCH_CACHE.get(key, crate::cache_ttl_secs())
 }
 
-fn search_cache_put(key: &str, resp: &SearchResponse) {
-    let approx_bytes: usize = resp.query.len()
-        + resp
-            .results
-            .iter()
-            .map(|r| {
-                r.title.len()
-                    + r.url.len()
-                    + r.snippet.len()
-                    + r.content.as_ref().map_or(0, String::len)
-            })
-            .sum::<usize>();
-    if approx_bytes > MAX_CACHED_SEARCH_BYTES {
+fn search_cache_put_with_budget(
+    cache: &super::TtlCache<SearchResponse>,
+    key: &str,
+    resp: &SearchResponse,
+    ttl: u64,
+    max_total_bytes: usize,
+) {
+    if ttl == 0 || max_total_bytes == 0 {
         return;
     }
-    SEARCH_CACHE.put(key, resp, crate::cache_ttl_secs());
+    let approx_bytes = search_response_approx_bytes(resp);
+    if approx_bytes > MAX_CACHED_SEARCH_BYTES || approx_bytes > max_total_bytes {
+        return;
+    }
+    if let Ok(mut entries) = cache.entries.lock() {
+        let mut total_bytes: usize = entries
+            .iter()
+            .filter(|(k, _)| k.as_str() != key)
+            .map(|(_, (_, v))| search_response_approx_bytes(v))
+            .fold(0usize, usize::saturating_add);
+        if total_bytes.saturating_add(approx_bytes) > max_total_bytes {
+            let now = crate::now_secs();
+            entries.retain(|_, (ts, _)| now.saturating_sub(*ts) < ttl);
+            total_bytes = entries
+                .iter()
+                .filter(|(k, _)| k.as_str() != key)
+                .map(|(_, (_, v))| search_response_approx_bytes(v))
+                .fold(0usize, usize::saturating_add);
+            while total_bytes.saturating_add(approx_bytes) > max_total_bytes {
+                let oldest = entries
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != key)
+                    .min_by_key(|(k, (ts, _))| (*ts, k.as_str()))
+                    .map(|(k, _)| k.clone());
+                let Some(oldest_key) = oldest else {
+                    break;
+                };
+                if let Some((_, removed)) = entries.remove(&oldest_key) {
+                    total_bytes =
+                        total_bytes.saturating_sub(search_response_approx_bytes(&removed));
+                }
+            }
+        }
+    }
+    cache.put(key, resp, ttl);
+}
+
+fn search_cache_put(key: &str, resp: &SearchResponse) {
+    let _write_guard = SEARCH_CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    search_cache_put_with_budget(
+        &SEARCH_CACHE,
+        key,
+        resp,
+        crate::cache_ttl_secs(),
+        search_cache_max_bytes(),
+    );
 }
 
 #[cfg(test)]
@@ -635,5 +723,111 @@ mod round60_tests {
         let unique_key = format!("round60_huge_{}", key);
         search_cache_put(&unique_key, &huge_resp);
         assert!(search_cache_get(&unique_key).is_none());
+    }
+
+    #[test]
+    fn search_cache_evicts_expired_then_oldest_on_byte_budget() {
+        let cache = super::super::TtlCache::new(SEARCH_CACHE_CAPACITY);
+        let ttl = 600;
+        let budget = 250 * 1024;
+        let now = crate::now_secs();
+
+        let make_resp = |query: &str, body_bytes: usize| SearchResponse {
+            query: query.to_string(),
+            number_of_results: 1,
+            results: vec![crate::SearchResultItem {
+                title: "t".to_string(),
+                url: "https://example.com".to_string(),
+                snippet: "s".to_string(),
+                engines: vec!["baidu".to_string()],
+                score: 1.0,
+                content: Some("x".repeat(body_bytes)),
+                content_truncated: false,
+                fetch_error: None,
+                cookies: vec![],
+                js_extract_result: None,
+                image_url: None,
+                source_url: None,
+                width: None,
+                height: None,
+            }],
+            captcha_events: vec![],
+            engine_errors: Default::default(),
+            fallback_engines: None,
+        };
+
+        {
+            let mut entries = cache.entries.lock().unwrap();
+            entries.insert("expired".to_string(), (0, make_resp("exp", 100 * 1024)));
+            entries.insert(
+                "older".to_string(),
+                (now.saturating_sub(20), make_resp("old", 100 * 1024)),
+            );
+        }
+
+        // Over budget: expired entry evicted first, fresh "older" entry kept.
+        search_cache_put_with_budget(
+            &cache,
+            "fresh",
+            &make_resp("fresh", 100 * 1024),
+            ttl,
+            budget,
+        );
+        assert!(cache.get("expired", ttl).is_none());
+        assert!(cache.get("older", ttl).is_some());
+        assert!(cache.get("fresh", ttl).is_some());
+
+        // Over budget again: oldest fresh entry ("older") evicted.
+        search_cache_put_with_budget(
+            &cache,
+            "newest",
+            &make_resp("newest", 100 * 1024),
+            ttl,
+            budget,
+        );
+        assert!(cache.get("older", ttl).is_none());
+        assert!(cache.get("fresh", ttl).is_some());
+        assert!(cache.get("newest", ttl).is_some());
+
+        // Oversized entry (> budget) skipped without evicting live entries.
+        search_cache_put_with_budget(
+            &cache,
+            "too_big",
+            &make_resp("big", 300 * 1024),
+            ttl,
+            budget,
+        );
+        assert!(cache.get("too_big", ttl).is_none());
+        assert!(cache.get("fresh", ttl).is_some());
+        assert!(cache.get("newest", ttl).is_some());
+
+        let total_bytes: usize = cache
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, v)| search_response_approx_bytes(v))
+            .sum();
+        assert!(
+            total_bytes <= budget,
+            "search cache bytes {total_bytes} exceeded budget {budget}"
+        );
+
+        assert_eq!(
+            parse_search_cache_budget_bytes(None, DEFAULT_SEARCH_CACHE_MB),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_search_cache_budget_bytes(Some("32"), DEFAULT_SEARCH_CACHE_MB),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_search_cache_budget_bytes(Some("0"), DEFAULT_SEARCH_CACHE_MB),
+            0
+        );
+        assert_eq!(
+            parse_search_cache_budget_bytes(Some("bad"), DEFAULT_SEARCH_CACHE_MB),
+            16 * 1024 * 1024
+        );
     }
 }

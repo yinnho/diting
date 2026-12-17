@@ -1,8 +1,10 @@
 //! Lazy zstd-table decoder and process-wide struct cache for `super::font_metrics`.
 
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::font_metrics::{num_key, px_bits, t3_key};
 use super::font_metrics_consts::{GENERIC, LIGAP, MIDF, XP};
@@ -89,27 +91,126 @@ pub(super) type AkCurveMap = HashMap<u64, (Vec<f64>, Vec<f64>)>;
 pub(super) type SuKkMap = HashMap<u32, [f64; 3]>;
 pub(super) type SuKbMap = HashMap<u32, HashMap<u64, f64>>;
 
-#[derive(Default)]
+/// Maximum cached entries per metadata map (`adv`, `names`, `faces`, `genq`).
+const MAX_METRICS_CACHE_ENTRIES: usize = 32;
+/// Tighter cap for the heaviest decoded kerning/triple/spline maps.
+const MAX_HEAVY_TABLE_ENTRIES: usize = 16;
+
+/// Bounded LRU map for decoded font-metrics tables.
+///
+/// Caps process-global `MetricsCache` memory across long-lived sessions that
+/// visit many sites or probe arbitrary unknown font families.
+struct BoundedMap<K, V> {
+    cap: usize,
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> BoundedMap<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let val = self.map.get(key)?.clone();
+        // Promote on hit unless already MRU (fast O(1) path for same-font runs).
+        let is_back = self.order.back().is_some_and(|back| {
+            let b: &Q = back.borrow();
+            b == key
+        });
+        if !is_back {
+            if let Some(pos) = self.order.iter().position(|k| {
+                let b: &Q = k.borrow();
+                b == key
+            }) {
+                if let Some(k) = self.order.remove(pos) {
+                    self.order.push_back(k);
+                }
+            }
+        }
+        Some(val)
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key.clone(), val);
+            if self.order.back() != Some(&key) {
+                if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                    self.order.remove(pos);
+                }
+                self.order.push_back(key);
+            }
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 struct MetricsCache {
-    adv: HashMap<usize, Arc<Vec<f64>>>,
-    names: HashMap<String, Option<Arc<FontTbl>>>,
-    faces: HashMap<String, Option<Arc<FontTbl>>>,
-    genq: HashMap<String, Option<Arc<FontTbl>>>,
-    kern: HashMap<usize, Option<Arc<HashMap<u32, f64>>>>,
-    tri: HashMap<usize, Option<Arc<HashMap<u64, f64>>>>,
-    cfkt: HashMap<usize, Option<Arc<CfktMap>>>,
-    trif: HashMap<String, Option<TrifEntry>>,
-    tsp: HashMap<String, Option<Arc<TspMap>>>,
-    suf: HashMap<String, Option<SufEntry>>,
+    adv: BoundedMap<usize, Arc<Vec<f64>>>,
+    names: BoundedMap<String, Option<Arc<FontTbl>>>,
+    faces: BoundedMap<String, Option<Arc<FontTbl>>>,
+    genq: BoundedMap<String, Option<Arc<FontTbl>>>,
+    kern: BoundedMap<usize, Option<Arc<HashMap<u32, f64>>>>,
+    tri: BoundedMap<usize, Option<Arc<HashMap<u64, f64>>>>,
+    cfkt: BoundedMap<usize, Option<Arc<CfktMap>>>,
+    trif: BoundedMap<String, Option<TrifEntry>>,
+    tsp: BoundedMap<String, Option<Arc<TspMap>>>,
+    suf: BoundedMap<String, Option<SufEntry>>,
     su_kk: Option<Arc<SuKkMap>>,
     su_kb: Option<Arc<SuKbMap>>,
-    akj: HashMap<String, Option<Arc<AkCurveMap>>>,
-    ake: HashMap<String, Option<Arc<AkCurveMap>>>,
+    akj: BoundedMap<String, Option<Arc<AkCurveMap>>>,
+    ake: BoundedMap<String, Option<Arc<AkCurveMap>>>,
+}
+
+impl Default for MetricsCache {
+    fn default() -> Self {
+        Self {
+            adv: BoundedMap::new(MAX_METRICS_CACHE_ENTRIES),
+            names: BoundedMap::new(MAX_METRICS_CACHE_ENTRIES),
+            faces: BoundedMap::new(MAX_METRICS_CACHE_ENTRIES),
+            genq: BoundedMap::new(MAX_METRICS_CACHE_ENTRIES),
+            kern: BoundedMap::new(MAX_HEAVY_TABLE_ENTRIES),
+            tri: BoundedMap::new(MAX_HEAVY_TABLE_ENTRIES),
+            cfkt: BoundedMap::new(MAX_HEAVY_TABLE_ENTRIES),
+            trif: BoundedMap::new(MAX_HEAVY_TABLE_ENTRIES),
+            tsp: BoundedMap::new(MAX_HEAVY_TABLE_ENTRIES),
+            suf: BoundedMap::new(MAX_HEAVY_TABLE_ENTRIES),
+            su_kk: None,
+            su_kb: None,
+            akj: BoundedMap::new(MAX_HEAVY_TABLE_ENTRIES),
+            ake: BoundedMap::new(MAX_HEAVY_TABLE_ENTRIES),
+        }
+    }
 }
 
 fn cache() -> &'static Mutex<MetricsCache> {
     static C: OnceLock<Mutex<MetricsCache>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(MetricsCache::default()))
+}
+
+fn lock_cache() -> MutexGuard<'static, MetricsCache> {
+    cache().lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(super) fn xp_index(cp: u32) -> Option<usize> {
@@ -161,7 +262,7 @@ fn ft_json(tbl: &str, key: &str) -> Option<Value> {
 }
 
 pub(super) fn get_adv(idx: usize) -> Arc<Vec<f64>> {
-    if let Some(v) = cache().lock().unwrap().adv.get(&idx).cloned() {
+    if let Some(v) = lock_cache().adv.get(&idx) {
         return v;
     }
     let parsed = ft_json("ADV", &idx.to_string())
@@ -169,12 +270,12 @@ pub(super) fn get_adv(idx: usize) -> Arc<Vec<f64>> {
         .map(|arr| arr.into_iter().map(|x| x.as_f64().unwrap_or(0.0)).collect())
         .unwrap_or_else(|| vec![0.0; 95]);
     let arc = Arc::new(parsed);
-    cache().lock().unwrap().adv.insert(idx, Arc::clone(&arc));
+    lock_cache().adv.insert(idx, Arc::clone(&arc));
     arc
 }
 
 pub(super) fn get_kern(idx: usize) -> Option<Arc<HashMap<u32, f64>>> {
-    if let Some(v) = cache().lock().unwrap().kern.get(&idx).cloned() {
+    if let Some(v) = lock_cache().kern.get(&idx) {
         return v;
     }
     let parsed = ft_json("KERN", &idx.to_string()).and_then(|v| {
@@ -187,12 +288,12 @@ pub(super) fn get_kern(idx: usize) -> Option<Arc<HashMap<u32, f64>>> {
         }
         Some(Arc::new(m))
     });
-    cache().lock().unwrap().kern.insert(idx, parsed.clone());
+    lock_cache().kern.insert(idx, parsed.clone());
     parsed
 }
 
 pub(super) fn get_tri(idx: usize) -> Option<Arc<HashMap<u64, f64>>> {
-    if let Some(v) = cache().lock().unwrap().tri.get(&idx).cloned() {
+    if let Some(v) = lock_cache().tri.get(&idx) {
         return v;
     }
     let parsed = ft_json("TRI", &idx.to_string()).and_then(|v| {
@@ -205,12 +306,12 @@ pub(super) fn get_tri(idx: usize) -> Option<Arc<HashMap<u64, f64>>> {
         }
         Some(Arc::new(m))
     });
-    cache().lock().unwrap().tri.insert(idx, parsed.clone());
+    lock_cache().tri.insert(idx, parsed.clone());
     parsed
 }
 
 pub(super) fn get_cfkt(idx: usize) -> Option<Arc<HashMap<u64, [f64; 6]>>> {
-    if let Some(v) = cache().lock().unwrap().cfkt.get(&idx).cloned() {
+    if let Some(v) = lock_cache().cfkt.get(&idx) {
         return v;
     }
     let parsed = ft_json("CFKT", &idx.to_string()).and_then(|v| {
@@ -230,12 +331,12 @@ pub(super) fn get_cfkt(idx: usize) -> Option<Arc<HashMap<u64, [f64; 6]>>> {
         }
         Some(Arc::new(m))
     });
-    cache().lock().unwrap().cfkt.insert(idx, parsed.clone());
+    lock_cache().cfkt.insert(idx, parsed.clone());
     parsed
 }
 
 fn get_trif(tag: &str) -> Option<TrifEntry> {
-    if let Some(v) = cache().lock().unwrap().trif.get(tag).cloned() {
+    if let Some(v) = lock_cache().trif.get(tag) {
         return v;
     }
     let parsed = ft_json("TRIF", tag).and_then(|v| {
@@ -260,16 +361,12 @@ fn get_trif(tag: &str) -> Option<TrifEntry> {
         });
         Some(TrifEntry { m, k, g })
     });
-    cache()
-        .lock()
-        .unwrap()
-        .trif
-        .insert(tag.to_string(), parsed.clone());
+    lock_cache().trif.insert(tag.to_string(), parsed.clone());
     parsed
 }
 
 fn get_tsp(tag: &str) -> Option<Arc<HashMap<u64, [f64; 24]>>> {
-    if let Some(v) = cache().lock().unwrap().tsp.get(tag).cloned() {
+    if let Some(v) = lock_cache().tsp.get(tag) {
         return v;
     }
     let parsed = ft_json("TSP", tag).and_then(|v| {
@@ -289,11 +386,7 @@ fn get_tsp(tag: &str) -> Option<Arc<HashMap<u64, [f64; 24]>>> {
         }
         Some(Arc::new(m))
     });
-    cache()
-        .lock()
-        .unwrap()
-        .tsp
-        .insert(tag.to_string(), parsed.clone());
+    lock_cache().tsp.insert(tag.to_string(), parsed.clone());
     parsed
 }
 
@@ -338,7 +431,7 @@ fn parse_sparse_kb(v: &Value) -> Arc<HashMap<u32, HashMap<u64, f64>>> {
 
 fn get_su_base() -> (Arc<SuKkMap>, Arc<SuKbMap>) {
     {
-        let g = cache().lock().unwrap();
+        let g = lock_cache();
         if let (Some(kk), Some(kb)) = (g.su_kk.clone(), g.su_kb.clone()) {
             return (kk, kb);
         }
@@ -349,7 +442,7 @@ fn get_su_base() -> (Arc<SuKkMap>, Arc<SuKbMap>) {
     let kb = ft_json("SU", "kb")
         .map(|v| parse_sparse_kb(&v))
         .unwrap_or_default();
-    let mut g = cache().lock().unwrap();
+    let mut g = lock_cache();
     g.su_kk = Some(Arc::clone(&kk));
     g.su_kb = Some(Arc::clone(&kb));
     (kk, kb)
@@ -359,7 +452,7 @@ fn get_suf(tag: &str) -> Option<SufEntry> {
     if !SU_FACES.contains(&tag) {
         return None;
     }
-    if let Some(v) = cache().lock().unwrap().suf.get(tag).cloned() {
+    if let Some(v) = lock_cache().suf.get(tag) {
         return v;
     }
     let parsed = ft_json("SUF", tag).and_then(|v| {
@@ -375,19 +468,19 @@ fn get_suf(tag: &str) -> Option<SufEntry> {
         let krb_m = obj.get("kb").map(parse_sparse_kb)?;
         Some(SufEntry { kk_m, v_m, krb_m })
     });
-    cache()
-        .lock()
-        .unwrap()
-        .suf
-        .insert(tag.to_string(), parsed.clone());
+    lock_cache().suf.insert(tag.to_string(), parsed.clone());
     parsed
 }
 
 pub(super) fn get_ak_map(tbl_name: &str, tag: &str) -> Option<Arc<AkCurveMap>> {
     {
-        let g = cache().lock().unwrap();
-        let map = if tbl_name == "AKJ" { &g.akj } else { &g.ake };
-        if let Some(v) = map.get(tag).cloned() {
+        let mut g = lock_cache();
+        let map = if tbl_name == "AKJ" {
+            &mut g.akj
+        } else {
+            &mut g.ake
+        };
+        if let Some(v) = map.get(tag) {
             return v;
         }
     }
@@ -413,7 +506,7 @@ pub(super) fn get_ak_map(tbl_name: &str, tag: &str) -> Option<Arc<AkCurveMap>> {
         }
         Some(Arc::new(m))
     });
-    let mut g = cache().lock().unwrap();
+    let mut g = lock_cache();
     let map = if tbl_name == "AKJ" {
         &mut g.akj
     } else {
@@ -596,7 +689,7 @@ fn fix_k3f(e: &mut FontTbl) {
 }
 
 pub(super) fn lookup_family(nk: &str) -> Option<Arc<FontTbl>> {
-    if let Some(cached) = cache().lock().unwrap().names.get(nk).cloned() {
+    if let Some(cached) = lock_cache().names.get(nk) {
         return cached;
     }
     let raw = ft_json("NAMES", nk);
@@ -619,11 +712,7 @@ pub(super) fn lookup_family(nk: &str) -> Option<Arc<FontTbl>> {
             }
             Arc::new(fam)
         });
-    cache()
-        .lock()
-        .unwrap()
-        .names
-        .insert(nk.to_string(), built.clone());
+    lock_cache().names.insert(nk.to_string(), built.clone());
     built
 }
 
@@ -636,17 +725,13 @@ pub(super) fn lookup_generic(name_lc: &str) -> Option<Arc<FontTbl>> {
 }
 
 pub(super) fn lookup_genq(name_lc: &str) -> Option<Arc<FontTbl>> {
-    if let Some(cached) = cache().lock().unwrap().genq.get(name_lc).cloned() {
+    if let Some(cached) = lock_cache().genq.get(name_lc) {
         return cached;
     }
     let built = ft_json("GENQ", name_lc)
         .and_then(|v| parse_raw_tbl(name_lc, &v))
         .map(Arc::new);
-    cache()
-        .lock()
-        .unwrap()
-        .genq
-        .insert(name_lc.to_string(), built.clone());
+    lock_cache().genq.insert(name_lc.to_string(), built.clone());
     built
 }
 
@@ -663,7 +748,7 @@ pub(super) fn resolve_face(fam: &Arc<FontTbl>, face: &str) -> Option<Arc<FontTbl
         return None;
     }
     let full_key = format!("{}#{face}", fam.fam_key);
-    if let Some(cached) = cache().lock().unwrap().faces.get(&full_key).cloned() {
+    if let Some(cached) = lock_cache().faces.get(full_key.as_str()) {
         return cached;
     }
     let raw_krb = ft_json("NAMES_F", &full_key);
@@ -714,10 +799,48 @@ pub(super) fn resolve_face(fam: &Arc<FontTbl>, face: &str) -> Option<Arc<FontTbl
             }
             Arc::new(e)
         });
-    cache()
-        .lock()
-        .unwrap()
-        .faces
-        .insert(full_key, built.clone());
+    lock_cache().faces.insert(full_key, built.clone());
     built
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_map_enforces_cap_and_promotes_lru_hits() {
+        let mut m: BoundedMap<String, usize> = BoundedMap::new(3);
+        m.insert("a".to_string(), 1);
+        m.insert("b".to_string(), 2);
+        m.insert("c".to_string(), 3);
+        assert_eq!(m.len(), 3);
+
+        // Touch "a" so "b" becomes the least-recently-used key.
+        assert_eq!(m.get("a"), Some(1));
+        m.insert("d".to_string(), 4);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m.get("b"), None, "LRU entry must be evicted");
+        assert_eq!(m.get("a"), Some(1), "recently accessed entry survives");
+        assert_eq!(m.get("c"), Some(3));
+        assert_eq!(m.get("d"), Some(4));
+
+        // Re-inserting an existing key updates in place without growing len/order.
+        m.insert("c".to_string(), 30);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m.order.len(), 3);
+        assert_eq!(m.get("c"), Some(30));
+    }
+
+    #[test]
+    fn metrics_cache_names_map_stays_bounded_under_unknown_font_storm() {
+        for i in 0..(MAX_METRICS_CACHE_ENTRIES + 24) {
+            let fam = format!("__synthetic_unknown_font_{i}__");
+            assert!(lookup_family(&fam).is_none());
+        }
+        let len = lock_cache().names.len();
+        assert!(
+            len <= MAX_METRICS_CACHE_ENTRIES,
+            "names cache must not exceed {MAX_METRICS_CACHE_ENTRIES}, got {len}"
+        );
+    }
 }

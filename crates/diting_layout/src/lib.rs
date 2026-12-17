@@ -63,7 +63,7 @@ pub use image::DecodedImage;
 pub use paint_items::{FormRun, FormWidget, PaintItem, TextGradient};
 pub use sticky::LayoutCollect;
 pub use sticky::{apply_sticky_to_items, sticky_axis_shift, sticky_inset_px, StickySpan};
-pub use text::FontBook;
+pub use text::{clear_raster_cache, FontBook};
 mod cascade;
 mod composed;
 mod container_units;

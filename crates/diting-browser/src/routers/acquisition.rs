@@ -611,16 +611,32 @@ fn fetch_cache_key(req: &FetchRequest) -> String {
 
 /// Max entries before triggering eviction.
 const CACHE_CAPACITY: usize = 256;
+/// Max single cached `/fetch` response size in bytes.
+const MAX_CACHED_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+/// Default total byte budget for `FETCH_CACHE` (32 MiB; overridable via
+/// `DITING_FETCH_CACHE_MB`).
+const DEFAULT_FETCH_CACHE_MB: usize = 32;
 
 static FETCH_CACHE: std::sync::LazyLock<crate::server::TtlCache<FetchResponse>> =
     std::sync::LazyLock::new(|| crate::server::TtlCache::new(CACHE_CAPACITY));
+/// Serializes byte-budget eviction + insert so concurrent `/fetch` puts never
+/// interleave between reclaiming space and inserting into `FETCH_CACHE`.
+static FETCH_CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn fetch_cache_get(key: &str) -> Option<FetchResponse> {
-    FETCH_CACHE.get(key, cache_ttl_secs())
+fn parse_fetch_cache_budget_bytes(raw: Option<&str>, default_mb: usize) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(default_mb)
+        .saturating_mul(1024 * 1024)
 }
 
-fn fetch_cache_put(key: &str, resp: &FetchResponse) {
-    const MAX_CACHED_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+fn fetch_cache_max_bytes() -> usize {
+    parse_fetch_cache_budget_bytes(
+        std::env::var("DITING_FETCH_CACHE_MB").ok().as_deref(),
+        DEFAULT_FETCH_CACHE_MB,
+    )
+}
+
+fn fetch_response_approx_bytes(resp: &FetchResponse) -> usize {
     let xhr_bytes: usize = resp
         .xhr
         .iter()
@@ -631,15 +647,118 @@ fn fetch_cache_put(key: &str, resp: &FetchResponse) {
         })
         .sum();
     let media_bytes: usize = resp.media.iter().map(String::len).sum();
-    let approx_total = resp
-        .content
+    let ref_bytes: usize = resp
+        .references
+        .iter()
+        .map(|r| {
+            r.url
+                .len()
+                .saturating_add(r.title.as_deref().map_or(0, str::len))
+        })
+        .sum();
+    let chunk_bytes: usize = resp
+        .chunks
+        .iter()
+        .map(|c| {
+            c.text
+                .len()
+                .saturating_add(c.heading_path.iter().map(String::len).sum::<usize>())
+        })
+        .sum();
+    let table_bytes: usize = resp
+        .tables
+        .iter()
+        .map(|t| {
+            t.caption
+                .as_deref()
+                .map_or(0, str::len)
+                .saturating_add(t.headers.iter().map(String::len).sum::<usize>())
+                .saturating_add(t.rows.iter().flatten().map(String::len).sum::<usize>())
+        })
+        .sum();
+    let resource_bytes: usize = resp.resources.iter().map(|r| r.url.len()).sum();
+    let redirect_bytes: usize = resp.redirected_from.iter().map(String::len).sum();
+    let js_extract_bytes = resp
+        .js_extract_result
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok())
+        .as_deref()
+        .map_or(0, str::len);
+    resp.url
         .len()
+        .saturating_add(resp.title.as_deref().map_or(0, str::len))
+        .saturating_add(resp.content.len())
         .saturating_add(xhr_bytes)
-        .saturating_add(media_bytes);
-    if approx_total > MAX_CACHED_CONTENT_BYTES {
+        .saturating_add(media_bytes)
+        .saturating_add(ref_bytes)
+        .saturating_add(chunk_bytes)
+        .saturating_add(table_bytes)
+        .saturating_add(resource_bytes)
+        .saturating_add(redirect_bytes)
+        .saturating_add(js_extract_bytes)
+}
+
+fn fetch_cache_get(key: &str) -> Option<FetchResponse> {
+    FETCH_CACHE.get(key, cache_ttl_secs())
+}
+
+fn fetch_cache_put_with_budget(
+    cache: &crate::server::TtlCache<FetchResponse>,
+    key: &str,
+    resp: &FetchResponse,
+    ttl: u64,
+    max_total_bytes: usize,
+) {
+    if ttl == 0 || max_total_bytes == 0 {
         return;
     }
-    FETCH_CACHE.put(key, resp, cache_ttl_secs());
+    let entry_bytes = fetch_response_approx_bytes(resp);
+    if entry_bytes > MAX_CACHED_CONTENT_BYTES || entry_bytes > max_total_bytes {
+        return;
+    }
+    if let Ok(mut entries) = cache.entries.lock() {
+        let mut total_bytes: usize = entries
+            .iter()
+            .filter(|(k, _)| k.as_str() != key)
+            .map(|(_, (_, v))| fetch_response_approx_bytes(v))
+            .fold(0usize, usize::saturating_add);
+        if total_bytes.saturating_add(entry_bytes) > max_total_bytes {
+            let now = crate::now_secs();
+            entries.retain(|_, (ts, _)| now.saturating_sub(*ts) < ttl);
+            total_bytes = entries
+                .iter()
+                .filter(|(k, _)| k.as_str() != key)
+                .map(|(_, (_, v))| fetch_response_approx_bytes(v))
+                .fold(0usize, usize::saturating_add);
+            while total_bytes.saturating_add(entry_bytes) > max_total_bytes {
+                let oldest = entries
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != key)
+                    .min_by_key(|(k, (ts, _))| (*ts, k.as_str()))
+                    .map(|(k, _)| k.clone());
+                let Some(oldest_key) = oldest else {
+                    break;
+                };
+                if let Some((_, removed)) = entries.remove(&oldest_key) {
+                    total_bytes = total_bytes.saturating_sub(fetch_response_approx_bytes(&removed));
+                }
+            }
+        }
+    }
+    cache.put(key, resp, ttl);
+}
+
+fn fetch_cache_put(key: &str, resp: &FetchResponse) {
+    let _write_guard = FETCH_CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fetch_cache_put_with_budget(
+        &FETCH_CACHE,
+        key,
+        resp,
+        cache_ttl_secs(),
+        fetch_cache_max_bytes(),
+    );
 }
 
 pub(crate) async fn click_handler(
@@ -966,5 +1085,101 @@ mod tests {
         let key = format!("test_huge_xhr:{}", crate::now_secs());
         fetch_cache_put(&key, &huge_xhr);
         assert!(fetch_cache_get(&key).is_none());
+    }
+
+    #[test]
+    fn fetch_cache_evicts_expired_then_oldest_on_byte_budget() {
+        let cache = crate::server::TtlCache::new(CACHE_CAPACITY);
+        let ttl = 600;
+        let budget = 250 * 1024;
+        let now = crate::now_secs();
+
+        let make_sized = |url: &str, bytes: usize| {
+            let mut r = resp(url);
+            r.content = "x".repeat(bytes);
+            r
+        };
+
+        // Seed one expired entry and one older-but-fresh entry (100 KiB each).
+        {
+            let mut entries = cache.entries.lock().unwrap();
+            entries.insert(
+                "expired".to_string(),
+                (0, make_sized("https://e.com/exp", 100 * 1024)),
+            );
+            entries.insert(
+                "older".to_string(),
+                (
+                    now.saturating_sub(20),
+                    make_sized("https://e.com/old", 100 * 1024),
+                ),
+            );
+        }
+
+        // Inserting a 100 KiB entry pushes past 250 KiB -> evicts expired first,
+        // keeping the still-fresh "older" entry.
+        fetch_cache_put_with_budget(
+            &cache,
+            "fresh",
+            &make_sized("https://e.com/fresh", 100 * 1024),
+            ttl,
+            budget,
+        );
+        assert!(cache.get("expired", ttl).is_none());
+        assert!(cache.get("older", ttl).is_some());
+        assert!(cache.get("fresh", ttl).is_some());
+
+        // Another 100 KiB entry must evict the oldest fresh entry ("older").
+        fetch_cache_put_with_budget(
+            &cache,
+            "newest",
+            &make_sized("https://e.com/newest", 100 * 1024),
+            ttl,
+            budget,
+        );
+        assert!(cache.get("older", ttl).is_none());
+        assert!(cache.get("fresh", ttl).is_some());
+        assert!(cache.get("newest", ttl).is_some());
+
+        // Single entry larger than budget is skipped without evicting live entries.
+        fetch_cache_put_with_budget(
+            &cache,
+            "too_big",
+            &make_sized("https://e.com/big", 300 * 1024),
+            ttl,
+            budget,
+        );
+        assert!(cache.get("too_big", ttl).is_none());
+        assert!(cache.get("fresh", ttl).is_some());
+        assert!(cache.get("newest", ttl).is_some());
+
+        let total_bytes: usize = cache
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, v)| fetch_response_approx_bytes(v))
+            .sum();
+        assert!(
+            total_bytes <= budget,
+            "cache bytes {total_bytes} exceeded budget {budget}"
+        );
+
+        assert_eq!(
+            parse_fetch_cache_budget_bytes(None, DEFAULT_FETCH_CACHE_MB),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_fetch_cache_budget_bytes(Some("64"), DEFAULT_FETCH_CACHE_MB),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_fetch_cache_budget_bytes(Some("0"), DEFAULT_FETCH_CACHE_MB),
+            0
+        );
+        assert_eq!(
+            parse_fetch_cache_budget_bytes(Some("invalid"), DEFAULT_FETCH_CACHE_MB),
+            32 * 1024 * 1024
+        );
     }
 }

@@ -75,9 +75,9 @@ pub struct PdfGlyph {
 /// fallback faces (emoji batch) carry codepoints the pair lacks — see
 /// [`FaceSel`].
 pub struct FontBook {
-    regular: Vec<u8>,
-    bold: Vec<u8>,
-    mono: Option<Vec<u8>>,
+    regular: FaceBytes,
+    bold: FaceBytes,
+    mono: Option<FaceBytes>,
     fallbacks: Vec<FaceBytes>,
     /// Han-slot classification of the faces (#139): the primary pair's and,
     /// parallel to `fallbacks`, each tail's. Pure functions of the bytes, so
@@ -128,7 +128,9 @@ thread_local! {
 impl FontBook {
     /// Load a book from TTF/OTF bytes. Returns `None` if either face fails
     /// to parse (truncated file, wrong magic, …).
-    pub fn from_pairs(regular: Vec<u8>, bold: Vec<u8>) -> Option<Self> {
+    pub fn from_pairs(regular: impl Into<FaceBytes>, bold: impl Into<FaceBytes>) -> Option<Self> {
+        let regular = regular.into();
+        let bold = bold.into();
         if FontRef::from_index(&regular, 0).is_none() || FontRef::from_index(&bold, 0).is_none() {
             return None;
         }
@@ -182,7 +184,8 @@ impl FontBook {
     /// bytes drop silently, the `with_fallbacks` posture) render `monospace`
     /// runs with the primary pair: the exact pre-batch behavior, so the
     /// routing is invisible wherever no mono face is loaded.
-    pub fn with_mono(mut self, bytes: Vec<u8>) -> Self {
+    pub fn with_mono(mut self, bytes: impl Into<FaceBytes>) -> Self {
+        let bytes = bytes.into();
         if FontRef::from_index(&bytes, 0).is_some() {
             self.mono = Some(bytes);
         }
@@ -238,7 +241,7 @@ impl FontBook {
         }
     }
 
-    fn face(&self, bold: bool) -> &Vec<u8> {
+    fn face(&self, bold: bool) -> &[u8] {
         if bold {
             &self.bold
         } else {
@@ -251,7 +254,7 @@ impl FontBook {
             FaceSel::Primary => self.face(bold),
             // Minted only when the mono face parsed (see `segments`); bold
             // resolves to the same single-weight face.
-            FaceSel::Mono => self.mono.as_ref().expect("mono sel without a mono face"),
+            FaceSel::Mono => self.mono.as_deref().expect("mono sel without a mono face"),
             FaceSel::Fallback(i) => &self.fallbacks[i],
         }
     }
@@ -500,7 +503,7 @@ impl FontBook {
         match face {
             PdfFace::Regular => &self.regular,
             PdfFace::Bold => &self.bold,
-            PdfFace::Mono => self.mono.as_deref().unwrap_or(&self.regular),
+            PdfFace::Mono => self.mono.as_deref().unwrap_or(&self.regular[..]),
         }
     }
 
@@ -552,7 +555,7 @@ impl FontBook {
 }
 
 mod raster;
-pub use raster::TextRaster;
+pub use raster::{clear_raster_cache, TextRaster};
 #[cfg(test)]
 use raster::{colorize, RasterCache, RASTER_CACHE_MAX, SWASH_PANIC_FALLBACKS};
 

@@ -54,7 +54,7 @@ const WORKER_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKER_CONSOLE_CALLS: usize = 2048;
 const MAX_WORKER_NETWORK_EVENTS: usize = 4096;
 const MAX_WORKER_RESPONSE_BODIES: usize = 128;
-const MAX_WORKER_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WORKER_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HARVESTED_PROFILES: usize = 128;
 
 static GLOBAL_LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -1486,7 +1486,7 @@ mod tests {
             format!("c{}", MAX_WORKER_CONSOLE_CALLS + 99)
         );
 
-        // Single body > 64 MiB is skipped; 2 × 40 MiB evicts the oldest so total stays <= 64 MiB.
+        // Single body > 8 MiB is skipped; 2 × 5 MiB evicts the oldest so total stays <= 8 MiB.
         inner.insert_response_body(
             "too-big".into(),
             StoredNetworkResponseBody {
@@ -1496,18 +1496,18 @@ mod tests {
         );
         assert!(!inner.response_bodies.contains_key("too-big"));
 
-        let forty_mb = "a".repeat(40 * 1024 * 1024);
+        let five_mb = "a".repeat(5 * 1024 * 1024);
         inner.insert_response_body(
             "b1".into(),
             StoredNetworkResponseBody {
-                body: forty_mb.clone(),
+                body: five_mb.clone(),
                 base64_encoded: false,
             },
         );
         inner.insert_response_body(
             "b2".into(),
             StoredNetworkResponseBody {
-                body: forty_mb,
+                body: five_mb,
                 base64_encoded: false,
             },
         );

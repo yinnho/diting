@@ -88,6 +88,26 @@ use diting_env::env_knobs::{
     network_body_total_byte_limit as response_body_total_byte_limit,
 };
 
+/// Maximum retained network events for the current navigation.
+const MAX_NETWORK_EVENTS: usize = 2_048;
+
+#[derive(Clone, Copy)]
+struct ResponseBodyLimits {
+    max_entries: usize,
+    max_bytes: usize,
+    max_total_bytes: usize,
+}
+
+impl ResponseBodyLimits {
+    fn from_env() -> Self {
+        Self {
+            max_entries: response_body_entry_limit(),
+            max_bytes: response_body_byte_limit(),
+            max_total_bytes: response_body_total_byte_limit(),
+        }
+    }
+}
+
 /// One navigation's request log, copied out so the caller can keep using
 /// the page (response bodies, the URL) while it formats the log.
 pub struct NavigationRecord {
@@ -206,7 +226,6 @@ impl Page {
     }
 
     fn push_network_event(&mut self, ev: NetworkEvent) {
-        const MAX_NETWORK_EVENTS: usize = 10_000;
         self.network_events.push(ev);
         if self.network_events.len() > MAX_NETWORK_EVENTS {
             let excess = self.network_events.len() - MAX_NETWORK_EVENTS;
@@ -539,10 +558,27 @@ impl Page {
         body: &[u8],
         content_type: Option<&str>,
     ) {
-        let max_entries = response_body_entry_limit();
-        let max_bytes = response_body_byte_limit();
-        let max_total_bytes = response_body_total_byte_limit();
-        if max_entries == 0 || max_bytes == 0 || max_total_bytes == 0 || body.len() > max_bytes {
+        self.store_response_body_with_limits(
+            request_id,
+            body,
+            content_type,
+            ResponseBodyLimits::from_env(),
+        );
+    }
+
+    fn store_response_body_with_limits(
+        &mut self,
+        request_id: String,
+        body: &[u8],
+        content_type: Option<&str>,
+        limits: ResponseBodyLimits,
+    ) {
+        if limits.max_entries == 0
+            || limits.max_bytes == 0
+            || limits.max_total_bytes == 0
+            || body.len() > limits.max_bytes
+            || body.len() > limits.max_total_bytes
+        {
             return;
         }
         let stored = match diting_net::decode_devtools_body(body, content_type) {
@@ -550,13 +586,21 @@ impl Page {
                 body: text,
                 base64_encoded: false,
             },
-            None => StoredResponseBody {
-                body: BASE64.encode(body),
-                base64_encoded: true,
-            },
+            None => {
+                // Base64 expands binary payloads by ~4/3; skip before allocating
+                // if the encoded body would breach single-entry or total limits.
+                let encoded_len = body.len().div_ceil(3).saturating_mul(4);
+                if encoded_len > limits.max_bytes || encoded_len > limits.max_total_bytes {
+                    return;
+                }
+                StoredResponseBody {
+                    body: BASE64.encode(body),
+                    base64_encoded: true,
+                }
+            }
         };
         let stored_len = stored.body.len();
-        if stored_len > max_total_bytes {
+        if stored_len > limits.max_bytes || stored_len > limits.max_total_bytes {
             return;
         }
         if let Some(prev) = self.response_bodies.insert(request_id.clone(), stored) {
@@ -565,6 +609,10 @@ impl Page {
         }
         self.response_body_bytes = self.response_body_bytes.saturating_add(stored_len);
         self.response_body_order.push_back(request_id);
+        self.evict_response_bodies(limits.max_entries, limits.max_total_bytes);
+    }
+
+    fn evict_response_bodies(&mut self, max_entries: usize, max_total_bytes: usize) {
         while self.response_body_order.len() > max_entries
             || self.response_body_bytes > max_total_bytes
         {
@@ -627,14 +675,37 @@ impl Page {
     /// requestId (Chrome's `requestId === loaderId` convention). Without this
     /// alias, `Network.getResponseBody(loaderId)` misses (upstream #340).
     pub fn alias_response_body(&mut self, from_id: &str, to_id: &str) {
-        if from_id == to_id || self.response_bodies.contains_key(to_id) {
+        self.alias_response_body_with_limits(
+            from_id,
+            to_id,
+            response_body_entry_limit(),
+            response_body_total_byte_limit(),
+        );
+    }
+
+    fn alias_response_body_with_limits(
+        &mut self,
+        from_id: &str,
+        to_id: &str,
+        max_entries: usize,
+        max_total_bytes: usize,
+    ) {
+        if from_id == to_id
+            || self.response_bodies.contains_key(to_id)
+            || max_entries == 0
+            || max_total_bytes == 0
+        {
             return;
         }
         if let Some(body) = self.response_bodies.get(from_id).cloned() {
             let added = body.body.len();
+            if added > max_total_bytes {
+                return;
+            }
             self.response_bodies.insert(to_id.to_string(), body);
             self.response_body_bytes = self.response_body_bytes.saturating_add(added);
             self.response_body_order.push_back(to_id.to_string());
+            self.evict_response_bodies(max_entries, max_total_bytes);
         }
     }
 
@@ -1295,5 +1366,60 @@ mod round59_tests {
             "escaped text missing: {html}"
         );
         assert_eq!(page.evaluate("typeof window.__xss"), "undefined");
+    }
+
+    #[test]
+    fn network_events_cap_and_binary_response_body_budget() {
+        let mut page = super::super::tests::test_page();
+        let empty = std::collections::HashMap::new();
+        for i in 0..(super::MAX_NETWORK_EVENTS + 64) {
+            page.record_network_event(
+                &format!("https://example.test/r/{i}"),
+                "GET",
+                "Fetch",
+                200,
+                &empty,
+                &empty,
+                0,
+            );
+        }
+        assert_eq!(page.network_events.len(), super::MAX_NETWORK_EVENTS);
+        assert_eq!(
+            page.network_events.last().unwrap().url,
+            format!("https://example.test/r/{}", super::MAX_NETWORK_EVENTS + 63)
+        );
+
+        let limits = super::ResponseBodyLimits {
+            max_entries: 16,
+            max_bytes: 100,
+            max_total_bytes: 120,
+        };
+
+        // 80 binary bytes encode to 108 base64 bytes -> rejected when max_bytes is 100.
+        page.store_response_body_with_limits(
+            "bin-too-big".to_string(),
+            &[0xFF; 80],
+            Some("application/octet-stream"),
+            limits,
+        );
+        assert!(page.get_response_body("bin-too-big").is_none());
+
+        // 60 binary bytes encode to 80 base64 bytes -> stored.
+        page.store_response_body_with_limits(
+            "bin-ok".to_string(),
+            &[0xAB; 60],
+            Some("application/octet-stream"),
+            limits,
+        );
+        assert!(page.get_response_body("bin-ok").is_some());
+
+        // Aliasing under a 120-byte total cap evicts oldest rather than breaching the cap.
+        page.alias_response_body_with_limits("bin-ok", "bin-alias", 16, 120);
+        assert!(page.get_response_body("bin-alias").is_some());
+        assert!(
+            page.response_body_bytes <= 120,
+            "response_body_bytes {} exceeded cap 120",
+            page.response_body_bytes
+        );
     }
 }

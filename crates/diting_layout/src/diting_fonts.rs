@@ -24,8 +24,8 @@ use std::sync::Arc;
 use crate::text::FontBook;
 use crate::FaceBytes;
 
-const REGULAR: &[u8] = include_bytes!("diting_fonts/diting-cjk-regular.ttf");
-const BOLD: &[u8] = include_bytes!("diting_fonts/diting-cjk-bold.ttf");
+static REGULAR: &[u8] = include_bytes!("diting_fonts/diting-cjk-regular.ttf");
+static BOLD: &[u8] = include_bytes!("diting_fonts/diting-cjk-bold.ttf");
 
 /// Directory font supply (obscura#992 absorption): `--font-dir <PATH>` or
 /// `DITING_FONT_DIR` appends every .ttf/.otf/.ttc in a directory as
@@ -59,7 +59,7 @@ fn font_dir() -> Option<std::path::PathBuf> {
 /// Every loadable font file in `dir`, sorted by path so the same directory
 /// always yields the same face order — and therefore the same book
 /// fingerprint, which is the raster cache's identity.
-fn faces_in_dir(dir: &std::path::Path) -> Vec<Vec<u8>> {
+fn faces_in_dir(dir: &std::path::Path) -> Vec<FaceBytes> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -78,14 +78,18 @@ fn faces_in_dir(dir: &std::path::Path) -> Vec<Vec<u8>> {
     paths.sort();
     paths
         .into_iter()
-        .filter_map(|p| std::fs::read(p).ok())
+        .filter_map(|p| {
+            // Prefer read-only mmap so untouched pages stay off anonymous heap;
+            // fall back to heap read when mapping is unsupported.
+            FaceBytes::map_file(&p).or_else(|| std::fs::read(&p).ok().map(FaceBytes::Owned))
+        })
         .collect()
 }
 
 /// The monospace face (mono batch) — see the module docs. Single-weight:
 /// bold mono runs shape the same face, and CJK in a mono run falls through
 /// to the pair above per-character.
-const MONO: &[u8] = include_bytes!("diting_fonts/diting-mono-regular.ttf");
+static MONO: &[u8] = include_bytes!("diting_fonts/diting-mono-regular.ttf");
 
 pub(crate) fn bundled_regular_bytes() -> &'static [u8] {
     REGULAR
@@ -116,14 +120,17 @@ pub fn font_book() -> Arc<FontBook> {
 
 /// The production construction, parameterized over the dir faces so the
 /// font-dir tests can drive it without touching process-global state.
-fn build_book(dir_faces: Vec<Vec<u8>>) -> Arc<FontBook> {
-    let book = FontBook::from_pairs(REGULAR.to_vec(), BOLD.to_vec())
-        .expect("bundled CJK fonts parse (regenerate via scripts/make_font_bundle.py)")
-        .with_mono(MONO.to_vec());
+fn build_book(dir_faces: Vec<FaceBytes>) -> Arc<FontBook> {
+    let book = FontBook::from_pairs(
+        FaceBytes::from_static(REGULAR),
+        FaceBytes::from_static(BOLD),
+    )
+    .expect("bundled CJK fonts parse (regenerate via scripts/make_font_bundle.py)")
+    .with_mono(FaceBytes::from_static(MONO));
     // Tail order is the cascade order: dir faces (user intent), then the
     // host's script faces (#51), then emoji — the emoji strike carries no
     // text glyphs, so it must lose every race it shouldn't win.
-    let mut fallbacks: Vec<FaceBytes> = dir_faces.into_iter().map(FaceBytes::from).collect();
+    let mut fallbacks = dir_faces;
     fallbacks.extend(platform_script_fonts());
     if let Some(emoji) = platform_emoji_font() {
         fallbacks.push(emoji);
@@ -481,7 +488,11 @@ mod tests {
 
         let faces = faces_in_dir(dir.path());
         assert_eq!(faces.len(), 2, "only loadable font files join");
-        assert_eq!(faces[0], fixture, "sorted by path: a.ttf first");
+        assert_eq!(
+            &*faces[0],
+            fixture.as_slice(),
+            "sorted by path: a.ttf first"
+        );
 
         let with_dir = build_book(faces);
         assert!(with_dir.has_fallbacks(), "dir faces joined as fallbacks");
@@ -576,5 +587,26 @@ mod tests {
                 None => eprintln!("skipping {script}: no host face"),
             }
         }
+    }
+
+    #[test]
+    fn bundled_font_book_is_zero_copy_static() {
+        use crate::text::PdfFace;
+        let book = font_book();
+        assert!(
+            std::ptr::eq(
+                book.pdf_face_bytes(PdfFace::Regular).as_ptr(),
+                REGULAR.as_ptr()
+            ),
+            "REGULAR must point directly to static bytes without heap copy"
+        );
+        assert!(
+            std::ptr::eq(book.pdf_face_bytes(PdfFace::Bold).as_ptr(), BOLD.as_ptr()),
+            "BOLD must point directly to static bytes without heap copy"
+        );
+        assert!(
+            std::ptr::eq(book.pdf_face_bytes(PdfFace::Mono).as_ptr(), MONO.as_ptr()),
+            "MONO must point directly to static bytes without heap copy"
+        );
     }
 }

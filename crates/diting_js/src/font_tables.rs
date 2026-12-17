@@ -10,7 +10,6 @@
 //! old per-realm heap cost and the repository/binary no longer embed raw JSON.
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -18,7 +17,7 @@ mod data {
     include!(concat!(env!("OUT_DIR"), "/font_data.rs"));
 }
 
-const BLOCK_CACHE_CAPACITY: usize = 64;
+const BLOCK_CACHE_CAPACITY: usize = 12;
 
 #[derive(Debug, Deserialize)]
 struct IndexFile {
@@ -45,6 +44,7 @@ struct EntryMeta {
     n: usize,
 }
 
+#[cfg(test)]
 fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -67,12 +67,10 @@ fn index() -> &'static IndexFile {
             data::FONT_DATA.len(),
             "font blob/index size mismatch"
         );
-        let digest = Sha256::digest(data::FONT_DATA);
-        assert_eq!(
-            hex(&digest),
-            ix.data_sha256,
-            "font blob/index sha256 mismatch"
-        );
+        // Full SHA-256 verification lives in the unit test suite: digesting
+        // `data::FONT_DATA` at runtime faults the entire 5.5 MiB zstd blob
+        // into RSS on the very first single-block lookup.
+        assert_eq!(ix.data_sha256.len(), 64);
         assert_eq!(ix.semantic_sha256.len(), 64);
         ix
     })
@@ -107,6 +105,9 @@ fn decoded_block(block_index: usize) -> Option<Arc<Vec<u8>>> {
     let decoded = Arc::new(decoded);
 
     if let Ok(mut cache) = cache().lock() {
+        if let Some(existing) = cache.blocks.get(&block_index) {
+            return Some(Arc::clone(existing));
+        }
         while cache.blocks.len() >= BLOCK_CACHE_CAPACITY {
             let Some(old) = cache.order.pop_front() else {
                 break;
@@ -136,7 +137,8 @@ pub(crate) fn lookup(table: &str, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{index, lookup};
+    use super::{cache, data, decoded_block, hex, index, lookup, BLOCK_CACHE_CAPACITY};
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn serves_entries_and_misses() {
@@ -158,5 +160,31 @@ mod tests {
             .values()
             .flat_map(|t| t.values())
             .all(|e| e.b < ix.blocks.len()));
+    }
+
+    #[test]
+    fn v2_blob_matches_index_sha256() {
+        let ix = index();
+        let digest = Sha256::digest(data::FONT_DATA);
+        assert_eq!(
+            hex(&digest),
+            ix.data_sha256,
+            "font blob/index sha256 mismatch"
+        );
+    }
+
+    #[test]
+    fn block_cache_evicts_at_capacity() {
+        let ix = index();
+        let probes = ix.blocks.len().min(BLOCK_CACHE_CAPACITY + 4);
+        assert!(probes > BLOCK_CACHE_CAPACITY);
+        for b in 0..probes {
+            assert!(decoded_block(b).is_some(), "block {b} decodes");
+        }
+        let cached = cache().lock().unwrap().blocks.len();
+        assert!(
+            cached <= BLOCK_CACHE_CAPACITY,
+            "block cache must stay within {BLOCK_CACHE_CAPACITY} blocks, got {cached}"
+        );
     }
 }

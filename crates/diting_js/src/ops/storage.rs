@@ -64,25 +64,54 @@ pub(super) fn op_fetch_record_failure(
     });
 }
 
+#[cfg(feature = "screenshot")]
+const IMAGE_TABLE_CAP: usize = 64;
+#[cfg(feature = "screenshot")]
+const IMAGE_TABLE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 /// Insert a fetched image body into [`JsState::image_bytes`] (FIFO eviction
-/// at the entry cap) and drop `layout_cache`: placeholder boxes and real
-/// intrinsic sizes can reflow differently, so memoized geometry from the
-/// pre-fetch run must not survive the insert.
+/// at the entry-count and total-byte caps) and drop `layout_cache`:
+/// placeholder boxes and real intrinsic sizes can reflow differently, so
+/// memoized geometry from the pre-fetch run must not survive the insert.
 #[cfg(feature = "screenshot")]
 pub fn store_image_bytes(gs: &mut JsState, url: String, bytes: Vec<u8>) {
-    const IMAGE_TABLE_CAP: usize = 64;
-    let mut map = gs.image_bytes.borrow_mut();
-    if map.contains_key(&url) {
+    store_image_bytes_with_limits(gs, url, bytes, IMAGE_TABLE_CAP, IMAGE_TABLE_MAX_BYTES);
+}
+
+#[cfg(feature = "screenshot")]
+fn store_image_bytes_with_limits(
+    gs: &mut JsState,
+    url: String,
+    bytes: Vec<u8>,
+    max_entries: usize,
+    max_total_bytes: usize,
+) {
+    let new_bytes = bytes.len();
+    if max_entries == 0 || max_total_bytes == 0 || new_bytes > max_total_bytes {
         return;
     }
-    if map.len() >= IMAGE_TABLE_CAP {
-        if let Some(oldest) = gs.image_order.borrow_mut().pop_front() {
-            map.remove(&oldest);
+    {
+        let mut map = gs.image_bytes.borrow_mut();
+        if map.contains_key(&url) {
+            return;
         }
+        let mut order = gs.image_order.borrow_mut();
+        let mut total_bytes: usize = map
+            .values()
+            .map(|v| v.len())
+            .fold(0usize, usize::saturating_add);
+        while map.len() >= max_entries || total_bytes.saturating_add(new_bytes) > max_total_bytes {
+            let Some(oldest) = order.pop_front() else {
+                map.clear();
+                break;
+            };
+            if let Some(removed) = map.remove(&oldest) {
+                total_bytes = total_bytes.saturating_sub(removed.len());
+            }
+        }
+        map.insert(url.clone(), std::sync::Arc::new(bytes));
+        order.push_back(url);
     }
-    map.insert(url.clone(), std::sync::Arc::new(bytes));
-    drop(map);
-    gs.image_order.borrow_mut().push_back(url);
     gs.drop_layout();
 }
 
@@ -178,9 +207,195 @@ pub(super) fn op_set_cookie_for(
 // each other. sessionStorage deliberately stays memory-only — per-tab
 // lifetime is the spec'd behavior. Both locks recover from poison (#336):
 // they are process-wide, and the guarded sections are single insert/get calls.
-pub(super) static LOCAL_STORAGE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// Global cap on distinct origins retained in-memory per process-wide storage
+/// table (`LOCAL_STORAGE` / `IDB_STORAGE`), with LRU eviction keeping active
+/// origins resident while bounding multi-origin memory growth.
+const MAX_STORAGE_ORIGINS: usize = 64;
+/// Global total-byte cap across all in-memory origins per table (64 MiB),
+/// still allowing any single active origin up to `MAX_ORIGIN_STORAGE_BYTES`.
+const MAX_TOTAL_STORAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Cap on `*_LOADED` disk-probe sets so visiting thousands of empty origins
+/// cannot accumulate unbounded origin strings in memory.
+const MAX_STORAGE_LOADED: usize = MAX_STORAGE_ORIGINS * 4;
+
+struct StorageBucket {
+    entries: HashMap<String, String>,
+    bytes: usize,
+    last_used: u64,
+}
+
+type EvictedOrigins = Vec<(String, HashMap<String, String>)>;
+
+pub(super) struct OriginStorageCache {
+    buckets: HashMap<String, StorageBucket>,
+    total_bytes: usize,
+    tick: u64,
+    max_origins: usize,
+    max_total_bytes: usize,
+}
+
+impl OriginStorageCache {
+    fn new() -> Self {
+        Self::with_limits(MAX_STORAGE_ORIGINS, MAX_TOTAL_STORAGE_BYTES)
+    }
+
+    fn with_limits(max_origins: usize, max_total_bytes: usize) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+            max_origins,
+            max_total_bytes,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get_touch(&mut self, key: &str) -> Option<&HashMap<String, String>> {
+        let tick = self.next_tick();
+        let bucket = self.buckets.get_mut(key)?;
+        bucket.last_used = tick;
+        Some(&bucket.entries)
+    }
+
+    fn get(&self, key: &str) -> Option<&HashMap<String, String>> {
+        self.buckets.get(key).map(|b| &b.entries)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.buckets.contains_key(key)
+    }
+
+    fn evict_lru_except(&mut self, protected: &str) -> EvictedOrigins {
+        let mut evicted = Vec::new();
+        while self.buckets.len() > self.max_origins || self.total_bytes > self.max_total_bytes {
+            let victim = self
+                .buckets
+                .iter()
+                .filter(|(k, _)| k.as_str() != protected)
+                .min_by_key(|(k, b)| (b.last_used, k.as_str()))
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(removed) = self.buckets.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                evicted.push((victim_key, removed.entries));
+            }
+        }
+        evicted
+    }
+
+    fn insert_loaded(&mut self, key: String, entries: HashMap<String, String>) -> EvictedOrigins {
+        let tick = self.next_tick();
+        let bytes = bucket_bytes(&entries);
+        if let Some(prev) = self.buckets.insert(
+            key.clone(),
+            StorageBucket {
+                entries,
+                bytes,
+                last_used: tick,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.evict_lru_except(&key)
+    }
+
+    fn merge_loaded(
+        &mut self,
+        key: String,
+        entries: HashMap<String, String>,
+        overwrite_existing: bool,
+    ) -> EvictedOrigins {
+        let tick = self.next_tick();
+        let bucket = self
+            .buckets
+            .entry(key.clone())
+            .or_insert_with(|| StorageBucket {
+                entries: HashMap::new(),
+                bytes: 0,
+                last_used: tick,
+            });
+        let old_bytes = bucket.bytes;
+        for (k, v) in entries {
+            if overwrite_existing {
+                bucket.entries.insert(k, v);
+            } else {
+                bucket.entries.entry(k).or_insert(v);
+            }
+        }
+        bucket.bytes = bucket_bytes(&bucket.entries);
+        bucket.last_used = tick;
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(bucket.bytes);
+        self.evict_lru_except(&key)
+    }
+
+    fn apply_write(&mut self, key: &str, write: &serde_json::Value) -> (bool, EvictedOrigins) {
+        let tick = self.next_tick();
+        if let Some(bucket) = self.buckets.get_mut(key) {
+            if !apply_storage_write(&mut bucket.entries, write) {
+                return (false, Vec::new());
+            }
+            let old_bytes = bucket.bytes;
+            bucket.bytes = bucket_bytes(&bucket.entries);
+            bucket.last_used = tick;
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(bucket.bytes);
+            let evicted = self.evict_lru_except(key);
+            return (true, evicted);
+        }
+        let mut fresh = HashMap::new();
+        if !apply_storage_write(&mut fresh, write) {
+            return (false, Vec::new());
+        }
+        let bytes = bucket_bytes(&fresh);
+        self.buckets.insert(
+            key.to_string(),
+            StorageBucket {
+                entries: fresh,
+                bytes,
+                last_used: tick,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        let evicted = self.evict_lru_except(key);
+        (true, evicted)
+    }
+
+    fn retain_keys<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.buckets.retain(|k, b| {
+            if keep(k) {
+                true
+            } else {
+                self.total_bytes = self.total_bytes.saturating_sub(b.bytes);
+                false
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.total_bytes = 0;
+        self.tick = 0;
+    }
+}
+
+pub(super) static LOCAL_STORAGE: std::sync::LazyLock<std::sync::Mutex<OriginStorageCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(OriginStorageCache::new()));
 static LOCAL_STORAGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn bump_local_storage_epoch() -> u64 {
@@ -188,9 +403,8 @@ fn bump_local_storage_epoch() -> u64 {
 }
 pub(super) static LOCAL_STORAGE_LOADED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
-pub(super) static IDB_STORAGE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, HashMap<String, String>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+pub(super) static IDB_STORAGE: std::sync::LazyLock<std::sync::Mutex<OriginStorageCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(OriginStorageCache::new()));
 pub(super) static IDB_STORAGE_LOADED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
@@ -313,66 +527,156 @@ fn read_bounded_storage_file(path: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-pub(super) fn storage_load_locked(origin: &str) {
-    let mut loaded = LOCAL_STORAGE_LOADED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if !loaded.insert(origin.to_string()) {
+fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_from_loaded: bool) {
+    if evicted.is_empty() {
         return;
     }
-    let Some(path) = storage_file(origin) else {
-        return;
-    };
-    let Some(raw) = read_bounded_storage_file(&path) else {
-        return;
-    };
-    let Ok(mut entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
-        return;
-    };
-    let mut migrated_idb = HashMap::new();
-    entries.retain(|k, v| {
-        if let Some(db_name) = k.strip_prefix(LEGACY_IDB_PREFIX) {
-            migrated_idb.insert(db_name.to_string(), v.clone());
-            false
-        } else {
-            true
+    if drop_from_loaded {
+        let mut loaded = LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (k, _) in &evicted {
+            loaded.remove(k);
         }
-    });
-    LOCAL_STORAGE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(origin.to_string(), entries);
-    if !migrated_idb.is_empty() {
-        let mut idb_map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-        let bucket = idb_map.entry(origin.to_string()).or_default();
-        for (db_name, meta) in migrated_idb {
-            bucket.entry(db_name).or_insert(meta);
+    }
+    let mut to_write = Vec::new();
+    {
+        let mut dirty = STORAGE_DIRTY
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (k, entries) in evicted {
+            if let Some(path) = dirty.remove(&k) {
+                to_write.push((path, entries));
+            }
+        }
+    }
+    if !to_write.is_empty() {
+        let _io = STORAGE_FLUSH_IO
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (path, entries) in to_write {
+            let payload = serde_json::to_string(&entries).unwrap_or_else(|_| "{}".to_string());
+            write_storage_file(&path, &payload);
         }
     }
 }
 
+fn finalize_evicted_idb(evicted: Vec<(String, HashMap<String, String>)>, drop_from_loaded: bool) {
+    if evicted.is_empty() {
+        return;
+    }
+    if drop_from_loaded {
+        let mut loaded = IDB_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (k, _) in &evicted {
+            loaded.remove(k);
+        }
+    }
+    let mut to_write = Vec::new();
+    {
+        let mut dirty = IDB_DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
+        for (k, entries) in evicted {
+            if let Some(path) = dirty.remove(&k) {
+                to_write.push((path, entries));
+            }
+        }
+    }
+    if !to_write.is_empty() {
+        let _io = STORAGE_FLUSH_IO
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (path, entries) in to_write {
+            let payload = serde_json::to_string(&entries).unwrap_or_else(|_| "{}".to_string());
+            write_storage_file(&path, &payload);
+        }
+    }
+}
+
+pub(super) fn storage_load_locked(origin: &str) {
+    let (evicted_local, evicted_idb) = {
+        let mut loaded = LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if loaded.len() >= MAX_STORAGE_LOADED && !loaded.contains(origin) {
+            let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            loaded.retain(|k| map.contains_key(k));
+        }
+        if !loaded.insert(origin.to_string()) {
+            return;
+        }
+        let Some(path) = storage_file(origin) else {
+            return;
+        };
+        let Some(raw) = read_bounded_storage_file(&path) else {
+            return;
+        };
+        let Ok(mut entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+            return;
+        };
+        let mut migrated_idb = HashMap::new();
+        entries.retain(|k, v| {
+            if let Some(db_name) = k.strip_prefix(LEGACY_IDB_PREFIX) {
+                migrated_idb.insert(db_name.to_string(), v.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let evicted_local = LOCAL_STORAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert_loaded(origin.to_string(), entries);
+        for (k, _) in &evicted_local {
+            loaded.remove(k);
+        }
+        let evicted_idb = if !migrated_idb.is_empty() {
+            IDB_STORAGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .merge_loaded(origin.to_string(), migrated_idb, false)
+        } else {
+            Vec::new()
+        };
+        (evicted_local, evicted_idb)
+    };
+    finalize_evicted_local(evicted_local, false);
+    finalize_evicted_idb(evicted_idb, true);
+}
+
 fn idb_load_locked(origin: &str) {
     storage_load_locked(origin);
-    let mut loaded = IDB_STORAGE_LOADED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if !loaded.insert(origin.to_string()) {
-        return;
-    }
-    let Some(path) = idb_storage_file(origin) else {
-        return;
+    let evicted_idb = {
+        let mut loaded = IDB_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if loaded.len() >= MAX_STORAGE_LOADED && !loaded.contains(origin) {
+            let map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            loaded.retain(|k| map.contains_key(k));
+        }
+        if !loaded.insert(origin.to_string()) {
+            return;
+        }
+        let Some(path) = idb_storage_file(origin) else {
+            return;
+        };
+        let Some(raw) = read_bounded_storage_file(&path) else {
+            return;
+        };
+        let Ok(entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+            return;
+        };
+        let evicted = IDB_STORAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .merge_loaded(origin.to_string(), entries, true);
+        for (k, _) in &evicted {
+            loaded.remove(k);
+        }
+        evicted
     };
-    let Some(raw) = read_bounded_storage_file(&path) else {
-        return;
-    };
-    let Ok(entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
-        return;
-    };
-    let mut idb_map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-    let bucket = idb_map.entry(origin.to_string()).or_default();
-    for (k, v) in entries {
-        bucket.insert(k, v);
-    }
+    finalize_evicted_idb(evicted_idb, false);
 }
 
 #[diting_op]
@@ -398,8 +702,8 @@ pub(super) fn op_storage_read(state: &OpState, #[string] origin: &str) -> String
             origin.to_string()
         }
     };
-    let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-    let entries = map.get(&key);
+    let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    let entries = map.get_touch(&key);
     serde_json::to_string(&entries.unwrap_or(&HashMap::new())).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -458,20 +762,7 @@ fn apply_storage_write(entries: &mut HashMap<String, String>, write: &serde_json
     }
 }
 
-const MAX_STORAGE_BUCKETS: usize = 1024;
 const MAX_STORAGE_WRITE_JSON_BYTES: usize = MAX_ORIGIN_STORAGE_BYTES * 2;
-
-fn apply_storage_write_locked(
-    map: &mut HashMap<String, HashMap<String, String>>,
-    key: &str,
-    write: &serde_json::Value,
-) -> bool {
-    if !map.contains_key(key) && map.len() >= MAX_STORAGE_BUCKETS {
-        return false;
-    }
-    let entries = map.entry(key.to_string()).or_default();
-    apply_storage_write(entries, write)
-}
 
 #[diting_op]
 pub(super) fn op_storage_write(
@@ -508,13 +799,15 @@ pub(super) fn op_storage_write(
     } else {
         storage_file(origin)
     };
-    let next_epoch = {
+    let (next_epoch, evicted) = {
         let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-        if !apply_storage_write_locked(&mut map, &key, &write) {
+        let (ok, evicted) = map.apply_write(&key, &write);
+        if !ok {
             return 0.0;
         }
-        bump_local_storage_epoch()
+        (bump_local_storage_epoch(), evicted)
     };
+    finalize_evicted_local(evicted, true);
     // Disk is the flusher's job: a setItem storm used to serialize the whole
     // origin and tmp+rename it on THIS thread, under the process-wide map
     // lock, once per call. Marked after the mutation so the next flush pass
@@ -543,8 +836,8 @@ pub(super) fn op_idb_read(state: &OpState, #[string] origin: &str) -> String {
             origin.to_string()
         }
     };
-    let map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-    let entries = map.get(&key);
+    let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    let entries = map.get_touch(&key);
     serde_json::to_string(&entries.unwrap_or(&HashMap::new())).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -577,12 +870,15 @@ pub(super) fn op_idb_write(state: &OpState, #[string] origin: &str, #[string] js
     } else {
         idb_storage_file(origin)
     };
-    {
+    let evicted = {
         let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-        if !apply_storage_write_locked(&mut map, &key, &write) {
+        let (ok, evicted) = map.apply_write(&key, &write);
+        if !ok {
             return;
         }
-    }
+        evicted
+    };
+    finalize_evicted_idb(evicted, true);
     if let Some(path) = storage_path {
         mark_idb_dirty(&key, path);
     }
@@ -760,12 +1056,12 @@ pub fn clear_storage_partition(prefix: &str) {
     LOCAL_STORAGE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .retain(|k, _| !k.starts_with(prefix));
+        .retain_keys(|k| !k.starts_with(prefix));
     bump_local_storage_epoch();
     IDB_STORAGE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .retain(|k, _| !k.starts_with(prefix));
+        .retain_keys(|k| !k.starts_with(prefix));
 }
 
 #[cfg(test)]
@@ -933,5 +1229,145 @@ mod tests {
             "https://tenant-a.vercel.app/page",
             "https://victim.example^0https://vercel.app"
         ));
+    }
+
+    #[test]
+    fn origin_storage_cache_caps_origins_with_lru_and_protects_active_origin() {
+        use super::{OriginStorageCache, MAX_ORIGIN_STORAGE_BYTES, MAX_STORAGE_ORIGINS};
+
+        let mut cache = OriginStorageCache::with_limits(4, 1024 * 1024);
+        for i in 0..4 {
+            let origin = format!("https://o{i}.example");
+            let (ok, evicted) = cache.apply_write(
+                &origin,
+                &json!({"__diting_op": "set", "key": "k", "value": format!("v{i}")}),
+            );
+            assert!(ok);
+            assert!(evicted.is_empty());
+        }
+        // Touch o0 so it stays hotter than o1.
+        assert_eq!(
+            cache.get_touch("https://o0.example").unwrap().get("k"),
+            Some(&"v0".to_string())
+        );
+        // Writing a 5th origin must evict o1 (LRU), preserving o0 (recently read) and o4 (active write).
+        let (ok, evicted) = cache.apply_write(
+            "https://o4.example",
+            &json!({"__diting_op": "set", "key": "k", "value": "v4"}),
+        );
+        assert!(ok);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, "https://o1.example");
+        assert!(cache.contains_key("https://o0.example"));
+        assert!(!cache.contains_key("https://o1.example"));
+        assert!(cache.contains_key("https://o4.example"));
+        assert_eq!(cache.buckets.len(), 4);
+
+        // Failed oversized write must not insert or evict existing origins.
+        let huge = "x".repeat(MAX_ORIGIN_STORAGE_BYTES + 1);
+        let (ok, evicted) = cache.apply_write(
+            "https://o5.example",
+            &json!({"__diting_op": "set", "key": "k", "value": huge}),
+        );
+        assert!(!ok);
+        assert!(evicted.is_empty());
+        assert_eq!(cache.buckets.len(), 4);
+
+        // Default cache caps total distinct origins at MAX_STORAGE_ORIGINS (64).
+        let mut default_cache = OriginStorageCache::new();
+        for i in 0..(MAX_STORAGE_ORIGINS + 16) {
+            let origin = format!("https://site-{i}.example");
+            let (ok, _) = default_cache.apply_write(
+                &origin,
+                &json!({"__diting_op": "set", "key": "k", "value": "v"}),
+            );
+            assert!(ok);
+            assert!(default_cache.buckets.len() <= MAX_STORAGE_ORIGINS);
+            assert!(default_cache.contains_key(&origin));
+        }
+        assert_eq!(default_cache.buckets.len(), MAX_STORAGE_ORIGINS);
+
+        // Total-byte cap evicts LRU origins while never evicting the active write origin.
+        let mut byte_cache = OriginStorageCache::with_limits(64, 100);
+        let (ok, _) = byte_cache.apply_write(
+            "https://a.example",
+            &json!({"__diting_op": "set", "key": "k", "value": "a".repeat(60)}),
+        );
+        assert!(ok);
+        let (ok, evicted) = byte_cache.apply_write(
+            "https://b.example",
+            &json!({"__diting_op": "set", "key": "k", "value": "b".repeat(60)}),
+        );
+        assert!(ok);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, "https://a.example");
+        assert!(byte_cache.contains_key("https://b.example"));
+        assert!(byte_cache.total_bytes <= 100);
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn store_image_bytes_enforces_total_byte_and_entry_caps() {
+        use super::{store_image_bytes_with_limits, JsState};
+
+        let mut gs = JsState::new();
+        let cap_bytes = 1024 * 1024;
+        for i in 0..4 {
+            store_image_bytes_with_limits(
+                &mut gs,
+                format!("https://cdn.example/img{i}.png"),
+                vec![i as u8; 400 * 1024],
+                64,
+                cap_bytes,
+            );
+            let total: usize = gs.image_bytes.borrow().values().map(|v| v.len()).sum();
+            assert!(
+                total <= cap_bytes,
+                "image_bytes total {total} exceeded cap {cap_bytes}"
+            );
+        }
+        {
+            let map = gs.image_bytes.borrow();
+            assert!(!map.contains_key("https://cdn.example/img0.png"));
+            assert!(!map.contains_key("https://cdn.example/img1.png"));
+            assert!(map.contains_key("https://cdn.example/img2.png"));
+            assert!(map.contains_key("https://cdn.example/img3.png"));
+        }
+
+        // Single image > total byte cap is skipped without evicting live images.
+        store_image_bytes_with_limits(
+            &mut gs,
+            "https://cdn.example/giant.png".to_string(),
+            vec![0xFF; cap_bytes + 1],
+            64,
+            cap_bytes,
+        );
+        {
+            let map = gs.image_bytes.borrow();
+            assert!(!map.contains_key("https://cdn.example/giant.png"));
+            assert!(map.contains_key("https://cdn.example/img2.png"));
+            assert!(map.contains_key("https://cdn.example/img3.png"));
+        }
+
+        // Entry-count cap still evicts FIFO for small images.
+        let mut gs_small = JsState::new();
+        for i in 0..5 {
+            store_image_bytes_with_limits(
+                &mut gs_small,
+                format!("https://cdn.example/s{i}.png"),
+                vec![1u8; 64],
+                3,
+                cap_bytes,
+            );
+        }
+        assert_eq!(gs_small.image_bytes.borrow().len(), 3);
+        assert!(!gs_small
+            .image_bytes
+            .borrow()
+            .contains_key("https://cdn.example/s0.png"));
+        assert!(gs_small
+            .image_bytes
+            .borrow()
+            .contains_key("https://cdn.example/s4.png"));
     }
 }

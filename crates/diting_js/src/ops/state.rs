@@ -809,10 +809,21 @@ impl JsState {
     pub fn release_layout_quiet(&self) {
         *self.layout_cache.borrow_mut() = None;
         self.last_layout_solve_at.set(None);
+        self.layout_burst_borrowed.set(false);
         *self.geometry_cache.borrow_mut() = None;
         *self.style_cache.borrow_mut() = None;
         *self.iframe_layout_cache.borrow_mut() = None;
         *self.sticky_shift_cache.borrow_mut() = None;
+        *self.sheet_parse_cache.borrow_mut() = None;
+        {
+            let mut shadow_cache = self.shadow_sheet_parse_cache.borrow_mut();
+            shadow_cache.clear();
+            shadow_cache.shrink_to_fit();
+        }
+        *self.xpath_snapshot_cache.borrow_mut() = None;
+        if let Some(dom) = self.dom.as_ref() {
+            dom.clear_idle_caches();
+        }
     }
 
     pub fn new() -> Self {

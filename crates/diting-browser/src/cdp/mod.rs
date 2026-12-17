@@ -110,6 +110,7 @@ static SCRIPT_IDS: AtomicU64 = AtomicU64::new(1);
 /// The bridge's shared state — one per `routes()` mount, not per
 /// process: two servers in one process (tests, embedders) get two hubs.
 type SharedHub = std::sync::Arc<tokio::sync::Mutex<Hub>>;
+type SeedGate = Option<std::sync::Arc<tokio::sync::OnceCell<()>>>;
 
 #[cfg(test)]
 pub(crate) fn routes() -> Router {
@@ -125,14 +126,12 @@ fn routes_inner(seed_initial: bool) -> Router {
     if let Ok(mut guard) = hub.try_lock() {
         guard.self_ref = Some(std::sync::Arc::downgrade(&hub));
     }
-    if seed_initial {
-        tokio::spawn(target::seed_initial_page(hub.clone()));
-    }
+    let seed: SeedGate = seed_initial.then(|| std::sync::Arc::new(tokio::sync::OnceCell::new()));
     Router::new()
         .route("/json/version", get(version))
         .route("/json/version/", get(version))
-        .route("/json/list", get(discovery::list))
-        .route("/json", get(discovery::list))
+        .route("/json/list", get(list_with_seed))
+        .route("/json", get(list_with_seed))
         .route("/json/protocol", get(discovery::protocol))
         .route(
             "/json/new",
@@ -147,6 +146,7 @@ fn routes_inner(seed_initial: bool) -> Router {
         .route("/devtools/browser/:id", get(browser_ws))
         .route("/devtools/page/:id", get(page_ws))
         .with_state(hub)
+        .layer(axum::Extension(seed))
 }
 
 fn product() -> String {
@@ -211,8 +211,18 @@ const MAX_CDP_CLIENTS: usize = 256;
 const MAX_CDP_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CDP_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+async fn list_with_seed(
+    State(hub): State<SharedHub>,
+    axum::Extension(seed): axum::Extension<SeedGate>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    target::ensure_initial_page(&hub, seed.as_deref()).await;
+    discovery::list(State(hub), headers).await
+}
+
 async fn browser_ws(
     State(hub): State<SharedHub>,
+    axum::Extension(seed): axum::Extension<SeedGate>,
     ws: WebSocketUpgrade,
     Path(id): Path<String>,
 ) -> Response {
@@ -222,6 +232,7 @@ async fn browser_ws(
     if hub.lock().await.clients.len() >= MAX_CDP_CLIENTS {
         return (StatusCode::SERVICE_UNAVAILABLE, "too many CDP clients").into_response();
     }
+    target::ensure_initial_page(&hub, seed.as_deref()).await;
     ws.max_message_size(MAX_CDP_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_CDP_WS_FRAME_BYTES)
         .on_upgrade(move |socket| async move {

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::fetch_ops::fetch_ops_preload::header_present;
 
 const MAX_CACHE_ENTRIES: usize = 256;
-const MAX_CACHE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CACHE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct HttpCacheEntry {
@@ -579,4 +579,74 @@ pub(crate) fn parse_http_date_unix(raw: &str) -> Option<i64> {
     }
     let days = days_from_civil(year, month, day);
     Some(days * 86_400 + i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(sec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_http_cache_enforces_4mib_total_byte_cap() {
+        let mut cache = HttpCache::new();
+        let mut resp_headers = HashMap::new();
+        resp_headers.insert("cache-control".to_string(), "max-age=600".to_string());
+        let req_headers = HashMap::new();
+        let payload = vec![b'x'; 1_500_000];
+
+        for i in 0..4 {
+            let url = format!("https://app.example.test/asset-{i}.js");
+            cache.store(
+                "https://app.example.test",
+                &url,
+                "GET",
+                "default",
+                200,
+                "OK",
+                &resp_headers,
+                &req_headers,
+                &payload,
+                payload.len(),
+                "",
+                true,
+                "h2",
+            );
+            assert!(
+                cache.total_bytes <= MAX_CACHE_TOTAL_BYTES,
+                "JS HttpCache exceeded 4 MiB cap: {}",
+                cache.total_bytes
+            );
+        }
+        assert_eq!(MAX_CACHE_TOTAL_BYTES, 4 * 1024 * 1024);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(matches!(
+            cache.lookup(
+                "https://app.example.test",
+                "https://app.example.test/asset-3.js",
+                "GET",
+                "default",
+                &req_headers,
+                false,
+            ),
+            CacheLookup::Hit(_)
+        ));
+
+        // Single entry > MAX_CACHE_ENTRY_BYTES (2 MiB) is skipped without evicting live entries.
+        let oversized = vec![b'z'; MAX_CACHE_ENTRY_BYTES + 1];
+        cache.store(
+            "https://app.example.test",
+            "https://app.example.test/huge.bin",
+            "GET",
+            "default",
+            200,
+            "OK",
+            &resp_headers,
+            &req_headers,
+            &oversized,
+            oversized.len(),
+            "",
+            true,
+            "h2",
+        );
+        assert_eq!(cache.entries.len(), 2);
+    }
 }

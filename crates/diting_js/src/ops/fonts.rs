@@ -6,7 +6,7 @@
 //! into `diting_layout::web_fonts::with_web_fonts` during layout solves.
 
 #[cfg(feature = "screenshot")]
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(feature = "screenshot")]
 use std::sync::Arc;
 
@@ -47,6 +47,10 @@ pub(crate) struct WebFontRegistry {
     #[cfg(feature = "screenshot")]
     data_url_cache: HashMap<String, Option<Arc<Vec<u8>>>>,
     #[cfg(feature = "screenshot")]
+    data_url_order: VecDeque<String>,
+    #[cfg(feature = "screenshot")]
+    data_url_bytes: usize,
+    #[cfg(feature = "screenshot")]
     per_doc: HashMap<u32, Vec<SyncedFace>>,
 }
 
@@ -55,9 +59,11 @@ const MAX_FONT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(feature = "screenshot")]
 const MAX_DECODED_FONTS: usize = 256;
 #[cfg(feature = "screenshot")]
-const MAX_DECODED_FONT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECODED_FONT_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(feature = "screenshot")]
-const MAX_DATA_URL_CACHE: usize = 128;
+const MAX_DATA_URL_CACHE: usize = 32;
+#[cfg(feature = "screenshot")]
+const MAX_DATA_URL_CACHE_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(feature = "screenshot")]
 const MAX_SYNCED_FACES_PER_DOC: usize = 512;
 #[cfg(feature = "screenshot")]
@@ -69,7 +75,42 @@ impl WebFontRegistry {
     }
 
     #[cfg(feature = "screenshot")]
-    fn decoded_total_bytes(&self) -> usize {
+    fn cache_data_url(&mut self, key: String, val: Option<Arc<Vec<u8>>>) {
+        let entry_bytes = key
+            .len()
+            .saturating_add(val.as_ref().map(|b| b.len()).unwrap_or(0));
+        if entry_bytes > MAX_DATA_URL_CACHE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.data_url_cache.remove(&key) {
+            let prev_bytes = key
+                .len()
+                .saturating_add(prev.as_ref().map(|b| b.len()).unwrap_or(0));
+            self.data_url_bytes = self.data_url_bytes.saturating_sub(prev_bytes);
+            if let Some(pos) = self.data_url_order.iter().position(|k| k == &key) {
+                self.data_url_order.remove(pos);
+            }
+        }
+        while self.data_url_cache.len() >= MAX_DATA_URL_CACHE
+            || self.data_url_bytes.saturating_add(entry_bytes) > MAX_DATA_URL_CACHE_BYTES
+        {
+            let Some(oldest) = self.data_url_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.data_url_cache.remove(&oldest) {
+                let removed_bytes = oldest
+                    .len()
+                    .saturating_add(removed.as_ref().map(|b| b.len()).unwrap_or(0));
+                self.data_url_bytes = self.data_url_bytes.saturating_sub(removed_bytes);
+            }
+        }
+        self.data_url_bytes = self.data_url_bytes.saturating_add(entry_bytes);
+        self.data_url_order.push_back(key.clone());
+        self.data_url_cache.insert(key, val);
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn decoded_total_bytes(&self) -> usize {
         self.decoded
             .values()
             .filter_map(|v| v.as_ref())
@@ -531,15 +572,13 @@ pub(crate) fn active_faces_for_layout(
                         }
                     } else if let Some(dec) = decode_data_url_font(&val) {
                         let b = dec.sfnt_bytes();
-                        if reg.data_url_cache.len() < MAX_DATA_URL_CACHE
-                            && val.len() <= 2 * 1024 * 1024
-                        {
-                            reg.data_url_cache.insert(val, b.clone());
+                        if val.len() <= 2 * 1024 * 1024 {
+                            reg.cache_data_url(val, b.clone());
                         }
                         found_data = Some(b);
                         break;
-                    } else if reg.data_url_cache.len() < MAX_DATA_URL_CACHE && val.len() <= 4096 {
-                        reg.data_url_cache.insert(val, None);
+                    } else if val.len() <= 4096 {
+                        reg.cache_data_url(val, None);
                     }
                 }
             }
@@ -624,5 +663,47 @@ pub(crate) fn handle_font_dom_cmd(
             Some(collect_css_font_face_rules_json(gs, dom, doc_nid))
         }
         _ => None,
+    }
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_url_cache_enforces_entry_and_byte_caps() {
+        let mut reg = WebFontRegistry::new();
+        // Entry cap: 32 entries max with FIFO eviction.
+        for i in 0..(MAX_DATA_URL_CACHE + 10) {
+            reg.cache_data_url(
+                format!("data:font/ttf;base64,k{i}"),
+                Some(Arc::new(vec![0u8; 64])),
+            );
+        }
+        assert_eq!(reg.data_url_cache.len(), MAX_DATA_URL_CACHE);
+        assert_eq!(reg.data_url_order.len(), MAX_DATA_URL_CACHE);
+        assert!(
+            !reg.data_url_cache.contains_key("data:font/ttf;base64,k0"),
+            "oldest entry must be evicted"
+        );
+
+        // Byte cap: 8 MiB total across keys + decoded SFNT payloads.
+        let mut reg = WebFontRegistry::new();
+        let big = Arc::new(vec![1u8; 3 * 1024 * 1024]);
+        for i in 0..5 {
+            reg.cache_data_url(
+                format!("data:font/ttf;base64,big{i}"),
+                Some(Arc::clone(&big)),
+            );
+        }
+        assert!(
+            reg.data_url_bytes <= MAX_DATA_URL_CACHE_BYTES,
+            "byte cap must hold: {} <= {}",
+            reg.data_url_bytes,
+            MAX_DATA_URL_CACHE_BYTES
+        );
+        assert_eq!(reg.data_url_cache.len(), 2);
+        assert!(reg.data_url_cache.contains_key("data:font/ttf;base64,big3"));
+        assert!(reg.data_url_cache.contains_key("data:font/ttf;base64,big4"));
     }
 }

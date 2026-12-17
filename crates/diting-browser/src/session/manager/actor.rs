@@ -34,6 +34,79 @@ use super::super::record::{inject_storage_js, RecordedAction};
 use super::super::snapshot::extract_snapshot;
 use super::super::state::{drain_console_publish, publish_network, NavFrameShared};
 
+/// Bounds on `SessionActor.recorder` so long-running sessions or repeated large
+/// `SetContent`/`Eval` payloads cannot pin unbounded heap memory.
+const MAX_RECORDER_ENTRIES: usize = 512;
+const MAX_RECORDER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RECORDED_SET_CONTENT_BYTES: usize = 64 * 1024;
+
+/// Evict the cached default-path viewport PNG after this many idle seconds
+/// without commands (well above `live.html`'s 5s/10s poll intervals so active
+/// viewers keep hitting the cache, while parked tabs reclaim the PNG).
+#[cfg(feature = "screenshot")]
+const BAND_FRAME_IDLE_EVICT_SECS: u64 = 30;
+
+fn truncate_recorded_html(html: String) -> String {
+    if html.len() <= MAX_RECORDED_SET_CONTENT_BYTES {
+        return html;
+    }
+    let mut cut = MAX_RECORDED_SET_CONTENT_BYTES;
+    while cut > 0 && !html.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}<!-- truncated ({} bytes total) -->",
+        &html[..cut],
+        html.len()
+    )
+}
+
+fn recorded_action_bytes(action: &RecordedAction) -> usize {
+    match action {
+        RecordedAction::Create { .. } => 0,
+        RecordedAction::Navigate { url, .. } => url.len(),
+        RecordedAction::SetContent { html, .. } => html.len(),
+        RecordedAction::Input { text, .. } => text.len(),
+        RecordedAction::Eval { script } => script.len(),
+        RecordedAction::SetFiles {
+            selector, names, ..
+        } => {
+            selector.as_ref().map_or(0, String::len) + names.iter().map(String::len).sum::<usize>()
+        }
+        RecordedAction::Scroll { direction, .. } => direction.len(),
+        RecordedAction::Click { .. }
+        | RecordedAction::ClickXY { .. }
+        | RecordedAction::Drag { .. }
+        | RecordedAction::Viewport { .. } => 64,
+    }
+}
+
+fn trim_recorder(recorder: &mut Vec<RecordedAction>) {
+    // Keep entry 0 (RecordedAction::Create): replay/export needs it to rebuild
+    // the session.
+    if recorder.len() > MAX_RECORDER_ENTRIES {
+        let drop_n = recorder.len() - MAX_RECORDER_ENTRIES;
+        recorder.drain(1..1 + drop_n);
+    }
+    let mut total_bytes: usize = recorder.iter().skip(1).map(recorded_action_bytes).sum();
+    if total_bytes > MAX_RECORDER_BYTES {
+        let mut drop_n = 0usize;
+        for action in recorder.iter().skip(1) {
+            if total_bytes <= MAX_RECORDER_BYTES {
+                break;
+            }
+            total_bytes = total_bytes.saturating_sub(recorded_action_bytes(action));
+            drop_n += 1;
+        }
+        if drop_n > 0 {
+            recorder.drain(1..1 + drop_n);
+        }
+    }
+    if recorder.capacity() > MAX_RECORDER_ENTRIES * 2 {
+        recorder.shrink_to(MAX_RECORDER_ENTRIES);
+    }
+}
+
 /// Drain `pending` web-storage into the current page, origin-gated
 /// (issue #141). A blob carrying an `"origin"` key (record- or
 /// snapshot-sourced — captured storage always knows where it came from)
@@ -350,12 +423,7 @@ pub(super) fn session_thread(
                         );
                         break;
                     }
-                    if actor.recorder.len() > 2000 {
-                        // Keep entry 0 (RecordedAction::Create): replay/export
-                        // needs it to rebuild the session.
-                        let drop_n = actor.recorder.len() - 2000;
-                        actor.recorder.drain(1..1 + drop_n);
-                    }
+                    trim_recorder(&mut actor.recorder);
                     let cmd = if let Some(replay) = actor.pending_replay.pop_front() {
                         replay
                     } else {
@@ -429,9 +497,17 @@ pub(super) fn session_thread(
                                     if diting::env_knobs::realm_shrink() {
                                         actor.page.shrink_js_heap();
                                     }
+                                    crate::release_mem::release_to_os();
                                     shrunk_this_idle = true;
                                     last_v8_active_ns = actor.page.inner.v8_active_ns();
                                 }
+                            }
+                            #[cfg(feature = "screenshot")]
+                            if actor.page.band_frame_cache.is_some()
+                                && last_command_at.elapsed().as_secs() >= BAND_FRAME_IDLE_EVICT_SECS
+                            {
+                                actor.page.band_frame_cache = None;
+                                crate::release_mem::release_to_os();
                             }
                             if background_after > 0 {
                                 let idle = last_command_at.elapsed().as_secs();
@@ -468,7 +544,20 @@ pub(super) fn session_thread(
                         SessionCommand::Navigate { url, reply } => actor.on_navigate(url, reply, &mut cmd_rx).await,
                         SessionCommand::InitialNavigation { reply } => actor.on_initial_navigation(reply).await,
                         SessionCommand::NavigateCdp { url, park, reply } => actor.on_navigate_cdp(url, park, reply, &mut cmd_rx).await,
-                        SessionCommand::NavigateHistoryCdp { index, reply } => actor.on_navigate_history_cdp(index, reply).await,
+                        SessionCommand::NavigateHistoryCdp { index, reply } => {
+                            let realm_before = actor.page.inner.realm_epoch;
+                            let had_js = actor.page.inner.has_js();
+                            actor.on_navigate_history_cdp(index, reply).await;
+                            if actor.page.inner.realm_epoch != realm_before
+                                || (had_js && !actor.page.inner.has_js())
+                            {
+                                #[cfg(feature = "screenshot")]
+                                {
+                                    actor.page.band_frame_cache = None;
+                                }
+                                crate::release_mem::release_to_os();
+                            }
+                        }
                         SessionCommand::NavigationHistory { reply } => actor.on_navigation_history(reply),
                         SessionCommand::SetPreload { scripts, reply } => actor.on_set_preload(scripts, reply).await,
                         SessionCommand::SetNetWatch { rules, reply } => {
@@ -823,6 +912,10 @@ impl SessionActor {
                 nav_shared.end();
                 match nav_result {
                     Ok(()) => {
+                        #[cfg(feature = "screenshot")]
+                        {
+                            page.band_frame_cache = None;
+                        }
                         let final_url = page.url();
                         let title = page
                             .evaluate_with_timeout(
@@ -919,6 +1012,7 @@ impl SessionActor {
         // nothing walked the network, so the page
         // budget doesn't spend here.
         use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let html_bytes = html.len();
         let url = format!("data:text/html;base64,{}", STANDARD.encode(html.as_bytes()));
         let user = page.inner.user_preload_scripts().to_vec();
         page.inner.set_preload_scripts(user);
@@ -928,8 +1022,14 @@ impl SessionActor {
         // navigation, so publish + flag around it too.
         #[cfg(feature = "screenshot")]
         nav_shared.begin(page.url(), page.band_frame_cache.clone());
-        let result = match page.goto(&url).await {
+        let nav_res = page.goto(&url).await;
+        drop(url);
+        let result = match nav_res {
             Ok(()) => {
+                #[cfg(feature = "screenshot")]
+                {
+                    page.band_frame_cache = None;
+                }
                 let title = page
                     .evaluate_with_timeout("document.title", std::time::Duration::from_secs(5))
                     .as_str()
@@ -938,7 +1038,7 @@ impl SessionActor {
                 element_map.clear();
                 *last_nav_error = None;
                 Ok(serde_json::json!({
-                    "bytes": html.len(),
+                    "bytes": html_bytes,
                     "title": title,
                 }))
             }
@@ -950,11 +1050,16 @@ impl SessionActor {
         };
         // #195: same stand-down as the Navigate arm.
         nav_shared.end();
+        let set_ok = result.is_ok();
         recorder.push(RecordedAction::SetContent {
-            ok: result.is_ok(),
-            html,
+            ok: set_ok,
+            html: truncate_recorded_html(html),
         });
+        trim_recorder(recorder);
         let _ = reply.send(result);
+        if set_ok {
+            crate::release_mem::release_to_os();
+        }
     }
 
     async fn on_state(&mut self, reply: oneshot::Sender<Result<String, String>>) {
@@ -1265,5 +1370,64 @@ impl SessionActor {
             mobile,
         });
         let _ = reply.send(Ok(val));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_entry() -> RecordedAction {
+        RecordedAction::Create {
+            url: Some("about:blank".to_string()),
+            use_proxy: false,
+            cookies: Vec::new(),
+            storage: None,
+            account: None,
+        }
+    }
+
+    #[test]
+    fn trim_recorder_enforces_entry_and_byte_caps_while_keeping_create() {
+        let mut rec = vec![create_entry()];
+        for i in 0..(MAX_RECORDER_ENTRIES + 20) {
+            rec.push(RecordedAction::Click { index: i, ok: true });
+        }
+        trim_recorder(&mut rec);
+        assert_eq!(rec.len(), MAX_RECORDER_ENTRIES);
+        assert!(matches!(rec[0], RecordedAction::Create { .. }));
+        assert!(matches!(
+            rec.last(),
+            Some(RecordedAction::Click { index, .. }) if *index == MAX_RECORDER_ENTRIES + 19
+        ));
+
+        let mut big = vec![create_entry()];
+        let chunk = "x".repeat(MAX_RECORDED_SET_CONTENT_BYTES);
+        for _ in 0..50 {
+            big.push(RecordedAction::SetContent {
+                html: chunk.clone(),
+                ok: true,
+            });
+        }
+        trim_recorder(&mut big);
+        assert!(matches!(big[0], RecordedAction::Create { .. }));
+        let total: usize = big.iter().skip(1).map(recorded_action_bytes).sum();
+        assert!(
+            total <= MAX_RECORDER_BYTES,
+            "recorder payload bytes {total} exceeded cap {MAX_RECORDER_BYTES}"
+        );
+        assert!(big.len() > 1, "must retain recent entries within budget");
+    }
+
+    #[test]
+    fn truncate_recorded_html_preserves_small_and_caps_huge_utf8_safely() {
+        let small = "<html><body>hello</body></html>".to_string();
+        assert_eq!(truncate_recorded_html(small.clone()), small);
+
+        // 3-byte UTF-8 characters so truncation tests char-boundary safety.
+        let huge = "中".repeat(MAX_RECORDED_SET_CONTENT_BYTES);
+        let trimmed = truncate_recorded_html(huge);
+        assert!(trimmed.contains("<!-- truncated ("));
+        assert!(trimmed.len() <= MAX_RECORDED_SET_CONTENT_BYTES + 64);
     }
 }

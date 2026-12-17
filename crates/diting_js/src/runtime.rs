@@ -155,6 +155,10 @@ pub struct JsRuntime {
     /// `set_http_client` can hand it the context client (the Rc also lives
     /// inside the Vm's module map, which gives nothing back).
     module_loader: Rc<DitingModuleLoader>,
+    /// Last native (off-V8-heap) byte estimate reported to V8 via
+    /// `adjust_external_memory`, so [`Self::sync_external_memory`] reports
+    /// exact signed deltas without underflowing V8's external-memory counter.
+    external_memory_bytes: std::cell::Cell<u64>,
 }
 
 /// #332 leak-degrade: terminate and bounded-join Dedicated Worker threads up to
@@ -212,6 +216,15 @@ pub(crate) fn v8_flags_before_first_isolate() {
         if mb > 0 {
             v8::V8::set_flags_from_string(&format!("--max-old-space-size={mb}"));
         }
+        let initial_mb = env_knobs::js_initial_old_space_mb();
+        if initial_mb > 0 {
+            v8::V8::set_flags_from_string(&format!("--initial-old-space-size={initial_mb}"));
+        }
+        let maglev_count = env_knobs::js_maglev_invocation_count();
+        if maglev_count > 0 {
+            v8::V8::set_flags_from_string(&format!("--invocation-count-for-maglev={maglev_count}"));
+        }
+        v8::V8::set_flags_from_string("--memory-reducer");
     });
     static V8_EXTRA_FLAG: std::sync::Once = std::sync::Once::new();
     V8_EXTRA_FLAG.call_once(|| {
@@ -226,6 +239,69 @@ impl JsRuntime {
     /// #276 idle shrink: full-GC the realm (delegates to Vm::shrink_heap).
     pub fn shrink_heap(&mut self) {
         self.runtime.shrink_heap();
+    }
+
+    /// Report a signed external-memory delta (in bytes) directly to this realm's
+    /// V8 isolate (`v8::Isolate::adjust_amount_of_external_allocated_memory`).
+    pub fn adjust_external_memory(&mut self, delta: i64) -> i64 {
+        self.runtime.adjust_external_memory(delta)
+    }
+
+    /// Estimate native (off-V8-heap) bytes currently retained by `JsState`:
+    /// live DOM nodes, retained network response bodies, external stylesheet
+    /// text, and (under `screenshot`) fetched image buffers + canvas bitmaps.
+    fn estimate_external_bytes(&self) -> u64 {
+        const BYTES_PER_DOM_NODE: u64 = 256;
+        let Ok(st) = self.state.try_borrow() else {
+            return self.external_memory_bytes.get();
+        };
+        let mut total: u64 = 0;
+        if let Some(dom) = st.dom.as_ref() {
+            total = total.saturating_add((dom.len() as u64).saturating_mul(BYTES_PER_DOM_NODE));
+        }
+        total = total.saturating_add(st.network_response_body_bytes as u64);
+        if let Ok(sheets) = st.ext_sheets.try_borrow() {
+            for (k, v) in sheets.iter() {
+                total = total
+                    .saturating_add(k.len() as u64)
+                    .saturating_add(v.len() as u64);
+            }
+        }
+        #[cfg(feature = "screenshot")]
+        {
+            if let Ok(images) = st.image_bytes.try_borrow() {
+                for (k, v) in images.iter() {
+                    total = total
+                        .saturating_add(k.len() as u64)
+                        .saturating_add(v.len() as u64);
+                }
+            }
+            if let Ok(canvases) = st.canvas_images.try_borrow() {
+                for img in canvases.values() {
+                    total = total.saturating_add(img.rgba.len() as u64);
+                }
+            }
+            if let Ok(fonts) = st.web_fonts.try_borrow() {
+                total = total.saturating_add(fonts.decoded_total_bytes() as u64);
+            }
+        }
+        total
+    }
+
+    /// Reconcile native memory held in `JsState` (DOM, network response bodies,
+    /// stylesheets, images, canvas bitmaps) with V8's external-memory counter so
+    /// V8's GC accounts for off-heap pressure when scheduling major collections.
+    pub fn sync_external_memory(&mut self) {
+        // Clamp well below V8's 32 GiB `external_memory_max_reasonable_size`
+        // CHECK so a single delta can never abort the isolate.
+        const MAX_TRACKED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+        let current = self.estimate_external_bytes().min(MAX_TRACKED_BYTES);
+        let prev = self.external_memory_bytes.get();
+        let delta = current as i64 - prev as i64;
+        if delta != 0 {
+            self.external_memory_bytes.set(current);
+            self.runtime.adjust_external_memory(delta);
+        }
     }
 
     pub fn new() -> Self {
@@ -418,6 +494,7 @@ impl JsRuntime {
             watchdog_wedge: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             module_evaluations: HashMap::new(),
             module_loader,
+            external_memory_bytes: std::cell::Cell::new(0),
         }
     }
 
@@ -493,6 +570,8 @@ impl JsRuntime {
         .await;
         if let Err(e) = &result {
             tracing::warn!("event loop error (op results may be lost): {}", e);
+        } else {
+            self.sync_external_memory();
         }
         result.map_err(|e| format!("Event loop error: {}", e))
     }

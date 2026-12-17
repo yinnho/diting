@@ -7,7 +7,7 @@ use super::{HttpClient, ResourceType, Response};
 
 const MAX_ENTRIES: usize = 256;
 const MAX_VARIANTS_PER_URL: usize = 4;
-const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TTL_SECS: u64 = 86_400;
 const MAX_VARY_HEADERS: usize = 16;
@@ -272,7 +272,11 @@ impl HttpCache {
         }
 
         if self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
-            || self.total_bytes.load(Ordering::Relaxed) + entry_bytes > MAX_TOTAL_BYTES
+            || self
+                .total_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(entry_bytes)
+                > MAX_TOTAL_BYTES
         {
             let now = Instant::now();
             map.retain(|_, variants| {
@@ -287,7 +291,11 @@ impl HttpCache {
                 !variants.is_empty()
             });
             if self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
-                || self.total_bytes.load(Ordering::Relaxed) + entry_bytes > MAX_TOTAL_BYTES
+                || self
+                    .total_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(entry_bytes)
+                    > MAX_TOTAL_BYTES
             {
                 map.clear();
                 self.total_bytes.store(0, Ordering::Relaxed);
@@ -1237,6 +1245,30 @@ mod tests {
         assert!(matches!(
             cache.lookup(u, Some(&req_alice)),
             CacheLookup::Miss
+        ));
+    }
+
+    #[test]
+    fn http_cache_enforces_8mib_default_total_byte_cap() {
+        let cache = HttpCache::new();
+        let payload = vec![b'a'; 1_900_000];
+        for i in 0..6 {
+            let url = format!("https://cdn.example.com/chunk-{i}.js");
+            cache.maybe_store_with_req(
+                &url,
+                None,
+                &make_resp(&url, &[("cache-control", "max-age=600")], &payload),
+            );
+            assert!(
+                cache.total_bytes.load(Ordering::Relaxed) <= MAX_TOTAL_BYTES,
+                "cache exceeded 8 MiB cap: {}",
+                cache.total_bytes.load(Ordering::Relaxed)
+            );
+        }
+        assert_eq!(MAX_TOTAL_BYTES, 8 * 1024 * 1024);
+        assert!(matches!(
+            cache.lookup("https://cdn.example.com/chunk-5.js", None),
+            CacheLookup::Fresh(_)
         ));
     }
 }

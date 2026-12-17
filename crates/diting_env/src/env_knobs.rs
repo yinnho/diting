@@ -241,6 +241,39 @@ pub fn js_heap_mb() -> usize {
         .unwrap_or(3_072)
 }
 
+/// Initial per-isolate V8 old-space size (MB), applied process-wide via
+/// `--initial-old-space-size` before the first isolate (`DITING_JS_INITIAL_HEAP_MB`).
+/// Keeps V8's initial old-space floor tight while [`js_heap_mb`] preserves full
+/// burst headroom for heavy commerce SPAs. `0` disables the flag (capped at 4096).
+pub fn js_initial_old_space_mb() -> usize {
+    parse_usize_knob_with(
+        std::env::var("DITING_JS_INITIAL_HEAP_MB").ok().as_deref(),
+        4_096,
+        32,
+    )
+}
+
+/// Invocation threshold before V8's Maglev mid-tier JIT compiles a function,
+/// applied process-wide via `--invocation-count-for-maglev` before the first
+/// isolate (`DITING_JS_MAGLEV_INVOCATION_COUNT`). Raising it above V8's desktop
+/// default (400) avoids compiling cold/one-shot page-boot scripts into JIT code
+/// space. `0` keeps V8's built-in default (capped at 100_000).
+pub fn js_maglev_invocation_count() -> usize {
+    parse_usize_knob_with(
+        std::env::var("DITING_JS_MAGLEV_INVOCATION_COUNT")
+            .ok()
+            .as_deref(),
+        100_000,
+        2_000,
+    )
+}
+
+fn parse_usize_knob_with(raw: Option<&str>, max: usize, default: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n <= max)
+        .unwrap_or(default)
+}
+
 /// Extra V8 flags applied process-wide before the first isolate, verbatim
 /// (`--prof --logfile=/tmp/x.log`). The built-ins above cover the tuned
 /// knobs; this is the escape hatch for engine forensics — #225's wedge
@@ -365,7 +398,7 @@ pub fn network_body_total_byte_limit() -> usize {
     std::env::var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(16 * 1024 * 1024)
+        .unwrap_or(8 * 1024 * 1024)
 }
 
 /// Default on-disk home for credential-bearing state (the shared cookie
@@ -594,6 +627,70 @@ mod tests {
                 ))
             );
             assert_eq!(super::resolve_proxy_with(unset, || false), None);
+        }
+    }
+
+    #[test]
+    fn js_v8_tuning_knobs_parse_defaults_caps_and_disable() {
+        static V8_KNOBS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+        impl EnvRestore {
+            fn take(name: &'static str) -> Self {
+                let prev = std::env::var_os(name);
+                std::env::remove_var(name);
+                Self(name, prev)
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        let _guard = V8_KNOBS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _r1 = EnvRestore::take("DITING_JS_INITIAL_HEAP_MB");
+        let _r2 = EnvRestore::take("DITING_JS_MAGLEV_INVOCATION_COUNT");
+
+        // Defaults when unset.
+        assert_eq!(super::js_initial_old_space_mb(), 32);
+        assert_eq!(super::js_maglev_invocation_count(), 2_000);
+
+        // 0 explicitly disables / keeps V8 default.
+        std::env::set_var("DITING_JS_INITIAL_HEAP_MB", "0");
+        std::env::set_var("DITING_JS_MAGLEV_INVOCATION_COUNT", "0");
+        assert_eq!(super::js_initial_old_space_mb(), 0);
+        assert_eq!(super::js_maglev_invocation_count(), 0);
+
+        // Valid values (including whitespace and boundary caps).
+        std::env::set_var("DITING_JS_INITIAL_HEAP_MB", " 64 ");
+        std::env::set_var("DITING_JS_MAGLEV_INVOCATION_COUNT", " 4000 ");
+        assert_eq!(super::js_initial_old_space_mb(), 64);
+        assert_eq!(super::js_maglev_invocation_count(), 4_000);
+
+        std::env::set_var("DITING_JS_INITIAL_HEAP_MB", "4096");
+        std::env::set_var("DITING_JS_MAGLEV_INVOCATION_COUNT", "100000");
+        assert_eq!(super::js_initial_old_space_mb(), 4_096);
+        assert_eq!(super::js_maglev_invocation_count(), 100_000);
+
+        // Over-cap or malformed values fall back to defaults.
+        for bad in ["4097", "-1", "abc", ""] {
+            std::env::set_var("DITING_JS_INITIAL_HEAP_MB", bad);
+            assert_eq!(
+                super::js_initial_old_space_mb(),
+                32,
+                "{bad:?} should fall back to default initial old-space MiB"
+            );
+        }
+        for bad in ["100001", "-5", "nope", "   "] {
+            std::env::set_var("DITING_JS_MAGLEV_INVOCATION_COUNT", bad);
+            assert_eq!(
+                super::js_maglev_invocation_count(),
+                2_000,
+                "{bad:?} should fall back to default Maglev invocation count"
+            );
         }
     }
 }
