@@ -91,7 +91,7 @@ pub use composed::{shadow_scoped_style_groups, shadow_scoped_style_roots, shadow
 #[cfg(test)]
 use container_units::bake_container_units;
 pub use layout_collect::{
-    body_overflow_propagates, effective_viewport_overflow, layout_collect,
+    body_overflow_propagates, effective_viewport_overflow, layout_collect, layout_collect_geometry,
     layout_collect_with_images,
 };
 pub use layout_solve::{

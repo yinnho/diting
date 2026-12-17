@@ -406,9 +406,19 @@ fn populate_unmodeled_var_props(
 
 #[cfg(feature = "screenshot")]
 fn parse_pseudo_and_vp(arg2: &str) -> (u8, Option<&str>) {
-    let (pseudo_raw, vp_override) = match arg2.split_once("|vp=") {
+    let (pseudo_kind, vp_override, _) = parse_pseudo_vp_and_mode(arg2);
+    (pseudo_kind, vp_override)
+}
+
+#[cfg(feature = "screenshot")]
+fn parse_pseudo_vp_and_mode(arg2: &str) -> (u8, Option<&str>, bool) {
+    let (rest, style_only) = match arg2.strip_suffix("|style_only") {
+        Some(r) => (r, true),
+        None => (arg2, false),
+    };
+    let (pseudo_raw, vp_override) = match rest.split_once("|vp=") {
         Some((p, vp)) => (p, Some(vp)),
-        None => (arg2, None),
+        None => (rest, None),
     };
     let pseudo_kind = match pseudo_raw.trim().to_ascii_lowercase().as_str() {
         "" => 0u8,
@@ -416,7 +426,7 @@ fn parse_pseudo_and_vp(arg2: &str) -> (u8, Option<&str>) {
         "::after" | ":after" => 2,
         _ => 3,
     };
-    (pseudo_kind, vp_override)
+    (pseudo_kind, vp_override, style_only)
 }
 
 #[cfg(feature = "screenshot")]
@@ -654,7 +664,7 @@ pub(super) fn computed_style_snapshot_json(
     nid: NodeId,
     arg2: &str,
 ) -> String {
-    let (pseudo_kind, vp_override) = parse_pseudo_and_vp(arg2);
+    let (pseudo_kind, vp_override, style_only) = parse_pseudo_vp_and_mode(arg2);
     let cssom_tag = dom
         .with_node(nid, |n| {
             n.as_element()
@@ -686,30 +696,93 @@ pub(super) fn computed_style_snapshot_json(
             style.map(|s| (s, cb, cb_block, origin_box, placed, sticky_port)),
         )
     } else {
-        ensure_layout_run_needed(gs, dom, epoch, Some(nid));
         let vp = gs.viewport;
-        let res = if gs.layout_policy.uses_real_layout() {
-            gs.layout_cache.borrow().as_ref().and_then(|(e, r)| {
-                if *e != epoch {
-                    return None;
-                }
-                let (rects, _, styles, _, local_geom, _, _) = r;
-                let style = styles.get(&nid).cloned();
-                let cb = cb_inline_for(dom, rects, styles, nid, 8);
-                let cb_block = cssom_value::content_block_for(dom, rects, styles, nid, 8);
-                let sticky_port = super::layout_run::sticky_scrollport(dom, rects, styles, nid, vp);
-                let origin_box = local_geom.get(&nid).map(|(b, _)| (b[2], b[3]));
-                let placed = match (
-                    local_geom.get(&nid).map(|(b, _)| *b),
-                    cssom_value::cb_pad_box(dom, rects, styles, nid, vp),
-                ) {
-                    (Some(border), Some(cb_box)) => {
-                        Some(cssom_value::PlacedBox { border, cb: cb_box })
+        let mut use_layout = !style_only;
+        if gs.layout_policy.uses_real_layout() {
+            let layout_fresh = gs
+                .layout_cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|(e, _)| *e == epoch)
+                && !gs.layout_burst_borrowed.get();
+            if style_only && !layout_fresh {
+                ensure_styles_needed(gs, dom, epoch, Some(nid));
+                // `@container` rules can alter non-layout properties (`color`,
+                // `display`, ...) for descendants of a `container-type != normal`
+                // ancestor. Upgrade to layout ONLY when the parsed stylesheet
+                // actually has `@container` rules and `nid` has a container ancestor.
+                let has_containers = gs
+                    .sheet_parse_cache
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(_, parsed)| !parsed.2.is_empty());
+                if has_containers {
+                    let inside_container = {
+                        let guard = gs.style_cache.borrow();
+                        guard.as_ref().is_some_and(|(e, styles)| {
+                            if *e != epoch {
+                                return false;
+                            }
+                            let mut cur = super::layout_run::flat_parent(dom, nid);
+                            while let Some(anc) = cur {
+                                if styles.get(&anc).is_some_and(|cs| {
+                                    cs.container_type != diting_css::ContainerType::Normal
+                                }) {
+                                    return true;
+                                }
+                                cur = super::layout_run::flat_parent(dom, anc);
+                            }
+                            false
+                        })
+                    };
+                    if inside_container {
+                        use_layout = true;
                     }
-                    _ => None,
-                };
-                style.map(|s| (s, cb, cb_block, origin_box, placed, sticky_port))
-            })
+                }
+            }
+            if layout_fresh || use_layout {
+                ensure_layout_run_needed(gs, dom, epoch, Some(nid));
+            }
+        } else {
+            ensure_styles_needed(gs, dom, epoch, Some(nid));
+        }
+        let res = if gs.layout_policy.uses_real_layout() {
+            gs.layout_cache
+                .borrow()
+                .as_ref()
+                .and_then(|(e, r)| {
+                    if *e != epoch {
+                        return None;
+                    }
+                    let (rects, _, styles, _, local_geom, _, _) = r;
+                    let style = styles.get(&nid).cloned();
+                    let cb = cb_inline_for(dom, rects, styles, nid, 8);
+                    let cb_block = cssom_value::content_block_for(dom, rects, styles, nid, 8);
+                    let sticky_port =
+                        super::layout_run::sticky_scrollport(dom, rects, styles, nid, vp);
+                    let origin_box = local_geom.get(&nid).map(|(b, _)| (b[2], b[3]));
+                    let placed = match (
+                        local_geom.get(&nid).map(|(b, _)| *b),
+                        cssom_value::cb_pad_box(dom, rects, styles, nid, vp),
+                    ) {
+                        (Some(border), Some(cb_box)) => {
+                            Some(cssom_value::PlacedBox { border, cb: cb_box })
+                        }
+                        _ => None,
+                    };
+                    style.map(|s| (s, cb, cb_block, origin_box, placed, sticky_port))
+                })
+                .or_else(|| {
+                    gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
+                        if *e != epoch {
+                            return None;
+                        }
+                        styles
+                            .get(&nid)
+                            .cloned()
+                            .map(|s| (s, None, None, None, None, vp))
+                    })
+                })
         } else {
             gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
                 if *e != epoch {
@@ -1147,5 +1220,99 @@ mod tests {
         let snap: serde_json::Value = serde_json::from_str(&snap_raw).unwrap();
         assert_eq!(snap["color"], "rgb(11, 22, 33)");
         assert_eq!(snap["background-attachment"], "local");
+    }
+
+    #[test]
+    fn style_only_get_computed_style_skips_layout_solve_and_upgrades_on_layout_prop() {
+        let html = r#"<!doctype html><html><head><style>
+            #wrap { width: 400px; }
+            #box {
+                display: block;
+                color: rgb(1, 2, 3);
+                padding-top: 10%;
+                width: 200px;
+                height: 100px;
+            }
+        </style></head><body style="margin:0"><div id="wrap"><div id="box">hi</div></div></body></html>"#;
+        let dom = diting_dom::parse_html(html);
+        let mut rt = JsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_url("http://example.com/test");
+
+        let non_layout = rt
+            .evaluate(
+                r#"(() => {
+                    const cs = getComputedStyle(document.getElementById('box'));
+                    return [cs.display, cs.color, cs.visibility, cs.position];
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            non_layout,
+            serde_json::json!(["block", "rgb(1, 2, 3)", "visible", "static"])
+        );
+        rt.with_state(|st| {
+            assert_eq!(
+                st.solves.get(),
+                0,
+                "non-layout getComputedStyle properties must not trigger Taffy layout solve"
+            );
+            assert!(st.layout_cache.borrow().is_none());
+            assert!(st.style_cache.borrow().is_some());
+        });
+
+        // Requesting layout-dependent properties in the same epoch upgrades cleanly.
+        let layout_props = rt
+            .evaluate(
+                r#"(() => {
+                    const cs = getComputedStyle(document.getElementById('box'));
+                    return [cs.paddingTop, cs.transformOrigin, cs.width];
+                })()"#,
+            )
+            .unwrap();
+        // content-box: border-box height is 100px + 40px padding-top = 140px -> transform-origin y = 70px.
+        assert_eq!(
+            layout_props,
+            serde_json::json!(["40px", "100px 70px", "200px"])
+        );
+        rt.with_state(|st| {
+            assert_eq!(st.solves.get(), 1);
+            assert!(
+                !st.layout_paint_ready.get(),
+                "layout upgrade from getComputedStyle stays geometry-only (no PaintItems)"
+            );
+        });
+    }
+
+    #[test]
+    fn style_only_get_computed_style_upgrades_for_container_query_descendant() {
+        let html = r#"<!doctype html><html><head><style>
+            #c { container-type: inline-size; width: 300px; }
+            #plain { color: rgb(4, 5, 6); }
+            @container (min-width: 200px) {
+                #inside { color: rgb(9, 8, 7); }
+            }
+        </style></head><body><div id="plain"></div><div id="c"><div id="inside"></div></div></body></html>"#;
+        let dom = diting_dom::parse_html(html);
+        let mut rt = JsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_url("http://example.com/test");
+
+        let plain_color = rt
+            .evaluate("getComputedStyle(document.getElementById('plain')).color")
+            .unwrap();
+        assert_eq!(plain_color, "rgb(4, 5, 6)");
+        rt.with_state(|st| {
+            assert_eq!(
+                st.solves.get(),
+                0,
+                "element outside container-type ancestor stays style-only"
+            );
+        });
+
+        let inside_color = rt
+            .evaluate("getComputedStyle(document.getElementById('inside')).color")
+            .unwrap();
+        assert_eq!(inside_color, "rgb(9, 8, 7)");
     }
 }

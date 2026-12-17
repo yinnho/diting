@@ -6,19 +6,30 @@
 use super::Page;
 
 impl Page {
+    /// Default quiet grace parked after `settle_until_idle` reports quiescence
+    /// with no in-flight fetches or pending async module/script/worker work.
+    /// Short enough that post-RPC idle layout release fires in ~200ms rather
+    /// than sleeping out a 1.5s drain budget, long enough that polling callers
+    /// never spin.
+    const DEFAULT_QUIET_IDLE_GRACE_MS: u64 = 120;
+
     /// One background event-loop slice for the idle session loop: pump the
-    /// JS event loop for up to `ms`; once the loop goes quiescent, park
-    /// until the slice deadline. A real browser's main thread never stops
-    /// between user actions - timers, fetch callbacks and promise chains
-    /// keep firing. Our sessions previously froze the loop between commands
-    /// (blocking `recv()`), which stalled collectors with their own
-    /// deadlines: WorkOS Radar's 5s worker-response window expired while
-    /// its 5s timer sat un-pumped (measured 31s frozen). Cancellation-safe
-    /// at slice boundaries - the caller drops this future via `select!`
-    /// when a command arrives, same as the `settle_until_idle` timeout path.
+    /// JS event loop for up to `ms`; once the loop goes quiescent with no
+    /// in-flight network/module work, park for at most the quiet grace
+    /// (`DEFAULT_QUIET_IDLE_GRACE_MS`, capped by `ms`). Cancellation-safe at
+    /// slice boundaries - the caller drops this future via `select!` when a
+    /// command arrives, same as the `settle_until_idle` timeout path.
     pub async fn pump_event_loop_slice(&mut self, ms: u64) {
+        self.pump_event_loop_slice_with_grace(ms, Self::DEFAULT_QUIET_IDLE_GRACE_MS)
+            .await;
+    }
+
+    /// Like [`Self::pump_event_loop_slice`], capping the post-quiescence park
+    /// to `quiet_grace_ms` (and returning `true` when the event loop settled
+    /// idle with no pending timers, ops, fetches, or async module/worker work).
+    pub async fn pump_event_loop_slice_with_grace(&mut self, ms: u64, quiet_grace_ms: u64) -> bool {
         if ms == 0 {
-            return;
+            return false;
         }
         let clamped_ms = ms.min(86_400_000);
         let now0 = tokio::time::Instant::now();
@@ -68,8 +79,7 @@ impl Page {
                 // quiescent inside it, so wall time is the honest measure.
                 let price = tokio::time::Duration::from_millis(ms).as_nanos() as u64;
                 self.probe_budget_ns = self.probe_budget_ns.saturating_sub(price);
-                self.pump_slice_unthrottled(deadline).await;
-                return;
+                return self.pump_slice_unthrottled(deadline, quiet_grace_ms).await;
             }
             // Fall through to the throttled burst below — a pending probe
             // stays armed so a later slice grants it once the budget fills.
@@ -127,7 +137,7 @@ impl Page {
                 }
             }
             tokio::time::sleep_until(deadline).await;
-            return;
+            return false;
         }
         if let Some(hot_until) = self.storm_hot_until {
             if hot_until > tokio::time::Instant::now() {
@@ -148,42 +158,71 @@ impl Page {
                     let _ = js.run_event_loop_bounded_throttled(work_ms).await;
                 }
                 tokio::time::sleep_until(deadline).await;
-                return;
+                return false;
             }
         }
-        self.pump_slice_unthrottled(deadline).await;
+        self.pump_slice_unthrottled(deadline, quiet_grace_ms).await
     }
 
     /// The unthrottled body of one pump slice: feed the JS event loop until
-    /// the deadline, parking early once the page goes quiescent. Shared by
-    /// the ordinary path and a granted #66 probe window — the probe caller
-    /// prices the slice out of the token bucket after it returns.
-    async fn pump_slice_unthrottled(&mut self, deadline: tokio::time::Instant) {
+    /// the deadline, returning early after a short quiet grace once the page
+    /// goes quiescent with no in-flight fetches or async loads.
+    async fn pump_slice_unthrottled(
+        &mut self,
+        deadline: tokio::time::Instant,
+        quiet_grace_ms: u64,
+    ) -> bool {
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return;
+                return false;
             }
             let remaining = (deadline - now).as_millis() as u64;
             if remaining == 0 {
                 // Sub-millisecond tail: `settle_until_idle(0)` would time out
                 // immediately without sleeping and spin until `deadline`.
                 tokio::time::sleep_until(deadline).await;
-                return;
+                return false;
             }
             let idle = self.settle_until_idle(remaining).await;
             if self.track_busy_window() {
                 // Frozen mid-slice: stop feeding the loop for this slice.
-                return;
+                return false;
             }
             if idle {
-                // Quiescent: park for the rest of the slice. The session
-                // command loop races this against command arrival, so a
-                // new command preempts the park immediately.
+                // Quiescent: when no fetches or async module/script/worker
+                // loads remain in flight, park only for `quiet_grace_ms`
+                // (capped at `deadline`) instead of sleeping out a full 1.5s
+                // drain budget.
+                if !self.has_pending_async_work() {
+                    let quiet_until = tokio::time::Instant::now()
+                        + tokio::time::Duration::from_millis(quiet_grace_ms);
+                    tokio::time::sleep_until(deadline.min(quiet_until)).await;
+                    return true;
+                }
                 tokio::time::sleep_until(deadline).await;
-                return;
+                return false;
             }
         }
+    }
+
+    /// Whether the live JS realm currently retains any memoized layout, style,
+    /// stylesheet-parse, or XPath caches that [`Self::release_layout`] reclaims.
+    #[cfg(feature = "screenshot")]
+    pub fn has_layout_caches(&self) -> bool {
+        self.js
+            .as_ref()
+            .is_some_and(|js| js.with_state(|st| st.has_layout_caches()))
+    }
+
+    /// Pure-Rust check for in-flight HTTP requests or async JS module/script/
+    /// worker loads (zero V8 evaluation).
+    pub fn has_pending_async_work(&self) -> bool {
+        self.http_client.active_requests() > 0
+            || self
+                .js
+                .as_ref()
+                .is_some_and(|js| js.has_pending_module_load())
     }
 
     /// #66 busy accounting for the idle pump: diff the runtime's cumulative
@@ -314,5 +353,57 @@ impl Page {
         if self.busy_frozen {
             self.busy_probe_pending = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pump_slice_returns_early_after_quiet_grace_when_quiescent() {
+        let mut page = super::super::tests::test_page();
+        page.navigate("about:blank").await.unwrap();
+
+        let t0 = Instant::now();
+        let quiescent = page.pump_event_loop_slice_with_grace(1500, 100).await;
+        let elapsed = t0.elapsed();
+        assert!(quiescent, "empty about:blank must report quiescence");
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "quiescent 1500ms slice must return after quiet grace instead of sleeping 1500ms (took {elapsed:?})"
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn page_has_layout_caches_tracks_population_release_and_rebound() {
+        let mut page = super::super::tests::test_page();
+        page.set_layout_policy(diting_js::LayoutPolicy::OnDemand);
+        page.navigate(
+            "data:text/html,%3Cdiv%20id%3Dx%20style%3D%22width%3A100px%22%3Ehi%3C%2Fdiv%3E",
+        )
+        .await
+        .unwrap();
+        page.release_layout();
+        assert!(!page.has_layout_caches());
+
+        let _ = page.evaluate("document.getElementById('x').getBoundingClientRect().width");
+        assert!(
+            page.has_layout_caches(),
+            "layout query must populate caches"
+        );
+
+        page.release_layout();
+        assert!(
+            !page.has_layout_caches(),
+            "release_layout must clear caches"
+        );
+
+        let _ = page.evaluate("getComputedStyle(document.getElementById('x')).color");
+        assert!(
+            page.has_layout_caches(),
+            "subsequent style/layout read must re-arm has_layout_caches"
+        );
     }
 }

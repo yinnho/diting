@@ -1,7 +1,7 @@
 // Viewport-band capture family — split out of the god file (ratchet).
 
 #[cfg(feature = "screenshot")]
-use super::layout_run::{ensure_layout_run, is_viewport_fixed, sticky_shifts};
+use super::layout_run::{ensure_paint_layout_run, is_viewport_fixed, sticky_shifts};
 #[cfg(feature = "screenshot")]
 use super::JsState;
 
@@ -121,7 +121,7 @@ fn band_frame_inner(
     .min(MAX_BAND);
 
     let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    ensure_paint_layout_run(gs, dom, epoch);
     let guard = gs.layout_cache.borrow();
     let (_, (rects, _, styles, items, _, sticky_spans, scroller_spans)) =
         guard.as_ref().filter(|(e, _)| *e == epoch)?;

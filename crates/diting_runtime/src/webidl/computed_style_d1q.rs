@@ -316,6 +316,7 @@ fn new_empty_snapshot<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Obj
     set_prop(scope, snap, "rendered", nul.into());
     set_prop(scope, snap, "epoch", neg1.into());
     set_prop(scope, snap, "customAll", f.into());
+    set_prop(scope, snap, "hasLayout", f.into());
     snap
 }
 
@@ -450,7 +451,7 @@ pub(super) fn refresh_rendered_for_ctx(
         .get_index(scope, 3)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
-        refresh_rendered(scope, global, el, pseudo_opt.as_deref(), snapshot);
+        refresh_rendered(scope, global, el, pseudo_opt.as_deref(), snapshot, false);
         hydrate_all_custom_props(scope, global, el, pseudo_opt.as_deref(), snapshot);
     }
 }
@@ -461,6 +462,7 @@ fn refresh_rendered(
     el: Local<'_, v8::Value>,
     pseudo_name: Option<&str>,
     snapshot: Local<'_, v8::Object>,
+    need_layout: bool,
 ) {
     let now = call_global(scope, global, "_ditingEpochNow", &[])
         .and_then(|v| v.number_value(scope))
@@ -468,19 +470,25 @@ fn refresh_rendered(
     let cur_ep = get_prop(scope, snapshot, "epoch")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(-1.0);
-    if cur_ep == now {
+    let has_layout = get_prop(scope, snapshot, "hasLayout").is_some_and(|v| v.boolean_value(scope));
+    if cur_ep == now && (!need_layout || has_layout) {
         return;
     }
     let nv = v8::Number::new(scope, now);
     let nul = v8::null(scope);
     let f = v8::Boolean::new(scope, false);
+    let hl = v8::Boolean::new(scope, need_layout);
     set_prop(scope, snapshot, "epoch", nv.into());
     set_prop(scope, snapshot, "rendered", nul.into());
     set_prop(scope, snapshot, "customAll", f.into());
+    set_prop(scope, snapshot, "hasLayout", hl.into());
 
-    let Some((nid, arg2_str)) = el_nid_and_arg2(scope, global, el, pseudo_name) else {
+    let Some((nid, mut arg2_str)) = el_nid_and_arg2(scope, global, el, pseudo_name) else {
         return;
     };
+    if !need_layout {
+        arg2_str.push_str("|style_only");
+    }
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "computed_style");
     let ns = v8_str(tc, &nid.to_string());
@@ -742,8 +750,9 @@ fn lookup_prop_base(
         return String::new();
     };
 
-    refresh_rendered(scope, global, el, pseudo_ref, snapshot);
     let kebab = prop_to_kebab(raw_prop);
+    let need_layout = super::computed_style_proxy_d1q::prop_needs_layout(&kebab);
+    refresh_rendered(scope, global, el, pseudo_ref, snapshot, need_layout);
     if let Some(hit) = rendered_own_prop(scope, snapshot, &kebab) {
         return hit;
     }

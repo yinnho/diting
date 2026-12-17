@@ -124,6 +124,140 @@ pub fn layout_collect(
     layout_collect_with_images(tree, styles, fonts, solved, viewport_width, None)
 }
 
+/// Geometry-only collect over a [`SolvedGeometry`]: populates border-box rects,
+/// z-sorted paint order, local event-coordinate geometry, and bare-text ink
+/// extent WITHOUT building `Vec<PaintItem>`, compiling SVGs, or splicing inline
+/// decoration bands. Callers that need rasters or text-range rects collect
+/// paint items lazily via [`layout_collect_with_images`] against the same
+/// cached solve.
+#[allow(clippy::type_complexity)]
+pub fn layout_collect_geometry(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    solved: &SolvedGeometry,
+    viewport_width: f32,
+) -> (
+    HashMap<NodeId, Rect>,
+    Vec<NodeId>,
+    HashMap<NodeId, (Rect, [f32; 6])>,
+    (f32, f32),
+) {
+    let mut rects = HashMap::new();
+    let mut paint_order: Vec<NodeId> = Vec::new();
+    let mut local_geom: HashMap<NodeId, (Rect, [f32; 6])> = HashMap::new();
+    let Some(icb_node) = solved.icb_node else {
+        return (rects, paint_order, local_geom, (0.0, 0.0));
+    };
+    let SolvedGeometry {
+        taffy_tree,
+        node_map,
+        images,
+        static_pos,
+        baseline_shifts,
+        flattened,
+        collapsed_edges,
+        ..
+    } = solved;
+    let mut abs_by_node: HashMap<diting_taffy::tree::NodeId, Rect> = HashMap::new();
+    let mut local_by_node: HashMap<diting_taffy::tree::NodeId, (Rect, [f32; 6])> = HashMap::new();
+    let mut node_first_item: HashMap<diting_taffy::tree::NodeId, usize> = HashMap::new();
+    let mut sticky_spans: Vec<StickySpan> = Vec::new();
+    let mut scroller_spans: Vec<StickySpan> = Vec::new();
+    let mut items: Vec<PaintItem> = Vec::new();
+    let mut root_escapes: Vec<ZEscape> = Vec::new();
+    let text_ink_extent = {
+        let cx = collect::Ctx {
+            tree,
+            taffy_tree,
+            node_map,
+            styles,
+            fonts,
+            images,
+            static_pos,
+            baseline_shifts,
+            collapsed_edges,
+            viewport_width,
+            collect_paint: false,
+        };
+        let mut out = collect::Out {
+            rects: &mut rects,
+            local_geom: &mut local_geom,
+            abs_by_node: &mut abs_by_node,
+            local_by_node: &mut local_by_node,
+            node_first_item: &mut node_first_item,
+            sticky_spans: &mut sticky_spans,
+            scroller_spans: &mut scroller_spans,
+            items: &mut items,
+            paint_order: &mut paint_order,
+            text_ink_extent: (0.0, 0.0),
+        };
+        collect(
+            &cx,
+            &mut out,
+            &mut root_escapes,
+            icb_node,
+            (0.0, 0.0),
+            Xf::IDENTITY,
+            1.0,
+            None,
+        );
+        out.text_ink_extent
+    };
+    debug_assert!(root_escapes.is_empty());
+    debug_assert!(items.is_empty());
+    union_flattened_rects(tree, styles, fonts, flattened, &abs_by_node, &mut rects);
+    (rects, paint_order, local_geom, text_ink_extent)
+}
+
+fn union_flattened_rects(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    flattened: &HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    abs_by_node: &HashMap<diting_taffy::tree::NodeId, Rect>,
+    rects: &mut HashMap<NodeId, Rect>,
+) {
+    for (dom, kids) in flattened {
+        if rects.contains_key(dom) {
+            continue;
+        }
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        let mut any = false;
+        for k in kids {
+            let Some(r) = abs_by_node.get(k) else {
+                continue;
+            };
+            any = true;
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_x = max_x.max(r.x + r.width);
+            max_y = max_y.max(r.y + r.height);
+        }
+        if any {
+            let (_, _, lh) = font_context(tree, *dom, styles, fonts);
+            let h = max_y - min_y;
+            if h > 0.0 && lh - h > 1.0 {
+                let grow = (lh - h) / 2.0;
+                min_y -= grow;
+                max_y += grow;
+            }
+            rects.insert(
+                *dom,
+                Rect {
+                    x: min_x,
+                    y: min_y,
+                    width: max_x - min_x,
+                    height: max_y - min_y,
+                },
+            );
+        }
+    }
+}
+
 /// [`layout_collect`] with host-supplied replaced-element bitmaps layered
 /// over the solve's own `<img>` map (canvas compositing, #210): the JS
 /// realm owns canvas pixels, so the page host pushes them in per render
@@ -211,6 +345,7 @@ pub fn layout_collect_with_images(
             baseline_shifts,
             collapsed_edges,
             viewport_width,
+            collect_paint: true,
         };
         let mut out = collect::Out {
             rects: &mut rects,
@@ -222,6 +357,7 @@ pub fn layout_collect_with_images(
             scroller_spans: &mut scroller_spans,
             items: &mut items,
             paint_order: &mut paint_order,
+            text_ink_extent: (0.0, 0.0),
         };
         collect(
             &cx,
@@ -240,52 +376,7 @@ pub fn layout_collect_with_images(
     // owes them a rect, so union the hoisted kids' absolute boxes into one
     // bounding box. CSS unions the element's own fragments; kids approximate
     // that closely for text content (exact for the common cases).
-    for (dom, kids) in flattened {
-        if rects.contains_key(dom) {
-            continue;
-        }
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-        let mut any = false;
-        for k in kids {
-            let Some(r) = abs_by_node.get(k) else {
-                continue;
-            };
-            any = true;
-            min_x = min_x.min(r.x);
-            min_y = min_y.min(r.y);
-            max_x = max_x.max(r.x + r.width);
-            max_y = max_y.max(r.y + r.height);
-        }
-        if any {
-            // Strut (obscura#722 residual): the inline's own box carries its
-            // line-height even when its content is shorter — a replaced-only
-            // inline (`<a><img 8x8></a>`) or a smaller-font descendant unions
-            // below the line box Chrome reports. Grow the union vertically to
-            // the element's effective line-height, split like half-leading.
-            // Sub-pixel shortfalls (< 1px) are run-metric rounding, not a
-            // missing strut — growing there just pushes the first line's
-            // inline above y=0, which Chrome never reports.
-            let (_, _, lh) = font_context(tree, *dom, styles, fonts);
-            let h = max_y - min_y;
-            if h > 0.0 && lh - h > 1.0 {
-                let grow = (lh - h) / 2.0;
-                min_y -= grow;
-                max_y += grow;
-            }
-            rects.insert(
-                *dom,
-                Rect {
-                    x: min_x,
-                    y: min_y,
-                    width: max_x - min_x,
-                    height: max_y - min_y,
-                },
-            );
-        }
-    }
+    union_flattened_rects(tree, styles, fonts, flattened, &abs_by_node, &mut rects);
     // Inline backgrounds (blitz#340 family): a flattened inline element has
     // no taffy box, so the collect walk never reaches the boxed-Bg emission
     // for it and the background-color silently vanished (nicoburns'

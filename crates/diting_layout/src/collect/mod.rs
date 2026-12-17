@@ -130,6 +130,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) baseline_shifts: &'a HashMap<diting_taffy::tree::NodeId, f32>,
     pub(crate) collapsed_edges: &'a HashMap<NodeId, [bool; 4]>,
     pub(crate) viewport_width: f32,
+    pub(crate) collect_paint: bool,
 }
 
 /// What the walk accumulates (geometry maps, paint items, spans).
@@ -143,6 +144,7 @@ pub(crate) struct Out<'a> {
     pub(crate) scroller_spans: &'a mut Vec<StickySpan>,
     pub(crate) items: &'a mut Vec<PaintItem>,
     pub(crate) paint_order: &'a mut Vec<NodeId>,
+    pub(crate) text_ink_extent: (f32, f32),
 }
 
 const MAX_COLLECT_DEPTH: usize = 128;
@@ -230,12 +232,16 @@ fn collect_depth(
     // opacity (animation batch A): non-inherited, multiplies down the
     // subtree — a faded parent fades everything inside it, matching
     // Chrome's group compositing for fades.
-    let alpha = alpha
-        * node_map
-            .get(&node)
-            .and_then(|d| styles.get(d))
-            .and_then(|s| s.opacity)
-            .unwrap_or(1.0);
+    let alpha = if cx.collect_paint {
+        alpha
+            * node_map
+                .get(&node)
+                .and_then(|d| styles.get(d))
+                .and_then(|s| s.opacity)
+                .unwrap_or(1.0)
+    } else {
+        1.0
+    };
     // Baseline alignment (blitz#750 family): run items drop onto their
     // line's baseline. Folded into the offset like the translate above,
     // so the item's rect, paint and whole subtree move together.
@@ -261,18 +267,20 @@ fn collect_depth(
     // PRE-map box plus the incoming map: the inline-band pass splits
     // text runs into line bands where the wrap width still means what
     // the paint item's `wrap_at` means, then maps each band.
-    out.local_by_node.insert(
-        node,
-        (
-            Rect {
-                x: abs.0,
-                y: abs.1,
-                width: layout.size.width,
-                height: layout.size.height - strut_pad,
-            },
-            xf.to_array(),
-        ),
-    );
+    if cx.collect_paint {
+        out.local_by_node.insert(
+            node,
+            (
+                Rect {
+                    x: abs.0,
+                    y: abs.1,
+                    width: layout.size.width,
+                    height: layout.size.height - strut_pad,
+                },
+                xf.to_array(),
+            ),
+        );
+    }
     out.abs_by_node.insert(
         node,
         xf.map_rect(Rect {
@@ -321,9 +329,10 @@ fn collect_depth(
             child_xf,
             text_gradient,
         } = state;
-    } else if taffy_tree
-        .get_node_context(node)
-        .is_some_and(|l| matches!(l, TextLeaf::Pseudo { .. }))
+    } else if cx.collect_paint
+        && taffy_tree
+            .get_node_context(node)
+            .is_some_and(|l| matches!(l, TextLeaf::Pseudo { .. }))
     {
         // An empty-content pseudo box (#172): the leaf has no DOM id,
         // its ComputedStyle rides the HOST's styles entry — claim the
@@ -481,136 +490,211 @@ fn collect_depth(
             }
         }
     }
-    // background-clip: text attach: only while this leaf still paints
-    // in the captured space (transform mismatch → solid), this leaf's
-    // inherited opacity folded into the stops.
-    let text_gradient_fill = text_gradient
-        .as_ref()
-        .filter(|(_, at)| *at == xf.to_array())
-        .map(|(g, _)| TextGradient {
-            area: g.area,
-            stops: g
-                .stops
-                .iter()
-                .map(|(p, c)| (*p, with_alpha(*c, alpha)))
-                .collect(),
-            css_deg: g.css_deg,
-            clone_per_line: g.clone_per_line,
-            clone_lines: g.clone_lines.clone(),
-        });
-    // Inherited text-shadow layers with this element's opacity folded
-    // into each color (the item colors carry alpha, shadows ride along).
-    // Text leaves sit outside `node_map` — walk up to the nearest boxed
-    // ancestor, whose style already carries the inherited layer list.
-    let mut shadow_dom = node_map.get(&node).copied();
-    let mut shadow_up = taffy_tree.parent(node);
-    while shadow_dom.is_none() {
-        match shadow_up {
-            Some(p) => {
-                shadow_dom = node_map.get(&p).copied();
-                shadow_up = taffy_tree.parent(p);
+    if cx.collect_paint {
+        // background-clip: text attach: only while this leaf still paints
+        // in the captured space (transform mismatch → solid), this leaf's
+        // inherited opacity folded into the stops.
+        let text_gradient_fill = text_gradient
+            .as_ref()
+            .filter(|(_, at)| *at == xf.to_array())
+            .map(|(g, _)| TextGradient {
+                area: g.area,
+                stops: g
+                    .stops
+                    .iter()
+                    .map(|(p, c)| (*p, with_alpha(*c, alpha)))
+                    .collect(),
+                css_deg: g.css_deg,
+                clone_per_line: g.clone_per_line,
+                clone_lines: g.clone_lines.clone(),
+            });
+        // Inherited text-shadow layers with this element's opacity folded
+        // into each color (the item colors carry alpha, shadows ride along).
+        // Text leaves sit outside `node_map` — walk up to the nearest boxed
+        // ancestor, whose style already carries the inherited layer list.
+        let mut shadow_dom = node_map.get(&node).copied();
+        let mut shadow_up = taffy_tree.parent(node);
+        while shadow_dom.is_none() {
+            match shadow_up {
+                Some(p) => {
+                    shadow_dom = node_map.get(&p).copied();
+                    shadow_up = taffy_tree.parent(p);
+                }
+                None => break,
             }
-            None => break,
         }
-    }
-    let run_text_shadow = shadow_dom
-        .and_then(|dom_id| styles.get(&dom_id))
-        .and_then(|s| s.text_shadow.as_deref())
-        .map(|layers| {
-            layers
-                .iter()
-                .copied()
-                .map(|mut sh| {
-                    let c = with_alpha([sh.color.0, sh.color.1, sh.color.2, sh.color.3], alpha);
-                    sh.color = diting_css::Color(c[0], c[1], c[2], c[3]);
-                    sh
+        let run_text_shadow = shadow_dom
+            .and_then(|dom_id| styles.get(&dom_id))
+            .and_then(|s| s.text_shadow.as_deref())
+            .map(|layers| {
+                layers
+                    .iter()
+                    .copied()
+                    .map(|mut sh| {
+                        let c = with_alpha([sh.color.0, sh.color.1, sh.color.2, sh.color.3], alpha);
+                        sh.color = diting_css::Color(c[0], c[1], c[2], c[3]);
+                        sh
+                    })
+                    .collect()
+            });
+        paint_text_run(
+            cx,
+            out,
+            node,
+            abs,
+            alpha,
+            xf,
+            &run_text_shadow,
+            &text_gradient_fill,
+        );
+        if let Some(TextLeaf::Word {
+            text,
+            font_size,
+            bold,
+            color,
+            line_height,
+            decorations,
+            mono,
+            han,
+            ..
+        }) = taffy_tree.get_node_context(node)
+        {
+            // A word leaf paints at its own box — the enclosing flex row
+            // already did the line breaking (leaf-level wrap). Single-token
+            // text can never break, so wrap_at just equals the leaf width.
+            // Same diagonal/non-diagonal split as the Run leaf above.
+            if xf.is_diagonal() {
+                out.items.push(PaintItem::Text {
+                    text: text.clone(),
+                    font_size: font_size * xf.d,
+                    bold: *bold,
+                    color: with_alpha(*color, alpha),
+                    line_height: line_height * xf.d,
+                    x: abs.0 * xf.a + xf.e,
+                    y: abs.1 * xf.d + xf.f,
+                    wrap_at: layout.size.width * xf.a,
+                    gradient: text_gradient_fill.clone(),
+                    decorations: *decorations,
+                    mono: *mono,
+                    word_spacing: 0.0,
+                    truncate_at: None,
+                    tokens: None,
+                    ws: WhiteSpace::Normal,
+                    text_shadow: run_text_shadow.clone(),
+                    // Word leaves are pre-uppercased at build time.
+                    small_caps: false,
+                    han: *han,
+                    last_line_align: None,
+                    src: text_src::lookup(node),
+                });
+            } else {
+                out.items.push(PaintItem::Text {
+                    text: text.clone(),
+                    font_size: *font_size,
+                    bold: *bold,
+                    color: with_alpha(*color, alpha),
+                    line_height: *line_height,
+                    x: abs.0,
+                    y: abs.1,
+                    wrap_at: layout.size.width,
+                    gradient: text_gradient_fill.clone(),
+                    decorations: *decorations,
+                    mono: *mono,
+                    word_spacing: 0.0,
+                    truncate_at: None,
+                    tokens: None,
+                    ws: WhiteSpace::Normal,
+                    text_shadow: run_text_shadow.clone(),
+                    // Word leaves are pre-uppercased at build time.
+                    small_caps: false,
+                    han: *han,
+                    last_line_align: None,
+                    src: text_src::lookup(node),
+                });
+            }
+        }
+        // Inline background bands (blitz#340 family) splice at the first
+        // paint item of the band owner's content — record this node's first
+        // item index while the walk is here. +1 past a SetXf pushed at
+        // item0, so splices land inside the bracket (and are skipped there
+        // — see the splice site).
+        let rec = item0 + usize::from(xf_bracket);
+        if out.items.len() > rec {
+            out.node_first_item.entry(node).or_insert(rec);
+        }
+    } else {
+        // Geometry-only collect: fold bare-text ink extent directly without
+        // cloning strings, shaping tokens, or allocating PaintItem::Text.
+        let fold_ink = |out_ink: &mut (f32, f32), text: &str, fs: f32, lh: f32, wrap: f32| {
+            let mapped = if xf.is_diagonal() {
+                let wrap_at = if wrap.is_finite() {
+                    (wrap * xf.a).max(1.0)
+                } else {
+                    f32::INFINITY
+                };
+                let est = crate::paint::est_width(text, fs * xf.d);
+                let lines = (est / wrap_at).ceil().max(1.0);
+                Rect {
+                    x: abs.0 * xf.a + xf.e,
+                    y: abs.1 * xf.d + xf.f,
+                    width: est.min(wrap_at),
+                    height: lines * (lh * xf.d),
+                }
+            } else {
+                let wrap_at = wrap.max(1.0);
+                let est = crate::paint::est_width(text, fs);
+                let lines = (est / wrap_at).ceil().max(1.0);
+                xf.map_rect(Rect {
+                    x: abs.0,
+                    y: abs.1,
+                    width: est.min(wrap_at),
+                    height: lines * lh,
                 })
-                .collect()
-        });
-    paint_text_run(
-        cx,
-        out,
-        node,
-        abs,
-        alpha,
-        xf,
-        &run_text_shadow,
-        &text_gradient_fill,
-    );
-    if let Some(TextLeaf::Word {
-        text,
-        font_size,
-        bold,
-        color,
-        line_height,
-        decorations,
-        mono,
-        han,
-        ..
-    }) = taffy_tree.get_node_context(node)
-    {
-        // A word leaf paints at its own box — the enclosing flex row
-        // already did the line breaking (leaf-level wrap). Single-token
-        // text can never break, so wrap_at just equals the leaf width.
-        // Same diagonal/non-diagonal split as the Run leaf above.
-        if xf.is_diagonal() {
-            out.items.push(PaintItem::Text {
-                text: text.clone(),
-                font_size: font_size * xf.d,
-                bold: *bold,
-                color: with_alpha(*color, alpha),
-                line_height: line_height * xf.d,
-                x: abs.0 * xf.a + xf.e,
-                y: abs.1 * xf.d + xf.f,
-                wrap_at: layout.size.width * xf.a,
-                gradient: text_gradient_fill.clone(),
-                decorations: *decorations,
-                mono: *mono,
-                word_spacing: 0.0,
-                truncate_at: None,
-                tokens: None,
-                ws: WhiteSpace::Normal,
-                text_shadow: run_text_shadow.clone(),
-                // Word leaves are pre-uppercased at build time.
-                small_caps: false,
-                han: *han,
-                last_line_align: None,
-                src: text_src::lookup(node),
-            });
-        } else {
-            out.items.push(PaintItem::Text {
-                text: text.clone(),
-                font_size: *font_size,
-                bold: *bold,
-                color: with_alpha(*color, alpha),
-                line_height: *line_height,
-                x: abs.0,
-                y: abs.1,
-                wrap_at: layout.size.width,
-                gradient: text_gradient_fill.clone(),
-                decorations: *decorations,
-                mono: *mono,
-                word_spacing: 0.0,
-                truncate_at: None,
-                tokens: None,
-                ws: WhiteSpace::Normal,
-                text_shadow: run_text_shadow.clone(),
-                // Word leaves are pre-uppercased at build time.
-                small_caps: false,
-                han: *han,
-                last_line_align: None,
-                src: text_src::lookup(node),
-            });
+            };
+            out_ink.0 = out_ink.0.max(mapped.x + mapped.width);
+            out_ink.1 = out_ink.1.max(mapped.y + mapped.height);
+        };
+        match taffy_tree.get_node_context(node) {
+            Some(TextLeaf::Run {
+                text,
+                font_size,
+                line_height,
+                ws,
+                ..
+            }) => {
+                let wrap = if ws.no_soft_wrap() {
+                    f32::INFINITY
+                } else {
+                    taffy_tree
+                        .parent(node)
+                        .and_then(|p| taffy_tree.layout(p).ok())
+                        .map(|l| l.content_box_width())
+                        .unwrap_or(cx.viewport_width)
+                };
+                fold_ink(
+                    &mut out.text_ink_extent,
+                    text,
+                    *font_size,
+                    *line_height,
+                    wrap,
+                );
+            }
+            Some(TextLeaf::Word {
+                text,
+                font_size,
+                line_height,
+                ..
+            }) => {
+                fold_ink(
+                    &mut out.text_ink_extent,
+                    text,
+                    *font_size,
+                    *line_height,
+                    layout.size.width,
+                );
+            }
+            _ => {}
         }
-    }
-    // Inline background bands (blitz#340 family) splice at the first
-    // paint item of the band owner's content — record this node's first
-    // item index while the walk is here. +1 past a SetXf pushed at
-    // item0, so splices land inside the bracket (and are skipped there
-    // — see the splice site).
-    let rec = item0 + usize::from(xf_bracket);
-    if out.items.len() > rec {
-        out.node_first_item.entry(node).or_insert(rec);
     }
     // Stacking order (batch 6a, float level in 8f), the blitz-dom
     // damage.rs model per parent: children with z-index ≠ 0 that are
@@ -736,36 +820,38 @@ fn collect_depth(
         escaped.append(&mut pending);
         escaped.append(&mut below);
     }
-    // Sticky v2: the scroller's span closes before the PopClip — the
-    // closing bracket itself must not translate. Same span shape as the
-    // sticky spans above, consumed by the same apply_sticky_to_items.
-    if let Some((sid, s0)) = scroll_span {
-        out.scroller_spans.push((sid, s0, out.items.len()));
-    }
-    if clips {
-        out.items.push(PaintItem::PopClip);
-    }
-    if xf_bracket {
-        out.items.push(PaintItem::ClearXf);
-    }
-    // #222: the blend bracket closes OUTSIDE the xf bracket — the
-    // transform composes the group's content first, then the whole
-    // group blends (CSS order: transform is part of the element's
-    // rendering that mix-blend-mode composites).
-    if blend_bracket {
-        out.items.push(PaintItem::BlendEnd);
-    }
-    // Sticky spans (root-scroller v1): a sticky subtree's items are a
-    // contiguous run — the walk emits the node's own band, then its
-    // children (z-sorted), then the closing brackets — so the span is
-    // exactly [item0, len) recorded here, pre-splice. Item0 was
-    // captured at entry, before this node pushed anything.
-    if let Some(dom_id) = node_map.get(&node) {
-        if styles
-            .get(dom_id)
-            .is_some_and(|s| s.position == Some(PositionMode::Sticky))
-        {
-            out.sticky_spans.push((*dom_id, item0, out.items.len()));
+    if cx.collect_paint {
+        // Sticky v2: the scroller's span closes before the PopClip — the
+        // closing bracket itself must not translate. Same span shape as the
+        // sticky spans above, consumed by the same apply_sticky_to_items.
+        if let Some((sid, s0)) = scroll_span {
+            out.scroller_spans.push((sid, s0, out.items.len()));
+        }
+        if clips {
+            out.items.push(PaintItem::PopClip);
+        }
+        if xf_bracket {
+            out.items.push(PaintItem::ClearXf);
+        }
+        // #222: the blend bracket closes OUTSIDE the xf bracket — the
+        // transform composes the group's content first, then the whole
+        // group blends (CSS order: transform is part of the element's
+        // rendering that mix-blend-mode composites).
+        if blend_bracket {
+            out.items.push(PaintItem::BlendEnd);
+        }
+        // Sticky spans (root-scroller v1): a sticky subtree's items are a
+        // contiguous run — the walk emits the node's own band, then its
+        // children (z-sorted), then the closing brackets — so the span is
+        // exactly [item0, len) recorded here, pre-splice. Item0 was
+        // captured at entry, before this node pushed anything.
+        if let Some(dom_id) = node_map.get(&node) {
+            if styles
+                .get(dom_id)
+                .is_some_and(|s| s.position == Some(PositionMode::Sticky))
+            {
+                out.sticky_spans.push((*dom_id, item0, out.items.len()));
+            }
         }
     }
 }

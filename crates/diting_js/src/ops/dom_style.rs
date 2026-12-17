@@ -16,8 +16,8 @@ use super::dom_style_snap::{computed_style_snapshot_json, css_zoom_str, inner_te
 pub(super) use super::hit_test::hit_test_point_impl;
 #[cfg(feature = "screenshot")]
 use super::layout_run::{
-    ensure_layout_run, iframe_layout_run, is_element_scroller, is_in_viewport_fixed_subtree,
-    is_viewport_fixed, parse_iframe_viewport, sticky_shifts,
+    ensure_layout_run, ensure_paint_layout_run, iframe_layout_run, is_element_scroller,
+    is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport, sticky_shifts,
 };
 use super::text_geom;
 use super::JsState;
@@ -227,6 +227,16 @@ pub(crate) fn dom_cmd_sheets(
     })
 }
 
+#[cfg(feature = "screenshot")]
+fn is_svg_descendant(dom: &DomTree, nid: NodeId) -> bool {
+    dom.with_node(nid, |n| {
+        n.as_element().is_some_and(|e| {
+            e.ns == diting_html5ever::ns!(svg) && !str::eq_ignore_ascii_case(&e.local, "svg")
+        })
+    })
+    .unwrap_or(false)
+}
+
 /// `op_dom` family: layout geometry: rects, paint order, local geometry, event offsets.
 pub(crate) fn dom_cmd_geometry(
     gs: &JsState,
@@ -254,30 +264,32 @@ pub(crate) fn dom_cmd_geometry(
             };
             let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
-            let (rect, has_epoch, missing_in_borrowed) = gs
-                .layout_cache
-                .borrow()
-                .as_ref()
-                .map(|(e, (m, _, styles, ..))| {
-                    if *e == epoch {
-                        let r = m.get(&nid).copied();
-                        // When burst cooldown borrowed a pre-mutation layout run,
-                        // a newly inserted connected node was never styled in that
-                        // run. Reporting `[0,0,0,0]` would misreport a visible
-                        // newly mounted element as `display:none` and break
-                        // viewport visibility checks (`getBoundingClientRect()`).
-                        // Returning `"null"` falls back to the fast CSS/mock box
-                        // estimator until the post-cooldown solve runs fresh.
-                        let missing_borrowed = r.is_none()
-                            && gs.layout_burst_borrowed.get()
-                            && !styles.contains_key(&nid)
-                            && dom.is_connected(nid);
-                        (r, true, missing_borrowed)
-                    } else {
-                        (None, false, false)
-                    }
-                })
-                .unwrap_or((None, false, false));
+            let read_rect = || {
+                gs.layout_cache
+                    .borrow()
+                    .as_ref()
+                    .map(|(e, (m, _, styles, ..))| {
+                        if *e == epoch {
+                            let r = m.get(&nid).copied();
+                            let missing_borrowed = r.is_none()
+                                && gs.layout_burst_borrowed.get()
+                                && !styles.contains_key(&nid)
+                                && dom.is_connected(nid);
+                            (r, true, missing_borrowed)
+                        } else {
+                            (None, false, false)
+                        }
+                    })
+                    .unwrap_or((None, false, false))
+            };
+            let (mut rect, mut has_epoch, mut missing_in_borrowed) = read_rect();
+            // SVG descendant bounding boxes (`<rect>`, `<circle>`, `<path>`, …)
+            // are populated by SVG compilation during paint collect — upgrade
+            // lazily only when JS explicitly measures an SVG child.
+            if rect.is_none() && !gs.layout_paint_ready.get() && is_svg_descendant(dom, nid) {
+                ensure_paint_layout_run(gs, dom, epoch);
+                (rect, has_epoch, missing_in_borrowed) = read_rect();
+            }
             match rect {
                 // Sticky v1: the border-box rect carries the scroll-dependent
                 // shift so gBCR/offsetTop track the visual position (the
@@ -358,15 +370,23 @@ pub(crate) fn dom_cmd_geometry(
             };
             let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
-            let guard = gs.layout_cache.borrow();
-            let geom = guard.as_ref().and_then(|(e, run)| {
+            let mut geom = gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
                 if *e == epoch {
                     run.4.get(&nid).copied()
                 } else {
                     None
                 }
             });
-            drop(guard);
+            if geom.is_none() && !gs.layout_paint_ready.get() && is_svg_descendant(dom, nid) {
+                ensure_paint_layout_run(gs, dom, epoch);
+                geom = gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
+                    if *e == epoch {
+                        run.4.get(&nid).copied()
+                    } else {
+                        None
+                    }
+                });
+            }
             match geom {
                 // Sticky v1: shift the border box and prepend the shift onto
                 // the TOTAL map's e/f (T·M — a document-space translate, the
@@ -795,7 +815,7 @@ pub(crate) fn dom_cmd_scroll_style(
             let epoch = dom.layout_epoch();
             ensure_layout_run(gs, dom, epoch);
             let guard = gs.layout_cache.borrow();
-            let Some((_, (rects, _, styles, items, _, _, _))) =
+            let Some((_, (rects, _, styles, _items, _, _, _))) =
                 guard.as_ref().filter(|(e, _)| *e == epoch)
             else {
                 return Ok("null".into());
@@ -865,7 +885,7 @@ pub(crate) fn dom_cmd_scroll_style(
                 // screenful. Fold the Text items' wrap-model extent in (the
                 // same fold `band_frame` applies, so JS scrollHeight and the
                 // pump's clamp agree on the range).
-                let (ink_w, ink_h) = diting_layout::paint::text_ink_extent(items);
+                let (ink_w, ink_h) = gs.layout_text_ink_extent.get();
                 max_w = max_w.max(ink_w);
                 max_h = max_h.max(ink_h);
             }

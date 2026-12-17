@@ -255,13 +255,15 @@ pub(super) fn element_box(
     // group, exactly the slice Chrome composites. A blending
     // element is a stacking context (establishes_stacking_context
     // above), so z-band hoisting can never tear the pair.
-    if let Some(mode) = styles
-        .get(dom_id)
-        .and_then(|s| s.mix_blend_mode)
-        .filter(|m| *m != diting_css::MixBlendMode::Normal)
-    {
-        out.items.push(PaintItem::BlendBegin { mode });
-        blend_bracket = true;
+    if cx.collect_paint {
+        if let Some(mode) = styles
+            .get(dom_id)
+            .and_then(|s| s.mix_blend_mode)
+            .filter(|m| *m != diting_css::MixBlendMode::Normal)
+        {
+            out.items.push(PaintItem::BlendBegin { mode });
+            blend_bracket = true;
+        }
     }
     let prebake = if t_lin != (1.0f32, 0.0, 0.0, 1.0) {
         let origin = |l: diting_css::Length, basis: f32| match l {
@@ -285,7 +287,9 @@ pub(super) fn element_box(
             f: rcy - (t_lin.1 * rcx + t_lin.3 * rcy),
         };
         child_xf = Xf::compose(xf, own);
-        if !xf.is_diagonal() {
+        if !cx.collect_paint {
+            false
+        } else if !xf.is_diagonal() {
             // Inside an open bracket the canvas top already equals
             // xf, so only the own map composes on top of it.
             out.items.push(PaintItem::SetXf { xf: own.to_array() });
@@ -334,6 +338,16 @@ pub(super) fn element_box(
     // point through the map and subtracts this box's padding edge.
     out.local_geom
         .insert(*dom_id, (raw_rect, child_xf.to_array()));
+    if !cx.collect_paint {
+        return BoxState {
+            clips: false,
+            xf_bracket: false,
+            blend_bracket: false,
+            scroll_span: None,
+            child_xf,
+            text_gradient: None,
+        };
+    }
     // Items under a SetXf bracket paint in LOCAL coordinates (raw
     // `rect`); the prebaked path uses the mapped box.
     let bg_rect = if prebake { mrect } else { rect };

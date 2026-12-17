@@ -477,6 +477,67 @@ pub fn install_computed_style(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
     }
 }
 
+/// Properties whose resolved `getComputedStyle` value depends on solved box
+/// geometry (containing-block percentages, positioned insets, border-box
+/// `transform-origin`/`perspective-origin`, resolved grid tracks, or used
+/// width/height). Non-matching properties (`display`, `color`, `visibility`,
+/// `overflow`, `opacity`, `z-index`, `position`, `pointer-events`, `font-size`,
+/// etc.) resolve via style-only cascade without running a Taffy layout solve.
+pub(super) fn prop_needs_layout(kebab: &str) -> bool {
+    matches!(
+        kebab,
+        "width"
+            | "height"
+            | "inline-size"
+            | "block-size"
+            | "client-width"
+            | "client-height"
+            | "offset-width"
+            | "offset-height"
+            | "left"
+            | "top"
+            | "right"
+            | "bottom"
+            | "inset"
+            | "inset-block"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "inset-inline"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-block"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "margin-inline"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "padding-block"
+            | "padding-block-start"
+            | "padding-block-end"
+            | "padding-inline"
+            | "padding-inline-start"
+            | "padding-inline-end"
+            | "transform-origin"
+            | "-webkit-transform-origin"
+            | "perspective-origin"
+            | "-webkit-perspective-origin"
+            | "grid-template-rows"
+            | "grid-template-columns"
+            | "grid-template"
+            | "grid"
+    )
+}
+
 pub(super) fn unzoom_used_size(
     scope: &mut v8::PinScope<'_, '_>,
     snapshot: Local<'_, v8::Object>,

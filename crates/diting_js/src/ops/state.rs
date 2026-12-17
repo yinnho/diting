@@ -454,6 +454,18 @@ pub struct JsState {
     /// getComputedStyle.
     #[cfg(feature = "screenshot")] // the layout ops run only in the screenshot-gated pipeline
     pub(super) layout_cache: std::cell::RefCell<Option<(u64, LayoutRun)>>,
+    /// Whether `layout_cache` currently carries full paint items (`Vec<PaintItem>`,
+    /// sticky/scroller spans, and compiled SVG ops). Geometry-only layout solves
+    /// set this to `false` so non-screenshot queries skip SVG/paint compilation;
+    /// `/screenshot` (`band.rs`) and `text_geom` lazily upgrade against the
+    /// cached `geometry_cache` on demand.
+    #[cfg(feature = "screenshot")]
+    pub(super) layout_paint_ready: std::cell::Cell<bool>,
+    /// Bare-text ink extent `(width, height)` computed during the latest
+    /// geometry-only or paint-enabled layout collect so `scrollHeight` and
+    /// `text_ink_extent` work without collecting `Vec<PaintItem>`.
+    #[cfg(feature = "screenshot")]
+    pub(super) layout_text_ink_extent: std::cell::Cell<(f32, f32)>,
     /// Memoized taffy solve for the live DOM tree, keyed by the same epoch
     /// — the geometry half of a layout run (see `SolvedGeometry`). A
     /// paint-only style write (transform/opacity, everything a timeline
@@ -794,6 +806,8 @@ impl JsState {
             }
         } else {
             *self.layout_cache.borrow_mut() = None;
+            self.layout_paint_ready.set(false);
+            self.layout_text_ink_extent.set((0.0, 0.0));
             *self.style_cache.borrow_mut() = None;
             self.layout_burst_borrowed.set(false);
         }
@@ -832,6 +846,8 @@ impl JsState {
             }
         } else {
             *self.layout_cache.borrow_mut() = None;
+            self.layout_paint_ready.set(false);
+            self.layout_text_ink_extent.set((0.0, 0.0));
             *self.style_cache.borrow_mut() = None;
             self.layout_burst_borrowed.set(false);
         }
@@ -858,6 +874,8 @@ impl JsState {
     #[cfg(feature = "screenshot")]
     pub fn release_layout_quiet(&self) {
         *self.layout_cache.borrow_mut() = None;
+        self.layout_paint_ready.set(false);
+        self.layout_text_ink_extent.set((0.0, 0.0));
         self.last_layout_solve_at.set(None);
         self.layout_burst_borrowed.set(false);
         *self.geometry_cache.borrow_mut() = None;
@@ -875,6 +893,21 @@ impl JsState {
         if let Some(dom) = self.dom.as_ref() {
             dom.clear_idle_caches();
         }
+    }
+
+    /// Whether any memoized layout, style, parse, or XPath cache currently
+    /// holds heap data that [`Self::release_layout_quiet`] can reclaim.
+    #[cfg(feature = "screenshot")]
+    pub fn has_layout_caches(&self) -> bool {
+        self.layout_cache.borrow().is_some()
+            || self.geometry_cache.borrow().is_some()
+            || self.style_cache.borrow().is_some()
+            || self.iframe_layout_cache.borrow().is_some()
+            || self.sticky_shift_cache.borrow().is_some()
+            || self.sheet_parse_cache.borrow().is_some()
+            || self.var_rules_cache.borrow().is_some()
+            || !self.shadow_sheet_parse_cache.borrow().is_empty()
+            || self.xpath_snapshot_cache.borrow().is_some()
     }
 
     pub fn new() -> Self {
@@ -946,6 +979,10 @@ impl JsState {
             // `layout_rect` op after each mutation; backs getBoundingClientRect.
             #[cfg(feature = "screenshot")]
             layout_cache: std::cell::RefCell::new(None),
+            #[cfg(feature = "screenshot")]
+            layout_paint_ready: std::cell::Cell::new(false),
+            #[cfg(feature = "screenshot")]
+            layout_text_ink_extent: std::cell::Cell::new((0.0, 0.0)),
             #[cfg(feature = "screenshot")]
             geometry_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]

@@ -388,15 +388,14 @@ pub(super) async fn run_session_actor_task(
                 let mut idle_ms: u64 = 0;
                 let mut shrunk_this_idle = false;
                 let mut last_v8_active_ns: u64 = 0;
-                // #278: defer on-demand layout release until the session goes idle
-                // so back-to-back commands (e.g. Playwright locator/innerText bursts)
-                // reuse the warm cascade/layout caches instead of rebuilding per RPC.
-                // Also arm release after a non-blank initial `page.goto()` so
-                // `/session/create` reclaims layout caches even with no follow-up RPC.
+                // #278: defer on-demand layout release until the session has been
+                // idle for >= 200ms (checked continuously via `has_layout_caches()`
+                // instead of a one-shot flag so background timer/observer rebounds
+                // during idle are also reclaimed automatically).
                 #[cfg(feature = "screenshot")]
-                let mut layout_release_pending = pages_loaded > 0
-                    && !page.url().is_empty()
-                    && !page.url().eq_ignore_ascii_case("about:blank");
+                let mut layout_idle_ms: u64 = 0;
+                #[cfg(feature = "screenshot")]
+                let mut layout_cache_seen_at: Option<std::time::Instant> = None;
                 // #70: the background-budget clock — time since the last
                 // command, and the timer level currently applied.
                 let background_after = diting::env_knobs::background_after_secs();
@@ -455,24 +454,32 @@ pub(super) async fn run_session_actor_task(
                         replay
                     } else {
                         let shared_worker = worker_ctx.active_sessions() > 1;
+                        #[cfg(feature = "screenshot")]
+                        let has_layout_caches = actor.page.inner.has_layout_caches();
+                        #[cfg(not(feature = "screenshot"))]
+                        let has_layout_caches = false;
+                        let deep_idle =
+                            shrunk_this_idle && actor.console_subs.is_empty() && !has_layout_caches;
                         let base_slice_ms = if !actor.pending_awaits.is_empty() {
                             15
                         } else if drain_budget > 0 {
                             if !actor.console_subs.is_empty() {
                                 drain_budget.min(50)
                             } else {
-                                drain_budget
+                                drain_budget.min(200)
                             }
-                        } else if shrunk_this_idle && actor.console_subs.is_empty() {
+                        } else if deep_idle {
                             2000
                         } else {
                             200
                         };
+                        let quiet_grace_ms = if deep_idle { 2000 } else { 100 };
                         let slice_ms = if shared_worker {
                             base_slice_ms.min(20)
                         } else {
                             base_slice_ms
                         };
+                        let slice_start = std::time::Instant::now();
                         let parser_gate = actor.page.inner.parser_gate();
                         let cmd = tokio::select! {
                         biased;
@@ -492,12 +499,18 @@ pub(super) async fn run_session_actor_task(
                             drain_budget = drain_budget.max(200);
                             continue;
                         },
-                        _ = actor.page.pump_event_loop_slice(slice_ms) => {
+                        quiescent = actor.page.inner.pump_event_loop_slice_with_grace(slice_ms, quiet_grace_ms) => {
+                            let elapsed_ms = (slice_start.elapsed().as_millis() as u64).max(1);
                             let v8_now = actor.page.inner.v8_active_ns();
-                            if v8_now != last_v8_active_ns {
+                            let v8_ran = v8_now != last_v8_active_ns;
+                            if v8_ran {
                                 last_v8_active_ns = v8_now;
                                 shrunk_this_idle = false;
                                 idle_ms = 0;
+                                #[cfg(feature = "screenshot")]
+                                {
+                                    layout_idle_ms = 0;
+                                }
                             }
                             actor.follow_page_navigation().await;
                             // A document.write outside any command — a
@@ -509,23 +522,50 @@ pub(super) async fn run_session_actor_task(
                             drain_console_publish(&mut actor.page, &mut actor.console_ring, &mut actor.console_subs);
                             publish_network(&mut actor.page, &mut actor.net_seen, &mut actor.console_subs);
                             actor.poll_pending_awaits().await;
-                            drain_budget = drain_budget.saturating_sub(slice_ms);
-                            // #278 on-demand layout: once the post-command
-                            // drain completes with no queued command, release
-                            // the memoized layout/style trees (rev-quiet so
-                            // the #189 band frame cache keeps hitting) so idle
-                            // RAM returns to DOM + stamp counters.
+                            if quiescent {
+                                drain_budget = 0;
+                            } else {
+                                drain_budget = drain_budget.saturating_sub(elapsed_ms.max(slice_ms));
+                            }
+                            // #278 on-demand layout: release memoized layout/style/parse
+                            // caches whenever `has_layout_caches()` is true and the
+                            // session has been idle for >= 200ms with no in-flight async
+                            // work (with a 1s backstop against noisy non-layout intervals),
+                            // so background timer rebounds are automatically reclaimed.
                             #[cfg(feature = "screenshot")]
-                            if drain_budget == 0 && layout_release_pending && diting::env_knobs::layout_release() {
-                                actor.page.inner.release_layout();
-                                crate::release_mem::release_to_os();
-                                layout_release_pending = false;
+                            {
+                                let async_busy = actor.page.inner.has_pending_async_work();
+                                if !v8_ran && !async_busy {
+                                    layout_idle_ms = layout_idle_ms.saturating_add(elapsed_ms);
+                                } else {
+                                    layout_idle_ms = 0;
+                                }
+                                if diting::env_knobs::layout_release() {
+                                    if actor.page.inner.has_layout_caches() {
+                                        let seen_at = *layout_cache_seen_at
+                                            .get_or_insert_with(std::time::Instant::now);
+                                        let quiet_ready = layout_idle_ms >= 200
+                                            && last_command_at.elapsed()
+                                                >= std::time::Duration::from_millis(200);
+                                        let noisy_backstop = last_command_at.elapsed()
+                                            >= std::time::Duration::from_millis(1000)
+                                            && seen_at.elapsed()
+                                                >= std::time::Duration::from_millis(1000);
+                                        if !async_busy && (quiet_ready || noisy_backstop) {
+                                            actor.page.inner.release_layout();
+                                            crate::release_mem::release_to_os();
+                                            layout_cache_seen_at = None;
+                                        }
+                                    } else {
+                                        layout_cache_seen_at = None;
+                                    }
+                                }
                             }
                             // #276 idle shrink: run once per quiet period (~1s
                             // parked) rather than repeating full V8 GC every 1s
                             // forever on quiescent tabs.
                             if drain_budget == 0 && !shrunk_this_idle {
-                                idle_ms = idle_ms.saturating_add(slice_ms);
+                                idle_ms = idle_ms.saturating_add(elapsed_ms);
                                 if idle_ms >= 1000 {
                                     if diting::env_knobs::realm_shrink() {
                                         actor.page.shrink_js_heap();
@@ -569,7 +609,6 @@ pub(super) async fn run_session_actor_task(
                     // mounts and module loads a click kicks off run in the
                     // idle pump, not in the command handler itself.
                     actor.page.note_command_arrived();
-                    last_command_at = std::time::Instant::now();
                     if timer_background != 0 {
                         actor.page.set_timer_background(0);
                         timer_background = 0;
@@ -704,18 +743,17 @@ pub(super) async fn run_session_actor_task(
                     }
                     actor.post_command_flush().await;
                     actor.sync_isolate_handle();
-                    // #278 on-demand layout: at a command boundary the
-                    // session owns no live layout tree — idle RAM is the
-                    // DOM plus the stamp counters, and the next geometry
-                    // read or paint rebuilds the run. The release is
-                    // rev-quiet, so the band frame cache's damage
-                    // signature (#189) keeps hitting across it.
-                    // DITING_LAYOUT_RELEASE=0 restores the old
-                    // retain-across-commands posture.
+                    // #278 on-demand layout: reset the idle-release clock at
+                    // each command boundary so back-to-back RPCs reuse warm
+                    // layout/style caches, while any idle stretch >= 200ms
+                    // reclaims them (rev-quiet so #189 band frame cache keeps
+                    // hitting). DITING_LAYOUT_RELEASE=0 disables release.
                     #[cfg(feature = "screenshot")]
                     {
-                        layout_release_pending = true;
+                        layout_idle_ms = 0;
+                        layout_cache_seen_at = None;
                     }
+                    last_command_at = std::time::Instant::now();
                     drain_budget = 1500;
                     idle_ms = 0;
                     shrunk_this_idle = false;

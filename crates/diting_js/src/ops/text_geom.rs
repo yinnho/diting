@@ -6,7 +6,7 @@ use diting_dom::DomTree;
 use diting_dom::NodeId;
 
 #[cfg(feature = "screenshot")]
-use super::layout_run::ensure_layout_run;
+use super::layout_run::ensure_paint_layout_run;
 use super::JsState;
 
 /// `text_rects`: arg1 = text-node id, arg2 = "from,to" (node-local char
@@ -20,7 +20,7 @@ pub(crate) fn run(gs: &JsState, dom: &DomTree, cmd: &str, arg1: &str, arg2: &str
         return "null".into();
     };
     let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    ensure_paint_layout_run(gs, dom, epoch);
     let cache = gs.layout_cache.borrow();
     let Some((e, run)) = cache.as_ref() else {
         return "null".into();
