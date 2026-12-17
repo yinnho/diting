@@ -246,6 +246,11 @@ fn default_wait_timeout_ms() -> u64 {
 #[derive(Debug, Deserialize)]
 pub struct SessionNavigateRequest {
     pub url: String,
+    /// Optional page readiness condition (`domcontentloaded`, `load`,
+    /// `networkidle` / `networkidle0`, `networkidle2`, `domstable`, `done`).
+    /// Defaults to `"load"` when omitted.
+    #[serde(default)]
+    pub wait_until: Option<crate::server::FetchWaitUntil>,
 }
 
 // ---------------------------------------------------------------------------
@@ -424,8 +429,12 @@ pub(crate) async fn session_navigate_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SessionNavigateRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    let wait_until = req
+        .wait_until
+        .map(crate::server::FetchWaitUntil::into_engine_wait_until);
     let resp = session::send_command(&id, |reply| session::SessionCommand::Navigate {
         url: req.url.clone(),
+        wait_until,
         reply,
     })
     .await
@@ -1232,5 +1241,30 @@ mod tests {
             AppError::BadRequest(msg) => assert!(msg.contains("invalid JSON body"), "got: {msg}"),
             _ => panic!("expected BadRequest"),
         }
+    }
+
+    #[test]
+    fn session_navigate_request_accepts_optional_wait_until() {
+        let default_req: SessionNavigateRequest =
+            serde_json::from_str(r#"{"url":"https://example.com"}"#).unwrap();
+        assert_eq!(default_req.url, "https://example.com");
+        assert_eq!(default_req.wait_until, None);
+
+        let dcl_req: SessionNavigateRequest = serde_json::from_str(
+            r#"{"url":"https://example.com","wait_until":"domcontentloaded"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            dcl_req.wait_until,
+            Some(crate::server::FetchWaitUntil::DomContentLoaded)
+        );
+
+        let idle_req: SessionNavigateRequest =
+            serde_json::from_str(r#"{"url":"https://example.com","wait_until":"networkidle"}"#)
+                .unwrap();
+        assert_eq!(
+            idle_req.wait_until,
+            Some(crate::server::FetchWaitUntil::NetworkIdle)
+        );
     }
 }

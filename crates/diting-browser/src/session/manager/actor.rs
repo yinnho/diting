@@ -577,7 +577,11 @@ pub(super) async fn run_session_actor_task(
                     let duty_before = actor.page.inner.v8_active_ns();
                     actor.sync_isolate_handle();
                     match cmd {
-                        SessionCommand::Navigate { url, reply } => actor.on_navigate(url, reply, &mut cmd_rx).await,
+                        SessionCommand::Navigate {
+                            url,
+                            wait_until,
+                            reply,
+                        } => actor.on_navigate(url, wait_until, reply, &mut cmd_rx).await,
                         SessionCommand::InitialNavigation { reply } => actor.on_initial_navigation(reply).await,
                         SessionCommand::NavigateCdp { url, park, reply } => actor.on_navigate_cdp(url, park, reply, &mut cmd_rx).await,
                         SessionCommand::NavigateHistoryCdp { index, reply } => {
@@ -847,6 +851,7 @@ impl SessionActor {
     async fn on_navigate(
         &mut self,
         url: String,
+        wait_until: Option<diting::diting_browser::lifecycle::WaitUntil>,
         reply: oneshot::Sender<Result<SessionNavResponse, String>>,
         cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
     ) {
@@ -906,8 +911,10 @@ impl SessionActor {
                 // Scoped so the pinned goto (which holds
                 // page) drops before the post-landing
                 // bookkeeping borrows the page again.
+                let engine_wait =
+                    wait_until.unwrap_or(diting::diting_browser::lifecycle::WaitUntil::Load);
                 let nav_result = {
-                    let mut goto = std::pin::pin!(page.goto(&url));
+                    let mut goto = std::pin::pin!(page.goto_with_wait(&url, engine_wait));
                     loop {
                         tokio::select! {
                             biased;
@@ -946,6 +953,12 @@ impl SessionActor {
                 nav_shared.end();
                 match nav_result {
                     Ok(()) => {
+                        if matches!(
+                            wait_until,
+                            Some(diting::diting_browser::lifecycle::WaitUntil::DomStable)
+                        ) {
+                            page.inner.wait_dom_stable(0, 15_000).await;
+                        }
                         #[cfg(feature = "screenshot")]
                         {
                             page.band_frame_cache = None;

@@ -26,6 +26,14 @@ const SOON_WORK_MS: u64 = 3_500;
 const DELAYED_SHELL_GRACE_MS: u64 = 11_000;
 const IN_FLIGHT_NET_GRACE_MS: u64 = 3_500;
 const IN_FLIGHT_NET_MAX_AGE_MS: u64 = 5_000;
+/// Consecutive unchanged 250ms ticks (~500ms) after which a full (`>= 1200` char)
+/// page with no pending modules or empty outlets treats remaining in-flight
+/// requests as background telemetry rather than render-blocking data fetches.
+const STEADY_FULL_TEXT_SLICES: u32 = 2;
+/// Consecutive unchanged 250ms ticks (~1s) after which a populated (`>= 200B`)
+/// page with no in-flight network, pending modules, delayed one-shot timers, or
+/// empty outlets treats remaining timers as background heartbeats.
+const STEADY_SHORT_TEXT_SLICES: u32 = 4;
 const MAIN_OUTLET_MIN_CHARS: usize = 40;
 const META_REFRESH_STUB_MAX_CHARS: usize = 400;
 const META_REFRESH_MAX_DELAY_SECS: f64 = 10.0;
@@ -132,6 +140,7 @@ pub(crate) struct ReadinessSignals {
     pub(crate) soon_work: bool,
     pub(crate) delayed_oneshot: bool,
     pub(crate) output_grew: bool,
+    pub(crate) steady_unchanged_slices: u32,
 }
 
 impl ReadinessSignals {
@@ -175,7 +184,14 @@ pub(crate) fn decide_readiness(signals: ReadinessSignals, elapsed: Duration) -> 
         return ReadinessDecision::Wait("main_outlet_empty");
     }
     if signals.in_flight_network && elapsed < Duration::from_millis(IN_FLIGHT_NET_GRACE_MS) {
-        return ReadinessDecision::Wait("in_flight_network");
+        let full_and_steady = !signals.text_short
+            && !signals.output_grew
+            && !signals.non_success_status
+            && !signals.unfilled()
+            && signals.steady_unchanged_slices >= STEADY_FULL_TEXT_SLICES;
+        if !full_and_steady {
+            return ReadinessDecision::Wait("in_flight_network");
+        }
     }
     if signals.non_success_status
         && (signals.soon_work || signals.delayed_oneshot)
@@ -190,9 +206,13 @@ pub(crate) fn decide_readiness(signals: ReadinessSignals, elapsed: Duration) -> 
         return ReadinessDecision::Ready;
     }
     if signals.text_bytes >= SHELL_BYTES
-        && !signals.soon_work
         && !signals.delayed_oneshot
         && !signals.unfilled()
+        && (!signals.soon_work
+            || (!signals.in_flight_network
+                && !signals.non_success_status
+                && !signals.output_grew
+                && signals.steady_unchanged_slices >= STEADY_SHORT_TEXT_SLICES))
     {
         return ReadinessDecision::Ready;
     }
@@ -626,6 +646,7 @@ impl Page {
             soon_work,
             delayed_oneshot: rt_signals.delayed_oneshot,
             output_grew: false,
+            steady_unchanged_slices: 0,
         }
     }
 
@@ -695,6 +716,7 @@ impl Page {
             let output_ref = prev_output.as_deref().unwrap_or("");
             let mut signals = self.probe_readiness_signals(output_ref, unchanged_slices >= 2);
             signals.output_grew = output_grew;
+            signals.steady_unchanged_slices = unchanged_slices;
             match decide_readiness(signals, elapsed) {
                 ReadinessDecision::Ready | ReadinessDecision::GraceExpired => {
                     return prev_output.unwrap_or_default();
@@ -824,6 +846,7 @@ mod tests {
             soon_work: false,
             delayed_oneshot: false,
             output_grew: false,
+            steady_unchanged_slices: 0,
         };
         assert_eq!(
             decide_readiness(base, Duration::ZERO),
@@ -951,6 +974,56 @@ mod tests {
         assert_eq!(
             decide_readiness(inflight_long, Duration::from_millis(500)),
             ReadinessDecision::Wait("in_flight_network")
+        );
+        // Once a full (>= 1200 char) page stays unchanged across 2 ticks with
+        // no growth, trailing background fetches do not hold it for 3.5s.
+        let inflight_long_steady = ReadinessSignals {
+            steady_unchanged_slices: STEADY_FULL_TEXT_SLICES,
+            ..inflight_long
+        };
+        assert_eq!(
+            decide_readiness(inflight_long_steady, Duration::from_millis(500)),
+            ReadinessDecision::Ready
+        );
+        // If content is still growing, keep waiting for in-flight network.
+        let inflight_long_growing = ReadinessSignals {
+            output_grew: true,
+            ..inflight_long_steady
+        };
+        assert_eq!(
+            decide_readiness(inflight_long_growing, Duration::from_millis(500)),
+            ReadinessDecision::Wait("in_flight_network")
+        );
+
+        // Populated short page (>= SHELL_BYTES) with a recurring non-interval
+        // heartbeat timer exits once steady for 4 ticks, while tiny shells
+        // (< SHELL_BYTES) and delayed oneshots still wait their full grace.
+        let short_heartbeat_steady = ReadinessSignals {
+            text_bytes: 500,
+            text_short: true,
+            soon_work: true,
+            steady_unchanged_slices: STEADY_SHORT_TEXT_SLICES,
+            ..base
+        };
+        assert_eq!(
+            decide_readiness(short_heartbeat_steady, Duration::from_millis(1_000)),
+            ReadinessDecision::Ready
+        );
+        let tiny_shell_steady = ReadinessSignals {
+            text_bytes: 80,
+            ..short_heartbeat_steady
+        };
+        assert_eq!(
+            decide_readiness(tiny_shell_steady, Duration::from_millis(1_000)),
+            ReadinessDecision::Wait("soon_work")
+        );
+        let delayed_short_steady = ReadinessSignals {
+            delayed_oneshot: true,
+            ..short_heartbeat_steady
+        };
+        assert_eq!(
+            decide_readiness(delayed_short_steady, Duration::from_millis(1_000)),
+            ReadinessDecision::Wait("soon_work")
         );
 
         let short_inflight_shell = ReadinessSignals {

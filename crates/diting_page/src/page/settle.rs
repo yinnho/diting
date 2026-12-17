@@ -61,11 +61,11 @@ impl StabilityMode {
 impl Page {
     /// Pump the event loop until pending work settles: dynamic external
     /// script fetches land and execute, inflight XHR/fetch resolve, and
-    /// timers tick. A page with nothing pending leaves on the 500ms fast
-    /// path (upstream a6bb741). `DITING_DYNAMIC_SCRIPT_SETTLE_MS`
-    /// (default 3s) still caps a dynamic script or stylesheet fetch. A
-    /// live ES `import()` keeps the loop turning until that graph finishes;
-    /// synchronous work inside the pump is bounded separately per task.
+    /// timers tick. A page with nothing pending leaves on the fast idle path
+    /// (350ms ceiling, or `dynamic_cap_ms` when tighter).
+    /// `DITING_DYNAMIC_SCRIPT_SETTLE_MS` (default 1.2s) caps dynamic script,
+    /// stylesheet, or `import()` fetches so slow third-party telemetry chunks
+    /// do not burn extra seconds after `DOMContentLoaded`.
     pub(super) async fn settle_pending_work_until(
         &mut self,
         ceiling: Option<tokio::time::Instant>,
@@ -75,21 +75,29 @@ impl Page {
         let env_dynamic_ms = std::env::var("DITING_DYNAMIC_SCRIPT_SETTLE_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(3_000)
-            .max(500);
+            .unwrap_or(1_200)
+            .max(100);
         let dynamic_settle_ms = match dynamic_cap_ms {
-            Some(cap) => env_dynamic_ms.min(cap.max(500)),
+            Some(cap) => env_dynamic_ms.min(cap.max(50)),
             None => env_dynamic_ms,
         };
         let started = tokio::time::Instant::now();
         if ceiling.is_some_and(|c| started >= c) {
             return;
         }
-        let mut deadline = started + tokio::time::Duration::from_millis(500);
+        let base_ms = dynamic_settle_ms.min(350);
+        let import_settle_ms = if dynamic_cap_ms.is_some() {
+            dynamic_settle_ms
+        } else {
+            dynamic_settle_ms.max(5_000)
+        };
+        let mut deadline = started + tokio::time::Duration::from_millis(base_ms);
         let mut dynamic_deadline = started + tokio::time::Duration::from_millis(dynamic_settle_ms);
+        let mut import_deadline = started + tokio::time::Duration::from_millis(import_settle_ms);
         if let Some(c) = ceiling {
             deadline = deadline.min(c);
             dynamic_deadline = dynamic_deadline.min(c);
+            import_deadline = import_deadline.min(c);
         }
         let mut idle_count = 0u32;
         let mut idle_sleep_ms = 1u64;
@@ -103,11 +111,13 @@ impl Page {
             let pending_subwork = js.has_pending_module_load()
                 || js.has_pending_dynamic_scripts()
                 || js.has_pending_iframe_loads();
-            // Bound lazy `import()` by `dynamic_deadline` too so a stalled
-            // background chunk cannot hold `Page.navigate` hostage until the
-            // outer 30s `nav_deadline` fires.
-            if now >= deadline && (now >= dynamic_deadline || (!import_pending && !pending_subwork))
-            {
+            // Dynamic scripts/stylesheets/iframes are bounded by `dynamic_deadline`
+            // so slow third-party chunks never burn extra seconds; a live ES
+            // `import()` graph gets up to `import_deadline` on the primary settle
+            // pass (while stalled imports break at `dynamic_settle_ms` below).
+            let subwork_keep_waiting = pending_subwork && now < dynamic_deadline;
+            let import_keep_waiting = import_pending && now < import_deadline;
+            if now >= deadline && !subwork_keep_waiting && !import_keep_waiting {
                 break;
             }
             let slice_ms = ceiling

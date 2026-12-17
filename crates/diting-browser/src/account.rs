@@ -620,6 +620,7 @@ async fn run_verify_probe(
     let probe_shields: Vec<&'static str> = Vec::new();
     crate::session::send_command(sid, |reply| crate::session::SessionCommand::Navigate {
         url: url.to_string(),
+        wait_until: None,
         reply,
     })
     .await
@@ -804,6 +805,7 @@ pub async fn login(
         if let Err(e) =
             crate::session::send_command(&sid, |reply| crate::session::SessionCommand::Navigate {
                 url: url.to_string(),
+                wait_until: None,
                 reply,
             })
             .await

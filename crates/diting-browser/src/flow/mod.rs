@@ -289,8 +289,20 @@ async fn exec_step(
     match op {
         "navigate" => {
             let url = str_arg(a, "url", op)?;
+            let wait_until = match a.get("wait_until") {
+                Some(v) if !v.is_null() => Some(
+                    serde_json::from_value::<crate::server::FetchWaitUntil>(v.clone())
+                        .map_err(|e| format!("step 'navigate': invalid wait_until: {e}"))?
+                        .into_engine_wait_until(),
+                ),
+                _ => None,
+            };
             let r = mgr
-                .send(sid, |reply| C::Navigate { url: url.clone(), reply })
+                .send(sid, |reply| C::Navigate {
+                    url: url.clone(),
+                    wait_until,
+                    reply,
+                })
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(r).map_err(|e| e.to_string())

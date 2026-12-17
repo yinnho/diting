@@ -44,7 +44,7 @@ pub enum FetchWaitUntil {
 }
 
 impl FetchWaitUntil {
-    fn into_engine_wait_until(self) -> diting::diting_browser::lifecycle::WaitUntil {
+    pub(crate) fn into_engine_wait_until(self) -> diting::diting_browser::lifecycle::WaitUntil {
         use diting::diting_browser::lifecycle::WaitUntil;
         match self {
             Self::DomContentLoaded => WaitUntil::DomContentLoaded,

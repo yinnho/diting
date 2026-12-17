@@ -1456,9 +1456,8 @@ impl Page {
         module_sources.clear();
 
         let pre_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(300));
-        self.settle_pending_work_until(pre_load_ceil, None).await;
-
         if self.pending_parser_media.is_empty() {
+            self.settle_pending_work_until(pre_load_ceil, None).await;
             if let Some(js) = &mut self.js {
                 let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
                 let _ = js.execute_script("<load-events>",
@@ -1468,13 +1467,19 @@ impl Page {
                 js.disarm_watchdog(load_wd);
             }
 
-            // Load handlers routinely kick off their own async work: the
-            // byte-WAF PoW spins a setInterval from `<body onload="readygo()">`
-            // that ends in a location.reload(), analytics fire fetches. Bound
-            // this post-load window tighter (1s dynamic cap) so lazy telemetry
+            // Load handlers routinely kick off their own async work (e.g.
+            // byte-WAF PoW setInterval or analytics fetches). Bound this
+            // post-load window tight (400ms dynamic cap) so lazy telemetry
             // chunks never double-bill navigation time after `load` already fired.
             let post_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
-            self.settle_pending_work_until(post_load_ceil, Some(1_000))
+            self.settle_pending_work_until(post_load_ceil, Some(400))
+                .await;
+        } else {
+            // CDP deferred-load path (`fetch_parser_media`): DCL already fired
+            // and `load` is deferred until parser media finishes asynchronously.
+            // Keep pre-return settle brief so trailing analytics/lazy chunks do
+            // not stall `Page.navigate` / `DOMContentLoaded` for seconds.
+            self.settle_pending_work_until(pre_load_ceil, Some(200))
                 .await;
         }
         if let Some(js) = &self.js {

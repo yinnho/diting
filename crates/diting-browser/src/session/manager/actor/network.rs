@@ -52,7 +52,7 @@ impl SessionActor {
         let (tx, rx) = oneshot::channel();
         self.last_nav_failure = None;
         self.page.inner.set_parser_commit(park);
-        self.on_navigate(url, tx, cmd_rx).await;
+        self.on_navigate(url, None, tx, cmd_rx).await;
         self.page.inner.set_parser_commit(false);
         let mut nav = rx
             .await

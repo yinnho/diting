@@ -297,6 +297,7 @@ pub type InspectorHandle = (
 pub enum SessionCommand {
     Navigate {
         url: String,
+        wait_until: Option<diting::diting_browser::lifecycle::WaitUntil>,
         reply: oneshot::Sender<Result<SessionNavResponse, String>>,
     },
     /// The result of the navigation the session performed while it was

@@ -461,6 +461,7 @@ async fn set_url(
     }
     let res = send_command(&engine, |reply| SessionCommand::Navigate {
         url: url.to_string(),
+        wait_until: None,
         reply,
     })
     .await;
@@ -512,6 +513,7 @@ async fn refresh(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response 
     };
     let res = send_command(&engine, |reply| SessionCommand::Navigate {
         url: cur,
+        wait_until: None,
         reply,
     })
     .await;

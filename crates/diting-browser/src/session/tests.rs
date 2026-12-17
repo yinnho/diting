@@ -1316,6 +1316,7 @@ async fn viewport_command_pins_viewport_across_navigation() {
     // The override must survive a later navigation.
     mgr.send(&sid, |reply| SessionCommand::Navigate {
         url: format!("http://127.0.0.1:{port}/n"),
+        wait_until: None,
         reply,
     })
     .await
@@ -2311,6 +2312,7 @@ async fn navigate_in_flight_serves_old_frame_and_defers_other_commands() {
         .cmd_tx
         .send(SessionCommand::Navigate {
             url: format!("http://127.0.0.1:{port}/b.html"),
+            wait_until: None,
             reply: nav_tx,
         })
         .expect("session channel alive");
@@ -2472,6 +2474,7 @@ async fn sync_js_hold_still_serves_default_screenshot_polls() {
             .cmd_tx
             .send(SessionCommand::Navigate {
                 url: format!("http://127.0.0.1:{port}/c.html"),
+                wait_until: None,
                 reply: nav_tx,
             })
             .expect("session channel alive");
@@ -2851,6 +2854,7 @@ async fn create_pins_viewport_before_first_command() {
     // The pin is a real override: it rides through a navigation too.
     mgr.send(&sid, |reply| SessionCommand::Navigate {
         url: format!("http://127.0.0.1:{port}/n"),
+        wait_until: None,
         reply,
     })
     .await
