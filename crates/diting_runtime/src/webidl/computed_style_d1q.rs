@@ -49,6 +49,53 @@ fn is_valid_css_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80)
 }
 
+const KNOWN_PSEUDOS: &[&str] = &[
+    "::before",
+    "::after",
+    "::first-line",
+    "::first-letter",
+    "::marker",
+    "::backdrop",
+    "::placeholder",
+    "::selection",
+    "::file-selector-button",
+    "::cue",
+    "::target-text",
+    "::spelling-error",
+    "::grammar-error",
+    "::details-content",
+    "::checkmark",
+    "::picker-icon",
+    "::view-transition",
+];
+
+const CURRENTCOLOR_PROPS: &[&str] = &[
+    "-webkit-text-fill-color",
+    "-webkit-text-stroke-color",
+    "-webkit-text-emphasis-color",
+    "outline-color",
+    "text-decoration-color",
+    "text-emphasis-color",
+    "column-rule-color",
+    "border-block-start-color",
+    "border-block-end-color",
+    "border-inline-start-color",
+    "border-inline-end-color",
+    "row-rule-color",
+    "caret-color",
+];
+
+const EMPHASIS_KW: &[&str] = &[
+    "none",
+    "dot",
+    "circle",
+    "double-circle",
+    "triangle",
+    "sesame",
+    "filled",
+    "open",
+];
+
 /// CSSOM §6.4 `getComputedStyle(elt, pseudoElt)` pseudo-element parsing.
 /// Never throws `TypeError` for string inputs:
 /// - `null` / `undefined` / empty / string without leading `:` -> `Ok(None)` (element style)
@@ -78,26 +125,7 @@ pub(super) fn normalize_pseudo_elt(
     ) {
         return Ok(Some(format!(":{s}")));
     }
-    if matches!(
-        s.as_str(),
-        "::before"
-            | "::after"
-            | "::first-line"
-            | "::first-letter"
-            | "::marker"
-            | "::backdrop"
-            | "::placeholder"
-            | "::selection"
-            | "::file-selector-button"
-            | "::cue"
-            | "::target-text"
-            | "::spelling-error"
-            | "::grammar-error"
-            | "::details-content"
-            | "::checkmark"
-            | "::picker-icon"
-            | "::view-transition"
-    ) {
+    if KNOWN_PSEUDOS.contains(&s.as_str()) {
         return Ok(Some(s));
     }
     if let Some(rest) = s
@@ -144,27 +172,17 @@ pub(super) fn is_empty_computed_style(
     if get_prop(scope, eo, "_nid").is_none_or(|v| v.is_null_or_undefined()) {
         return false;
     }
+    let doc_opt = get_prop(scope, eo, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let is_conn = get_prop(scope, eo, "isConnected").is_some_and(|v| v.boolean_value(scope));
     if is_conn {
-        if let Some(doc) = get_prop(scope, eo, "ownerDocument")
-            .filter(|v| v.is_object() && !v.is_null())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(dv) = get_prop(scope, doc, "defaultView") {
-                if dv.is_null() {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return doc_opt
+            .and_then(|doc| get_prop(scope, doc, "defaultView"))
+            .is_some_and(|dv| dv.is_null());
     }
-    if let Some(doc) = get_prop(scope, eo, "ownerDocument")
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let has_view =
-            get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined());
-        if has_view {
+    if let Some(doc) = doc_opt {
+        if get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined()) {
             if let Some(iframe) = get_prop(scope, doc, "_iframeEl")
                 .filter(|v| v.is_object() && !v.is_null())
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -181,75 +199,239 @@ pub(super) fn is_empty_computed_style(
     true
 }
 
+/// Hard cap on per-realm cached `getComputedStyle` snapshots retained in
+/// `global.__diting_cs_st` (FIFO eviction ring prevents V8 wrapper retention
+/// from accumulating hundreds/thousands of snapshots on long-lived pages).
+const CS_CACHE_CAP: u32 = 64;
+
+fn wm_insert_bounded(
+    scope: &mut v8::PinScope<'_, '_>,
+    st_arr: Local<'_, v8::Array>,
+    wm: Local<'_, v8::Object>,
+    slots: (u32, u32),
+    key: Local<'_, v8::Value>,
+    val: Local<'_, v8::Value>,
+) {
+    let (ring_slot, head_slot) = slots;
+    let ring = match st_arr
+        .get_index(scope, ring_slot)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        Some(r) => r,
+        None => {
+            let r = v8::Array::new(scope, CS_CACHE_CAP as i32);
+            st_arr.set_index(scope, ring_slot, r.into());
+            r
+        }
+    };
+    let head = st_arr
+        .get_index(scope, head_slot)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+        % CS_CACHE_CAP;
+    if let Some(old_key) = ring
+        .get_index(scope, head)
+        .filter(|v| !v.is_null_or_undefined() && !v.strict_equals(key))
+    {
+        let dk = v8::String::new_from_one_byte(scope, b"delete", v8::NewStringType::Internalized)
+            .unwrap();
+        if let Some(dfn) = wm
+            .get(scope, dk.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = dfn.call(tc, wm.into(), &[old_key]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    ring.set_index(scope, head, key);
+    let next = v8::Integer::new_from_unsigned(scope, (head + 1) % CS_CACHE_CAP);
+    st_arr.set_index(scope, head_slot, next.into());
+    wm_set(scope, wm, key, val);
+}
+
 pub(super) fn get_snapshot_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Value>,
     pseudo_name: Option<&str>,
 ) -> Local<'s, v8::Object> {
-    let cacheable = (!el.is_null() && el.is_object()) || el.is_function();
-    let st_arr = get_prop(scope, global, "__diting_cs_st")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
-
-    if let Some(pn) = pseudo_name {
-        if cacheable {
-            if let Some(ps_wm) = st_arr
-                .and_then(|a| a.get_index(scope, 1))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let per_pseudo = match wm_get(scope, ps_wm, el)
-                    .filter(|v| !v.is_undefined())
-                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-                {
-                    Some(m) => m,
-                    None => {
-                        let m = v8::Map::new(scope);
-                        wm_set(scope, ps_wm, el, m.into());
-                        m
-                    }
-                };
-                let pk = v8_str(scope, pn);
-                if let Some(hit) = per_pseudo
-                    .get(scope, pk.into())
-                    .filter(|v| !v.is_undefined())
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    return hit;
-                }
-                let snap = new_empty_snapshot(scope);
-                let _ = per_pseudo.set(scope, pk.into(), snap.into());
-                return snap;
-            }
-        }
+    if !((!el.is_null() && el.is_object()) || el.is_function()) {
         return new_empty_snapshot(scope);
     }
-
-    if cacheable {
-        if let Some(el_wm) = st_arr
-            .and_then(|a| a.get_index(scope, 0))
+    let Some(st) = get_prop(scope, global, "__diting_cs_st")
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    else {
+        return new_empty_snapshot(scope);
+    };
+    let wm_idx = u32::from(pseudo_name.is_some());
+    let Some(wm) = st
+        .get_index(scope, wm_idx)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return new_empty_snapshot(scope);
+    };
+    if let Some(pn) = pseudo_name {
+        let per_pseudo = match wm_get(scope, wm, el)
+            .filter(|v| !v.is_undefined())
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        {
+            Some(m) => m,
+            None => {
+                let m = v8::Map::new(scope);
+                wm_insert_bounded(scope, st, wm, (4, 5), el, m.into());
+                m
+            }
+        };
+        let pk = v8_str(scope, pn);
+        if let Some(hit) = per_pseudo
+            .get(scope, pk.into())
+            .filter(|v| !v.is_undefined())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(hit) = wm_get(scope, el_wm, el)
-                .filter(|v| !v.is_undefined())
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                return hit;
-            }
-            let snap = new_empty_snapshot(scope);
-            wm_set(scope, el_wm, el, snap.into());
-            return snap;
+            return hit;
         }
+        let snap = new_empty_snapshot(scope);
+        let _ = per_pseudo.set(scope, pk.into(), snap.into());
+        return snap;
     }
-    new_empty_snapshot(scope)
+    if let Some(hit) = wm_get(scope, wm, el)
+        .filter(|v| !v.is_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return hit;
+    }
+    let snap = new_empty_snapshot(scope);
+    wm_insert_bounded(scope, st, wm, (2, 3), el, snap.into());
+    snap
 }
 
 fn new_empty_snapshot<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Object> {
     let snap = v8::Object::new(scope);
     let nul = v8::null(scope);
     let neg1 = v8::Number::new(scope, -1.0);
+    let f = v8::Boolean::new(scope, false);
     set_prop(scope, snap, "rendered", nul.into());
     set_prop(scope, snap, "epoch", neg1.into());
+    set_prop(scope, snap, "customAll", f.into());
     snap
+}
+
+fn el_nid_and_arg2(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Value>,
+    pseudo_name: Option<&str>,
+) -> Option<(u32, String)> {
+    let el_o = Local::<v8::Object>::try_from(el)
+        .ok()
+        .filter(|_| !el.is_null_or_undefined())?;
+    let nid_v = get_prop(scope, el_o, "_nid").filter(|v| !v.is_null_or_undefined())?;
+    let nid_i = nid_v.int32_value(scope).unwrap_or(0);
+    if nid_i < 0 {
+        return None;
+    }
+    let vp_suffix = get_prop(scope, el_o, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .filter(|d| get_prop(scope, *d, "_iframeEl").is_some_and(|v| v.is_object()))
+        .and_then(|_| call_global(scope, global, "_ditingIframeViewport", &[el]))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|ivp| get_prop(scope, ivp, "arg"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    let arg2 = match (pseudo_name, vp_suffix) {
+        (Some(p), Some(vp)) => format!("{p}|vp={vp}"),
+        (None, Some(vp)) => format!("|vp={vp}"),
+        (Some(p), None) => p.to_string(),
+        (None, None) => String::new(),
+    };
+    Some((nid_i as u32, arg2))
+}
+
+fn call_custom_op(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Value>,
+    pseudo_name: Option<&str>,
+    op_name: &str,
+    extra: Option<&str>,
+) -> Option<String> {
+    let (nid, arg2) = el_nid_and_arg2(scope, global, el, pseudo_name)?;
+    let ops =
+        get_prop(scope, global, "_OPS").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+    v8::tc_scope!(let tc, scope);
+    let nv: Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+    let av: Local<v8::Value> = v8_str(tc, &arg2).into();
+    let res = match extra {
+        Some(p) => {
+            let pv: Local<v8::Value> = v8_str(tc, p).into();
+            call_method(tc, ops, op_name, &[nv, av, pv])
+        }
+        None => call_method(tc, ops, op_name, &[nv, av]),
+    }
+    .and_then(|v| Local::<v8::String>::try_from(v).ok())
+    .map(|s| s.to_rust_string_lossy(tc));
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    res
+}
+
+fn hydrate_all_custom_props(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Value>,
+    pseudo_name: Option<&str>,
+    snapshot: Local<'_, v8::Object>,
+) {
+    if get_prop(scope, snapshot, "customAll").is_some_and(|v| v.boolean_value(scope)) {
+        return;
+    }
+    let Some(rend) = get_prop(scope, snapshot, "rendered")
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let t = v8::Boolean::new(scope, true);
+    set_prop(scope, snapshot, "customAll", t.into());
+    let Some(raw) = call_custom_op(
+        scope,
+        global,
+        el,
+        pseudo_name,
+        "op_dom_custom_props_all",
+        None,
+    ) else {
+        return;
+    };
+    if raw.is_empty() || raw == "{}" {
+        return;
+    }
+    v8::tc_scope!(let tc, scope);
+    let raw_js = v8_str(tc, &raw);
+    if let Some(all_obj) =
+        v8::json::parse(tc, raw_js).and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        if let Some(keys) = all_obj.get_own_property_names(tc, Default::default()) {
+            for i in 0..keys.length() {
+                if !tc.can_continue() {
+                    break;
+                }
+                if let Some(k) = keys.get_index(tc, i) {
+                    if let Some(v) = all_obj.get(tc, k) {
+                        let _ = rend.set(tc, k, v);
+                    }
+                }
+            }
+        }
+    }
+    if tc.has_caught() && tc.can_continue() {
+        tc.reset();
+    }
 }
 
 pub(super) fn refresh_rendered_for_ctx(
@@ -269,6 +451,7 @@ pub(super) fn refresh_rendered_for_ctx(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         refresh_rendered(scope, global, el, pseudo_opt.as_deref(), snapshot);
+        hydrate_all_custom_props(scope, global, el, pseudo_opt.as_deref(), snapshot);
     }
 }
 
@@ -290,32 +473,13 @@ fn refresh_rendered(
     }
     let nv = v8::Number::new(scope, now);
     let nul = v8::null(scope);
+    let f = v8::Boolean::new(scope, false);
     set_prop(scope, snapshot, "epoch", nv.into());
     set_prop(scope, snapshot, "rendered", nul.into());
+    set_prop(scope, snapshot, "customAll", f.into());
 
-    let Some(el_o) = Local::<v8::Object>::try_from(el)
-        .ok()
-        .filter(|_| !el.is_null_or_undefined())
-    else {
+    let Some((nid, arg2_str)) = el_nid_and_arg2(scope, global, el, pseudo_name) else {
         return;
-    };
-    let Some(nid_v) = get_prop(scope, el_o, "_nid").filter(|v| !v.is_null_or_undefined()) else {
-        return;
-    };
-    let nid = nid_v.int32_value(scope).unwrap_or(0);
-    let vp_suffix = get_prop(scope, el_o, "ownerDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|d| get_prop(scope, *d, "_iframeEl").is_some_and(|v| v.is_object()))
-        .and_then(|_| call_global(scope, global, "_ditingIframeViewport", &[el]))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|ivp| get_prop(scope, ivp, "arg"))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope));
-    let arg2_str = match (pseudo_name, vp_suffix) {
-        (Some(p), Some(vp)) => format!("{p}|vp={vp}"),
-        (None, Some(vp)) => format!("|vp={vp}"),
-        (Some(p), None) => p.to_string(),
-        (None, None) => String::new(),
     };
     v8::tc_scope!(let tc, scope);
     let cmd = v8_str(tc, "computed_style");
@@ -481,6 +645,73 @@ pub(super) fn lookup_prop(
     base
 }
 
+fn inline_non_wide(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: Local<'_, v8::Object>,
+    pseudo_ref: Option<&str>,
+    prop: &str,
+) -> Option<String> {
+    if pseudo_ref.is_some() {
+        return None;
+    }
+    let spec = read_inline_prop(scope, target, prop);
+    (!spec.is_empty() && !is_css_wide_kw(&spec)).then_some(spec)
+}
+
+fn fill_prop(
+    dst: &mut String,
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+    prop: &str,
+) {
+    if dst.is_empty() {
+        *dst = lookup_prop(scope, global, ctx, prop);
+    }
+}
+
+fn lookup_sides4(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+    prefix: &str,
+) -> String {
+    let p = |s: &str| {
+        if prefix.is_empty() {
+            s.to_string()
+        } else {
+            format!("{prefix}-{s}")
+        }
+    };
+    let t = lookup_prop(scope, global, ctx, &p("top"));
+    let r = lookup_prop(scope, global, ctx, &p("right"));
+    let b = lookup_prop(scope, global, ctx, &p("bottom"));
+    let l = lookup_prop(scope, global, ctx, &p("left"));
+    css_collapse4(&t, &r, &b, &l)
+}
+
+fn lookup_edge_tri(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+    prefix: &str,
+) -> Option<String> {
+    let w = lookup_prop(scope, global, ctx, &format!("{prefix}-width"));
+    let s = lookup_prop(scope, global, ctx, &format!("{prefix}-style"));
+    let c = lookup_prop(scope, global, ctx, &format!("{prefix}-color"));
+    (!w.is_empty() && !s.is_empty() && !c.is_empty()).then(|| format!("{w} {s} {c}"))
+}
+
+fn lookup_all<const N: usize>(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+    names: [&str; N],
+) -> Option<[String; N]> {
+    let vals = names.map(|n| lookup_prop(scope, global, ctx, n));
+    vals.iter().all(|v| !v.is_empty()).then_some(vals)
+}
+
 fn lookup_prop_base(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -518,10 +749,31 @@ fn lookup_prop_base(
     }
     let has_rendered =
         get_prop(scope, snapshot, "rendered").is_some_and(|v| v.is_object() && !v.is_null());
-    // When `snapshot.rendered` is populated for a connected node, absent `--*`
-    // means guaranteed-invalid (or undeclared) — NEVER fall back to raw inline!
+    // When `snapshot.rendered` is populated for a connected node, resolve `--*`
+    // lazily via `op_dom_custom_prop` (caching non-empty hits on `rendered`)
+    // and NEVER fall back to raw inline (guaranteed-invalid).
     if kebab.starts_with("--") && has_rendered {
-        return String::new();
+        if get_prop(scope, snapshot, "customAll").is_some_and(|v| v.boolean_value(scope)) {
+            return String::new();
+        }
+        let val = call_custom_op(
+            scope,
+            global,
+            el,
+            pseudo_ref,
+            "op_dom_custom_prop",
+            Some(&kebab),
+        )
+        .unwrap_or_default();
+        if !val.is_empty() {
+            if let Some(rend) = get_prop(scope, snapshot, "rendered")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let rv = v8_str(scope, &val);
+                set_prop(scope, rend, &kebab, rv.into());
+            }
+        }
+        return val;
     }
 
     if pseudo_ref.is_none() && matches!(kebab.as_str(), "left" | "top" | "right" | "bottom") {
@@ -625,30 +877,10 @@ fn lookup_prop_base(
         return dim;
     }
 
-    if matches!(
-        kebab.as_str(),
-        "-webkit-text-fill-color"
-            | "-webkit-text-stroke-color"
-            | "-webkit-text-emphasis-color"
-            | "outline-color"
-            | "text-decoration-color"
-            | "text-emphasis-color"
-            | "column-rule-color"
-            | "border-block-start-color"
-            | "border-block-end-color"
-            | "border-inline-start-color"
-            | "border-inline-end-color"
-            | "row-rule-color"
-            | "caret-color"
-    ) {
-        if pseudo_ref.is_none() {
-            let specified = read_inline_prop(scope, target, &kebab);
+    if CURRENTCOLOR_PROPS.contains(&kebab.as_str()) {
+        if let Some(specified) = inline_non_wide(scope, target, pseudo_ref, &kebab) {
             let low = specified.trim().to_ascii_lowercase();
-            let follows = specified.is_empty()
-                || is_css_wide_kw(&specified)
-                || low == "currentcolor"
-                || (kebab == "caret-color" && low == "auto");
-            if !follows {
+            if low != "currentcolor" && !(kebab == "caret-color" && low == "auto") {
                 return css_computed_color(&specified).unwrap_or(specified);
             }
         }
@@ -656,11 +888,7 @@ fn lookup_prop_base(
     }
 
     if kebab == "margin" || kebab == "padding" {
-        let t = lookup_prop(scope, global, ctx, &format!("{kebab}-top"));
-        let r = lookup_prop(scope, global, ctx, &format!("{kebab}-right"));
-        let b = lookup_prop(scope, global, ctx, &format!("{kebab}-bottom"));
-        let l = lookup_prop(scope, global, ctx, &format!("{kebab}-left"));
-        let c = css_collapse4(&t, &r, &b, &l);
+        let c = lookup_sides4(scope, global, ctx, &kebab);
         if !c.is_empty() {
             return c;
         }
@@ -670,30 +898,16 @@ fn lookup_prop_base(
         kebab.as_str(),
         "border-top" | "border-right" | "border-bottom" | "border-left"
     ) {
-        let side = &kebab[7..];
-        let w = lookup_prop(scope, global, ctx, &format!("border-{side}-width"));
-        let s = lookup_prop(scope, global, ctx, &format!("border-{side}-style"));
-        let c = lookup_prop(scope, global, ctx, &format!("border-{side}-color"));
-        if !w.is_empty() && !s.is_empty() && !c.is_empty() {
-            return format!("{w} {s} {c}");
+        if let Some(v) = lookup_edge_tri(scope, global, ctx, &kebab) {
+            return v;
         }
     }
 
     if kebab == "border" {
-        let one = |sc: &mut v8::PinScope<'_, '_>, side: &str| {
-            let w = lookup_prop(sc, global, ctx, &format!("border-{side}-width"));
-            let s = lookup_prop(sc, global, ctx, &format!("border-{side}-style"));
-            let c = lookup_prop(sc, global, ctx, &format!("border-{side}-color"));
-            if !w.is_empty() && !s.is_empty() && !c.is_empty() {
-                format!("{w} {s} {c}")
-            } else {
-                String::new()
-            }
-        };
-        let t = one(scope, "top");
-        let r = one(scope, "right");
-        let b = one(scope, "bottom");
-        let l = one(scope, "left");
+        let t = lookup_edge_tri(scope, global, ctx, "border-top").unwrap_or_default();
+        let r = lookup_edge_tri(scope, global, ctx, "border-right").unwrap_or_default();
+        let b = lookup_edge_tri(scope, global, ctx, "border-bottom").unwrap_or_default();
+        let l = lookup_edge_tri(scope, global, ctx, "border-left").unwrap_or_default();
         return if !t.is_empty() && t == r && t == b && t == l {
             t
         } else {
@@ -734,114 +948,106 @@ fn lookup_prop_base(
     }
 
     if kebab == "flex" {
-        let g = lookup_prop(scope, global, ctx, "flex-grow");
-        let s = lookup_prop(scope, global, ctx, "flex-shrink");
-        let b = lookup_prop(scope, global, ctx, "flex-basis");
-        if !g.is_empty() && !s.is_empty() && !b.is_empty() {
+        if let Some([g, s, b]) = lookup_all(
+            scope,
+            global,
+            ctx,
+            ["flex-grow", "flex-shrink", "flex-basis"],
+        ) {
             return format!("{g} {s} {b}");
         }
     }
 
     if kebab == "flex-flow" {
-        let d = lookup_prop(scope, global, ctx, "flex-direction");
-        let w = lookup_prop(scope, global, ctx, "flex-wrap");
-        if !d.is_empty() && !w.is_empty() {
+        if let Some([d, w]) = lookup_all(scope, global, ctx, ["flex-direction", "flex-wrap"]) {
             return format!("{d} {w}");
         }
     }
 
     if kebab == "list-style" {
-        let t = lookup_prop(scope, global, ctx, "list-style-type");
-        let p = lookup_prop(scope, global, ctx, "list-style-position");
-        let i = lookup_prop(scope, global, ctx, "list-style-image");
-        if !t.is_empty() && !p.is_empty() && !i.is_empty() {
+        if let Some([t, p, i]) = lookup_all(
+            scope,
+            global,
+            ctx,
+            ["list-style-type", "list-style-position", "list-style-image"],
+        ) {
             return format!("{p} {i} {t}");
         }
     }
 
     if kebab == "background" {
-        let c = lookup_prop(scope, global, ctx, "background-color");
-        let img = lookup_prop(scope, global, ctx, "background-image");
-        let rep = lookup_prop(scope, global, ctx, "background-repeat");
-        let att = lookup_prop(scope, global, ctx, "background-attachment");
-        let pos = lookup_prop(scope, global, ctx, "background-position");
-        let size = lookup_prop(scope, global, ctx, "background-size");
-        let origin = lookup_prop(scope, global, ctx, "background-origin");
-        let clip = lookup_prop(scope, global, ctx, "background-clip");
-        if ![&c, &img, &rep, &att, &pos, &size, &origin, &clip]
-            .iter()
-            .any(|x| x.is_empty())
-        {
+        if let Some([c, img, rep, att, pos, size, origin, clip]) = lookup_all(
+            scope,
+            global,
+            ctx,
+            [
+                "background-color",
+                "background-image",
+                "background-repeat",
+                "background-attachment",
+                "background-position",
+                "background-size",
+                "background-origin",
+                "background-clip",
+            ],
+        ) {
             return format!("{c} {img} {rep} {att} {pos} / {size} {origin} {clip}");
         }
     }
 
     if kebab == "animation" {
-        let dur = lookup_prop(scope, global, ctx, "animation-duration");
-        let ease = lookup_prop(scope, global, ctx, "animation-timing-function");
-        let delay = lookup_prop(scope, global, ctx, "animation-delay");
-        let iter = lookup_prop(scope, global, ctx, "animation-iteration-count");
-        let dir = lookup_prop(scope, global, ctx, "animation-direction");
-        let fill = lookup_prop(scope, global, ctx, "animation-fill-mode");
-        let play = lookup_prop(scope, global, ctx, "animation-play-state");
-        let name = lookup_prop(scope, global, ctx, "animation-name");
-        if ![&dur, &ease, &delay, &iter, &dir, &fill, &play, &name]
-            .iter()
-            .any(|x| x.is_empty())
-        {
+        if let Some([dur, ease, delay, iter, dir, fill, play, name]) = lookup_all(
+            scope,
+            global,
+            ctx,
+            [
+                "animation-duration",
+                "animation-timing-function",
+                "animation-delay",
+                "animation-iteration-count",
+                "animation-direction",
+                "animation-fill-mode",
+                "animation-play-state",
+                "animation-name",
+            ],
+        ) {
             return css_animation_shorthand(&dur, &ease, &delay, &iter, &dir, &fill, &play, &name);
         }
     }
 
     if kebab == "transition" {
-        let prop = lookup_prop(scope, global, ctx, "transition-property");
-        let dur = lookup_prop(scope, global, ctx, "transition-duration");
-        let ease = lookup_prop(scope, global, ctx, "transition-timing-function");
-        let delay = lookup_prop(scope, global, ctx, "transition-delay");
-        let behavior = lookup_prop(scope, global, ctx, "transition-behavior");
-        if ![&prop, &dur, &ease, &delay, &behavior]
-            .iter()
-            .any(|x| x.is_empty())
-        {
+        if let Some([prop, dur, ease, delay, behavior]) = lookup_all(
+            scope,
+            global,
+            ctx,
+            [
+                "transition-property",
+                "transition-duration",
+                "transition-timing-function",
+                "transition-delay",
+                "transition-behavior",
+            ],
+        ) {
             return css_transition_shorthand(&prop, &dur, &ease, &delay, &behavior);
         }
     }
 
-    if matches!(
-        kebab.as_str(),
-        "margin-block" | "margin-inline" | "padding-block" | "padding-inline"
-    ) {
-        let axis = if kebab.ends_with("block") {
-            "block"
-        } else {
-            "inline"
-        };
-        let kind = if kebab.starts_with("margin") {
-            "margin"
-        } else {
-            "padding"
-        };
-        let a = lookup_prop(scope, global, ctx, &format!("{kind}-{axis}-start"));
-        let b = lookup_prop(scope, global, ctx, &format!("{kind}-{axis}-end"));
+    if let Some((a_nm, b_nm)) = match kebab.as_str() {
+        "margin-block" => Some(("margin-block-start", "margin-block-end")),
+        "margin-inline" => Some(("margin-inline-start", "margin-inline-end")),
+        "padding-block" => Some(("padding-block-start", "padding-block-end")),
+        "padding-inline" => Some(("padding-inline-start", "padding-inline-end")),
+        "inset-block" => Some(("top", "bottom")),
+        "inset-inline" => Some(("left", "right")),
+        _ => None,
+    } {
+        let a = lookup_prop(scope, global, ctx, a_nm);
+        let b = lookup_prop(scope, global, ctx, b_nm);
         return css_pair(&a, &b);
     }
 
     if kebab == "inset" {
-        let t = lookup_prop(scope, global, ctx, "top");
-        let r = lookup_prop(scope, global, ctx, "right");
-        let b = lookup_prop(scope, global, ctx, "bottom");
-        let l = lookup_prop(scope, global, ctx, "left");
-        return css_collapse4(&t, &r, &b, &l);
-    }
-    if kebab == "inset-block" {
-        let t = lookup_prop(scope, global, ctx, "top");
-        let b = lookup_prop(scope, global, ctx, "bottom");
-        return css_pair(&t, &b);
-    }
-    if kebab == "inset-inline" {
-        let l = lookup_prop(scope, global, ctx, "left");
-        let r = lookup_prop(scope, global, ctx, "right");
-        return css_pair(&l, &r);
+        return lookup_sides4(scope, global, ctx, "");
     }
 
     if let Some(rest) =
@@ -942,53 +1148,27 @@ fn lookup_more_shorthands(
         kebab,
         "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end"
     ) {
-        let rd_edge = |sc: &mut v8::PinScope<'_, '_>, nm: &str| -> String {
-            if pseudo_ref.is_some() {
-                return String::new();
-            }
-            let spec = read_inline_prop(sc, target, nm);
-            if spec.is_empty() || is_css_wide_kw(&spec) {
-                return String::new();
-            }
-            let (w, s, c) = parse_border_edge(&spec);
-            if !w.is_empty() && !s.is_empty() && !c.is_empty() {
-                format!("{w} {s} {c}")
-            } else {
-                String::new()
-            }
+        let shared_nm = if kebab.contains("block") {
+            "border-block"
+        } else {
+            "border-inline"
         };
-        let own = rd_edge(scope, kebab);
-        if !own.is_empty() {
-            return Some(own);
-        }
-        let shared = rd_edge(
-            scope,
-            if kebab.contains("block") {
-                "border-block"
-            } else {
-                "border-inline"
-            },
-        );
-        if !shared.is_empty() {
-            return Some(shared);
-        }
-        let w = lookup_prop(scope, global, ctx, &format!("{kebab}-width"));
-        let s = lookup_prop(scope, global, ctx, &format!("{kebab}-style"));
-        let c = lookup_prop(scope, global, ctx, &format!("{kebab}-color"));
-        if !w.is_empty() && !s.is_empty() && !c.is_empty() {
-            return Some(format!("{w} {s} {c}"));
-        }
-        return None;
-    }
-
-    if kebab == "border-block" || kebab == "border-inline" {
-        if pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, kebab);
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
+        for nm in [kebab, shared_nm] {
+            if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, nm) {
                 let (w, s, c) = parse_border_edge(&spec);
                 if !w.is_empty() && !s.is_empty() && !c.is_empty() {
                     return Some(format!("{w} {s} {c}"));
                 }
+            }
+        }
+        return lookup_edge_tri(scope, global, ctx, kebab);
+    }
+
+    if kebab == "border-block" || kebab == "border-inline" {
+        if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab) {
+            let (w, s, c) = parse_border_edge(&spec);
+            if !w.is_empty() && !s.is_empty() && !c.is_empty() {
+                return Some(format!("{w} {s} {c}"));
             }
         }
         let axis = if kebab.ends_with("block") {
@@ -1006,22 +1186,12 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "column-rule" || kebab == "row-rule" {
-        let (mut width, mut style, mut color) = (String::new(), String::new(), String::new());
-        if pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, kebab);
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
-                (width, style, color) = parse_border_edge(&spec);
-            }
-        }
-        if width.is_empty() {
-            width = lookup_prop(scope, global, ctx, &format!("{kebab}-width"));
-        }
-        if style.is_empty() {
-            style = lookup_prop(scope, global, ctx, &format!("{kebab}-style"));
-        }
-        if color.is_empty() {
-            color = lookup_prop(scope, global, ctx, &format!("{kebab}-color"));
-        }
+        let (mut width, mut style, mut color) = inline_non_wide(scope, target, pseudo_ref, kebab)
+            .map(|spec| parse_border_edge(&spec))
+            .unwrap_or_default();
+        fill_prop(&mut width, scope, global, ctx, &format!("{kebab}-width"));
+        fill_prop(&mut style, scope, global, ctx, &format!("{kebab}-style"));
+        fill_prop(&mut color, scope, global, ctx, &format!("{kebab}-color"));
         if !width.is_empty() && !color.is_empty() {
             return Some(if !style.is_empty() && style != "none" {
                 format!("{width} {style} {color}")
@@ -1033,93 +1203,57 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "scroll-margin" || kebab == "scroll-padding" {
-        if pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, kebab);
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
-                if let Some(sides) = css_expand4(&spec) {
-                    return Some(css_collapse4(&sides[0], &sides[1], &sides[2], &sides[3]));
-                }
+        if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab) {
+            if let Some(sides) = css_expand4(&spec) {
+                return Some(css_collapse4(&sides[0], &sides[1], &sides[2], &sides[3]));
             }
         }
-        let t = lookup_prop(scope, global, ctx, &format!("{kebab}-top"));
-        let r = lookup_prop(scope, global, ctx, &format!("{kebab}-right"));
-        let b = lookup_prop(scope, global, ctx, &format!("{kebab}-bottom"));
-        let l = lookup_prop(scope, global, ctx, &format!("{kebab}-left"));
-        return Some(css_collapse4(&t, &r, &b, &l));
+        return Some(lookup_sides4(scope, global, ctx, kebab));
     }
 
     if kebab == "text-emphasis" {
         let (mut style, mut color) = (String::new(), String::new());
-        if pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, kebab);
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
-                let mut parts = Vec::new();
-                for p in spec.split_whitespace() {
-                    let low = p.to_ascii_lowercase();
-                    if matches!(
-                        low.as_str(),
-                        "none"
-                            | "dot"
-                            | "circle"
-                            | "double-circle"
-                            | "triangle"
-                            | "sesame"
-                            | "filled"
-                            | "open"
-                    ) {
-                        parts.push(low);
-                    } else {
-                        color = css_computed_color(p).unwrap_or_else(|| p.to_string());
-                    }
+        if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab) {
+            let mut parts = Vec::new();
+            for p in spec.split_whitespace() {
+                let low = p.to_ascii_lowercase();
+                if EMPHASIS_KW.contains(&low.as_str()) {
+                    parts.push(low);
+                } else {
+                    color = css_computed_color(p).unwrap_or_else(|| p.to_string());
                 }
-                style = emphasis_style(&parts.join(" "));
             }
+            style = emphasis_style(&parts.join(" "));
         }
         if style.is_empty() {
             style = emphasis_style(&lookup_prop(scope, global, ctx, "text-emphasis-style"));
         }
-        if color.is_empty() {
-            color = lookup_prop(scope, global, ctx, "text-emphasis-color");
-        }
-        if !style.is_empty() && !color.is_empty() {
-            return Some(format!("{style} {color}"));
-        }
-        return None;
+        fill_prop(&mut color, scope, global, ctx, "text-emphasis-color");
+        return (!style.is_empty() && !color.is_empty()).then(|| format!("{style} {color}"));
     }
 
     if kebab == "text-wrap" {
         let (mut mode, mut tws) = (String::new(), String::new());
-        if pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, kebab);
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
-                for p in spec.to_ascii_lowercase().split_whitespace() {
-                    if p == "wrap" || p == "nowrap" {
-                        mode = p.to_string();
-                    } else if matches!(p, "auto" | "balance" | "pretty" | "stable") {
-                        tws = p.to_string();
-                    }
+        if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab) {
+            for p in spec.to_ascii_lowercase().split_whitespace() {
+                if p == "wrap" || p == "nowrap" {
+                    mode = p.to_string();
+                } else if matches!(p, "auto" | "balance" | "pretty" | "stable") {
+                    tws = p.to_string();
                 }
             }
         }
-        if mode.is_empty() {
-            mode = lookup_prop(scope, global, ctx, "text-wrap-mode");
-        }
-        if tws.is_empty() {
-            tws = lookup_prop(scope, global, ctx, "text-wrap-style");
-        }
+        fill_prop(&mut mode, scope, global, ctx, "text-wrap-mode");
+        fill_prop(&mut tws, scope, global, ctx, "text-wrap-style");
         if !tws.is_empty() && tws != "auto" {
             return Some(tws);
         }
-        if !mode.is_empty() {
-            return Some(mode);
-        }
-        return None;
+        return (!mode.is_empty()).then_some(mode);
     }
 
     if kebab == "columns" {
-        if rendered_own_prop(scope, snapshot, "column-width").is_none() && pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, kebab);
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
+        if rendered_own_prop(scope, snapshot, "column-width").is_none() {
+            if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab) {
                 let (w, c) = parse_columns(&spec);
                 return Some(columns_string(&w, &c));
             }
@@ -1130,28 +1264,18 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "font-synthesis" {
-        if pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, kebab);
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
-                let low = spec.trim().to_ascii_lowercase();
-                if low == "none" {
-                    return Some("none".to_string());
-                }
-                let on: HashSet<&str> = low.split_whitespace().collect();
-                return Some(font_synthesis_bits(
-                    if on.contains("weight") {
-                        "auto"
-                    } else {
-                        "none"
-                    },
-                    if on.contains("style") { "auto" } else { "none" },
-                    if on.contains("small-caps") {
-                        "auto"
-                    } else {
-                        "none"
-                    },
-                ));
+        if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab) {
+            let low = spec.trim().to_ascii_lowercase();
+            if low == "none" {
+                return Some("none".to_string());
             }
+            let on: HashSet<&str> = low.split_whitespace().collect();
+            let bit = |k: &str| if on.contains(k) { "auto" } else { "none" };
+            return Some(font_synthesis_bits(
+                bit("weight"),
+                bit("style"),
+                bit("small-caps"),
+            ));
         }
         let w = lookup_prop(scope, global, ctx, "font-synthesis-weight");
         let s = lookup_prop(scope, global, ctx, "font-synthesis-style");
@@ -1161,50 +1285,40 @@ fn lookup_more_shorthands(
 
     if kebab == "-webkit-text-stroke" {
         let (mut width, mut color) = (String::new(), String::new());
-        if pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, kebab);
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
-                for p in spec.split_whitespace() {
-                    let low = p.to_ascii_lowercase();
-                    if let Some(w) = match low.as_str() {
-                        "thin" => Some("1px"),
-                        "medium" => Some("3px"),
-                        "thick" => Some("5px"),
-                        _ => None,
-                    } {
-                        width = w.to_string();
-                    } else if is_len_unit_tok(&low) {
-                        width = if low == "0" {
-                            "0px".to_string()
-                        } else {
-                            p.to_string()
-                        };
+        if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab) {
+            for p in spec.split_whitespace() {
+                let low = p.to_ascii_lowercase();
+                if let Some(w) = match low.as_str() {
+                    "thin" => Some("1px"),
+                    "medium" => Some("3px"),
+                    "thick" => Some("5px"),
+                    _ => None,
+                } {
+                    width = w.to_string();
+                } else if is_len_unit_tok(&low) {
+                    width = if low == "0" {
+                        "0px".to_string()
                     } else {
-                        color = css_computed_color(p).unwrap_or_else(|| p.to_string());
-                    }
+                        p.to_string()
+                    };
+                } else {
+                    color = css_computed_color(p).unwrap_or_else(|| p.to_string());
                 }
             }
         }
-        if width.is_empty() {
-            width = lookup_prop(scope, global, ctx, "-webkit-text-stroke-width");
-        }
-        if color.is_empty() {
-            color = lookup_prop(scope, global, ctx, "-webkit-text-stroke-color");
-        }
-        if !width.is_empty() && !color.is_empty() {
-            return Some(format!("{width} {color}"));
-        }
-        return None;
+        fill_prop(&mut width, scope, global, ctx, "-webkit-text-stroke-width");
+        fill_prop(&mut color, scope, global, ctx, "-webkit-text-stroke-color");
+        return (!width.is_empty() && !color.is_empty()).then(|| format!("{width} {color}"));
     }
 
     if kebab == "offset" {
-        let path = lookup_prop(scope, global, ctx, "offset-path");
-        let dist = lookup_prop(scope, global, ctx, "offset-distance");
-        let rot = lookup_prop(scope, global, ctx, "offset-rotate");
-        if !path.is_empty() && !dist.is_empty() && !rot.is_empty() {
-            return Some(format!("{path} {dist} {rot}"));
-        }
-        return None;
+        return lookup_all(
+            scope,
+            global,
+            ctx,
+            ["offset-path", "offset-distance", "offset-rotate"],
+        )
+        .map(|[path, dist, rot]| format!("{path} {dist} {rot}"));
     }
 
     if kebab == "mask" || kebab == "-webkit-mask" {
@@ -1226,32 +1340,26 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "text-decoration" {
-        let (mut style, mut color, mut thick) = (String::new(), String::new(), String::new());
-        if pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, "text-decoration");
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
+        let (mut style, mut color, mut thick) = inline_non_wide(scope, target, pseudo_ref, kebab)
+            .map(|spec| {
                 let (_, ps, pc, pt) = parse_text_decoration(&spec);
-                style = ps;
-                color = pc;
-                thick = pt;
-            }
-        }
+                (ps, pc, pt)
+            })
+            .unwrap_or_default();
         if style.is_empty() {
             style = lookup_prop(scope, global, ctx, "text-decoration-style").to_ascii_lowercase();
         }
         if color.is_empty() {
             if let Some(sc) = rendered_own_prop(scope, snapshot, "text-decoration-color") {
                 color = sc;
-            } else if pseudo_ref.is_none() {
-                let c = read_inline_prop(scope, target, "text-decoration-color");
-                if !c.is_empty() && !is_css_wide_kw(&c) && !c.eq_ignore_ascii_case("currentcolor") {
-                    color = css_computed_color(&c).unwrap_or(c);
-                }
+            } else if let Some(c) =
+                inline_non_wide(scope, target, pseudo_ref, "text-decoration-color")
+                    .filter(|c| !c.eq_ignore_ascii_case("currentcolor"))
+            {
+                color = css_computed_color(&c).unwrap_or(c);
             }
         }
-        if thick.is_empty() {
-            thick = lookup_prop(scope, global, ctx, "text-decoration-thickness");
-        }
+        fill_prop(&mut thick, scope, global, ctx, "text-decoration-thickness");
         let line = lookup_prop(scope, global, ctx, "text-decoration-line");
         let mut bits = Vec::new();
         if !line.is_empty() && line != "none" {
@@ -1278,12 +1386,8 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "gap" {
-        let row = lookup_prop(scope, global, ctx, "row-gap");
-        let col = lookup_prop(scope, global, ctx, "column-gap");
-        if !row.is_empty() && !col.is_empty() {
-            return Some(css_pair(&row, &col));
-        }
-        return None;
+        return lookup_all(scope, global, ctx, ["row-gap", "column-gap"])
+            .map(|[row, col]| css_pair(&row, &col));
     }
 
     if kebab == "grid-area" {
@@ -1311,23 +1415,20 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "grid" {
-        let names = [
-            "grid-template-rows",
-            "grid-template-columns",
-            "grid-template-areas",
-            "grid-auto-flow",
-            "grid-auto-rows",
-            "grid-auto-columns",
-        ];
-        let mut parts = Vec::with_capacity(6);
-        for n in names {
-            let v = lookup_prop(scope, global, ctx, n);
-            if v.is_empty() {
-                return None;
-            }
-            parts.push(v);
-        }
-        return Some(parts.join(" / "));
+        return lookup_all(
+            scope,
+            global,
+            ctx,
+            [
+                "grid-template-rows",
+                "grid-template-columns",
+                "grid-template-areas",
+                "grid-auto-flow",
+                "grid-auto-rows",
+                "grid-auto-columns",
+            ],
+        )
+        .map(|parts| parts.join(" / "));
     }
 
     if let Some((a_nm, j_nm)) = match kebab {
@@ -1336,12 +1437,7 @@ fn lookup_more_shorthands(
         "place-self" => Some(("align-self", "justify-self")),
         _ => None,
     } {
-        let a = lookup_prop(scope, global, ctx, a_nm);
-        let j = lookup_prop(scope, global, ctx, j_nm);
-        if !a.is_empty() && !j.is_empty() {
-            return Some(css_pair(&a, &j));
-        }
-        return None;
+        return lookup_all(scope, global, ctx, [a_nm, j_nm]).map(|[a, j]| css_pair(&a, &j));
     }
 
     if kebab == "border-image" {
@@ -1353,70 +1449,34 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "marker" {
-        let s = lookup_prop(scope, global, ctx, "marker-start");
-        let m = lookup_prop(scope, global, ctx, "marker-mid");
-        let e = lookup_prop(scope, global, ctx, "marker-end");
-        if !s.is_empty() && !m.is_empty() && !e.is_empty() {
-            return Some(if s == m && m == e { s } else { String::new() });
-        }
-        return None;
+        return lookup_all(
+            scope,
+            global,
+            ctx,
+            ["marker-start", "marker-mid", "marker-end"],
+        )
+        .map(|[s, m, e]| if s == m && m == e { s } else { String::new() });
     }
 
     if kebab == "outline" {
-        if rendered_own_prop(scope, snapshot, "outline-style").is_none() && pseudo_ref.is_none() {
-            let spec = read_inline_prop(scope, target, "outline");
-            if !spec.is_empty() && !is_css_wide_kw(&spec) {
-                let (mut width, mut style, mut color) =
-                    (String::new(), String::new(), String::new());
-                for p in spec.split_whitespace() {
-                    if matches!(
-                        p,
-                        "none"
-                            | "hidden"
-                            | "dotted"
-                            | "dashed"
-                            | "solid"
-                            | "double"
-                            | "groove"
-                            | "ridge"
-                            | "inset"
-                            | "outset"
-                    ) {
-                        style = p.to_string();
-                    } else if let Some(w) = match p {
-                        "thin" => Some("1px"),
-                        "medium" => Some("3px"),
-                        "thick" => Some("5px"),
-                        _ => None,
-                    } {
-                        width = w.to_string();
-                    } else if is_len_unit_tok(p) {
-                        width = p.to_string();
-                    } else {
-                        color = css_computed_color(p).unwrap_or_else(|| p.to_string());
-                    }
-                }
-                if color.is_empty() {
-                    color = lookup_prop(scope, global, ctx, "outline-color");
-                }
-                if style.is_empty() {
-                    style = lookup_prop(scope, global, ctx, "outline-style");
-                }
-                if width.is_empty() {
-                    width = lookup_prop(scope, global, ctx, "outline-width");
-                }
+        if rendered_own_prop(scope, snapshot, "outline-style").is_none() {
+            if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, "outline") {
+                let (mut width, mut style, mut color) = parse_border_edge(&spec);
+                fill_prop(&mut color, scope, global, ctx, "outline-color");
+                fill_prop(&mut style, scope, global, ctx, "outline-style");
+                fill_prop(&mut width, scope, global, ctx, "outline-width");
                 if !color.is_empty() && !style.is_empty() && !width.is_empty() {
                     return Some(format!("{color} {style} {width}"));
                 }
             }
         }
-        let c = lookup_prop(scope, global, ctx, "outline-color");
-        let s = lookup_prop(scope, global, ctx, "outline-style");
-        let w = lookup_prop(scope, global, ctx, "outline-width");
-        if !c.is_empty() && !s.is_empty() && !w.is_empty() {
-            return Some(format!("{c} {s} {w}"));
-        }
-        return None;
+        return lookup_all(
+            scope,
+            global,
+            ctx,
+            ["outline-color", "outline-style", "outline-width"],
+        )
+        .map(|[c, s, w]| format!("{c} {s} {w}"));
     }
 
     None

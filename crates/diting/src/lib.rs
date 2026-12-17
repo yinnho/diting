@@ -49,6 +49,7 @@ pub fn clear_thread_caches() {
 /// active sessions remain. Every evicted cache reloads lazily on demand.
 pub fn flush_idle_global_caches() {
     diting_js::flush_idle_global_caches();
+    diting_net::flush_idle_pools();
     #[cfg(feature = "screenshot")]
     diting_layout::clear_raster_cache();
 }

@@ -5,22 +5,37 @@
 
 #[cfg(feature = "screenshot")]
 use std::collections::HashMap;
+#[cfg(feature = "screenshot")]
+use std::sync::Arc;
 
 #[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
+use diting_ops::diting_op;
+use diting_runtime::state::OpState;
 
 #[cfg(feature = "screenshot")]
 use super::cssom_value::{self, cb_inline_for, computed_style_value};
 #[cfg(feature = "screenshot")]
 use super::layout_run::{ensure_layout_run_needed, ensure_styles_needed};
 #[cfg(feature = "screenshot")]
-use super::JsState;
+use super::state::CachedUnmodeledVarRule;
+#[cfg(feature = "screenshot")]
+use super::{JsState, SharedState};
+
+#[cfg(feature = "screenshot")]
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
 
 #[cfg(feature = "screenshot")]
 fn contains_var_ci(s: &str) -> bool {
-    s.as_bytes()
-        .windows(4)
-        .any(|w| w.eq_ignore_ascii_case(b"var("))
+    contains_ascii_ci(s, b"var(")
 }
 
 #[cfg(feature = "screenshot")]
@@ -236,6 +251,54 @@ fn substitute_vars_unmodeled(
 }
 
 #[cfg(feature = "screenshot")]
+fn cached_unmodeled_var_rules(gs: &JsState) -> Option<Arc<Vec<CachedUnmodeledVarRule>>> {
+    let sheet_key = gs.sheet_parse_cache.borrow().as_ref().map(|(k, _)| *k)?;
+    if let Some(hit) = gs
+        .var_rules_cache
+        .borrow()
+        .as_ref()
+        .and_then(|(k, arc)| (*k == sheet_key).then(|| Arc::clone(arc)))
+    {
+        return Some(hit);
+    }
+    let built: Vec<CachedUnmodeledVarRule> = {
+        let guard = gs.sheet_parse_cache.borrow();
+        let (_, parsed) = guard.as_ref()?;
+        let mut out = Vec::new();
+        for r in &parsed.0 {
+            if !contains_var_ci(&r.declarations)
+                && !contains_ascii_ci(&r.declarations, b"background-attachment")
+                && !contains_ascii_ci(&r.declarations, b"perspective-origin")
+            {
+                continue;
+            }
+            let mut decls = Vec::new();
+            for (prop, raw_val) in diting_css::split_declarations(&r.declarations) {
+                if prop.starts_with("--") {
+                    continue;
+                }
+                let (val_no_imp, is_imp) = strip_important_tail(&raw_val);
+                if contains_var_ci(val_no_imp)
+                    || matches!(
+                        prop.as_str(),
+                        "background-attachment" | "perspective-origin"
+                    )
+                {
+                    decls.push((prop, val_no_imp.to_string(), is_imp));
+                }
+            }
+            if !decls.is_empty() {
+                out.push((r.selector.clone(), decls));
+            }
+        }
+        out
+    };
+    let arc = Arc::new(built);
+    *gs.var_rules_cache.borrow_mut() = Some((sheet_key, Arc::clone(&arc)));
+    Some(arc)
+}
+
+#[cfg(feature = "screenshot")]
 fn populate_unmodeled_var_props(
     gs: &JsState,
     dom: &DomTree,
@@ -243,71 +306,25 @@ fn populate_unmodeled_var_props(
     custom: &diting_css::CustomProps,
     obj: &mut serde_json::Map<String, serde_json::Value>,
 ) {
-    let missing = diting_css::props::missing_initials(custom);
-    let full_custom = if missing.is_empty() {
-        custom.clone()
-    } else {
-        let mut c = custom.clone();
-        c.extend(missing);
-        c
-    };
     let mut normal_unmodeled: HashMap<String, String> = HashMap::new();
     let mut important_unmodeled: HashMap<String, String> = HashMap::new();
 
-    let mut collect_decls = |decls: &str| {
-        if !contains_var_ci(decls)
-            && !decls.to_ascii_lowercase().contains("background-attachment")
-            && !decls.to_ascii_lowercase().contains("perspective-origin")
-        {
-            return;
-        }
-        for (prop, raw_val) in diting_css::split_declarations(decls) {
-            if prop.starts_with("--") || obj.contains_key(&prop) {
-                continue;
-            }
-            let (val_no_imp, is_imp) = strip_important_tail(&raw_val);
-            let interested = contains_var_ci(val_no_imp)
-                || matches!(
-                    prop.as_str(),
-                    "background-attachment" | "perspective-origin"
-                );
-            if !interested {
-                continue;
-            }
-            let dst = if is_imp {
-                &mut important_unmodeled
-            } else {
-                &mut normal_unmodeled
-            };
-            dst.insert(prop, val_no_imp.to_string());
-        }
-    };
-
-    // 1. Matched stylesheet rules (from cached parsed sheet; fast scan only
-    //    checking rules that mention var(/background-attachment/perspective-origin).
-    let sheet_rules: Option<Vec<(String, String)>> = {
-        let guard = gs.sheet_parse_cache.borrow();
-        guard.as_ref().map(|(_, parsed)| {
-            parsed
-                .0
-                .iter()
-                .filter(|r| {
-                    contains_var_ci(&r.declarations)
-                        || r.declarations
-                            .to_ascii_lowercase()
-                            .contains("background-attachment")
-                        || r.declarations
-                            .to_ascii_lowercase()
-                            .contains("perspective-origin")
-                })
-                .map(|r| (r.selector.clone(), r.declarations.clone()))
-                .collect()
-        })
-    };
-    if let Some(rules) = sheet_rules {
-        for (sel, decls) in rules {
-            if dom.matches_selector(nid, &sel).unwrap_or(false) {
-                collect_decls(&decls);
+    // 1. Matched stylesheet rules from the per-sheet-epoch cached Arc (zero
+    //    cloning of rules or declarations across getComputedStyle calls).
+    if let Some(rules) = cached_unmodeled_var_rules(gs) {
+        for (sel, decls) in rules.iter() {
+            if dom.matches_selector(nid, sel).unwrap_or(false) {
+                for (prop, val_no_imp, is_imp) in decls {
+                    if obj.contains_key(prop) {
+                        continue;
+                    }
+                    let dst = if *is_imp {
+                        &mut important_unmodeled
+                    } else {
+                        &mut normal_unmodeled
+                    };
+                    dst.insert(prop.clone(), val_no_imp.clone());
+                }
             }
         }
     }
@@ -317,19 +334,58 @@ fn populate_unmodeled_var_props(
         .with_node(nid, |n| n.get_attribute("style").map(str::to_string))
         .flatten()
     {
-        collect_decls(&inline);
+        if contains_var_ci(&inline)
+            || contains_ascii_ci(&inline, b"background-attachment")
+            || contains_ascii_ci(&inline, b"perspective-origin")
+        {
+            for (prop, raw_val) in diting_css::split_declarations(&inline) {
+                if prop.starts_with("--") || obj.contains_key(&prop) {
+                    continue;
+                }
+                let (val_no_imp, is_imp) = strip_important_tail(&raw_val);
+                let interested = contains_var_ci(val_no_imp)
+                    || matches!(
+                        prop.as_str(),
+                        "background-attachment" | "perspective-origin"
+                    );
+                if !interested {
+                    continue;
+                }
+                let dst = if is_imp {
+                    &mut important_unmodeled
+                } else {
+                    &mut normal_unmodeled
+                };
+                dst.insert(prop, val_no_imp.to_string());
+            }
+        }
     }
 
     for (prop, val) in important_unmodeled {
         normal_unmodeled.insert(prop, val);
     }
 
+    if normal_unmodeled.is_empty() {
+        return;
+    }
+
+    let mut full_custom: Option<diting_css::CustomProps> = None;
     for (prop, raw_val) in normal_unmodeled {
         if obj.contains_key(&prop) {
             continue;
         }
         let resolved = if contains_var_ci(&raw_val) {
-            match substitute_vars_unmodeled(&raw_val, &full_custom, 0) {
+            let custom_ref = full_custom.get_or_insert_with(|| {
+                let missing = diting_css::props::missing_initials(custom);
+                if missing.is_empty() {
+                    custom.clone()
+                } else {
+                    let mut c = custom.clone();
+                    c.extend(missing);
+                    c
+                }
+            });
+            match substitute_vars_unmodeled(&raw_val, custom_ref, 0) {
                 Some(sub) => sub,
                 None => continue, // IACVT -> fall back to initial/inherited default
             }
@@ -342,14 +398,8 @@ fn populate_unmodeled_var_props(
     }
 }
 
-/// Cascaded computed values for one element as a single JSON object.
 #[cfg(feature = "screenshot")]
-pub(super) fn computed_style_snapshot_json(
-    gs: &JsState,
-    dom: &DomTree,
-    nid: NodeId,
-    arg2: &str,
-) -> String {
+fn parse_pseudo_and_vp(arg2: &str) -> (u8, Option<&str>) {
     let (pseudo_raw, vp_override) = match arg2.split_once("|vp=") {
         Some((p, vp)) => (p, Some(vp)),
         None => (arg2, None),
@@ -360,12 +410,11 @@ pub(super) fn computed_style_snapshot_json(
         "::after" | ":after" => 2,
         _ => 3,
     };
-    let cssom_tag = dom
-        .with_node(nid, |n| {
-            n.as_element()
-                .map(|e| e.local.as_str().to_ascii_lowercase())
-        })
-        .flatten();
+    (pseudo_kind, vp_override)
+}
+
+#[cfg(feature = "screenshot")]
+fn is_iframe_subtree(dom: &DomTree, nid: NodeId, vp_override: Option<&str>) -> (NodeId, bool) {
     let mut tree_root = nid;
     while let Some(p) = dom.get_node(tree_root).and_then(|n| n.parent) {
         tree_root = p;
@@ -373,8 +422,240 @@ pub(super) fn computed_style_snapshot_json(
     // Shadow-DOM nodes stop at their ShadowRoot (`parent == None`) even though
     // `dom.is_connected(nid)` is true — only treat orphan iframe subtrees (which
     // also pass `|vp=w,h` from `computed_style_d1q.rs`) as iframe nodes.
-    let is_iframe_node =
-        vp_override.is_some() && !dom.is_connected(nid) && tree_root != dom.document();
+    let is_iframe = vp_override.is_some() && !dom.is_connected(nid) && tree_root != dom.document();
+    (tree_root, is_iframe)
+}
+
+#[cfg(feature = "screenshot")]
+fn resolve_custom_prop_value(
+    custom: &diting_css::CustomProps,
+    prop: &str,
+    fctx: &diting_css::FontCtx,
+    is_iframe_node: bool,
+) -> Option<String> {
+    if let Some(v) = custom.get(prop) {
+        return Some(v.clone());
+    }
+    if !is_iframe_node {
+        return diting_css::props::initial_with_fonts(prop, fctx);
+    }
+    None
+}
+
+#[cfg(feature = "screenshot")]
+fn extract_custom_from_style(
+    s: &diting_css::ComputedStyle,
+    pseudo_kind: u8,
+    viewport: (f32, f32),
+) -> (diting_css::CustomProps, diting_css::FontCtx) {
+    let z = if s.zoom_accum.is_finite() && s.zoom_accum > 0.0 {
+        s.zoom_accum
+    } else {
+        1.0
+    };
+    let inv_z = if (z - 1.0).abs() > 1e-6 { 1.0 / z } else { 1.0 };
+    let (custom, font_size) = match pseudo_kind {
+        1 => match s.pseudos.as_ref().and_then(|p| p.before.as_ref()) {
+            Some(ps) => (ps.custom.clone(), ps.font_size),
+            None => (diting_css::CustomProps::new(), None),
+        },
+        2 => match s.pseudos.as_ref().and_then(|p| p.after.as_ref()) {
+            Some(ps) => (ps.custom.clone(), ps.font_size),
+            None => (diting_css::CustomProps::new(), None),
+        },
+        0 => (s.custom.clone(), s.font_size),
+        _ => (diting_css::CustomProps::new(), None),
+    };
+    let fctx = diting_css::FontCtx {
+        own: font_size.map_or(16.0, |fs| fs * inv_z),
+        root: 16.0,
+        viewport_w: viewport.0,
+        viewport_h: viewport.1,
+    };
+    (custom, fctx)
+}
+
+#[cfg(feature = "screenshot")]
+fn resolve_custom_context(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    arg2: &str,
+) -> Option<(diting_css::CustomProps, diting_css::FontCtx, bool)> {
+    let (pseudo_kind, vp_override) = parse_pseudo_and_vp(arg2);
+    let (tree_root, is_iframe_node) = is_iframe_subtree(dom, nid, vp_override);
+    if is_iframe_node {
+        let (vw, vh) = vp_override
+            .map(super::layout_run::parse_iframe_viewport)
+            .unwrap_or((300.0, 150.0));
+        let run = super::layout_run::iframe_layout_run(gs, dom, tree_root, vw, vh);
+        let style = run.2.get(&nid)?;
+        let (custom, fctx) = extract_custom_from_style(style, pseudo_kind, (vw, vh));
+        return Some((custom, fctx, true));
+    }
+    let epoch = dom.layout_epoch();
+    ensure_styles_needed(gs, dom, epoch, Some(nid));
+    let vp = gs.viewport;
+    let found = gs
+        .layout_cache
+        .borrow()
+        .as_ref()
+        .and_then(|(e, run)| {
+            (*e == epoch)
+                .then(|| {
+                    run.2
+                        .get(&nid)
+                        .map(|s| extract_custom_from_style(s, pseudo_kind, vp))
+                })
+                .flatten()
+        })
+        .or_else(|| {
+            gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
+                (*e == epoch)
+                    .then(|| {
+                        styles
+                            .get(&nid)
+                            .map(|s| extract_custom_from_style(s, pseudo_kind, vp))
+                    })
+                    .flatten()
+            })
+        })?;
+    Some((found.0, found.1, false))
+}
+
+#[cfg(feature = "screenshot")]
+fn enter_session_props(gs: &JsState, is_iframe_node: bool) -> diting_css::props::PropsScopeGuard {
+    if is_iframe_node {
+        return diting_css::props::PropsScopeGuard::enter(None, &[]);
+    }
+    let sheet_snap = gs
+        .sheet_parse_cache
+        .borrow()
+        .as_ref()
+        .map(|(_, p)| p.3.clone());
+    let reg_props = gs.registered_props.borrow().clone();
+    diting_css::props::PropsScopeGuard::enter(sheet_snap.as_ref(), &reg_props)
+}
+
+#[cfg(feature = "screenshot")]
+fn custom_prop_lookup(gs: &JsState, dom: &DomTree, nid: NodeId, arg2: &str, prop: &str) -> String {
+    let Some((custom, fctx, is_iframe_node)) = resolve_custom_context(gs, dom, nid, arg2) else {
+        return String::new();
+    };
+    if let Some(v) = custom.get(prop) {
+        return v.clone();
+    }
+    if is_iframe_node {
+        return String::new();
+    }
+    let _guard = enter_session_props(gs, false);
+    diting_css::props::initial_with_fonts(prop, &fctx).unwrap_or_default()
+}
+
+#[cfg(feature = "screenshot")]
+fn custom_props_all_json(gs: &JsState, dom: &DomTree, nid: NodeId, arg2: &str) -> String {
+    let Some((custom, fctx, is_iframe_node)) = resolve_custom_context(gs, dom, nid, arg2) else {
+        return "{}".to_string();
+    };
+    let mut obj = serde_json::Map::new();
+    for (k, v) in custom.iter() {
+        obj.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    if !is_iframe_node {
+        let _guard = enter_session_props(gs, false);
+        for (k, v) in diting_css::props::missing_initials_with_fonts(&custom, &fctx) {
+            obj.insert(k, serde_json::Value::String(v));
+        }
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
+/// Fast single-property lookup for `getComputedStyle(el).getPropertyValue('--*')`
+/// without serializing all inherited `--*` custom properties into the base JSON
+/// snapshot.
+#[diting_op]
+#[string]
+pub(super) fn op_dom_custom_prop(
+    state: &OpState,
+    nid: u32,
+    #[string] pseudo: String,
+    #[string] prop: String,
+) -> String {
+    #[cfg(feature = "screenshot")]
+    {
+        if !prop.starts_with("--") {
+            return String::new();
+        }
+        let Some(shared) = state.try_borrow::<SharedState>().cloned() else {
+            return String::new();
+        };
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return String::new();
+        };
+        let id = NodeId::new(nid);
+        if !dom.has_node(id) {
+            return String::new();
+        }
+        custom_prop_lookup(&gs, dom, id, &pseudo, &prop)
+    }
+    #[cfg(not(feature = "screenshot"))]
+    {
+        let _ = (state, nid, pseudo, prop);
+        String::new()
+    }
+}
+
+/// Lazy full custom-property JSON map (`{ "--k": "v", ... }`) invoked only
+/// when JS enumerates a `CSSStyleDeclaration` (`.length`, `.item(i)`,
+/// `ownKeys`, `i in cs`).
+#[diting_op]
+#[string]
+pub(super) fn op_dom_custom_props_all(
+    state: &OpState,
+    nid: u32,
+    #[string] pseudo: String,
+) -> String {
+    #[cfg(feature = "screenshot")]
+    {
+        let Some(shared) = state.try_borrow::<SharedState>().cloned() else {
+            return "{}".to_string();
+        };
+        let gs = shared.borrow();
+        let Some(dom) = gs.dom.as_ref() else {
+            return "{}".to_string();
+        };
+        let id = NodeId::new(nid);
+        if !dom.has_node(id) {
+            return "{}".to_string();
+        }
+        custom_props_all_json(&gs, dom, id, &pseudo)
+    }
+    #[cfg(not(feature = "screenshot"))]
+    {
+        let _ = (state, nid, pseudo);
+        "{}".to_string()
+    }
+}
+
+/// Cascaded computed values for one element as a single JSON object.
+/// Omits bulk inherited `--*` custom properties (resolved lazily via
+/// `op_dom_custom_prop` / `op_dom_custom_props_all`).
+#[cfg(feature = "screenshot")]
+pub(super) fn computed_style_snapshot_json(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    arg2: &str,
+) -> String {
+    let (pseudo_kind, vp_override) = parse_pseudo_and_vp(arg2);
+    let cssom_tag = dom
+        .with_node(nid, |n| {
+            n.as_element()
+                .map(|e| e.local.as_str().to_ascii_lowercase())
+        })
+        .flatten();
+    let (tree_root, is_iframe_node) = is_iframe_subtree(dom, nid, vp_override);
     let epoch = dom.layout_epoch();
     let (viewport, style_and_cb) = if is_iframe_node {
         let (vw, vh) = vp_override
@@ -476,27 +757,11 @@ pub(super) fn computed_style_snapshot_json(
                 ],
             });
             let sticky_port_uz = (sticky_port.0 * inv_z, sticky_port.1 * inv_z);
-            let mut obj = serde_json::Map::with_capacity(
-                cssom_value::COMPUTED_STYLE_PROPS.len() + target.custom.len(),
-            );
+            let mut obj =
+                serde_json::Map::with_capacity(cssom_value::COMPUTED_STYLE_PROPS.len() + 8);
             for prop in cssom_value::COMPUTED_STYLE_PROPS {
                 if let Some(v) = computed_style_value(&target, prop, tag.as_deref(), cb_uz) {
                     obj.insert((*prop).to_string(), serde_json::Value::String(v));
-                }
-            }
-            for (k, v) in target.custom.iter() {
-                obj.insert(k.clone(), serde_json::Value::String(v.clone()));
-            }
-            if !is_iframe_node {
-                let fctx = diting_css::FontCtx {
-                    own: target.font_size.unwrap_or(16.0),
-                    root: 16.0,
-                    viewport_w: viewport.0,
-                    viewport_h: viewport.1,
-                };
-                for (k, v) in diting_css::props::missing_initials_with_fonts(&target.custom, &fctx)
-                {
-                    obj.insert(k, serde_json::Value::String(v));
                 }
             }
             if pseudo_kind == 0 && has_zoom {
@@ -506,6 +771,51 @@ pub(super) fn computed_style_snapshot_json(
                 );
             }
             if pseudo_kind == 0 {
+                let _props_guard = enter_session_props(gs, is_iframe_node);
+                if let Some(tr) = target.transition.as_ref() {
+                    if tr.duration.max(0.0) + tr.delay > 0.0 {
+                        let fctx = diting_css::FontCtx {
+                            own: target.font_size.unwrap_or(16.0),
+                            root: 16.0,
+                            viewport_w: viewport.0,
+                            viewport_h: viewport.1,
+                        };
+                        match tr.property.as_deref() {
+                            Some(p) if p.starts_with("--") => {
+                                if let Some(v) = resolve_custom_prop_value(
+                                    &target.custom,
+                                    p,
+                                    &fctx,
+                                    is_iframe_node,
+                                ) {
+                                    obj.insert(p.to_string(), serde_json::Value::String(v));
+                                }
+                            }
+                            None => {
+                                for p in diting_css::props::registered_prop_names() {
+                                    if p.starts_with("--") {
+                                        if let Some(v) = resolve_custom_prop_value(
+                                            &target.custom,
+                                            &p,
+                                            &fctx,
+                                            is_iframe_node,
+                                        ) {
+                                            obj.insert(p, serde_json::Value::String(v));
+                                        }
+                                    }
+                                }
+                                if tr.behavior_allow_discrete && target.custom.len() <= 64 {
+                                    for (k, v) in target.custom.iter() {
+                                        obj.entry(k.clone()).or_insert_with(|| {
+                                            serde_json::Value::String(v.clone())
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let used = cssom_value::used_geometry(
                     &target,
                     cb_uz,
@@ -597,4 +907,179 @@ pub(super) fn inner_text_style_json(gs: &JsState, dom: &DomTree, nid: NodeId) ->
         }
     }
     serde_json::Value::Object(obj).to_string()
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod tests {
+    use super::*;
+    use crate::runtime::JsRuntime;
+
+    #[test]
+    fn computed_style_snapshot_omits_custom_props_and_lazy_ops_resolve_them() {
+        let dom = diting_dom::parse_html(
+            r#"<!doctype html><html><head><style>
+                :root { --a: 10px; --b: rgb(1, 2, 3); --c: var(--a); }
+                #x { color: var(--b); background-attachment: var(--att); --att: fixed; }
+                #x::before { content: "hi"; --p: 42px; }
+            </style></head><body><div id="x"></div></body></html>"#,
+        );
+        let nid = dom.query_selector("#x").unwrap().unwrap();
+        let gs = JsState::new();
+
+        let snap_raw = computed_style_snapshot_json(&gs, &dom, nid, "");
+        let snap: serde_json::Value = serde_json::from_str(&snap_raw).unwrap();
+        assert_eq!(snap["color"], "rgb(1, 2, 3)");
+        assert_eq!(snap["background-attachment"], "fixed");
+        assert!(snap.get("--a").is_none(), "base snapshot must omit --a");
+        assert!(snap.get("--b").is_none(), "base snapshot must omit --b");
+        assert!(snap.get("--att").is_none(), "base snapshot must omit --att");
+
+        assert_eq!(custom_prop_lookup(&gs, &dom, nid, "", "--a"), "10px");
+        assert_eq!(
+            custom_prop_lookup(&gs, &dom, nid, "", "--b"),
+            "rgb(1, 2, 3)"
+        );
+        assert_eq!(custom_prop_lookup(&gs, &dom, nid, "", "--c"), "10px");
+        assert_eq!(custom_prop_lookup(&gs, &dom, nid, "", "--att"), "fixed");
+        assert_eq!(custom_prop_lookup(&gs, &dom, nid, "", "--missing"), "");
+        assert_eq!(
+            custom_prop_lookup(&gs, &dom, nid, "::before", "--p"),
+            "42px"
+        );
+
+        let all_raw = custom_props_all_json(&gs, &dom, nid, "");
+        let all: serde_json::Value = serde_json::from_str(&all_raw).unwrap();
+        assert_eq!(all["--a"], "10px");
+        assert_eq!(all["--b"], "rgb(1, 2, 3)");
+        assert_eq!(all["--c"], "10px");
+        assert_eq!(all["--att"], "fixed");
+    }
+
+    #[test]
+    fn cached_var_rules_reuses_arc_and_skips_custom_only_rules() {
+        let dom = diting_dom::parse_html(
+            r#"<!doctype html><html><head><style>
+                :root { --t1: 1px; --t2: var(--t1); --t3: var(--t2); }
+                #x { color: red; background-attachment: var(--att); --att: local; }
+            </style></head><body><div id="x"></div></body></html>"#,
+        );
+        let nid = dom.query_selector("#x").unwrap().unwrap();
+        let gs = JsState::new();
+
+        let _ = computed_style_snapshot_json(&gs, &dom, nid, "");
+        let first = cached_unmodeled_var_rules(&gs).expect("cache populated");
+        let second = cached_unmodeled_var_rules(&gs).expect("cache hit");
+        assert!(Arc::ptr_eq(&first, &second), "must reuse cached Arc");
+        assert!(
+            !first.iter().any(|(sel, _)| sel == ":root"),
+            "custom-only :root rule must be filtered out"
+        );
+        assert!(
+            first.iter().any(|(sel, decls)| sel == "#x"
+                && decls.iter().any(|(p, _, _)| p == "background-attachment")),
+            "unmodeled var() rule must be retained"
+        );
+
+        gs.release_layout_quiet();
+        assert!(gs.var_rules_cache.borrow().is_none());
+    }
+
+    #[test]
+    fn session_props_isolation_prevents_cross_session_tls_leak() {
+        let dom_a =
+            diting_dom::parse_html("<!doctype html><html><body><div id='a'></div></body></html>");
+        let dom_b =
+            diting_dom::parse_html("<!doctype html><html><body><div id='b'></div></body></html>");
+        let nid_a = dom_a.query_selector("#a").unwrap().unwrap();
+        let nid_b = dom_b.query_selector("#b").unwrap().unwrap();
+
+        let gs_a = JsState::new();
+        gs_a.registered_props.borrow_mut().push((
+            "--only-a".to_string(),
+            "<color>".to_string(),
+            true,
+            Some("rgb(10, 20, 30)".to_string()),
+        ));
+        let gs_b = JsState::new();
+        gs_b.registered_props.borrow_mut().push((
+            "--only-b".to_string(),
+            "<length>".to_string(),
+            false,
+            Some("12px".to_string()),
+        ));
+
+        // Warm both sessions on the same thread, then query out of order.
+        let _ = computed_style_snapshot_json(&gs_a, &dom_a, nid_a, "");
+        let _ = computed_style_snapshot_json(&gs_b, &dom_b, nid_b, "");
+
+        assert_eq!(
+            custom_prop_lookup(&gs_a, &dom_a, nid_a, "", "--only-a"),
+            "rgb(10, 20, 30)"
+        );
+        assert_eq!(custom_prop_lookup(&gs_a, &dom_a, nid_a, "", "--only-b"), "");
+        assert_eq!(
+            custom_prop_lookup(&gs_b, &dom_b, nid_b, "", "--only-b"),
+            "12px"
+        );
+        assert_eq!(custom_prop_lookup(&gs_b, &dom_b, nid_b, "", "--only-a"), "");
+    }
+
+    #[test]
+    fn get_computed_style_lazy_custom_props_and_bounded_cache_in_js() {
+        let mut divs = String::new();
+        for i in 0..90 {
+            divs.push_str(&format!("<div id='d{i}'></div>"));
+        }
+        let html = format!(
+            "<!doctype html><html><head><style>:root {{ --brand: rgb(7, 8, 9); --sz: 24px; }}</style></head><body>{divs}</body></html>"
+        );
+        let dom = diting_dom::parse_html(&html);
+        let mut rt = JsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_url("http://example.com/test");
+
+        let val = rt
+            .evaluate(
+                r#"(() => {
+                    const els = [];
+                    for (let i = 0; i < 90; i++) {
+                        const el = document.getElementById('d' + i);
+                        els.push(el);
+                        getComputedStyle(el).color;
+                    }
+                    const csLast = getComputedStyle(els[89]);
+                    const brand = csLast.getPropertyValue('--brand');
+                    const szBracket = csLast['--sz'];
+                    const missing = csLast.getPropertyValue('--nope');
+                    const lenBefore = csLast.length;
+                    const names = Array.from(csLast);
+                    const wm = globalThis.__diting_cs_st[0];
+                    let retained = 0;
+                    for (const el of els) {
+                        if (wm.has(el)) retained++;
+                    }
+                    return {
+                        brand,
+                        szBracket,
+                        missing,
+                        hasBrandInList: names.includes('--brand'),
+                        hasSzInList: names.includes('--sz'),
+                        lenMatches: lenBefore === names.length,
+                        retained,
+                        oldestEvicted: !wm.has(els[0]),
+                        newestKept: wm.has(els[89]),
+                    };
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(val["brand"], "rgb(7, 8, 9)");
+        assert_eq!(val["szBracket"], "24px");
+        assert_eq!(val["missing"], "");
+        assert_eq!(val["hasBrandInList"], true);
+        assert_eq!(val["hasSzInList"], true);
+        assert_eq!(val["lenMatches"], true);
+        assert_eq!(val["retained"], 64);
+        assert_eq!(val["oldestEvicted"], true);
+        assert_eq!(val["newestKept"], true);
+    }
 }

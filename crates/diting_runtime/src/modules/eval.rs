@@ -386,7 +386,7 @@ impl ModuleMap {
         // The module-evaluation checkpoint: promise/microtask jobs queued
         // during top-level evaluation run here, and V8's internal TLA
         // resume machinery for async graphs advances on these checkpoints.
-        tc.perform_microtask_checkpoint();
+        crate::vm::perform_current_microtask_checkpoint(tc);
 
         ModEvaluateFuture { receiver }
     }

@@ -327,7 +327,6 @@ impl JsRuntime {
     /// Construct a runtime whose ES-module loader routes dynamic imports
     /// through `proxy_url` (#139).
     pub fn with_base_url_and_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
-        diting_css::props::clear_js();
         let state = Rc::new(RefCell::new(JsState::new()));
         let state_clone = state.clone();
         let import_map = state.borrow().import_map.clone();

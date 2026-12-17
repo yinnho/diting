@@ -21,19 +21,65 @@ pub use wreq_client_profile::{
 };
 use wreq_client_profile::{merge_orig_header_order, send_get_with_connection_reset_retry};
 
+/// Route dimension of [`StealthPoolKey`]: explicit/auto-proxied clients vs
+/// direct clients (split on `allow_private_network` so SSRF-guarded and
+/// private-allowing contexts never share a DNS resolver).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum StealthPoolRoute {
+    Proxied(String),
+    Direct { allow_private_network: bool },
+}
+
+/// Identity key for process-global [`STEALTH_POOLS`]: includes every
+/// client-level option baked into `diting_wire::Client` so distinct TLS
+/// profiles, OS platforms, proxies, SSRF postures, or custom CA stores never
+/// bleed across sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StealthPoolKey {
+    route: StealthPoolRoute,
+    os: diting_profiles::Platform,
+    emulation: diting_profiles::Profile,
+    ssl_cert_file: Option<std::ffi::OsString>,
+    ssl_cert_dir: Option<std::ffi::OsString>,
+}
+
+type StealthPoolMap = Mutex<HashMap<StealthPoolKey, diting_wire::Client>>;
+
+static STEALTH_POOLS: std::sync::LazyLock<StealthPoolMap> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Drop all cached stealth `diting_wire::Client` entries from [`STEALTH_POOLS`],
+/// releasing idle BoringSSL `SSL_CTX`s, TLS session caches, and H2 connection
+/// pools. Subsequent requests transparently rebuild pooled clients on demand.
+pub(crate) fn flush_idle_pools() {
+    let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
+    pools.clear();
+    pools.shrink_to_fit();
+}
+
 pub struct StealthHttpClient {
-    /// Proxy-configured client. None when no proxy is set.
+    /// Private proxy-configured client (populated only for `_fresh` instances;
+    /// pooled instances resolve from [`STEALTH_POOLS`] on demand so
+    /// [`flush_idle_pools`] truly drops idle BoringSSL contexts and H2 pools).
     proxied_client: Option<diting_wire::Client>,
-    /// Proxy client for known-blocked domains, built when no explicit proxy
-    /// was configured but `DITING_PROXY` is set. Same per-domain
-    /// fallback the plain transport applies, so stealth document requests
-    /// reach blocked origins too.
+    /// Private auto-proxy client for known-blocked domains (populated only for
+    /// `_fresh` instances).
     auto_proxied_client: Option<diting_wire::Client>,
-    /// Direct-connect client (no proxy). Always present.
-    direct_client: diting_wire::Client,
-    /// The configured upstream proxy, kept for error reporting only (the
-    /// clients already embed it) — an unreachable proxy must be named in the
-    /// error, not folded into "error sending request" (obscura#491).
+    /// Private direct-connect client (populated only for `_fresh` instances;
+    /// pooled instances resolve from [`STEALTH_POOLS`] keyed by the live
+    /// `allow_private_network` flag, OS, and TLS profile).
+    direct_client: Option<diting_wire::Client>,
+    /// Resolved TLS emulation platform for pooled client lookup.
+    pool_os: diting_profiles::Platform,
+    /// TLS emulation browser profile for pooled client lookup.
+    pool_emulation: diting_profiles::Profile,
+    /// Auto-proxy URL snapshotted from `DITING_PROXY` when no explicit proxy
+    /// was configured. Same per-domain fallback the plain transport applies, so
+    /// stealth document requests reach blocked origins too.
+    auto_proxy_url: Option<String>,
+    /// The configured upstream proxy, kept for routing and error reporting —
+    /// an unreachable proxy must be named in the error, not folded into
+    /// "error sending request" (obscura#491).
     proxy_url: Option<String>,
     pub cookie_jar: Arc<CookieJar>,
     pub extra_headers: RwLock<HashMap<String, String>>,
@@ -78,6 +124,19 @@ impl StealthHttpClient {
         Self::with_proxy(cookie_jar, None)
     }
 
+    fn resolve_os(os_override: Option<diting_profiles::Platform>) -> diting_profiles::Platform {
+        if let Some(os) = os_override {
+            os
+        } else {
+            // The emulation OS must match the advertised User-Agent, otherwise the
+            // TLS/JA3 fingerprint (OS-specific) clashes with the HTTP UA — a strong
+            // anti-bot signal ("shape coherence"). Pages pass the OS derived from
+            // the context's resolved UA explicitly; this env fallback applies only
+            // to callers that construct the client standalone (search engines).
+            emulation_os_for_ua(&std::env::var("DITING_UA").unwrap_or_default())
+        }
+    }
+
     /// Build a stealth wreq client with an optional explicit OS override and a
     /// chosen TLS `emulation` (browser fingerprint). When `os_override` is Some,
     /// it takes precedence over the UA-derived OS, allowing engines like Google
@@ -95,16 +154,7 @@ impl StealthHttpClient {
         emulation: diting_profiles::Profile,
         ssrf_flag: Option<Arc<AtomicBool>>,
     ) -> diting_wire::Client {
-        let os = if let Some(os) = os_override {
-            os
-        } else {
-            // The emulation OS must match the advertised User-Agent, otherwise the
-            // TLS/JA3 fingerprint (OS-specific) clashes with the HTTP UA — a strong
-            // anti-bot signal ("shape coherence"). Pages pass the OS derived from
-            // the context's resolved UA explicitly; this env fallback applies only
-            // to callers that construct the client standalone (search engines).
-            emulation_os_for_ua(&std::env::var("DITING_UA").unwrap_or_default())
-        };
+        let os = Self::resolve_os(os_override);
 
         let emulation_opts = diting_profiles::Emulation::builder()
             .profile(emulation)
@@ -154,29 +204,45 @@ impl StealthHttpClient {
             .expect("failed to build wreq stealth client")
     }
 
-    /// Process-global shared pool for proxied stealth `diting_wire::Client`s
-    /// (which carry no per-context SSRF flag). Reuses BoringSSL TLS contexts
-    /// and HTTP/2 connection pools across pages with the same `(proxy, os, profile)`.
-    fn shared_proxied_stealth_client(
-        proxy_url: &str,
-        os_override: Option<diting_profiles::Platform>,
+    /// Process-global shared pool for both proxied and direct stealth
+    /// `diting_wire::Client`s. Reuses BoringSSL TLS contexts and HTTP/2
+    /// connection pools across sessions with matching `(route, os, profile,
+    /// custom_ca_paths)`, keeping `allow_private_network=false` and `=true`
+    /// strictly separated so SSRF postures never bleed across contexts.
+    fn shared_stealth_client(
+        route: StealthPoolRoute,
+        os: diting_profiles::Platform,
         emulation: diting_profiles::Profile,
     ) -> diting_wire::Client {
-        const MAX_POOLS: usize = 32;
-        type PoolMap = Mutex<HashMap<(String, String, String), diting_wire::Client>>;
-        static STEALTH_POOLS: std::sync::LazyLock<PoolMap> =
-            std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-        let os_key = format!("{os_override:?}");
-        let emu_key = format!("{emulation:?}");
-        let key = (proxy_url.to_string(), os_key, emu_key);
+        const MAX_POOLS: usize = 64;
+        let key = StealthPoolKey {
+            route: route.clone(),
+            os,
+            emulation,
+            ssl_cert_file: std::env::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty()),
+            ssl_cert_dir: std::env::var_os("SSL_CERT_DIR").filter(|s| !s.is_empty()),
+        };
         {
             let pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = pools.get(&key) {
                 return existing.clone();
             }
         }
-        let built =
-            Self::build_stealth_client_with_os(Some(proxy_url), os_override, emulation, None);
+        // Build outside the global mutex so BoringSSL context construction
+        // never blocks concurrent lookups on other routes/profiles.
+        let built = match &route {
+            StealthPoolRoute::Proxied(proxy_url) => {
+                Self::build_stealth_client_with_os(Some(proxy_url), Some(os), emulation, None)
+            }
+            StealthPoolRoute::Direct {
+                allow_private_network,
+            } => Self::build_stealth_client_with_os(
+                None,
+                Some(os),
+                emulation,
+                Some(Arc::new(AtomicBool::new(*allow_private_network))),
+            ),
+        };
         let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = pools.get(&key) {
             return existing.clone();
@@ -249,31 +315,42 @@ impl StealthHttpClient {
         // same cell `validate_url` consults, so the two doors can never
         // disagree about what is allowed.
         let allow_flag = Arc::new(AtomicBool::new(false));
-        let build_proxied = |p: &str| {
-            if use_shared_pool {
-                Self::shared_proxied_stealth_client(p, os_override, emulation)
-            } else {
-                Self::build_stealth_client_with_os(Some(p), os_override, emulation, None)
-            }
-        };
+        let pool_os = Self::resolve_os(os_override);
         let normalized_proxy = proxy_url.map(diting_env::env_knobs::normalize_proxy_url);
-        let proxied_client = normalized_proxy.as_deref().map(&build_proxied);
-        let direct_client = Self::build_stealth_client_with_os(
-            None,
-            os_override,
-            emulation,
-            Some(allow_flag.clone()),
-        );
-        let auto_proxied_client = if normalized_proxy.is_none() {
-            diting_env::env_knobs::proxy_from_env().map(|p| build_proxied(&p))
+        let auto_proxy_url = if normalized_proxy.is_none() {
+            diting_env::env_knobs::proxy_from_env()
         } else {
             None
+        };
+        let (proxied_client, auto_proxied_client, direct_client) = if use_shared_pool {
+            // Pooled instances resolve direct and proxied wire clients on
+            // demand from `STEALTH_POOLS`, eliminating per-session BoringSSL
+            // `SslConnector` + H2 pool construction and allowing
+            // `flush_idle_pools()` to release idle contexts cleanly.
+            (None, None, None)
+        } else {
+            let proxied = normalized_proxy.as_deref().map(|p| {
+                Self::build_stealth_client_with_os(Some(p), Some(pool_os), emulation, None)
+            });
+            let auto_proxied = auto_proxy_url.as_deref().map(|p| {
+                Self::build_stealth_client_with_os(Some(p), Some(pool_os), emulation, None)
+            });
+            let direct = Self::build_stealth_client_with_os(
+                None,
+                Some(pool_os),
+                emulation,
+                Some(allow_flag.clone()),
+            );
+            (proxied, auto_proxied, Some(direct))
         };
 
         StealthHttpClient {
             proxied_client,
             auto_proxied_client,
             direct_client,
+            pool_os,
+            pool_emulation: emulation,
+            auto_proxy_url,
             proxy_url: normalized_proxy,
             cookie_jar,
             extra_headers: RwLock::new(HashMap::new()),
@@ -287,30 +364,80 @@ impl StealthHttpClient {
         }
     }
 
+    fn resolve_direct_client(&self) -> diting_wire::Client {
+        if let Some(ref c) = self.direct_client {
+            return c.clone();
+        }
+        let allow_private = self.allow_private_network.load(Ordering::Relaxed);
+        Self::shared_stealth_client(
+            StealthPoolRoute::Direct {
+                allow_private_network: allow_private,
+            },
+            self.pool_os,
+            self.pool_emulation,
+        )
+    }
+
+    fn resolve_proxied_client(
+        &self,
+        proxy_url: &str,
+        private: Option<&diting_wire::Client>,
+    ) -> diting_wire::Client {
+        if let Some(c) = private {
+            return c.clone();
+        }
+        Self::shared_stealth_client(
+            StealthPoolRoute::Proxied(proxy_url.to_string()),
+            self.pool_os,
+            self.pool_emulation,
+        )
+    }
+
     /// Pick the client for a resolved [`crate::hedge::HopPlan`].
     fn select_hop_clients(
         &self,
         plan: crate::hedge::HopPlan,
-    ) -> (&diting_wire::Client, Option<&diting_wire::Client>, bool) {
-        if let Some(p) = &self.proxied_client {
-            return (p, None, true);
+    ) -> (diting_wire::Client, Option<diting_wire::Client>, bool) {
+        if let Some(ref proxy) = self.proxy_url {
+            return (
+                self.resolve_proxied_client(proxy, self.proxied_client.as_ref()),
+                None,
+                true,
+            );
         }
         match plan {
             crate::hedge::HopPlan::Single { via_proxy } => {
                 if via_proxy {
-                    if let Some(p) = &self.auto_proxied_client {
-                        return (p, None, true);
+                    if let Some(ref auto_proxy) = self.auto_proxy_url {
+                        return (
+                            self.resolve_proxied_client(
+                                auto_proxy,
+                                self.auto_proxied_client.as_ref(),
+                            ),
+                            None,
+                            true,
+                        );
                     }
                 }
-                (&self.direct_client, None, false)
+                (self.resolve_direct_client(), None, false)
             }
             crate::hedge::HopPlan::FailoverOnly { primary_via_proxy }
             | crate::hedge::HopPlan::Hedge {
                 primary_via_proxy, ..
-            } => match &self.auto_proxied_client {
-                Some(p) if primary_via_proxy => (p, Some(&self.direct_client), true),
-                Some(p) => (&self.direct_client, Some(p), false),
-                None => (&self.direct_client, None, false),
+            } => match &self.auto_proxy_url {
+                Some(auto_proxy) if primary_via_proxy => (
+                    self.resolve_proxied_client(auto_proxy, self.auto_proxied_client.as_ref()),
+                    Some(self.resolve_direct_client()),
+                    true,
+                ),
+                Some(auto_proxy) => (
+                    self.resolve_direct_client(),
+                    Some(
+                        self.resolve_proxied_client(auto_proxy, self.auto_proxied_client.as_ref()),
+                    ),
+                    false,
+                ),
+                None => (self.resolve_direct_client(), None, false),
             },
         }
     }
@@ -654,24 +781,24 @@ impl StealthHttpClient {
             let subresource_initiator = (!crate::client::metadata::is_navigation(resource_type))
                 .then_some(effective_initiator)
                 .flatten();
-            let mut hop_plan = if self.proxied_client.is_some() {
+            let mut hop_plan = if self.proxy_url.is_some() {
                 crate::hedge::HopPlan::Single { via_proxy: true }
             } else {
                 let base_plan = crate::hedge::plan_auto_hop_with_initiator(
                     current_url.as_str(),
                     subresource_initiator,
                     is_idempotent,
-                    self.auto_proxied_client.is_some(),
+                    self.auto_proxy_url.is_some(),
                 );
                 crate::hedge::enforce_redirect_proxy_coherence(
                     current_url.as_str(),
                     base_plan,
                     redirect_pinned_proxy,
                     is_idempotent,
-                    self.auto_proxied_client.is_some(),
+                    self.auto_proxy_url.is_some(),
                 )
             };
-            if self.proxied_client.is_none()
+            if self.proxy_url.is_none()
                 && !matches!(hop_plan, crate::hedge::HopPlan::Single { via_proxy: false })
             {
                 let allow_priv = self.allow_private_network.load(Ordering::Relaxed);
@@ -965,50 +1092,51 @@ impl StealthHttpClient {
             // GET/HEAD are idempotent, so hedged dual-path racing / instant
             // cross-leg failover and connection-reset retry apply; non-GET
             // methods send once on the decided leg.
-            let resp =
-                if let (Some(backup_client), Some(ref hdrs)) = (backup_client, &built_headers) {
-                    let backup_lang = crate::pipeline::effective_accept_language(
-                        current_url.as_str(),
-                        !via_proxy,
-                        &self.lang_pinned,
-                        &self.accept_language,
-                    )
-                    .await;
-                    let backup_override_lang =
-                        !request_local("accept-language") && !extra_has("accept-language");
-                    let primary_fut = send_get_with_connection_reset_retry(req, &current_url);
-                    let backup_url = current_url.clone();
-                    let backup_method = method.clone();
-                    let make_backup = || {
-                        let mut b = backup_client.request(backup_method, backup_url.as_str());
-                        if !auto_decompress {
-                            b = b.gzip(false).deflate(false).brotli(false).zstd(false);
+            let resp = if let (Some(backup_client), Some(hdrs)) =
+                (backup_client.as_ref(), built_headers.as_ref())
+            {
+                let backup_lang = crate::pipeline::effective_accept_language(
+                    current_url.as_str(),
+                    !via_proxy,
+                    &self.lang_pinned,
+                    &self.accept_language,
+                )
+                .await;
+                let backup_override_lang =
+                    !request_local("accept-language") && !extra_has("accept-language");
+                let primary_fut = send_get_with_connection_reset_retry(req, &current_url);
+                let backup_url = current_url.clone();
+                let backup_method = method.clone();
+                let make_backup = || {
+                    let mut b = backup_client.request(backup_method, backup_url.as_str());
+                    if !auto_decompress {
+                        b = b.gzip(false).deflate(false).brotli(false).zstd(false);
+                    }
+                    for (k, v) in hdrs.iter() {
+                        if k == diting_wire::header::ACCEPT_LANGUAGE && backup_override_lang {
+                            b = b.header(k, &backup_lang);
+                        } else {
+                            b = b.header(k, v);
                         }
-                        for (k, v) in hdrs.iter() {
-                            if k == diting_wire::header::ACCEPT_LANGUAGE && backup_override_lang {
-                                b = b.header(k, &backup_lang);
-                            } else {
-                                b = b.header(k, v);
-                            }
-                        }
-                        b = b.orig_headers(orig_order.clone());
-                        async move { send_get_with_connection_reset_retry(b, &backup_url).await }
-                    };
-                    crate::pipeline::run_hedged_hop(
-                        &current_url,
-                        hop_plan,
-                        via_proxy,
-                        primary_fut,
-                        make_backup,
-                    )
-                    .await
-                } else if is_idempotent {
-                    send_get_with_connection_reset_retry(req, &current_url)
-                        .await
-                        .map(|r| (r, via_proxy))
-                } else {
-                    req.send().await.map(|r| (r, via_proxy))
+                    }
+                    b = b.orig_headers(orig_order.clone());
+                    async move { send_get_with_connection_reset_retry(b, &backup_url).await }
                 };
+                crate::pipeline::run_hedged_hop(
+                    &current_url,
+                    hop_plan,
+                    via_proxy,
+                    primary_fut,
+                    make_backup,
+                )
+                .await
+            } else if is_idempotent {
+                send_get_with_connection_reset_retry(req, &current_url)
+                    .await
+                    .map(|r| (r, via_proxy))
+            } else {
+                req.send().await.map(|r| (r, via_proxy))
+            };
             let (resp, mut actual_via_proxy) = match resp {
                 Ok((resp, actual_via_proxy)) => {
                     crate::progress::mark_response_started();
@@ -1137,7 +1265,9 @@ impl StealthHttpClient {
             }
 
             let backup_body_plan = if !via_proxy && is_idempotent {
-                if let (Some(backup_client), Some(ref hdrs)) = (backup_client, &built_headers) {
+                if let (Some(backup_client), Some(hdrs)) =
+                    (backup_client.as_ref(), built_headers.as_ref())
+                {
                     let backup_lang = crate::pipeline::effective_accept_language(
                         current_url.as_str(),
                         true,
@@ -1189,7 +1319,7 @@ impl StealthHttpClient {
                 &current_url,
                 hop_plan,
                 via_proxy,
-                self.auto_proxied_client.is_some(),
+                self.auto_proxy_url.is_some(),
                 resp,
                 backup_body_plan,
             )
@@ -1282,3 +1412,154 @@ impl StealthHttpClient {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn pool_count_for(
+        route: &StealthPoolRoute,
+        os: diting_profiles::Platform,
+        emulation: diting_profiles::Profile,
+    ) -> usize {
+        let pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
+        pools
+            .keys()
+            .filter(|k| &k.route == route && k.os == os && k.emulation == emulation)
+            .count()
+    }
+
+    #[test]
+    fn direct_client_pools_by_ssrf_posture_and_fresh_stays_unpooled() {
+        let _guard = crate::POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let os = diting_profiles::Platform::IOS;
+        let emu = diting_profiles::Profile::Firefox133;
+        let route_strict = StealthPoolRoute::Direct {
+            allow_private_network: false,
+        };
+        let route_priv = StealthPoolRoute::Direct {
+            allow_private_network: true,
+        };
+
+        let c1 = StealthHttpClient::with_proxy_and_emulation(
+            Arc::new(CookieJar::new()),
+            None,
+            Some(os),
+            emu,
+        );
+        let c2 = StealthHttpClient::with_proxy_and_emulation(
+            Arc::new(CookieJar::new()),
+            None,
+            Some(os),
+            emu,
+        );
+        let _ = c1.resolve_direct_client();
+        let _ = c2.resolve_direct_client();
+        assert_eq!(
+            pool_count_for(&route_strict, os, emu),
+            1,
+            "two pooled sessions with identical profile must reuse one STEALTH_POOLS entry"
+        );
+        assert_eq!(
+            pool_count_for(&route_priv, os, emu),
+            0,
+            "strict sessions must not populate allow_private_network=true slot"
+        );
+
+        // Flipping allow_private_network post-construction routes into its own
+        // isolated pool entry without bleeding into the strict slot.
+        c2.allow_private_network.store(true, Ordering::Relaxed);
+        let _ = c2.resolve_direct_client();
+        assert_eq!(pool_count_for(&route_priv, os, emu), 1);
+        assert_eq!(pool_count_for(&route_strict, os, emu), 1);
+
+        // Isolated `_fresh` clients must never enter `STEALTH_POOLS`.
+        let fresh_os = diting_profiles::Platform::Android;
+        let fresh_emu = diting_profiles::Profile::Safari17_5;
+        let fresh = StealthHttpClient::with_proxy_and_emulation_fresh(
+            Arc::new(CookieJar::new()),
+            None,
+            Some(fresh_os),
+            fresh_emu,
+        );
+        let _ = fresh.resolve_direct_client();
+        assert_eq!(
+            pool_count_for(&route_strict, fresh_os, fresh_emu),
+            0,
+            "with_proxy_and_emulation_fresh must stay unpooled"
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)] // serializes process-global STEALTH_POOLS flush test
+    #[tokio::test]
+    async fn flush_idle_pools_clears_stealth_direct_entry_and_rebuilds_on_next_request() {
+        let _guard = crate::POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let os = diting_profiles::Platform::IOS;
+        let emu = diting_profiles::Profile::Safari18;
+        let route_priv = StealthPoolRoute::Direct {
+            allow_private_network: true,
+        };
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/ping")).unwrap();
+
+        let c1 = StealthHttpClient::with_proxy_and_emulation(
+            Arc::new(CookieJar::new()),
+            None,
+            Some(os),
+            emu,
+        );
+        c1.allow_private_network.store(true, Ordering::Relaxed);
+        let r1 = c1.fetch(&url).await.expect("initial direct fetch");
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body, b"ok");
+        assert_eq!(pool_count_for(&route_priv, os, emu), 1);
+
+        // Flushing idle pools drops the cached stealth client entry.
+        crate::flush_idle_pools();
+        assert_eq!(
+            pool_count_for(&route_priv, os, emu),
+            0,
+            "flush_idle_pools must clear STEALTH_POOLS"
+        );
+
+        // Existing and fresh pooled clients transparently rebuild on the next request.
+        let r2 = c1.fetch(&url).await.expect("post-flush direct fetch");
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body, b"ok");
+        assert_eq!(pool_count_for(&route_priv, os, emu), 1);
+
+        let c2 = StealthHttpClient::with_proxy_and_emulation(
+            Arc::new(CookieJar::new()),
+            None,
+            Some(os),
+            emu,
+        );
+        c2.allow_private_network.store(true, Ordering::Relaxed);
+        let r3 = c2.fetch(&url).await.expect("second session direct fetch");
+        assert_eq!(r3.status, 200);
+        assert_eq!(r3.body, b"ok");
+        assert_eq!(pool_count_for(&route_priv, os, emu), 1);
+
+        server.abort();
+    }
+}

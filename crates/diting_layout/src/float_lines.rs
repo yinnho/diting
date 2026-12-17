@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use diting_taffy::tree::{LayoutInput, LayoutOutput, NodeId};
 use diting_taffy::{BlockContext, Clear};
@@ -26,18 +27,48 @@ pub struct Slot {
     pub width: f32,
 }
 
+/// Per-solve map of text leaves whose lines sit beside floats. Stored on
+/// `SolvedGeometry` and armed via [`arm_slots`] during `layout_collect` so
+/// interleaved solves on the same thread never clobber another session's
+/// float line slots.
+pub(crate) type FloatLineMap = Rc<HashMap<NodeId, Vec<Slot>>>;
+
 thread_local! {
     static SLOTS: RefCell<HashMap<NodeId, Vec<Slot>>> = RefCell::new(HashMap::new());
+    static ACTIVE: RefCell<Option<FloatLineMap>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn reset() {
     SLOTS.with(|s| s.borrow_mut().clear());
 }
 
-/// The per-line slots recorded for a leaf by the last full layout pass; `None`
+/// The solve finished: hand its recorded float-line slots to `SolvedGeometry`
+/// and clear the build-time thread-local.
+pub(crate) fn take_slots() -> FloatLineMap {
+    Rc::new(SLOTS.with(|s| std::mem::take(&mut *s.borrow_mut())))
+}
+
+/// RAII guard that arms a [`FloatLineMap`] for one `layout_collect` walk and
+/// restores the previous TLS state on drop.
+pub(crate) struct FloatLinesGuard {
+    prev: Option<FloatLineMap>,
+}
+
+pub(crate) fn arm_slots(map: &FloatLineMap) -> FloatLinesGuard {
+    let prev = ACTIVE.with(|a| a.borrow_mut().replace(Rc::clone(map)));
+    FloatLinesGuard { prev }
+}
+
+impl Drop for FloatLinesGuard {
+    fn drop(&mut self) {
+        ACTIVE.with(|a| *a.borrow_mut() = self.prev.take());
+    }
+}
+
+/// The per-line slots recorded for a leaf by the armed layout pass; `None`
 /// when no float touched it (uniform lines).
 pub(super) fn slots_of(id: NodeId) -> Option<Vec<Slot>> {
-    SLOTS.with(|s| s.borrow().get(&id).cloned())
+    ACTIVE.with(|a| a.borrow().as_ref().and_then(|m| m.get(&id).cloned()))
 }
 
 /// Measure a text leaf whose lines may sit beside floats. `None` when the
@@ -355,5 +386,139 @@ pub(crate) fn measure_node(
             |_, _| 0.0,
             |_, _| diting_taffy::geometry::Size::ZERO,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diting_fonts::font_book;
+    use crate::layout_collect::layout_collect;
+    use crate::layout_solve::layout_solve;
+    use crate::PaintItem;
+    use diting_dom::tree_sink::parse_html;
+
+    #[test]
+    fn arm_slots_restores_previous_tls_state_on_drop() {
+        let id_a = NodeId::from(101u64);
+        let id_b = NodeId::from(202u64);
+        let slot_a = Slot {
+            x: 120.0,
+            y: 0.0,
+            width: 280.0,
+        };
+        let slot_b = Slot {
+            x: 40.0,
+            y: 0.0,
+            width: 360.0,
+        };
+
+        let mut map_a = HashMap::new();
+        map_a.insert(id_a, vec![slot_a]);
+        let map_a: FloatLineMap = Rc::new(map_a);
+
+        let mut map_b = HashMap::new();
+        map_b.insert(id_b, vec![slot_b]);
+        let map_b: FloatLineMap = Rc::new(map_b);
+
+        assert!(slots_of(id_a).is_none());
+        assert!(slots_of(id_b).is_none());
+
+        {
+            let _guard_a = arm_slots(&map_a);
+            assert_eq!(slots_of(id_a), Some(vec![slot_a]));
+            assert!(slots_of(id_b).is_none());
+            {
+                let _guard_b = arm_slots(&map_b);
+                assert!(slots_of(id_a).is_none());
+                assert_eq!(slots_of(id_b), Some(vec![slot_b]));
+            }
+            // Inner guard drop restores outer armed map.
+            assert_eq!(slots_of(id_a), Some(vec![slot_a]));
+            assert!(slots_of(id_b).is_none());
+        }
+        // Outer guard drop restores TLS ACTIVE back to None.
+        assert!(slots_of(id_a).is_none());
+        assert!(slots_of(id_b).is_none());
+
+        // take_slots drains build-time SLOTS cleanly.
+        reset();
+        SLOTS.with(|s| s.borrow_mut().insert(id_a, vec![slot_a]));
+        let taken = take_slots();
+        assert_eq!(taken.get(&id_a), Some(&vec![slot_a]));
+        assert!(take_slots().is_empty());
+    }
+
+    #[test]
+    fn interleaved_layout_solves_keep_independent_float_lines() {
+        let html_a = concat!(
+            r#"<html><body style="margin:0"><div style="width:400px">"#,
+            r#"<div style="float:left;width:120px;height:80px"></div>"#,
+            r#"<p style="margin:0">alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu</p>"#,
+            r#"</div></body></html>"#,
+        );
+        let html_b = concat!(
+            r#"<html><body style="margin:0"><div style="width:400px">"#,
+            r#"<div style="float:left;width:40px;height:80px"></div>"#,
+            r#"<p style="margin:0">one two three four five six seven eight nine ten eleven twelve</p>"#,
+            r#"</div></body></html>"#,
+        );
+
+        let tree_a = parse_html(html_a);
+        let tree_b = parse_html(html_b);
+        let styles_a = crate::compute_styles(&tree_a, &[], (400.0, 300.0));
+        let styles_b = crate::compute_styles(&tree_b, &[], (400.0, 300.0));
+        let fonts = font_book();
+
+        // Interleave solves on the same thread before collecting either session.
+        let solved_a = layout_solve(&tree_a, &styles_a, &fonts, 400.0, 300.0, None, None);
+        let solved_b = layout_solve(&tree_b, &styles_b, &fonts, 400.0, 300.0, None, None);
+        assert!(
+            !solved_a.float_lines.is_empty(),
+            "session A must record float line slots"
+        );
+        assert!(
+            !solved_b.float_lines.is_empty(),
+            "session B must record float line slots"
+        );
+
+        let first_text_x = |items: &[PaintItem]| -> f32 {
+            items
+                .iter()
+                .find_map(|it| match it {
+                    PaintItem::Text { x, .. } => Some(*x),
+                    _ => None,
+                })
+                .expect("at least one painted text item")
+        };
+
+        // Session A collects AFTER Session B's solve — must still paint at x ≈ 120.
+        let (_, items_a1, _, _, _, _) =
+            layout_collect(&tree_a, &styles_a, &fonts, &solved_a, 400.0);
+        let xa1 = first_text_x(&items_a1);
+        assert!(
+            (xa1 - 120.0).abs() < 1.0,
+            "session A text must sit beside its 120px float even after session B solved; got x={xa1}"
+        );
+
+        // Session B paints at x ≈ 40.
+        let (_, items_b, _, _, _, _) = layout_collect(&tree_b, &styles_b, &fonts, &solved_b, 400.0);
+        let xb = first_text_x(&items_b);
+        assert!(
+            (xb - 40.0).abs() < 1.0,
+            "session B text must sit beside its 40px float; got x={xb}"
+        );
+
+        // Re-collecting Session A after Session B collected still sees Session A's float slots.
+        let (_, items_a2, _, _, _, _) =
+            layout_collect(&tree_a, &styles_a, &fonts, &solved_a, 400.0);
+        let xa2 = first_text_x(&items_a2);
+        assert!(
+            (xa2 - 120.0).abs() < 1.0,
+            "re-collecting session A must preserve its 120px float slots; got x={xa2}"
+        );
+
+        // TLS ACTIVE is disarmed after layout_collect returns.
+        assert!(ACTIVE.with(|a| a.borrow().is_none()));
     }
 }

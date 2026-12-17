@@ -96,6 +96,7 @@ pub(crate) async fn close_session_and_wait(session_id: &str) -> bool {
         };
         if no_active_sessions {
             diting::flush_idle_global_caches();
+            crate::store::shrink_memory();
             crate::release_mem::release_to_os();
         }
     }

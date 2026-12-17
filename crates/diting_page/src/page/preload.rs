@@ -749,21 +749,26 @@ impl PreloadedModuleGraph {
         HashMap<String, diting_js::module_loader::PreloadedModuleHandle>,
     ) {
         self.handed_off = true;
-        self.inner
-            .stop_spawning
-            .store(true, std::sync::atomic::Ordering::Release);
-        let completed = self
-            .inner
-            .completed
-            .lock()
-            .map(|mut map| std::mem::take(&mut *map))
-            .unwrap_or_default();
-        let inflight = self
-            .inner
-            .inflight
-            .lock()
-            .map(|mut map| std::mem::take(&mut *map))
-            .unwrap_or_default();
+        // Acquire `completed` before flipping `stop_spawning` so any task that
+        // finishes pre-handoff is guaranteed to be visible in `completed` below
+        // and pruned from `inflight` (avoiding duplicate module source copies).
+        let (completed, mut inflight) = {
+            let mut done = self
+                .inner
+                .completed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.inner
+                .stop_spawning
+                .store(true, std::sync::atomic::Ordering::Release);
+            let mut inf = self
+                .inner
+                .inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut *done), std::mem::take(&mut *inf))
+        };
+        inflight.retain(|url, _| !completed.contains_key(url));
         (completed, inflight)
     }
 
@@ -805,7 +810,7 @@ fn spawn_transitive_module_deps(
     depth: usize,
 ) {
     const MAX_DEPTH: usize = 8;
-    const MAX_TRANSITIVE_MODULES: usize = 256;
+    const MAX_TRANSITIVE_MODULES: usize = 128;
     if depth >= MAX_DEPTH
         || inner.aborted.load(std::sync::atomic::Ordering::Acquire)
         || inner
@@ -855,80 +860,102 @@ fn spawn_transitive_module_deps(
         let url_key = full_url.clone();
         let (tx, rx) = tokio::sync::watch::channel(None);
         let handle = tokio::spawn(async move {
-            let outcome: Result<diting_js::module_loader::CachedModuleEntry, String> = async {
-                let _permit = inner_bg
-                    .sem
-                    .clone()
-                    .acquire_owned()
+            let outcome: Result<Option<diting_js::module_loader::CachedModuleEntry>, String> =
+                async {
+                    let _permit = inner_bg
+                        .sem
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "semaphore closed".to_string())?;
+                    if inner_bg.aborted.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("preloaded module graph aborted".to_string());
+                    }
+                    let resp = tokio::time::timeout(
+                        tokio::time::Duration::from_millis(inner_bg.budget_ms),
+                        inner_bg.transport.fetch(
+                            &resolved,
+                            ResourceType::ModuleScript,
+                            Some(&ref_bg),
+                            false,
+                        ),
+                    )
                     .await
-                    .map_err(|_| "semaphore closed".to_string())?;
-                if inner_bg.aborted.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err("preloaded module graph aborted".to_string());
-                }
-                let resp = tokio::time::timeout(
-                    tokio::time::Duration::from_millis(inner_bg.budget_ms),
-                    inner_bg.transport.fetch(
-                        &resolved,
-                        ResourceType::ModuleScript,
-                        Some(&ref_bg),
-                        false,
-                    ),
-                )
-                .await
-                .map_err(|_| format!("preload timed out for {full_url}"))?
-                .map_err(|e| format!("preload failed for {full_url}: {e}"))?;
-                if inner_bg.aborted.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err("preloaded module graph aborted".to_string());
-                }
-                if !(200..=299).contains(&resp.status) {
-                    return Err(format!("Module {full_url} returned HTTP {}", resp.status));
-                }
-                if let Err(reason) = super::scripts_security::subresource_passes_corp_and_sri(
-                    &resp,
-                    inner_bg.page_url.as_ref(),
-                    None,
-                    None,
-                ) {
-                    return Err(format!("Blocked module {full_url} ({reason})"));
-                }
-                let content_type = resp.content_type().unwrap_or("").to_string();
-                if !diting_js::module_loader::is_javascript_mime_essence(&content_type) {
-                    return Err(format!("Module {full_url} non-JS MIME ({content_type})"));
-                }
-                let code = diting_net::decode_non_html(&resp.body, resp.content_type());
-                let final_url = resp.url.to_string();
-                if let Ok(mut done) = inner_bg.completed.lock() {
-                    done.insert(
-                        full_url.clone(),
-                        PreloadedModuleEntry {
-                            final_url: final_url.clone(),
-                            content_type: content_type.clone(),
-                            code: code.clone(),
-                        },
-                    );
-                    if final_url != resolved.as_str() {
-                        done.entry(final_url.clone())
-                            .or_insert(PreloadedModuleEntry {
-                                final_url: final_url.clone(),
-                                content_type: content_type.clone(),
-                                code: code.clone(),
-                            });
+                    .map_err(|_| format!("preload timed out for {full_url}"))?
+                    .map_err(|e| format!("preload failed for {full_url}: {e}"))?;
+                    if inner_bg.aborted.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("preloaded module graph aborted".to_string());
+                    }
+                    if !(200..=299).contains(&resp.status) {
+                        return Err(format!("Module {full_url} returned HTTP {}", resp.status));
+                    }
+                    if let Err(reason) = super::scripts_security::subresource_passes_corp_and_sri(
+                        &resp,
+                        inner_bg.page_url.as_ref(),
+                        None,
+                        None,
+                    ) {
+                        return Err(format!("Blocked module {full_url} ({reason})"));
+                    }
+                    let content_type = resp.content_type().unwrap_or("").to_string();
+                    if !diting_js::module_loader::is_javascript_mime_essence(&content_type) {
+                        return Err(format!("Module {full_url} non-JS MIME ({content_type})"));
+                    }
+                    let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+                    let final_url = resp.url.to_string();
+                    if !inner_bg
+                        .stop_spawning
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        spawn_transitive_module_deps(&inner_bg, &resp.url, &code, depth + 1);
+                    }
+                    let mut done = inner_bg.completed.lock().unwrap_or_else(|e| e.into_inner());
+                    if !inner_bg
+                        .stop_spawning
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        // Pre-handoff completion: move `code` into `completed`
+                        // (cloning only on redirect) and skip sending a
+                        // duplicate copy into the watch channel; `into_handoff`
+                        // prunes already-completed entries from `inflight`.
+                        if final_url != resolved.as_str() {
+                            done.entry(final_url.clone())
+                                .or_insert_with(|| PreloadedModuleEntry {
+                                    final_url: final_url.clone(),
+                                    content_type: content_type.clone(),
+                                    code: code.clone(),
+                                });
+                        }
+                        done.insert(
+                            full_url,
+                            PreloadedModuleEntry {
+                                final_url,
+                                content_type,
+                                code,
+                            },
+                        );
+                        Ok(None)
+                    } else {
+                        // Post-handoff (or aborted): `completed` was already
+                        // drained, so move `code` straight into the watch
+                        // channel with zero clone.
+                        Ok(Some(diting_js::module_loader::CachedModuleEntry {
+                            code,
+                            final_url,
+                            content_type,
+                        }))
                     }
                 }
-                if !inner_bg
-                    .stop_spawning
-                    .load(std::sync::atomic::Ordering::Acquire)
-                {
-                    spawn_transitive_module_deps(&inner_bg, &resp.url, &code, depth + 1);
+                .await;
+            match outcome {
+                Ok(Some(entry)) => {
+                    let _ = tx.send(Some(Ok(entry)));
                 }
-                Ok(diting_js::module_loader::CachedModuleEntry {
-                    code,
-                    final_url,
-                    content_type,
-                })
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = tx.send(Some(Err(err)));
+                }
             }
-            .await;
-            let _ = tx.send(Some(outcome));
         });
         let preload_handle = diting_js::module_loader::PreloadedModuleHandle {
             rx,
@@ -1076,7 +1103,7 @@ pub(super) type ClassicFetchEntry = (
 
 /// Drive one wave of classic external `<script src>` fetches (either the
 /// parse-blocking sync/defer wave or the post-parse async wave) concurrently
-/// with `buffer_unordered(48)`, keeping every body that arrives before the
+/// with `buffer_unordered(12)`, keeping every body that arrives before the
 /// deadline and applying `async_grace` once all blocking entries in the wave
 /// have settled.
 #[allow(clippy::too_many_arguments)]
@@ -1210,8 +1237,13 @@ pub(super) async fn fetch_classic_script_wave(
 
     let mut settled = vec![false; total];
     let counter = arrivals_counter;
+    // Cap concurrent fetch/decompression waves at 12 (down from 48): 48
+    // parallel Brotli/Zstd streams can allocate up to 48 × 1–4 MiB
+    // decompression ringbuffers and spike Tokio blocking threads, while 12
+    // saturates HTTP/2 multiplexing with 4× lower peak RAM.
+    const CLASSIC_SCRIPT_FETCH_CONCURRENCY: usize = 12;
     let fetch_stream = futures::stream::iter(fetch_futures)
-        .buffer_unordered(48)
+        .buffer_unordered(CLASSIC_SCRIPT_FETCH_CONCURRENCY)
         .inspect(move |(_, result)| {
             if result.is_some() {
                 counter.note_script_arrival();
@@ -1602,7 +1634,7 @@ mod tests {
             let page_url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
             let root_url = format!("http://127.0.0.1:{port}/root.js");
             let dep_url = format!("http://127.0.0.1:{port}/slow-dep.js");
-            // Seed 300 dummy initial URLs (> MAX_TRANSITIVE_MODULES = 256) to prove
+            // Seed 300 dummy initial URLs (> MAX_TRANSITIVE_MODULES = 128) to prove
             // initial parser scripts never eat into the transitive prefetch budget.
             let mut initial_urls: Vec<String> = (0..300)
                 .map(|i| format!("http://127.0.0.1:{port}/initial-{i}.js"))
@@ -1640,6 +1672,10 @@ mod tests {
 
             // Immediately hand off while `/slow-dep.js` (80ms) is still in flight.
             let (completed, mut inflight) = graph.into_handoff();
+            assert!(
+                !(completed.contains_key(&dep_url) && inflight.contains_key(&dep_url)),
+                "completed and inflight must be disjoint (zero duplicate module copies)"
+            );
             let landed_or_inflight =
                 completed.contains_key(&dep_url) || inflight.contains_key(&dep_url);
             assert!(

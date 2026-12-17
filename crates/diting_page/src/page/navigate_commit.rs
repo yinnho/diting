@@ -618,14 +618,18 @@ impl Page {
                     .as_millis() as u64;
                 (rem_ms / 2).clamp(1_000, 4_000)
             });
-        // Shared navigation subresource scheduler (48 concurrent HTTP/2 streams,
-        // matching `scripts.rs` and `prefetch_module_sources`): render-blocking
-        // stylesheets pre-claim up to 32 permits synchronously so CSS gets head-
-        // of-line priority while leaving up to 16 streams immediately free for
-        // `<script src>` / `modulepreload` / inline-module prefetches on pages
-        // with dozens of stylesheets (e.g. 56 CSS links).
-        const MAX_CSS_PRECLAIM: usize = 32;
-        let subresource_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(48));
+        // Shared navigation subresource scheduler capped at 12 concurrent
+        // fetch/decompression streams (down from 48): 48 parallel Brotli/Zstd
+        // streams can allocate up to 48 × 1–4 MiB decompression ringbuffers and
+        // spike Tokio blocking threads, whereas 12 saturates HTTP/2 multiplexing
+        // with 4× lower peak RSS. Render-blocking stylesheets pre-claim up to 8
+        // permits synchronously (2/3 of the pool) so CSS keeps head-of-line
+        // priority while leaving 4 streams immediately free for `<script src>` /
+        // `modulepreload` / inline-module prefetches.
+        const SUBRESOURCE_FETCH_CONCURRENCY: usize = 12;
+        const MAX_CSS_PRECLAIM: usize = 8;
+        let subresource_sem =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(SUBRESOURCE_FETCH_CONCURRENCY));
         let mut css_handles = Vec::with_capacity(css_fetch_urls.len());
         for (idx, (full_url, css_rt)) in css_fetch_urls.iter().enumerate() {
             let transport = transport.clone();

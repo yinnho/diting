@@ -142,6 +142,23 @@ pub(crate) type ParsedSheets = std::sync::Arc<(
 pub(crate) type ParsedShadowSheet =
     std::sync::Arc<(Vec<diting_css::ParsedRule>, diting_css::KeyframesMap)>;
 
+/// One pre-filtered stylesheet rule carrying only non-`--*` declarations that
+/// mention `var(`, `background-attachment`, or `perspective-origin`:
+/// `(selector, Vec<(prop, value_without_important, is_important)>)`.
+#[cfg(feature = "screenshot")]
+pub(crate) type CachedUnmodeledVarRule = (String, Vec<(String, String, bool)>);
+
+/// Cached pre-filtered `var(` rules keyed by the active `sheet_parse_cache`
+/// hash so repeated `getComputedStyle(el)` calls borrow the shared `Arc` with
+/// zero rule/declaration cloning.
+#[cfg(feature = "screenshot")]
+pub(crate) type UnmodeledVarRulesCache =
+    std::cell::RefCell<Option<(u64, Arc<Vec<CachedUnmodeledVarRule>>)>>;
+
+/// Short-lived per-realm iframe reporting metadata `(reporting_endpoints,
+/// report_to, status_code)` for enforced `frame-ancestors` violation reports.
+pub(crate) type FrameReportMeta = std::cell::RefCell<HashMap<String, (String, String, u16)>>;
+
 pub(crate) type RegisteredPropEntry = (String, String, bool, Option<String>);
 
 #[derive(Debug, Clone)]
@@ -235,6 +252,14 @@ pub struct JsState {
     pub blocked_urls: Vec<String>,
     pub csp: std::rc::Rc<std::cell::RefCell<crate::security::CspPolicyList>>,
     pub csp_report_only_headers: std::cell::RefCell<(String, String, String)>,
+    /// Per-realm iframe reporting metadata populated by
+    /// `op_csp_report_frame_ancestors` and consumed by `op_csp_allows_framing`
+    /// (bounded to 256 entries, cleared automatically on navigation/drop).
+    pub(crate) frame_report_meta: FrameReportMeta,
+    /// Per-realm depth counter suppressing spurious `connect-src` checks during
+    /// `ServiceWorkerContainer.prototype.register` (which already validated
+    /// `worker-src`).
+    pub(crate) skip_connect_csp_depth: std::cell::Cell<u32>,
     pub bypass_service_worker: std::cell::Cell<bool>,
     pub cache_disabled: std::cell::Cell<bool>,
     pub sw_registrations: std::cell::RefCell<Vec<StoredSwRegistration>>,
@@ -486,6 +511,8 @@ pub struct JsState {
     #[cfg(feature = "screenshot")]
     pub(super) sheet_parse_cache: std::cell::RefCell<Option<(u64, ParsedSheets)>>,
     #[cfg(feature = "screenshot")]
+    pub(super) var_rules_cache: UnmodeledVarRulesCache,
+    #[cfg(feature = "screenshot")]
     pub(super) shadow_sheet_parse_cache:
         std::cell::RefCell<std::collections::HashMap<u64, ParsedShadowSheet>>,
     /// Real per-request timings backing
@@ -683,6 +710,34 @@ pub(crate) fn fetch_body_byte_limit() -> usize {
 }
 
 impl JsState {
+    pub(crate) fn record_frame_report_meta(
+        &self,
+        frame_url: String,
+        reporting_endpoints: String,
+        report_to: String,
+        status: u16,
+    ) {
+        const MAX_FRAME_REPORT_META: usize = 256;
+        let mut map = self.frame_report_meta.borrow_mut();
+        if map.len() >= MAX_FRAME_REPORT_META && !map.contains_key(&frame_url) {
+            map.clear();
+        }
+        map.insert(frame_url, (reporting_endpoints, report_to, status));
+    }
+
+    pub(crate) fn take_frame_report_meta(&self, frame_url: &str) -> Option<(String, String, u16)> {
+        self.frame_report_meta.borrow_mut().remove(frame_url)
+    }
+
+    pub(crate) fn adjust_skip_connect_csp(&self, push: bool) {
+        let cur = self.skip_connect_csp_depth.get();
+        self.skip_connect_csp_depth.set(if push {
+            cur.saturating_add(1)
+        } else {
+            cur.saturating_sub(1)
+        });
+    }
+
     /// Record the page's layout posture without dropping a memo. `init_js`
     /// calls this on a realm that has not painted yet.
     pub(crate) fn adopt_layout_policy(&mut self, policy: crate::LayoutPolicy) {
@@ -810,6 +865,7 @@ impl JsState {
         *self.iframe_layout_cache.borrow_mut() = None;
         *self.sticky_shift_cache.borrow_mut() = None;
         *self.sheet_parse_cache.borrow_mut() = None;
+        *self.var_rules_cache.borrow_mut() = None;
         {
             let mut shadow_cache = self.shadow_sheet_parse_cache.borrow_mut();
             shadow_cache.clear();
@@ -830,6 +886,8 @@ impl JsState {
                 crate::security::CspPolicyList::default(),
             )),
             csp_report_only_headers: std::cell::RefCell::new(Default::default()),
+            frame_report_meta: std::cell::RefCell::new(HashMap::new()),
+            skip_connect_csp_depth: std::cell::Cell::new(0),
             bypass_service_worker: std::cell::Cell::new(false),
             cache_disabled: std::cell::Cell::new(false),
             sw_registrations: std::cell::RefCell::new(Vec::new()),
@@ -939,6 +997,8 @@ impl JsState {
             #[cfg(feature = "screenshot")]
             sheet_parse_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
+            var_rules_cache: std::cell::RefCell::new(None),
+            #[cfg(feature = "screenshot")]
             shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             resource_timings: std::cell::RefCell::new(Vec::new()),
             codecs: std::cell::RefCell::new(super::compression::CodecRegistry::default()),
@@ -954,3 +1014,53 @@ impl JsState {
 }
 
 pub type SharedState = Rc<RefCell<JsState>>;
+
+#[cfg(test)]
+mod tests {
+    use super::JsState;
+
+    #[test]
+    fn frame_report_meta_is_session_isolated_and_bounded() {
+        let a = JsState::new();
+        let b = JsState::new();
+        a.record_frame_report_meta(
+            "https://frame.test/1".into(),
+            "default=\"https://r.test\"".into(),
+            "grp".into(),
+            403,
+        );
+        assert!(b.take_frame_report_meta("https://frame.test/1").is_none());
+        assert_eq!(
+            a.take_frame_report_meta("https://frame.test/1"),
+            Some((
+                "default=\"https://r.test\"".to_string(),
+                "grp".to_string(),
+                403
+            ))
+        );
+        assert!(a.take_frame_report_meta("https://frame.test/1").is_none());
+
+        for i in 0..300usize {
+            a.record_frame_report_meta(
+                format!("https://frame.test/{i}"),
+                "ep".into(),
+                "".into(),
+                200,
+            );
+        }
+        assert!(a.frame_report_meta.borrow().len() <= 256);
+    }
+
+    #[test]
+    fn skip_connect_csp_depth_is_session_isolated() {
+        let a = JsState::new();
+        let b = JsState::new();
+        a.adjust_skip_connect_csp(true);
+        assert_eq!(a.skip_connect_csp_depth.get(), 1);
+        assert_eq!(b.skip_connect_csp_depth.get(), 0);
+        a.adjust_skip_connect_csp(false);
+        assert_eq!(a.skip_connect_csp_depth.get(), 0);
+        a.adjust_skip_connect_csp(false);
+        assert_eq!(a.skip_connect_csp_depth.get(), 0);
+    }
+}

@@ -607,6 +607,87 @@ pub(crate) fn inherit_custom(parent: &CustomProps) -> CustomProps {
     })
 }
 
+/// Panic-safe RAII guard that installs one session's `@property` snapshot
+/// overlaid with its `CSS.registerProperty` entries into the thread-local
+/// cascade registry, then restores the previous thread-local `ACTIVE` and `JS`
+/// tables on drop (even during an unwind).
+pub struct PropsScopeGuard {
+    prev_active: HashMap<String, RegProp>,
+    prev_js: HashMap<String, RegProp>,
+}
+
+impl PropsScopeGuard {
+    /// Save the current thread-local `ACTIVE` and `JS` registries, then install
+    /// `snapshot` (parsed `@property` rules, if any) overlaid with `js_entries`
+    /// (`CSS.registerProperty` entries for this session).
+    pub fn enter(
+        snapshot: Option<&RegistrySnapshot>,
+        js_entries: &[(String, String, bool, Option<String>)],
+    ) -> Self {
+        let mut js_map = HashMap::with_capacity(js_entries.len());
+        for (name, syntax, inherits, initial) in js_entries {
+            if let Some(p) = build(syntax, *inherits, initial.as_deref()) {
+                js_map.insert(name.clone(), p);
+            }
+        }
+        let mut active_map: HashMap<String, RegProp> = match snapshot {
+            Some(snap) => snap.0.iter().cloned().collect(),
+            None => HashMap::with_capacity(js_map.len()),
+        };
+        for (k, p) in &js_map {
+            active_map.insert(k.clone(), p.clone());
+        }
+        let prev_js = JS.with(|j| std::mem::replace(&mut *j.borrow_mut(), js_map));
+        let prev_active = ACTIVE.with(|r| {
+            let mut r = r.borrow_mut();
+            let prev = std::mem::replace(&mut r.map, active_map);
+            rebuild(&mut r);
+            prev
+        });
+        Self {
+            prev_active,
+            prev_js,
+        }
+    }
+}
+
+impl Drop for PropsScopeGuard {
+    fn drop(&mut self) {
+        let prev_js = std::mem::take(&mut self.prev_js);
+        let prev_active = std::mem::take(&mut self.prev_active);
+        JS.with(|j| *j.borrow_mut() = prev_js);
+        ACTIVE.with(|r| {
+            let mut r = r.borrow_mut();
+            r.map = prev_active;
+            rebuild(&mut r);
+        });
+    }
+}
+
+/// Run `f` with the thread-local property registry scoped to one session's
+/// `@property` snapshot and `CSS.registerProperty` entries, restoring the
+/// previous thread-local state on exit or unwind.
+pub fn with_session_props<R>(
+    snapshot: Option<&RegistrySnapshot>,
+    js_entries: &[(String, String, bool, Option<String>)],
+    f: impl FnOnce() -> R,
+) -> R {
+    let _guard = PropsScopeGuard::enter(snapshot, js_entries);
+    f()
+}
+
+/// Registered initial value for a single custom property `name` resolved
+/// against `fonts` (O(1) lookup, avoiding allocating the full missing-initials
+/// table when querying one `--*` property).
+pub fn initial_with_fonts(name: &str, fonts: &super::FontCtx) -> Option<String> {
+    ACTIVE.with(|r| {
+        r.borrow()
+            .map
+            .get(name)
+            .and_then(|p| resolve_initial(p, fonts))
+    })
+}
+
 /// Registered initial values for names the element's map does not carry —
 /// resolving viewport-unit initials against `fonts`.
 pub fn missing_initials_with_fonts(
@@ -628,4 +709,64 @@ pub fn missing_initials_with_fonts(
 /// .getPropertyValue('--x')` sees what `var(--x)` sees.
 pub fn missing_initials(custom: &CustomProps) -> Vec<(String, String)> {
     missing_initials_with_fonts(custom, &super::FontCtx::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn props_scope_guard_isolates_sessions_and_restores_on_panic() {
+        let _outer = PropsScopeGuard::enter(None, &[]);
+        register_js("--outer", "<color>", true, Some("rgb(1, 2, 3)"));
+        assert!(registered_info("--outer").is_some());
+
+        let sess_a = vec![(
+            "--sess-a".to_string(),
+            "<length>".to_string(),
+            false,
+            Some("10vw".to_string()),
+        )];
+        let sess_b = vec![(
+            "--sess-b".to_string(),
+            "<color>".to_string(),
+            true,
+            Some("rgb(9, 8, 7)".to_string()),
+        )];
+
+        with_session_props(None, &sess_a, || {
+            assert!(registered_info("--outer").is_none());
+            assert!(registered_info("--sess-a").is_some());
+            assert!(registered_info("--sess-b").is_none());
+            let fctx = crate::FontCtx {
+                own: 16.0,
+                root: 16.0,
+                viewport_w: 800.0,
+                viewport_h: 600.0,
+            };
+            assert_eq!(
+                initial_with_fonts("--sess-a", &fctx).as_deref(),
+                Some("80px")
+            );
+            assert_eq!(initial_with_fonts("--sess-b", &fctx), None);
+
+            // Nested sibling session on the same thread must not leak into sess_a.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _g = PropsScopeGuard::enter(None, &sess_b);
+                assert!(registered_info("--sess-b").is_some());
+                assert!(registered_info("--sess-a").is_none());
+                panic!("simulated unwind inside sibling session");
+            }));
+            assert!(panicked.is_err());
+
+            // After panic unwind, sess_a is restored cleanly.
+            assert!(registered_info("--sess-a").is_some());
+            assert!(registered_info("--sess-b").is_none());
+        });
+
+        // Outer TLS state is restored cleanly.
+        assert!(registered_info("--outer").is_some());
+        assert!(registered_info("--sess-a").is_none());
+        assert!(registered_info("--sess-b").is_none());
+    }
 }

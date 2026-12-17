@@ -1262,7 +1262,7 @@ mod tests {
         let src = v8_str(scope, code);
         let script = v8::Script::compile(scope, src, None)?;
         let val = script.run(scope)?;
-        scope.perform_microtask_checkpoint();
+        crate::vm::perform_current_microtask_checkpoint(scope);
         let prom = Local::<v8::Promise>::try_from(val).ok()?;
         (prom.state() == v8::PromiseState::Fulfilled)
             .then(|| prom.result(scope).boolean_value(scope))

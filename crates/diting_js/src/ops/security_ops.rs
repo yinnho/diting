@@ -31,14 +31,50 @@ use crate::security::{
 const MAX_CSP_META_BYTES: usize = 64 * 1024;
 
 thread_local! {
-    /// Short-lived metadata cache populated by iframe fetch completion so
-    /// `op_csp_allows_framing` can deliver `report-to` and exact `statusCode`
-    /// for enforced `frame-ancestors` violations without changing its signature.
-    static FRAME_REPORT_META: RefCell<HashMap<String, (String, String, u16)>> =
-        RefCell::new(HashMap::new());
-    /// Depth counter suppressing spurious `connect-src` checks during
-    /// `ServiceWorkerContainer.prototype.register` (which already validated `worker-src`).
+    /// Fallback depth counter suppressing `connect-src` checks when no `JsState`
+    /// is bound or inside a Rust-scoped [`SkipConnectCspGuard`].
     static SKIP_CONNECT_CSP_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Panic-safe RAII guard for [`SKIP_CONNECT_CSP_DEPTH`] so an unwind can never
+/// leave `connect-src` CSP bypassed on a shared thread.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct SkipConnectCspGuard;
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SkipConnectCspGuard {
+    pub(crate) fn enter() -> Self {
+        SKIP_CONNECT_CSP_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for SkipConnectCspGuard {
+    fn drop(&mut self) {
+        SKIP_CONNECT_CSP_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+fn doc_info(gs: &super::JsState) -> (String, String, Option<Url>) {
+    let u = gs.document.url();
+    let p = Url::parse(&u).ok();
+    (u, gs.document.referrer(), p)
+}
+
+fn vctx<'a>(
+    doc_url: Option<&'a Url>,
+    doc_uri: &'a str,
+    referrer: &'a str,
+    loc: (&'a str, u32, u32),
+) -> ViolationCtx<'a> {
+    ViolationCtx {
+        doc_url,
+        doc_uri,
+        referrer,
+        source_file: loc.0,
+        line: loc.1,
+        col: loc.2,
+    }
 }
 
 /// Optional leading `\0file\0line\0col\0rest` callsite framing used by V8
@@ -120,20 +156,20 @@ pub(super) fn op_csp_allows_url(
     #[string] url: String,
     #[string] nonce: String,
 ) -> bool {
-    if kind == "connect" && SKIP_CONNECT_CSP_DEPTH.with(|c| c.get() > 0) {
-        return true;
-    }
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
+    if kind == "connect"
+        && (gs.skip_connect_csp_depth.get() > 0 || SKIP_CONNECT_CSP_DEPTH.with(|c| c.get() > 0))
+    {
+        return true;
+    }
     if gs.csp.borrow().is_empty() {
         return true;
     }
-    let doc_url_str = gs.document.url();
-    let referrer = gs.document.referrer();
-    let doc_url = Url::parse(&doc_url_str).ok();
+    let (du, rf, doc_url) = doc_info(&gs);
     let target = match Url::parse(&url) {
         Ok(u) => u,
-        Err(_) => match doc_url.as_ref().and_then(|du| du.join(&url).ok()) {
+        Err(_) => match doc_url.as_ref().and_then(|d| d.join(&url).ok()) {
             Some(u) => u,
             None => return false,
         },
@@ -143,14 +179,7 @@ pub(super) fn op_csp_allows_url(
         None => (kind.as_str(), false),
     };
     let nonce_opt = (!nonce.is_empty()).then_some(nonce.as_str());
-    let ctx = ViolationCtx {
-        doc_url: doc_url.as_ref(),
-        doc_uri: &doc_url_str,
-        referrer: &referrer,
-        source_file: "",
-        line: 0,
-        col: 0,
-    };
+    let ctx = vctx(doc_url.as_ref(), &du, &rf, ("", 0, 0));
     let mut csp = gs.csp.borrow_mut();
     csp.check_url_and_record(ctx, base_kind, &target, nonce_opt, is_redirect)
 }
@@ -167,19 +196,10 @@ pub(super) fn op_csp_allows_inline(
     if gs.csp.borrow().is_empty() {
         return true;
     }
-    let doc_url_str = gs.document.url();
-    let referrer = gs.document.referrer();
-    let doc_url = Url::parse(&doc_url_str).ok();
-    let (source_file, line, col, actual_source) = split_callsite_prefix(&source);
+    let (du, rf, doc_url) = doc_info(&gs);
+    let (sf, ln, co, actual_source) = split_callsite_prefix(&source);
     let nonce_opt = (!nonce.is_empty()).then_some(nonce.as_str());
-    let ctx = ViolationCtx {
-        doc_url: doc_url.as_ref(),
-        doc_uri: &doc_url_str,
-        referrer: &referrer,
-        source_file,
-        line,
-        col,
-    };
+    let ctx = vctx(doc_url.as_ref(), &du, &rf, (sf, ln, co));
     let mut csp = gs.csp.borrow_mut();
     csp.check_inline_and_record(ctx, &kind, actual_source, nonce_opt)
 }
@@ -196,18 +216,9 @@ pub(super) fn op_csp_check_element(
     if gs.csp.borrow().is_empty() {
         return true;
     }
-    let doc_url_str = gs.document.url();
-    let referrer = gs.document.referrer();
-    let doc_url = Url::parse(&doc_url_str).ok();
-    let (source_file, line, col, actual_val) = split_callsite_prefix(&nonce_or_sample);
-    let ctx = ViolationCtx {
-        doc_url: doc_url.as_ref(),
-        doc_uri: &doc_url_str,
-        referrer: &referrer,
-        source_file,
-        line,
-        col,
-    };
+    let (du, rf, doc_url) = doc_info(&gs);
+    let (sf, ln, co, actual_val) = split_callsite_prefix(&nonce_or_sample);
+    let ctx = vctx(doc_url.as_ref(), &du, &rf, (sf, ln, co));
     let mut csp = gs.csp.borrow_mut();
     if kind == "object-no-url" {
         return csp.check_object_no_url_and_record(ctx);
@@ -332,18 +343,9 @@ pub(super) fn op_csp_eval_check(
     if gs.csp.borrow().is_empty() {
         return true;
     }
-    let doc_url_str = gs.document.url();
-    let referrer = gs.document.referrer();
-    let doc_url = Url::parse(&doc_url_str).ok();
-    let (source_file, line, col, actual_sample) = split_callsite_prefix(&sample);
-    let ctx = ViolationCtx {
-        doc_url: doc_url.as_ref(),
-        doc_uri: &doc_url_str,
-        referrer: &referrer,
-        source_file,
-        line,
-        col,
-    };
+    let (du, rf, doc_url) = doc_info(&gs);
+    let (sf, ln, co, actual_sample) = split_callsite_prefix(&sample);
+    let ctx = vctx(doc_url.as_ref(), &du, &rf, (sf, ln, co));
     let mut csp = gs.csp.borrow_mut();
     csp.check_eval_and_record(ctx, is_wasm, is_trusted_script, actual_sample)
 }
@@ -367,17 +369,8 @@ pub(super) fn op_csp_tt_sink_violation(
 ) -> bool {
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
-    let doc_url_str = gs.document.url();
-    let referrer = gs.document.referrer();
-    let doc_url = Url::parse(&doc_url_str).ok();
-    let ctx = ViolationCtx {
-        doc_url: doc_url.as_ref(),
-        doc_uri: &doc_url_str,
-        referrer: &referrer,
-        source_file: &source_file,
-        line,
-        col,
-    };
+    let (du, rf, doc_url) = doc_info(&gs);
+    let ctx = vctx(doc_url.as_ref(), &du, &rf, (&source_file, line, col));
     let mut csp = gs.csp.borrow_mut();
     csp.record_tt_sink_violation(ctx, &sink_name, &value_sample)
 }
@@ -396,18 +389,9 @@ pub(super) fn op_csp_tt_policy_check(
     if gs.csp.borrow().is_empty() {
         return true;
     }
-    let doc_url_str = gs.document.url();
-    let referrer = gs.document.referrer();
-    let doc_url = Url::parse(&doc_url_str).ok();
-    let (source_file, line, col, actual_name) = split_callsite_prefix(&policy_name);
-    let ctx = ViolationCtx {
-        doc_url: doc_url.as_ref(),
-        doc_uri: &doc_url_str,
-        referrer: &referrer,
-        source_file,
-        line,
-        col,
-    };
+    let (du, rf, doc_url) = doc_info(&gs);
+    let (sf, ln, co, actual_name) = split_callsite_prefix(&policy_name);
+    let ctx = vctx(doc_url.as_ref(), &du, &rf, (sf, ln, co));
     let mut csp = gs.csp.borrow_mut();
     csp.check_tt_policy_create(ctx, actual_name, is_dup)
 }
@@ -415,17 +399,26 @@ pub(super) fn op_csp_tt_policy_check(
 #[diting_op]
 #[string]
 pub(super) fn op_csp_check_policy(
+    state: &OpState,
     #[string] policy_header: String,
     #[string] base_url: String,
     #[string] kind: String,
     #[string] target_url: String,
 ) -> String {
-    if kind == "__skip_connect_push__" {
-        SKIP_CONNECT_CSP_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
-        return String::new();
-    }
-    if kind == "__skip_connect_pop__" {
-        SKIP_CONNECT_CSP_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    if kind == "__skip_connect_push__" || kind == "__skip_connect_pop__" {
+        let push = kind == "__skip_connect_push__";
+        if let Some(sh) = state.try_borrow::<SharedState>() {
+            sh.borrow().adjust_skip_connect_csp(push);
+        } else {
+            SKIP_CONNECT_CSP_DEPTH.with(|c| {
+                let v = c.get();
+                c.set(if push {
+                    v.saturating_add(1)
+                } else {
+                    v.saturating_sub(1)
+                });
+            });
+        }
         return String::new();
     }
     if kind == "__sri_accept_signature__" {
@@ -1083,6 +1076,19 @@ fn deliver_frame_ancestors_reports(
     }
 }
 
+fn state_http_client_and_proxy(
+    state: &OpState,
+) -> (
+    Option<std::sync::Arc<diting_net::HttpClient>>,
+    Option<String>,
+) {
+    let shared = state.borrow::<SharedState>().clone();
+    let gs = shared.borrow();
+    let hc = gs.http_client.clone();
+    let proxy = hc.as_ref().and_then(|c| c.proxy_url().map(str::to_string));
+    (hc, proxy)
+}
+
 #[diting_op]
 pub(super) fn op_csp_report_frame_ancestors(
     state: &OpState,
@@ -1097,16 +1103,13 @@ pub(super) fn op_csp_report_frame_ancestors(
     if !frame_url.is_empty()
         && (!reporting_endpoints.is_empty() || !report_to_hdr.is_empty() || status != 200)
     {
-        FRAME_REPORT_META.with(|cell| {
-            let mut map = cell.borrow_mut();
-            if map.len() >= 32 {
-                map.clear();
-            }
-            map.insert(
-                frame_url.clone(),
-                (reporting_endpoints.clone(), report_to_hdr.clone(), status),
-            );
-        });
+        let shared = state.borrow::<SharedState>().clone();
+        shared.borrow().record_frame_report_meta(
+            frame_url.clone(),
+            reporting_endpoints.clone(),
+            report_to_hdr.clone(),
+            status,
+        );
     }
     if csp_ro_header.trim().is_empty() {
         return;
@@ -1119,13 +1122,7 @@ pub(super) fn op_csp_report_frame_ancestors(
     if violations.is_empty() {
         return;
     }
-    let (http_client, proxy_url) = {
-        let shared = state.borrow::<SharedState>().clone();
-        let gs = shared.borrow();
-        let hc = gs.http_client.clone();
-        let proxy = hc.as_ref().and_then(|c| c.proxy_url().map(str::to_string));
-        (hc, proxy)
-    };
+    let (http_client, proxy_url) = state_http_client_and_proxy(state);
     deliver_frame_ancestors_reports(
         http_client,
         proxy_url,
@@ -1149,19 +1146,16 @@ pub(super) fn op_csp_allows_framing(
 ) -> bool {
     let frame_u = Url::parse(&frame_url).ok();
     let ancestors: Vec<String> = serde_json::from_str(&ancestors_json).unwrap_or_default();
-    let meta = FRAME_REPORT_META.with(|cell| cell.borrow_mut().remove(&frame_url));
+    let meta = state
+        .borrow::<SharedState>()
+        .borrow()
+        .take_frame_report_meta(&frame_url);
     if !csp_header.trim().is_empty() {
         let mut csp = CspPolicyList::default();
         csp.add_header_value(&csp_header);
         let violations = csp.check_frame_ancestors_violations(frame_u.as_ref(), &ancestors);
         if !violations.is_empty() {
-            let (http_client, proxy_url) = {
-                let shared = state.borrow::<SharedState>().clone();
-                let gs = shared.borrow();
-                let hc = gs.http_client.clone();
-                let proxy = hc.as_ref().and_then(|c| c.proxy_url().map(str::to_string));
-                (hc, proxy)
-            };
+            let (http_client, proxy_url) = state_http_client_and_proxy(state);
             let (rep_ep, rep_to, status) =
                 meta.unwrap_or_else(|| (String::new(), String::new(), 200));
             deliver_frame_ancestors_reports(
@@ -1494,5 +1488,27 @@ pub(super) fn op_sri_verify(
         verify_subresource_integrity(&bytes, &integrity)
     } else {
         verify_subresource_integrity(payload.as_bytes(), &integrity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_connect_csp_guard_decrements_on_drop_and_panic() {
+        let before = SKIP_CONNECT_CSP_DEPTH.with(Cell::get);
+        {
+            let _g1 = SkipConnectCspGuard::enter();
+            assert_eq!(SKIP_CONNECT_CSP_DEPTH.with(Cell::get), before + 1);
+            let panicked = std::panic::catch_unwind(|| {
+                let _g2 = SkipConnectCspGuard::enter();
+                assert_eq!(SKIP_CONNECT_CSP_DEPTH.with(Cell::get), before + 2);
+                panic!("unwind inside connect-skip guard");
+            });
+            assert!(panicked.is_err());
+            assert_eq!(SKIP_CONNECT_CSP_DEPTH.with(Cell::get), before + 1);
+        }
+        assert_eq!(SKIP_CONNECT_CSP_DEPTH.with(Cell::get), before);
     }
 }

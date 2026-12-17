@@ -1079,7 +1079,7 @@ unsafe extern "C" fn cb_eh_act_post(info: *const FunctionCallbackInfo) {
         {
             // Microtasks queued inside `load` handlers must still see
             // `loadEventEnd === 0` before the load task completes.
-            scope.perform_microtask_checkpoint();
+            crate::vm::perform_current_microtask_checkpoint(scope);
             super::perf_api_d1n::stamp_page_lifecycle_timing(scope, global, "load-end");
             super::perf_api_d1n::set_lifecycle_flag(
                 scope,

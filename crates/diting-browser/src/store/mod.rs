@@ -269,6 +269,7 @@ impl Store {
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL;
              PRAGMA busy_timeout=5000;
+             PRAGMA cache_size=-512;
              CREATE TABLE IF NOT EXISTS pages (
                  id INTEGER PRIMARY KEY,
                  owner TEXT NOT NULL,
@@ -753,6 +754,12 @@ impl Store {
         }
         Ok(out)
     }
+
+    fn shrink_memory(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch("PRAGMA shrink_memory;")
+            .map_err(|e| e.to_string())
+    }
 }
 
 fn hex(d: &[u8]) -> String {
@@ -909,9 +916,51 @@ pub fn list_accounts(owner: &str) -> Vec<crate::account::AccountSummary> {
     with_store(|st| st.list_accounts(&norm_owner(owner))).unwrap_or_default()
 }
 
+/// Ask SQLite to release non-essential page-cache memory back to the C
+/// allocator. No-op when the global store has not been initialized or is
+/// disabled (`DITING_STORE=0`).
+pub fn shrink_memory() {
+    let Some(cell) = STORE.get() else {
+        return;
+    };
+    if let Ok(guard) = cell.lock() {
+        if let Some(store) = guard.as_ref() {
+            let _ = store.shrink_memory();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cache_shrink_tests {
+    use super::*;
+
+    #[test]
+    fn store_sets_512k_cache_size_and_shrink_memory_succeeds() {
+        let store = Store::open(std::path::Path::new(":memory:")).expect("open in-memory store");
+        let cache_size: i64 = store
+            .conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .expect("query PRAGMA cache_size");
+        assert_eq!(cache_size, -512);
+
+        store.record_fetch(
+            "t",
+            "https://example.test/a",
+            "t",
+            "hello world",
+            "http",
+            false,
+        );
+        store
+            .shrink_memory()
+            .expect("PRAGMA shrink_memory succeeds on open store");
+        shrink_memory();
+    }
+}

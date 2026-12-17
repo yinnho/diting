@@ -154,6 +154,8 @@ pub(super) fn session_thread(
 ) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(2))
         .build()
         .expect("failed to build session runtime");
 
@@ -326,6 +328,7 @@ pub(super) fn session_thread(
                     // Land on about:blank so the runtime exists from birth.
                     let _ = page.goto("about:blank").await;
                 }
+                crate::release_mem::release_to_os();
 
                 // Inject storage after landing so the entries are scoped to
                 // the page's origin — this is what cookies can't carry (the
@@ -490,6 +493,7 @@ pub(super) fn session_thread(
                             #[cfg(feature = "screenshot")]
                             if drain_budget == 0 && layout_release_pending && diting::env_knobs::layout_release() {
                                 actor.page.inner.release_layout();
+                                crate::release_mem::release_to_os();
                                 layout_release_pending = false;
                             }
                             // #276 idle shrink: run once per quiet period (~1s

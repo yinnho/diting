@@ -199,6 +199,20 @@ struct TrustedFunctionArgsSlot(TrustedFunctionArgs);
 #[derive(Clone)]
 struct InFunctionCtorSlot(InFunctionCtor);
 
+/// Perform a microtask checkpoint on the current context's own
+/// [`v8::MicrotaskQueue`] (falling back to the isolate's default queue if the
+/// context has been detached) and clear V8's kept-objects list so `WeakRef`
+/// targets cannot pin closed or idle contexts.
+pub(crate) fn perform_current_microtask_checkpoint(scope: &mut v8::PinScope<'_, '_>) {
+    let context = scope.get_current_context();
+    if let Some(mq) = context.get_microtask_queue() {
+        mq.perform_checkpoint(scope);
+    } else {
+        scope.perform_microtask_checkpoint();
+    }
+    scope.clear_kept_objects();
+}
+
 pub(crate) fn with_internal_codegen_allowed<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
@@ -1238,7 +1252,7 @@ impl Vm {
         // terminate request is still armed (pinned in the tests). Delivery
         // failures are the loop's only terminate signal.
         v8::scope_with_context!(scope, &mut self.isolate, &self.context);
-        scope.perform_microtask_checkpoint();
+        perform_current_microtask_checkpoint(scope);
     }
 
     /// Phase 2c — fire pending promise-rejection events, AFTER the microtask
@@ -1853,7 +1867,7 @@ mod tests {
 
 #[cfg(test)]
 mod shrink_tests {
-    use super::Vm;
+    use super::{ensure_v8, eval_string_impl, perform_current_microtask_checkpoint, Vm};
 
     /// #276: shrink_heap is a full GC — it must not panic and the heap
     /// statistics must stay sane (used <= total) on a fresh realm.
@@ -1906,5 +1920,90 @@ mod shrink_tests {
         // its Global handles (`settle_fn`, `context`) cleanly before `isolate`.
         drop(vm2);
         drop(vm1);
+    }
+
+    /// Context-scoped microtask checkpoints drain ONLY the entered context's
+    /// explicit `MicrotaskQueue`, leaving sibling contexts' queues untouched.
+    #[test]
+    fn perform_current_microtask_checkpoint_isolates_context_queues() {
+        ensure_v8();
+        let mut isolate = v8::Isolate::new(Default::default());
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+
+        // Declare queues before contexts (and after isolate) so reverse drop
+        // order always releases Globals -> MicrotaskQueueHandles -> Isolate.
+        let q_a = v8::MicrotaskQueue::new(&mut isolate, v8::MicrotasksPolicy::Explicit);
+        let q_b = v8::MicrotaskQueue::new(&mut isolate, v8::MicrotasksPolicy::Explicit);
+        let (ctx_a, ctx_b) = {
+            v8::scope!(let scope, &mut isolate);
+            let a = v8::Context::new(scope, Default::default());
+            a.set_microtask_queue(q_a.as_ref());
+            let b = v8::Context::new(scope, Default::default());
+            b.set_microtask_queue(q_b.as_ref());
+            assert!(std::ptr::eq(a.get_microtask_queue().unwrap(), q_a.as_ref()));
+            assert!(std::ptr::eq(b.get_microtask_queue().unwrap(), q_b.as_ref()));
+            (v8::Global::new(scope, a), v8::Global::new(scope, b))
+        };
+
+        // Enqueue one microtask in each context; neither runs under Explicit policy.
+        eval_string_impl(
+            &mut isolate,
+            &ctx_a,
+            "globalThis.ran = 0; Promise.resolve().then(() => { globalThis.ran += 1; }); 'ok'",
+        )
+        .unwrap();
+        eval_string_impl(
+            &mut isolate,
+            &ctx_b,
+            "globalThis.ran = 0; Promise.resolve().then(() => { globalThis.ran += 1; }); 'ok'",
+        )
+        .unwrap();
+        assert_eq!(
+            eval_string_impl(&mut isolate, &ctx_a, "globalThis.ran").unwrap(),
+            "0"
+        );
+        assert_eq!(
+            eval_string_impl(&mut isolate, &ctx_b, "globalThis.ran").unwrap(),
+            "0"
+        );
+
+        // Draining the isolate's default queue does not touch either explicit queue.
+        isolate.perform_microtask_checkpoint();
+        assert_eq!(
+            eval_string_impl(&mut isolate, &ctx_a, "globalThis.ran").unwrap(),
+            "0"
+        );
+        assert_eq!(
+            eval_string_impl(&mut isolate, &ctx_b, "globalThis.ran").unwrap(),
+            "0"
+        );
+
+        // Checkpoint in context A: drains ONLY context A's queue; B stays at 0.
+        {
+            v8::scope_with_context!(scope, &mut isolate, &ctx_a);
+            perform_current_microtask_checkpoint(scope);
+        }
+        assert_eq!(
+            eval_string_impl(&mut isolate, &ctx_a, "globalThis.ran").unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval_string_impl(&mut isolate, &ctx_b, "globalThis.ran").unwrap(),
+            "0"
+        );
+
+        // Checkpoint in context B: now context B's queue drains; A stays at 1.
+        {
+            v8::scope_with_context!(scope, &mut isolate, &ctx_b);
+            perform_current_microtask_checkpoint(scope);
+        }
+        assert_eq!(
+            eval_string_impl(&mut isolate, &ctx_a, "globalThis.ran").unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval_string_impl(&mut isolate, &ctx_b, "globalThis.ran").unwrap(),
+            "1"
+        );
     }
 }

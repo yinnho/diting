@@ -4,9 +4,188 @@
 //! side-split deps and flags. Split from match_index.rs (god-file ratchet,
 //! ARCHITECTURE.md §6 P2).
 
+use std::collections::HashMap;
+
 use diting_selectors::parser::{self, SelectorList};
 
 use super::DitingSelector;
+
+/// Compact 1-byte summary of [`RuleDeps`]'s boolean flags plus whether the
+/// rule carries any descendant-side dependency (`*_desc`). Stored inline on
+/// [`super::rule_compile::CompiledRule`] after `assemble_rule_index` drops the
+/// transient 9-`Vec<String>` [`RuleDeps`] (~224 B inline + heap buffers/rule).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RuleDepFlags(u8);
+
+impl RuleDepFlags {
+    pub(super) const EMPTY: Self = Self(0);
+    const STATE: u8 = 1 << 0;
+    const STRUCTURAL: u8 = 1 << 1;
+    const WILD: u8 = 1 << 2;
+    const WILD_INHERITED: u8 = 1 << 3;
+    const ZONE_UNSAFE: u8 = 1 << 4;
+    const HAS_DESC: u8 = 1 << 5;
+
+    pub(super) fn from_deps(deps: &RuleDeps) -> Self {
+        let mut bits = 0u8;
+        if deps.state {
+            bits |= Self::STATE;
+        }
+        if deps.structural {
+            bits |= Self::STRUCTURAL;
+        }
+        if deps.wild {
+            bits |= Self::WILD;
+        }
+        if deps.wild_inherited {
+            bits |= Self::WILD_INHERITED;
+        }
+        if deps.zone_unsafe {
+            bits |= Self::ZONE_UNSAFE;
+        }
+        if !(deps.classes_desc.is_empty() && deps.ids_desc.is_empty() && deps.attrs_desc.is_empty())
+        {
+            bits |= Self::HAS_DESC;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    pub(super) fn state(self) -> bool {
+        self.0 & Self::STATE != 0
+    }
+
+    #[inline]
+    pub(super) fn structural(self) -> bool {
+        self.0 & Self::STRUCTURAL != 0
+    }
+
+    #[inline]
+    pub(super) fn wild(self) -> bool {
+        self.0 & Self::WILD != 0
+    }
+
+    #[inline]
+    pub(super) fn wild_inherited(self) -> bool {
+        self.0 & Self::WILD_INHERITED != 0
+    }
+
+    #[inline]
+    pub(super) fn zone_unsafe(self) -> bool {
+        self.0 & Self::ZONE_UNSAFE != 0
+    }
+
+    #[inline]
+    pub(super) fn has_desc(self) -> bool {
+        self.0 & Self::HAS_DESC != 0
+    }
+}
+
+/// Frozen rule-scoped invalidation tables built once during
+/// `assemble_rule_index` from transient per-rule [`RuleDeps`] and stored on
+/// [`super::match_index::RuleIndex`]. One-shot / sub-index builds leave this
+/// [`Default`] (all maps/slices empty).
+#[derive(Default)]
+pub(super) struct RuleDepTables {
+    pub(super) dep_class: HashMap<String, Box<[u32]>>,
+    pub(super) dep_id: HashMap<String, Box<[u32]>>,
+    pub(super) dep_attr: HashMap<String, Box<[u32]>>,
+    pub(super) dep_class_desc: HashMap<String, Box<[u32]>>,
+    pub(super) dep_id_desc: HashMap<String, Box<[u32]>>,
+    pub(super) dep_attr_desc: HashMap<String, Box<[u32]>>,
+    pub(super) dep_class_sib: HashMap<String, Box<[u32]>>,
+    pub(super) dep_id_sib: HashMap<String, Box<[u32]>>,
+    pub(super) dep_attr_sib: HashMap<String, Box<[u32]>>,
+    pub(super) struct_rules: Box<[u32]>,
+    pub(super) state_rules: Box<[u32]>,
+    pub(super) wild_rules: Box<[u32]>,
+    pub(super) zone_unsafe_rules: Box<[u32]>,
+}
+
+fn freeze_dep_map(src: HashMap<String, Vec<u32>>) -> HashMap<String, Box<[u32]>> {
+    let mut out = HashMap::with_capacity(src.len());
+    for (k, v) in src {
+        out.insert(k, v.into_boxed_slice());
+    }
+    out.shrink_to_fit();
+    out
+}
+
+fn insert_dep_keys(table: &mut HashMap<String, Vec<u32>>, keys: Vec<String>, ri_u32: u32) {
+    for k in keys {
+        if let Some(bucket) = table.get_mut(&k) {
+            // Rules arrive in strictly ascending order, so adjacent dedup keeps
+            // every bucket strictly ascending and unique.
+            if bucket.last() != Some(&ri_u32) {
+                bucket.push(ri_u32);
+            }
+        } else {
+            table.insert(k, vec![ri_u32]);
+        }
+    }
+}
+
+impl RuleDepTables {
+    pub(super) fn from_deps(
+        deps_list: Vec<RuleDeps>,
+        flags: impl Iterator<Item = RuleDepFlags>,
+    ) -> Self {
+        let mut dep_class: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut dep_id: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut dep_attr: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut dep_class_desc: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut dep_id_desc: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut dep_attr_desc: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut dep_class_sib: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut dep_id_sib: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut dep_attr_sib: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut struct_rules: Vec<u32> = Vec::new();
+        let mut state_rules: Vec<u32> = Vec::new();
+        let mut wild_rules: Vec<u32> = Vec::new();
+        let mut zone_unsafe_rules: Vec<u32> = Vec::new();
+
+        for (ri, (d, f)) in deps_list.into_iter().zip(flags).enumerate() {
+            let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
+            insert_dep_keys(&mut dep_class, d.classes, ri_u32);
+            insert_dep_keys(&mut dep_id, d.ids, ri_u32);
+            insert_dep_keys(&mut dep_attr, d.attrs, ri_u32);
+            insert_dep_keys(&mut dep_class_desc, d.classes_desc, ri_u32);
+            insert_dep_keys(&mut dep_id_desc, d.ids_desc, ri_u32);
+            insert_dep_keys(&mut dep_attr_desc, d.attrs_desc, ri_u32);
+            insert_dep_keys(&mut dep_class_sib, d.classes_sib, ri_u32);
+            insert_dep_keys(&mut dep_id_sib, d.ids_sib, ri_u32);
+            insert_dep_keys(&mut dep_attr_sib, d.attrs_sib, ri_u32);
+            if f.structural() {
+                struct_rules.push(ri_u32);
+            }
+            if f.state() {
+                state_rules.push(ri_u32);
+            }
+            if f.wild() {
+                wild_rules.push(ri_u32);
+            }
+            if f.zone_unsafe() {
+                zone_unsafe_rules.push(ri_u32);
+            }
+        }
+
+        Self {
+            dep_class: freeze_dep_map(dep_class),
+            dep_id: freeze_dep_map(dep_id),
+            dep_attr: freeze_dep_map(dep_attr),
+            dep_class_desc: freeze_dep_map(dep_class_desc),
+            dep_id_desc: freeze_dep_map(dep_id_desc),
+            dep_attr_desc: freeze_dep_map(dep_attr_desc),
+            dep_class_sib: freeze_dep_map(dep_class_sib),
+            dep_id_sib: freeze_dep_map(dep_id_sib),
+            dep_attr_sib: freeze_dep_map(dep_attr_sib),
+            struct_rules: struct_rules.into_boxed_slice(),
+            state_rules: state_rules.into_boxed_slice(),
+            wild_rules: wild_rules.into_boxed_slice(),
+            zone_unsafe_rules: zone_unsafe_rules.into_boxed_slice(),
+        }
+    }
+}
 
 /// What a rule's match can depend on besides the element's own tag, for
 /// the rule-scoped invalidation pass. Collected over every component of
@@ -44,7 +223,7 @@ use super::DitingSelector;
 ///   see (slot assignment, shadow ::slotted/::part/:host, `&` nesting,
 ///   parse-invalid selectors, `:has`). Such a rule still re-matches on
 ///   any change, but always document-wide.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(super) struct RuleDeps {
     pub(super) classes: Vec<String>,
     pub(super) ids: Vec<String>,
@@ -137,12 +316,12 @@ impl RuleDeps {
             Component::Class(class) => classes.push(class.0.to_ascii_lowercase()),
             Component::AttributeInNoNamespaceExists {
                 local_name_lower, ..
-            } => attrs.push(local_name_lower.0.to_string().to_ascii_lowercase()),
+            } => attrs.push(local_name_lower.0.as_str().to_ascii_lowercase()),
             Component::AttributeInNoNamespace { local_name, .. } => {
-                attrs.push(local_name.0.to_string().to_ascii_lowercase())
+                attrs.push(local_name.0.as_str().to_ascii_lowercase())
             }
             Component::AttributeOther(a) => {
-                attrs.push(a.local_name_lower.0.to_string().to_ascii_lowercase())
+                attrs.push(a.local_name_lower.0.as_str().to_ascii_lowercase())
             }
             Component::Combinator(comb) => match comb {
                 Combinator::Child | Combinator::Descendant | Combinator::PseudoElement => {}

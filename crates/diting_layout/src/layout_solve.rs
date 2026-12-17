@@ -561,6 +561,8 @@ pub struct SolvedGeometry {
     pub(crate) icb_node: Option<diting_taffy::tree::NodeId>,
     /// Which DOM text node(s) each text leaf carries (range / client-rect queries).
     pub(crate) text_src: text_src::SrcMap,
+    /// Per-line float slots recorded for text leaves beside floats (`float_lines`).
+    pub(crate) float_lines: float_lines::FloatLineMap,
     /// Settled classic-scrollbar reservation per scroll container (the root
     /// element carries the viewport's); see `scrollbars`.
     pub(crate) used_scrollbars: HashMap<NodeId, diting_css::UsedScrollbar>,
@@ -598,6 +600,7 @@ impl SolvedGeometry {
     /// The empty solve the early-return paths hand back: nothing walked,
     /// nothing collected.
     fn aborted() -> Self {
+        float_lines::reset();
         SolvedGeometry {
             taffy_tree: TaffyTree::new(),
             node_map: HashMap::new(),
@@ -609,6 +612,7 @@ impl SolvedGeometry {
             flattened: HashMap::new(),
             icb_node: None,
             text_src: Default::default(),
+            float_lines: Default::default(),
             used_scrollbars: HashMap::new(),
         }
     }
@@ -997,6 +1001,7 @@ fn solve_pass(
         flattened,
         icb_node: Some(icb_node),
         text_src: text_src::take(),
+        float_lines: float_lines::take_slots(),
         used_scrollbars: HashMap::new(),
     }
 }

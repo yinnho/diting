@@ -181,6 +181,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         dom_state::op_selector_normalize(),
         dom_state::op_registered_prop_info(),
         dom_state::op_registered_prop_names(),
+        dom_style_snap::op_dom_custom_prop(),
+        dom_style_snap::op_dom_custom_props_all(),
         webmcp::op_set_tool_active(),
         dom::op_get_scroll_x(),
         dom::op_get_scroll_y(),

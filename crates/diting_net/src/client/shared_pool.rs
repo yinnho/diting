@@ -38,6 +38,17 @@ type PoolMap = Mutex<HashMap<(Flavor, bool), Arc<Client>>>;
 static POOLS: std::sync::LazyLock<PoolMap> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+impl super::HttpClient {
+    /// Drop all idle pooled plain wire clients from `shared_pool::POOLS`,
+    /// releasing BoringSSL `SSL_CTX`s, TLS session caches, and H2 pools.
+    /// Subsequent requests transparently rebuild pooled clients on demand.
+    pub(crate) fn flush_shared_pools() {
+        let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
+        pools.clear();
+        pools.shrink_to_fit();
+    }
+}
+
 /// The knob: `DITING_SHARED_POOL=1` routes every `HttpClient`'s lazily
 /// built wire client through the registry.
 pub(crate) fn enabled() -> bool {
@@ -135,5 +146,25 @@ mod tests {
         );
         let y = build(Flavor::Direct { ssrf_private: true }, false);
         let _ = (&x, &y); // distinct builds by construction; compile+smoke
+    }
+
+    #[test]
+    fn flush_idle_pools_clears_shared_pool_entries() {
+        let _guard = crate::POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (Flavor::Proxied("socks5://127.0.0.1:19999".into()), false);
+        let client = Arc::new(build(key.0.clone(), key.1));
+        {
+            let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
+            pools.insert(key.clone(), client);
+            assert!(pools.contains_key(&key));
+        }
+        crate::flush_idle_pools();
+        let pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(
+            !pools.contains_key(&key),
+            "flush_idle_pools must evict cached entries from shared_pool::POOLS"
+        );
     }
 }

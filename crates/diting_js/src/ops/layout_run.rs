@@ -908,6 +908,7 @@ pub(crate) fn ensure_layout_run_needed(
             if let Some((_, run)) = taken {
                 gs.layout_burst_borrowed.set(true);
                 *gs.layout_cache.borrow_mut() = Some((epoch, run));
+                *gs.style_cache.borrow_mut() = None;
                 return;
             }
         }
@@ -933,6 +934,11 @@ pub(crate) fn ensure_layout_run_needed(
         };
         gs.layout_burst_borrowed.set(false);
         *gs.layout_cache.borrow_mut() = Some((epoch, run));
+        // Full `LayoutRun` already carries the cascaded `ComputedStyle` map
+        // (`run.2`) and every reader checks `layout_cache` before falling back
+        // to `style_cache` — drop any redundant style-only map so two full
+        // `HashMap<NodeId, ComputedStyle>` copies never coexist.
+        *gs.style_cache.borrow_mut() = None;
         gs.last_layout_solve_at
             .set(Some((std::time::Instant::now(), cooldown, burst_count)));
     }
@@ -1211,12 +1217,23 @@ pub(crate) fn export_computed_styles_map<R>(
         .as_ref()
         .map(|(_, parsed)| super::hover_reveal::collect_hover_revealed_nodes(dom, &parsed.0, None))
         .unwrap_or_default();
+    let layout_already_fresh = gs.layout_policy.uses_real_layout()
+        && !gs.layout_burst_borrowed.get()
+        && gs
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|(e, _)| *e == epoch);
     if frame_roots.is_empty() {
         let out = f(&run.2, &hover_revealed);
-        *gs.style_cache.borrow_mut() = Some((epoch, run.2));
+        if layout_already_fresh {
+            *gs.style_cache.borrow_mut() = None;
+        } else {
+            *gs.style_cache.borrow_mut() = Some((epoch, run.2));
+        }
         return Some(out);
     }
-    let main_styles = run.2.clone();
+    let main_styles = (!layout_already_fresh).then(|| run.2.clone());
     let saved_props = diting_css::props::registry_snapshot();
     for (frame_root, frame_base) in frame_roots {
         diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
@@ -1245,6 +1262,48 @@ pub(crate) fn export_computed_styles_map<R>(
     }
     diting_css::props::restore_snapshot(&saved_props);
     let out = f(&run.2, &hover_revealed);
-    *gs.style_cache.borrow_mut() = Some((epoch, main_styles));
+    if let Some(main_styles) = main_styles {
+        *gs.style_cache.borrow_mut() = Some((epoch, main_styles));
+    } else {
+        *gs.style_cache.borrow_mut() = None;
+    }
     Some(out)
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_cache_population_clears_redundant_style_cache() {
+        let dom = diting_dom::parse_html(
+            "<html><head><style>.hide{display:none}.up{text-transform:uppercase}</style></head>\
+             <body><a id='x'><span class='up'>hello</span><span class='hide'>secret</span></a></body></html>",
+        );
+        let gs = JsState {
+            layout_policy: crate::LayoutPolicy::OnDemand,
+            ..Default::default()
+        };
+        let a = dom.query_selector("#x").unwrap().unwrap();
+        let epoch = dom.layout_epoch();
+
+        // Warm style_cache first via style-only path.
+        ensure_styles_needed(&gs, &dom, epoch, Some(a));
+        assert!(gs.style_cache.borrow().is_some());
+        assert!(gs.layout_cache.borrow().is_none());
+
+        // Populating full layout_cache must drop the now-redundant style_cache.
+        ensure_layout_run(&gs, &dom, epoch);
+        assert!(gs.layout_cache.borrow().is_some());
+        assert!(
+            gs.style_cache.borrow().is_none(),
+            "populating layout_cache must clear redundant style_cache"
+        );
+
+        // Consumers (innerText) still read styles cleanly from layout_cache without repopulating style_cache.
+        let txt = super::super::inner_text::inner_text_native(&gs, &dom, a)
+            .expect("innerText resolves from layout_cache");
+        assert_eq!(txt, "HELLO");
+        assert!(gs.style_cache.borrow().is_none());
+    }
 }

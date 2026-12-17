@@ -54,7 +54,51 @@ struct FaceMemo {
     layer_ranks: Vec<u32>,
     registry: diting_css::props::RegistrySnapshot,
     viewport: (u32, u32),
-    entries: Vec<Option<Entry>>,
+    /// Sparse element-only map keyed by `NodeId::index() as u32` — skips
+    /// text/comment/document slots and avoids dense power-of-2 Vec doubling.
+    entries: HashMap<u32, Entry>,
+}
+
+/// Deterministic 128-bit fingerprint of an element's attribute list using two
+/// domain-separated `DefaultHasher` lanes over length-delimited
+/// `(ns, prefix, local, value)` tuples in slice order.
+fn attrs_fingerprint(attrs: &[Attribute]) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    0x6174_7472_5f6c_6131u64.hash(&mut h1);
+    0x6174_7472_5f6c_6132u64.hash(&mut h2);
+    (attrs.len() as u64).hash(&mut h1);
+    (attrs.len() as u64).hash(&mut h2);
+    for attr in attrs {
+        let ns = attr.name.ns.as_str();
+        let prefix = attr.name.prefix.as_deref().unwrap_or("");
+        let local = attr.name.local.as_str();
+        let value = attr.value.as_str();
+        for s in [ns, prefix, local, value] {
+            (s.len() as u64).hash(&mut h1);
+            h1.write(s.as_bytes());
+            (s.len() as u64).hash(&mut h2);
+            h2.write(s.as_bytes());
+        }
+    }
+    (h1.finish(), h2.finish())
+}
+
+fn pack_matched(matched: &[(usize, u32)]) -> Box<[(u32, u32)]> {
+    matched
+        .iter()
+        .map(|&(ri, spec)| (u32::try_from(ri).unwrap_or(u32::MAX), spec))
+        .collect()
+}
+
+fn matched_eq(stored: &[(u32, u32)], live: &[(usize, u32)]) -> bool {
+    stored.len() == live.len()
+        && stored
+            .iter()
+            .zip(live)
+            .all(|(&(si, ss), &(li, ls))| si != u32::MAX && si as usize == li && ss == ls)
 }
 
 /// Deterministic 128-bit fingerprint of a `ParsedRule` (SipHash-1-3 + FNV-1a
@@ -98,22 +142,24 @@ impl FaceMemo {
         for (j, &fp) in rule_hashes.iter().enumerate() {
             new_pos.entry(fp).or_insert(j);
         }
-        let map: Vec<usize> = self
+        let map: Vec<u32> = self
             .rule_hashes
             .iter()
             .zip(&self.layer_ranks)
             .map(|(fp, rank)| match new_pos.get(fp) {
-                Some(&j) if layer_ranks[j] == *rank => j,
-                _ => usize::MAX,
+                Some(&j) if layer_ranks[j] == *rank => u32::try_from(j).unwrap_or(u32::MAX),
+                _ => u32::MAX,
             })
             .collect();
-        for e in self.entries.iter_mut().flatten() {
+        for e in self.entries.values_mut() {
             for m in e.matched.iter_mut() {
-                m.0 = map.get(m.0).copied().unwrap_or(usize::MAX);
+                m.0 = map.get(m.0 as usize).copied().unwrap_or(u32::MAX);
             }
-            for p in e.pseudos.iter_mut().flatten() {
-                for m in p.matched.iter_mut() {
-                    m.0 = map.get(m.0).copied().unwrap_or(usize::MAX);
+            if let Some(pseudos) = e.pseudos.as_deref_mut() {
+                for p in pseudos.iter_mut().flatten() {
+                    for m in p.matched.iter_mut() {
+                        m.0 = map.get(m.0 as usize).copied().unwrap_or(u32::MAX);
+                    }
                 }
             }
         }
@@ -124,31 +170,31 @@ impl FaceMemo {
 }
 
 struct PseudoEntry {
-    matched: Vec<(usize, u32)>,
+    matched: Box<[(u32, u32)]>,
     host_version: u64,
     style: ComputedStyle,
 }
 
 struct Entry {
-    tag: String,
-    attrs: Vec<Attribute>,
-    matched: Vec<(usize, u32)>,
+    tag: Box<str>,
+    attrs_hash: (u64, u64),
+    matched: Box<[(u32, u32)]>,
     parent_version: u64,
     root_fs: u32,
     cacheable: bool,
     raw: ComputedStyle,
     /// The face when the animation sample changed it; `None` = same as raw.
-    face: Option<ComputedStyle>,
+    face: Option<Box<ComputedStyle>>,
     version: u64,
     /// Cacheable generated-content faces (`::before` slot 0, `::after` slot
     /// 1). Only counter/content-free pseudos are stored; anything that can
     /// mutate or read the walk's counter/quote state recomputes every pass.
-    pseudos: [Option<PseudoEntry>; 2],
+    pseudos: Option<Box<[Option<PseudoEntry>; 2]>>,
 }
 
 impl Entry {
     fn face(&self) -> &ComputedStyle {
-        self.face.as_ref().unwrap_or(&self.raw)
+        self.face.as_deref().unwrap_or(&self.raw)
     }
 }
 
@@ -208,10 +254,10 @@ impl MemoRun {
                 layer_ranks,
                 registry,
                 viewport,
-                entries: Vec::new(),
+                entries: HashMap::new(),
             },
         };
-        let mut run = MemoRun {
+        let run = MemoRun {
             slot,
             face,
             next_version: memo.next_version.max(1),
@@ -220,14 +266,12 @@ impl MemoRun {
             pseudo_hits: 0,
             pseudo_misses: 0,
         };
-        run.face
-            .entries
-            .resize_with(tree.node_slot_count(), || None);
         tree.set_style_memo(Box::new(memo));
         run
     }
 
-    pub(crate) fn finish(self, tree: &DomTree) {
+    pub(crate) fn finish(mut self, tree: &DomTree) {
+        self.face.entries.shrink_to_fit();
         let mut memo = tree
             .take_style_memo()
             .and_then(|b| b.downcast::<StyleMemo>().ok())
@@ -243,14 +287,17 @@ impl MemoRun {
     /// The previous cascade output when every input matches.
     pub(crate) fn lookup(&self, tree: &DomTree, k: &ElemKey) -> Option<ComputedStyle> {
         let pv = k.parent_version?;
-        let e = self.face.entries.get(k.nid.index())?.as_ref()?;
+        let e = self.face.entries.get(&(k.nid.index() as u32))?;
         let same = e.cacheable
             && e.parent_version == pv
             && e.root_fs == k.root_fs.to_bits()
-            && e.tag == k.tag
-            && e.matched == k.matched
+            && &*e.tag == k.tag
+            && matched_eq(&e.matched, k.matched)
             && tree
-                .with_node(k.nid, |n| n.attrs() == Some(&e.attrs[..]))
+                .with_node(k.nid, |n| {
+                    n.attrs()
+                        .is_some_and(|a| attrs_fingerprint(a) == e.attrs_hash)
+                })
                 .unwrap_or(false);
         same.then(|| e.raw.clone())
     }
@@ -265,17 +312,17 @@ impl MemoRun {
         raw: Option<ComputedStyle>,
         face: &ComputedStyle,
     ) -> u64 {
-        let idx = k.nid.index();
-        if idx >= self.face.entries.len() {
-            self.face.entries.resize_with(idx + 1, || None);
-        }
-        let slot = &mut self.face.entries[idx];
-        let old_version = slot.as_ref().map(|e| e.version);
+        let idx = k.nid.index() as u32;
+        let old_version = self.face.entries.get(&idx).map(|e| e.version);
         let stable;
         match raw {
             None => {
                 self.hits += 1;
-                let e = slot.as_mut().expect("memo hit without an entry");
+                let e = self
+                    .face
+                    .entries
+                    .get_mut(&idx)
+                    .expect("memo hit without an entry");
                 stable = if face.animation.is_none() && e.face.is_none() {
                     // No sampler on either side: face == raw == last face.
                     true
@@ -283,15 +330,19 @@ impl MemoRun {
                     face == e.face()
                 };
                 e.face = if face.animation.is_some() && *face != e.raw {
-                    Some(face.clone())
+                    Some(Box::new(face.clone()))
                 } else {
                     None
                 };
             }
             Some(raw) => {
                 self.misses += 1;
-                stable = slot.as_ref().is_some_and(|e| e.face() == face);
-                let (attrs, cacheable) = tree
+                stable = self
+                    .face
+                    .entries
+                    .get(&idx)
+                    .is_some_and(|e| e.face() == face);
+                let (attrs_hash, cacheable) = tree
                     .with_node(k.nid, |n| {
                         let dir_auto = n
                             .get_attribute("dir")
@@ -300,24 +351,28 @@ impl MemoRun {
                         // is tree state outside the attribute list the memo keys on.
                         let popover = n.get_attribute("popover").is_some();
                         (
-                            n.attrs().map(<[_]>::to_vec).unwrap_or_default(),
+                            n.attrs().map(attrs_fingerprint).unwrap_or_default(),
                             !dir_auto && !popover,
                         )
                     })
                     .unwrap_or_default();
-                let face_copy = (face.animation.is_some() && *face != raw).then(|| face.clone());
-                *slot = Some(Entry {
-                    tag: k.tag.to_string(),
-                    attrs,
-                    matched: k.matched.to_vec(),
-                    parent_version: k.parent_version.unwrap_or(UNTRACKED_PARENT),
-                    root_fs: k.root_fs.to_bits(),
-                    cacheable,
-                    raw,
-                    face: face_copy,
-                    version: 0,
-                    pseudos: [None, None],
-                });
+                let face_copy =
+                    (face.animation.is_some() && *face != raw).then(|| Box::new(face.clone()));
+                self.face.entries.insert(
+                    idx,
+                    Entry {
+                        tag: Box::from(k.tag),
+                        attrs_hash,
+                        matched: pack_matched(k.matched),
+                        parent_version: k.parent_version.unwrap_or(UNTRACKED_PARENT),
+                        root_fs: k.root_fs.to_bits(),
+                        cacheable,
+                        raw,
+                        face: face_copy,
+                        version: 0,
+                        pseudos: None,
+                    },
+                );
             }
         }
         let version = match (stable, old_version) {
@@ -328,11 +383,12 @@ impl MemoRun {
                 v
             }
         };
-        if let Some(e) = self.face.entries[idx].as_mut() {
+        if let Some(e) = self.face.entries.get_mut(&idx) {
             e.version = version;
         }
         version
     }
+
     /// Previous pseudo-element cascade when the host face version and the
     /// gated pseudo-rule list are unchanged. `kind` is 0 for ::before and 1
     /// for ::after.
@@ -346,12 +402,12 @@ impl MemoRun {
         let p = self
             .face
             .entries
-            .get(nid.index())?
-            .as_ref()?
+            .get(&(nid.index() as u32))?
             .pseudos
+            .as_deref()?
             .get(kind)?
             .as_ref()?;
-        (p.host_version == host_version && p.matched == matched).then(|| p.style.clone())
+        (p.host_version == host_version && matched_eq(&p.matched, matched)).then(|| p.style.clone())
     }
 
     /// Store or invalidate one pseudo-element face. Uncacheable pseudos are
@@ -365,18 +421,31 @@ impl MemoRun {
         style: &ComputedStyle,
         cacheable: bool,
     ) {
-        let idx = nid.index();
-        if idx >= self.face.entries.len() {
-            self.face.entries.resize_with(idx + 1, || None);
-        }
-        let Some(entry) = self.face.entries[idx].as_mut() else {
+        let Some(entry) = self.face.entries.get_mut(&(nid.index() as u32)) else {
             return;
         };
-        entry.pseudos[kind] = cacheable.then(|| PseudoEntry {
-            matched: matched.to_vec(),
-            host_version,
-            style: style.clone(),
-        });
+        if cacheable {
+            let pair = entry.pseudos.get_or_insert_with(Box::default);
+            if let Some(slot) = pair.get_mut(kind) {
+                *slot = Some(PseudoEntry {
+                    matched: pack_matched(matched),
+                    host_version,
+                    style: style.clone(),
+                });
+            }
+        } else {
+            let drop_box = if let Some(pair) = entry.pseudos.as_deref_mut() {
+                if let Some(slot) = pair.get_mut(kind) {
+                    *slot = None;
+                }
+                pair[0].is_none() && pair[1].is_none()
+            } else {
+                false
+            };
+            if drop_box {
+                entry.pseudos = None;
+            }
+        }
     }
 }
 
@@ -411,4 +480,204 @@ pub(crate) fn last_pseudo_stats(tree: &DomTree) -> (usize, usize) {
         tree.set_style_memo(b);
     }
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute_styles_timed;
+    use diting_css::{parse_stylesheet_full, CssMediaType};
+    use diting_dom::tree_sink::parse_html;
+    use diting_html5ever::{ns, LocalName, Namespace, Prefix, QualName};
+
+    fn mk_attr(ns: Namespace, prefix: Option<&str>, local: &str, value: &str) -> Attribute {
+        Attribute {
+            name: QualName {
+                prefix: prefix.map(Prefix::from),
+                ns,
+                local: LocalName::from(local),
+            },
+            value: value.to_string(),
+        }
+    }
+
+    #[test]
+    fn entry_size_stays_compact() {
+        let entry_sz = std::mem::size_of::<Entry>();
+        let style_sz = std::mem::size_of::<ComputedStyle>();
+        assert!(
+            entry_sz <= 2560,
+            "Entry must stay compact (one inline ComputedStyle + boxed optional fields), got {entry_sz} B"
+        );
+        assert!(
+            entry_sz <= style_sz + 160,
+            "Entry ({entry_sz} B) must not embed extra inline ComputedStyle fields over ComputedStyle ({style_sz} B)"
+        );
+    }
+
+    #[test]
+    fn sparse_storage_skips_text_and_comment_nodes() {
+        let html = r#"<html><body><!-- c1 -->t1<!-- c2 --><div id="a">t2<!-- c3 --><span>t3</span></div><!-- c4 -->t4</body></html>"#;
+        let tree = parse_html(html);
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) = parse_stylesheet_full(
+            "div { color: rgb(1, 2, 3); }",
+            vp,
+            CssMediaType::Screen,
+            &Default::default(),
+        );
+        let _ = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(1));
+
+        // Count element nodes vs non-element slots in the DOM.
+        let mut elem_indices = std::collections::HashSet::new();
+        let mut stack = vec![tree.document()];
+        while let Some(nid) = stack.pop() {
+            if tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
+                elem_indices.insert(nid.index() as u32);
+            }
+            stack.extend(tree.children(nid));
+        }
+        assert!(
+            tree.node_slot_count() > elem_indices.len() + 5,
+            "fixture must contain non-element (text/comment/doc) slots"
+        );
+
+        let boxed = tree.take_style_memo().expect("style memo stored");
+        let memo = boxed.downcast_ref::<StyleMemo>().expect("StyleMemo type");
+        let face = memo.faces[0].as_ref().expect("slot 0 populated");
+        assert_eq!(
+            face.entries.len(),
+            elem_indices.len(),
+            "sparse map must store only element entries, zero text/comment slots"
+        );
+        for &k in face.entries.keys() {
+            assert!(
+                elem_indices.contains(&k),
+                "non-element node index {k} must not appear in StyleMemo"
+            );
+        }
+        tree.set_style_memo(boxed);
+    }
+
+    #[test]
+    fn attrs_hash_detects_name_value_prefix_and_order_changes() {
+        let base = vec![
+            mk_attr(ns!(), None, "data-a", "1"),
+            mk_attr(ns!(), None, "data-b", "2"),
+        ];
+        let same = vec![
+            mk_attr(ns!(), None, "data-a", "1"),
+            mk_attr(ns!(), None, "data-b", "2"),
+        ];
+        let val_diff = vec![
+            mk_attr(ns!(), None, "data-a", "9"),
+            mk_attr(ns!(), None, "data-b", "2"),
+        ];
+        let name_diff = vec![
+            mk_attr(ns!(), None, "data-x", "1"),
+            mk_attr(ns!(), None, "data-b", "2"),
+        ];
+        let ns_diff = vec![
+            mk_attr(ns!(xml), None, "data-a", "1"),
+            mk_attr(ns!(), None, "data-b", "2"),
+        ];
+        let pfx_diff = vec![
+            mk_attr(ns!(), Some("xml"), "data-a", "1"),
+            mk_attr(ns!(), None, "data-b", "2"),
+        ];
+        let reordered = vec![
+            mk_attr(ns!(), None, "data-b", "2"),
+            mk_attr(ns!(), None, "data-a", "1"),
+        ];
+        let sep_a = vec![mk_attr(ns!(), None, "ab", "c")];
+        let sep_b = vec![mk_attr(ns!(), None, "a", "bc")];
+
+        assert_eq!(attrs_fingerprint(&base), attrs_fingerprint(&same));
+        assert_ne!(attrs_fingerprint(&base), attrs_fingerprint(&val_diff));
+        assert_ne!(attrs_fingerprint(&base), attrs_fingerprint(&name_diff));
+        assert_ne!(attrs_fingerprint(&base), attrs_fingerprint(&ns_diff));
+        assert_ne!(attrs_fingerprint(&base), attrs_fingerprint(&pfx_diff));
+        assert_ne!(attrs_fingerprint(&base), attrs_fingerprint(&reordered));
+        assert_ne!(attrs_fingerprint(&sep_a), attrs_fingerprint(&sep_b));
+
+        // End-to-end memo invalidation on attribute mutation with identical matched rules.
+        let tree = parse_html(
+            r#"<html><body><div id="t" style="color: rgb(10, 0, 0)">x</div></body></html>"#,
+        );
+        let t = tree.get_element_by_id("t").unwrap();
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) = parse_stylesheet_full(
+            "div { margin: 1px; }",
+            vp,
+            CssMediaType::Screen,
+            &Default::default(),
+        );
+        let s1 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(1));
+        assert_eq!(s1[&t].color, Some(diting_css::Color(10, 0, 0, 255)));
+
+        // Unchanged attribute hits cleanly.
+        let _ = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(1));
+        let (hits, misses) = last_stats(&tree);
+        assert!(
+            hits > 0 && misses == 0,
+            "expected full hit: {hits}/{misses}"
+        );
+
+        // Changing inline style attribute mutates attrs_hash with identical matched rule list.
+        tree.set_attribute_noted(t, "style", "color: rgb(0, 20, 0)");
+        let s2 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(1));
+        assert_eq!(s2[&t].color, Some(diting_css::Color(0, 20, 0, 255)));
+        let (_, misses_after) = last_stats(&tree);
+        assert_eq!(
+            misses_after, 1,
+            "inline style attribute edit must invalidate only target"
+        );
+    }
+
+    #[test]
+    fn pseudo_entries_box_lazily_and_hit_cleanly() {
+        let html =
+            r#"<html><body><div id="plain">a</div><div id="deco" class="d">b</div></body></html>"#;
+        let tree = parse_html(html);
+        let plain = tree.get_element_by_id("plain").unwrap();
+        let deco = tree.get_element_by_id("deco").unwrap();
+        let vp = (800.0, 600.0);
+        let css = r#"
+            .d::before { content: "B"; color: rgb(1, 2, 3); }
+            .d::after { content: "A"; color: rgb(4, 5, 6); }
+        "#;
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+
+        let s1 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(1));
+        assert_eq!(last_pseudo_stats(&tree), (0, 2));
+
+        let s2 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(1));
+        assert_eq!(last_pseudo_stats(&tree), (2, 0));
+        assert_eq!(s1[&deco], s2[&deco]);
+
+        let boxed = tree.take_style_memo().expect("memo stored");
+        let memo = boxed.downcast_ref::<StyleMemo>().expect("StyleMemo");
+        let face = memo.faces[0].as_ref().expect("slot 0");
+        assert!(
+            face.entries[&(plain.index() as u32)].pseudos.is_none(),
+            "element without pseudos must not allocate pseudo box"
+        );
+        let deco_pseudos = face.entries[&(deco.index() as u32)]
+            .pseudos
+            .as_deref()
+            .expect("decorated element must cache pseudos");
+        assert!(deco_pseudos[0].is_some() && deco_pseudos[1].is_some());
+        tree.set_style_memo(boxed);
+
+        // Clearing both pseudo slots as uncacheable frees the outer Box back to None.
+        let mut run = MemoRun::begin(&tree, 0, &rules, vp);
+        run.record_pseudo(deco, 0, &[], 0, &ComputedStyle::default(), false);
+        run.record_pseudo(deco, 1, &[], 0, &ComputedStyle::default(), false);
+        assert!(
+            run.face.entries[&(deco.index() as u32)].pseudos.is_none(),
+            "clearing all pseudo slots must drop the boxed pair"
+        );
+        run.finish(&tree);
+    }
 }

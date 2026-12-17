@@ -20,8 +20,10 @@ use diting_selectors::Element as _;
 
 use super::bloom::AncestorBloom;
 use super::rule_compile::{
-    compile_rule, selector_crosses_shadow, selector_has_part, CompiledRule, RuleKey,
+    compile_rule, compile_rule_for_probe, selector_crosses_shadow, selector_has_part, CompiledRule,
+    RuleKey,
 };
+use super::rule_deps::{RuleDepTables, RuleDeps};
 use super::{DitingSelector, DomElement};
 use crate::tree::{DomTree, NodeId};
 
@@ -69,6 +71,16 @@ fn selector_hashes_box(rule_selectors: &[&str]) -> Box<[(u64, u64)]> {
         .collect()
 }
 
+fn insert_bucket(map: &mut HashMap<String, Vec<u32>>, key: &str, ri_u32: u32) {
+    if let Some(v) = map.get_mut(key) {
+        if v.last() != Some(&ri_u32) {
+            v.push(ri_u32);
+        }
+    } else {
+        map.insert(key.to_string(), vec![ri_u32]);
+    }
+}
+
 fn compact_buckets(map: &mut HashMap<String, Vec<u32>>) {
     for v in map.values_mut() {
         // Buckets are populated in non-decreasing rule order; deduplicating
@@ -77,15 +89,6 @@ fn compact_buckets(map: &mut HashMap<String, Vec<u32>>) {
         v.shrink_to_fit();
     }
     map.shrink_to_fit();
-}
-
-fn freeze_dep_map(src: HashMap<String, Vec<u32>>) -> HashMap<String, Box<[u32]>> {
-    let mut out = HashMap::with_capacity(src.len());
-    for (k, v) in src {
-        out.insert(k, v.into_boxed_slice());
-    }
-    out.shrink_to_fit();
-    out
 }
 
 impl DomTree {
@@ -147,7 +150,19 @@ impl DomTree {
         rule_selectors: &[&str],
         probe_ids: Vec<NodeId>,
     ) -> RuleMatchSets {
-        let index = self.compile_rule_index(rule_selectors);
+        // One-shot full probe never consults invalidation dep tables, so skip
+        // RuleDeps / RuleDepTables allocation entirely.
+        let rules: Vec<CompiledRule> = rule_selectors
+            .iter()
+            .map(|s| {
+                if let Some(rewritten) = super::selector_pseudo::rewrite_host_has_selector(s) {
+                    compile_rule_for_probe(&rewritten)
+                } else {
+                    compile_rule_for_probe(s)
+                }
+            })
+            .collect();
+        let index = self.assemble_sub_index(rules);
         let mut hits = HashMap::new();
         let mut pseudo_hits = HashMap::new();
         self.probe_elements_into(&index, probe_ids, &mut hits, &mut pseudo_hits);
@@ -165,24 +180,42 @@ impl DomTree {
     /// path parks the compact `u32` index in [`MatchCacheBox`] with selector
     /// fingerprints — and a changed rule list re-parses only unseen selectors.
     pub(super) fn compile_rule_index(&self, rule_selectors: &[&str]) -> RuleIndex {
-        self.assemble_rule_index(
-            rule_selectors
-                .iter()
-                .map(|s| {
-                    if let Some(rewritten) = super::selector_pseudo::rewrite_host_has_selector(s) {
-                        compile_rule(&rewritten)
-                    } else {
-                        compile_rule(s)
-                    }
-                })
-                .collect(),
-        )
+        let mut rules = Vec::with_capacity(rule_selectors.len());
+        let mut deps_list = Vec::with_capacity(rule_selectors.len());
+        for s in rule_selectors {
+            let (rule, deps) =
+                if let Some(rewritten) = super::selector_pseudo::rewrite_host_has_selector(s) {
+                    compile_rule(&rewritten)
+                } else {
+                    compile_rule(s)
+                };
+            rules.push(rule);
+            deps_list.push(deps);
+        }
+        self.assemble_rule_index(rules, deps_list)
     }
 
-    /// Build the buckets and `:has` subject sets over per-rule compiled
-    /// selectors. Quirks enters only here (both spellings bucketed), so a
+    /// Build the full persisted [`RuleIndex`] (buckets, ancestor hashes, and
+    /// invalidation dep tables). Consumes `deps_list` so the bulky per-rule
+    /// `RuleDeps` buffers are dropped immediately after building `RuleDepTables`.
+    fn assemble_rule_index(&self, rules: Vec<CompiledRule>, deps_list: Vec<RuleDeps>) -> RuleIndex {
+        debug_assert_eq!(rules.len(), deps_list.len());
+        let deps = RuleDepTables::from_deps(deps_list, rules.iter().map(|r| r.dep_flags));
+        self.assemble_index_core(rules, deps)
+    }
+
+    /// Build a lightweight probe-only [`RuleIndex`] (buckets, ancestor hashes,
+    /// specificity) skipping all 9 invalidation `dep_*` HashMaps. Used by
+    /// one-shot `rule_match_sets`, `reprobe_rules`, and `remap_match_cache`'s
+    /// fresh-rule sub-probe.
+    fn assemble_sub_index(&self, rules: Vec<CompiledRule>) -> RuleIndex {
+        self.assemble_index_core(rules, RuleDepTables::default())
+    }
+
+    /// Build the buckets and ancestor hashes over per-rule compiled selectors.
+    /// Quirks enters only here (both spellings bucketed), so a
     /// [`CompiledRule`] is reusable across a quirks flip.
-    fn assemble_rule_index(&self, mut rules: Vec<CompiledRule>) -> RuleIndex {
+    fn assemble_index_core(&self, mut rules: Vec<CompiledRule>, deps: RuleDepTables) -> RuleIndex {
         let mut by_id: HashMap<String, Vec<u32>> = HashMap::new();
         let mut by_class: HashMap<String, Vec<u32>> = HashMap::new();
         let mut by_attr: HashMap<String, Vec<u32>> = HashMap::new();
@@ -197,90 +230,43 @@ impl DomTree {
         // has the final word); a bucket the probe cannot reach never is.
         let quirks_mode = self.selector_quirks_mode();
         let quirks = quirks_mode == QuirksMode::Quirks;
-        let mut dep_class: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_id: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_attr: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_class_desc: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_id_desc: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_attr_desc: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_class_sib: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_id_sib: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_attr_sib: HashMap<String, Vec<u32>> = HashMap::new();
-        let (mut struct_rules, mut state_rules, mut wild_rules, mut zone_unsafe_rules): (
-            Vec<u32>,
-            Vec<u32>,
-            Vec<u32>,
-            Vec<u32>,
-        ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (ri, rule) in rules.iter().enumerate() {
             let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
             let mut bucketed = false;
-            let mut has_unkeyed = rule.keys.is_empty();
-            for key in &rule.keys {
+            let mut has_any_sel = false;
+            let mut has_unkeyed = false;
+            rule.for_each_rightmost_key(|key| {
+                has_any_sel = true;
                 match key {
                     Some(RuleKey::Id(id)) => {
-                        by_id.entry(id.clone()).or_default().push(ri_u32);
-                        if quirks {
-                            by_id
-                                .entry(id.to_ascii_lowercase())
-                                .or_default()
-                                .push(ri_u32);
+                        insert_bucket(&mut by_id, id, ri_u32);
+                        if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
+                            insert_bucket(&mut by_id, &id.to_ascii_lowercase(), ri_u32);
                         }
                         bucketed = true;
                     }
                     Some(RuleKey::Class(class)) => {
-                        by_class.entry(class.clone()).or_default().push(ri_u32);
-                        if quirks {
-                            by_class
-                                .entry(class.to_ascii_lowercase())
-                                .or_default()
-                                .push(ri_u32);
+                        insert_bucket(&mut by_class, class, ri_u32);
+                        if quirks && class.bytes().any(|b| b.is_ascii_uppercase()) {
+                            insert_bucket(&mut by_class, &class.to_ascii_lowercase(), ri_u32);
                         }
                         bucketed = true;
                     }
                     Some(RuleKey::Attr(attr)) => {
-                        by_attr.entry(attr.clone()).or_default().push(ri_u32);
+                        insert_bucket(&mut by_attr, attr.as_ref(), ri_u32);
                         bucketed = true;
                     }
                     Some(RuleKey::Tag(tag)) => {
-                        by_tag.entry(tag.clone()).or_default().push(ri_u32);
+                        insert_bucket(&mut by_tag, tag, ri_u32);
                         bucketed = true;
                     }
                     None => {
                         has_unkeyed = true;
                     }
                 }
-            }
-            if has_unkeyed || !bucketed {
+            });
+            if !has_any_sel || has_unkeyed || !bucketed {
                 unkeyed.push(ri_u32);
-            }
-            let d = &rule.deps;
-            for (table, keys) in [
-                (&mut dep_class, &d.classes),
-                (&mut dep_id, &d.ids),
-                (&mut dep_attr, &d.attrs),
-                (&mut dep_class_desc, &d.classes_desc),
-                (&mut dep_id_desc, &d.ids_desc),
-                (&mut dep_attr_desc, &d.attrs_desc),
-                (&mut dep_class_sib, &d.classes_sib),
-                (&mut dep_id_sib, &d.ids_sib),
-                (&mut dep_attr_sib, &d.attrs_sib),
-            ] {
-                for k in keys {
-                    table.entry(k.clone()).or_default().push(ri_u32);
-                }
-            }
-            if d.structural {
-                struct_rules.push(ri_u32);
-            }
-            if d.state {
-                state_rules.push(ri_u32);
-            }
-            if d.wild {
-                wild_rules.push(ri_u32);
-            }
-            if d.zone_unsafe {
-                zone_unsafe_rules.push(ri_u32);
             }
         }
         compact_buckets(&mut by_id);
@@ -335,19 +321,7 @@ impl DomTree {
             unkeyed,
             quirks,
             has_part_rules,
-            dep_class: freeze_dep_map(dep_class),
-            dep_id: freeze_dep_map(dep_id),
-            dep_attr: freeze_dep_map(dep_attr),
-            dep_class_desc: freeze_dep_map(dep_class_desc),
-            dep_id_desc: freeze_dep_map(dep_id_desc),
-            dep_attr_desc: freeze_dep_map(dep_attr_desc),
-            dep_class_sib: freeze_dep_map(dep_class_sib),
-            dep_id_sib: freeze_dep_map(dep_id_sib),
-            dep_attr_sib: freeze_dep_map(dep_attr_sib),
-            struct_rules: struct_rules.into_boxed_slice(),
-            state_rules: state_rules.into_boxed_slice(),
-            wild_rules: wild_rules.into_boxed_slice(),
-            zone_unsafe_rules: zone_unsafe_rules.into_boxed_slice(),
+            deps,
         }
     }
 
@@ -763,14 +737,14 @@ impl DomTree {
         let mut affected: Vec<usize> = Vec::new();
         let idx = &cache.index;
         if dirty.structure {
-            affected.extend(idx.struct_rules.iter().map(|&r| r as usize));
+            affected.extend(idx.deps.struct_rules.iter().map(|&r| r as usize));
             // Slot/shadow/`&`/invalid rules re-match on structure too —
             // their flip surface is not describable with dep keys, and an
             // inserted subtree can rewire slot assignment around itself.
-            affected.extend(idx.zone_unsafe_rules.iter().map(|&r| r as usize));
+            affected.extend(idx.deps.zone_unsafe_rules.iter().map(|&r| r as usize));
         }
         if dirty.state {
-            affected.extend(idx.state_rules.iter().map(|&r| r as usize));
+            affected.extend(idx.deps.state_rules.iter().map(|&r| r as usize));
         }
         // A descendant- or sibling-side dep firing decides the re-match
         // zone (subtree / parent); a subject-side firing alone only ever
@@ -779,16 +753,21 @@ impl DomTree {
         let mut fired_sib = vec![false; idx.rules.len()];
         for (subj, desc, sib, keys) in [
             (
-                &idx.dep_class,
-                &idx.dep_class_desc,
-                &idx.dep_class_sib,
+                &idx.deps.dep_class,
+                &idx.deps.dep_class_desc,
+                &idx.deps.dep_class_sib,
                 &dirty.classes,
             ),
-            (&idx.dep_id, &idx.dep_id_desc, &idx.dep_id_sib, &dirty.ids),
             (
-                &idx.dep_attr,
-                &idx.dep_attr_desc,
-                &idx.dep_attr_sib,
+                &idx.deps.dep_id,
+                &idx.deps.dep_id_desc,
+                &idx.deps.dep_id_sib,
+                &dirty.ids,
+            ),
+            (
+                &idx.deps.dep_attr,
+                &idx.deps.dep_attr_desc,
+                &idx.deps.dep_attr_sib,
                 &dirty.attrs,
             ),
         ] {
@@ -822,7 +801,7 @@ impl DomTree {
             || !dirty.ids.is_empty()
             || !dirty.attrs.is_empty()
         {
-            affected.extend(idx.wild_rules.iter().map(|&r| r as usize));
+            affected.extend(idx.deps.wild_rules.iter().map(|&r| r as usize));
         }
         affected.sort_unstable();
         affected.dedup();
@@ -929,7 +908,7 @@ impl DomTree {
                     }
                 }
                 let sub =
-                    tree.assemble_rule_index(rules.iter().map(|&r| src_rules[r].clone()).collect());
+                    tree.assemble_sub_index(rules.iter().map(|&r| src_rules[r].clone()).collect());
                 let mut sub_hits = HashMap::new();
                 let mut sub_pseudo = HashMap::new();
                 let probe_ids = if document_wide {
@@ -1052,23 +1031,20 @@ impl DomTree {
             let mut parent: Vec<usize> = Vec::new();
             let mut parent_sub: Vec<usize> = Vec::new();
             for &r in &affected {
-                let deps = &cache_index.rules[r].deps;
-                if deps.zone_unsafe {
+                let flags = cache_index.rules[r].dep_flags;
+                if flags.zone_unsafe() {
                     wide.push(r);
-                } else if dirty.structure && deps.structural || fired_sib[r] {
+                } else if dirty.structure && flags.structural() || fired_sib[r] {
                     // A structural flip lands on the change parent's
                     // children (sibling subjects, `:empty` on the parent
                     // itself); rules that keep walking down from those
                     // children (`.a + .b .c`) need the whole subtree.
-                    let desc_side = !(deps.classes_desc.is_empty()
-                        && deps.ids_desc.is_empty()
-                        && deps.attrs_desc.is_empty());
-                    if desc_side {
+                    if flags.has_desc() {
                         parent_sub.push(r);
                     } else {
                         parent.push(r);
                     }
-                } else if fired_desc[r] || (deps.wild && deps.wild_inherited) {
+                } else if fired_desc[r] || (flags.wild() && flags.wild_inherited()) {
                     subtree.push(r);
                 } else {
                     // Subject-side fire only — including structural rules
@@ -1275,23 +1251,33 @@ impl DomTree {
             old_pos.entry(h).or_insert(i);
         }
         let new_hashes = selector_hashes_box(rule_selectors);
-        // Equal selector hash, equal compiled selector: only unseen texts re-parse.
-        let compiled: Vec<CompiledRule> = rule_selectors
-            .iter()
-            .zip(new_hashes.iter())
-            .map(|(sel, h)| match old_pos.get(h) {
-                Some(&i) => old.index.rules[i].clone(),
+        // Equal selector hash, equal compiled selector: only unseen texts
+        // re-parse; carried rules derive transient RuleDeps directly from
+        // their already-parsed SelectorLists.
+        let mut compiled: Vec<CompiledRule> = Vec::with_capacity(rule_selectors.len());
+        let mut deps_list: Vec<RuleDeps> = Vec::with_capacity(rule_selectors.len());
+        for (sel, h) in rule_selectors.iter().zip(new_hashes.iter()) {
+            match old_pos.get(h) {
+                Some(&i) => {
+                    let rule = old.index.rules[i].clone();
+                    let deps = rule.extract_deps();
+                    compiled.push(rule);
+                    deps_list.push(deps);
+                }
                 None => {
-                    if let Some(rewritten) = super::selector_pseudo::rewrite_host_has_selector(sel)
+                    let (rule, deps) = if let Some(rewritten) =
+                        super::selector_pseudo::rewrite_host_has_selector(sel)
                     {
                         compile_rule(&rewritten)
                     } else {
                         compile_rule(sel)
-                    }
+                    };
+                    compiled.push(rule);
+                    deps_list.push(deps);
                 }
-            })
-            .collect();
-        let index = self.assemble_rule_index(compiled);
+            }
+        }
+        let index = self.assemble_rule_index(compiled, deps_list);
         let mut hits = HashMap::new();
         let mut pseudo_hits = HashMap::new();
         let mut fresh: Vec<usize> = Vec::new();
@@ -1316,7 +1302,7 @@ impl DomTree {
             // and filtering would still gather every bucket's candidates
             // (thousands of `... span` rules per span on atomic sheets).
             let sub =
-                self.assemble_rule_index(fresh.iter().map(|&j| index.rules[j].clone()).collect());
+                self.assemble_sub_index(fresh.iter().map(|&j| index.rules[j].clone()).collect());
             let mut sub_hits = HashMap::new();
             let mut sub_pseudo = HashMap::new();
             let probe_ids = if isolate_outer_shadow && !sub.has_part_rules {
@@ -1427,20 +1413,8 @@ pub(crate) struct RuleIndex {
     pub(super) has_part_rules: bool,
     /// Rule-scoped invalidation tables (see [`RuleDeps`]): lowercased
     /// class/id/attribute-name keys to the rules that read them, plus the
-    /// structural, state and wild rule lists.
-    dep_class: HashMap<String, Box<[u32]>>,
-    dep_id: HashMap<String, Box<[u32]>>,
-    dep_attr: HashMap<String, Box<[u32]>>,
-    dep_class_desc: HashMap<String, Box<[u32]>>,
-    dep_id_desc: HashMap<String, Box<[u32]>>,
-    dep_attr_desc: HashMap<String, Box<[u32]>>,
-    dep_class_sib: HashMap<String, Box<[u32]>>,
-    dep_id_sib: HashMap<String, Box<[u32]>>,
-    dep_attr_sib: HashMap<String, Box<[u32]>>,
-    struct_rules: Box<[u32]>,
-    state_rules: Box<[u32]>,
-    wild_rules: Box<[u32]>,
-    zone_unsafe_rules: Box<[u32]>,
+    /// structural, state, wild, and zone-unsafe rule lists.
+    deps: RuleDepTables,
 }
 
 /// The persisted match state for [`DomTree::rule_match_sets_incremental`]:
@@ -1485,7 +1459,7 @@ mod tests {
         assert_eq!(idx.by_tag["span"].as_slice(), &[3u32, 5u32]);
         assert_eq!(idx.unkeyed.as_slice(), &[4u32]);
         assert_eq!(idx.unkeyed.capacity(), idx.unkeyed.len());
-        assert_eq!(idx.dep_class_desc["active"].as_ref(), &[5u32]);
+        assert_eq!(idx.deps.dep_class_desc["active"].as_ref(), &[5u32]);
 
         let sets = tree.rule_match_sets(&sels);
         for (ri, sel) in sels.iter().enumerate() {
@@ -1541,5 +1515,72 @@ mod tests {
         let s3 = tree.rule_match_sets_incremental(&updated, 3);
         assert_eq!(LAST_REMAP_FRESH.with(|c| c.get()), Some(1));
         assert_eq!(*s3, tree.rule_match_sets(&updated));
+    }
+
+    #[test]
+    fn compiled_rule_is_compact_and_extract_deps_preserves_invalidation() {
+        use super::super::rule_deps::RuleDepFlags;
+
+        // Stripping the 9-Vec<String> RuleDeps (~224 B + heap) and Vec<Option<RuleKey>>
+        // shrinks CompiledRule from ~288-312 B down to <= 64 B (guarded at <= 128 B).
+        assert!(
+            std::mem::size_of::<CompiledRule>() <= 128,
+            "CompiledRule grew past 128 B cap: {} B",
+            std::mem::size_of::<CompiledRule>()
+        );
+        assert_eq!(std::mem::size_of::<RuleDepFlags>(), 1);
+
+        // Verify compile_rule(sel).1 == rule.extract_deps() across every
+        // invalidation flag and edge case (plain, descendant, sibling+descendant,
+        // :has, :dir, :hover, ::before/::after, unboxed ::placeholder, invalid).
+        let cases = [
+            ".card",
+            "#hero .item[data-k='1']",
+            ".a + .b .c",
+            "section:has(.mark) span",
+            "div:dir(rtl)",
+            "a:hover::before, a:focus::after",
+            "input::placeholder",
+            "dialog::backdrop, ::-webkit-scrollbar",
+            ".trailing-comma, ",
+            "",
+        ];
+        for sel in cases {
+            let (rule, direct_deps) = compile_rule(sel);
+            let extracted = rule.extract_deps();
+            assert_eq!(
+                extracted, direct_deps,
+                "extract_deps() drifted from compile_rule() on selector {sel:?}"
+            );
+            assert_eq!(
+                RuleDepFlags::from_deps(&extracted),
+                rule.dep_flags,
+                "RuleDepFlags drifted on selector {sel:?}"
+            );
+        }
+
+        // Verify remap_match_cache rebuilds full dep tables from cached
+        // CompiledRules (zero lost invalidation on subsequent DOM mutations).
+        let tree = parse_html(
+            r#"<!DOCTYPE html><html><body>
+                <div id="wrap" class="a"><span class="sib"></span><div class="b"><em class="c">x</em></div></div>
+            </body></html>"#,
+        );
+        let initial = [".a .c", ".sib + .b .c", "div:has(.c)"];
+        let s1 = tree.rule_match_sets_incremental(&initial, 10);
+        assert_eq!(*s1, tree.rule_match_sets(&initial));
+
+        // Insert a new rule -> triggers remap_match_cache carrying all 3 old rules.
+        let remapped = [".a .c", ".sib + .b .c", "div:has(.c)", ".added"];
+        let s2 = tree.rule_match_sets_incremental(&remapped, 11);
+        assert_eq!(*s2, tree.rule_match_sets(&remapped));
+
+        // Mutate descendant & sibling classes after remap; incremental sync must
+        // match a fresh full build bit-for-bit.
+        let wrap = tree.get_element_by_id("wrap").unwrap();
+        tree.set_attribute_noted(wrap, "class", "off");
+        let s3 = tree.rule_match_sets_incremental(&remapped, 11);
+        assert_eq!(*s3, tree.rule_match_sets(&remapped));
+        assert!(!s3.hits.contains_key(&0), ".a .c must clear after remap");
     }
 }

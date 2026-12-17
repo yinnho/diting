@@ -411,7 +411,7 @@ impl ModuleMap {
         // microtasks that import() again (upstream's re-entrancy law).
         let namespace = module.get_module_namespace();
         let _ = resolver.resolve(scope, namespace);
-        scope.perform_microtask_checkpoint();
+        crate::vm::perform_current_microtask_checkpoint(scope);
     }
 
     /// Reject a dynamic import with a live exception (verbatim — compile
@@ -427,7 +427,7 @@ impl ModuleMap {
         };
         let resolver = v8::Local::new(scope, resolver);
         let _ = resolver.reject(scope, exception);
-        scope.perform_microtask_checkpoint();
+        crate::vm::perform_current_microtask_checkpoint(scope);
     }
 
     /// Reject with a message-shaped failure as a TypeError — Chrome's
@@ -457,7 +457,7 @@ impl ModuleMap {
         for resolver in waiters {
             let _ = v8::Local::new(scope, resolver).resolve(scope, namespace);
         }
-        scope.perform_microtask_checkpoint();
+        crate::vm::perform_current_microtask_checkpoint(scope);
     }
 
     fn reject_tla_waiters(
@@ -472,6 +472,6 @@ impl ModuleMap {
         for resolver in waiters {
             let _ = v8::Local::new(scope, resolver).reject(scope, exception);
         }
-        scope.perform_microtask_checkpoint();
+        crate::vm::perform_current_microtask_checkpoint(scope);
     }
 }

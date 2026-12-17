@@ -75,6 +75,15 @@ pub use wreq_client::{
 };
 pub use wreq_client::{CLAIMED_CHROME_MAJOR, DEFAULT_TLS_FINGERPRINT};
 
+/// Drop all idle pooled HTTP/TLS clients (`STEALTH_POOLS` and
+/// `client::shared_pool::POOLS`) so idle daemons release BoringSSL `SSL_CTX`s,
+/// TLS session caches, and HTTP/2 connection pools. Subsequent requests
+/// transparently rebuild pooled clients on demand.
+pub fn flush_idle_pools() {
+    wreq_client::flush_idle_pools();
+    client::HttpClient::flush_shared_pools();
+}
+
 /// Per-response wire metadata captured directly from `diting_wire::Response`
 /// before body buffering/decompression, used by Fetch/XHR and Resource Timing.
 #[derive(Debug, Clone, Default)]
@@ -199,6 +208,11 @@ pub fn url_pattern_matches(pattern: &str, url: &str) -> bool {
 /// since process env is shared across parallel test threads.
 #[cfg(test)]
 pub(crate) static PRIVATE_NET_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes tests that inspect or clear process-global connection pools
+/// (`STEALTH_POOLS` / `shared_pool::POOLS`) via [`flush_idle_pools`].
+#[cfg(test)]
+pub(crate) static POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod collect_headers_tests {

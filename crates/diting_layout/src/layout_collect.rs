@@ -10,6 +10,7 @@ use diting_css::{ComputedStyle, Overflow};
 use diting_dom::tree::{DomTree, NodeId};
 
 use crate::collect::{self, collect, Xf, ZEscape};
+use crate::float_lines;
 use crate::image::DecodedImage;
 use crate::layout_solve::{expand_wrapped_leaves, SolvedGeometry};
 use crate::paint_items::PaintItem;
@@ -168,6 +169,7 @@ pub fn layout_collect_with_images(
         );
     };
     let _src_armed = text_src::arm(solved.text_src.clone());
+    let _float_lines_armed = float_lines::arm_slots(&solved.float_lines);
     let SolvedGeometry {
         taffy_tree,
         node_map,

@@ -2,22 +2,76 @@
 //! extraction. Split out of `match_index.rs` to keep modules well below the
 //! 1,500-line god-file cap (Round 19).
 
+use std::borrow::Cow;
+
 use diting_selectors::parser::{self, SelectorList};
 
-use super::rule_deps::RuleDeps;
+use super::rule_deps::{RuleDepFlags, RuleDeps};
 use super::{parse_selector, DitingSelector};
 use crate::split_top_level_commas;
 
 /// One rule's quirks-independent compiled selector state: the plain list,
-/// the pseudo routing, the specificity, each sub-selector's rightmost key
-/// (`None` = keyless), and rule invalidation dependencies.
+/// the pseudo routing, the specificity, and 1-byte dependency flags.
+/// Rightmost bucketing keys and full 9-`Vec<String>` [`RuleDeps`] are
+/// transient build inputs consumed by `assemble_rule_index` and re-derived
+/// from `plain`/`routing` on `remap_match_cache` (saving ~250 B inline +
+/// heap buffers per rule).
 #[derive(Clone)]
 pub(super) struct CompiledRule {
     pub(super) plain: Option<SelectorList<DitingSelector>>,
     pub(super) routing: Option<PseudoRouting>,
     pub(super) specificity: Option<u32>,
-    pub(super) keys: Vec<Option<RuleKey>>,
-    pub(super) deps: RuleDeps,
+    pub(super) dep_flags: RuleDepFlags,
+}
+
+impl CompiledRule {
+    /// Visit each parsed selector list in this rule (`plain`, then `::before`,
+    /// then `::after`) in canonical compilation order.
+    pub(super) fn for_each_selector_list(&self, mut f: impl FnMut(&SelectorList<DitingSelector>)) {
+        if let Some(list) = self.plain.as_ref() {
+            f(list);
+        }
+        if let Some(r) = self.routing.as_ref() {
+            if let Some(list) = r.before.as_ref() {
+                f(list);
+            }
+            if let Some(list) = r.after.as_ref() {
+                f(list);
+            }
+        }
+    }
+
+    /// Visit each sub-selector's rightmost-compound bucketing key without
+    /// storing a persistent `Vec<Option<RuleKey>>` on every rule.
+    pub(super) fn for_each_rightmost_key(&self, mut f: impl FnMut(Option<RuleKey<'_>>)) {
+        self.for_each_selector_list(|list| {
+            for sel in list.slice() {
+                f(rightmost_key(sel));
+            }
+        });
+    }
+
+    /// Derive full [`RuleDeps`] directly from the already-parsed selector
+    /// lists (zero CSS re-parsing). Used by `remap_match_cache` when rebuilding
+    /// a persisted [`super::match_index::RuleIndex`] from cached rules.
+    pub(super) fn extract_deps(&self) -> RuleDeps {
+        let mut deps = RuleDeps::default();
+        let mut has_any_list = false;
+        self.for_each_selector_list(|list| {
+            has_any_list = true;
+            for sel in list.slice() {
+                deps.add_selector(sel);
+            }
+        });
+        if !has_any_list {
+            // Preserve the distinction between parse-invalid empty rules
+            // (`RuleDepFlags::EMPTY`) and valid unboxed pseudo-only rules
+            // (e.g. `::placeholder`, which carry `WILD | ZONE_UNSAFE`).
+            deps.wild = self.dep_flags.wild();
+            deps.zone_unsafe = self.dep_flags.zone_unsafe();
+        }
+        deps
+    }
 }
 
 /// Per-rule pseudo-element routing after comma-list splitting: the bases
@@ -32,18 +86,17 @@ pub(super) struct PseudoRouting {
 
 /// The rightmost-compound key a rule selector's subject element must
 /// carry, ranked by selectivity (id > class > attr > tag).
-#[derive(Clone)]
-pub(super) enum RuleKey {
-    Attr(String),
-    Tag(String),
-    Class(String),
-    Id(String),
+pub(super) enum RuleKey<'a> {
+    Attr(Cow<'a, str>),
+    Tag(&'a str),
+    Class(&'a str),
+    Id(&'a str),
 }
 
-impl RuleKey {
+impl RuleKey<'_> {
     fn rank(&self) -> u8 {
         match self {
-            RuleKey::Attr(a) if matches!(a.as_str(), "class" | "style" | "id") => 0,
+            RuleKey::Attr(a) if matches!(a.as_ref(), "class" | "style" | "id") => 0,
             RuleKey::Tag(_) => 1,
             RuleKey::Attr(_) => 2,
             RuleKey::Class(_) => 3,
@@ -218,14 +271,21 @@ fn empty_compiled_rule() -> CompiledRule {
         plain: None,
         routing: None,
         specificity: None,
-        keys: Vec::new(),
-        deps: RuleDeps::default(),
+        dep_flags: RuleDepFlags::EMPTY,
     }
 }
 
-pub(super) fn compile_rule(selector: &str) -> CompiledRule {
+type ParsedRuleParts = (
+    Option<SelectorList<DitingSelector>>,
+    Option<PseudoRouting>,
+    Option<u32>,
+);
+
+/// Parse a rule selector into `(plain, routing, specificity)` or `None` when
+/// the selector is empty/invalid.
+fn parse_rule_parts(selector: &str) -> Option<ParsedRuleParts> {
     if selector.trim().is_empty() {
-        return empty_compiled_rule();
+        return None;
     }
     let mut plain_parts: Vec<String> = Vec::new();
     let mut before_parts: Vec<String> = Vec::new();
@@ -234,7 +294,7 @@ pub(super) fn compile_rule(selector: &str) -> CompiledRule {
         let p_raw = part.trim();
         if p_raw.is_empty() {
             // Trailing/empty comma item (`".a, "`) invalidates the whole rule.
-            return empty_compiled_rule();
+            return None;
         }
         let p_norm = normalize_host_context(p_raw);
         let p = p_norm.as_str();
@@ -257,9 +317,7 @@ pub(super) fn compile_rule(selector: &str) -> CompiledRule {
             });
         match stripped {
             Some((base_len, slot)) => {
-                let Some(base) = p.get(..base_len) else {
-                    return empty_compiled_rule();
-                };
+                let base = p.get(..base_len)?;
                 let norm = normalize_pseudo_base(base);
                 if slot == 0 {
                     before_parts.push(norm);
@@ -271,7 +329,7 @@ pub(super) fn compile_rule(selector: &str) -> CompiledRule {
                 if let Some(unboxed_base) = strip_valid_unboxed_pseudo_element(p) {
                     let norm_base = normalize_pseudo_base(unboxed_base);
                     if parse_selector(&norm_base).is_err() {
-                        return empty_compiled_rule();
+                        return None;
                     }
                     // Valid unmodeled pseudo-element (`::backdrop`,
                     // `::placeholder`, `::-webkit-*`, ...): omit this
@@ -286,26 +344,17 @@ pub(super) fn compile_rule(selector: &str) -> CompiledRule {
     let plain = if plain_parts.is_empty() {
         None
     } else {
-        match parse_selector(&plain_parts.join(",")) {
-            Ok(list) => Some(list),
-            Err(_) => return empty_compiled_rule(),
-        }
+        Some(parse_selector(&plain_parts.join(",")).ok()?)
     };
     let before = if before_parts.is_empty() {
         None
     } else {
-        match parse_selector(&before_parts.join(",")) {
-            Ok(list) => Some(list),
-            Err(_) => return empty_compiled_rule(),
-        }
+        Some(parse_selector(&before_parts.join(",")).ok()?)
     };
     let after = if after_parts.is_empty() {
         None
     } else {
-        match parse_selector(&after_parts.join(",")) {
-            Ok(list) => Some(list),
-            Err(_) => return empty_compiled_rule(),
-        }
+        Some(parse_selector(&after_parts.join(",")).ok()?)
     };
     let routing = (before.is_some() || after.is_some()).then_some(PseudoRouting { before, after });
 
@@ -314,60 +363,76 @@ pub(super) fn compile_rule(selector: &str) -> CompiledRule {
         .or(routing.as_ref().and_then(|r| r.before.as_ref()))
         .or(routing.as_ref().and_then(|r| r.after.as_ref()));
     let specificity = first_list.and_then(|l| l.slice().first().map(|s| s.specificity()));
-    let mut lists: Vec<&SelectorList<DitingSelector>> = Vec::new();
-    if let Some(list) = plain.as_ref() {
-        lists.push(list);
-    }
-    if let Some(r) = routing.as_ref() {
-        if let Some(list) = r.before.as_ref() {
-            lists.push(list);
-        }
-        if let Some(list) = r.after.as_ref() {
-            lists.push(list);
-        }
-    }
-    let keys = lists
-        .iter()
-        .flat_map(|list| list.slice().iter().map(rightmost_key))
-        .collect();
+    Some((plain, routing, specificity))
+}
+
+/// Compile one rule selector together with its transient [`RuleDeps`] for
+/// persisted incremental [`super::match_index::RuleIndex`] builds.
+pub(super) fn compile_rule(selector: &str) -> (CompiledRule, RuleDeps) {
+    let Some((plain, routing, specificity)) = parse_rule_parts(selector) else {
+        return (empty_compiled_rule(), RuleDeps::default());
+    };
+    let mut rule = CompiledRule {
+        plain,
+        routing,
+        specificity,
+        dep_flags: RuleDepFlags::EMPTY,
+    };
     let mut deps = RuleDeps::default();
-    if lists.is_empty() {
+    let mut has_any_list = false;
+    rule.for_each_selector_list(|list| {
+        has_any_list = true;
+        for sel in list.slice() {
+            deps.add_selector(sel);
+        }
+    });
+    if !has_any_list {
         deps.wild = true;
         deps.zone_unsafe = true;
     }
-    for sel in lists.iter().flat_map(|l| l.slice().iter()) {
-        deps.add_selector(sel);
-    }
-    for v in [&mut deps.classes, &mut deps.ids, &mut deps.attrs] {
-        v.sort_unstable();
-        v.dedup();
-    }
+    rule.dep_flags = RuleDepFlags::from_deps(&deps);
+    (rule, deps)
+}
+
+/// Lightweight compilation for one-shot probe indices (`rule_match_sets` /
+/// `rule_match_sets_within`) that never build or consult invalidation tables.
+pub(super) fn compile_rule_for_probe(selector: &str) -> CompiledRule {
+    let Some((plain, routing, specificity)) = parse_rule_parts(selector) else {
+        return empty_compiled_rule();
+    };
     CompiledRule {
-        specificity,
-        keys,
-        deps,
         plain,
         routing,
+        specificity,
+        dep_flags: RuleDepFlags::EMPTY,
+    }
+}
+
+fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
     }
 }
 
 /// Extract the key from one parsed selector's rightmost compound.
-pub(super) fn rightmost_key(selector: &parser::Selector<DitingSelector>) -> Option<RuleKey> {
-    let mut best: Option<RuleKey> = None;
+pub(super) fn rightmost_key(selector: &parser::Selector<DitingSelector>) -> Option<RuleKey<'_>> {
+    let mut best: Option<RuleKey<'_>> = None;
     for component in selector.iter() {
         let key = match component {
-            parser::Component::ID(id) => Some(RuleKey::Id(id.0.clone())),
-            parser::Component::Class(class) => Some(RuleKey::Class(class.0.clone())),
-            parser::Component::LocalName(name) => Some(RuleKey::Tag(name.lower_name.0.to_string())),
+            parser::Component::ID(id) => Some(RuleKey::Id(id.0.as_str())),
+            parser::Component::Class(class) => Some(RuleKey::Class(class.0.as_str())),
+            parser::Component::LocalName(name) => Some(RuleKey::Tag(name.lower_name.0.as_str())),
             parser::Component::AttributeInNoNamespaceExists {
                 local_name_lower, ..
-            } => Some(RuleKey::Attr(local_name_lower.0.to_string())),
+            } => Some(RuleKey::Attr(Cow::Borrowed(local_name_lower.0.as_str()))),
             parser::Component::AttributeInNoNamespace { local_name, .. } => {
-                Some(RuleKey::Attr(local_name.0.to_ascii_lowercase().to_string()))
+                Some(RuleKey::Attr(ascii_lower_cow(local_name.0.as_str())))
             }
-            parser::Component::AttributeOther(attr) => {
-                Some(RuleKey::Attr(attr.local_name_lower.0.to_string()))
-            }
+            parser::Component::AttributeOther(attr) => Some(RuleKey::Attr(Cow::Borrowed(
+                attr.local_name_lower.0.as_str(),
+            ))),
             _ => None,
         };
         if let Some(key) = key {

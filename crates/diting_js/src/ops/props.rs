@@ -85,7 +85,6 @@ pub(crate) fn op_register_property(
         initial.to_string()
     };
     let init_opt = (!resolved_init.is_empty()).then_some(resolved_init);
-    diting_css::props::register_js(name, syntax, inherits, init_opt.as_deref());
     if let Some(shared) = shared {
         let gs = shared.borrow();
         {
@@ -101,7 +100,10 @@ pub(crate) fn op_register_property(
         #[cfg(feature = "screenshot")]
         {
             *gs.sheet_parse_cache.borrow_mut() = None;
+            *gs.var_rules_cache.borrow_mut() = None;
             gs.drop_layout();
         }
+    } else {
+        diting_css::props::register_js(name, syntax, inherits, init_opt.as_deref());
     }
 }
