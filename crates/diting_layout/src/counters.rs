@@ -157,14 +157,14 @@ pub(crate) fn resolve_content_into(
         ContentValue::Counter { name, style } => {
             let v = state
                 .map
-                .get(name)
+                .get(name.as_ref())
                 .and_then(|s| s.last())
                 .map(|e| e.0)
                 .unwrap_or(0);
             push_capped(out, &diting_css::format_counter_value(v, *style));
         }
         ContentValue::Counters { name, sep, style } => {
-            let stack = state.map.get(name);
+            let stack = state.map.get(name.as_ref());
             match stack {
                 Some(s) if !s.is_empty() => {
                     for (i, e) in s.iter().enumerate() {

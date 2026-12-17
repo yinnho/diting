@@ -496,7 +496,7 @@ fn apply_stops(
         }
         if !updates.is_empty() {
             style.custom.extend(updates);
-            if let Some(with_var) = style.raw_custom_with_var.clone() {
+            if let Some(with_var) = style.raw_custom_with_var.as_deref().cloned() {
                 for (k, raw_v) in with_var {
                     if let Some(sub) = substitute_vars(raw_v.trim(), &style.custom, 0) {
                         let resolved = match crate::props::compute_registered(&k, &sub, fonts) {

@@ -148,7 +148,7 @@ pub fn scale_computed_px(c: &mut ComputedStyle, z: f32) {
         }
     }
     if let Some(layers) = c.text_shadow.as_mut() {
-        for s in layers.iter_mut() {
+        for s in std::sync::Arc::make_mut(layers).iter_mut() {
             s.dx = safe_scale(s.dx, z);
             s.dy = safe_scale(s.dy, z);
             s.blur = safe_scale(s.blur, z).max(0.0);

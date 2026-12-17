@@ -294,10 +294,12 @@ pub(super) fn paint_replaced(
     } else if let Some(img) = images.get(dom_id) {
         let st = styles.get(dom_id);
         let fit = st.and_then(|s| s.object_fit).unwrap_or(ObjectFit::Fill);
-        let pos = st.and_then(|s| s.object_position).unwrap_or((
-            ObjectPositionPart::Percent(50.0),
-            ObjectPositionPart::Percent(50.0),
-        ));
+        let pos = st
+            .and_then(|s| s.object_position.as_deref().copied())
+            .unwrap_or((
+                ObjectPositionPart::Percent(50.0),
+                ObjectPositionPart::Percent(50.0),
+            ));
         // The blit destination per object-fit/position (batch
         // 5c); `rect` stays the element box for callers that
         // want it — mapped through the same affine as mrect on

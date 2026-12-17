@@ -4,6 +4,8 @@
 //! keyword and length types the fields are written in.
 
 use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::sync::Arc;
 
 use crate::color_modern::ModernColor;
 use crate::content::{ContentValue, PseudoPair};
@@ -21,6 +23,44 @@ use crate::style_kw::{
 use crate::text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
 use crate::transition::{add_len, mul_len, AnimationSpec, TransitionSpec};
 use crate::{BoxShadow, MixBlendMode, TextShadow};
+
+/// Compact 8-byte storage for `counter-reset` / `counter-increment` lists:
+/// `None` when empty (the 99.9% case), boxed Vec when populated (8 B inline vs
+/// 24 B `Vec` or 16 B `Box<[_]>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
+#[allow(clippy::box_collection)]
+pub struct CounterOps(Option<Box<Vec<(String, i32)>>>);
+
+impl CounterOps {
+    #[inline]
+    pub fn as_slice(&self) -> &[(String, i32)] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.as_deref().is_none_or(Vec::is_empty)
+    }
+}
+
+impl Deref for CounterOps {
+    type Target = [(String, i32)];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<(String, i32)>> for CounterOps {
+    fn from(v: Vec<(String, i32)>) -> Self {
+        if v.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(v)))
+        }
+    }
+}
 
 /// The computed values this slice models. Deliberately tiny: enough to lock
 /// cascade ordering, specificity, inline override, and inheritance semantics.
@@ -75,7 +115,7 @@ pub struct ComputedStyle {
     pub svg_fill: Option<SvgPaint>,
     pub svg_stroke: Option<SvgPaint>,
     pub svg_stroke_width: Option<f32>,
-    pub svg_dasharray: Option<Vec<f32>>,
+    pub svg_dasharray: Option<Box<Vec<f32>>>,
     /// `stroke-dashoffset` (animation input): the dash phase shift, in the
     /// same user units as the dasharray. The svg compiler folds it into the
     /// stroke so `stroke-dashoffset` keyframes produce the self-draw effect.
@@ -84,11 +124,11 @@ pub struct ComputedStyle {
     pub background_color_modern: Option<ModernColor>,
     /// `box-shadow` layers (blitz#349 family, v1), non-inherited; first
     /// layer paints on top (CSS paint order). `None` = `none`.
-    pub box_shadow: Option<Vec<BoxShadow>>,
+    pub box_shadow: Option<Box<Vec<BoxShadow>>>,
     /// `text-shadow` layers (blitz#271 family), INHERITED (copied down in
     /// `cascade_element` like `color`); first layer paints on top.
     /// `None` = `none`.
-    pub text_shadow: Option<Vec<TextShadow>>,
+    pub text_shadow: Option<Arc<Vec<TextShadow>>>,
     /// `backdrop-filter: blur(<length>)` (blitz#901 family), v1 blur-only,
     /// NON-inherited: the px blur radius applied to whatever painted
     /// beneath the element's border box before its own background. `None`
@@ -182,7 +222,7 @@ pub struct ComputedStyle {
     /// `lang`/`xml:lang` attribute. Not a cascade property — author rules
     /// never write it; the text layer maps it to the run's Han-unification
     /// font slot (`diting_layout::text::han`).
-    pub lang: Option<String>,
+    pub lang: Option<Arc<str>>,
     /// `text-overflow` (non-inherited): the marker a clipping box draws over
     /// overflowing inline content. `None` = `clip`.
     pub text_overflow: Option<TextOverflow>,
@@ -269,8 +309,8 @@ pub struct ComputedStyle {
     pub animation_range_end: Option<String>,
     pub background_position_x: Option<String>,
     /// Track list (px / rem / fr / auto / minmax). `None` = not declared.
-    pub grid_template_columns: Option<Vec<GridTrack>>,
-    pub grid_template_rows: Option<Vec<GridTrack>>,
+    pub grid_template_columns: Option<Box<Vec<GridTrack>>>,
+    pub grid_template_rows: Option<Box<Vec<GridTrack>>>,
     /// Specified spellings for getComputedStyle. `None` is the initial
     /// (`none`, `row`, or `auto`). Tracks above stay the layout form;
     /// `repeat()` is kept here so the computed value can round-trip.
@@ -283,10 +323,10 @@ pub struct ComputedStyle {
     /// `grid-template-areas` cell matrix, rows of names (`.` = null cell).
     /// Non-rectangular declarations are dropped — the spec makes them
     /// invalid — so the layout side can trust the shape.
-    pub grid_template_areas: Option<Vec<Vec<String>>>,
+    pub grid_template_areas: Option<Box<Vec<Vec<String>>>>,
     /// Named area an item is placed into (`grid-area: <name>`); resolves to
     /// the area's implicit `<name>-start`/`<name>-end` grid lines.
-    pub grid_area: Option<String>,
+    pub grid_area: Option<Box<str>>,
     /// Computed `grid-row` / `grid-column` lines. `None` is `auto`.
     /// A number is the line (`2`), `span N` spans tracks.
     pub grid_row_start: Option<String>,
@@ -309,7 +349,7 @@ pub struct ComputedStyle {
     /// Replaced-content fit (batch 5c), non-inherited; initial Fill.
     pub object_fit: Option<ObjectFit>,
     /// (x, y) object-position parts, non-inherited; initial 50%/50%.
-    pub object_position: Option<(ObjectPositionPart, ObjectPositionPart)>,
+    pub object_position: Option<Box<(ObjectPositionPart, ObjectPositionPart)>>,
     /// `z-index` (batch 6a), non-inherited; None = auto. Only meaningful on
     /// positioned elements (flex/grid-item support is a later batch).
     pub z_index: Option<i32>,
@@ -356,7 +396,7 @@ pub struct ComputedStyle {
     /// px/percent/0 slots — percent resolves against the element's own border
     /// box at collect time, same as the transform-list translate. v1 is 2D:
     /// a third (z) component invalidates the declaration.
-    pub translate_prop: Option<(Length, Length)>,
+    pub translate_prop: Option<Box<(Length, Length)>>,
     /// Individual `rotate` property (#140): Z-axis angle in degrees. 3D axis
     /// forms (`rotate: x 45deg`) are dropped — same 2D posture as the
     /// transform list.
@@ -372,17 +412,17 @@ pub struct ComputedStyle {
     /// only stores it; `sample_css_animation` resolves it against the
     /// stylesheet's `@keyframes` table at a time the caller supplies, then
     /// overrides opacity/transform/stroke-dashoffset in place.
-    pub animation: Option<AnimationSpec>,
+    pub animation: Option<Box<AnimationSpec>>,
     /// Parsed `transition` shorthand (CSS transitions batch). Like the
     /// animation shorthand the cascade only stores it; the JS face diffs a
     /// tracked property and registers a `CssTransition` with the engine,
     /// and `sample_css_transitions` resolves registered entries against the
     /// virtual clock. Comma lists collapse to the first entry.
-    pub transition: Option<TransitionSpec>,
+    pub transition: Option<Box<TransitionSpec>>,
     /// When the element has an `animation` and also declares `--*` custom
     /// properties referencing `var(...)`, retain the winning raw token streams
     /// so post-animation sampling can re-substitute `var(--animated)`.
-    pub raw_custom_with_var: Option<Vec<(String, String)>>,
+    pub raw_custom_with_var: Option<Box<Vec<(String, String)>>>,
     /// Uniform circular `border-radius` (batch 6b): ONE length/percentage
     /// applied to all four corners (the 1-value syntax — by far the most
     /// common form). Percentages resolve against the box width. Per-corner
@@ -402,20 +442,20 @@ pub struct ComputedStyle {
     /// token stream — gradients/urls don't feed layout, so there is no parsed
     /// form; this exists so the CSSOM reports author-set images instead of
     /// the `none` initial. The `background` shorthand does NOT fill it (v1).
-    pub background_image: Option<String>,
+    pub background_image: Option<Box<str>>,
     /// `mask-image`, same raw-token posture as `background_image` (#22): the
     /// paint slice doesn't rasterize masks, the field exists so the CSSOM
     /// reports the computed spelling (stops re-serialized #17-style) instead
     /// of echoing the declared inline text. The `mask` shorthand fills it
     /// (gradient tokens only, like `background`).
-    pub mask_image: Option<String>,
+    pub mask_image: Option<Box<str>>,
     /// `clip-path`, raw-token posture again (#24): no clip rasterization
     /// behind it, the field exists so the CSSOM reports the declared shape
     /// and answers the `none` initial instead of the echo's empty string.
     pub clip_path: Option<String>,
     /// Legacy `clip: rect(...)` (CSS 2.1 §11.1.2 / CSS Masking 1), non-inherited;
     /// `None` = `auto`.
-    pub clip: Option<String>,
+    pub clip: Option<Box<str>>,
     /// `font-family`, raw author token stream (same posture as
     /// `background_image`): this slice resolves fonts at raster time from
     /// the default stack, so there is no parsed form — the field exists so
@@ -481,16 +521,16 @@ pub struct ComputedStyle {
     /// face. The symbolic `content` above stays untouched for the CSSOM
     /// computed-value face (#19: Chrome's gCS ::before serves
     /// `counter(c) ". "` while the rendered box shows `2. `).
-    pub content_resolved: Option<String>,
-    /// `counter-reset: <name> [<int>]? ...` — non-inherited; empty vector is
+    pub content_resolved: Option<Box<str>>,
+    /// `counter-reset: <name> [<int>]? ...` — non-inherited; empty is
     /// also what `none` parses to.
-    pub counter_reset: Vec<(String, i32)>,
+    pub counter_reset: CounterOps,
     /// `counter-increment: <name> [<int>]? ...` — defaults to +1 per name.
-    pub counter_increment: Vec<(String, i32)>,
+    pub counter_increment: CounterOps,
     /// `quotes: <pair>+` flattened `[open, close, open, close, ...]` —
     /// inherited. `None` = the UA default pair; `Some(empty)` = `quotes:
     /// none` (open-quote/close-quote render nothing).
-    pub quotes: Option<Vec<String>>,
+    pub quotes: Option<Arc<Vec<String>>>,
     /// Generated-content pseudos keyed on the HOST element (the cascade's
     /// visit fills them; layout synthesizes the boxes). `None` = no matching
     /// pseudo rule — the overwhelmingly common case, zero cost.
@@ -662,7 +702,7 @@ impl ComputedStyle {
             m.tx = Length::Px(cos * tx_px - sin * ty_px);
             m.ty = Length::Px(sin * tx_px + cos * ty_px);
         }
-        if let Some((tx, ty)) = self.translate_prop {
+        if let Some(&(tx, ty)) = self.translate_prop.as_deref() {
             // Outermost: adds without passing through the linear part.
             // Mixed-unit slots (list px + property percent) can't compose —
             // same give-up posture as the rotate arm.
@@ -992,8 +1032,8 @@ impl ComputedStyle {
         hash_opt_length(*row_gap, h);
         hash_opt_length(*column_width, h);
         column_count.hash(h);
-        hash_grid_tracks(grid_template_columns, h);
-        hash_grid_tracks(grid_template_rows, h);
+        hash_grid_tracks(grid_template_columns.as_deref(), h);
+        hash_grid_tracks(grid_template_rows.as_deref(), h);
         grid_rows_specified.hash(h);
         grid_cols_specified.hash(h);
         grid_areas_specified.hash(h);
@@ -1232,7 +1272,7 @@ fn hash_track_size<H: Hasher>(t: &TrackSize, h: &mut H) {
     }
 }
 
-fn hash_grid_tracks<H: Hasher>(v: &Option<Vec<GridTrack>>, h: &mut H) {
+fn hash_grid_tracks<H: Hasher>(v: Option<&Vec<GridTrack>>, h: &mut H) {
     match v {
         None => 0u8.hash(h),
         Some(tracks) => {
@@ -1356,5 +1396,23 @@ mod tests {
             ..ComputedStyle::default()
         };
         assert_eq!(neg_zero.layout_fingerprint(), pos_zero.layout_fingerprint());
+    }
+
+    #[test]
+    fn computed_style_stays_compact() {
+        let cs_sz = std::mem::size_of::<ComputedStyle>();
+        assert!(
+            cs_sz <= 1760,
+            "ComputedStyle regressed past 1760 B budget (was 2072 B before Track M1 compaction): got {cs_sz} B"
+        );
+        assert!(
+            std::mem::size_of::<CounterOps>() == 8,
+            "CounterOps must stay pointer-sized (8 B)"
+        );
+        assert!(
+            std::mem::size_of::<Option<ContentValue>>() <= 40,
+            "Option<ContentValue> regressed past 40 B: got {} B",
+            std::mem::size_of::<Option<ContentValue>>()
+        );
     }
 }

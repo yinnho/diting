@@ -93,17 +93,17 @@ pub fn format_counter_value(v: i64, style: CounterStyle) -> String {
 /// name; `none`/`normal` never reach here — they mean "no box").
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContentValue {
-    Str(String),
-    Attr(String),
+    Str(Box<str>),
+    Attr(Box<str>),
     /// `counter(name)` / `counter(name, style)`
     Counter {
-        name: String,
+        name: Box<str>,
         style: CounterStyle,
     },
     /// `counters(name, "sep")` / `counters(name, "sep", style)`
     Counters {
-        name: String,
-        sep: String,
+        name: Box<str>,
+        sep: Box<str>,
         style: CounterStyle,
     },
     OpenQuote,
@@ -113,7 +113,7 @@ pub enum ContentValue {
         close: bool,
     },
     /// A space-separated content list (`content: "§ " counter(x) ":"`).
-    List(Vec<ContentValue>),
+    List(Box<[ContentValue]>),
 }
 
 impl ContentValue {
@@ -155,7 +155,7 @@ pub fn parse_content_value(value: &str) -> Option<ContentValue> {
     match parts.len() {
         0 => None,
         1 => parts.into_iter().next(),
-        _ => Some(ContentValue::List(parts)),
+        _ => Some(ContentValue::List(parts.into_boxed_slice())),
     }
 }
 
@@ -225,7 +225,9 @@ fn parse_content_list(v: &str) -> Option<Vec<ContentValue>> {
                 inner.push(d);
                 j += 1;
             }
-            out.push(ContentValue::Str(unescape_css_string(&inner)));
+            out.push(ContentValue::Str(
+                unescape_css_string(&inner).into_boxed_str(),
+            ));
             i = j + 1;
             continue;
         }
@@ -279,13 +281,13 @@ fn parse_content_function(word: &str, arg: &str) -> Option<ContentValue> {
         if !is_valid_counter_name(name) {
             return None;
         }
-        return Some(ContentValue::Attr(name.to_string()));
+        return Some(ContentValue::Attr(name.into()));
     }
     if lw != "counter" && lw != "counters" {
         return None;
     }
     let parts = split_top_level_commas(arg);
-    let name = parts.first()?.trim().to_string();
+    let name: Box<str> = parts.first()?.trim().into();
     if !is_valid_counter_name(&name) {
         return None;
     }
@@ -301,12 +303,12 @@ fn parse_content_function(word: &str, arg: &str) -> Option<ContentValue> {
         }),
         2 => Some(ContentValue::Counters {
             name,
-            sep: parse_counter_separator(parts[1].trim())?,
+            sep: parse_counter_separator(parts[1].trim())?.into_boxed_str(),
             style: CounterStyle::Decimal,
         }),
         3 => Some(ContentValue::Counters {
             name,
-            sep: parse_counter_separator(parts[1].trim())?,
+            sep: parse_counter_separator(parts[1].trim())?.into_boxed_str(),
             style: parse_counter_style(parts[2].trim()),
         }),
         _ => None,

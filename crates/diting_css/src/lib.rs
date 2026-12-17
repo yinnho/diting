@@ -63,7 +63,7 @@ pub use apply_decl::{apply_declarations, apply_declarations_with, scale_computed
 #[cfg(test)]
 use apply_decl::{apply_one, css_wide_copy_field};
 pub use cascade::{cascade_element, rule_layer_ranks, SHADOW_ENCAPSULATED_SPEC_BIT};
-pub use computed::ComputedStyle;
+pub use computed::{ComputedStyle, CounterOps};
 pub use custom_props::{CustomProps, CustomPropsIter, CustomPropsValues};
 pub use font_face::{
     parse_font_face_rules, parse_font_face_sources, CssFontFaceRule, FontFaceSource,

@@ -575,7 +575,9 @@ fn gated_container_face_matches_cold() {
         }
         assert_same(&rig.tree, &warm, &cold, &format!("gated step {i}"));
     }
-    // Plain and gated faces keep separate slots: alternating does not thrash.
+    // Single active memo face remaps cleanly between plain and gated passes:
+    // elements outside the gated rule still hit without holding two full faces
+    // in memory, and the output stays identical to a cold pass.
     rig.memoized();
     compute_styles_gated(
         &rig.tree,
@@ -587,9 +589,19 @@ fn gated_container_face_matches_cold() {
         &gates,
         VP,
     );
-    rig.memoized();
-    let (_, misses) = last_stats(&rig.tree);
-    assert_eq!(misses, 3);
+    let warm_after = rig.memoized();
+    let (hits, misses) = last_stats(&rig.tree);
+    assert!(
+        hits > misses,
+        "single-face remap across gated->plain must preserve unaffected hits ({hits}/{misses})"
+    );
+    let cold_after = rig.cold();
+    assert_same(
+        &rig.tree,
+        &warm_after,
+        &cold_after,
+        "gated->plain single face",
+    );
 }
 
 /// Synthetic large-page bench (not a gate): ~2000 elements, a ~3000-rule

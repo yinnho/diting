@@ -359,7 +359,7 @@ fn pseudo_leaf(
                         let fs = p.font_size.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE);
                         let bold = p.font_weight.is_some_and(|w| w >= 600);
                         TextLeaf::Run {
-                            text: content.clone(),
+                            text: content.to_string(),
                             font_size: fs,
                             bold,
                             color: p.color.map_or([0, 0, 0, 255], |c| [c.0, c.1, c.2, c.3]),

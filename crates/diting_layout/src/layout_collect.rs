@@ -334,7 +334,7 @@ pub fn layout_collect_with_images(
             // background, gradient, or border at all — shadow-only spans
             // previously fell straight through this guard.
             let shadows = st
-                .and_then(|s| s.box_shadow.clone())
+                .and_then(|s| s.box_shadow.as_deref().cloned())
                 .filter(|v| !v.is_empty());
             let border = st.filter(|s| s.border_style.is_some()).and_then(|s| {
                 let widths = [

@@ -515,10 +515,11 @@ fn collect_depth(
     }
     let run_text_shadow = shadow_dom
         .and_then(|dom_id| styles.get(&dom_id))
-        .and_then(|s| s.text_shadow.clone())
+        .and_then(|s| s.text_shadow.as_deref())
         .map(|layers| {
             layers
-                .into_iter()
+                .iter()
+                .copied()
                 .map(|mut sh| {
                     let c = with_alpha([sh.color.0, sh.color.1, sh.color.2, sh.color.3], alpha);
                     sh.color = diting_css::Color(c[0], c[1], c[2], c[3]);

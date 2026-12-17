@@ -135,7 +135,7 @@ pub(crate) fn apply_effects(
             }
             match parse_box_shadow(v, style.color, fonts) {
                 Some(layers) if !layers.is_empty() => {
-                    style.box_shadow = Some(layers);
+                    style.box_shadow = Some(Box::new(layers));
                     true
                 }
                 _ => false,
@@ -219,7 +219,7 @@ pub(crate) fn apply_effects(
             }
             match parse_text_shadow(v, style.color, fonts) {
                 Some(layers) if !layers.is_empty() => {
-                    style.text_shadow = Some(layers);
+                    style.text_shadow = Some(std::sync::Arc::new(layers));
                     true
                 }
                 _ => false,
@@ -336,7 +336,7 @@ pub(crate) fn apply_effects(
                 style.translate_prop = None;
                 true
             } else if let Some(tp) = parse_translate_prop(v, fonts) {
-                style.translate_prop = Some(tp);
+                style.translate_prop = Some(Box::new(tp));
                 true
             } else {
                 false
@@ -503,7 +503,7 @@ pub(crate) fn apply_logical_motion(
         "animation" => {
             // Stored, not applied here: the sampler resolves it against
             // the stylesheet's @keyframes table at sample time.
-            style.animation = parse_animation_shorthand(v);
+            style.animation = parse_animation_shorthand(v).map(Box::new);
             style.animation.is_some()
         }
         "transition" => {
@@ -511,7 +511,7 @@ pub(crate) fn apply_logical_motion(
             // records the spec; trigger detection lives in the JS face
             // and interpolation in the exit sampler. Comma lists collapse
             // to the first entry.
-            style.transition = parse_transition_shorthand(v);
+            style.transition = parse_transition_shorthand(v).map(Box::new);
             style.transition.is_some()
         }
         "transition-property" => {
@@ -527,12 +527,14 @@ pub(crate) fn apply_logical_motion(
                     .chars()
                     .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
             {
-                let spec = style.transition.get_or_insert(TransitionSpec {
-                    property: None,
-                    duration: 0.0,
-                    delay: 0.0,
-                    easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
-                    behavior_allow_discrete: false,
+                let spec = style.transition.get_or_insert_with(|| {
+                    Box::new(TransitionSpec {
+                        property: None,
+                        duration: 0.0,
+                        delay: 0.0,
+                        easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
+                        behavior_allow_discrete: false,
+                    })
                 });
                 spec.property = Some(if tok.starts_with("--") {
                     tok.to_string()
@@ -556,12 +558,14 @@ pub(crate) fn apply_logical_motion(
             let ok = secs.filter(|s| s.is_finite() && (name == "transition-delay" || *s >= 0.0));
             match ok {
                 Some(s) => {
-                    let spec = style.transition.get_or_insert(TransitionSpec {
-                        property: None,
-                        duration: 0.0,
-                        delay: 0.0,
-                        easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
-                        behavior_allow_discrete: false,
+                    let spec = style.transition.get_or_insert_with(|| {
+                        Box::new(TransitionSpec {
+                            property: None,
+                            duration: 0.0,
+                            delay: 0.0,
+                            easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
+                            behavior_allow_discrete: false,
+                        })
                     });
                     if name == "transition-duration" {
                         spec.duration = s;
@@ -580,12 +584,14 @@ pub(crate) fn apply_logical_motion(
                 .unwrap_or_default();
             match parse_easing_token(first.trim()) {
                 Some(e) => {
-                    let spec = style.transition.get_or_insert(TransitionSpec {
-                        property: None,
-                        duration: 0.0,
-                        delay: 0.0,
-                        easing: e,
-                        behavior_allow_discrete: false,
+                    let spec = style.transition.get_or_insert_with(|| {
+                        Box::new(TransitionSpec {
+                            property: None,
+                            duration: 0.0,
+                            delay: 0.0,
+                            easing: e,
+                            behavior_allow_discrete: false,
+                        })
                     });
                     spec.easing = e;
                     true
@@ -603,12 +609,14 @@ pub(crate) fn apply_logical_motion(
             match tok.as_str() {
                 "normal" | "allow-discrete" => {
                     let allow = tok == "allow-discrete";
-                    let spec = style.transition.get_or_insert(TransitionSpec {
-                        property: None,
-                        duration: 0.0,
-                        delay: 0.0,
-                        easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
-                        behavior_allow_discrete: allow,
+                    let spec = style.transition.get_or_insert_with(|| {
+                        Box::new(TransitionSpec {
+                            property: None,
+                            duration: 0.0,
+                            delay: 0.0,
+                            easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
+                            behavior_allow_discrete: allow,
+                        })
                     });
                     spec.behavior_allow_discrete = allow;
                     true
@@ -685,10 +693,10 @@ pub(crate) fn apply_logical_motion(
             let vals: Vec<ObjectPositionPart> = v.split_whitespace().filter_map(part).collect();
             match vals.as_slice() {
                 [x] => {
-                    style.object_position = Some((*x, ObjectPositionPart::Percent(50.0)));
+                    style.object_position = Some(Box::new((*x, ObjectPositionPart::Percent(50.0))));
                 }
                 [x, y] => {
-                    style.object_position = Some((*x, *y));
+                    style.object_position = Some(Box::new((*x, *y)));
                 }
                 _ => return Some(false),
             }
@@ -753,21 +761,21 @@ pub(crate) fn apply_position(
         },
         "counter-reset" => match parse_counter_modifiers(value, false) {
             Some(m) => {
-                style.counter_reset = m;
+                style.counter_reset = m.into();
                 true
             }
             None => false,
         },
         "counter-increment" => match parse_counter_modifiers(value, true) {
             Some(m) => {
-                style.counter_increment = m;
+                style.counter_increment = m.into();
                 true
             }
             None => false,
         },
         "quotes" => match parse_quotes(value) {
             Some(q) => {
-                style.quotes = Some(q);
+                style.quotes = Some(std::sync::Arc::new(q));
                 true
             }
             None => false,

@@ -179,8 +179,8 @@ fn grid_areas_minmax_and_shorthand_parse() {
         "grid-template-columns: 11.5rem minmax(0, 60rem) 16rem",
     );
     assert_eq!(
-        s.grid_template_columns,
-        Some(vec![
+        s.grid_template_columns.as_deref(),
+        Some(&vec![
             GridTrack::Px(184.0),
             GridTrack::MinMax {
                 min: TrackSize::Px(0.0),
@@ -196,12 +196,12 @@ fn grid_areas_minmax_and_shorthand_parse() {
         "grid-template: min-content 1fr min-content / auto minmax(0, 1fr)",
     );
     assert_eq!(
-        s.grid_template_rows,
-        Some(vec![GridTrack::Auto, GridTrack::Fr(1.0), GridTrack::Auto])
+        s.grid_template_rows.as_deref(),
+        Some(&vec![GridTrack::Auto, GridTrack::Fr(1.0), GridTrack::Auto])
     );
     assert_eq!(
-        s.grid_template_columns,
-        Some(vec![
+        s.grid_template_columns.as_deref(),
+        Some(&vec![
             GridTrack::Auto,
             GridTrack::MinMax {
                 min: TrackSize::Px(0.0),
@@ -216,8 +216,8 @@ fn grid_areas_minmax_and_shorthand_parse() {
         "grid-template-areas: 'siteNotice siteNotice' 'columnStart pageContent' 'footer footer'",
     );
     assert_eq!(
-        s.grid_template_areas,
-        Some(vec![
+        s.grid_template_areas.as_deref(),
+        Some(&vec![
             vec!["siteNotice".into(), "siteNotice".into()],
             vec!["columnStart".into(), "pageContent".into()],
             vec!["footer".into(), "footer".into()],
@@ -246,7 +246,10 @@ fn grid_areas_shorthand_sets_rows_and_quotes() {
     assert_eq!(s.grid_areas_specified.as_deref(), Some("\"a a\""));
     assert_eq!(s.grid_rows_specified.as_deref(), Some("auto"));
     assert_eq!(s.grid_cols_specified.as_deref(), Some("1fr 1fr"));
-    assert_eq!(s.grid_template_rows, Some(vec![GridTrack::Auto]));
+    assert_eq!(
+        s.grid_template_rows.as_deref(),
+        Some(&vec![GridTrack::Auto])
+    );
     assert_eq!(s.grid_auto_flow_specified, None);
 
     let mut s = ComputedStyle::default();
@@ -423,7 +426,10 @@ fn grid_line_names_keep_chrome_spelling() {
     let mut s = ComputedStyle::default();
     apply_declarations(&mut s, "grid-template-columns: [start] 1fr [end]");
     assert_eq!(s.grid_cols_specified.as_deref(), Some("[start] 1fr [end]"));
-    assert_eq!(s.grid_template_columns, Some(vec![GridTrack::Fr(1.0)]));
+    assert_eq!(
+        s.grid_template_columns.as_deref(),
+        Some(&vec![GridTrack::Fr(1.0)])
+    );
     apply_declarations(&mut s, "grid-template-columns: [  start   end  ] 1fr");
     assert_eq!(s.grid_cols_specified.as_deref(), Some("[start end] 1fr"));
     apply_declarations(&mut s, "grid-template-columns: [] 1fr []");
@@ -449,8 +455,8 @@ fn grid_line_names_keep_chrome_spelling() {
         Some("repeat(2, [a] 1fr [b])")
     );
     assert_eq!(
-        s.grid_template_columns,
-        Some(vec![GridTrack::Fr(1.0), GridTrack::Fr(1.0)])
+        s.grid_template_columns.as_deref(),
+        Some(&vec![GridTrack::Fr(1.0), GridTrack::Fr(1.0)])
     );
     apply_declarations(&mut s, "grid-template-columns: [a] [b] 1fr");
     assert_eq!(
@@ -600,7 +606,10 @@ fn grid_repeat_expands_inline() {
     // grid collapsed to a single auto column.
     let mut s = ComputedStyle::default();
     apply_declarations(&mut s, "grid-template-columns: repeat(4, 1fr)");
-    assert_eq!(s.grid_template_columns, Some(vec![GridTrack::Fr(1.0); 4]),);
+    assert_eq!(
+        s.grid_template_columns.as_deref(),
+        Some(&vec![GridTrack::Fr(1.0); 4]),
+    );
 
     // Multi-track lists and minmax nested inside repeat.
     let mut s = ComputedStyle::default();
@@ -609,8 +618,8 @@ fn grid_repeat_expands_inline() {
         "grid-template-columns: 100px repeat(2, minmax(0, 1fr) 2fr) auto",
     );
     assert_eq!(
-        s.grid_template_columns,
-        Some(vec![
+        s.grid_template_columns.as_deref(),
+        Some(&vec![
             GridTrack::Px(100.0),
             GridTrack::MinMax {
                 min: TrackSize::Px(0.0),
@@ -643,23 +652,23 @@ fn grid_percent_tracks_parse() {
     let mut s = ComputedStyle::default();
     apply_declarations(&mut s, "grid-template-columns: 25% 1fr");
     assert_eq!(
-        s.grid_template_columns,
-        Some(vec![GridTrack::Percent(25.0), GridTrack::Fr(1.0)]),
+        s.grid_template_columns.as_deref(),
+        Some(&vec![GridTrack::Percent(25.0), GridTrack::Fr(1.0)]),
     );
 
     // Percent rides through repeat and minmax like any other sizing.
     let mut s = ComputedStyle::default();
     apply_declarations(&mut s, "grid-template-columns: repeat(2, 50%)");
     assert_eq!(
-        s.grid_template_columns,
-        Some(vec![GridTrack::Percent(50.0); 2])
+        s.grid_template_columns.as_deref(),
+        Some(&vec![GridTrack::Percent(50.0); 2])
     );
 
     let mut s = ComputedStyle::default();
     apply_declarations(&mut s, "grid-template-columns: minmax(10%, 1fr) 200px");
     assert_eq!(
-        s.grid_template_columns,
-        Some(vec![
+        s.grid_template_columns.as_deref(),
+        Some(&vec![
             GridTrack::MinMax {
                 min: TrackSize::Percent(10.0),
                 max: TrackSize::Fr(1.0)
@@ -799,14 +808,20 @@ fn individual_translate_rotate_scale_parse_and_compose() {
         &mut s,
         "translate: 10px 20px; rotate: 45deg; scale: 2 3"
     ));
-    assert_eq!(s.translate_prop, Some((Length::Px(10.0), Length::Px(20.0))));
+    assert_eq!(
+        s.translate_prop.as_deref(),
+        Some(&(Length::Px(10.0), Length::Px(20.0)))
+    );
     assert_eq!(s.rotate_prop, Some(45.0));
     assert_eq!(s.scale_prop, Some((2.0, 3.0)));
 
     // Single-value spellings: y defaults (0 / uniform).
     let mut s = ComputedStyle::default();
     assert!(apply_declarations(&mut s, "translate: 8px; scale: 2"));
-    assert_eq!(s.translate_prop, Some((Length::Px(8.0), Length::Px(0.0))));
+    assert_eq!(
+        s.translate_prop.as_deref(),
+        Some(&(Length::Px(8.0), Length::Px(0.0)))
+    );
     assert_eq!(s.scale_prop, Some((2.0, 2.0)));
 
     // 3D forms drop the declaration (same 2D posture as the list) —
@@ -1016,16 +1031,16 @@ fn vector_2022_minified_media_rule_reaches_computed_style() {
     let mut s = ComputedStyle::default();
     apply_declarations(&mut s, &inner.declarations);
     assert_eq!(
-        s.grid_template_areas,
-        Some(vec![
+        s.grid_template_areas.as_deref(),
+        Some(&vec![
             vec!["siteNotice".into(), "siteNotice".into()],
             vec!["columnStart".into(), "pageContent".into()],
             vec!["footer".into(), "footer".into()],
         ]),
     );
     assert_eq!(
-        s.grid_template_columns,
-        Some(vec![
+        s.grid_template_columns.as_deref(),
+        Some(&vec![
             GridTrack::Px(196.0),
             GridTrack::MinMax {
                 min: TrackSize::Px(0.0),
@@ -4588,7 +4603,7 @@ fn shadow(v: &str) -> Option<Vec<BoxShadow>> {
         ..Default::default()
     };
     apply_declarations(&mut s, &format!("box-shadow: {v}"));
-    s.box_shadow
+    s.box_shadow.map(|b| *b)
 }
 
 #[test]
@@ -4743,7 +4758,7 @@ fn tshadow(v: &str) -> Option<Vec<TextShadow>> {
         ..Default::default()
     };
     apply_declarations(&mut s, &format!("text-shadow: {v}"));
-    s.text_shadow
+    s.text_shadow.as_deref().cloned()
 }
 
 #[test]
@@ -4829,12 +4844,12 @@ fn text_shadow_inherits_like_color() {
     let tree = diting_dom::tree_sink::parse_html(r#"<div><p>x</p></div>"#);
     let p = tree.query_selector("p").unwrap().unwrap();
     let parent = ComputedStyle {
-        text_shadow: Some(vec![TextShadow {
+        text_shadow: Some(std::sync::Arc::new(vec![TextShadow {
             dx: 1.0,
             dy: 1.0,
             blur: 2.0,
             color: Color(9, 9, 9, 255),
-        }]),
+        }])),
         ..Default::default()
     };
     let child = cascade_element(
@@ -5042,14 +5057,17 @@ fn parse_content_value_forms() {
     // A real-world list: mixed strings and functions.
     assert_eq!(
         parse_content_value(r#""§ " counter(sec) ": ""#),
-        Some(ContentValue::List(vec![
-            ContentValue::Str("§ ".into()),
-            ContentValue::Counter {
-                name: "sec".into(),
-                style: CounterStyle::Decimal
-            },
-            ContentValue::Str(": ".into()),
-        ])),
+        Some(ContentValue::List(
+            vec![
+                ContentValue::Str("§ ".into()),
+                ContentValue::Counter {
+                    name: "sec".into(),
+                    style: CounterStyle::Decimal
+                },
+                ContentValue::Str(": ".into()),
+            ]
+            .into_boxed_slice(),
+        )),
     );
     // Malformed forms fail closed.
     assert_eq!(parse_content_value("counter()"), None);

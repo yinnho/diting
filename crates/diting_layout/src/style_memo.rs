@@ -36,10 +36,15 @@ const UNTRACKED_PARENT: u64 = u64::MAX;
 
 #[derive(Default)]
 struct StyleMemo {
-    /// Slot 0: the plain document pass; slot 1: the @container gated pass
-    /// (a different rule table every epoch would thrash a shared slot).
-    faces: [Option<FaceMemo>; 2],
+    /// Single active memo face. Rule-table shifts (`insertRule`, shadow sheet
+    /// attachment, `@container` extra-rule passes) remap surviving entries in
+    /// place via [`FaceMemo::remap`] instead of holding two full copies alive
+    /// simultaneously.
+    face: Option<FaceMemo>,
     next_version: u64,
+    /// Monotonic generation stamped onto visited entries so removed/detached
+    /// DOM nodes are pruned at [`MemoRun::finish`].
+    run_gen: u32,
     /// (hits, misses) of the last finished run — test probe.
     last_stats: (usize, usize),
     /// (hits, misses) of pseudo-element lookups on the last finished run.
@@ -156,10 +161,23 @@ impl FaceMemo {
                 m.0 = map.get(m.0 as usize).copied().unwrap_or(u32::MAX);
             }
             if let Some(pseudos) = e.pseudos.as_deref_mut() {
-                for p in pseudos.iter_mut().flatten() {
-                    for m in p.matched.iter_mut() {
-                        m.0 = map.get(m.0 as usize).copied().unwrap_or(u32::MAX);
+                for slot in pseudos.iter_mut() {
+                    if let Some(p) = slot.as_mut() {
+                        let mut poisoned = false;
+                        for m in p.matched.iter_mut() {
+                            let mapped = map.get(m.0 as usize).copied().unwrap_or(u32::MAX);
+                            m.0 = mapped;
+                            if mapped == u32::MAX {
+                                poisoned = true;
+                            }
+                        }
+                        if poisoned {
+                            *slot = None;
+                        }
                     }
+                }
+                if pseudos[0].is_none() && pseudos[1].is_none() {
+                    e.pseudos = None;
                 }
             }
         }
@@ -169,10 +187,28 @@ impl FaceMemo {
     }
 }
 
+enum PseudoValue {
+    /// Resolved `content: none` / `normal`: no generated box (zero `ComputedStyle`
+    /// storage).
+    NoContent,
+    /// Box-generating pseudo style (boxed so a single-sided or `NoContent` slot
+    /// never reserves a full inline `ComputedStyle`).
+    Style(Box<ComputedStyle>),
+}
+
+/// Outcome of a pseudo-element memo lookup.
+pub(crate) enum PseudoLookup {
+    /// Memo hit with a box-generating pseudo style (boxed to avoid a 1.7 KB
+    /// stack return on `NoContent` / miss).
+    Style(Box<ComputedStyle>),
+    /// Memo hit confirming `content: none` / `normal` (no generated box).
+    NoContent,
+}
+
 struct PseudoEntry {
     matched: Box<[(u32, u32)]>,
     host_version: u64,
-    style: ComputedStyle,
+    value: PseudoValue,
 }
 
 struct Entry {
@@ -181,13 +217,14 @@ struct Entry {
     matched: Box<[(u32, u32)]>,
     parent_version: u64,
     root_fs: u32,
+    last_seen: u32,
     cacheable: bool,
     raw: ComputedStyle,
     /// The face when the animation sample changed it; `None` = same as raw.
     face: Option<Box<ComputedStyle>>,
     version: u64,
     /// Cacheable generated-content faces (`::before` slot 0, `::after` slot
-    /// 1). Only counter/content-free pseudos are stored; anything that can
+    /// 1). Only counter/quote-free pseudos are stored; anything that can
     /// mutate or read the walk's counter/quote state recomputes every pass.
     pseudos: Option<Box<[Option<PseudoEntry>; 2]>>,
 }
@@ -200,9 +237,9 @@ impl Entry {
 
 /// One cascade run's view of the memo; [`MemoRun::finish`] stores it back.
 pub(crate) struct MemoRun {
-    slot: usize,
     face: FaceMemo,
     next_version: u64,
+    run_gen: u32,
     pub(crate) hits: usize,
     pub(crate) misses: usize,
     pub(crate) pseudo_hits: usize,
@@ -220,12 +257,7 @@ pub(crate) struct ElemKey<'a> {
 }
 
 impl MemoRun {
-    pub(crate) fn begin(
-        tree: &DomTree,
-        slot: usize,
-        rules: &[ParsedRule],
-        viewport: (f32, f32),
-    ) -> MemoRun {
+    pub(crate) fn begin(tree: &DomTree, rules: &[ParsedRule], viewport: (f32, f32)) -> MemoRun {
         let mut memo = tree
             .take_style_memo()
             .and_then(|b| b.downcast::<StyleMemo>().ok())
@@ -234,7 +266,11 @@ impl MemoRun {
         let layer_ranks = diting_css::rule_layer_ranks(rules);
         let registry = diting_css::props::registry_snapshot();
         let viewport = (viewport.0.to_bits(), viewport.1.to_bits());
-        let face = match memo.faces[slot].take() {
+        let mut run_gen = memo.run_gen.wrapping_add(1);
+        if run_gen == 0 {
+            run_gen = 1;
+        }
+        let face = match memo.face.take() {
             Some(f) if f.viewport == viewport && f.registry == registry => {
                 let same_rules = f.layer_ranks == layer_ranks
                     && f.rule_hashes.len() == rules.len()
@@ -258,27 +294,31 @@ impl MemoRun {
             },
         };
         let run = MemoRun {
-            slot,
             face,
             next_version: memo.next_version.max(1),
+            run_gen,
             hits: 0,
             misses: 0,
             pseudo_hits: 0,
             pseudo_misses: 0,
         };
+        memo.run_gen = run_gen;
         tree.set_style_memo(Box::new(memo));
         run
     }
 
     pub(crate) fn finish(mut self, tree: &DomTree) {
+        let run_gen = self.run_gen;
+        self.face.entries.retain(|_, e| e.last_seen == run_gen);
         self.face.entries.shrink_to_fit();
         let mut memo = tree
             .take_style_memo()
             .and_then(|b| b.downcast::<StyleMemo>().ok())
             .map(|b| *b)
             .unwrap_or_default();
-        memo.faces[self.slot] = Some(self.face);
+        memo.face = Some(self.face);
         memo.next_version = self.next_version;
+        memo.run_gen = run_gen;
         memo.last_stats = (self.hits, self.misses);
         memo.last_pseudo_stats = (self.pseudo_hits, self.pseudo_misses);
         tree.set_style_memo(Box::new(memo));
@@ -366,6 +406,7 @@ impl MemoRun {
                         matched: pack_matched(k.matched),
                         parent_version: k.parent_version.unwrap_or(UNTRACKED_PARENT),
                         root_fs: k.root_fs.to_bits(),
+                        last_seen: self.run_gen,
                         cacheable,
                         raw,
                         face: face_copy,
@@ -385,6 +426,7 @@ impl MemoRun {
         };
         if let Some(e) = self.face.entries.get_mut(&idx) {
             e.version = version;
+            e.last_seen = self.run_gen;
         }
         version
     }
@@ -398,7 +440,7 @@ impl MemoRun {
         kind: usize,
         matched: &[(usize, u32)],
         host_version: u64,
-    ) -> Option<ComputedStyle> {
+    ) -> Option<PseudoLookup> {
         let p = self
             .face
             .entries
@@ -407,30 +449,42 @@ impl MemoRun {
             .as_deref()?
             .get(kind)?
             .as_ref()?;
-        (p.host_version == host_version && matched_eq(&p.matched, matched)).then(|| p.style.clone())
+        if p.host_version != host_version || !matched_eq(&p.matched, matched) {
+            return None;
+        }
+        Some(match &p.value {
+            PseudoValue::NoContent => PseudoLookup::NoContent,
+            PseudoValue::Style(style) => PseudoLookup::Style(style.clone()),
+        })
     }
 
-    /// Store or invalidate one pseudo-element face. Uncacheable pseudos are
-    /// explicitly cleared so a previously cacheable shape cannot go stale.
+    /// Store or invalidate one pseudo-element face. `style = None` records a
+    /// zero-style `NoContent` sentinel when `cacheable` is true. Uncacheable
+    /// pseudos are explicitly cleared so a previously cacheable shape cannot go
+    /// stale.
     pub(crate) fn record_pseudo(
         &mut self,
         nid: NodeId,
         kind: usize,
         matched: &[(usize, u32)],
         host_version: u64,
-        style: &ComputedStyle,
+        style: Option<&ComputedStyle>,
         cacheable: bool,
     ) {
         let Some(entry) = self.face.entries.get_mut(&(nid.index() as u32)) else {
             return;
         };
         if cacheable {
+            let value = match style {
+                Some(s) => PseudoValue::Style(Box::new(s.clone())),
+                None => PseudoValue::NoContent,
+            };
             let pair = entry.pseudos.get_or_insert_with(Box::default);
             if let Some(slot) = pair.get_mut(kind) {
                 *slot = Some(PseudoEntry {
                     matched: pack_matched(matched),
                     host_version,
-                    style: style.clone(),
+                    value,
                 });
             }
         } else {
@@ -505,13 +559,18 @@ mod tests {
     fn entry_size_stays_compact() {
         let entry_sz = std::mem::size_of::<Entry>();
         let style_sz = std::mem::size_of::<ComputedStyle>();
+        let pseudo_entry_sz = std::mem::size_of::<PseudoEntry>();
         assert!(
-            entry_sz <= 2560,
+            entry_sz <= 1920,
             "Entry must stay compact (one inline ComputedStyle + boxed optional fields), got {entry_sz} B"
         );
         assert!(
             entry_sz <= style_sz + 160,
             "Entry ({entry_sz} B) must not embed extra inline ComputedStyle fields over ComputedStyle ({style_sz} B)"
+        );
+        assert!(
+            pseudo_entry_sz <= 40,
+            "PseudoEntry must stay compact (boxed ComputedStyle / NoContent sentinel), got {pseudo_entry_sz} B"
         );
     }
 
@@ -544,7 +603,7 @@ mod tests {
 
         let boxed = tree.take_style_memo().expect("style memo stored");
         let memo = boxed.downcast_ref::<StyleMemo>().expect("StyleMemo type");
-        let face = memo.faces[0].as_ref().expect("slot 0 populated");
+        let face = memo.face.as_ref().expect("active face populated");
         assert_eq!(
             face.entries.len(),
             elem_indices.len(),
@@ -658,7 +717,7 @@ mod tests {
 
         let boxed = tree.take_style_memo().expect("memo stored");
         let memo = boxed.downcast_ref::<StyleMemo>().expect("StyleMemo");
-        let face = memo.faces[0].as_ref().expect("slot 0");
+        let face = memo.face.as_ref().expect("active face");
         assert!(
             face.entries[&(plain.index() as u32)].pseudos.is_none(),
             "element without pseudos must not allocate pseudo box"
@@ -671,13 +730,177 @@ mod tests {
         tree.set_style_memo(boxed);
 
         // Clearing both pseudo slots as uncacheable frees the outer Box back to None.
-        let mut run = MemoRun::begin(&tree, 0, &rules, vp);
-        run.record_pseudo(deco, 0, &[], 0, &ComputedStyle::default(), false);
-        run.record_pseudo(deco, 1, &[], 0, &ComputedStyle::default(), false);
+        let mut run = MemoRun::begin(&tree, &rules, vp);
+        run.record_pseudo(deco, 0, &[], 0, None, false);
+        run.record_pseudo(deco, 1, &[], 0, None, false);
         assert!(
             run.face.entries[&(deco.index() as u32)].pseudos.is_none(),
             "clearing all pseudo slots must drop the boxed pair"
         );
         run.finish(&tree);
+    }
+
+    #[test]
+    fn reset_only_and_content_none_pseudos_elide_pseudo_pair_and_memo_style() {
+        let html = r#"<html><body>
+            <div id="a">plain</div>
+            <div id="b" class="none-pseudo">none</div>
+            <div id="c" class="real-pseudo">real</div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let a = tree.get_element_by_id("a").unwrap();
+        let b = tree.get_element_by_id("b").unwrap();
+        let c = tree.get_element_by_id("c").unwrap();
+        let vp = (800.0, 600.0);
+        let css = r#"
+            *, ::before, ::after { box-sizing: border-box; }
+            .none-pseudo::before { content: none; color: rgb(1, 2, 3); }
+            .real-pseudo::before { content: "hi"; }
+        "#;
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+
+        let s1 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(1));
+        assert!(
+            s1[&a].pseudos.is_none(),
+            "reset-only `*, ::before, ::after` must not attach PseudoPair"
+        );
+        assert!(
+            s1[&b].pseudos.is_none(),
+            "`content: none` must not attach PseudoPair"
+        );
+        let c_before = s1[&c]
+            .pseudos
+            .as_deref()
+            .and_then(|p| p.before.as_ref())
+            .expect("real content pseudo must still attach");
+        assert_eq!(c_before.content_resolved.as_deref(), Some("hi"));
+        assert_eq!(
+            c_before.box_sizing,
+            Some(diting_css::BoxSizing::BorderBox),
+            "content-generating pseudo must still inherit `*, ::before, ::after` reset rules"
+        );
+        // Only the 2 content-bearing rule elements (b::before, c::before) evaluated on pass 1.
+        assert_eq!(last_pseudo_stats(&tree), (0, 2));
+
+        // Pass 2: both `NoContent` sentinel (b) and real style (c) hit cleanly.
+        let s2 = compute_styles_timed(&tree, &rules, &kf, None, &[], vp, Some(1));
+        assert_eq!(last_pseudo_stats(&tree), (2, 0));
+        assert_eq!(s1[&a], s2[&a]);
+        assert_eq!(s1[&b], s2[&b]);
+        assert_eq!(s1[&c], s2[&c]);
+
+        // Verify memo storage: `a` has no pseudos box, `b` stores compact NoContent, `c` stores Style.
+        let boxed = tree.take_style_memo().expect("memo stored");
+        let memo = boxed.downcast_ref::<StyleMemo>().expect("StyleMemo");
+        let face = memo.face.as_ref().expect("active face");
+        assert!(face.entries[&(a.index() as u32)].pseudos.is_none());
+        assert!(matches!(
+            face.entries[&(b.index() as u32)]
+                .pseudos
+                .as_deref()
+                .and_then(|p| p[0].as_ref())
+                .map(|pe| &pe.value),
+            Some(PseudoValue::NoContent)
+        ));
+        assert!(matches!(
+            face.entries[&(c.index() as u32)]
+                .pseudos
+                .as_deref()
+                .and_then(|p| p[0].as_ref())
+                .map(|pe| &pe.value),
+            Some(PseudoValue::Style(_))
+        ));
+        tree.set_style_memo(boxed);
+    }
+
+    #[test]
+    fn removed_nodes_are_pruned_and_shadow_scoped_shares_single_face() {
+        let html = r#"<html><body>
+            <div id="keep">a</div>
+            <div id="drop">b</div>
+            <div id="host"><template shadowrootmode="open"><span class="in">s</span></template></div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let keep = tree.get_element_by_id("keep").unwrap();
+        let drop_id = tree.get_element_by_id("drop").unwrap();
+        let host = tree.get_element_by_id("host").unwrap();
+        let sr = tree.shadow_root(host).expect("shadow root");
+        let vp = (800.0, 600.0);
+        let (outer_rules, kf, _) = parse_stylesheet_full(
+            "*, ::before, ::after { box-sizing: border-box; } #keep { color: rgb(1, 2, 3); }",
+            vp,
+            CssMediaType::Screen,
+            &Default::default(),
+        );
+        let (shadow_rules, _, _) = parse_stylesheet_full(
+            ".in { color: rgb(9, 8, 7); } .in::before { content: \"S\"; }",
+            vp,
+            CssMediaType::Screen,
+            &Default::default(),
+        );
+
+        // Pass 1: plain document pass populates the single active face.
+        let _ = compute_styles_timed(&tree, &outer_rules, &kf, None, &[], vp, Some(1));
+        {
+            let boxed = tree.take_style_memo().expect("memo stored");
+            let memo = boxed.downcast_ref::<StyleMemo>().expect("StyleMemo");
+            assert!(memo
+                .face
+                .as_ref()
+                .unwrap()
+                .entries
+                .contains_key(&(drop_id.index() as u32)));
+            tree.set_style_memo(boxed);
+        }
+
+        // Remove `#drop`, then run shadow-scoped pass with combined rules:
+        // single face remaps surviving light entries, prunes `#drop`, and styles
+        // the shadow rule's `::before` accurately without allocating resets.
+        tree.remove(drop_id);
+        let mut all_rules = outer_rules.clone();
+        let start = all_rules.len();
+        all_rules.extend(shadow_rules);
+        let end = all_rules.len();
+        let ranges = [(start, end, vec![sr])];
+        let scoped = crate::compute_styles_shadow_scoped_cached(
+            &tree,
+            &all_rules,
+            &kf,
+            None,
+            &[],
+            &ranges,
+            None,
+            vp,
+            Some(1),
+        );
+        assert!(scoped[&keep].pseudos.is_none());
+        let inner_span = tree.children(sr)[0];
+        assert_eq!(
+            scoped[&inner_span].color,
+            Some(diting_css::Color(9, 8, 7, 255))
+        );
+        assert_eq!(
+            scoped[&inner_span]
+                .pseudos
+                .as_deref()
+                .and_then(|p| p.before.as_ref())
+                .and_then(|b| b.content_resolved.as_deref()),
+            Some("S")
+        );
+        let boxed = tree.take_style_memo().expect("memo stored");
+        let memo = boxed.downcast_ref::<StyleMemo>().expect("StyleMemo");
+        let face = memo.face.as_ref().expect("single active face");
+        assert!(
+            !face.entries.contains_key(&(drop_id.index() as u32)),
+            "removed element must be pruned from StyleMemo at finish"
+        );
+        assert!(face.entries.contains_key(&(keep.index() as u32)));
+        assert!(
+            std::mem::size_of::<StyleMemo>() <= 200,
+            "StyleMemo must hold only one active face slot, got {} B",
+            std::mem::size_of::<StyleMemo>()
+        );
+        tree.set_style_memo(boxed);
     }
 }

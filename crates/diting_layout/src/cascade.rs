@@ -297,6 +297,32 @@ impl RuleBuckets {
     }
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    needle.len() <= hb.len()
+        && hb
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// True when a rule's declaration block can set `content`, `counter-reset`, or
+/// `counter-increment`. Rules without any of those (e.g. `*, ::before, ::after
+/// { box-sizing: border-box }`) can never generate a pseudo box or mutate
+/// counter state on their own.
+fn rule_declares_content_or_counter(decls: &str) -> bool {
+    if !contains_ascii_ci(decls, b"content") && !contains_ascii_ci(decls, b"counter-") {
+        return false;
+    }
+    diting_css::split_declarations(decls)
+        .iter()
+        .any(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "content" | "counter-reset" | "counter-increment"
+            )
+        })
+}
+
 pub fn compute_styles(
     tree: &DomTree,
     rules: &[diting_css::ParsedRule],
@@ -352,7 +378,7 @@ fn compute_styles_impl(
     P_MISSES.with(|c| c.set(0));
     struct EnteredNode {
         cs: Box<diting_css::ComputedStyle>,
-        pseudo_pair: Box<diting_css::PseudoPair>,
+        before_pseudo: Option<Box<diting_css::ComputedStyle>>,
         my_version: Option<u64>,
         z: f32,
         child_root_fs: f32,
@@ -366,6 +392,7 @@ fn compute_styles_impl(
         rules: &[diting_css::ParsedRule],
         node_rules: &RuleBuckets,
         node_pseudo: &[RuleBuckets; 2],
+        pseudo_content_rule: &[bool],
         has_pseudo: bool,
         keyframes: &diting_css::KeyframesMap,
         css_time: Option<f64>,
@@ -492,13 +519,13 @@ fn compute_styles_impl(
         // counter mutations interleave with the subtree walk (css-content-3
         // box order), so one-shot resolution would close quotes opened
         // before the children ever ran.
-        let mut pseudo_pair = Box::new(diting_css::PseudoPair::default());
-        if has_pseudo {
+        let before_pseudo = if has_pseudo {
             let t_p = std::time::Instant::now();
-            pseudo_pair.before = pseudo_styles(
+            let before = pseudo_styles(
                 tree,
                 rules,
                 node_pseudo[0].get(nid.index()),
+                pseudo_content_rule,
                 nid,
                 &cs,
                 root_fs,
@@ -511,7 +538,10 @@ fn compute_styles_impl(
                 my_version.unwrap_or(style_memo::ROOT_PARENT),
             );
             T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
-        }
+            before
+        } else {
+            None
+        };
         let child_root_fs = if parent.is_none() {
             cs.font_size.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE)
         } else {
@@ -554,7 +584,7 @@ fn compute_styles_impl(
         T_CHILDREN.with(|c| c.set(c.get() + t_ch.elapsed().as_nanos() as u64));
         Some(EnteredNode {
             cs,
-            pseudo_pair,
+            before_pseudo,
             my_version,
             z,
             child_root_fs,
@@ -581,10 +611,11 @@ fn compute_styles_impl(
         tree: &DomTree,
         rules: &[diting_css::ParsedRule],
         node_pseudo: &[RuleBuckets; 2],
+        pseudo_content_rule: &[bool],
         has_pseudo: bool,
         nid: NodeId,
         mut cs: Box<diting_css::ComputedStyle>,
-        mut pseudo_pair: Box<diting_css::PseudoPair>,
+        before_pseudo: Option<Box<diting_css::ComputedStyle>>,
         my_version: Option<u64>,
         root_fs: f32,
         out: &mut HashMap<NodeId, diting_css::ComputedStyle>,
@@ -595,12 +626,13 @@ fn compute_styles_impl(
         z: f32,
         memo: &mut Option<style_memo::MemoRun>,
     ) {
-        if has_pseudo {
+        let after_pseudo = if has_pseudo {
             let t_p = std::time::Instant::now();
-            pseudo_pair.after = pseudo_styles(
+            let after = pseudo_styles(
                 tree,
                 rules,
                 node_pseudo[1].get(nid.index()),
+                pseudo_content_rule,
                 nid,
                 &cs,
                 root_fs,
@@ -613,9 +645,15 @@ fn compute_styles_impl(
                 my_version.unwrap_or(style_memo::ROOT_PARENT),
             );
             T_PSEUDO.with(|c| c.set(c.get() + t_p.elapsed().as_nanos() as u64));
-        }
-        if pseudo_pair.before.is_some() || pseudo_pair.after.is_some() {
-            cs.pseudos = Some(pseudo_pair);
+            after
+        } else {
+            None
+        };
+        if before_pseudo.is_some() || after_pseudo.is_some() {
+            cs.pseudos = Some(Box::new(diting_css::PseudoPair {
+                before: before_pseudo.map(|b| *b),
+                after: after_pseudo.map(|b| *b),
+            }));
         }
         pop_out_of_scope(counters, depth);
         // #120 zoom: scale geometry px into display coordinates now that the
@@ -648,6 +686,7 @@ fn compute_styles_impl(
         rules: &[diting_css::ParsedRule],
         node_rules: &RuleBuckets,
         node_pseudo: &[RuleBuckets; 2],
+        pseudo_content_rule: &[bool],
         has_pseudo: bool,
         keyframes: &diting_css::KeyframesMap,
         css_time: Option<f64>,
@@ -669,7 +708,7 @@ fn compute_styles_impl(
         }
         let Some(EnteredNode {
             cs,
-            pseudo_pair,
+            before_pseudo,
             my_version,
             z,
             child_root_fs,
@@ -679,6 +718,7 @@ fn compute_styles_impl(
             rules,
             node_rules,
             node_pseudo,
+            pseudo_content_rule,
             has_pseudo,
             keyframes,
             css_time,
@@ -708,6 +748,7 @@ fn compute_styles_impl(
                     rules,
                     node_rules,
                     node_pseudo,
+                    pseudo_content_rule,
                     has_pseudo,
                     keyframes,
                     css_time,
@@ -735,6 +776,7 @@ fn compute_styles_impl(
                     rules,
                     node_rules,
                     node_pseudo,
+                    pseudo_content_rule,
                     has_pseudo,
                     keyframes,
                     css_time,
@@ -756,10 +798,11 @@ fn compute_styles_impl(
             tree,
             rules,
             node_pseudo,
+            pseudo_content_rule,
             has_pseudo,
             nid,
             cs,
-            pseudo_pair,
+            before_pseudo,
             my_version,
             root_fs,
             out,
@@ -781,6 +824,7 @@ fn compute_styles_impl(
         tree: &DomTree,
         rules: &[diting_css::ParsedRule],
         bucket: &[(usize, u32)],
+        pseudo_content_rule: &[bool],
         nid: NodeId,
         host: &diting_css::ComputedStyle,
         root_fs: f32,
@@ -791,7 +835,7 @@ fn compute_styles_impl(
         kind: usize,
         memo: &mut Option<style_memo::MemoRun>,
         host_version: u64,
-    ) -> Option<diting_css::ComputedStyle> {
+    ) -> Option<Box<diting_css::ComputedStyle>> {
         if bucket.is_empty() {
             return None;
         }
@@ -817,6 +861,12 @@ fn compute_styles_impl(
                 &filtered_idx
             }
         };
+        // Even after @container gating, if no remaining matched rule declares
+        // `content` or counter modifiers, this pseudo cannot generate a box or
+        // touch counter state.
+        if !matched_idx.iter().any(|&(ri, _)| pseudo_content_rule[ri]) {
+            return None;
+        }
         // Reset-style sheets (`*, ::before, ::after`) and design-system
         // decorative pseudos (`content: ""` / literal strings / `attr(...)`)
         // neither read nor mutate tree-walk counter/quote state. Any host
@@ -830,7 +880,10 @@ fn compute_styles_impl(
                 m.pseudo_hits += 1;
             }
             P_HITS.with(|c| c.set(c.get() + 1));
-            return Some(cached);
+            return match cached {
+                style_memo::PseudoLookup::Style(style) => Some(style),
+                style_memo::PseudoLookup::NoContent => None,
+            };
         }
         if let Some(m) = memo.as_mut() {
             m.pseudo_misses += 1;
@@ -864,28 +917,42 @@ fn compute_styles_impl(
         // stays symbolic so the gCS face serves Chrome's functional
         // shape (#19).
         apply_counter_modifiers(counters, &p.counter_reset, &p.counter_increment, depth);
-        let quotes = p.quotes.clone();
-        if let Some(cv) = p.content.as_ref() {
-            let mut out = String::new();
-            resolve_content_into(cv, tree, nid, counters, quotes.as_deref(), &mut out);
-            p.content_resolved = Some(out);
-        }
-        // Clearfix box: display:table coerces to block — the generated
-        // box needs flow presence (it becomes a taffy child of the host),
-        // not the table walk.
-        if p.display == Some(diting_css::Display::Table) {
-            p.display = Some(diting_css::Display::Block);
-        }
         let cacheable = p
             .content
             .as_ref()
             .is_none_or(diting_css::ContentValue::is_walk_independent)
             && p.counter_reset.is_empty()
             && p.counter_increment.is_empty();
-        if let Some(m) = memo.as_mut() {
-            m.record_pseudo(nid, kind, matched_idx, host_version, &p, cacheable);
+        let Some(cv) = p.content.as_ref() else {
+            // `content: none` / `normal` (or unresolved var): no generated box.
+            // Store a compact `NoContent` sentinel in the memo instead of a
+            // full ComputedStyle and avoid attaching an empty `Box<PseudoPair>`.
+            if let Some(m) = memo.as_mut() {
+                m.record_pseudo(nid, kind, matched_idx, host_version, None, cacheable);
+            }
+            return None;
+        };
+        let quotes = p.quotes.clone();
+        let mut out = String::new();
+        resolve_content_into(
+            cv,
+            tree,
+            nid,
+            counters,
+            quotes.as_deref().map(Vec::as_slice),
+            &mut out,
+        );
+        p.content_resolved = Some(out.into_boxed_str());
+        // Clearfix box: display:table coerces to block — the generated
+        // box needs flow presence (it becomes a taffy child of the host),
+        // not the table walk.
+        if p.display == Some(diting_css::Display::Table) {
+            p.display = Some(diting_css::Display::Block);
         }
-        Some(p)
+        if let Some(m) = memo.as_mut() {
+            m.record_pseudo(nid, kind, matched_idx, host_version, Some(&p), cacheable);
+        }
+        Some(Box::new(p))
     }
     // One querySelectorAll per RULE over the whole document, sorted for the
     // binary search in visit. This replaces the per-element-per-rule full-doc
@@ -897,163 +964,207 @@ fn compute_styles_impl(
     // once for the binary searches in visit.
     let styles_trace = std::env::var("DITING_LAYOUT_TRACE").is_ok();
     let t_styles = std::time::Instant::now();
-    let rule_selectors: Vec<&str> = rules.iter().map(|r| r.selector.as_str()).collect();
-    // The document run probes document(+shadow) descendants; a within-run
-    // probes only the orphan root's subtree (rule_match_sets_within). A
-    // css-keyed run syncs the tree's persisted hit sets incrementally
-    // instead of re-matching the whole sheet (#111) — the gated and within
-    // faces pass None and leave the cache untouched (the gated pass matches
-    // an extended rule table; a within pass matches an orphan subtree).
-    // The incremental face hands out an Arc to the parked hit sets (the
-    // next sync reclaims them in place when this handle is dropped); the
-    // one-shot faces wrap their fresh sets to keep the arms one type.
-    let node_slots = tree.node_slot_count();
-    let mut normal_rows = Vec::new();
-    let mut pseudo_rows = [Vec::new(), Vec::new()];
-    let has_pseudo;
-    let matched_rule_sets_len: usize;
-    let t_match;
-    if shadow_ranges.is_empty() && (within_root.is_some() || tree.shadow_roots().is_empty()) {
-        let sets = match (within_root, css_key) {
-            (Some(root), _) => {
-                std::sync::Arc::new(tree.rule_match_sets_within(&rule_selectors, &[root]))
-            }
-            (None, Some(key)) => tree.rule_match_sets_incremental(&rule_selectors, key),
-            (None, None) => std::sync::Arc::new(tree.rule_match_sets(&rule_selectors)),
-        };
-        t_match = t_styles.elapsed();
-        matched_rule_sets_len = sets.hits.len();
-        for (ri, _) in rules.iter().enumerate() {
-            if let Some(hits) = sets.hits.get(&ri) {
-                for &(hi, spec) in hits {
-                    normal_rows.push((hi, ri, spec));
+    // Scope the match intermediates (`rule_selectors`, `normal_rows`,
+    // `pseudo_rows`, `outer_sets`, `shadow_sets`) so they drop before `visit`
+    // allocates `out` and updates `StyleMemo`.
+    let (node_rules, node_pseudo, pseudo_content_rule, has_pseudo, matched_rule_sets_len, t_match) = {
+        let rule_selectors: Vec<&str> = rules.iter().map(|r| r.selector.as_str()).collect();
+        // The document run probes document(+shadow) descendants; a within-run
+        // probes only the orphan root's subtree (rule_match_sets_within). A
+        // css-keyed run syncs the tree's persisted hit sets incrementally
+        // instead of re-matching the whole sheet (#111) — the gated and within
+        // faces pass None and leave the cache untouched (the gated pass matches
+        // an extended rule table; a within pass matches an orphan subtree).
+        // The incremental face hands out an Arc to the parked hit sets (the
+        // next sync reclaims them in place when this handle is dropped); the
+        // one-shot faces wrap their fresh sets to keep the arms one type.
+        let node_slots = tree.node_slot_count();
+        let mut normal_rows = Vec::new();
+        let mut pseudo_rows = [Vec::new(), Vec::new()];
+        let matched_rule_sets_len: usize;
+        let t_match;
+        if shadow_ranges.is_empty() && (within_root.is_some() || tree.shadow_roots().is_empty()) {
+            let sets = match (within_root, css_key) {
+                (Some(root), _) => {
+                    std::sync::Arc::new(tree.rule_match_sets_within(&rule_selectors, &[root]))
                 }
-            }
-            if let Some(slots) = sets.pseudo_hits.get(&ri) {
-                for (slot, hits) in slots.iter().enumerate() {
+                (None, Some(key)) => tree.rule_match_sets_incremental(&rule_selectors, key),
+                (None, None) => std::sync::Arc::new(tree.rule_match_sets(&rule_selectors)),
+            };
+            t_match = t_styles.elapsed();
+            matched_rule_sets_len = sets.hits.len();
+            for (ri, _) in rules.iter().enumerate() {
+                if let Some(hits) = sets.hits.get(&ri) {
                     for &(hi, spec) in hits {
-                        pseudo_rows[slot].push((hi, ri, spec));
+                        normal_rows.push((hi, ri, spec));
+                    }
+                }
+                if let Some(slots) = sets.pseudo_hits.get(&ri) {
+                    for (slot, hits) in slots.iter().enumerate() {
+                        for &(hi, spec) in hits {
+                            pseudo_rows[slot].push((hi, ri, spec));
+                        }
                     }
                 }
             }
-        }
-        has_pseudo = !sets.pseudo_hits.is_empty();
-    } else {
-        let mut is_shadow_rule = vec![false; rules.len()];
-        for &(start, end, _) in shadow_ranges {
-            for flag in is_shadow_rule
-                .iter_mut()
-                .take(end.min(rules.len()))
-                .skip(start)
-            {
-                *flag = true;
+        } else {
+            let mut is_shadow_rule = vec![false; rules.len()];
+            for &(start, end, _) in shadow_ranges {
+                for flag in is_shadow_rule
+                    .iter_mut()
+                    .take(end.min(rules.len()))
+                    .skip(start)
+                {
+                    *flag = true;
+                }
             }
-        }
-        let mut outer_indices = Vec::new();
-        let mut outer_selectors = Vec::new();
-        for (ri, &sel) in rule_selectors.iter().enumerate() {
-            if !is_shadow_rule[ri] {
-                outer_indices.push(ri);
-                outer_selectors.push(sel);
+            let mut outer_indices = Vec::new();
+            let mut outer_selectors = Vec::new();
+            for (ri, &sel) in rule_selectors.iter().enumerate() {
+                if !is_shadow_rule[ri] {
+                    outer_indices.push(ri);
+                    outer_selectors.push(sel);
+                }
             }
-        }
-        let outer_sets: std::sync::Arc<diting_dom::selector::RuleMatchSets> = match (gated, css_key)
-        {
-            (None, Some(key)) => {
-                tree.rule_match_sets_outer_document_incremental(&outer_selectors, key)
+            let outer_sets: std::sync::Arc<diting_dom::selector::RuleMatchSets> =
+                match (gated, css_key) {
+                    (None, Some(key)) => {
+                        tree.rule_match_sets_outer_document_incremental(&outer_selectors, key)
+                    }
+                    _ => std::sync::Arc::new(tree.rule_match_sets_outer_document(&outer_selectors)),
+                };
+            let mut shadow_sets: Vec<(usize, usize, diting_dom::selector::RuleMatchSets)> =
+                Vec::with_capacity(shadow_ranges.len());
+            for (start, end, roots) in shadow_ranges {
+                let s = (*start).min(rule_selectors.len());
+                let e = (*end).min(rule_selectors.len());
+                if s < e {
+                    let sets = tree.rule_match_sets_for_shadow_roots(roots, &rule_selectors[s..e]);
+                    shadow_sets.push((s, e, sets));
+                }
             }
-            _ => std::sync::Arc::new(tree.rule_match_sets_outer_document(&outer_selectors)),
-        };
-        let mut shadow_sets: Vec<(usize, usize, diting_dom::selector::RuleMatchSets)> =
-            Vec::with_capacity(shadow_ranges.len());
-        for (start, end, roots) in shadow_ranges {
-            let s = (*start).min(rule_selectors.len());
-            let e = (*end).min(rule_selectors.len());
-            if s < e {
-                let sets = tree.rule_match_sets_for_shadow_roots(roots, &rule_selectors[s..e]);
-                shadow_sets.push((s, e, sets));
-            }
-        }
-        t_match = t_styles.elapsed();
-        matched_rule_sets_len = outer_sets.hits.len()
-            + shadow_sets
-                .iter()
-                .map(|(_, _, s)| s.hits.len())
-                .sum::<usize>();
-        has_pseudo = !outer_sets.pseudo_hits.is_empty()
-            || shadow_sets
-                .iter()
-                .any(|(_, _, s)| !s.pseudo_hits.is_empty());
+            t_match = t_styles.elapsed();
+            matched_rule_sets_len = outer_sets.hits.len()
+                + shadow_sets
+                    .iter()
+                    .map(|(_, _, s)| s.hits.len())
+                    .sum::<usize>();
 
-        let mut rows_by_rule: Vec<Vec<(usize, u32)>> = vec![Vec::new(); rules.len()];
-        let mut pseudo_by_rule: Vec<[Vec<(usize, u32)>; 2]> =
-            vec![[Vec::new(), Vec::new()]; rules.len()];
-        for (local_i, &abs_ri) in outer_indices.iter().enumerate() {
-            if let Some(hits) = outer_sets.hits.get(&local_i) {
-                rows_by_rule[abs_ri].extend_from_slice(hits);
-            }
-            if let Some(slots) = outer_sets.pseudo_hits.get(&local_i) {
-                pseudo_by_rule[abs_ri][0].extend_from_slice(&slots[0]);
-                pseudo_by_rule[abs_ri][1].extend_from_slice(&slots[1]);
-            }
-        }
-        for (start, _end, sets) in shadow_sets {
-            for (local_i, hits) in sets.hits {
-                let abs_ri = start + local_i;
-                for (hi, spec) in hits {
-                    rows_by_rule[abs_ri]
-                        .push((hi, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+            // Push directly into flat `normal_rows` / `pseudo_rows` instead of
+            // allocating `3 * rules.len()` intermediate `Vec`s per pass, then
+            // sort in place by `(abs_ri, node_slot)` only when shadow rules exist
+            // (`outer_indices` alone is already strictly ascending by `abs_ri`).
+            for (local_i, &abs_ri) in outer_indices.iter().enumerate() {
+                if let Some(hits) = outer_sets.hits.get(&local_i) {
+                    for &(hi, spec) in hits {
+                        normal_rows.push((hi, abs_ri, spec));
+                    }
+                }
+                if let Some(slots) = outer_sets.pseudo_hits.get(&local_i) {
+                    for (slot, hits) in slots.iter().enumerate() {
+                        for &(hi, spec) in hits {
+                            pseudo_rows[slot].push((hi, abs_ri, spec));
+                        }
+                    }
                 }
             }
-            for (local_i, [b_hits, a_hits]) in sets.pseudo_hits {
-                let abs_ri = start + local_i;
-                for (hi, spec) in b_hits {
-                    pseudo_by_rule[abs_ri][0]
-                        .push((hi, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+            let has_shadow_rules = !shadow_sets.is_empty();
+            for (start, _end, sets) in shadow_sets {
+                for (local_i, hits) in sets.hits {
+                    let abs_ri = start + local_i;
+                    for (hi, spec) in hits {
+                        normal_rows.push((
+                            hi,
+                            abs_ri,
+                            spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT,
+                        ));
+                    }
                 }
-                for (hi, spec) in a_hits {
-                    pseudo_by_rule[abs_ri][1]
-                        .push((hi, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+                for (local_i, [b_hits, a_hits]) in sets.pseudo_hits {
+                    let abs_ri = start + local_i;
+                    for (hi, spec) in b_hits {
+                        pseudo_rows[0].push((
+                            hi,
+                            abs_ri,
+                            spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT,
+                        ));
+                    }
+                    for (hi, spec) in a_hits {
+                        pseudo_rows[1].push((
+                            hi,
+                            abs_ri,
+                            spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT,
+                        ));
+                    }
                 }
             }
-        }
-        for (ri, hits) in rows_by_rule.into_iter().enumerate() {
-            for (hi, spec) in hits {
-                normal_rows.push((hi, ri, spec));
+            if has_shadow_rules {
+                normal_rows.sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
+                pseudo_rows[0].sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
+                pseudo_rows[1].sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
             }
         }
-        for (ri, [b_hits, a_hits]) in pseudo_by_rule.into_iter().enumerate() {
-            for (hi, spec) in b_hits {
-                pseudo_rows[0].push((hi, ri, spec));
+        // Elide pseudo rows for elements whose matched pseudo rules declare
+        // neither `content` nor counter modifiers (e.g. `*, ::before, ::after
+        // { box-sizing: border-box }`). Elements that DO match at least one
+        // content/counter pseudo rule retain ALL their matched pseudo rules
+        // (including resets) so their cascaded pseudo style stays bit-identical.
+        let mut pseudo_content_rule = Vec::new();
+        if !pseudo_rows[0].is_empty() || !pseudo_rows[1].is_empty() {
+            let mut checked = vec![0u8; rules.len()];
+            let mut elem_has_content = [vec![false; node_slots], vec![false; node_slots]];
+            for slot in 0..2 {
+                for &(hi, ri, _) in &pseudo_rows[slot] {
+                    let has = match checked[ri] {
+                        0 => {
+                            let h = rule_declares_content_or_counter(&rules[ri].declarations);
+                            checked[ri] = if h { 2 } else { 1 };
+                            h
+                        }
+                        s => s == 2,
+                    };
+                    if has {
+                        elem_has_content[slot][hi] = true;
+                    }
+                }
+                pseudo_rows[slot].retain(|&(hi, _, _)| elem_has_content[slot][hi]);
             }
-            for (hi, spec) in a_hits {
-                pseudo_rows[1].push((hi, ri, spec));
+            if !pseudo_rows[0].is_empty() || !pseudo_rows[1].is_empty() {
+                pseudo_content_rule = checked.into_iter().map(|s| s == 2).collect();
             }
         }
-    }
-    let node_rules = RuleBuckets::build(node_slots, &normal_rows);
-    let node_pseudo = [
-        RuleBuckets::build(node_slots, &pseudo_rows[0]),
-        RuleBuckets::build(node_slots, &pseudo_rows[1]),
-    ];
+        let has_pseudo = !pseudo_rows[0].is_empty() || !pseudo_rows[1].is_empty();
+        let node_rules = RuleBuckets::build(node_slots, &normal_rows);
+        let node_pseudo = [
+            RuleBuckets::build(node_slots, &pseudo_rows[0]),
+            RuleBuckets::build(node_slots, &pseudo_rows[1]),
+        ];
+        (
+            node_rules,
+            node_pseudo,
+            pseudo_content_rule,
+            has_pseudo,
+            matched_rule_sets_len,
+            t_match,
+        )
+    };
     let t_buckets = t_styles.elapsed();
 
     // The memo rides the document faces only: a within-run styles an orphan
     // subtree against a default root, and the plain uncached face
     // (screenshot paths, css_key None) is one-shot. DITING_STYLE_MEMO=0
     // turns it off for A/B triage.
-    let memo_slot = match (
+    let use_memo = match (
         within_root,
         !shadow_ranges.is_empty() || gated.is_some(),
         css_key,
     ) {
-        (Some(_), _, _) => None,
-        (None, true, _) => Some(1),
-        (None, false, Some(_)) => Some(0),
-        (None, false, None) => None,
-    }
-    .filter(|_| std::env::var("DITING_STYLE_MEMO").as_deref() != Ok("0"));
-    let mut memo = memo_slot.map(|slot| style_memo::MemoRun::begin(tree, slot, rules, viewport));
+        (Some(_), _, _) => false,
+        (None, true, _) => true,
+        (None, false, Some(_)) => true,
+        (None, false, None) => false,
+    } && std::env::var("DITING_STYLE_MEMO").as_deref() != Ok("0");
+    let mut memo = use_memo.then(|| style_memo::MemoRun::begin(tree, rules, viewport));
     let mut out = HashMap::new();
     let mut counters = CounterState::default();
     match within_root {
@@ -1064,6 +1175,7 @@ fn compute_styles_impl(
                     rules,
                     &node_rules,
                     &node_pseudo,
+                    &pseudo_content_rule,
                     has_pseudo,
                     keyframes,
                     css_time,
@@ -1086,6 +1198,7 @@ fn compute_styles_impl(
                         rules,
                         &node_rules,
                         &node_pseudo,
+                        &pseudo_content_rule,
                         has_pseudo,
                         keyframes,
                         css_time,
@@ -1111,6 +1224,7 @@ fn compute_styles_impl(
                     rules,
                     &node_rules,
                     &node_pseudo,
+                    &pseudo_content_rule,
                     has_pseudo,
                     keyframes,
                     css_time,

@@ -409,13 +409,15 @@ fn walk(
                 .and_then(|v| geom::parse_svg_len_pct(&v, pct_diag))
         })
         .or(ctx.stroke_w);
-    let dash = cs.and_then(|s| s.svg_dasharray.clone()).or_else(|| {
-        tree.with_node(id, |n| {
-            n.get_attribute("stroke-dasharray").map(str::to_string)
-        })
-        .flatten()
-        .and_then(|v| geom::parse_svg_dasharray_pct(&v, pct_diag))
-    });
+    let dash = cs
+        .and_then(|s| s.svg_dasharray.as_deref().cloned())
+        .or_else(|| {
+            tree.with_node(id, |n| {
+                n.get_attribute("stroke-dasharray").map(str::to_string)
+            })
+            .flatten()
+            .and_then(|v| geom::parse_svg_dasharray_pct(&v, pct_diag))
+        });
     let dash_offset = cs.and_then(|s| s.svg_dashoffset).or_else(|| {
         tree.with_node(id, |n| {
             n.get_attribute("stroke-dashoffset").map(str::to_string)

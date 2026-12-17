@@ -23,7 +23,7 @@ use super::rule_compile::{
     compile_rule, compile_rule_for_probe, selector_crosses_shadow, selector_has_part, CompiledRule,
     RuleKey,
 };
-use super::rule_deps::{RuleDepTables, RuleDeps};
+use super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
 use super::{DitingSelector, DomElement};
 use crate::tree::{DomTree, NodeId};
 
@@ -89,6 +89,22 @@ fn compact_buckets(map: &mut HashMap<String, Vec<u32>>) {
         v.shrink_to_fit();
     }
     map.shrink_to_fit();
+}
+
+fn compact_hit_maps(
+    hits: &mut HashMap<usize, Vec<(usize, u32)>>,
+    pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
+) {
+    for v in hits.values_mut() {
+        v.shrink_to_fit();
+    }
+    hits.shrink_to_fit();
+    for slots in pseudo_hits.values_mut() {
+        for v in slots.iter_mut() {
+            v.shrink_to_fit();
+        }
+    }
+    pseudo_hits.shrink_to_fit();
 }
 
 impl DomTree {
@@ -181,27 +197,18 @@ impl DomTree {
     /// fingerprints — and a changed rule list re-parses only unseen selectors.
     pub(super) fn compile_rule_index(&self, rule_selectors: &[&str]) -> RuleIndex {
         let mut rules = Vec::with_capacity(rule_selectors.len());
-        let mut deps_list = Vec::with_capacity(rule_selectors.len());
-        for s in rule_selectors {
+        let mut dep_builder = RuleDepTablesBuilder::default();
+        for (ri, s) in rule_selectors.iter().enumerate() {
             let (rule, deps) =
                 if let Some(rewritten) = super::selector_pseudo::rewrite_host_has_selector(s) {
                     compile_rule(&rewritten)
                 } else {
                     compile_rule(s)
                 };
+            dep_builder.push(ri, deps, rule.dep_flags);
             rules.push(rule);
-            deps_list.push(deps);
         }
-        self.assemble_rule_index(rules, deps_list)
-    }
-
-    /// Build the full persisted [`RuleIndex`] (buckets, ancestor hashes, and
-    /// invalidation dep tables). Consumes `deps_list` so the bulky per-rule
-    /// `RuleDeps` buffers are dropped immediately after building `RuleDepTables`.
-    fn assemble_rule_index(&self, rules: Vec<CompiledRule>, deps_list: Vec<RuleDeps>) -> RuleIndex {
-        debug_assert_eq!(rules.len(), deps_list.len());
-        let deps = RuleDepTables::from_deps(deps_list, rules.iter().map(|r| r.dep_flags));
-        self.assemble_index_core(rules, deps)
+        self.assemble_index_core(rules, dep_builder.finish())
     }
 
     /// Build a lightweight probe-only [`RuleIndex`] (buckets, ancestor hashes,
@@ -608,6 +615,7 @@ impl DomTree {
                     &mut hits,
                     &mut pseudo_hits,
                 );
+                compact_hit_maps(&mut hits, &mut pseudo_hits);
                 let sets = Arc::new(RuleMatchSets {
                     hits,
                     specificity: index.specificity.clone(),
@@ -650,6 +658,7 @@ impl DomTree {
                 &mut hits,
                 &mut pseudo_hits,
             );
+            compact_hit_maps(&mut hits, &mut pseudo_hits);
             let sets = Arc::new(RuleMatchSets {
                 hits,
                 specificity: cache.index.specificity.clone(),
@@ -772,6 +781,7 @@ impl DomTree {
             ),
         ] {
             for k in keys {
+                let k = k.as_str();
                 if let Some(rules) = desc.get(k) {
                     for &r in rules.iter() {
                         let r = r as usize;
@@ -1252,17 +1262,17 @@ impl DomTree {
         }
         let new_hashes = selector_hashes_box(rule_selectors);
         // Equal selector hash, equal compiled selector: only unseen texts
-        // re-parse; carried rules derive transient RuleDeps directly from
-        // their already-parsed SelectorLists.
+        // re-parse; carried rules stream transient RuleDeps directly into
+        // RuleDepTablesBuilder without buffering Vec<RuleDeps>.
         let mut compiled: Vec<CompiledRule> = Vec::with_capacity(rule_selectors.len());
-        let mut deps_list: Vec<RuleDeps> = Vec::with_capacity(rule_selectors.len());
-        for (sel, h) in rule_selectors.iter().zip(new_hashes.iter()) {
+        let mut dep_builder = RuleDepTablesBuilder::default();
+        for (ri, (sel, h)) in rule_selectors.iter().zip(new_hashes.iter()).enumerate() {
             match old_pos.get(h) {
                 Some(&i) => {
                     let rule = old.index.rules[i].clone();
                     let deps = rule.extract_deps();
+                    dep_builder.push(ri, deps, rule.dep_flags);
                     compiled.push(rule);
-                    deps_list.push(deps);
                 }
                 None => {
                     let (rule, deps) = if let Some(rewritten) =
@@ -1272,12 +1282,12 @@ impl DomTree {
                     } else {
                         compile_rule(sel)
                     };
+                    dep_builder.push(ri, deps, rule.dep_flags);
                     compiled.push(rule);
-                    deps_list.push(deps);
                 }
             }
         }
-        let index = self.assemble_rule_index(compiled, deps_list);
+        let index = self.assemble_index_core(compiled, dep_builder.finish());
         let mut hits = HashMap::new();
         let mut pseudo_hits = HashMap::new();
         let mut fresh: Vec<usize> = Vec::new();

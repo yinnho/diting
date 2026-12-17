@@ -81,31 +81,31 @@ impl RuleDepFlags {
     }
 }
 
-/// Frozen rule-scoped invalidation tables built once during
-/// `assemble_rule_index` from transient per-rule [`RuleDeps`] and stored on
+/// Frozen rule-scoped invalidation tables built by streaming transient per-rule
+/// [`RuleDeps`] through [`RuleDepTablesBuilder`] and stored on
 /// [`super::match_index::RuleIndex`]. One-shot / sub-index builds leave this
 /// [`Default`] (all maps/slices empty).
 #[derive(Default)]
 pub(super) struct RuleDepTables {
-    pub(super) dep_class: HashMap<String, Box<[u32]>>,
-    pub(super) dep_id: HashMap<String, Box<[u32]>>,
-    pub(super) dep_attr: HashMap<String, Box<[u32]>>,
-    pub(super) dep_class_desc: HashMap<String, Box<[u32]>>,
-    pub(super) dep_id_desc: HashMap<String, Box<[u32]>>,
-    pub(super) dep_attr_desc: HashMap<String, Box<[u32]>>,
-    pub(super) dep_class_sib: HashMap<String, Box<[u32]>>,
-    pub(super) dep_id_sib: HashMap<String, Box<[u32]>>,
-    pub(super) dep_attr_sib: HashMap<String, Box<[u32]>>,
+    pub(super) dep_class: HashMap<Box<str>, Box<[u32]>>,
+    pub(super) dep_id: HashMap<Box<str>, Box<[u32]>>,
+    pub(super) dep_attr: HashMap<Box<str>, Box<[u32]>>,
+    pub(super) dep_class_desc: HashMap<Box<str>, Box<[u32]>>,
+    pub(super) dep_id_desc: HashMap<Box<str>, Box<[u32]>>,
+    pub(super) dep_attr_desc: HashMap<Box<str>, Box<[u32]>>,
+    pub(super) dep_class_sib: HashMap<Box<str>, Box<[u32]>>,
+    pub(super) dep_id_sib: HashMap<Box<str>, Box<[u32]>>,
+    pub(super) dep_attr_sib: HashMap<Box<str>, Box<[u32]>>,
     pub(super) struct_rules: Box<[u32]>,
     pub(super) state_rules: Box<[u32]>,
     pub(super) wild_rules: Box<[u32]>,
     pub(super) zone_unsafe_rules: Box<[u32]>,
 }
 
-fn freeze_dep_map(src: HashMap<String, Vec<u32>>) -> HashMap<String, Box<[u32]>> {
+fn freeze_dep_map(src: HashMap<String, Vec<u32>>) -> HashMap<Box<str>, Box<[u32]>> {
     let mut out = HashMap::with_capacity(src.len());
     for (k, v) in src {
-        out.insert(k, v.into_boxed_slice());
+        out.insert(k.into_boxed_str(), v.into_boxed_slice());
     }
     out.shrink_to_fit();
     out
@@ -125,64 +125,67 @@ fn insert_dep_keys(table: &mut HashMap<String, Vec<u32>>, keys: Vec<String>, ri_
     }
 }
 
-impl RuleDepTables {
-    pub(super) fn from_deps(
-        deps_list: Vec<RuleDeps>,
-        flags: impl Iterator<Item = RuleDepFlags>,
-    ) -> Self {
-        let mut dep_class: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_id: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_attr: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_class_desc: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_id_desc: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_attr_desc: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_class_sib: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_id_sib: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut dep_attr_sib: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut struct_rules: Vec<u32> = Vec::new();
-        let mut state_rules: Vec<u32> = Vec::new();
-        let mut wild_rules: Vec<u32> = Vec::new();
-        let mut zone_unsafe_rules: Vec<u32> = Vec::new();
+/// Streaming accumulator that folds one rule's transient [`RuleDeps`] at a time
+/// directly into the 9 dependency maps and 4 flag lists, avoiding a full
+/// `Vec<RuleDeps>` peak buffer across large stylesheets.
+#[derive(Default)]
+pub(super) struct RuleDepTablesBuilder {
+    dep_class: HashMap<String, Vec<u32>>,
+    dep_id: HashMap<String, Vec<u32>>,
+    dep_attr: HashMap<String, Vec<u32>>,
+    dep_class_desc: HashMap<String, Vec<u32>>,
+    dep_id_desc: HashMap<String, Vec<u32>>,
+    dep_attr_desc: HashMap<String, Vec<u32>>,
+    dep_class_sib: HashMap<String, Vec<u32>>,
+    dep_id_sib: HashMap<String, Vec<u32>>,
+    dep_attr_sib: HashMap<String, Vec<u32>>,
+    struct_rules: Vec<u32>,
+    state_rules: Vec<u32>,
+    wild_rules: Vec<u32>,
+    zone_unsafe_rules: Vec<u32>,
+}
 
-        for (ri, (d, f)) in deps_list.into_iter().zip(flags).enumerate() {
-            let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
-            insert_dep_keys(&mut dep_class, d.classes, ri_u32);
-            insert_dep_keys(&mut dep_id, d.ids, ri_u32);
-            insert_dep_keys(&mut dep_attr, d.attrs, ri_u32);
-            insert_dep_keys(&mut dep_class_desc, d.classes_desc, ri_u32);
-            insert_dep_keys(&mut dep_id_desc, d.ids_desc, ri_u32);
-            insert_dep_keys(&mut dep_attr_desc, d.attrs_desc, ri_u32);
-            insert_dep_keys(&mut dep_class_sib, d.classes_sib, ri_u32);
-            insert_dep_keys(&mut dep_id_sib, d.ids_sib, ri_u32);
-            insert_dep_keys(&mut dep_attr_sib, d.attrs_sib, ri_u32);
-            if f.structural() {
-                struct_rules.push(ri_u32);
-            }
-            if f.state() {
-                state_rules.push(ri_u32);
-            }
-            if f.wild() {
-                wild_rules.push(ri_u32);
-            }
-            if f.zone_unsafe() {
-                zone_unsafe_rules.push(ri_u32);
-            }
+impl RuleDepTablesBuilder {
+    pub(super) fn push(&mut self, ri: usize, d: RuleDeps, f: RuleDepFlags) {
+        let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
+        insert_dep_keys(&mut self.dep_class, d.classes, ri_u32);
+        insert_dep_keys(&mut self.dep_id, d.ids, ri_u32);
+        insert_dep_keys(&mut self.dep_attr, d.attrs, ri_u32);
+        insert_dep_keys(&mut self.dep_class_desc, d.classes_desc, ri_u32);
+        insert_dep_keys(&mut self.dep_id_desc, d.ids_desc, ri_u32);
+        insert_dep_keys(&mut self.dep_attr_desc, d.attrs_desc, ri_u32);
+        insert_dep_keys(&mut self.dep_class_sib, d.classes_sib, ri_u32);
+        insert_dep_keys(&mut self.dep_id_sib, d.ids_sib, ri_u32);
+        insert_dep_keys(&mut self.dep_attr_sib, d.attrs_sib, ri_u32);
+        if f.structural() {
+            self.struct_rules.push(ri_u32);
         }
+        if f.state() {
+            self.state_rules.push(ri_u32);
+        }
+        if f.wild() {
+            self.wild_rules.push(ri_u32);
+        }
+        if f.zone_unsafe() {
+            self.zone_unsafe_rules.push(ri_u32);
+        }
+    }
 
-        Self {
-            dep_class: freeze_dep_map(dep_class),
-            dep_id: freeze_dep_map(dep_id),
-            dep_attr: freeze_dep_map(dep_attr),
-            dep_class_desc: freeze_dep_map(dep_class_desc),
-            dep_id_desc: freeze_dep_map(dep_id_desc),
-            dep_attr_desc: freeze_dep_map(dep_attr_desc),
-            dep_class_sib: freeze_dep_map(dep_class_sib),
-            dep_id_sib: freeze_dep_map(dep_id_sib),
-            dep_attr_sib: freeze_dep_map(dep_attr_sib),
-            struct_rules: struct_rules.into_boxed_slice(),
-            state_rules: state_rules.into_boxed_slice(),
-            wild_rules: wild_rules.into_boxed_slice(),
-            zone_unsafe_rules: zone_unsafe_rules.into_boxed_slice(),
+    pub(super) fn finish(self) -> RuleDepTables {
+        RuleDepTables {
+            dep_class: freeze_dep_map(self.dep_class),
+            dep_id: freeze_dep_map(self.dep_id),
+            dep_attr: freeze_dep_map(self.dep_attr),
+            dep_class_desc: freeze_dep_map(self.dep_class_desc),
+            dep_id_desc: freeze_dep_map(self.dep_id_desc),
+            dep_attr_desc: freeze_dep_map(self.dep_attr_desc),
+            dep_class_sib: freeze_dep_map(self.dep_class_sib),
+            dep_id_sib: freeze_dep_map(self.dep_id_sib),
+            dep_attr_sib: freeze_dep_map(self.dep_attr_sib),
+            struct_rules: self.struct_rules.into_boxed_slice(),
+            state_rules: self.state_rules.into_boxed_slice(),
+            wild_rules: self.wild_rules.into_boxed_slice(),
+            zone_unsafe_rules: self.zone_unsafe_rules.into_boxed_slice(),
         }
     }
 }

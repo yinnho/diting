@@ -289,7 +289,7 @@ pub fn cascade_element(
         .with_node(node_id, |n| {
             n.get_attribute("lang")
                 .or_else(|| n.get_attribute("xml:lang"))
-                .map(str::to_string)
+                .map(std::sync::Arc::<str>::from)
         })
         .flatten()
     {
@@ -712,7 +712,7 @@ pub fn cascade_element(
             })
             .collect();
         if !with_var.is_empty() {
-            style.raw_custom_with_var = Some(with_var);
+            style.raw_custom_with_var = Some(Box::new(with_var));
         }
     }
     style

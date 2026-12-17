@@ -503,7 +503,7 @@ pub(crate) fn apply_paint_text(
                 }
             }
             if !list.is_empty() {
-                style.svg_dasharray = Some(list);
+                style.svg_dasharray = Some(Box::new(list));
                 true
             } else {
                 false
@@ -595,7 +595,7 @@ pub(crate) fn apply_font_image(
             if !valid_image_list(v) {
                 return Some(false);
             }
-            style.background_image = Some(v.to_string());
+            style.background_image = Some(v.into());
             true
         }
         // Same raw passthrough as background-image; the CSSOM arm runs the
@@ -613,7 +613,7 @@ pub(crate) fn apply_font_image(
                 || lower.contains("cross-fade(")
                 || lower.contains("element(")
             {
-                style.mask_image = Some(v.to_string());
+                style.mask_image = Some(v.into());
                 true
             } else {
                 false
@@ -646,7 +646,7 @@ pub(crate) fn apply_font_image(
                 style.clip = None;
                 true
             } else if lower.starts_with("rect(") && lower.ends_with(')') {
-                style.clip = Some(v.to_string());
+                style.clip = Some(v.into());
                 true
             } else {
                 false
@@ -678,7 +678,7 @@ pub(crate) fn apply_font_image(
                 }
             }
             if !layers.is_empty() {
-                style.mask_image = Some(layers.join(", "));
+                style.mask_image = Some(layers.join(", ").into_boxed_str());
             }
             applied
         }
@@ -719,7 +719,7 @@ pub(crate) fn apply_font_image(
                 } else if t.to_ascii_lowercase().contains("gradient(")
                     || t.to_ascii_lowercase().starts_with("url(")
                 {
-                    style.background_image = Some(t.to_string());
+                    style.background_image = Some(t.into());
                     applied = true;
                 } else if t.eq_ignore_ascii_case("none") {
                     // Recognized layer values this slice doesn't model.

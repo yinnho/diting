@@ -25,9 +25,12 @@ struct ParsedGridShorthand {
     auto_cols: Option<String>,
 }
 
+// Cold grid-track slot is `Option<Box<Vec<_>>>` (8 B inline vs 24 B `Vec`)
+// to keep `ComputedStyle` compact on non-grid elements.
+#[allow(clippy::box_collection)]
 fn set_grid_tracks(
     v: &str,
-    tracks: &mut Option<Vec<GridTrack>>,
+    tracks: &mut Option<Box<Vec<GridTrack>>>,
     specified: &mut Option<String>,
     fonts: &FontCtx,
 ) -> bool {
@@ -38,7 +41,7 @@ fn set_grid_tracks(
     }
     match (parse_grid_tracks(v, fonts), specified_track_list(v, fonts)) {
         (Some(parsed), Some(css)) => {
-            *tracks = Some(parsed);
+            *tracks = Some(Box::new(parsed));
             *specified = Some(css);
             true
         }
@@ -225,9 +228,9 @@ fn parse_grid_shorthand(v: &str, fonts: &FontCtx) -> Option<ParsedGridShorthand>
 }
 
 fn assign_grid_areas(style: &mut ComputedStyle, t: GridAreasTemplate, reset_auto: bool) {
-    style.grid_template_rows = Some(t.rows);
-    style.grid_template_columns = t.cols;
-    style.grid_template_areas = Some(t.areas);
+    style.grid_template_rows = Some(Box::new(t.rows));
+    style.grid_template_columns = t.cols.map(Box::new);
+    style.grid_template_areas = Some(Box::new(t.areas));
     style.grid_rows_specified = Some(t.rows_css);
     style.grid_cols_specified = t.cols_css;
     style.grid_areas_specified = Some(t.areas_css);
@@ -619,7 +622,7 @@ pub(crate) fn apply_flex_grid(
                 match parse_grid_template_areas(v) {
                     Some(areas) => {
                         style.grid_areas_specified = Some(grid_areas_css(&areas));
-                        style.grid_template_areas = Some(areas);
+                        style.grid_template_areas = Some(Box::new(areas));
                         true
                     }
                     None => false,
@@ -641,8 +644,8 @@ pub(crate) fn apply_flex_grid(
             } else {
                 match parse_grid_shorthand(v, fonts) {
                     Some(g) => {
-                        style.grid_template_rows = g.rows;
-                        style.grid_template_columns = g.cols;
+                        style.grid_template_rows = g.rows.map(Box::new);
+                        style.grid_template_columns = g.cols.map(Box::new);
                         style.grid_template_areas = None;
                         style.grid_rows_specified = g.rows_css;
                         style.grid_cols_specified = g.cols_css;
@@ -683,8 +686,8 @@ pub(crate) fn apply_flex_grid(
                 // the whole declaration.
                 match (parse_track_side(rows, fonts), parse_track_side(cols, fonts)) {
                     (Some((rows, rows_css)), Some((cols, cols_css))) => {
-                        style.grid_template_rows = rows;
-                        style.grid_template_columns = cols;
+                        style.grid_template_rows = rows.map(Box::new);
+                        style.grid_template_columns = cols.map(Box::new);
                         style.grid_rows_specified = rows_css;
                         style.grid_cols_specified = cols_css;
                         style.grid_template_areas = None;
@@ -708,7 +711,7 @@ pub(crate) fn apply_flex_grid(
         // `row-start / column-start / row-end / column-end`.
         "grid-area" => match parse_grid_area(v) {
             Some(g) => {
-                style.grid_area = g.area_name;
+                style.grid_area = g.area_name.map(String::into_boxed_str);
                 style.grid_row_start = g.row_start;
                 style.grid_row_end = g.row_end;
                 style.grid_column_start = g.column_start;
