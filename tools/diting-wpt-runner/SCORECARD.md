@@ -1,4 +1,4 @@
-# Diting `v0.16.0-dev` (Phase 11) — Official Upstream WPT Tier-A 47-Suite Scorecard
+# Diting `v0.16.0` (Phase 11) — Official Upstream WPT Tier-A 47-Suite Scorecard
 
 > **Measured Commit**: `5c113cca` (full 47-suite unadjusted run, verified 2026-12-17; 6 remaining cross-track regressions fixed & verified 6/6 PASS solo in `34410c5b`)  
 > **Upstream WPT Checkout**: unmodified `web-platform-tests/wpt @ 006e026e82`, executed via [`tools/diting-wpt-runner`](README.md) (`--upstream-wpt`, official Python `wptserve` + HTTP/2, `--jobs 8 --recycle-every 80`, single unadjusted run in 34m00s)  

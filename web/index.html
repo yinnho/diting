@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Diting v0.15.0 — Information Engine for AI Agents. One Rust Binary, Built-In V8, No Chromium.</title>
-<meta name="description" content="Diting is an open-source information engine built for AI agents: fetch live pages as markdown, run JS with multi-Isolate preemptible Workers, take CPU screenshots, search 21 engines, replay 0-token flows, and expose native WebMCP + CDP — one Rust binary with built-in V8, zero Chromium.">
-<meta name="keywords" content="information engine for AI agents, agent browser, headless web engine, HTTP API, CDP, Playwright, WebMCP, MCP, web scraping, markdown extraction, screenshot without Chromium, stealth TLS fingerprint, Rust V8, WPT">
-<meta property="og:title" content="Diting v0.15.0 — Information Engine for AI Agents">
-<meta property="og:description" content="One Rust binary, built-in V8, zero Chromium. 72.38% across 47 upstream WPT Tier-A suites (97.77% subtests), 23.38 MB cold RSS, native WebMCP (-86.8% tokens), and 65 rounds of security hardening.">
+<title>Diting v0.16.0 — Self-Hosted Firecrawl &amp; Playwright Alternative in One Rust + V8 Binary (Zero Chromium)</title>
+<meta name="description" content="Diting is an open-source information engine built for AI agents: 81.20% upstream WPT Tier-A (WebCryptoAPI 100%), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in MCP stdio, native WebMCP, CDP/Playwright, and 21-engine search — one Rust + V8 binary, zero Chromium.">
+<meta name="keywords" content="firecrawl alternative, playwright alternative, information engine for AI agents, agent browser, headless web engine, HTTP API, CDP, WebMCP, MCP server, html to markdown, web scraping, screenshot without Chromium, stealth TLS fingerprint, Rust V8, WPT">
+<meta property="og:title" content="Diting v0.16.0 — Self-Hosted Firecrawl &amp; Playwright Alternative for AI Agents">
+<meta property="og:description" content="One Rust + V8 binary, zero Chromium. 81.20% across 47 upstream WPT Tier-A suites (98.91% subtests, WebCryptoAPI 100%), Firecrawl v1/v2 API, 15-tool built-in MCP stdio, native WebMCP, and ~25 MB cold RSS.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://diting.aginx.net/en.html">
 <link rel="canonical" href="https://diting.aginx.net/en.html">
@@ -25,7 +25,7 @@
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Diting",
-  "softwareVersion": "0.15.0",
+  "softwareVersion": "0.16.0",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "macOS, Linux, Windows",
   "description": "Open-source information engine built for AI agents: live page extraction, V8 execution with multi-Isolate preemptible Workers, CPU screenshots, 21-engine meta-search, 0-token flows, native WebMCP, and HTTP + CDP protocol faces in one Rust binary with zero Chromium.",
@@ -232,39 +232,39 @@ footer a { color: var(--accent); }
 
 <header class="hero">
   <div class="container">
-    <span class="badge">v0.15.0 Released · Information Engine for AI Agents · No Chromium</span>
+    <span class="badge">v0.16.0 Released · 81.20% WPT Tier-A · Firecrawl v1/v2 · 15-Tool MCP · Zero Chromium</span>
     <h1>The Information Engine for Agents.<br><span class="accent">See, read, find, act, remember.</span></h1>
-    <p class="sub">One local Rust binary with built-in V8, multi-Isolate preemptible Workers, CPU rendering, 21-engine meta-search, native WebMCP, and dual HTTP + CDP faces — zero Chromium, zero Docker.</p>
+    <p class="sub">One local Rust + V8 binary with drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in <code>diting mcp</code>, multi-Isolate Workers, 21-engine meta-search, native WebMCP, and CDP/Playwright — zero Chromium, zero Docker.</p>
     <p class="tagline">Engine-first, local/self-hosted, Apache-2.0 open source.</p>
 
     <div class="install-box">
-      <div class="install-label">Install locally on macOS, Linux, or Windows — plain HTTP &amp; CDP on :8089</div>
+      <div class="install-label">Install locally on macOS, Linux, or Windows — HTTP, CDP, Firecrawl v1/v2 &amp; built-in MCP stdio</div>
       <div class="install-cmd">
         <code id="install-cmd">brew install yinnho/tap/diting &amp;&amp; DITING_BIND=127.0.0.1:8089 diting</code>
         <button class="copy-btn" onclick="copyInstall()" id="copy-btn">Copy</button>
       </div>
-      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms) · <a href="https://github.com/yinnho/diting/releases/tag/v0.15.0">v0.15.0 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a> · <a href="#quickstart">HTTP &amp; Playwright quick start</a></div>
+      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms) · <code>diting mcp</code> (15 tools, zero Node.js) · <a href="https://github.com/yinnho/diting/releases/tag/v0.16.0">v0.16.0 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a></div>
     </div>
 
     <div class="stats">
-      <div><b>72.38%</b> 47-suite upstream WPT (97.77% subtests)</div>
-      <div><b>23.38 MB</b> cold RSS (0 idle CPU)</div>
+      <div><b>81.20%</b> 47-suite upstream WPT (98.91% subtests)</div>
+      <div><b>100%</b> WebCryptoAPI (338/338 cases)</div>
       <div><b>-92.0%</b> agent context tokens</div>
-      <div><b>0</b> Chromium dependencies</div>
+      <div><b>~25 MB</b> cold RSS · 0 Chromium</div>
     </div>
   </div>
 </header>
 
 <section id="benchmarks">
   <div class="container">
-    <h2 class="section-title">Verified v0.15.0 Benchmarks — Reproducible Locally</h2>
+    <h2 class="section-title">Verified v0.16.0 Benchmarks — Reproducible Locally</h2>
     <p class="section-desc">Every figure below comes from real single-run measurements on our Apache-2.0 engine binary with in-repo runners and explicit scope disclosures.</p>
 
     <div class="bench-grid">
       <div class="bench-card">
         <div class="k">Upstream WPT Tier-A (47 Suites)</div>
-        <div class="v">7,359 / 10,167</div>
-        <p><strong>72.38%</strong> cases (+2,897 vs. baseline) &amp; <strong>97.77%</strong> subtests (1,429,688 / 1,462,366) on unmodified WPT <code>@ 006e026e82</code>. 5 suites at 100%, 19 suites &gt;= 80%.</p>
+        <div class="v">8,256 / 10,167</div>
+        <p><strong>81.20%</strong> cases (<strong>+897</strong> vs. v0.15.0, +3,794 vs. baseline) &amp; <strong>98.91%</strong> subtests (1,449,414 / 1,465,330) on unmodified WPT <code>@ 006e026e82</code>. <strong>6 suites at 100%</strong> (incl. WebCryptoAPI 338/338), 28 suites &gt;= 80%.</p>
       </div>
       <div class="bench-card">
         <div class="k">Upstream WPT 18-Suite Core</div>
@@ -274,30 +274,30 @@ footer a { color: var(--accent); }
       <div class="bench-card">
         <div class="k">Agent 4-Metric E2E &amp; WebMCP</div>
         <div class="v green">-92.0% Tokens</div>
-        <p>10/10 completion, 88.9 ms p50 (1.95x faster), 1,517 vs. 18,907 tokens. Native WebMCP cuts GPU procurement from 14 trips / 3 shots / 3,551 tok to 3 trips / 0 shots / 470 tok (-86.8%).</p>
+        <p>10/10 completion, 88.9 ms p50 (1.95x faster), 1,517 vs. 18,907 tokens. Citation Markdown folds inline URLs into <code>[text][1]</code>; native WebMCP cuts GPU procurement by -86.8% tokens.</p>
       </div>
       <div class="bench-card">
-        <div class="k">CDP, WebMCP &amp; Extraction</div>
-        <div class="v">62 / 62 CDP</div>
-        <p>100% runnable CDP smoke groups (0 panics), WebMCP 71/71 at 60s (69/71 at 15s), Playwright <code>new_context()</code> verified, WebMainBench merged in <code>#78</code> (p50 12.3 ms/page).</p>
+        <div class="k">Firecrawl v1/v2, MCP &amp; CDP</div>
+        <div class="v">15 MCP Tools</div>
+        <p>Built-in <code>diting mcp</code> stdio (zero Node.js), Firecrawl <code>/v1/scrape</code>, <code>/v1/search</code>, <code>/v1/map</code> (+ <code>/v2/*</code>), 62/62 runnable CDP smoke groups, Playwright <code>new_context()</code> verified.</p>
       </div>
     </div>
 
     <div class="chart-grid">
       <div style="border-radius:12px; overflow:hidden; border:1px solid var(--border); background:#0b111b;">
-        <video src="/videos/v0150-agent-race.mp4" poster="/videos/v0150-agent-race-poster.png" controls autoplay muted loop playsinline style="width:100%; display:block;"></video>
+        <video src="/videos/v0160-release-demo.mp4" poster="/videos/v0160-release-demo-poster.png" controls autoplay muted loop playsinline style="width:100%; display:block;"></video>
       </div>
       <div class="chart-frame">
-        <img src="/charts/fig4-wpt-tier-a-evolution-en.png" alt="Diting v0.15.0 official upstream WPT Tier-A 47-suite progress from 43.97% to 72.38% (7,359 / 10,167 cases, 97.77% subtests)">
+        <img src="/charts/fig4-wpt-tier-a-evolution-en.png" alt="Diting v0.16.0 official upstream WPT Tier-A 47-suite progress from 43.97% to 81.20% (8,256 / 10,167 cases, 98.91% subtests, WebCryptoAPI 100%)">
       </div>
       <div class="chart-frame">
-        <img src="/charts/fig5-v0150-agent-overview-en.png" alt="Diting v0.15.0 AI Agent 4-Metric E2E and Native WebMCP efficiency comparison: -92.0% tokens across 10 tasks, -86.8% tokens with WebMCP, 23.38 MB cold RSS, 65 security hardening rounds">
+        <img src="/charts/fig5-v0150-agent-overview-en.png" alt="Diting AI Agent 4-Metric E2E and Native WebMCP efficiency comparison: -92.0% tokens across 10 tasks, -86.8% tokens with WebMCP, 23.38 MB cold RSS, 65 security hardening rounds">
       </div>
     </div>
 
     <div class="cta-row">
       <a class="cta-btn" href="/wpt.html">Explore Full 47-Suite WPT Scorecard →</a>
-      <a class="cta-btn secondary" href="https://github.com/yinnho/diting/releases/tag/v0.15.0">Read v0.15.0 Release Notes</a>
+      <a class="cta-btn secondary" href="https://github.com/yinnho/diting/releases/tag/v0.16.0">Read v0.16.0 Release Notes</a>
     </div>
 
     <p class="perf-note">Methodology note: The 47 Tier-A suites (10,167 executable testharness cases) are a curated core web-platform subset, not the full multi-ten-thousand-file upstream WPT repo. Speed vs. headless Chrome (5.4x on slow network to 7.6x on good network) and Lexbench 0.4.2 (1,926 / 1,928 = 99.90%, single run k=1 vs. official k=3 table) are self-tests, not third-party rankings.</p>
@@ -384,20 +384,20 @@ footer a { color: var(--accent); }
 
 <section id="wedge" class="pain">
   <div class="container">
-    <h2 class="section-title">Architecture Highlights in v0.15.0</h2>
+    <h2 class="section-title">Architecture Highlights in v0.16.0</h2>
     <p class="section-desc">Built like a real web engine where correctness matters, without dragging in a 400 MB desktop browser runtime.</p>
     <div class="wb-grid">
       <div class="wb-card">
-        <h3>🧵 Multi-Isolate Preemptible Workers</h3>
-        <p>Every <code>new Worker(...)</code> lazily spawns a dedicated OS thread with a snapshot-restored <code>v8::Isolate</code> (zero threads on non-Worker pages: <strong>23.38 MB</strong> cold RSS). Preemptive <code>terminate()</code> interrupts infinite loops in <strong>&lt;= 5 ms</strong> with atomic queue drop and zero-copy <code>ArrayBuffer</code> transfer.</p>
+        <h3>🔥 Drop-in Firecrawl v1/v2 &amp; Citation Markdown</h3>
+        <p>Built-in <code>/v1/scrape</code>, <code>/v1/search</code>, <code>/v1/map</code> (plus <code>/v2/*</code> aliases) backed by V8 and 21 native search engines. <code>/fetch</code> adds <code>format: "citations"</code> (<code>[text][1]</code> ref-links), heading-aware RAG <code>chunks</code>, structured HTML <code>tables</code> JSON, and <code>exclude_selectors</code>.</p>
       </div>
       <div class="wb-card">
-        <h3>🤖 Native WebMCP by Default</h3>
-        <p>Full imperative <code>document.modelContext</code>, zero-JS declarative HTML form tools (<code>&lt;form toolname=...&gt;</code>, <code>SubmitEvent.respondWith()</code>), CDP <code>WebMCP</code> domain (<strong>71/71 at 60s</strong>), and a zero-dependency standard MCP JSON-RPC 2.0 stdio bridge.</p>
+        <h3>🤖 Built-in 15-Tool MCP Stdio &amp; Native WebMCP</h3>
+        <p>Run <code>diting mcp</code> for a zero-Node.js JSON-RPC 2.0 MCP server (15 tools incl. <code>diting_map</code>, <code>diting_fetch</code>, <code>diting_search</code>), plus native <code>document.modelContext</code>, zero-JS HTML <code>&lt;form toolname=...&gt;</code>, and CDP <code>WebMCP</code> domain (<strong>71/71 at 60s</strong>).</p>
       </div>
       <div class="wb-card">
-        <h3>🔌 Dual Faces &amp; Local Plugins</h3>
-        <p>Call plain REST over <code>:8089</code> from any language, attach Playwright/Puppeteer over CDP on the same port, or add private local routes / search providers out-of-process via <code>~/.diting/plugins/</code> while keeping the core binary 100% self-contained.</p>
+        <h3>🔐 81.20% WPT Tier-A &amp; 100% WebCryptoAPI</h3>
+        <p>Pure-Rust SHA-3/SHAKE/KMAC, ChaCha20-Poly1305, AES-OCB, Argon2, ML-KEM &amp; ML-DSA (<strong>338/338 = 100%</strong>), RFC 8441 HTTP/2 WebSockets, WICG Observable, CSP3/SRI/Trusted Types, and multi-Isolate preemptible Web Workers (&lt;= 5 ms terminate).</p>
       </div>
     </div>
     <div class="perf-row">
@@ -449,18 +449,18 @@ curl -sS http://<span class="k">127.0.0.1:8089/health</span></pre>
     </div>
 
     <div class="step">
-      <div class="h"><span class="num">2</span> Use plain HTTP, 0-token flows, or the WebMCP stdio bridge</div>
-      <pre><span class="c"># Fetch a live page as clean Markdown</span>
-curl -sS -X POST http://<span class="k">127.0.0.1:8089/fetch</span> -d '{"url":"https://example.com"}' | jq -r .content
+      <div class="h"><span class="num">2</span> Use plain HTTP, Firecrawl v1/v2, or built-in 15-tool MCP stdio</div>
+      <pre><span class="c"># Citation-mode Markdown + heading-aware RAG chunks + JSON tables</span>
+curl -sS -X POST http://<span class="k">127.0.0.1:8089/fetch</span> -d '{"url":"https://example.com","format":"citations","chunks":true,"tables":true}'
+
+<span class="c"># Drop-in Firecrawl v1/v2 API (change only BASE_URL in Firecrawl SDK)</span>
+curl -sS -X POST http://<span class="k">127.0.0.1:8089/v1/map</span> -d '{"url":"https://diting.aginx.net","limit":20}'
 
 <span class="c"># 21-engine concurrent meta-search</span>
 curl -sS -X POST http://<span class="k">127.0.0.1:8089/search</span> -d '{"q":"rust web engine","max_results":5}'
 
-<span class="c"># Replay a saved multi-step workflow with 0 model tokens</span>
-curl -sS -X POST http://<span class="k">127.0.0.1:8089/flow/run</span> -d '{"steps":[{"op":"goto","url":"https://example.com"},{"op":"extract"}]}'
-
-<span class="c"># Bridge page WebMCP tools to Claude Code / Cursor / Codex over MCP stdio</span>
-node examples/webmcp-demo/mcp_server.mjs</pre>
+<span class="c"># Built-in 15-tool MCP JSON-RPC 2.0 stdio server for Claude Code / Cursor / Codex (zero Node.js)</span>
+diting mcp</pre>
     </div>
 
     <div class="step">
@@ -479,7 +479,7 @@ console.log(await page.title());</pre>
   <div class="container">
     <div class="brand"><span class="dot"></span>Diting</div>
     <p>Local-first, single-binary information engine for AI agents.</p>
-    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="/wpt.html">WPT Scorecard</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.15.0">v0.15.0 Release</a> · <a href="https://x.com/aginxbrowser">X</a> · <a href="/blog/en.html">Blog</a> · <a href="/">中文首页</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a></p>
+    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="/wpt.html">WPT Scorecard</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.16.0">v0.16.0 Release</a> · <a href="https://x.com/aginxbrowser">X</a> · <a href="/blog/en.html">Blog</a> · <a href="/">中文首页</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a></p>
     <p style="margin-top:18px; font-size:13px; color:#5b6f85;">© 2026 OpenCarrier · Apache-2.0 Open Source</p>
   </div>
 </footer>
@@ -506,22 +506,24 @@ function copyInstall() {
   const tools = [
     {
       name: 'get_diting_summary',
-      description: 'Return Diting v0.15.0 verified benchmarks (47-suite upstream WPT Tier-A 72.38%, -92.0% agent context tokens, native WebMCP -86.8%, 23.38 MB cold RSS) and links.',
+      description: 'Return Diting v0.16.0 verified benchmarks (47-suite upstream WPT Tier-A 81.20%, WebCryptoAPI 100%, Firecrawl v1/v2, 15-tool MCP stdio, -92.0% agent context tokens, 23.38 MB cold RSS) and links.',
       inputSchema: { type: 'object', properties: {} },
       execute: async () => ({
-        version: 'v0.15.0',
+        version: 'v0.16.0',
         license: 'Apache-2.0',
         repo: 'https://github.com/yinnho/diting',
         scorecard: 'https://diting.aginx.net/wpt.html',
-        wpt_tier_a_47: '7359/10167 (72.38%), subtests 1429688/1462366 (97.77%)',
+        wpt_tier_a_47: '8256/10167 (81.20%), subtests 1449414/1465330 (98.91%), WebCryptoAPI 338/338 (100.0%)',
         agent_e2e_tokens: '1517 vs 18907 (-92.0%)',
         webmcp_demo_tokens: '470 vs 3551 (-86.8%)',
+        firecrawl_compat: '/v1/scrape, /v1/search, /v1/map, /v2/*',
+        mcp_stdio: 'diting mcp (15 tools, zero Node.js)',
         cold_rss_mb: 23.38,
       }),
     },
     {
       name: 'get_diting_install_command',
-      description: 'Return verified Diting v0.15.0 installation commands and GitHub Release binary URLs for macOS, Linux, or Windows.',
+      description: 'Return verified Diting v0.16.0 installation commands and GitHub Release binary URLs for macOS, Linux, or Windows.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -539,12 +541,13 @@ function copyInstall() {
         };
         const t = targets[plat] || targets['macos-arm64'];
         return {
-          version: 'v0.15.0',
+          version: 'v0.16.0',
           platform: plat,
           homebrew: plat.startsWith('windows') ? null : 'brew install yinnho/tap/diting',
           installer: 'curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh',
           start: 'DITING_BIND=127.0.0.1:8089 diting',
-          archive_url: `https://github.com/yinnho/diting/releases/download/v0.15.0/diting-0.15.0-${t}.tar.gz`,
+          mcp_stdio: 'diting mcp',
+          archive_url: `https://github.com/yinnho/diting/releases/download/v0.16.0/diting-0.16.0-${t}.tar.gz`,
         };
       },
     },
