@@ -720,6 +720,16 @@ pub(crate) fn reset_track_exprs() {
     TRACK_EXPRS.with(|slot| slot.borrow_mut().clear());
 }
 
+/// Clear and release backing capacity of thread-local grid track expressions
+/// before OS memory reclamation runs.
+pub(crate) fn clear_thread_caches() {
+    TRACK_EXPRS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.clear();
+        slot.shrink_to_fit();
+    });
+}
+
 fn register_track_expr(expr: TrackExpr) -> *const () {
     TRACK_EXPRS.with(|slot| {
         let mut slot = slot.borrow_mut();

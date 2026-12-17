@@ -638,11 +638,13 @@ async fn main() -> anyhow::Result<()> {
         loop {
             tick.tick().await;
             let _ = tokio::task::spawn_blocking(server::persist_shared_cookies).await;
-            session::SESSIONS.lock().await.evict_expired();
+            session::SessionManager::evict_expired_global().await;
         }
     });
 
     plugin_mgr.start_eager().await;
+    // Reclaim one-shot startup/router/plugin-init allocations before idling.
+    release_mem::release_to_os();
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

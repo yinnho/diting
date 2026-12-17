@@ -415,7 +415,7 @@ impl SessionManager {
             .filter(|&n| n > 0)
             .unwrap_or(64);
         if self.sessions.len() >= max_sessions {
-            self.evict_expired();
+            let _ = self.evict_expired_with_waits();
             while self.sessions.len() >= max_sessions {
                 let Some((victim, victim_persistent)) = self
                     .sessions
@@ -758,19 +758,34 @@ impl SessionManager {
         zombie
     }
 
-    pub(super) fn close_inner(&mut self, session_id: &str, drop_snapshot: bool) {
+    fn close_inner_with_wait(
+        &mut self,
+        session_id: &str,
+        drop_snapshot: bool,
+    ) -> Option<oneshot::Receiver<()>> {
         pause_eval::terminate_execution(session_id);
         pause_eval::clear_pause_handle(session_id);
         pause_eval::clear_isolate_handle(session_id);
         pause_eval::clear_session_worker_handles(session_id);
         self.dormant.remove(session_id);
-        if let Some(session) = self.sessions.remove(session_id) {
-            let (tx, _rx) = oneshot::channel();
-            let _ = session.cmd_tx.send(SessionCommand::Close { reply: tx });
-        }
+        let wait = if let Some(session) = self.sessions.remove(session_id) {
+            let (tx, rx) = oneshot::channel();
+            session
+                .cmd_tx
+                .send(SessionCommand::Close { reply: tx })
+                .ok()
+                .map(|()| rx)
+        } else {
+            None
+        };
         if drop_snapshot {
             self.snapshots.delete(session_id);
         }
+        wait
+    }
+
+    pub(super) fn close_inner(&mut self, session_id: &str, drop_snapshot: bool) {
+        let _ = self.close_inner_with_wait(session_id, drop_snapshot);
     }
 
     /// The locked half of close-and-wait: remove the session and queue its
@@ -813,20 +828,23 @@ impl SessionManager {
         self.begin_close(session_id).finish().await
     }
 
-    /// Evict expired sessions. Persistent sessions keep their snapshot: the
-    /// eviction is invisible to the agent, the next command revives the id.
-    /// A non-persistent session's snapshot (#88 restart bridge) goes with
-    /// it — no zombie revival of an expired session. Opportunistically ages
-    /// out snapshots nobody revived.
-    pub fn evict_expired(&mut self) {
+    /// Reap expired/dead sessions, returning `(became_idle, close_waits)` where
+    /// `became_idle` is true when active sessions transitioned from non-empty
+    /// to zero and `close_waits` are the `Close` acknowledgment channels of the
+    /// evicted workers.
+    fn evict_expired_with_waits(&mut self) -> (bool, Vec<oneshot::Receiver<()>>) {
+        let had_live = !self.sessions.is_empty();
         let expired: Vec<(String, bool)> = self
             .sessions
             .iter()
             .filter(|(_, s)| s.is_expired() || s.cmd_tx.is_closed())
             .map(|(id, s)| (id.clone(), s.persistent))
             .collect();
+        let mut waits = Vec::with_capacity(expired.len());
         for (id, persistent) in expired {
-            self.close_inner(&id, !persistent);
+            if let Some(rx) = self.close_inner_with_wait(&id, !persistent) {
+                waits.push(rx);
+            }
         }
         // Dormant shells idle out with the same policy as live ones — a
         // persistent shell keeps its snapshot (revive-on-touch), a
@@ -841,6 +859,50 @@ impl SessionManager {
             self.close_inner(&id, !persistent);
         }
         self.snapshots.purge(SNAPSHOT_MAX_AGE_SECS);
+        (had_live && self.sessions.is_empty(), waits)
+    }
+
+    /// Evict expired sessions. Persistent sessions keep their snapshot: the
+    /// eviction is invisible to the agent, the next command revives the id.
+    /// A non-persistent session's snapshot (#88 restart bridge) goes with
+    /// it — no zombie revival of an expired session. Opportunistically ages
+    /// out snapshots nobody revived. When active sessions transition from
+    /// non-empty to zero, flushes idle global caches and releases freed pages.
+    pub fn evict_expired(&mut self) {
+        let (became_idle, _waits) = self.evict_expired_with_waits();
+        if became_idle {
+            diting::flush_idle_global_caches();
+            crate::store::shrink_memory();
+            crate::release_mem::release_to_os();
+        }
+    }
+
+    /// Periodic background reaper for the global [`SESSIONS`] manager: evicts
+    /// expired/dead sessions under the manager lock and, if active sessions
+    /// transitioned from non-empty to zero, waits (bounded, lock-free) for the
+    /// evicted workers to finish tearing down their isolates before flushing
+    /// idle global caches and releasing pages to the OS.
+    pub async fn evict_expired_global() {
+        let (became_idle, waits) = {
+            let mut mgr = SESSIONS.lock().await;
+            mgr.evict_expired_with_waits()
+        };
+        if !became_idle {
+            return;
+        }
+        if !waits.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(waits))
+                .await;
+        }
+        let still_empty = {
+            let mgr = SESSIONS.lock().await;
+            mgr.sessions.is_empty()
+        };
+        if still_empty {
+            diting::flush_idle_global_caches();
+            crate::store::shrink_memory();
+            crate::release_mem::release_to_os();
+        }
     }
 
     /// Live + dormant session listing, most recently active first. A live
@@ -888,5 +950,70 @@ impl SessionManager {
     /// must not include idle-but-not-yet-evicted sessions).
     pub fn session_count(&self) -> usize {
         self.sessions.len()
+    }
+}
+
+#[cfg(test)]
+mod evict_idle_tests {
+    use super::*;
+
+    fn stub_session(expired: bool) -> (BrowserSession, mpsc::UnboundedReceiver<SessionCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let last_active = if expired {
+            Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now)
+        } else {
+            Instant::now()
+        };
+        let session = BrowserSession {
+            cmd_tx,
+            last_active,
+            timeout: Duration::from_secs(10),
+            keepalive: false,
+            use_proxy: false,
+            persistent: false,
+            account: None,
+            nav_frame: std::sync::Arc::new(NavFrameShared::default()),
+            thread: std::thread::current().id(),
+        };
+        (session, cmd_rx)
+    }
+
+    #[test]
+    fn evict_expired_with_waits_reports_idle_transition_only_when_draining_to_zero() {
+        let mut mgr = SessionManager::new();
+
+        // Empty -> empty must not trigger an idle transition.
+        let (became_idle, waits) = mgr.evict_expired_with_waits();
+        assert!(!became_idle);
+        assert!(waits.is_empty());
+
+        // 2 -> 1 (one expired, one fresh): not idle yet.
+        let (s1, mut rx1) = stub_session(true);
+        let (s2, mut rx2) = stub_session(false);
+        mgr.sessions.insert("s_exp".to_string(), s1);
+        mgr.sessions.insert("s_live".to_string(), s2);
+
+        let (became_idle, waits) = mgr.evict_expired_with_waits();
+        assert!(!became_idle);
+        assert_eq!(waits.len(), 1);
+        assert_eq!(mgr.session_count(), 1);
+        assert!(matches!(rx1.try_recv(), Ok(SessionCommand::Close { .. })));
+
+        // Expire the remaining live session -> 1 -> 0 triggers became_idle.
+        mgr.sessions.get_mut("s_live").unwrap().last_active = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or_else(Instant::now);
+        let (became_idle, waits) = mgr.evict_expired_with_waits();
+        assert!(became_idle);
+        assert_eq!(waits.len(), 1);
+        assert_eq!(mgr.session_count(), 0);
+        assert!(matches!(rx2.try_recv(), Ok(SessionCommand::Close { .. })));
+
+        // Already empty -> false again.
+        let (became_idle, waits) = mgr.evict_expired_with_waits();
+        assert!(!became_idle);
+        assert!(waits.is_empty());
     }
 }

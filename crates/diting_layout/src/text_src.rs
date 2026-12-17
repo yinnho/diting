@@ -36,6 +36,24 @@ pub(crate) fn reset() {
     BUILDING.with(|b| b.borrow_mut().clear());
 }
 
+/// Drop and release capacity of all thread-local text-source tracking buffers
+/// on the calling thread before OS memory reclamation runs.
+pub(crate) fn clear_thread_caches() {
+    PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        p.clear();
+        p.shrink_to_fit();
+    });
+    FRAMES.with(|f| f.set(0));
+    CUR.with(|c| c.set(None));
+    BUILDING.with(|b| {
+        let mut b = b.borrow_mut();
+        b.clear();
+        b.shrink_to_fit();
+    });
+    ACTIVE.with(|a| *a.borrow_mut() = None);
+}
+
 /// The solve finished: hand its map to the geometry.
 pub(crate) fn take() -> SrcMap {
     Rc::new(BUILDING.with(|b| std::mem::take(&mut *b.borrow_mut())))
@@ -190,5 +208,32 @@ pub(crate) fn trim_run_edge_whitespace(
         if let Some(n) = leaves.pop() {
             let _ = taffy_tree.remove(n);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_thread_caches_empties_and_shrinks_buffers() {
+        let f = new_frame();
+        note_seg(f, NodeId(1));
+        BUILDING.with(|b| {
+            b.borrow_mut().insert(
+                diting_taffy::tree::NodeId::from(1u64),
+                Rc::from([(NodeId(1), 0, 4)]),
+            );
+        });
+        assert!(PENDING.with(|p| !p.borrow().is_empty()));
+        assert!(BUILDING.with(|b| !b.borrow().is_empty()));
+
+        clear_thread_caches();
+
+        assert!(PENDING.with(|p| p.borrow().is_empty() && p.borrow().capacity() == 0));
+        assert!(BUILDING.with(|b| b.borrow().is_empty() && b.borrow().capacity() == 0));
+        assert!(ACTIVE.with(|a| a.borrow().is_none()));
+        assert_eq!(FRAMES.with(Cell::get), 0);
+        assert_eq!(CUR.with(Cell::get), None);
     }
 }

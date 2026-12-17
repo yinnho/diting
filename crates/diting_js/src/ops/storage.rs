@@ -386,8 +386,47 @@ impl OriginStorageCache {
         });
     }
 
-    fn shrink_to_fit(&mut self) {
-        self.buckets.shrink_to_fit();
+    fn compact_repack(&mut self) {
+        if self.buckets.is_empty() {
+            if self.buckets.capacity() > 0 {
+                self.buckets = HashMap::new();
+            }
+            self.total_bytes = 0;
+            return;
+        }
+        let non_empty = self
+            .buckets
+            .values()
+            .filter(|b| !b.entries.is_empty())
+            .count();
+        if non_empty == 0 {
+            self.buckets = HashMap::new();
+            self.total_bytes = 0;
+            return;
+        }
+        let mut fresh = HashMap::with_capacity(non_empty);
+        let mut total = 0usize;
+        for (origin, bucket) in self.buckets.drain() {
+            if bucket.entries.is_empty() {
+                continue;
+            }
+            let mut entries = HashMap::with_capacity(bucket.entries.len());
+            for (k, v) in bucket.entries {
+                entries.insert(String::from(k.as_str()), String::from(v.as_str()));
+            }
+            let bytes = bucket_bytes(&entries);
+            total = total.saturating_add(bytes);
+            fresh.insert(
+                String::from(origin.as_str()),
+                StorageBucket {
+                    entries,
+                    bytes,
+                    last_used: bucket.last_used,
+                },
+            );
+        }
+        self.buckets = fresh;
+        self.total_bytes = total;
     }
 
     #[cfg(test)]
@@ -1018,12 +1057,37 @@ fn flush_local_storage_with_io_lock(
 /// processes do not retain megabytes of idle origin JSON in RAM. Subsequent
 /// sessions reload lazily from disk on first access.
 ///
-/// Under `DITING_EPHEMERAL=1` (in-memory only, no disk backing), entries are
-/// preserved so cross-session ephemeral storage is not lost. Partitioned
+/// Under `DITING_EPHEMERAL=1` (in-memory only, no disk backing), non-empty
+/// entries are preserved so cross-session ephemeral storage is not lost, but
+/// empty buckets are dropped and surviving keys/values are compacted/repacked
+/// onto the calling thread's allocator heap so closed worker threads do not
+/// leave abandoned allocator pages pinned behind storage maps. Partitioned
 /// (`{part}::{origin}`) entries and origins marked dirty concurrently (or
-/// whose disk write failed) are also preserved.
+/// whose disk write failed) are also preserved and compacted.
 pub(crate) fn flush_and_evict_idle_storage() {
     if diting_env::env_knobs::ephemeral() {
+        LOCAL_STORAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .compact_repack();
+        {
+            let mut loaded = LOCAL_STORAGE_LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            loaded.clear();
+            loaded.shrink_to_fit();
+        }
+        IDB_STORAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .compact_repack();
+        {
+            let mut loaded = IDB_STORAGE_LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            loaded.clear();
+            loaded.shrink_to_fit();
+        }
         return;
     }
     let io_guard = STORAGE_FLUSH_IO
@@ -1042,7 +1106,7 @@ pub(crate) fn flush_and_evict_idle_storage() {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         map.retain_keys(|k| k.contains("::") || dirty.contains_key(k) || failed_local.contains(k));
-        map.shrink_to_fit();
+        map.compact_repack();
         loaded.retain(|k| dirty.contains_key(k) || failed_local.contains(k));
         loaded.shrink_to_fit();
     }
@@ -1053,7 +1117,7 @@ pub(crate) fn flush_and_evict_idle_storage() {
         let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
         let dirty = IDB_DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
         map.retain_keys(|k| k.contains("::") || dirty.contains_key(k) || failed_idb.contains(k));
-        map.shrink_to_fit();
+        map.compact_repack();
         loaded.retain(|k| dirty.contains_key(k) || failed_idb.contains(k));
         loaded.shrink_to_fit();
     }
@@ -1572,26 +1636,48 @@ mod tests {
         );
 
         // Under DITING_EPHEMERAL=1 (no disk backing), idle flush must not discard
-        // in-memory storage.
+        // non-empty in-memory storage, while dropping empty buckets and clearing
+        // disk-probe sets.
         std::env::set_var("DITING_EPHEMERAL", "1");
         let eph_origin = "https://idle-evict-ephemeral.example";
+        let empty_eph_origin = "https://idle-evict-ephemeral-empty.example";
         {
             let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = map.apply_write(
                 eph_origin,
                 &json!({"__diting_op": "set", "key": "mem", "value": "stay"}),
             );
+            let _ = map.apply_write(
+                empty_eph_origin,
+                &json!({"__diting_op": "set", "key": "tmp", "value": "gone"}),
+            );
+            let _ = map.apply_write(empty_eph_origin, &json!({"__diting_op": "clear"}));
         }
+        LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(eph_origin.to_string());
         flush_and_evict_idle_storage();
-        assert_eq!(
-            LOCAL_STORAGE
+        {
+            let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(
+                map.get(eph_origin)
+                    .and_then(|m| m.get("mem"))
+                    .map(String::as_str),
+                Some("stay"),
+                "ephemeral in-memory storage must not be evicted"
+            );
+            assert!(
+                !map.contains_key(empty_eph_origin),
+                "empty ephemeral bucket must be dropped on idle compact"
+            );
+        }
+        assert!(
+            LOCAL_STORAGE_LOADED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .get(eph_origin)
-                .and_then(|m| m.get("mem"))
-                .map(String::as_str),
-            Some("stay"),
-            "ephemeral in-memory storage must not be evicted"
+                .is_empty(),
+            "ephemeral idle flush should clear *_LOADED"
         );
 
         clear_storage_partition("cdp:ctx:test::");

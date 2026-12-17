@@ -756,6 +756,24 @@ thread_local! {
     static WEB_SHAPE_CTX: RefCell<ShapeContext> = RefCell::new(ShapeContext::new());
 }
 
+/// Reset thread-local web-font shaping and bound-face caches on the calling
+/// thread before OS memory reclamation runs.
+pub(crate) fn clear_thread_caches() {
+    WEB_SHAPE_CTX.with(|ctx| {
+        *ctx.borrow_mut() = ShapeContext::new();
+    });
+    ACTIVE_FACES.with(|slot| {
+        let mut s = slot.borrow_mut();
+        s.clear();
+        s.shrink_to_fit();
+    });
+    CURRENT_BOUND.with(|slot| {
+        let mut s = slot.borrow_mut();
+        s.clear();
+        s.shrink_to_fit();
+    });
+}
+
 pub fn with_web_fonts<R>(faces: &[WebFontFace], f: impl FnOnce() -> R) -> R {
     if faces.is_empty() {
         return f();

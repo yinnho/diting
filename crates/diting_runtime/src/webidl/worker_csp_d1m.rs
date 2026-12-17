@@ -20,6 +20,17 @@ fn inherited_csp_map() -> &'static Mutex<HashMap<String, InheritedCspTuple>> {
     INHERITED_LOCAL_WORKER_CSP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Drop cached creator-document CSP snapshots for `blob:` / `data:` workers
+/// once no active sessions remain. Never allocates if never initialized.
+pub fn clear_inherited_local_worker_csp() {
+    if let Some(lock) = INHERITED_LOCAL_WORKER_CSP.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+    }
+}
+
 fn snapshot_doc_csp_for_local_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1056,5 +1067,30 @@ pub(super) fn install_worker_csp_and_timers(
     });
     if let Some(f) = f_opt {
         let _ = f.call(scope, global.into(), &[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_inherited_local_worker_csp_empties_cached_entries() {
+        {
+            let mut guard = inherited_csp_map().lock().unwrap();
+            guard.insert(
+                "blob:https://example.test/worker-clear-test".to_string(),
+                (
+                    "default-src 'self'".to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            );
+            assert!(!guard.is_empty());
+        }
+        clear_inherited_local_worker_csp();
+        let guard = inherited_csp_map().lock().unwrap();
+        assert!(guard.is_empty());
     }
 }

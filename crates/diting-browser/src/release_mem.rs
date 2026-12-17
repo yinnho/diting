@@ -5,22 +5,44 @@
 //! hundreds of MB. On modern macOS (Apple Silicon `xzone_malloc`), the system
 //! allocator retains freed pages in `Malloc Large/Small (empty)` and
 //! `malloc_zone_pressure_relief(NULL, 0)` returns 0 without reclaiming them.
-//! Routing Rust heap allocations through `mimalloc` (without overriding C
-//! `malloc`, so V8 / BoringSSL / SQLite keep their own allocators) lets
+//! Routing Rust heap allocations through `mimalloc` — and on macOS overriding
+//! C/C++ `malloc`/`free`/`new`/`delete` via `mimalloc` `v2` + `override` so V8
+//! C++, BoringSSL, ICU, and SQLite bypass `xzone_malloc` too — lets
 //! `mi_collect(true)` return idle segments to the OS immediately across
-//! macOS, Linux, and Windows. `libmimalloc-sys 0.1.49` compiles mimalloc v3
-//! by default, where `mi_option_purge_delay` raised its default from v2's
-//! 10 ms to 1000 ms; [`configure_allocator`] restores a 50 ms default once at
-//! startup (respecting `MIMALLOC_PURGE_DELAY` env overrides) so abandoned
-//! pages from torn-down session threads purge promptly.
+//! macOS, Linux, and Windows.
+//!
+//! On macOS (`mimalloc` v2), [`configure_allocator`] sets `purge_delay=0`,
+//! `abandoned_page_purge=1`, `arena_purge_mult=1`, and
+//! `abandoned_reclaim_on_free=1` via `mi_option_set_default` (respecting any
+//! explicit `MIMALLOC_*` env overrides) so short-lived session workers and idle
+//! V8 background threads purge freed slices immediately instead of pinning
+//! abandoned pages. On non-macOS (`libmimalloc-sys 0.1.49` default v3), where
+//! `mi_option_purge_delay` defaults to 1000 ms, [`configure_allocator`] lowers
+//! the default to 50 ms.
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Enum index of `mi_option_purge_delay` in `libmimalloc-sys 0.1.49`
-/// (`c_src/mimalloc/v3/include/mimalloc.h`, `typedef enum mi_option_e`).
+/// Enum indices in `libmimalloc-sys 0.1.49` (`typedef enum mi_option_e`):
+/// - `mi_option_purge_delay` is index 15 in both `v2` and `v3`.
+/// - `mi_option_abandoned_page_purge` (12), `mi_option_arena_purge_mult` (24),
+///   and `mi_option_abandoned_reclaim_on_free` (26) are `v2`-specific indices
+///   (`c_src/mimalloc/v2/include/mimalloc.h`; note index 26 is
+///   `mi_option_disallow_arena_alloc` in v3, so keep `v2` options macOS-gated).
 const MI_OPTION_PURGE_DELAY: i32 = 15;
-/// Default mimalloc v3 purge delay (ms) when `MIMALLOC_PURGE_DELAY` is unset.
+#[cfg(target_os = "macos")]
+const MI_OPTION_ABANDONED_PAGE_PURGE: i32 = 12;
+#[cfg(target_os = "macos")]
+const MI_OPTION_ARENA_PURGE_MULT: i32 = 24;
+#[cfg(target_os = "macos")]
+const MI_OPTION_ABANDONED_RECLAIM_ON_FREE: i32 = 26;
+
+/// Default purge delay (ms) when `MIMALLOC_PURGE_DELAY` is unset.
+/// macOS uses `0` with `v2` so idle V8 `DefaultWorker` and Tokio threads do not
+/// strand delayed purges; non-macOS uses `50` ms on `v3`.
+#[cfg(target_os = "macos")]
+const DEFAULT_MIMALLOC_PURGE_DELAY_MS: std::ffi::c_long = 0;
+#[cfg(not(target_os = "macos"))]
 const DEFAULT_MIMALLOC_PURGE_DELAY_MS: std::ffi::c_long = 50;
 
 extern "C" {
@@ -33,7 +55,136 @@ extern "C" {
 #[cfg(target_os = "macos")]
 extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    fn malloc_get_all_zones(
+        task: u32,
+        reader: *const std::ffi::c_void,
+        addresses: *mut *const *mut MacosMallocZone,
+        count: *mut u32,
+    ) -> i32;
 }
+
+/// Prefix of Apple's ABI-frozen `struct malloc_introspection_t` through
+/// `reinit_lock` (`<malloc/malloc.h>`, version >= 9).
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MacosMallocIntrospection {
+    enumerator: *const std::ffi::c_void,
+    good_size: *const std::ffi::c_void,
+    check: *const std::ffi::c_void,
+    print: *const std::ffi::c_void,
+    log: *const std::ffi::c_void,
+    force_lock: *const std::ffi::c_void,
+    force_unlock: *const std::ffi::c_void,
+    statistics: *const std::ffi::c_void,
+    zone_locked: *const std::ffi::c_void,
+    enable_discharge_checking: *const std::ffi::c_void,
+    disable_discharge_checking: *const std::ffi::c_void,
+    discharge: *const std::ffi::c_void,
+    enumerate_discharged_pointers: *const std::ffi::c_void,
+    reinit_lock: *const std::ffi::c_void,
+}
+
+/// Prefix of Apple's ABI-frozen `struct _malloc_zone_t` through `version`
+/// (`<malloc/malloc.h>`).
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MacosMallocZone {
+    reserved1: *mut std::ffi::c_void,
+    reserved2: *mut std::ffi::c_void,
+    size: *const std::ffi::c_void,
+    malloc: *const std::ffi::c_void,
+    calloc: *const std::ffi::c_void,
+    valloc: *const std::ffi::c_void,
+    free: *const std::ffi::c_void,
+    realloc: *const std::ffi::c_void,
+    destroy: *const std::ffi::c_void,
+    zone_name: *const std::ffi::c_char,
+    batch_malloc: *const std::ffi::c_void,
+    batch_free: *const std::ffi::c_void,
+    introspect: *mut MacosMallocIntrospection,
+    version: u32,
+}
+
+/// Work around an upstream `libmimalloc-sys 0.1.49` macOS zone bug
+/// (`prim/osx/alloc-override-zone.c`): `mi_malloc_zone` advertises
+/// `version = 10` but leaves `mi_introspect.reinit_lock == NULL`. On modern
+/// macOS, `_malloc_fork_child()` unconditionally invokes `reinit_lock(zone)`
+/// for every registered zone with `version >= 9`, crashing any `fork()` child
+/// (such as `Command::spawn` with `.current_dir(...)`) with `SIGSEGV` at
+/// `0x0` before `exec`.
+///
+/// Copying `mi_introspect.force_unlock` (which `alloc-override-zone.c` defines
+/// as a no-op with the exact `void (*)(malloc_zone_t*)` signature) into
+/// `reinit_lock` restores fork-before-exec safety without patching the vendored
+/// crate.
+///
+/// Mach-O runs `diting`'s `__DATA,__mod_init_func` before `libmimalloc-sys`'s
+/// own `constructor(101)` (link order puts the main object before static libs),
+/// so the module initializer registers a lightweight `pthread_atfork` `prepare`
+/// hook that patches the zone before the first `fork()` (before
+/// `_malloc_fork_child` ever runs), while [`configure_allocator`] also patches
+/// eagerly at daemon boot. Both paths share an `AtomicBool` fast path.
+#[cfg(target_os = "macos")]
+static MIMALLOC_ZONE_PATCHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn patch_mimalloc_zone_reinit_lock() {
+    if MIMALLOC_ZONE_PATCHED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut zones: *const *mut MacosMallocZone = std::ptr::null();
+    let mut count: u32 = 0;
+    // SAFETY: `task = 0` and `reader = NULL` reads this process's own
+    // registered malloc zone table without allocating or taking locks.
+    let kr = unsafe { malloc_get_all_zones(0, std::ptr::null(), &mut zones, &mut count) };
+    if kr != 0 || zones.is_null() || count == 0 {
+        return;
+    }
+    // SAFETY: `zones` points to `count` valid zone pointers returned by
+    // `malloc_get_all_zones`, and `mi_introspect` lives in mutable `__DATA`.
+    unsafe {
+        let slice = std::slice::from_raw_parts(zones, count as usize);
+        for &zone in slice {
+            if zone.is_null() || (*zone).zone_name.is_null() || (*zone).version < 9 {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr((*zone).zone_name);
+            if name.to_bytes() != b"mimalloc" {
+                continue;
+            }
+            let introspect = (*zone).introspect;
+            if !introspect.is_null() {
+                if (*introspect).reinit_lock.is_null() && !(*introspect).force_unlock.is_null() {
+                    (*introspect).reinit_lock = (*introspect).force_unlock;
+                }
+                if !(*introspect).reinit_lock.is_null() {
+                    MIMALLOC_ZONE_PATCHED.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn patch_mimalloc_zone_atfork_prepare() {
+    patch_mimalloc_zone_reinit_lock();
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn register_mimalloc_zone_atfork_ctor() {
+    // SAFETY: `pthread_atfork` registers an async-signal-safe, lock-free
+    // prepare handler that patches `mi_introspect.reinit_lock` before any
+    // `fork()` reaches `_malloc_fork_child()`.
+    unsafe {
+        let _ = libc::pthread_atfork(Some(patch_mimalloc_zone_atfork_prepare), None, None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[used]
+#[link_section = "__DATA,__mod_init_func"]
+static PATCH_MIMALLOC_ZONE_REINIT_LOCK: extern "C" fn() = register_mimalloc_zone_atfork_ctor;
 
 /// Hand freed Rust and C heap pages back to the OS after a navigation commit
 /// or session teardown.
@@ -56,18 +207,26 @@ pub fn release_to_os() {
     }
 }
 
-/// Apply process-wide mimalloc v3 defaults once per process.
+/// Apply process-wide mimalloc defaults once per process.
 ///
-/// Uses `mi_option_set_default`, so an explicit `MIMALLOC_PURGE_DELAY` (or
-/// legacy `MIMALLOC_RESET_DELAY`) environment override always takes precedence.
+/// Uses `mi_option_set_default`, so any explicit `MIMALLOC_*` environment
+/// override always takes precedence.
 fn configure_allocator() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // SAFETY: `mi_option_set_default` updates mimalloc's process-global
-        // option table for a valid `mi_option_t` index and takes no pointers.
+        // option table for valid `mi_option_t` indices and takes no pointers.
         unsafe {
             mi_option_set_default(MI_OPTION_PURGE_DELAY, DEFAULT_MIMALLOC_PURGE_DELAY_MS);
+            #[cfg(target_os = "macos")]
+            {
+                patch_mimalloc_zone_reinit_lock();
+                mi_option_set_default(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
+                mi_option_set_default(MI_OPTION_ARENA_PURGE_MULT, 1);
+                mi_option_set_default(MI_OPTION_ABANDONED_RECLAIM_ON_FREE, 1);
+            }
         }
+        diting::diting_js::register_thread_release_hook(release_to_os);
     });
 }
 
@@ -226,19 +385,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn configure_allocator_sets_mimalloc_v3_purge_delay() {
+    fn configure_allocator_sets_mimalloc_defaults() {
         configure_allocator();
-        // SAFETY: `mi_option_get` reads mimalloc's option table for a valid
-        // `mi_option_t` index and takes no pointers.
+        // SAFETY: `mi_option_get` reads mimalloc's option table for valid
+        // `mi_option_t` indices and takes no pointers.
         let delay = unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) };
         if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
             && std::env::var_os("MIMALLOC_RESET_DELAY").is_none()
         {
             assert_eq!(
                 delay, DEFAULT_MIMALLOC_PURGE_DELAY_MS,
-                "expected mimalloc v3 mi_option_purge_delay (index {MI_OPTION_PURGE_DELAY}) to be {DEFAULT_MIMALLOC_PURGE_DELAY_MS} ms, got {delay}"
+                "expected mi_option_purge_delay (index {MI_OPTION_PURGE_DELAY}) to be {DEFAULT_MIMALLOC_PURGE_DELAY_MS} ms, got {delay}"
             );
         }
+        #[cfg(target_os = "macos")]
+        {
+            if std::env::var_os("MIMALLOC_ABANDONED_PAGE_PURGE").is_none()
+                && std::env::var_os("MIMALLOC_ABANDONED_PAGE_RESET").is_none()
+            {
+                assert_eq!(unsafe { mi_option_get(MI_OPTION_ABANDONED_PAGE_PURGE) }, 1);
+            }
+            if std::env::var_os("MIMALLOC_ARENA_PURGE_MULT").is_none() {
+                assert_eq!(unsafe { mi_option_get(MI_OPTION_ARENA_PURGE_MULT) }, 1);
+            }
+            if std::env::var_os("MIMALLOC_ABANDONED_RECLAIM_ON_FREE").is_none() {
+                assert_eq!(
+                    unsafe { mi_option_get(MI_OPTION_ABANDONED_RECLAIM_ON_FREE) },
+                    1
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mimalloc_zone_reinit_lock_allows_fork_exec_with_current_dir() {
+        let out = std::process::Command::new("/usr/bin/true")
+            .current_dir(std::env::temp_dir())
+            .env_clear()
+            .output()
+            .expect("spawn /usr/bin/true with current_dir must succeed");
+        assert!(
+            out.status.success(),
+            "child process crashed or failed under mimalloc override: {:?}",
+            out.status
+        );
     }
 
     #[test]

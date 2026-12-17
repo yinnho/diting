@@ -381,6 +381,7 @@ impl Drop for SessionCompletionGuard {
             }
             let _ = shutdown_tx.send(());
         } else {
+            diting::clear_thread_caches();
             crate::release_mem::release_to_os();
             if let Some(tx) = reply {
                 let _ = tx.send(());

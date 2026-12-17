@@ -68,6 +68,12 @@ pub(crate) fn reset() {
     TABLE.with(|t| *t.borrow_mut() = Table::new());
 }
 
+/// Clear the calling thread's `@layer` tree and cached rank vector before OS
+/// memory reclamation runs.
+pub fn clear_thread_layer_table() {
+    reset();
+}
+
 /// `@layer a, b.c;` — declare names (relative to the enclosing layer) so
 /// their order is fixed before any block of the same name appears.
 pub(crate) fn declare_list(prelude: &str) {
@@ -162,4 +168,32 @@ pub(crate) fn rank(id: u32) -> u32 {
             .map(|r| r.get(id as usize).copied().unwrap_or(u32::MAX))
             .unwrap_or(u32::MAX)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_thread_layer_table_drops_nodes_and_cached_ranks() {
+        reset();
+        declare_list("reset, base, components, utilities");
+        enter("components.card");
+        let id = current();
+        assert_ne!(rank(id), u32::MAX);
+        TABLE.with(|t| {
+            let t = t.borrow();
+            assert!(t.nodes.len() > 1);
+            assert!(t.ranks.is_some());
+        });
+
+        clear_thread_layer_table();
+
+        TABLE.with(|t| {
+            let t = t.borrow();
+            assert_eq!(t.nodes.len(), 1);
+            assert!(t.ranks.is_none());
+            assert!(t.stack.is_empty());
+        });
+    }
 }

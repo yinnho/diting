@@ -887,6 +887,14 @@ fn run_dedicated_worker_thread(
     isolate_slot: Arc<Mutex<Option<IsolateHandle>>>,
     stale_term: Arc<AtomicBool>,
 ) {
+    struct WorkerExitCleanup;
+    impl Drop for WorkerExitCleanup {
+        fn drop(&mut self) {
+            crate::cleanup_worker_thread_exit();
+        }
+    }
+    let _exit_cleanup = WorkerExitCleanup;
+
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

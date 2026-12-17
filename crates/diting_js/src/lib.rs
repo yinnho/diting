@@ -45,15 +45,40 @@ pub fn v8_version() -> &'static str {
     v8::V8::get_version()
 }
 
+static THREAD_RELEASE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Register a process-level allocator reclamation callback (for example
+/// `release_mem::release_to_os` in `diting-browser`) invoked when short-lived
+/// engine worker threads tear down after clearing thread-local caches.
+pub fn register_thread_release_hook(hook: fn()) {
+    let _ = THREAD_RELEASE_HOOK.set(hook);
+}
+
+/// Clear thread-local engine caches on an exiting worker thread and invoke the
+/// registered allocator reclamation hook (if any) so abandoned thread heaps
+/// purge promptly back to the OS.
+pub(crate) fn cleanup_worker_thread_exit() {
+    diting_dom::selector::clear_thread_selector_cache();
+    diting_css::props::clear_js();
+    diting_css::clear_thread_layer_table();
+    #[cfg(feature = "screenshot")]
+    diting_layout::clear_thread_text_caches();
+    if let Some(hook) = THREAD_RELEASE_HOOK.get() {
+        hook();
+    }
+}
+
 /// Flush dirty persistent web storage to disk and drop process-global idle
 /// caches (decompressed font-metrics blocks, parsed metrics tables, pooled
-/// fetch clients, and clean disk-backed storage mirrors) when no active
-/// sessions remain. All cleared caches repopulate lazily on next use.
+/// fetch clients, inherited local-worker CSP snapshots, and clean disk-backed
+/// storage mirrors) when no active sessions remain. All cleared caches
+/// repopulate lazily on next use.
 pub fn flush_idle_global_caches() {
     font_tables::clear_decoded_cache();
     font_metrics_cache::clear_metrics_cache();
     ops::clear_fetch_client_cache();
     ops::flush_and_evict_idle_storage();
+    diting_runtime::webidl::worker_csp_d1m::clear_inherited_local_worker_csp();
 }
 
 /// Serializes this crate's tests that read or mutate

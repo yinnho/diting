@@ -10,17 +10,14 @@
 use v8::{self, IsolateHandle};
 
 /// Handle to an armed V8 execution watchdog (see [`JsRuntime::arm_watchdog`]).
-/// Holds the cancel channel and the watchdog thread; pass it back to
-/// `disarm_watchdog` to stop the watchdog and learn whether it fired.
+/// Registered with the lazily-started shared watchdog scheduler; pass it back to
+/// `disarm_watchdog` to cancel the watchdog and learn whether it fired.
 pub struct WatchdogToken {
-    pair: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    join: Option<std::thread::JoinHandle<()>>,
+    id: u64,
     fired: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Set at the top of cancel_and_join, BEFORE the mutex: the post-fire
-    /// grace poll in the watchdog thread reads this, not the mutex flag,
-    /// because the mutex stays in the watchdog thread's hands through the
-    /// grace — polling it would deadlock stop()'s lock for the whole grace.
-    /// "Owner came back" is exactly what the grace wants to detect.
+    /// Set at the top of cancel_and_join, BEFORE cancelling or joining: any
+    /// fired watchdog's post-fire grace loop reads this without touching the
+    /// fire thread's pair mutex.
     resurfaced: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Debug knob (DITING_WATCHDOG_STACK_DUMP=1): a sampler thread that
     /// requests a stack-dump interrupt every 250ms while this watchdog is
@@ -29,7 +26,7 @@ pub struct WatchdogToken {
     /// `None` when the knob is off.
     sampler_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// #332: the realm's wedge flag, shared from the owning JsRuntime at arm
-    /// time (like `stale_termination` flows into the thread closure). Set by
+    /// time (like `stale_termination` flows into the armed entry). Set by
     /// [`WatchdogToken::cancel_and_join`] when the cancel ceremony blew the
     /// [`WATCHDOG_CANCEL_GRACE`] wall; the runtime's Drop reads it to skip
     /// the isolate teardown (the wedged thread holds the same rusty_v8
@@ -42,8 +39,8 @@ pub struct WatchdogToken {
     /// grace registers it in [`ZOMBIE_THREADS`]; a late resurface clears it.
     owner: std::thread::ThreadId,
     /// [`WatchdogToken::push_deadline`]: a later deadline, as nanos past
-    /// `base` (0 = never pushed). The thread re-reads it when its wait runs
-    /// out, so a push costs one atomic op — no re-arm ceremony.
+    /// `base` (0 = never pushed). The scheduler re-reads it when the current
+    /// deadline expires, so a push costs one atomic op — no re-arm ceremony.
     pushed: std::sync::Arc<std::sync::atomic::AtomicU64>,
     base: std::time::Instant,
     /// Isolate handle retained so an orphaned `Drop` on a shared isolate can
@@ -269,13 +266,276 @@ fn safe_deadline(base: std::time::Instant, dur: std::time::Duration) -> std::tim
     base.checked_add(clamped).unwrap_or(base)
 }
 
+struct ArmedEntry {
+    handle: IsolateHandle,
+    stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    fired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    resurfaced: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pushed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    base: std::time::Instant,
+    owner: std::thread::ThreadId,
+}
+
+enum FiringHandle {
+    Spawning,
+    Running {
+        pair: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        resurface_wake: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        join: Option<std::thread::JoinHandle<()>>,
+    },
+}
+
+struct SchedulerState {
+    entries: std::collections::HashMap<u64, ArmedEntry>,
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::Instant, u64)>>,
+    /// Only populated for watchdogs that actually expired (rare synchronous
+    /// overruns), isolating V8 `terminate_execution` / `#332` wedges and the
+    /// 20s post-fire grace loop away from the single shared scheduler thread.
+    firing: std::collections::HashMap<u64, FiringHandle>,
+}
+
+struct WatchdogScheduler {
+    state: std::sync::Mutex<SchedulerState>,
+    wake_sched: std::sync::Condvar,
+    fire_ready: std::sync::Condvar,
+}
+
+static SCHEDULER: std::sync::OnceLock<&'static WatchdogScheduler> = std::sync::OnceLock::new();
+static NEXT_WATCHDOG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn shared_scheduler() -> &'static WatchdogScheduler {
+    SCHEDULER.get_or_init(|| {
+        let sched: &'static WatchdogScheduler = Box::leak(Box::new(WatchdogScheduler {
+            state: std::sync::Mutex::new(SchedulerState {
+                entries: std::collections::HashMap::new(),
+                heap: std::collections::BinaryHeap::new(),
+                firing: std::collections::HashMap::new(),
+            }),
+            wake_sched: std::sync::Condvar::new(),
+            fire_ready: std::sync::Condvar::new(),
+        }));
+        std::thread::Builder::new()
+            .name("diting-watchdog".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || run_scheduler_loop(sched))
+            .expect("failed to spawn shared watchdog scheduler thread");
+        sched
+    })
+}
+
+fn run_scheduler_loop(sched: &'static WatchdogScheduler) {
+    loop {
+        let expired: (u64, ArmedEntry) = {
+            let mut state = sched
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                // Discard cancelled heap tops without waking or allocating.
+                while let Some(&std::cmp::Reverse((_, id))) = state.heap.peek() {
+                    if !state.entries.contains_key(&id) {
+                        state.heap.pop();
+                    } else {
+                        break;
+                    }
+                }
+                let Some(&std::cmp::Reverse((deadline, id))) = state.heap.peek() else {
+                    // Heap empty: park cleanly with 0% idle CPU until a new arm arrives.
+                    state = sched
+                        .wake_sched
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                };
+                let now = std::time::Instant::now();
+                if now < deadline {
+                    let remaining = deadline.saturating_duration_since(now);
+                    let (guard, _) = sched
+                        .wake_sched
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = guard;
+                    continue;
+                }
+                state.heap.pop();
+                let Some(entry) = state.entries.remove(&id) else {
+                    continue;
+                };
+                if entry.resurfaced.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                // Re-check lock-free `push_deadline` before firing.
+                let p = entry.pushed.load(std::sync::atomic::Ordering::SeqCst);
+                if p != 0 {
+                    let later = safe_deadline(entry.base, std::time::Duration::from_nanos(p));
+                    if later > now {
+                        state.entries.insert(id, entry);
+                        state.heap.push(std::cmp::Reverse((later, id)));
+                        continue;
+                    }
+                }
+                // Reserve the firing slot before dropping `sched.state` so a
+                // concurrent `cancel_and_join` waits for handoff completion.
+                state.firing.insert(id, FiringHandle::Spawning);
+                break (id, entry);
+            }
+        };
+
+        let (id, entry) = expired;
+        if entry.resurfaced.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut state = sched
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.firing.remove(&id);
+            sched.fire_ready.notify_all();
+            continue;
+        }
+        let pair = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let resurface_wake =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let pair_c = pair.clone();
+        let wake_c = resurface_wake.clone();
+        match std::thread::Builder::new()
+            .name("diting-wd-fire".to_string())
+            .stack_size(512 * 1024)
+            .spawn(move || run_fired_watchdog(pair_c, wake_c, entry))
+        {
+            Ok(join) => {
+                let mut state = sched
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.firing.insert(
+                    id,
+                    FiringHandle::Running {
+                        pair,
+                        resurface_wake,
+                        join: Some(join),
+                    },
+                );
+                sched.fire_ready.notify_all();
+            }
+            Err(_) => {
+                let mut state = sched
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.firing.remove(&id);
+                sched.fire_ready.notify_all();
+            }
+        }
+    }
+}
+
+fn run_fired_watchdog(
+    pair: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    resurface_wake: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    entry: ArmedEntry,
+) {
+    let (lock, _cvar) = &*pair;
+    let cancelled = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *cancelled || entry.resurfaced.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    entry.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(stale) = entry.stale.as_ref() {
+        stale.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    watchdog_terminate(&entry.handle);
+    // Post-fire grace: did the shot land? A terminate only takes effect at a
+    // V8 stack check; a TurboFan-optimized loop that calls a builtin (e.g.
+    // Array.prototype.fill) has none — rusty_v8 #2088, re-hammering every
+    // 10ms for 10s still never lands. The resurface signal is the owner
+    // calling stop()/dropping the token (resurfaced is set before the mutex);
+    // if that never comes, the isolate is spinning forever and nothing at our
+    // layer can reach it. Say so loudly instead of dying silent — wake
+    // immediately via `resurface_wake` on normal recovery, polling at 100ms
+    // otherwise.
+    //
+    // Re-hammer from 500ms on: a single shot is not enough when the owner's
+    // poll-boundary heal (#50) cancels the landed terminate and the event loop
+    // moves on to the NEXT macrotask still inside the same pump — that task
+    // then runs with no wall at all. github.com/settings (2026-11-06): each
+    // link `load` reached a window listener that re-registers itself
+    // (web-vitals whenReady), listeners doubled per link, and the pump spun
+    // ~100s past one fire. The budget is spent the moment we fire; JS the
+    // owner runs before stop() is overrun by contract (the 500ms lets its
+    // short cleanup scripts pass).
+    let fired_at = std::time::Instant::now();
+    let mut next_hammer = fired_at + std::time::Duration::from_millis(500);
+    let mut warned = false;
+    let wait_resurface = |dur: std::time::Duration| {
+        let (wlock, wcvar) = &*resurface_wake;
+        let g = wlock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *g || entry.resurfaced.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let _ = wcvar.wait_timeout(g, dur);
+    };
+    loop {
+        if entry.resurfaced.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= next_hammer {
+            if let Some(stale) = entry.stale.as_ref() {
+                stale.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            entry.handle.terminate_execution();
+            next_hammer = now + std::time::Duration::from_millis(250);
+        }
+        let since = now - fired_at;
+        if !warned && since >= std::time::Duration::from_secs(3) {
+            warned = true;
+            eprintln!(
+                "[watchdog] terminate fired (and re-issued) but the isolate has not \
+                 resurfaced within 3s — a long Rust op, or the optimized-loop \
+                 termination hole (rusty_v8 #2088 shape); zombie verdict at {}s",
+                ZOMBIE_VERDICT_AFTER.as_secs()
+            );
+        }
+        if since >= ZOMBIE_VERDICT_AFTER {
+            break;
+        }
+        wait_resurface(std::time::Duration::from_millis(100));
+    }
+    eprintln!(
+        "[watchdog] isolate never resurfaced within {}s of the fire — marking the \
+         thread a zombie so its waiters fail instead of hanging (the verdict lifts \
+         if it ever resurfaces)",
+        ZOMBIE_VERDICT_AFTER.as_secs()
+    );
+    // An owner resurfacing right after this is fine: its
+    // cancel_and_join clears the mark only after joining us.
+    zombies().insert(entry.owner);
+    // Keep knocking (1s cadence) until the owner is back: free
+    // for a true #2088 spin, and a heal-and-continue spin that
+    // outlived the grace still gets cut at its next JS entry.
+    let mut ticks = 0u32;
+    while !entry.resurfaced.load(std::sync::atomic::Ordering::Acquire) {
+        ticks += 1;
+        if ticks.is_multiple_of(10) {
+            if let Some(stale) = entry.stale.as_ref() {
+                stale.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            entry.handle.terminate_execution();
+        }
+        wait_resurface(std::time::Duration::from_millis(100));
+    }
+    drop(cancelled);
+}
+
 pub fn spawn_watchdog(
     handle: IsolateHandle,
     budget: std::time::Duration,
     stale: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     wedge_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> WatchdogToken {
-    let pair = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Debug sampler (DITING_WATCHDOG_STACK_DUMP=1): while this watchdog
     // is armed, poke a stack-dump interrupt every 250ms. For a spin that V8
@@ -300,132 +560,45 @@ pub fn spawn_watchdog(
     };
     let token_handle = handle.clone();
     let stale_flag = stale.clone();
-    let pair_c = pair.clone();
-    let fired_c = fired.clone();
     let resurfaced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let resurfaced_c = resurfaced.clone();
     let owner = std::thread::current().id();
     let base = std::time::Instant::now();
     let pushed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let pushed_c = pushed.clone();
-    let join = std::thread::spawn(move || {
-        let (lock, cvar) = &*pair_c;
-        let mut cancelled = lock
+    let id = NEXT_WATCHDOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let deadline = safe_deadline(base, budget);
+    let entry = ArmedEntry {
+        handle,
+        stale,
+        fired: fired.clone(),
+        resurfaced: resurfaced.clone(),
+        pushed: pushed.clone(),
+        base,
+        owner,
+    };
+
+    let sched = shared_scheduler();
+    {
+        let mut state = sched
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut deadline = safe_deadline(base, budget);
-        loop {
-            // Check first: stop() may have set this (and notified into the void)
-            // before this thread even started, which happens constantly for fast
-            // CDP commands where stop() is called right after spawn. Without this
-            // top check the lost notify means we wait the full budget before
-            // noticing, and stop()'s join() blocks for that whole time.
-            if *cancelled {
-                return;
-            }
-            let mut remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                let p = pushed_c.load(std::sync::atomic::Ordering::SeqCst);
-                let later = safe_deadline(base, std::time::Duration::from_nanos(p));
-                if p != 0 && later > deadline {
-                    deadline = later;
-                    remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                }
-            }
-            if remaining.is_zero() {
-                fired_c.store(true, std::sync::atomic::Ordering::SeqCst);
-                if let Some(stale) = stale.as_ref() {
-                    stale.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                watchdog_terminate(&handle);
-                // Post-fire grace: did the shot land? A terminate only takes
-                // effect at a V8 stack check; a TurboFan-optimized loop that
-                // calls a builtin (e.g. Array.prototype.fill) has none —
-                // rusty_v8 #2088, re-hammering every 10ms for 10s still never
-                // lands. The resurface signal is the owner calling stop()/
-                // dropping the token (resurfaced is set before the mutex);
-                // if that never comes, the isolate is spinning forever and
-                // nothing at our layer can reach it. Say so loudly instead
-                // of dying silent — 100ms polls so a normal recovery exits
-                // the grace (and the join) promptly.
-                //
-                // Re-hammer from 500ms on: a single shot is not enough when
-                // the owner's poll-boundary heal (#50) cancels the landed
-                // terminate and the event loop moves on to the NEXT macrotask
-                // still inside the same pump — that task then runs with no
-                // wall at all. github.com/settings (2026-11-06): each link
-                // `load` reached a window listener that re-registers itself
-                // (web-vitals whenReady), listeners doubled per link, and the
-                // pump spun ~100s past one fire. The budget is spent the
-                // moment we fire; JS the owner runs before stop() is overrun
-                // by contract (the 500ms lets its short cleanup scripts pass).
-                let fired_at = std::time::Instant::now();
-                let mut next_hammer = fired_at + std::time::Duration::from_millis(500);
-                let mut warned = false;
-                loop {
-                    if resurfaced_c.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
-                    }
-                    let now = std::time::Instant::now();
-                    if now >= next_hammer {
-                        if let Some(stale) = stale.as_ref() {
-                            stale.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        handle.terminate_execution();
-                        next_hammer = now + std::time::Duration::from_millis(250);
-                    }
-                    let since = now - fired_at;
-                    if !warned && since >= std::time::Duration::from_secs(3) {
-                        warned = true;
-                        eprintln!(
-                            "[watchdog] terminate fired (and re-issued) but the isolate has not \
-                             resurfaced within 3s — a long Rust op, or the optimized-loop \
-                             termination hole (rusty_v8 #2088 shape); zombie verdict at {}s",
-                            ZOMBIE_VERDICT_AFTER.as_secs()
-                        );
-                    }
-                    if since >= ZOMBIE_VERDICT_AFTER {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                eprintln!(
-                    "[watchdog] isolate never resurfaced within {}s of the fire — marking the \
-                     thread a zombie so its waiters fail instead of hanging (the verdict lifts \
-                     if it ever resurfaces)",
-                    ZOMBIE_VERDICT_AFTER.as_secs()
-                );
-                // An owner resurfacing right after this is fine: its
-                // cancel_and_join clears the mark only after joining us.
-                zombies().insert(owner);
-                // Keep knocking (1s cadence) until the owner is back: free
-                // for a true #2088 spin, and a heal-and-continue spin that
-                // outlived the grace still gets cut at its next JS entry.
-                let mut ticks = 0u32;
-                while !resurfaced_c.load(std::sync::atomic::Ordering::Relaxed) {
-                    ticks += 1;
-                    if ticks.is_multiple_of(10) {
-                        if let Some(stale) = stale.as_ref() {
-                            stale.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        handle.terminate_execution();
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                return;
-            }
-            let (guard, _) = cvar
-                .wait_timeout(cancelled, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cancelled = guard;
-            if *cancelled {
-                return;
-            }
+        let should_wake = state
+            .heap
+            .peek()
+            .is_none_or(|&std::cmp::Reverse((top_dl, _))| deadline < top_dl);
+        state.entries.insert(id, entry);
+        state.heap.push(std::cmp::Reverse((deadline, id)));
+        if state.heap.len() > state.entries.len().saturating_mul(4).saturating_add(64) {
+            let SchedulerState { entries, heap, .. } = &mut *state;
+            heap.retain(|std::cmp::Reverse((_, eid))| entries.contains_key(eid));
         }
-    });
+        if should_wake {
+            sched.wake_sched.notify_one();
+        }
+    }
+
     WatchdogToken {
-        pair,
-        join: Some(join),
+        id,
         fired,
         resurfaced,
         sampler_stop,
@@ -546,33 +719,80 @@ impl WatchdogToken {
         self.fired.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Shared cancel path for Drop and stop(): flip the resurface flag, run
-    /// the #332-bounded ceremony, then halt the stack-dump sampler. Joining
-    /// before the sampler stops guarantees the sampler halts only AFTER the
-    /// watchdog can no longer fire, so its last in-flight request can at
-    /// worst dump a healthy stack once. Returns `true` if the cancel ceremony
-    /// wedged (#332).
+    /// Shared cancel path for Drop and stop(): flip the resurface flag, remove
+    /// from the shared scheduler (O(1) fast path when un-fired) or run the
+    /// #332-bounded ceremony against the isolated fire thread, then halt the
+    /// stack-dump sampler. Joining before the sampler stops guarantees the
+    /// sampler halts only AFTER the watchdog can no longer fire, so its last
+    /// in-flight request can at worst dump a healthy stack once. Returns `true`
+    /// if the cancel ceremony wedged (#332).
     fn cancel_and_join(&mut self) -> bool {
-        // Before the mutex: the post-fire grace poll in the watchdog thread
-        // reads this flag, and the mutex is in that thread's hands until the
-        // grace ends.
+        // Before touching scheduler state or the fire thread's mutex: the
+        // scheduler handoff and post-fire grace loop read this flag first.
         self.resurfaced
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        let (signalled, joined) = bounded_cancel_and_join(
-            &self.pair,
-            self.join.take(),
-            std::time::Instant::now() + WATCHDOG_CANCEL_GRACE,
-        );
-        let wedged = !signalled || !joined;
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + WATCHDOG_CANCEL_GRACE;
+        let firing = if let Some(&sched) = SCHEDULER.get() {
+            let mut state = sched
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.entries.remove(&self.id).is_some() {
+                if state.entries.is_empty() && state.heap.len() > 64 {
+                    state.heap.clear();
+                }
+                None
+            } else {
+                while matches!(state.firing.get(&self.id), Some(FiringHandle::Spawning)) {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (guard, _) = sched
+                        .fire_ready
+                        .wait_timeout(state, rem)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = guard;
+                }
+                state.firing.remove(&self.id)
+            }
+        } else {
+            None
+        };
+
+        let wedged = match firing {
+            None => false,
+            Some(FiringHandle::Spawning) => true,
+            Some(FiringHandle::Running {
+                pair,
+                resurface_wake,
+                join,
+            }) => {
+                {
+                    let (wlock, wcvar) = &*resurface_wake;
+                    let mut g = wlock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *g = true;
+                    wcvar.notify_all();
+                }
+                let (signalled, joined) = bounded_cancel_and_join(&pair, join, deadline);
+                let is_wedged = !signalled || !joined;
+                if is_wedged {
+                    eprintln!(
+                        "[watchdog] #332 wedge: the watchdog did not finish its cancel \
+                         ceremony within {}ms (signalled={signalled}, joined={joined} — \
+                         stuck inside terminate_execution or in thread exit) — leaking the \
+                         thread; this realm's isolate teardown will be skipped (the same \
+                         rusty_v8 handle mutex is wedged)",
+                        WATCHDOG_CANCEL_GRACE.as_millis()
+                    );
+                }
+                is_wedged
+            }
+        };
+
         if wedged {
-            eprintln!(
-                "[watchdog] #332 wedge: the watchdog did not finish its cancel \
-                 ceremony within {}ms (signalled={signalled}, joined={joined} — \
-                 stuck inside terminate_execution or in thread exit) — leaking the \
-                 thread; this realm's isolate teardown will be skipped (the same \
-                 rusty_v8 handle mutex is wedged)",
-                WATCHDOG_CANCEL_GRACE.as_millis()
-            );
             if let Some(w) = &self.wedge_flag {
                 w.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -582,7 +802,7 @@ impl WatchdogToken {
             // A zombie-verdict entry, if one landed, stays: without a join
             // there is no proof the thread is gone, and waiters must keep
             // failing fast on this realm instead of hanging behind it.
-        } else {
+        } else if self.fired.load(std::sync::atomic::Ordering::SeqCst) {
             // Late resurface after a zombie verdict (the spin did end on its
             // own): the thread is live again. Its waiters already gave up, so
             // this only matters for the next command — which must not be
@@ -1166,6 +1386,29 @@ mod cancel_grace_tests {
         assert_eq!(
             super::super::JsRuntime::eval_watchdog_duration(u64::MAX),
             MAX_WATCHDOG_DURATION
+        );
+    }
+
+    #[test]
+    fn shared_scheduler_arms_cancels_and_pushes_deadlines_without_churn() {
+        let mut rt = super::super::JsRuntime::new();
+        let began = std::time::Instant::now();
+        for _ in 0..200 {
+            let wd = rt.arm_watchdog(std::time::Duration::from_secs(30));
+            assert!(!rt.disarm_watchdog(wd));
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_millis(200),
+            "200 shared-scheduler arm/disarm cycles took {:?}",
+            began.elapsed()
+        );
+        // Pushing a short watchdog past its initial 40ms budget prevents firing.
+        let wd = rt.arm_watchdog(std::time::Duration::from_millis(40));
+        wd.push_deadline(std::time::Duration::from_millis(400));
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            !rt.disarm_watchdog(wd),
+            "pushed watchdog must not fire before extended deadline"
         );
     }
 }

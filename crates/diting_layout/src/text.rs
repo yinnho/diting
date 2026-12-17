@@ -125,9 +125,10 @@ thread_local! {
     static NORMAL_LH_RATIOS: RefCell<HashMap<u64, [f32; 2]>> = RefCell::new(HashMap::new());
 }
 
-/// Reset thread-local text shaping, outline scaling, and line-height ratio
-/// caches on the current thread so exited/idle session threads release their
-/// swash buffers before memory reclamation runs.
+/// Reset thread-local text shaping, outline scaling, web-font, line-height
+/// ratio, text-source, grid-track expression, and scrollbar scratch caches on
+/// the current thread so exited/idle session threads release their heap
+/// buffers before memory reclamation runs.
 pub fn clear_thread_text_caches() {
     SHAPE_CTX.with(|ctx| {
         *ctx.borrow_mut() = ShapeContext::new();
@@ -138,6 +139,10 @@ pub fn clear_thread_text_caches() {
         m.shrink_to_fit();
     });
     raster::clear_scale_ctx();
+    crate::web_fonts::clear_thread_caches();
+    crate::text_src::clear_thread_caches();
+    crate::style_map::clear_thread_caches();
+    crate::scrollbars::reset();
 }
 
 impl FontBook {

@@ -64,11 +64,12 @@ serde_json = "1"
 anyhow = "1"
 thiserror = "2"
 libc = "0.2"
-# Global Rust allocator for the binary: macOS xzone libmalloc retains hundreds
-# of MB of freed pages in `Malloc Large/Small (empty)` even after
+# Global Rust allocator for the binary: macOS xzone libmalloc retains tens to
+# hundreds of MB of freed pages in `Malloc Large/Small (empty)` even after
 # `malloc_zone_pressure_relief(NULL, 0)` returns 0. mimalloc purges idle
-# segments back to the OS promptly (`mi_collect` + 10ms default purge delay)
-# without overriding C malloc (V8 / BoringSSL / SQLite stay untouched).
+# segments back to the OS promptly (`mi_collect(true)` + 50ms purge delay).
+# On macOS (target section below) we also enable `override` so V8 C++, BoringSSL,
+# ICU, and SQLite bypass `xzone_malloc` dead slabs too.
 mimalloc = { version = "0.1", default-features = false }
 
 # --- tracing ---
@@ -119,6 +120,19 @@ cbc = { version = "0.2", features = ["alloc"] }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 sha1 = "0.11"
 tempfile = "3"
+# On macOS, override C/C++ malloc/free/new/delete via mimalloc's zone + symbol
+# override so V8 C++, BoringSSL, ICU, and SQLite bypass Apple Silicon
+# `xzone_malloc` (~95% dead-slab retention after session close). Using `v2` on
+# macOS is load-bearing: v3 pins hundreds of abandoned 64 KiB–4 MiB arena pages
+# across short-lived session worker threads (~63 MB post-close vs ~20–22 MB on
+# v2 with `abandoned_page_purge` + `abandoned_reclaim_on_free` + `purge_delay=0`).
+# Kept off on Linux/Windows: glibc already reclaims via `MALLOC_ARENA_MAX=2` +
+# `malloc_trim(0)` (and mimalloc v3 release builds use unchecked page-map
+# lookups on non-Apple targets), musl statically links strong `malloc`/`free`
+# symbols, and Windows static builds ignore `override`.
+[target.'cfg(target_os = "macos")'.dependencies]
+mimalloc = { version = "0.1", default-features = false, features = ["override", "v2"] }
+
 [[bin]]
 name = "diting"
 path = "src/main.rs"

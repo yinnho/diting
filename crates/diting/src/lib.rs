@@ -55,6 +55,7 @@ pub const BUILD_COMMIT: &str = env!("DITING_BUILD_COMMIT");
 pub fn clear_thread_caches() {
     diting_dom::selector::clear_thread_selector_cache();
     diting_css::props::clear_js();
+    diting_css::clear_thread_layer_table();
     #[cfg(feature = "screenshot")]
     diting_layout::clear_thread_text_caches();
 }

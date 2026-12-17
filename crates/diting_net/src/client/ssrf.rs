@@ -222,6 +222,28 @@ fn fake_ip_mode() -> Option<bool> {
     }
 }
 
+static FAKE_IP_CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
+    std::sync::Mutex::new(None);
+
+static AUTO_PROXY_VET_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, AutoProxyVet)>>,
+> = std::sync::OnceLock::new();
+
+/// Clear process-global SSRF DNS caches (`AUTO_PROXY_VET_CACHE` and
+/// `FAKE_IP_CACHE`) when no active sessions remain. Never allocates if the
+/// cache has not been initialized.
+pub(crate) fn clear_caches() {
+    if let Some(cache) = AUTO_PROXY_VET_CACHE.get() {
+        if let Ok(mut map) = cache.lock() {
+            map.clear();
+            map.shrink_to_fit();
+        }
+    }
+    if let Ok(mut slot) = FAKE_IP_CACHE.lock() {
+        *slot = None;
+    }
+}
+
 /// True when the system resolver is a fake-ip DNS: a TUN proxy answers EVERY
 /// name — even one that cannot exist — with a synthetic 198.18.x.x address and
 /// maps it back to the real hostname inside the tunnel. A normal resolver
@@ -232,9 +254,7 @@ async fn fake_ip_dns_active() -> bool {
     if let Some(forced) = fake_ip_mode() {
         return forced;
     }
-    static CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
-        std::sync::Mutex::new(None);
-    if let Ok(slot) = CACHE.lock() {
+    if let Ok(slot) = FAKE_IP_CACHE.lock() {
         if let Some((at, verdict)) = *slot {
             if at.elapsed() < std::time::Duration::from_secs(30) {
                 return verdict;
@@ -258,7 +278,7 @@ async fn fake_ip_dns_active() -> bool {
         }
         _ => false,
     };
-    if let Ok(mut slot) = CACHE.lock() {
+    if let Ok(mut slot) = FAKE_IP_CACHE.lock() {
         *slot = Some((std::time::Instant::now(), verdict));
     }
     verdict
@@ -317,10 +337,9 @@ pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool
         return AutoProxyVet::Allowed;
     }
     let key = host.to_ascii_lowercase();
-    static CACHE: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, AutoProxyVet)>>,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(map) = CACHE.lock() {
+    let cache = AUTO_PROXY_VET_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = cache.lock() {
         if let Some((at, verdict)) = map.get(&key) {
             if at.elapsed() < Duration::from_secs(10) {
                 return verdict.clone();
@@ -353,7 +372,7 @@ pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool
         }
         _ => AutoProxyVet::DeferredDns,
     };
-    if let Ok(mut map) = CACHE.lock() {
+    if let Ok(mut map) = cache.lock() {
         if map.len() >= 256 {
             map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
             if map.len() >= 256 {
@@ -588,5 +607,30 @@ mod fake_ip_tests {
         if let Some(v) = prev_mode {
             std::env::set_var("DITING_PROXY_MODE", v);
         }
+    }
+
+    #[test]
+    fn clear_caches_empties_auto_proxy_vet_and_fake_ip_caches() {
+        {
+            let cache = AUTO_PROXY_VET_CACHE
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            let mut map = cache.lock().unwrap();
+            map.insert(
+                "ssrf-clear-test.example".to_string(),
+                (std::time::Instant::now(), AutoProxyVet::Allowed),
+            );
+            assert!(map.contains_key("ssrf-clear-test.example"));
+        }
+        {
+            let mut slot = FAKE_IP_CACHE.lock().unwrap();
+            *slot = Some((std::time::Instant::now(), false));
+        }
+
+        clear_caches();
+
+        if let Some(cache) = AUTO_PROXY_VET_CACHE.get() {
+            assert!(cache.lock().unwrap().is_empty());
+        }
+        assert!(FAKE_IP_CACHE.lock().unwrap().is_none());
     }
 }

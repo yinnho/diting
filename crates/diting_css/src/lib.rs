@@ -23,6 +23,7 @@ use animation::parse_animation_shorthand;
 pub use diting_dom::split_top_level_commas;
 mod calc;
 mod layers;
+pub use layers::clear_thread_layer_table;
 mod nesting;
 pub mod props;
 mod props_compute;

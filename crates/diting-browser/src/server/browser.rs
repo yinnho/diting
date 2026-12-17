@@ -301,6 +301,7 @@ where
     // or hold a `V8_PAGE_GATE` slot for up to 30 seconds.
     drop(local);
     runtime.shutdown_background();
+    diting::clear_thread_caches();
     crate::release_mem::release_to_os();
     result
 }

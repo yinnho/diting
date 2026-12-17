@@ -76,12 +76,14 @@ pub use wreq_client::{
 pub use wreq_client::{CLAIMED_CHROME_MAJOR, DEFAULT_TLS_FINGERPRINT};
 
 /// Drop all idle pooled HTTP/TLS clients (`STEALTH_POOLS` and
-/// `client::shared_pool::POOLS`) so idle daemons release BoringSSL `SSL_CTX`s,
-/// TLS session caches, and HTTP/2 connection pools. Subsequent requests
-/// transparently rebuild pooled clients on demand.
+/// `client::shared_pool::POOLS`) and SSRF DNS verdict caches so idle daemons
+/// release BoringSSL `SSL_CTX`s, TLS session caches, HTTP/2 connection pools,
+/// and cached hostname verdicts. Subsequent requests transparently rebuild
+/// pooled clients and re-vet hostnames on demand.
 pub fn flush_idle_pools() {
     wreq_client::flush_idle_pools();
     client::HttpClient::flush_shared_pools();
+    client::ssrf::clear_caches();
 }
 
 /// Per-response wire metadata captured directly from `diting_wire::Response`
