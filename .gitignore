@@ -73,6 +73,7 @@ __pycache__/
 !/.dockerignore
 !/glama.json
 !/.mcp.json
+!/.claude-plugin/
 !/PLUGIN_PROTOCOL.md
 !/server.json
 !/.cargo/

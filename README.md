@@ -132,7 +132,7 @@ curl -X POST :8089/fetch -d '{"url":"https://example.com"}' | jq -r .content
 curl -X POST :8089/search -d '{"q":"rust browser engine"}' | jq '.results[:3]'
 curl -X POST :8089/session/create -d '{"url":"https://example.com"}'  # → session_id
 curl -X POST :8089/flow/run -d '{"steps":[{"op":"goto","url":"https://example.com"},{"op":"extract"}]}'  # 0 LLM tokens
-diting mcp  # built-in MCP JSON-RPC 2.0 stdio server (14 tools: fetch, search, sessions, native WebMCP, flows)
+diting mcp  # built-in MCP JSON-RPC 2.0 stdio server (15 tools: fetch, search, map, sessions, native WebMCP, flows)
 node examples/webmcp-demo/mcp_server.mjs  # optional CDP-to-MCP dynamic page-tool bridge
 ```
 
@@ -151,7 +151,7 @@ No Node.js wrapper or separate HTTP daemon required — point any MCP client str
 }
 ```
 
-Built-in tools (`tools/list`): `diting_fetch`, `diting_search`, `diting_session_create`, `diting_session_navigate`, `diting_session_snapshot`, `diting_session_click`, `diting_session_input`, `diting_session_eval`, `diting_session_verdict`, `diting_session_close`, `diting_webmcp_list`, `diting_webmcp_call`, `diting_flow_run`, `diting_health`.
+Built-in tools (`tools/list`): `diting_fetch`, `diting_search`, `diting_map`, `diting_session_create`, `diting_session_navigate`, `diting_session_snapshot`, `diting_session_click`, `diting_session_input`, `diting_session_eval`, `diting_session_verdict`, `diting_session_close`, `diting_webmcp_list`, `diting_webmcp_call`, `diting_flow_run`, `diting_health`.
 
 [![yinnho/diting MCP server](https://glama.ai/mcp/servers/yinnho/diting/badges/score.svg)](https://glama.ai/mcp/servers/yinnho/diting)
 
