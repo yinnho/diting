@@ -12,17 +12,20 @@ curl -s http://127.0.0.1:8089/health
 
 `{"status":"ok","engine":"diting",...}` = 已在跑，跳到第 2 步。
 
-## 1. 安装（三选一，按序尝试）
+## 1. 安装（四选一，按序尝试）
 
 ```bash
-# 一行安装器（首选）：自动识别平台、下载、校验 sha256、放进 PATH、跑自检
-curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh && sh install.sh
+# Homebrew（macOS / Linux 首选）
+brew install yinnho/tap/diting
 
-# 或预编译二进制：去 https://github.com/yinnho/diting/releases
-# 选对应平台（macOS arm64/x64、Linux x64/arm64、Windows x64），下载 -> 校验 sha256 -> 放进 PATH
+# 或一行安装器（macOS / Linux / Windows 五平台通用）：自动识别平台、下载、校验 sha256、放进 PATH、跑自检
+curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
+
+# 或预编译二进制：去 https://github.com/yinnho/diting/releases/latest
+# 选对应平台（macOS arm64/x64、Linux x64/arm64-musl、Windows x64），下载 -> 校验 sha256 -> 放进 PATH
 
 # 或源码（要 Rust 工具链）
-git clone https://github.com/yinnho/diting && cd diting && cargo build --release
+git clone https://github.com/yinnho/diting && cd diting && cargo build --release -p diting-browser --features stealth,screenshot
 ```
 
 装完自检（特性/字体/出口体检）：
@@ -44,14 +47,12 @@ curl -s -X POST http://127.0.0.1:8089/fetch -H 'content-type: application/json' 
 
 ## 3. 装完之后你会用到什么
 
-- 读页/抓取 `POST /fetch {"url":...}`（markdown 出品）；截图 `POST /screenshot`；
-  搜索 `POST /search {"q":...}`（带本地缓存）
-- 交互浏览 `POST /session/create` → `state/click/input/eval`
-- **服务端 flow**（`workflow/<name>/flow.json`，`POST /flow/run {"name":...}`）：
-  现成能力流见仓库 `workflow/README.md` 的 routing 表——`web-read`
-  （任意页正文）、`bilibili-search`、`xueqiu-quote/trending`、`v2ex-*`
-  四件、`github-read`、`youtube-subtitles`
-- 境外站（v2ex/youtube）要引擎带 `DITING_PROXY` 环境变量启动
+- **读页/省 Token 提取**：`POST /fetch {"url":...}`（支持 `format: "citations"` 编号引用省 Token、`chunks: true` 按标题 RAG 分块、`tables: true` HTML 表格直出 JSON、`exclude_selectors` 剔除干扰区域）；截图 `POST /screenshot`；21 引擎并发搜索 `POST /search {"q":...}`
+- **Firecrawl v1/v2 本地兼容**：`POST /v1/scrape`、`/v1/search`、`/v1/map`（及 `/v2/*` 别名），Firecrawl SDK 只改 `BASE_URL` 即可无缝切换
+- **内置 15 工具 MCP stdio 服务**：`diting mcp`（零 Node.js，直接接入 Claude Code / Cursor / Codex，含 `diting_map`）
+- **交互浏览与 CDP**：`POST /session/create` → `snapshot/click/input/eval`，以及同端口 Playwright `connectOverCDP` 与原生 WebMCP
+- **服务端 flow**（`workflow/<name>/flow.json`，`POST /flow/run {"name":...}`）：0-Token 确定性重放
+- 境外站（v2ex/youtube 等）可带 `DITING_PROXY` 环境变量启动
   （如 `DITING_PROXY=socks5h://127.0.0.1:8800 diting`）；
   国内站直连不受影响（按域名清单自动分流）
 

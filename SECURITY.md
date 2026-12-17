@@ -1,9 +1,10 @@
 # Security Policy — Diting
 
 Diting is a local, single-binary Rust + V8 information engine for AI agents
-serving plain **HTTP REST**, **CDP (Chrome DevTools Protocol / Playwright)**,
-and **native WebMCP** (enabled by default), with lazy multi-Isolate Web Workers
-and optional local plugins.
+serving plain **HTTP REST**, **Firecrawl v1/v2 compatibility**, **CDP (Chrome
+DevTools Protocol / Playwright)**, **native WebMCP** (enabled by default), and
+a built-in **15-tool MCP JSON-RPC 2.0 stdio server (`diting mcp`)**, with lazy
+multi-Isolate Web Workers and optional local plugins.
 
 By design, Diting fetches and executes content from arbitrary, untrusted
 origins. The trust boundary it must hold is: **page content is data, never
@@ -13,7 +14,7 @@ consuming tool output.
 ## Supported versions
 
 Security fixes land on `main` and ship in the next tagged release (current
-release line: **`v0.15.x`**). Only the latest release line receives backports.
+release line: **`v0.16.x`**). Only the latest release line receives backports.
 
 Ahead of `v0.15.0`, the engine completed **65 focused security and robustness
 hardening rounds** covering V8/WebIDL recursion & sparse-iterator OOM bounds,

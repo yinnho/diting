@@ -39,17 +39,23 @@ The routes below assume a local instance at `http://127.0.0.1:8089`. If not
 installed yet (or ask the user to):
 
 ```bash
-# Prebuilt binary for macOS / Linux / Windows git-bash
+# Homebrew (macOS / Linux)
+brew install yinnho/tap/diting
+
+# Or universal 5-platform installer (macOS / Linux / Windows git-bash)
 # (download, review, then run — never blind-pipe)
-curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh
+curl -fsSL https://diting.aginx.net/install.sh -o install.sh
 less install.sh && sh install.sh
 ```
 
 Start and verify:
 
 ```bash
-diting &          # listens on 0.0.0.0:8089
+DITING_BIND=127.0.0.1:8089 diting &   # HTTP / CDP / Firecrawl v1/v2 / WebMCP on :8089
 curl http://127.0.0.1:8089/health
+
+# Or launch the built-in 15-tool MCP JSON-RPC 2.0 stdio server directly (zero Node.js)
+diting mcp
 ```
 
 ## Standing rules (always in effect)
@@ -84,10 +90,13 @@ curl http://127.0.0.1:8089/health
 
 | Intent | Route | Key params |
 |--------|------|-----------|
-| Read a single page (article/docs/blog) | `BASE/fetch` | `url`, `format`(default markdown), `selector`, `js_extract` |
+| Read a single page (article/docs/blog) | `BASE/fetch` | `url`, `format` (`markdown` / `citations` / `text` / `html`), `selector`, `exclude_selectors`, `reference_links`, `chunks`, `chunk_max_chars`, `tables`, `js_extract` |
 | JS-rendered page / pull structured data | `BASE/fetch` | `js_extract:{expression, timeout_ms}`, `wait_secs` |
 | Search the web / find info | `BASE/search` | `q`, `fetch_top`(fetch top N bodies), `categories`(general/images/news) |
 | Image search (direct image URLs) | `BASE/search` | `categories:"images"`, results' `url` is `curl -o`-able |
+| Discover URLs on a site (sitemap + BFS) | `BASE/v1/map` (`BASE/v2/map`) | `url`, `limit`, `search`, `includeSubdomains` |
+| Firecrawl-compatible clients (v1/v2) | `BASE/v1/scrape`, `BASE/v1/search`, `BASE/v1/map` (and `/v2/*`) | `formats` (`markdown`/`citations`/`html`/`links`), `onlyMainContent`, `includeTags`, `excludeTags`, `waitFor`, `actions` |
+| Built-in MCP stdio server (15 tools) | `diting mcp` | Zero Node.js JSON-RPC 2.0 stdio server (`diting_fetch`, `diting_search`, `diting_map`, sessions, WebMCP, etc.) |
 | Run JS on a page (one-shot) | `BASE/eval` | `url`, `script`(async/Promise supported) |
 | Click one element, done | `BASE/click` | `url`, `selector` |
 | Screenshot as visual input | `BASE/screenshot` | `url`, `full_page`, `wait_secs`, `selector`(crop / element rects) |
@@ -99,7 +108,6 @@ curl http://127.0.0.1:8089/health
 | Markdown → HTML artifact | `BASE/render_markdown` | `markdown`, `theme`, `preset`, `quality`, `motion` |
 | Text → image (cover/card/title) | `BASE/render` → `BASE/screenshot` | `kind`,`title`,`body`(card rows),`theme`; pipe `{html,width,height}` + `full_page:false` into `/screenshot` |
 | HTML/CSS animation → video | `BASE/video` | `html` (CSS keyframes or `__timelines`), `fps`, `hold_tail_secs` — same frame every seek, no wall clock |
-| Firecrawl-compatible clients | `BASE/v1/scrape` | `actions` runs a single-page session flow |
 | Existing Playwright / Puppeteer script | CDP `connectOverCDP(BASE)` | `page.goto`, `page.setContent`, `page.evaluate`, `locator.click`, `locator.fill`, `page.screenshot({path})`. `/json/version` reports `diting`. Off-screen targets are scrolled into view. Several clients can connect; disconnect closes only that client's pages |
 
 ## Flows (record once, replay free)
