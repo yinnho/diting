@@ -311,8 +311,14 @@ fn populate_unmodeled_var_props(
 
     // 1. Matched stylesheet rules from the per-sheet-epoch cached Arc (zero
     //    cloning of rules or declarations across getComputedStyle calls).
+    //    Skip selector matching entirely when every declaration in the rule is
+    //    already populated in `obj` (modeled properties like `color`/`padding`
+    //    account for >95% of `var()` rules on modern SPAs).
     if let Some(rules) = cached_unmodeled_var_rules(gs) {
         for (sel, decls) in rules.iter() {
+            if decls.iter().all(|(prop, _, _)| obj.contains_key(prop)) {
+                continue;
+            }
             if dom.matches_selector(nid, sel).unwrap_or(false) {
                 for (prop, val_no_imp, is_imp) in decls {
                     if obj.contains_key(prop) {
@@ -869,6 +875,35 @@ pub(super) fn computed_style_snapshot_json(
     }
 }
 
+/// Lightweight accumulated CSS `zoom` factor for one element (for
+/// `Element.currentCSSZoom` and `IntersectionObserver` clipping) without
+/// building the full `computed_style` JSON snapshot.
+#[cfg(feature = "screenshot")]
+pub(super) fn css_zoom_str(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
+    let epoch = dom.layout_epoch();
+    ensure_styles_needed(gs, dom, epoch, Some(nid));
+    let zoom = gs
+        .layout_cache
+        .borrow()
+        .as_ref()
+        .and_then(|(e, run)| {
+            (*e == epoch)
+                .then(|| run.2.get(&nid).map(|s| s.zoom_accum))
+                .flatten()
+        })
+        .or_else(|| {
+            gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
+                (*e == epoch)
+                    .then(|| styles.get(&nid).map(|s| s.zoom_accum))
+                    .flatten()
+            })
+        });
+    match zoom {
+        Some(z) if z.is_finite() && z > 0.0 && (z - 1.0).abs() > 1e-6 => z.to_string(),
+        _ => "1".to_string(),
+    }
+}
+
 /// `display` / `white-space` / `text-transform` for one element, as a small JSON object.
 #[cfg(feature = "screenshot")]
 pub(super) fn inner_text_style_json(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
@@ -1081,5 +1116,36 @@ mod tests {
         assert_eq!(val["retained"], 64);
         assert_eq!(val["oldestEvicted"], true);
         assert_eq!(val["newestKept"], true);
+    }
+
+    #[test]
+    fn css_zoom_str_reads_zoom_accum_and_var_rules_skip_modeled_props() {
+        let mut extra_rules = String::new();
+        for i in 0..320 {
+            extra_rules.push_str(&format!(".unused-{i} {{ color: var(--brand); }}\n"));
+        }
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+                :root {{ --brand: rgb(11, 22, 33); --att: local; }}
+                {extra_rules}
+                #outer {{ zoom: 1.5; }}
+                #inner {{ color: var(--brand); background-attachment: var(--att); }}
+            </style></head><body>
+                <div id="plain"></div>
+                <div id="outer"><div id="inner"></div></div>
+            </body></html>"#
+        );
+        let dom = diting_dom::parse_html(&html);
+        let plain = dom.query_selector("#plain").unwrap().unwrap();
+        let inner = dom.query_selector("#inner").unwrap().unwrap();
+        let gs = JsState::new();
+
+        assert_eq!(css_zoom_str(&gs, &dom, plain), "1");
+        assert_eq!(css_zoom_str(&gs, &dom, inner), "1.5");
+
+        let snap_raw = computed_style_snapshot_json(&gs, &dom, inner, "");
+        let snap: serde_json::Value = serde_json::from_str(&snap_raw).unwrap();
+        assert_eq!(snap["color"], "rgb(11, 22, 33)");
+        assert_eq!(snap["background-attachment"], "local");
     }
 }

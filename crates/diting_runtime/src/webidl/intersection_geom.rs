@@ -278,7 +278,7 @@ pub(super) fn elem_overflow_clip_box(
         if let Some(g) =
             super::domcore_elem_box_d2::query_client_offset_geom(scope, global, el, false)
         {
-            let z = super::domcore_elem_box_d2::query_current_css_zoom(scope, global, el);
+            let z = super::domcore_elem_box_d2::query_node_css_zoom(scope, global, el);
             return Some(ClipBox {
                 pos_fixed,
                 ox_clips,
@@ -467,6 +467,7 @@ pub(super) fn evaluate_target_intersection(
     global: Local<v8::Object>,
     root_ctx: &RootClipContext<'_>,
     to: Local<v8::Object>,
+    cache: &mut super::intersection_api::IoPassCache,
 ) -> TargetGeom {
     let active = is_target_in_active_document(scope, to);
     if !active {
@@ -500,7 +501,7 @@ pub(super) fn evaluate_target_intersection(
     let in_root_tree = root_ctx
         .root_el
         .is_none_or(|r| is_shadow_including_descendant(scope, to, r));
-    let has_box = root_ctx.root_has_box && !has_display_none_in_chain(scope, global, to);
+    let has_box = root_ctx.root_has_box && !cache.has_display_none_chain(scope, global, to);
     if !in_root_tree || !has_box {
         return TargetGeom {
             active: true,
@@ -564,11 +565,15 @@ pub(super) fn evaluate_target_intersection(
             {
                 break;
             }
-            if super::intersection_proj_d2::has_degenerate_3d_transform(scope, global, anc) {
+            if scope.is_execution_terminating() {
+                break;
+            }
+            let (deg_3d, cb_opt, cp_bbox) = cache.eval_ancestor_clip(scope, global, anc);
+            if deg_3d {
                 ix1 = ix0 - 1.0;
                 break;
             }
-            if let Some(cb) = elem_overflow_clip_box(scope, global, anc) {
+            if let Some(cb) = cb_opt {
                 let (mut cx0, mut cy0, mut cx1, mut cy1) = (
                     if cb.ox_clips { cb.x } else { f64::NEG_INFINITY },
                     if cb.oy_clips { cb.y } else { f64::NEG_INFINITY },
@@ -583,9 +588,7 @@ pub(super) fn evaluate_target_intersection(
                         f64::INFINITY
                     },
                 );
-                if let Some((px0, py0, px1, py1)) = super::intersection_proj_d2::elem_clip_path_bbox(
-                    scope, global, anc, cb.x, cb.y, cb.w, cb.h,
-                ) {
+                if let Some((px0, py0, px1, py1)) = cp_bbox {
                     cx0 = cx0.max(px0);
                     cy0 = cy0.max(py0);
                     cx1 = cx1.min(px1);

@@ -11,7 +11,7 @@ use super::cssom_value;
 use super::dom::parse_nid;
 use super::dom::DomCmd;
 #[cfg(feature = "screenshot")]
-use super::dom_style_snap::{computed_style_snapshot_json, inner_text_style_json};
+use super::dom_style_snap::{computed_style_snapshot_json, css_zoom_str, inner_text_style_json};
 #[cfg(feature = "screenshot")]
 pub(super) use super::hit_test::hit_test_point_impl;
 #[cfg(feature = "screenshot")]
@@ -992,6 +992,13 @@ pub(crate) fn dom_cmd_scroll_style(
             };
             inner_text_style_json(gs, dom, nid)
         }
+        #[cfg(feature = "screenshot")]
+        "css_zoom" => {
+            let Some(nid) = parse_nid(&arg1) else {
+                return Ok("1".into());
+            };
+            css_zoom_str(gs, dom, nid)
+        }
         // Compact Mock-layout width sizing hint from the cached CSS cascade:
         // returns an explicit CSS pixel width (e.g. "240"), "shrink" for
         // inline-level / boxless / multi-item horizontal flex-bar items,
@@ -1035,6 +1042,8 @@ pub(crate) fn dom_cmd_scroll_style(
         "computed_style" => "null".into(),
         #[cfg(not(feature = "screenshot"))]
         "inner_text_style" => "null".into(),
+        #[cfg(not(feature = "screenshot"))]
+        "css_zoom" => "1".into(),
         #[cfg(not(feature = "screenshot"))]
         "mock_box_width" => "null".into(),
         #[cfg(not(feature = "screenshot"))]

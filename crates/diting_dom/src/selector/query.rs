@@ -24,7 +24,7 @@ thread_local! {
         std::collections::HashMap<String, std::sync::Arc<SelectorList<DitingSelector>>>,
     > = std::cell::RefCell::new(std::collections::HashMap::with_capacity(64));
 }
-const SELECTOR_CACHE_CAP: usize = 256;
+const SELECTOR_CACHE_CAP: usize = 1024;
 const SELECTOR_CACHE_MAX_LEN: usize = 4096;
 const MAX_SELECTOR_NESTING_DEPTH: usize = 64;
 

@@ -8,7 +8,8 @@ use super::finalize_window::{
     wm_set, RawCb,
 };
 use super::intersection_geom::{
-    build_root_clip_context, evaluate_target_intersection, make_rect_init, parse_io_init, ro_rect,
+    build_root_clip_context, elem_overflow_clip_box, evaluate_target_intersection,
+    flat_tree_parent, make_rect_init, parse_io_init, ro_rect, ClipBox,
 };
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create,
@@ -56,6 +57,81 @@ const IO_PROPS: &[&str] = &[
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+type AncestorClipEval = (bool, Option<ClipBox>, Option<(f64, f64, f64, f64)>);
+
+/// Per-observer-pass memoization for shared ancestor chains (valid while
+/// computing a batch of targets before any user JS callback mutates the DOM).
+#[derive(Default)]
+pub(super) struct IoPassCache {
+    display_none_chain: std::collections::HashMap<i32, bool>,
+    ancestors: std::collections::HashMap<i32, AncestorClipEval>,
+}
+
+impl IoPassCache {
+    pub(super) fn has_display_none_chain(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        global: Local<'_, v8::Object>,
+        el: Local<'_, v8::Object>,
+    ) -> bool {
+        let mut visited = Vec::new();
+        let mut cur = Some(el);
+        let mut result = false;
+        for _ in 0..4096 {
+            let Some(node) = cur else {
+                break;
+            };
+            if scope.is_execution_terminating() {
+                return false;
+            }
+            if let Some(id) = super::domcore_node_d2::nid_i32(scope, node) {
+                if let Some(&cached) = self.display_none_chain.get(&id) {
+                    result = cached;
+                    break;
+                }
+                visited.push(id);
+            }
+            if super::font_presence_d1l::display_none_rust(scope, global, node) {
+                result = true;
+                break;
+            }
+            cur = flat_tree_parent(scope, node);
+        }
+        for id in visited {
+            self.display_none_chain.insert(id, result);
+        }
+        result
+    }
+
+    pub(super) fn eval_ancestor_clip(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        global: Local<v8::Object>,
+        anc: Local<v8::Object>,
+    ) -> AncestorClipEval {
+        let anc_nid = super::domcore_node_d2::nid_i32(scope, anc);
+        if let Some(cached) = anc_nid.and_then(|id| self.ancestors.get(&id).copied()) {
+            return cached;
+        }
+        let deg = super::intersection_proj_d2::has_degenerate_3d_transform(scope, global, anc);
+        let (cb_opt, cp) = if deg {
+            (None, None)
+        } else if let Some(cb) = elem_overflow_clip_box(scope, global, anc) {
+            let cp = super::intersection_proj_d2::elem_clip_path_bbox(
+                scope, global, anc, cb.x, cb.y, cb.w, cb.h,
+            );
+            (Some(cb), cp)
+        } else {
+            (None, None)
+        };
+        let entry = (deg, cb_opt, cp);
+        if let Some(id) = anc_nid {
+            self.ancestors.insert(id, entry);
+        }
+        entry
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FireMode {
@@ -158,8 +234,12 @@ fn fire_observer(
         .get(scope, pend_k.into())
         .and_then(|v| Local::<v8::Set>::try_from(v).ok());
     let mut min_wait_ms: Option<f64> = None;
+    let mut pass_cache = IoPassCache::default();
 
     for &target in targets {
+        if scope.is_execution_terminating() {
+            return;
+        }
         let Ok(to) = Local::<v8::Object>::try_from(target) else {
             continue;
         };
@@ -169,7 +249,7 @@ fn fire_observer(
         if is_initial && prev_key.is_some() {
             continue;
         }
-        let tg = evaluate_target_intersection(scope, global, &root_ctx, to);
+        let tg = evaluate_target_intersection(scope, global, &root_ctx, to, &mut pass_cache);
         if !tg.active && prev_key.is_none() {
             // W3C IO §3.2.8 & issue #457: skip initial notification when the
             // target is disconnected or uses the implicit root in an inactive
@@ -795,6 +875,9 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
         return;
     };
     ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, false).into());
+    if scope.is_execution_terminating() {
+        return;
+    }
     let (Some(slots_wm), Some(live_arr)) = (
         ctx_arr
             .get_index(scope, 0)
@@ -818,6 +901,9 @@ unsafe extern "C" fn cb_io_refire_microtask(info: *const FunctionCallbackInfo) {
     let ck = v8::String::new(scope, "connected").unwrap();
     let tk = v8::String::new(scope, "targets").unwrap();
     for obs in snapshot {
+        if scope.is_execution_terminating() {
+            return;
+        }
         let Some(st) =
             wm_get(scope, slots_wm, obs.into()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
         else {
@@ -870,6 +956,16 @@ unsafe extern "C" fn cb_io_mo_cb(info: *const FunctionCallbackInfo) {
 }
 
 fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array>) {
+    if scope.is_execution_terminating() {
+        return;
+    }
+    if ctx_arr
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        .is_none_or(|a| a.length() == 0)
+    {
+        return;
+    }
     if ctx_arr
         .get_index(scope, 5)
         .is_some_and(|v| v.boolean_value(scope))
@@ -877,15 +973,36 @@ fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array
         return;
     }
     ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, true).into());
+    let Some(cb) = v8::Function::builder_raw(cb_io_refire_microtask)
+        .data(ctx_arr.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    else {
+        ctx_arr.set_index(scope, 5, v8::Boolean::new(scope, false).into());
+        return;
+    };
+    // W3C IntersectionObserver §3.2 ("Update intersection observations steps"):
+    // schedule mutation/scroll rechecks on a macrotask turn rather than inside
+    // the same microtask checkpoint. A microtask re-entry loop pinned
+    // `MicrotaskQueue::PerformCheckpoint` across dozens of SPA render mutations,
+    // starving Tokio's I/O reactor (`op_fetch_url`) and timeouts.
+    let global = scope.get_current_context().global(scope);
+    let stk = v8::String::new(scope, "setTimeout").unwrap();
+    if let Some(st_fn) = global
+        .get(scope, stk.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let zero = v8::Integer::new(scope, 0);
+        if st_fn
+            .call(scope, global.into(), &[cb.into(), zero.into()])
+            .is_some()
+        {
+            return;
+        }
+    }
     if let Some(resolver) = v8::PromiseResolver::new(scope) {
         let _ = resolver.resolve(scope, v8::undefined(scope).into());
-        if let Some(cb) = v8::Function::builder_raw(cb_io_refire_microtask)
-            .data(ctx_arr.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope)
-        {
-            let _ = resolver.get_promise(scope).then(scope, cb);
-        }
+        let _ = resolver.get_promise(scope).then(scope, cb);
     }
 }
 

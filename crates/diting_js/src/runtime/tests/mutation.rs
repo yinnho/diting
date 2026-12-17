@@ -635,3 +635,46 @@ async fn observers_redeliver_only_on_change() {
         "mutation batches re-delivered an unmoved target: {v}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn intersection_observer_mutation_refire_yields_to_macrotask_queue() {
+    // Regression: scheduling IntersectionObserver's mutation recheck via a
+    // microtask (`Promise.resolve().then`) let DOM-mutating IO callbacks spin
+    // inside a single V8 PerformCheckpoint, starving sibling macrotasks and
+    // Tokio I/O. Scheduling on a macrotask turn lets timers interleave cleanly.
+    let mut rt = setup_runtime(
+        "<html><body><div id=wrap style='overflow:hidden;width:200px;height:200px'><div id=t style='width:50px;height:50px'></div></div></body></html>",
+    );
+    let script = r#"async () => {
+        const wrap = document.getElementById('wrap');
+        const t = document.getElementById('t');
+        const order = [];
+        let deliveries = 0;
+        const io = new IntersectionObserver(entries => {
+            deliveries++;
+            if (deliveries === 1) {
+                order.push('io1');
+                t.setAttribute('data-step', '1');
+                const child = document.createElement('span');
+                child.textContent = 'mounted';
+                wrap.appendChild(child);
+            }
+        });
+        io.observe(t);
+        setTimeout(() => order.push('timer'), 0);
+        await new Promise(r => setTimeout(r, 40));
+        io.disconnect();
+        return { deliveries, hasTimer: order.includes('timer'), hasIo: order.includes('io1') };
+    }"#;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["hasIo"], serde_json::json!(true), "IO should fire: {v}");
+    assert_eq!(
+        v["hasTimer"],
+        serde_json::json!(true),
+        "macrotask timer must not be starved by IO mutation recheck: {v}"
+    );
+}

@@ -52,6 +52,29 @@ pub(crate) fn domcore_elem_box_external_refs() -> [RawCb; 22] {
     ]
 }
 
+pub(super) fn query_node_css_zoom(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> f64 {
+    let Some(nid) = nid_i32(scope, el) else {
+        return 1.0;
+    };
+    v8::tc_scope!(let tc, scope);
+    let cmd = v8_str(tc, "css_zoom");
+    let a1 = v8_str(tc, &nid.to_string());
+    let emp = v8_str(tc, "");
+    let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return 1.0;
+    }
+    raw.and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .and_then(|s| s.to_rust_string_lossy(tc).parse::<f64>().ok())
+        .filter(|z| z.is_finite() && *z > 0.0)
+        .unwrap_or(1.0)
+}
+
 pub(super) fn query_current_css_zoom(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -61,28 +84,7 @@ pub(super) fn query_current_css_zoom(
     if !conn || super::intersection_geom::has_display_none_in_chain(scope, global, el) {
         return 1.0;
     }
-    let Some(nid) = nid_i32(scope, el) else {
-        return 1.0;
-    };
-    let raw_opt = {
-        v8::tc_scope!(let tc, scope);
-        let cmd = v8_str(tc, "computed_style");
-        let a1 = v8_str(tc, &nid.to_string());
-        let emp = v8_str(tc, "");
-        let raw = call_global(tc, global, "_domRaw", &[cmd.into(), a1.into(), emp.into()]);
-        if tc.has_terminated() || !tc.can_continue() {
-            tc.rethrow();
-            return 1.0;
-        }
-        raw.and_then(|v| Local::<v8::String>::try_from(v).ok())
-            .and_then(|s| v8::json::parse(tc, s))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|o| get_prop(tc, o, "_zoom_accum"))
-            .and_then(|v| v.to_string(tc))
-            .and_then(|s| s.to_rust_string_lossy(tc).parse::<f64>().ok())
-            .filter(|z| z.is_finite() && *z > 0.0)
-    };
-    raw_opt.unwrap_or(1.0)
+    query_node_css_zoom(scope, global, el)
 }
 
 unsafe extern "C" fn cb_el_current_css_zoom_get(info: *const FunctionCallbackInfo) {
