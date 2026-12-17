@@ -6,7 +6,9 @@
 //! batch 202 to ride under the layering audit's god-file cap — pure index
 //! and sync logic; the parse/adapter face stays in the parent module.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hasher as _;
 use std::sync::Arc;
 
 use diting_selectors::context::QuirksMode;
@@ -23,82 +25,41 @@ use super::rule_compile::{
 use super::{DitingSelector, DomElement};
 use crate::tree::{DomTree, NodeId};
 
-/// Rule index element stored in [`RuleIndex`] buckets: `u32` on cached/probed
-/// indices (halving bucket RAM on 64-bit) and `usize` for the temporary
-/// shadow-matcher face in `shadow_match.rs`.
-pub(super) trait RuleIdx: Copy + Ord {
-    fn from_rule_index(idx: usize) -> Self;
-    fn as_usize(self) -> usize;
-}
-
-impl RuleIdx for u32 {
-    #[inline]
-    fn from_rule_index(idx: usize) -> Self {
-        u32::try_from(idx).expect("CSS rule index exceeds u32::MAX")
-    }
-
-    #[inline]
-    fn as_usize(self) -> usize {
-        self as usize
-    }
-}
-
-impl RuleIdx for usize {
-    #[inline]
-    fn from_rule_index(idx: usize) -> Self {
-        idx
-    }
-
-    #[inline]
-    fn as_usize(self) -> usize {
-        self
-    }
-}
-
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-/// Independent 128-bit hash of one selector string (length-prefixed so
-/// distinct texts never share a lane).
+/// Independent 128-bit hash of one selector string using std's pre-optimized
+/// SipHash-1-3 (`DefaultHasher`) over two domain-separated lanes (so debug-mode
+/// builds avoid byte-by-byte unoptimized Rust loops).
 fn hash_selector_pair(sel: &str) -> (u64, u64) {
     let bytes = sel.as_bytes();
-    let len = bytes.len() as u64;
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ len;
-    let mut h2: u64 = 0x243f_6a88_85a3_08d3 ^ len.rotate_left(32);
-    for &b in bytes {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(13)
-            ^ u64::from(b).wrapping_add(0x517c_c1b7_2722_0a95);
-    }
-    (splitmix64(h1), splitmix64(h2))
+    let mut h1 = DefaultHasher::new();
+    h1.write_u8(0x01);
+    h1.write_usize(bytes.len());
+    h1.write(bytes);
+    let mut h2 = DefaultHasher::new();
+    h2.write_u64(0x243f_6a88_85a3_08d3);
+    h2.write_usize(bytes.len());
+    h2.write(bytes);
+    h2.write_u8(0xff);
+    (h1.finish(), h2.finish())
 }
 
 /// Deterministic 128-bit fingerprint `(count, h1, h2)` of an ordered selector
 /// slice, with a per-selector length separator so `["ab", "c"] != ["a", "bc"]`.
 fn selectors_fingerprint(rule_selectors: &[&str]) -> (usize, u64, u64) {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x243f_6a88_85a3_08d3;
+    let mut h1 = DefaultHasher::new();
+    let mut h2 = DefaultHasher::new();
+    h1.write_usize(rule_selectors.len());
+    h2.write_u64(0x9e37_79b9_7f4a_7c15);
+    h2.write_usize(rule_selectors.len());
     for &sel in rule_selectors {
-        let len = sel.len() as u64;
-        h1 ^= len;
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 ^= len.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        h2 = h2.rotate_left(17).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        for &b in sel.as_bytes() {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-            h2 ^= u64::from(b);
-            h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(7);
-        }
-        h1 = splitmix64(h1 ^ 0xff);
-        h2 = splitmix64(h2 ^ 0xa5a5_a5a5_a5a5_a5a5);
+        let bytes = sel.as_bytes();
+        h1.write_usize(bytes.len());
+        h1.write(bytes);
+        h1.write_u8(0xff);
+        h2.write_u8(0xa5);
+        h2.write_usize(bytes.len());
+        h2.write(bytes);
     }
-    (rule_selectors.len(), h1, h2)
+    (rule_selectors.len(), h1.finish(), h2.finish())
 }
 
 fn selector_hashes_box(rule_selectors: &[&str]) -> Box<[(u64, u64)]> {
@@ -108,8 +69,11 @@ fn selector_hashes_box(rule_selectors: &[&str]) -> Box<[(u64, u64)]> {
         .collect()
 }
 
-fn compact_buckets<I>(map: &mut HashMap<String, Vec<I>>) {
+fn compact_buckets(map: &mut HashMap<String, Vec<u32>>) {
     for v in map.values_mut() {
+        // Buckets are populated in non-decreasing rule order; deduplicating
+        // once here guarantees strictly ascending unique entries per bucket.
+        v.dedup();
         v.shrink_to_fit();
     }
     map.shrink_to_fit();
@@ -183,7 +147,7 @@ impl DomTree {
         rule_selectors: &[&str],
         probe_ids: Vec<NodeId>,
     ) -> RuleMatchSets {
-        let index = self.compile_rule_index_compact(rule_selectors);
+        let index = self.compile_rule_index(rule_selectors);
         let mut hits = HashMap::new();
         let mut pseudo_hits = HashMap::new();
         self.probe_elements_into(&index, probe_ids, &mut hits, &mut pseudo_hits);
@@ -200,15 +164,7 @@ impl DomTree {
     /// far from free on real sheets (~7ms for 1.7MB), so the incremental
     /// path parks the compact `u32` index in [`MatchCacheBox`] with selector
     /// fingerprints — and a changed rule list re-parses only unseen selectors.
-    pub(super) fn compile_rule_index(&self, rule_selectors: &[&str]) -> RuleIndex<usize> {
-        self.compile_rule_index_typed(rule_selectors)
-    }
-
-    fn compile_rule_index_compact(&self, rule_selectors: &[&str]) -> RuleIndex<u32> {
-        self.compile_rule_index_typed(rule_selectors)
-    }
-
-    fn compile_rule_index_typed<I: RuleIdx>(&self, rule_selectors: &[&str]) -> RuleIndex<I> {
+    pub(super) fn compile_rule_index(&self, rule_selectors: &[&str]) -> RuleIndex {
         self.assemble_rule_index(
             rule_selectors
                 .iter()
@@ -226,15 +182,15 @@ impl DomTree {
     /// Build the buckets and `:has` subject sets over per-rule compiled
     /// selectors. Quirks enters only here (both spellings bucketed), so a
     /// [`CompiledRule`] is reusable across a quirks flip.
-    fn assemble_rule_index<I: RuleIdx>(&self, mut rules: Vec<CompiledRule>) -> RuleIndex<I> {
-        let mut by_id: HashMap<String, Vec<I>> = HashMap::new();
-        let mut by_class: HashMap<String, Vec<I>> = HashMap::new();
-        let mut by_attr: HashMap<String, Vec<I>> = HashMap::new();
-        let mut by_tag: HashMap<String, Vec<I>> = HashMap::new();
+    fn assemble_rule_index(&self, mut rules: Vec<CompiledRule>) -> RuleIndex {
+        let mut by_id: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_class: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_attr: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_tag: HashMap<String, Vec<u32>> = HashMap::new();
         // Rules where no sub-selector has an id/class/tag key (universal,
         // attr-only, pseudo-only compounds) stay candidates for every
         // element.
-        let mut unkeyed: Vec<I> = Vec::new();
+        let mut unkeyed: Vec<u32> = Vec::new();
         // In quirks mode class/id matching is ASCII-case-insensitive, so a
         // probe must reach rules keyed in the other case: bucket and probe
         // both spellings there. Over-bucketing is always safe (the matcher
@@ -257,38 +213,37 @@ impl DomTree {
             Vec<u32>,
         ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (ri, rule) in rules.iter().enumerate() {
-            let ri_idx = I::from_rule_index(ri);
-            let ri_u32 = u32::from_rule_index(ri);
+            let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
             let mut bucketed = false;
             let mut has_unkeyed = rule.keys.is_empty();
             for key in &rule.keys {
                 match key {
                     Some(RuleKey::Id(id)) => {
-                        by_id.entry(id.clone()).or_default().push(ri_idx);
+                        by_id.entry(id.clone()).or_default().push(ri_u32);
                         if quirks {
                             by_id
                                 .entry(id.to_ascii_lowercase())
                                 .or_default()
-                                .push(ri_idx);
+                                .push(ri_u32);
                         }
                         bucketed = true;
                     }
                     Some(RuleKey::Class(class)) => {
-                        by_class.entry(class.clone()).or_default().push(ri_idx);
+                        by_class.entry(class.clone()).or_default().push(ri_u32);
                         if quirks {
                             by_class
                                 .entry(class.to_ascii_lowercase())
                                 .or_default()
-                                .push(ri_idx);
+                                .push(ri_u32);
                         }
                         bucketed = true;
                     }
                     Some(RuleKey::Attr(attr)) => {
-                        by_attr.entry(attr.clone()).or_default().push(ri_idx);
+                        by_attr.entry(attr.clone()).or_default().push(ri_u32);
                         bucketed = true;
                     }
                     Some(RuleKey::Tag(tag)) => {
-                        by_tag.entry(tag.clone()).or_default().push(ri_idx);
+                        by_tag.entry(tag.clone()).or_default().push(ri_u32);
                         bucketed = true;
                     }
                     None => {
@@ -297,7 +252,7 @@ impl DomTree {
                 }
             }
             if has_unkeyed || !bucketed {
-                unkeyed.push(ri_idx);
+                unkeyed.push(ri_u32);
             }
             let d = &rule.deps;
             for (table, keys) in [
@@ -332,6 +287,7 @@ impl DomTree {
         compact_buckets(&mut by_class);
         compact_buckets(&mut by_attr);
         compact_buckets(&mut by_tag);
+        unkeyed.dedup();
         unkeyed.shrink_to_fit();
         let hashes_for = |list: Option<&SelectorList<DitingSelector>>| -> Vec<AncestorHashes> {
             list.map(|l| {
@@ -398,9 +354,9 @@ impl DomTree {
     /// Probe elements against the compiled index, appending matches to the
     /// (possibly pre-populated, possibly purge-filtered) hit maps. Shared by
     /// the full build and the incremental sync so the two cannot drift.
-    fn probe_elements_into<I: RuleIdx>(
+    fn probe_elements_into(
         &self,
-        index: &RuleIndex<I>,
+        index: &RuleIndex,
         probe_ids: impl IntoIterator<Item = NodeId>,
         hits: &mut HashMap<usize, Vec<(usize, u32)>>,
         pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
@@ -408,9 +364,9 @@ impl DomTree {
         self.probe_elements_into_scoped(index, probe_ids, false, hits, pseudo_hits);
     }
 
-    pub(super) fn probe_elements_into_scoped<I: RuleIdx>(
+    pub(super) fn probe_elements_into_scoped(
         &self,
-        index: &RuleIndex<I>,
+        index: &RuleIndex,
         probe_ids: impl IntoIterator<Item = NodeId>,
         isolate_outer_shadow: bool,
         hits: &mut HashMap<usize, Vec<(usize, u32)>>,
@@ -419,7 +375,7 @@ impl DomTree {
         let quirks_mode = self.selector_quirks_mode();
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut anc_bloom = AncestorBloom::new();
-        let mut candidates: Vec<I> = Vec::new();
+        let mut candidates: Vec<usize> = Vec::new();
         for desc_id in probe_ids {
             if isolate_outer_shadow
                 && !index.has_part_rules
@@ -430,12 +386,24 @@ impl DomTree {
                 continue;
             }
             candidates.clear();
+            let mut need_sort = false;
             let raw_parent = self.with_node(desc_id, |n| {
                 let name = n.as_element()?;
-                candidates.extend_from_slice(&index.unkeyed);
-                let mut probe = |bucket: &HashMap<String, Vec<I>>, key: &str| {
+                if !index.unkeyed.is_empty() {
+                    candidates.extend(index.unkeyed.iter().map(|&r| r as usize));
+                }
+                let mut probe = |bucket: &HashMap<String, Vec<u32>>, key: &str| {
                     if let Some(rules) = bucket.get(key) {
-                        candidates.extend_from_slice(rules);
+                        if !rules.is_empty() {
+                            if !need_sort {
+                                if let Some(&last) = candidates.last() {
+                                    if (rules[0] as usize) <= last {
+                                        need_sort = true;
+                                    }
+                                }
+                            }
+                            candidates.extend(rules.iter().map(|&r| r as usize));
+                        }
                     }
                 };
                 // Tag selectors bucket under the parser's lower_name; HTML tags
@@ -482,8 +450,10 @@ impl DomTree {
             if candidates.is_empty() {
                 continue;
             }
-            candidates.sort_unstable();
-            candidates.dedup();
+            if need_sort {
+                candidates.sort_unstable();
+                candidates.dedup();
+            }
             let parent_elem =
                 raw_parent.filter(|&p| self.with_node(p, |pn| pn.is_element()).unwrap_or(false));
             anc_bloom.sync_to_parent(self, parent_elem);
@@ -496,8 +466,7 @@ impl DomTree {
                 MatchingForInvalidation::No,
             );
             let element = DomElement::new(self, desc_id);
-            for ri_raw in candidates.drain(..) {
-                let ri = ri_raw.as_usize();
+            for &ri in &candidates {
                 let rh = &index.rule_hashes[ri];
                 if let Some(list) = index.rules[ri].plain.as_ref() {
                     if let Some(spec) = matched_selector_specificity(
@@ -650,7 +619,7 @@ impl DomTree {
             Some(_) | None => {
                 // First run (or isolation-posture switch): full build against
                 // fresh buckets, then park the result for the next sync.
-                let index = self.compile_rule_index_compact(rule_selectors);
+                let index = self.compile_rule_index(rule_selectors);
                 let mut hits = HashMap::new();
                 let mut pseudo_hits = HashMap::new();
                 let probe_ids = if isolate_outer_shadow && !index.has_part_rules {
@@ -959,7 +928,7 @@ impl DomTree {
                         }
                     }
                 }
-                let sub: RuleIndex<u32> =
+                let sub =
                     tree.assemble_rule_index(rules.iter().map(|&r| src_rules[r].clone()).collect());
                 let mut sub_hits = HashMap::new();
                 let mut sub_pseudo = HashMap::new();
@@ -1322,7 +1291,7 @@ impl DomTree {
                 }
             })
             .collect();
-        let index: RuleIndex<u32> = self.assemble_rule_index(compiled);
+        let index = self.assemble_rule_index(compiled);
         let mut hits = HashMap::new();
         let mut pseudo_hits = HashMap::new();
         let mut fresh: Vec<usize> = Vec::new();
@@ -1346,7 +1315,7 @@ impl DomTree {
             // A sub-index of just the fresh rules: probing the full index
             // and filtering would still gather every bucket's candidates
             // (thousands of `... span` rules per span on atomic sheets).
-            let sub: RuleIndex<u32> =
+            let sub =
                 self.assemble_rule_index(fresh.iter().map(|&j| index.rules[j].clone()).collect());
             let mut sub_hits = HashMap::new();
             let mut sub_pseudo = HashMap::new();
@@ -1444,16 +1413,16 @@ pub(super) struct RuleAncestorHashes {
 /// lists, specificities, pseudo routing, and the rightmost-compound
 /// buckets (see [`DomTree::rule_match_sets`]). Lives in
 /// [`MatchCacheBox`] across incremental runs, with its selector texts.
-pub(crate) struct RuleIndex<I = u32> {
+pub(crate) struct RuleIndex {
     /// Per-rule compiled selectors, rule order.
     pub(super) rules: Vec<CompiledRule>,
     pub(super) rule_hashes: Vec<RuleAncestorHashes>,
     pub(super) specificity: Vec<Option<u32>>,
-    pub(super) by_id: HashMap<String, Vec<I>>,
-    pub(super) by_class: HashMap<String, Vec<I>>,
-    pub(super) by_attr: HashMap<String, Vec<I>>,
-    pub(super) by_tag: HashMap<String, Vec<I>>,
-    pub(super) unkeyed: Vec<I>,
+    pub(super) by_id: HashMap<String, Vec<u32>>,
+    pub(super) by_class: HashMap<String, Vec<u32>>,
+    pub(super) by_attr: HashMap<String, Vec<u32>>,
+    pub(super) by_tag: HashMap<String, Vec<u32>>,
+    pub(super) unkeyed: Vec<u32>,
     pub(super) quirks: bool,
     pub(super) has_part_rules: bool,
     /// Rule-scoped invalidation tables (see [`RuleDeps`]): lowercased
@@ -1486,7 +1455,7 @@ pub(crate) struct MatchCacheBox {
     /// avoiding 20k+ heap `String` clones per cached DOM.
     selector_hashes: Box<[(u64, u64)]>,
     isolate_outer_shadow: bool,
-    index: RuleIndex<u32>,
+    index: RuleIndex,
     /// Shared with the handle the last sync handed out: when the caller
     /// drops its handle before the next sync (the style run's shape), the
     /// sync moves the sets in place instead of copying the whole hit map.
@@ -1506,7 +1475,7 @@ mod tests {
             </body></html>"#,
         );
         let sels = ["#hero", ".card", "[data-x]", "span", "*", ".active span"];
-        let idx = tree.compile_rule_index_compact(&sels);
+        let idx = tree.compile_rule_index(&sels);
         assert_eq!(std::mem::size_of_val(&idx.by_id["hero"][0]), 4);
         assert_eq!(idx.by_id["hero"].as_slice(), &[0u32]);
         assert_eq!(idx.by_id["hero"].capacity(), idx.by_id["hero"].len());

@@ -133,10 +133,10 @@ impl DomTree {
                 candidates.clear();
                 let raw_parent = self.with_node(desc_id, |n| {
                     let name = n.as_element()?;
-                    candidates.extend_from_slice(&index.unkeyed);
-                    let mut probe = |bucket: &HashMap<String, Vec<usize>>, key: &str| {
+                    candidates.extend(index.unkeyed.iter().map(|&r| r as usize));
+                    let mut probe = |bucket: &HashMap<String, Vec<u32>>, key: &str| {
                         if let Some(rules) = bucket.get(key) {
-                            candidates.extend_from_slice(rules);
+                            candidates.extend(rules.iter().map(|&r| r as usize));
                         }
                     };
                     let local = name.local.as_str();
@@ -194,7 +194,7 @@ impl DomTree {
                 );
                 let element = DomElement::new(self, desc_id);
                 ctx.with_shadow_host(Some(host_el), |ctx| {
-                    for ri in candidates.drain(..) {
+                    for &ri in &candidates {
                         let rh = &index.rule_hashes[ri];
                         if let Some(list) = index.rules[ri].plain.as_ref() {
                             if let Some(spec) =
