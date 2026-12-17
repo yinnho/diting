@@ -13,14 +13,43 @@
   t('brand.get', function () { return Headers.prototype.get.call({}, 'a'); });
   t('brand.entries', function () { return Headers.prototype.entries.call({}); });
   // ---- construction
-  var CTOR = [['empty', ''], ['undef', 'undefined'], ['null', 'null'], ['obj', "{ A: '1', b: '2' }"], ['pairs', "[['a', '1'], ['B', '2']]"], ['dupe.pairs', "[['a', '1'], ['A', '2']]"],
-    ['headers', "new Headers({ x: '1', y: '2' })"], ['num', '5'], ['str', "'abc'"], ['bad.pair1', "[['a']]"], ['bad.pair3', "[['a', 'b', 'c']]"], ['bad.pairstr', "['ab']"],
-    ['map', "new Map([['m', '1']])"], ['iterable', "(function* () { yield ['g', '1']; })()"], ['symkey', "{ [Symbol('s')]: 'v', k: 'v' }"], ['proto', "Object.create({ inherited: '1' })"],
-    ['numval', "{ a: 5, b: null, c: undefined, d: true }"], ['arrval', "{ a: [1, 2] }"], ['fn', 'function () {}'], ['bool', 'true'], ['arr.empty', '[]'],
-    ['badname', "{ 'a b': '1' }"], ['badname.empty', "{ '': '1' }"], ['badname.colon', "{ 'a:b': '1' }"], ['badvalue.nl', "{ a: 'x\\ny' }"], ['badvalue.nul', "{ a: 'x\\u0000y' }"],
-    ['value.trim', "{ a: '  x  ' }"], ['value.tab', "{ a: '\\tx\\t' }"], ['value.inner', "{ a: 'x  y' }"], ['value.empty', "{ a: '' }"], ['value.latin1', "{ a: '\\u00e9' }"], ['value.wide', "{ a: '\\u4e2d' }"], ['name.wide', "{ '\\u4e2d': 'v' }"],
-    ['cookie', "[['Set-Cookie', 'a=1'], ['set-cookie', 'b=2']]"]];
-  CTOR.forEach(function (c) { t('c.' + c[0], function () { var h = eval('new Headers(' + c[1] + ')'); return [dump(h), ents(h)]; }); });
+  var CTOR = [
+    ['empty', function () { return new Headers(); }],
+    ['undef', function () { return new Headers(undefined); }],
+    ['null', function () { return new Headers(null); }],
+    ['obj', function () { return new Headers({ A: '1', b: '2' }); }],
+    ['pairs', function () { return new Headers([['a', '1'], ['B', '2']]); }],
+    ['dupe.pairs', function () { return new Headers([['a', '1'], ['A', '2']]); }],
+    ['headers', function () { return new Headers(new Headers({ x: '1', y: '2' })); }],
+    ['num', function () { return new Headers(5); }],
+    ['str', function () { return new Headers('abc'); }],
+    ['bad.pair1', function () { return new Headers([['a']]); }],
+    ['bad.pair3', function () { return new Headers([['a', 'b', 'c']]); }],
+    ['bad.pairstr', function () { return new Headers(['ab']); }],
+    ['map', function () { return new Headers(new Map([['m', '1']])); }],
+    ['iterable', function () { return new Headers((function* () { yield ['g', '1']; })()); }],
+    ['symkey', function () { return new Headers({ [Symbol('s')]: 'v', k: 'v' }); }],
+    ['proto', function () { return new Headers(Object.create({ inherited: '1' })); }],
+    ['numval', function () { return new Headers({ a: 5, b: null, c: undefined, d: true }); }],
+    ['arrval', function () { return new Headers({ a: [1, 2] }); }],
+    ['fn', function () { return new Headers(function () {}); }],
+    ['bool', function () { return new Headers(true); }],
+    ['arr.empty', function () { return new Headers([]); }],
+    ['badname', function () { return new Headers({ 'a b': '1' }); }],
+    ['badname.empty', function () { return new Headers({ '': '1' }); }],
+    ['badname.colon', function () { return new Headers({ 'a:b': '1' }); }],
+    ['badvalue.nl', function () { return new Headers({ a: 'x\ny' }); }],
+    ['badvalue.nul', function () { return new Headers({ a: 'x\u0000y' }); }],
+    ['value.trim', function () { return new Headers({ a: '  x  ' }); }],
+    ['value.tab', function () { return new Headers({ a: '\tx\t' }); }],
+    ['value.inner', function () { return new Headers({ a: 'x  y' }); }],
+    ['value.empty', function () { return new Headers({ a: '' }); }],
+    ['value.latin1', function () { return new Headers({ a: '\u00e9' }); }],
+    ['value.wide', function () { return new Headers({ a: '\u4e2d' }); }],
+    ['name.wide', function () { return new Headers({ '\u4e2d': 'v' }); }],
+    ['cookie', function () { return new Headers([['Set-Cookie', 'a=1'], ['set-cookie', 'b=2']]); }],
+  ];
+  CTOR.forEach(function (c) { t('c.' + c[0], function () { var h = c[1](); return [dump(h), ents(h)]; }); });
   t('c.set-cookie.obj', function () { var h = new Headers({ 'Set-Cookie': 'a=1' }); return [dump(h), h.getSetCookie()]; });
   // ---- operations
   t('op.append.combine', function () { var h = new Headers(); h.append('A', '1'); h.append('a', '2'); h.append('a', '3'); return [h.get('a'), h.get('A'), dump(h)]; });

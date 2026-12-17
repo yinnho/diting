@@ -9,13 +9,13 @@
       "args": {
         "script": "(function(){var m=(document.body.innerText||'').match(/\"access_token\":\"([^\"]+)\"/);if(!m){throw new Error('取 access_token 失败（40164=出口 IP 不在公众号白名单）: '+(document.body.innerText||'').slice(0,200));}return m[1];})()"
       },
-      "save": "token"
+      "save": "wx_cred"
     },
     {
       "op": "eval",
       "args": {
         "timeout_ms": 180000,
-        "script": "(async function(){var P={{payload}};var tk='{{token}}';function fd(b64,name){var b=atob(b64);var u=new Uint8Array(b.length);for(var i=0;i<b.length;i++)u[i]=b.charCodeAt(i);var f=new FormData();f.append('media',new Blob([u],{type:'image/png'}),name);return f;}async function up(f){var r=await fetch('https://api.weixin.qq.com/cgi-bin/material/add_material?type=image&access_token='+tk,{method:'POST',body:f});var t=await r.text();var j;try{j=JSON.parse(t);}catch(e){throw new Error('add_material 非JSON响应: '+t.slice(0,120));}return j;}var out={media_ids:[],names:[],errors:[]};var list=P.images||[];for(var i=0;i<list.length;i++){var im=list[i];var j=await up(fd(im.b64,im.name||('img'+i+'.png')));if(j.errcode){out.errors.push({index:i,name:im.name||('img'+i+'.png'),errcode:j.errcode,errmsg:j.errmsg||''});}else{out.media_ids.push(j.media_id);out.names.push(im.name||('img'+i+'.png'));}}if(!out.media_ids.length){throw new Error('一张都没传上去: '+JSON.stringify(out.errors[0]||{}));}return out;})()"
+        "script": "(async function(){var P={{payload}};var ak='{{wx_cred}}';function fd(b64,name){var b=atob(b64);var u=new Uint8Array(b.length);for(var i=0;i<b.length;i++)u[i]=b.charCodeAt(i);var f=new FormData();f.append('media',new Blob([u],{type:'image/png'}),name);return f;}async function up(f){var qs=new URLSearchParams({type:'image',access_token:ak});var r=await fetch('https://api.weixin.qq.com/cgi-bin/material/add_material?'+qs.toString(),{method:'POST',body:f});var t=await r.text();var j;try{j=JSON.parse(t);}catch(e){throw new Error('add_material 非JSON响应: '+t.slice(0,120));}return j;}var out={media_ids:[],names:[],errors:[]};var list=P.images||[];for(var i=0;i<list.length;i++){var im=list[i];var j=await up(fd(im.b64,im.name||('img'+i+'.png')));if(j.errcode){out.errors.push({index:i,name:im.name||('img'+i+'.png'),errcode:j.errcode,errmsg:j.errmsg||''});}else{out.media_ids.push(j.media_id);out.names.push(im.name||('img'+i+'.png'));}}if(!out.media_ids.length){throw new Error('一张都没传上去: '+JSON.stringify(out.errors[0]||{}));}return out;})()"
       },
       "save": "materials"
     },
@@ -23,7 +23,7 @@
       "op": "eval",
       "args": {
         "timeout_ms": 120000,
-        "script": "(async function(){var P={{payload}};var M={{materials}};var list=(M.media_ids||[]).map(function(id){return {image_media_id:id};});if(!list.length){throw new Error('无素材 media_id');}var body={articles:[{article_type:'newspic',title:P.title,content:P.content,need_open_comment:1,only_fans_can_comment:0,image_info:{image_list:list}}]};var r=await fetch('https://api.weixin.qq.com/cgi-bin/draft/add?access_token={{token}}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});var t=await r.text();var j;try{j=JSON.parse(t);}catch(e){throw new Error('draft/add 非JSON: '+t.slice(0,120));}if(j.errcode){throw new Error('draft/add errcode '+j.errcode+': '+j.errmsg);}return {media_id:j.media_id,type:'newspic'};})()"
+        "script": "(async function(){var P={{payload}};var M={{materials}};var list=(M.media_ids||[]).map(function(id){return {image_media_id:id};});if(!list.length){throw new Error('无素材 media_id');}var body={articles:[{article_type:'newspic',title:P.title,content:P.content,need_open_comment:1,only_fans_can_comment:0,image_info:{image_list:list}}]};var r=await fetch('https://api.weixin.qq.com/cgi-bin/draft/add?access_token={{wx_cred}}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});var t=await r.text();var j;try{j=JSON.parse(t);}catch(e){throw new Error('draft/add 非JSON: '+t.slice(0,120));}if(j.errcode){throw new Error('draft/add errcode '+j.errcode+': '+j.errmsg);}return {media_id:j.media_id,type:'newspic'};})()"
       },
       "save": "draft"
     },

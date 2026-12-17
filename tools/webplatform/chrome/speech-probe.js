@@ -98,8 +98,23 @@
   await ev('ev.restart', function (s) { s.start(); setTimeout(function () { try { s.start(); } catch (e) { R['restart.throw'] = e.message; } }, 150); });
   // ---- ClipboardChangeEvent(init) - no type argument; changeId is a BigInt
   t('cce.noargs', function () { var e = new ClipboardChangeEvent(); return [e.type, e.types, e.changeId, e instanceof Event, e.bubbles, e.cancelable, e.composed, e.isTrusted, Object.getOwnPropertyNames(e)]; });
-  [['empty', '{}'], ['types', "{types:['a','b']}"], ['typesBad', '{types:5}'], ['changeId', '{changeId:5n}'], ['changeIdNum', '{changeId:5}'], ['changeIdStr', "{changeId:'7'}"], ['changeIdNeg', '{changeId:-1n}'], ['changeIdBig', '{changeId:2n**70n}'], ['bubbles', '{bubbles:true, cancelable:true}'], ['null', 'null'], ['undef', 'undefined'], ['str', "'s'"], ['num', '5'], ['fn', '(function(){})']].forEach(function (c) {
-    t('cce.init.' + c[0], function () { var e = new ClipboardChangeEvent(eval('(' + c[1] + ')')); return [e.type, e.types, e.changeId, e.bubbles, e.cancelable]; });
+  [
+    ['empty', {}],
+    ['types', { types: ['a', 'b'] }],
+    ['typesBad', { types: 5 }],
+    ['changeId', { changeId: 5n }],
+    ['changeIdNum', { changeId: 5 }],
+    ['changeIdStr', { changeId: '7' }],
+    ['changeIdNeg', { changeId: -1n }],
+    ['changeIdBig', { changeId: 2n ** 70n }],
+    ['bubbles', { bubbles: true, cancelable: true }],
+    ['null', null],
+    ['undef', undefined],
+    ['str', 's'],
+    ['num', 5],
+    ['fn', function () {}],
+  ].forEach(function (c) {
+    t('cce.init.' + c[0], function () { var e = new ClipboardChangeEvent(c[1]); return [e.type, e.types, e.changeId, e.bubbles, e.cancelable]; });
   });
   t('cce.typesProps', function () { var e = new ClipboardChangeEvent({ types: ['a'] }); return [Object.isFrozen(e.types), Array.isArray(e.types), e.types === e.types]; });
   t('cce.typesCopy', function () { var a = ['x']; var e = new ClipboardChangeEvent({ types: a }); a.push('y'); return [e.types]; });

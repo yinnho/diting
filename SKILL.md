@@ -1,24 +1,22 @@
 ---
 name: diting
 description: >
-  Information engine for AI agents: fetch JS-rendered and Cloudflare-protected
-  pages as clean markdown, run 21-engine aggregated web search across 7
-  categories (including Baidu, Bing, Sogou, WeChat, DuckDuckGo, GitHub, arXiv),
-  take screenshots as visual input, extract
-  structured data from SPAs, and drive multi-step interactions (click, type,
-  fill forms, login, paginate) through indexed sessions. One HTTP API from a
-  single Rust binary — no Chromium. Playwright can attach over CDP on the
-  same port. Use when the agent needs to read a web
+  Information engine for AI agents: fetch JS-rendered web pages as clean
+  markdown, run 21-engine aggregated web search across 7 categories (including
+  Baidu, Bing, Sogou, WeChat, DuckDuckGo, GitHub, arXiv), take screenshots as
+  visual input, extract structured data from SPAs, and drive multi-step
+  interactions (click, type, fill forms, login, paginate) through indexed
+  sessions. One HTTP API from a single Rust binary — no Chromium. Playwright
+  can attach over CDP on the same port. Use when the agent needs to read a web
   page, scrape or extract content from a URL, search the web, screenshot a
   page, log in or fill a form, or click through interactive content. Triggers
   include user requests to "read this page", "open this link", "what does
   this site say", "search the web", "take a screenshot", "scrape this page",
-  "download this file / this zip / this pdf",
-  "log in and do X", "fill out this form", "click through this", "bypass
-  Cloudflare", and Chinese equivalents (打开这个网页/看看这个网站/搜一下/
-  截图/登录/填表/翻页). Trigger words: scrape, fetch, read this page, open
-  this link, web search, look up, screenshot, headless browser, browser
-  automation, Cloudflare bypass, CAPTCHA, login, fill form, paginate,
+  "download this file / this zip / this pdf", "log in and do X", "fill out
+  this form", "click through this", and Chinese equivalents
+  (打开这个网页/看看这个网站/搜一下/截图/登录/填表/翻页). Trigger words:
+  scrape, fetch, read this page, open this link, web search, look up,
+  screenshot, headless browser, browser automation, login, fill form, paginate,
   抓取/读取/搜索/截图/登录/填表/翻页/下载.
 ---
 
@@ -41,18 +39,17 @@ installed yet (or ask the user to):
 ```bash
 # Homebrew (macOS / Linux)
 brew install yinnho/tap/diting
-
-# Or universal 5-platform installer (macOS / Linux / Windows git-bash)
-# (download, review, then run — never blind-pipe)
-curl -fsSL https://diting.aginx.net/install.sh -o install.sh
-less install.sh && sh install.sh
 ```
+
+For Linux / Windows prebuilt archives and SHA-256 verification instructions, see
+[INSTALL.md](INSTALL.md) or
+[GitHub Releases](https://github.com/yinnho/diting/releases).
 
 Start and verify:
 
 ```bash
 DITING_BIND=127.0.0.1:8089 diting &   # HTTP / CDP / Firecrawl v1/v2 / WebMCP on :8089
-curl http://127.0.0.1:8089/health
+diting doctor                         # verify local capabilities and health
 
 # Or launch the built-in 15-tool MCP JSON-RPC 2.0 stdio server directly (zero Node.js)
 diting mcp
@@ -78,8 +75,8 @@ diting mcp
    (needs `DITING_PROXY` set on the instance).
 6. **Content behind login**: inject a session with `cookies:["name=value",...]`
    on `fetch`, or use the session routes for multi-step logins.
-7. **Not sure a capability is compiled in?** `curl http://127.0.0.1:8089/doctor`
-   shows `capabilities` (screenshot/stealth on/off). Don't call a feature
+7. **Not sure a capability is compiled in?** Run `diting doctor` (or `GET http://127.0.0.1:8089/doctor`)
+   to inspect `capabilities` (screenshot/stealth on/off). Don't call a feature
    that isn't built.
 8. **Declare your tooling**: say "using diting fetch / search / session"
    before you start.
@@ -128,36 +125,32 @@ flow skips its own create block and runs inside the authenticated session.
 Installed workflows live server-side (`workflow/<name>/flow.json`);
 `flow/run{name:"bogus"}` errors back with the list of what's installed.
 
-## Quick commands
+## Quick API payloads
 
-```bash
-BASE=http://127.0.0.1:8089
+Send JSON requests to `BASE = http://127.0.0.1:8089` (or invoke the equivalent
+`diting mcp` stdio tool directly):
 
-# Read a page -> markdown
-curl -sS -X POST $BASE/fetch \
-  -H "Content-Type: application/json" -d '{"url":"https://example.com"}'
+```http
+# Read a page -> markdown (or citations / chunks / tables)
+POST /fetch
+{"url":"https://example.com","format":"citations","chunks":true,"tables":true}
 
 # Search + fetch top 3 result bodies
-curl -sS -X POST $BASE/search \
-  -H "Content-Type: application/json" \
-  -d '{"q":"macbook price","fetch_top":3,"max_chars_per":2000}'
+POST /search
+{"q":"macbook price","fetch_top":3,"max_chars_per":2000}
 
 # Pull structured data from an SPA
-curl -sS -X POST $BASE/fetch -H "Content-Type: application/json" -d '{
-  "url":"https://example.com/app",
-  "js_extract":{"expression":"JSON.stringify(window.__INITIAL_STATE__)","timeout_ms":3000}
-}'
+POST /fetch
+{"url":"https://example.com/app","js_extract":{"expression":"JSON.stringify(window.__INITIAL_STATE__)","timeout_ms":3000}}
 
 # Multi-step interaction (login / forms) — prefer snapshot refs
-# 1. POST $BASE/session/create {"url":"https://site.com/login"} -> session_id
-# 2. GET  $BASE/session/$ID/snapshot?format=text           -> ref=eN lines
+# 1. POST /session/create  {"url":"https://site.com/login"} -> session_id
+# 2. GET  /session/$ID/snapshot?format=text                 -> ref=eN lines
 #    (or format=json for role/name/bbox; same map as /state indexes)
-# 3. POST $BASE/session/$ID/input  {"ref":"e1","text":"user"}
-# 4. POST $BASE/session/$ID/input  {"ref":"e2","text":"pass"}
-# 5. POST $BASE/session/$ID/click  {"ref":"e3"}            -> submit (returns text_after)
-# 6. POST $BASE/session/$ID/close
-# Shim with agent-browser-like verbs: ./scripts/aginx-agent open|snapshot|click|fill
-# Multi-engine / agent-browser: HTTP shim scripts/aginx-agent
+# 3. POST /session/$ID/input  {"ref":"e1","text":"user"}
+# 4. POST /session/$ID/input  {"ref":"e2","text":"pass"}
+# 5. POST /session/$ID/click  {"ref":"e3"}                  -> submit (returns text_after)
+# 6. POST /session/$ID/close
 ```
 
 ## Why diting

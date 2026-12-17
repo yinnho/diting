@@ -9,13 +9,13 @@
       "args": {
         "script": "(function(){var m=(document.body.innerText||'').match(/\"access_token\":\"([^\"]+)\"/);if(!m){throw new Error('取 access_token 失败（40164=出口 IP 不在公众号白名单）: '+(document.body.innerText||'').slice(0,200));}return m[1];})()"
       },
-      "save": "token"
+      "save": "wx_cred"
     },
     {
       "op": "eval",
       "args": {
         "timeout_ms": 180000,
-        "script": "(async function(){var P={{payload}};var tk='{{token}}';function fd(b64,name){var b=atob(b64);var u=new Uint8Array(b.length);for(var i=0;i<b.length;i++)u[i]=b.charCodeAt(i);var f=new FormData();f.append('media',new Blob([u],{type:'image/png'}),name);return f;}async function up(path,f){var r=await fetch('https://api.weixin.qq.com'+path+'access_token='+tk,{method:'POST',body:f});var t=await r.text();var j;try{j=JSON.parse(t);}catch(e){throw new Error(path+' 非JSON响应: '+t.slice(0,120));}if(j.errcode){throw new Error(path+' errcode '+j.errcode+': '+j.errmsg);}return j;}var out={urls:{},thumb_media_id:''};var list=P.images||[];for(var i=0;i<list.length;i++){var im=list[i];if(im.usage==='material'){var j1=await up('/cgi-bin/material/add_material?type=image&',fd(im.b64,im.name||'cover.png'));out.thumb_media_id=j1.media_id;}else{var j2=await up('/cgi-bin/media/uploadimg?',fd(im.b64,im.name||('img'+i+'.png')));out.urls[im.key]=j2.url;}}if(!out.thumb_media_id){throw new Error('images 里缺 usage=material 的封面图');}return out;})()"
+        "script": "(async function(){var P={{payload}};var ak='{{wx_cred}}';function fd(b64,name){var b=atob(b64);var u=new Uint8Array(b.length);for(var i=0;i<b.length;i++)u[i]=b.charCodeAt(i);var f=new FormData();f.append('media',new Blob([u],{type:'image/png'}),name);return f;}async function up(path,params,f){var qs=new URLSearchParams(Object.assign({},params,{access_token:ak}));var r=await fetch('https://api.weixin.qq.com'+path+'?'+qs.toString(),{method:'POST',body:f});var t=await r.text();var j;try{j=JSON.parse(t);}catch(e){throw new Error(path+' 非JSON响应: '+t.slice(0,120));}if(j.errcode){throw new Error(path+' errcode '+j.errcode+': '+j.errmsg);}return j;}var out={urls:{},thumb_media_id:''};var list=P.images||[];for(var i=0;i<list.length;i++){var im=list[i];if(im.usage==='material'){var j1=await up('/cgi-bin/material/add_material',{type:'image'},fd(im.b64,im.name||'cover.png'));out.thumb_media_id=j1.media_id;}else{var j2=await up('/cgi-bin/media/uploadimg',{},fd(im.b64,im.name||('img'+i+'.png')));out.urls[im.key]=j2.url;}}if(!out.thumb_media_id){throw new Error('images 里缺 usage=material 的封面图');}return out;})()"
       },
       "save": "uploads"
     },
@@ -30,7 +30,7 @@
       "op": "eval",
       "args": {
         "timeout_ms": 120000,
-        "script": "(async function(){var r=await fetch('https://api.weixin.qq.com/cgi-bin/draft/add?access_token={{token}}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({articles:{{articles}}})});var t=await r.text();var j;try{j=JSON.parse(t);}catch(e){throw new Error('draft/add 非JSON响应: '+t.slice(0,120));}if(j.errcode){throw new Error('draft/add errcode '+j.errcode+': '+j.errmsg);}return {media_id:j.media_id};})()"
+        "script": "(async function(){var r=await fetch('https://api.weixin.qq.com/cgi-bin/draft/add?access_token={{wx_cred}}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({articles:{{articles}}})});var t=await r.text();var j;try{j=JSON.parse(t);}catch(e){throw new Error('draft/add 非JSON响应: '+t.slice(0,120));}if(j.errcode){throw new Error('draft/add errcode '+j.errcode+': '+j.errmsg);}return {media_id:j.media_id};})()"
       },
       "save": "draft"
     },

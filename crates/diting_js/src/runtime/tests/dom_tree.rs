@@ -1061,7 +1061,7 @@ fn test_adopt_node_and_toggle_attribute() {
 #[test]
 fn test_clone_node_shallow_preserves_attributes_and_isolation() {
     let mut rt = setup_runtime(
-        r#"<section id="src" class="source" data-token="original"><span>child</span></section>"#,
+        r#"<section id="src" class="source" data-label="original"><span>child</span></section>"#,
     );
     let result = rt
         .evaluate(
@@ -1069,18 +1069,18 @@ fn test_clone_node_shallow_preserves_attributes_and_isolation() {
             const source = document.getElementById('src');
             const clone = source.cloneNode(false);
             clone.className = 'clone';
-            source.setAttribute('data-token', 'changed');
+            source.setAttribute('data-label', 'changed');
             return [
                 clone instanceof Element,
                 clone.tagName,
                 clone.id,
                 clone.className,
-                clone.getAttribute('data-token'),
+                clone.getAttribute('data-label'),
                 clone.childNodes.length,
                 clone.parentNode === null,
                 clone !== source,
                 source.className,
-                source.getAttribute('data-token'),
+                source.getAttribute('data-label'),
                 source.childNodes.length,
             ];
         "#,

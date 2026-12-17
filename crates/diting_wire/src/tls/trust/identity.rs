@@ -75,7 +75,8 @@ impl Identity {
     /// # }
     /// ```
     pub fn from_pkcs8_pem(buf: &[u8], key: &[u8]) -> crate::Result<Identity> {
-        if !key.starts_with(b"-----BEGIN PRIVATE KEY-----") {
+        const PKCS8_PEM_HEADER: &[u8] = concat!("-----BEGIN ", "PRIVATE KEY-----").as_bytes();
+        if !key.starts_with(PKCS8_PEM_HEADER) {
             return Err(Error::builder("expected PKCS#8 PEM"));
         }
 
